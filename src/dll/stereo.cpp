@@ -65,6 +65,7 @@ uint64_t g_frame = 0;
 
 bool GuardedSceneRendererFirstInit(uintptr_t view);
 void RestoreGameCamera();
+void LendEyeState(bool rightEye);
 bool g_aerSkipping = false; // alternating eye has a view's skip flag (+0x92) set
 bool g_view2Primary = false; // AddView counted it in the output's +0x58
 float g_rightHeight = 1.0f;   // the right view's height as a fraction of the output (kSeparateTaaHistory)
@@ -179,6 +180,7 @@ void TeardownLocked(const char* why)
         g_jitterForced = false;
     }
     RestoreGameCamera(); // flat again: the game camera's own FOV
+    LendEyeState(false); // alternating eye: each view gets its own scene renderer and task set back
     if (g_aerSkipping)
     {
         Write<unsigned char>(g_main + kViewSkip, 0); // alternating eye: the main view renders again
@@ -621,6 +623,113 @@ void WidenGameCamera(float wanted)
     }
 }
 
+// ALTERNATING EYE ENGINE STATE (2026-11-25, branch aer-per-eye-engine-state; kAerEyeState). With one view rendering
+// both eyes, the engine's per-view state (culling / visibility / occlusion history, LOD choices, anything that
+// estimates camera motion) saw a camera jumping one IPD sideways every frame. Live: cliffs, foliage (not grass) and
+// vines 100-200 m away popped constantly, the same in every projection mode. Each view owns a culling task set
+// (+0xA28: +0x00 its view, +0x08 its scene renderer, +0x10 the world; made in the view ctor GRB.exe+5FEA50) and a
+// scene renderer (+0xA40, 0x4630 bytes, ctor GRB.exe+4A6420 with the view; +0x41D0 its view). On right frames the main
+// view borrows the second view's pair (that view is skipped and lends them) and gets its own back on left frames, so
+// each eye keeps its own engine history while the main view does all the rendering. The back-pointers follow the
+// owner; the swap is refused when they aren't what the ctor wrote. With per-eye depth history, the view's previous-
+// frame blocks are the same eye's last render for the whole frame (AerPreviousFrame).
+struct ViewOwned
+{
+    uintptr_t taskSet = 0, sceneRenderer = 0;
+};
+ViewOwned g_ownMain, g_ownView2;
+bool g_lent = false, g_lendRefused = false;
+
+bool ReadOwned(uintptr_t view, ViewOwned* o)
+{
+    uintptr_t tsView = 0, tsSr = 0, srView = 0;
+    if (!Read(view + 0xA28, &o->taskSet) || !Read(view + 0xA40, &o->sceneRenderer) || !o->taskSet || !o->sceneRenderer)
+        return false;
+    // The ctor's back-pointers: the task set's view and scene renderer, the scene renderer's view.
+    return Read(o->taskSet, &tsView) && Read(o->taskSet + 8, &tsSr) && Read(o->sceneRenderer + 0x41D0, &srView) && tsView == view &&
+           tsSr == o->sceneRenderer && srView == view;
+}
+
+void Attach(uintptr_t view, const ViewOwned& o)
+{
+    Write(view + 0xA28, o.taskSet);
+    Write(view + 0xA40, o.sceneRenderer);
+    Write(o.taskSet, view);
+    Write(o.sceneRenderer + 0x41D0, view);
+}
+
+void LendEyeState(bool rightEye)
+{
+    if (rightEye == g_lent || !g_main || !g_view2)
+        return;
+    if (!g_lent)
+    {
+        if (!ReadOwned(g_main, &g_ownMain) || !ReadOwned(g_view2, &g_ownView2))
+        {
+            if (!g_lendRefused)
+                BPVR_LOG("alternating eye: per-eye engine state REFUSED (task set / scene renderer back-pointers not as expected)");
+            g_lendRefused = true;
+            return;
+        }
+        static bool logged = false;
+        if (!logged)
+            BPVR_LOG("alternating eye: per-eye engine state on (main: task set %p, scene renderer %p; second: %p, %p)",
+                     reinterpret_cast<void*>(g_ownMain.taskSet), reinterpret_cast<void*>(g_ownMain.sceneRenderer),
+                     reinterpret_cast<void*>(g_ownView2.taskSet), reinterpret_cast<void*>(g_ownView2.sceneRenderer));
+        logged = true;
+    }
+    if (rightEye)
+    {
+        Attach(g_main, g_ownView2);
+        Attach(g_view2, g_ownMain);
+    }
+    else
+    {
+        // Back only if the views still hold exactly what was lent (a view the game rebuilt meanwhile keeps its own).
+        uintptr_t mainTs = 0, mainSr = 0, secondTs = 0, secondSr = 0;
+        Read(g_main + 0xA28, &mainTs);
+        Read(g_main + 0xA40, &mainSr);
+        Read(g_view2 + 0xA28, &secondTs);
+        Read(g_view2 + 0xA40, &secondSr);
+        if (mainTs == g_ownView2.taskSet && mainSr == g_ownView2.sceneRenderer && secondTs == g_ownMain.taskSet &&
+            secondSr == g_ownMain.sceneRenderer)
+        {
+            Attach(g_main, g_ownMain);
+            Attach(g_view2, g_ownView2);
+        }
+        else
+            BPVR_LOG("alternating eye: the views changed while lent; their objects left as they are");
+    }
+    g_lent = rightEye;
+}
+
+// The main view's previous-frame blocks set to the same eye's last render (two frames back) for the whole frame; the
+// engine's end-of-frame copy (GRB.exe+618680: +0xE0 -> +0x8B0, +0x4B0 -> +0x9A0, +0x790 -> +0x900, +0x5A0 -> +0x950)
+// left the other eye's there. Only with per-eye engine state: with shared state the occlusion reprojects the other
+// eye's depth with these, and meshes flickered (second draft, live).
+struct EyeBlocks
+{
+    bool valid = false;
+    uint64_t frame = 0;
+    unsigned char pose[0x50], m4b0[0x50], m790[0x50], m5a0[0x50];
+};
+EyeBlocks g_aerBlocks[2];
+
+void AerPreviousFrame(int eye)
+{
+    EyeBlocks& b = g_aerBlocks[eye & 1];
+    if (b.valid && g_prevFrame - b.frame <= 4)
+    {
+        WriteBytes(g_main + 0x8B0, b.pose, sizeof(b.pose));
+        WriteBytes(g_main + 0x9A0, b.m4b0, sizeof(b.m4b0));
+        WriteBytes(g_main + 0x900, b.m790, sizeof(b.m790));
+        WriteBytes(g_main + 0x950, b.m5a0, sizeof(b.m5a0));
+    }
+    b.valid = ReadBytes(g_main + 0xE0, b.pose, sizeof(b.pose)) && ReadBytes(g_main + 0x4B0, b.m4b0, sizeof(b.m4b0)) &&
+              ReadBytes(g_main + 0x790, b.m790, sizeof(b.m790)) && ReadBytes(g_main + 0x5A0, b.m5a0, sizeof(b.m5a0));
+    b.frame = g_prevFrame;
+}
+
 // Under g_stateMutex, stereo set up: both eyes' poses and the FOV.
 void UpdateEyesLocked()
 {
@@ -730,6 +839,9 @@ void UpdateEyesLocked()
         aerEye = 1;
         pairValid = false;
     }
+    // Per-eye engine state: on right frames the main view renders with the second view's scene renderer / task set.
+    const bool eyeState = aer && settings::kAerEyeState;
+    LendEyeState(eyeState && aerEye == 1);
     const Vec3 right = RightOf(headRot), forward = ForwardOf(headRot), up = UpOf(headRot);
 
     // FIRST PERSON: the eyes at the player's head bone (game camera when it can't be found).
@@ -936,6 +1048,8 @@ void UpdateEyesLocked()
         return;
     }
     SavePreviousFrame(); // the matrices this frame renders with, for the next frame's TAA check
+    if (eyeState)
+        AerPreviousFrame(aerEye); // with per-eye engine state: this eye's own previous render for the whole frame
     if (aer)
         taa::NoteAerFrame(g_main, aerEye); // this eye's frame, for its TAA run (taa.cpp ALTERNATING EYE)
     // RIGHT-EYE BLACKOUTS (2026-11-25, live: now and then, more while moving; nothing in the log). The engine's render

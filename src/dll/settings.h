@@ -18,6 +18,8 @@ inline int kProjectionMode = 0;            // 0 centred + crop; 1 off-centre up/
                                            // axes (live 2026-11-25: right eye's outer edge occlusion-culled)
 inline bool kAlternatingEye = false;       // alternating-eye rendering: one eye per frame (the other view skipped, view
                                            // +0x92), pairs sharing one head pose published together (stereo.cpp)
+inline bool kAerEyeState = true;           // alternating eye: each eye keeps its own scene renderer / culling task set
+                                           // (the main view borrows the second view's on right frames; stereo.cpp)
 inline bool kWideGameCamera = false;       // NOT in the dashboard (concluded test): the game camera's FOV kept at least the
                                            // headset's (+15 deg). Live 2026-11-25: applied 125 deg, terrain/AO band unchanged
 inline bool kSubmitWithPose = true;        // stamp each frame with the head pose it was rendered for

@@ -30,6 +30,8 @@ const Entry kEntries[] = {
      "0 off, 1 up/down only, 2 full"},
     {"AlternatingEye", "Rendering", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1, 0,
      "", "one eye per frame"},
+    {"AerEyeState", "Rendering", "AER: engine state per eye", Column::Technical, Kind::Toggle, &kAerEyeState, 0, 1, 1, 0, "",
+     "own culling / renderer per eye"},
     {"SubmitWithPose", "Rendering", "Submit with render pose", Column::Technical, Kind::Toggle, &kSubmitWithPose, 0, 1, 1, 0, "",
      nullptr},
     {"SeparateTaaHistory", "Rendering", "Keep the eyes' TAA apart", Column::Technical, Kind::Toggle, &kSeparateTaaHistory, 0, 1, 1, 0,

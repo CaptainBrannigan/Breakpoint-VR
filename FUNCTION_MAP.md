@@ -796,3 +796,20 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
 - **Repository (2026-11-25):** source, tools, third_party and this file moved to `C:\Dev\VR Mod\Breakpoint\Files`
   (git, staged, not committed). The Ghidra project and backups, Scylla, and `analysis\` stay in
   `C:\Dev\VR Mod\Breakpoint`. Scripts write to `analysis\` by absolute path; usage comments point at `Files\`.
+- **AER pop-in, live (2026-11-25):** cliffs, foliage (not grass) and hanging vines about 100-200 m away (Erewhon cave)
+  pop, anywhere on screen; distant meshes fine; **the same in every projection mode**. Reading: the engine's per-view
+  state (culling / visibility / occlusion history, LOD, camera-motion estimates) sees one view jumping an IPD
+  sideways every frame.
+- **View sub-objects (view ctor `GRB.exe+5FEA50`):**
+  - `+0xA28` culling task set (0x48E0, ctor `GRB.exe+77FB10`, tasks registered by `GRB.exe+78A470`): `+0x00` its
+    view, `+0x08` its scene renderer, `+0x10` the world (SetCamera copies the camera entity's `+0xED0`);
+  - `+0xA38` frustum (0xC0, ctor `GRB.exe+5C5D90`);
+  - `+0xA40` scene renderer (0x4630, ctor `GRB.exe+4A6420(sr, view, 0x6000, 0x400, 0x15E, 0x80, 0x400)`, `+0x41D0` its
+    view). MainVisibilitySetup's `[task+8]` is this scene renderer.
+- **Branch `aer-per-eye-engine-state` (kAerEyeState, dashboard "AER: engine state per eye", on; built, not yet run):**
+  - on right frames the main view borrows the second view's task set and scene renderer (the skipped second view
+    holds the main view's), with the back-pointers (`ts+0`, `sr+0x41D0`) following the owner;
+  - the swap is refused if those don't match the ctor's, and the objects are put back on left frames, when the
+    setting is off and at teardown (only if the views still hold what was lent);
+  - with per-eye engine state, the same eye's previous render goes into the previous blocks for the whole frame
+    (AerPreviousFrame).
