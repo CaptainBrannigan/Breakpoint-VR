@@ -772,13 +772,34 @@ void UpdateEyesLocked()
     WidenGameCamera(std::fmin(2.0f * std::atan(halfV) + kCameraFovMargin, 2.618f));
     float vfovLog = 0.0f;
     const uintptr_t views[2] = {g_main, g_view2};
-    for (int e = 0; e < 2; ++e)
+    // Which eye goes into which view this frame. Two-view stereo: left -> main, right -> second. ALTERNATING EYE: this
+    // frame's eye -> main (it renders every frame). AER TESTS (2026-11-26, isolating the AER-only pop-in): kAerTestSameEye
+    // renders the LEFT eye on both frames of a pair (no sideways swing of the main view, everything else AER);
+    // kAerTestSecondView keeps the second view rendering the right eye every frame as in two-view stereo (not skipped).
+    const bool sameEye = aer && settings::kAerTestSameEye;
+    const bool secondRenders = aer && settings::kAerTestSecondView;
+    struct Job
     {
-        // ALTERNATING EYE: only this frame's eye, and always into the main view (it renders every frame).
-        if (aer && e != aerEye)
-            continue;
-        const uintptr_t target = aer ? g_main : views[e];
-        const bool shortRect = !aer && e == 1; // the second view's rect may be 2 rows shorter (kSeparateTaaHistory)
+        int eye;
+        uintptr_t target;
+    } jobs[2];
+    int jobCount = 0;
+    if (!aer)
+    {
+        jobs[jobCount++] = {0, g_main};
+        jobs[jobCount++] = {1, g_view2};
+    }
+    else
+    {
+        jobs[jobCount++] = {sameEye ? 0 : aerEye, g_main};
+        if (secondRenders)
+            jobs[jobCount++] = {1, g_view2};
+    }
+    for (int j = 0; j < jobCount; ++j)
+    {
+        const int e = jobs[j].eye;
+        const uintptr_t target = jobs[j].target;
+        const bool shortRect = target == g_view2; // the second view's rect may be 2 rows shorter (kSeparateTaaHistory)
         const float l = eyes[e].tanLeft, r = eyes[e].tanRight;
         // Up-positive: SteamVR's raw "bottom" is the upward tangent, "top" the downward one (negative).
         const float t = eyes[e].tanBottom, b = eyes[e].tanTop;
@@ -810,7 +831,7 @@ void UpdateEyesLocked()
     if (aer)
     {
         Write<unsigned char>(g_main + kViewSkip, 0);
-        Write<unsigned char>(g_view2 + kViewSkip, 1);
+        Write<unsigned char>(g_view2 + kViewSkip, secondRenders ? 0 : 1);
         g_aerSkipping = true;
     }
     else if (g_aerSkipping)

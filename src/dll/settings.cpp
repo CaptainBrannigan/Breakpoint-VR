@@ -94,6 +94,11 @@ const Entry kEntries[] = {
     {"DrawWalkSlotHundreds", "Draw walker", "Slot B (hundreds)", Column::Weapons, Kind::Int, &kDrawWalkSlotHundreds, 0, 99, 1, 0,
      "x100", nullptr},
     {"DrawWalkSlotOnes", "Draw walker", "Slot B (ones)", Column::Weapons, Kind::Int, &kDrawWalkSlotOnes, 0, 99, 1, 0, "", nullptr},
+    // AER tests (stereo.cpp): each switches off one alternating-eye-only difference.
+    {"AerTestSameEye", "AER tests", "Same eye twice", Column::Weapons, Kind::Toggle, &kAerTestSameEye, 0, 1, 1, 0, "",
+     "left eye on both frames"},
+    {"AerTestSecondView", "AER tests", "Second view renders", Column::Weapons, Kind::Toggle, &kAerTestSecondView, 0, 1, 1, 0, "",
+     "right eye in view 2 too"},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 

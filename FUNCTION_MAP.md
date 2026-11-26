@@ -859,3 +859,18 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   = hundreds × 100 + ones. It hides `DrawIndexedInstancedIndirect` (slot = offset / 20) and `DrawInstancedIndirect`
   (slot = offset / 16) on every context, independently of the unit walker. It logs how many draws used slot B last
   frame, their args buffers, and the highest slot seen.
+- **AER pop-in, re-read (user, 2026-11-26):** the meshes vanish straight ahead, and from BOTH eyes. In AER each eye
+  gets a new image every other frame, so a mesh missing in both eyes was missing for at least a whole pair (two
+  frames); per-eye-frame causes (occlusion from the other eye's depth, our TAA / pair steps) don't fit. AER-only
+  differences that could last that long:
+  (1) the frame rate (~99 fps against ~40 in two-view stereo; frame-paced engine work: streaming, LOD fades,
+      spread-out world updates, GPU batch rebuilds);
+  (2) the main view swinging an IPD sideways every frame (anything that estimates camera motion sees ~6 m/s of
+      shake);
+  (3) the second view skipped every frame.
+- **Isolation tests (dashboard right column, "AER tests"):**
+  - "Same eye twice" (kAerTestSameEye): the left eye's frustum and position on both frames of a pair; no swing,
+    everything else AER;
+  - "Second view renders" (kAerTestSecondView): the second view isn't skipped and renders the right eye every frame
+    as in two-view stereo, while the main view still alternates;
+  - with the game's own fps cap at ~40 in AER (no build needed): the frame-rate test.

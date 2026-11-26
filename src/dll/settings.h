@@ -70,6 +70,9 @@ inline int kDrawWalkOnes = 0;
 inline int kDrawWalkSlotMode = 0;          // indirect draws by GPU batch slot (args offset / size): 0 off, 1 hide B, 2 B on, 3 before B
 inline int kDrawWalkSlotHundreds = 0;      // B = hundreds x 100 + ones
 inline int kDrawWalkSlotOnes = 0;
+// AER tests (stereo.cpp): each switches off one alternating-eye-only difference, to isolate the AER pop-in.
+inline bool kAerTestSameEye = false;       // the left eye on both frames of a pair (no sideways swing of the main view)
+inline bool kAerTestSecondView = false;    // the second view keeps rendering the right eye (not skipped)
 
 // ---- The table the dashboard tab draws ----
 enum class Column
