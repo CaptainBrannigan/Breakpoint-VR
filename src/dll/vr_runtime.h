@@ -1,0 +1,72 @@
+#pragma once
+// The SteamVR connection. openvr_api.dll is loaded dynamically (never linked: protected games object to unusual
+// imports in a dxgi.dll). One worker thread owns every OpenVR call: it connects while VR is wanted (and vrserver.exe is
+// running), runs WaitGetPoses + SteamVR Input + Submit in a loop on its own D3D11 device, and shuts down when VR is no
+// longer wanted, so menus go back to the desktop / SteamVR's own view.
+//
+// Frames reach it through shared keyed-mutex textures (three hand-off slots): Present copies the back buffer into a
+// free slot and never waits; the worker submits the newest finished one, both eyes from the one texture with bounds.
+
+#include <cstdint>
+
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11Texture2D;
+
+namespace bpvr::vr {
+
+void Start();                  // once, from the DLL's init thread
+void SetWanted(bool wanted);   // any thread
+bool IsConnected();
+
+// Newest head pose from WaitGetPoses, SteamVR tracking space (column-major 3x4).
+struct HeadSample
+{
+    bool valid = false;
+    float m[3][4] = {};
+    uint64_t sequence = 0;
+};
+bool LatestHead(HeadSample* out);
+
+// Each eye's projection tangents (left/right/top/bottom, top < 0) and eye-to-head transform.
+struct EyeInfo
+{
+    float tanLeft = -1, tanRight = 1, tanTop = -1, tanBottom = 1;
+    float eyeToHead[3][4] = {};
+};
+bool GetEyes(EyeInfo out[2]);
+
+// What one frame is. stereo: the back buffer holds both eyes side by side, each rendered with its exact frustum;
+// otherwise a flat frame (menus, loading), shown on a screen in the headset. valid: head = the pose it was rendered
+// with (submitted with the frame so SteamVR reprojects from it).
+struct FrameStamp
+{
+    bool valid = false;
+    bool stereo = false;
+    float head[3][4] = {};
+    // Per axis, a centred frustum's tangent half-extent (the worker crops each eye's exact tangents out of it), or 0
+    // when that axis already is the eye's exact frustum (submitted whole).
+    float tanHalfH = 0.0f, tanHalfV = 0.0f;
+    // The right eye's viewport height as a fraction of the texture (kSeparateTaaHistory: 2 rows shorter).
+    float rightHeight = 1.0f;
+    // Alternating eye (stereo.cpp ALTERNATING EYE): the one eye this frame rendered (0 left, 1 right; -1 both) and the
+    // pair it belongs to (both eyes of a pair share one head pose).
+    int eye = -1;
+    uint64_t pairId = 0;
+    // Which half of the back buffer holds that eye (-1: its own half; 0: the left half, where the main view renders).
+    int sourceHalf = -1;
+};
+
+// Present thread. Copies the back buffer (both eyes side by side) into a hand-off slot with its stamp. Never waits.
+void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer,
+                  const FrameStamp& stamp);
+
+// Present thread. Both-eye frames go straight to PublishFrame; an alternating-eye frame's fresh half is collected into
+// a pair texture, published once its pair's right eye arrives.
+void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer,
+                 const FrameStamp& stamp);
+
+// True once per press of the Recenter action.
+bool ConsumeRecenter();
+
+} // namespace bpvr::vr

@@ -1,0 +1,179 @@
+#pragma once
+// GRB.exe: module base, build check, guarded memory reads, the "player camera active" gate, and the engine functions
+// the stereo path calls. Offsets are GRB.exe+X (FUNCTION_MAP.md); nothing here patches game code.
+
+#include <cstdint>
+
+namespace bpvr::game {
+
+// Offsets (RVA from GRB.exe's base).
+constexpr uintptr_t kCamSys = 0x5A61578;         // [ ]+0x68 = main render view
+constexpr uintptr_t kCamMan = 0x5A65B68;         // [ ]+0x5C = camera mode (3 gameplay, 8 photo mode)
+constexpr uintptr_t kPlayerMgr = 0x5B5F4E8;      // [ ]+0x298 = local player handle
+constexpr uintptr_t kMainOutput = 0x59B8340;     // the window output (view list +0x18, count u16 +0x22)
+constexpr uintptr_t kFrameCallbackObject = 0x597FB20; // static object; its vtable slot +0x10 runs every frame sync
+constexpr uintptr_t kViewTypeInfo = 0x611C10;    // returns the view type info
+constexpr uintptr_t kCreateObject = 0x214140;    // (owner, placement, typeInfo) -> object
+constexpr uintptr_t kAddView = 0x603FD0;         // (output, view)
+constexpr uintptr_t kSetCamera = 0x61FE80;       // (view, &handle)
+constexpr uintptr_t kUpdateMatrices = 0x623F00;  // (view)
+constexpr uintptr_t kReturnFalseStub = 0x82460;  // xor al,al; ret -- the callback object's slot +0x10 today
+constexpr uintptr_t kOutputSetRect = 0x61F750;   // (output, float rect[4] = {x, y, w, h})
+
+// View fields.
+constexpr uintptr_t kViewMode = 0x10;      // int, 4 = custom rectangle
+constexpr uintptr_t kViewHandle = 0x18;    // camera entity handle
+constexpr uintptr_t kViewFollow = 0x28;    // view to copy the pose from
+constexpr uintptr_t kViewNearFarFov = 0x30; // 0x18 bytes: near, far, .., aspect scale, .., vFOV
+constexpr uintptr_t kViewAspectScale = 0x38; // float, multiplies the viewport's width / height in the projection
+constexpr uintptr_t kViewVFov = 0x44;      // radians
+constexpr uintptr_t kViewOffCenter = 0x48; // 2 floats: the projection's off-centre x / y terms, (r+l)/(r-l), (t+b)/(t-b)
+constexpr uintptr_t kViewMinAspect = 0xACC; // float, default 16:9: a narrower viewport gets its vertical FOV widened
+constexpr uintptr_t kViewPrimary = 0x90;   // byte
+constexpr uintptr_t kViewRect = 0xA4;      // x, y, w, h floats 0..1
+constexpr uintptr_t kViewPixelRect = 0xC4; // x, y, w, h floats
+constexpr uintptr_t kViewPose = 0xE0;      // position 4 doubles, rows right/forward/up float4 at +0x20/+0x30/+0x40
+constexpr uintptr_t kViewPose2 = 0x130;    // second copy, same layout
+constexpr uintptr_t kViewSkip = 0x92;      // byte: the render loop skips the view (GRB.exe+71CE30)
+constexpr uintptr_t kViewOutput = 0xA30;
+constexpr uintptr_t kOutputScene = 0x30;   // [ ]+0x1B4 = viewport mode the views take
+constexpr uintptr_t kOutputViews = 0x18;
+constexpr uintptr_t kOutputCapacity = 0x20; // low 14 bits
+constexpr uintptr_t kOutputCount = 0x22;    // u16
+constexpr uintptr_t kOutputSize = 0x10;     // width, height floats
+
+uintptr_t Base();
+// Checks the engine functions' first bytes against the build the offsets come from. Logs and returns false if any
+// differ: nothing that calls into the game may run then.
+bool VerifyBuild();
+
+// Guarded reads / writes (an unmapped address returns false instead of crashing).
+bool ReadBytes(uintptr_t address, void* out, size_t size);
+bool WriteBytes(uintptr_t address, const void* data, size_t size);
+template <typename T> bool Read(uintptr_t address, T* out) { return ReadBytes(address, out, sizeof(T)); }
+template <typename T> bool Write(uintptr_t address, const T& v) { return WriteBytes(address, &v, sizeof(T)); }
+
+struct GateInputs
+{
+    bool valid = false;     // the globals were readable
+    int cameraMode = -1;
+    uintptr_t localPlayer = 0;
+    uintptr_t mainView = 0;
+    uintptr_t mainOutput = 0;
+    int viewCount = 0;
+};
+GateInputs ReadGate();
+// Gameplay camera: camera mode 3, a local player, the main view on the main output.
+bool IsPlayerCameraActive(const GateInputs& g);
+
+// Engine calls. Game thread only (the frame callback).
+uintptr_t CreateView();
+void AddView(uintptr_t output, uintptr_t view);
+void SetCamera(uintptr_t view, uintptr_t handleAddress);
+void UpdateMatrices(uintptr_t view);
+// The output's size (GRB.exe+61F750, rect {0, 0, w, h}); it also recomputes every view's pixel rectangle.
+void SetOutputSize(uintptr_t output, float width, float height);
+
+// ---- Skeleton pose (2026-11-24, from the animation graph's GetGlobalBoneTransform, GRB.exe+AE1640) ----
+// Pose object: origin 3 doubles at +0x00, rotation quaternion (x, y, z, w) at +0x20, flags +0x9C, bones at +0x248
+// (Anvil array: count u16 at +0x252), 0x20 bytes each: position float4, rotation quaternion.
+// Flags bit 26 = a GLOBAL pose: its bones are world positions already and its origin stays 0. Otherwise world =
+// origin + rotation * bone (GRB.exe+A9FF70). An animation instance keeps a local and a global pose at +0x08 / +0x10
+// and converts between them (GRB.exe+AE2020, GRB.exe+AE2EB0).
+// LIVE (2026-11-24): every pose in the player's components had origin 0 (global poses), so the search scores each
+// candidate by where its bones are: the player's body has nearly all of them in a cylinder around the player's
+// position, at least 1 m tall. (The origin-near-the-player pose the old search took, 62 bones, 0.85-1.47 m away and
+// moving while the player stood still, is most likely the held weapon.)
+constexpr uintptr_t kGlobalBoneTransform = 0xA9FF70; // (pose, bone, float pos[4], float rot[4])
+constexpr uintptr_t kPoseFlags = 0x9C;
+constexpr uintptr_t kPoseBones = 0x248;
+constexpr uintptr_t kPoseBoneCount = 0x252;
+// LIVE (second run, 2026-11-24): the components held no pose 1.6 s after the load; the memory scan found a LOCAL pose
+// (205 bones, origin exactly at the player) whose bones are parent-relative -- heights -1.07..1.64 m, only two
+// root-level helper bones near the head (bone 53 at 1.64 m), so the eyes sat at a fixed height and didn't follow the
+// head. The local -> global conversion GRB.exe+AB9800(local, global, lod) walks the skeleton at [local + 0x240]
+// (bone count u16 +0x62, 16-byte bone records at +0x70). The animation instance that owns the local pose
+// ([instance + 0x08] = local, [instance + 0x10] = global, u16 [instance + 0x510] = bone count) hands out an
+// up-to-date global pose through GetGlobalPose GRB.exe+AE2EB0(instance), converting only when the local pose is dirty
+// (flags bit 27). That's what the eyes follow now.
+constexpr uintptr_t kAnimGetGlobalPose = 0xAE2EB0;
+// THIRD VERSION (2026-11-25, fifth test: the proximity scan latched onto a 1403-entry block that wasn't a pose and put
+// the eyes at a hand): structural. Player entity -> components -> animation owner ([owner+0x228] = pose pool: +0x08
+// skeleton (bone count u16 +0x62), +0x18 16-byte entries with the pose at +0x08, count u16 +0x22; poses made by
+// GRB.exe+A81C20) -> animation instance ([+0x00] = owner, [+0x08] = local pose, u16 [+0x510] = bone count) ->
+// GetGlobalPose. The body test on the global pose only chooses among the player's own skeletons.
+struct PlayerSkeleton
+{
+    uintptr_t entity = 0;
+    struct Ref
+    {
+        uintptr_t owner = 0, instance = 0, local = 0;
+        int bones = 0;
+    } refs[4]; // the player's skeletons with an instance, biggest first
+    int refCount = 0;
+};
+// Game thread, every frame: the local player's skeleton if it's known and still valid. Otherwise it asks the
+// background thread to search (at most every 10 s) and returns false. verbose: search again now, logging every
+// candidate and the head choice. The search itself never runs on the game thread.
+bool PlayerSkeletonFor(uintptr_t entity, PlayerSkeleton* out, bool verbose = false);
+// Game thread, every frame: the head point in world space -- the centroid of the head cluster of the instance's
+// global pose (GetGlobalPose), or bone `bone` alone when bone >= 0. *source describes where it came from (log).
+bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** source);
+// IK GROUNDWORK (2026-11-25). The game has a full-body IK: anim-graph inputs Ik_<slot>_<channel> made by
+// GRB.exe+30D310 for 22 slots (Ik_Hips, Ik_Spine0, Ik_Spine2, Ik_Head, Ik_Left/Right Hip, Knee, Ankle, Toe, Shoulder,
+// Elbow, Wrist, Hand, HandMiddle; names at GRB.exe+50BE710) and channels _Rot, _Pos, _ReachRot, _ReachPos, _Pull,
+// _Resist, _EntitySpace, only for slots the rig maps to a bone (per-rig int table from GRB.exe+36FC60, -1 = none).
+// Driving Ik_RightHand_Pos / _Rot is the engine-native way to put the hand -- and the gun in it -- on the controller.
+// Before that: does the rendered body follow what the DLL writes into a pose at all? Game thread, after the eyes.
+// mode 1: every bone of the global pose +0.3 m; mode 2: the local pose's root +0.3 m; 0: off.
+void PoseRenderTest(uintptr_t entity, int mode);
+
+// ---- GAME EFFECTS the in-game menu can't switch off (2026-11-25) ----
+// Live render settings: [GRB.exe+5991C00] + 0xFD8 (getter GRB.exe+5122D0; the 7th 0x2A0-byte record after the quality
+// presets at +0x18 + n*0x2A0). Each setting's apply method (vtables from the settings ctor GRB.exe+5FD910) writes its
+// field there and fires the record's change observer: (live+0x138)->slot +0x50(hash).
+//   screen-space reflections: byte +0x1AC (hash 0xF5756E4C; quality at +0x158 / +0x15C / +0x18C), GRB.exe+51BDF0
+//   lens flare:               byte +0x1AD (hash 0xDF1CC853), GRB.exe+61FBB0
+// Display settings [GRB.exe+5A30808] (+8 = the block the ini loader GRB.exe+615060 fills; DisplayWidth/Height at +0x8C):
+//   Temporal Injection byte +0xAC, sharpen level float +0xB4, sharpening byte +0xBF, anti-aliasing byte +0xC0.
+// Game thread, every frame: true = leave the game's value, false = force it off (the game's value comes back when the
+// toggle goes back on). antiAliasing off = the AA byte and Temporal Injection forced off (the views'
+// TAA jitter too, stereo.cpp). Sharpening is the menu's own (the first build forced it with AA: the menu flipped back).
+// Hidden quality settings, each a sub-block with its own observer: global illumination u32 +0x110 (observer +0x100,
+// hash 0xB2F1C35E; GRB.exe+61FB90), clouds 8 values +0xE0 (observer +0xD8), water +0x280..+0x28C (observer +0x278).
+constexpr uintptr_t kRenderSettingsGlobal = 0x5991C00;
+constexpr uintptr_t kDisplaySettings = 0x5A30808;
+// volumetric fog: u32 +0x19C via setter GRB.exe+51A340 (observer +0x138, hash 0x210DD8EB; more fog values +0x150 / +0x160..)
+// screen-space shadows: byte +0x1A6 (observer +0x138, hash 0xB7FE1E0E; apply GRB.exe+61FBD0). Supersampling: display float +0xB0.
+// SUPERSAMPLING (2026-11-25, live: 1.5 from GRB.ini held until the settings menu re-applied its 100%): once at each
+// stereo start (after menus, loading), never per frame: the display-settings float +0xB0 back to the dashboard value
+// when the game has less.
+void EnforceSupersampling(float value);
+void ApplyGameEffects(bool antiAliasing, bool reflections, bool lensFlare, bool globalIllumination, bool volumetricFog,
+                      bool screenSpaceShadows);
+// A bone's world position (rig axes, metres) and rotation through the engine's own function. Game thread.
+bool BoneWorldTransform(uintptr_t pose, int bone, double pos[3], float rot[4]);
+int PoseBoneCount(uintptr_t pose);
+
+// ---- Menus (2026-11-24): the state-flow manager's back-menu states ----
+// Each state object: vtable, +0x08 = the manager, +0x50 = active (the shared Enter sets it, Exit clears it).
+// StateFlowBackMenu (vtable GRB.exe+481E2F8) at manager +0x1C68, StateFlowMercenaryBackMenu (GRB.exe+481BDE0) at
+// +0x6B70, StateFlowPhotoMode (GRB.exe+481F948) at +0x2450 (manager setup GRB.exe+20FAC10). There's no global for the
+// manager, so a background scan of the game's memory finds the back-menu state by its vtable once (and again after a
+// world reload). The same background thread runs the skeleton search.
+void StartMenuWatch();
+bool BackMenuOpen(); // either back menu is active (false until the manager is found)
+
+// MENU PAGES (2026-11-24, for the shop): every state that shows a full-screen UI flow pushes a page on the manager's
+// page holder [manager + 0x208] (vtable GRB.exe+4821D48, made by the manager's slot 24 GRB.exe+21646E0): slot +0x10
+// = Push(id, data) (GRB.exe+2167E90 -> GRB.exe+211B2F0), slot +0x18 = Pop(id) (GRB.exe+2167F20). One page at a time,
+// at holder +0x08; its id at page +0x1C (page ctor GRB.exe+21001C0). Ids from the 103 push / pop sites
+// (tools/ghidra/PagePushSites.java): 0x0F back menu, 0x13 bivouac, 0x17 / 0x18 NPC dialog, 0x32 photo mode, 0x01 main
+// menu, 0x4C game over, ...; the in-game states push none. Some UI code outside the states pushes pages with a
+// computed id (GRB.exe+EECDF0, +F967F0, +1045120, +14357D0, +2595A40, +2596090) -- the shop's page is expected there.
+// The manager itself: [GRB.exe+5B54A38] = manager + 0x30 (set by its constructor GRB.exe+20FAC10).
+constexpr uintptr_t kStateManagerGlobal = 0x5B54A38;
+int MenuPageId();                  // the page on screen: 0 = none (gameplay), -1 = the manager isn't known yet
+const char* MenuPageName(int id);  // for the log
+
+} // namespace bpvr::game

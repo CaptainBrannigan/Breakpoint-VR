@@ -1,0 +1,10 @@
+# Build output (src/dll/build.ps1, src/tests/build_tests.ps1)
+src/dll/build/
+src/tests/build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+
+# Kept outside this repository (in C:\Dev\VR Mod\Breakpoint): the Ghidra project and backups, the Scylla-unpacked
+# GRB.exe, and the analysis output the Ghidra / shader scripts write (analysis\).

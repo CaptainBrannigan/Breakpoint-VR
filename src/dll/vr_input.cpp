@@ -1,0 +1,688 @@
+// Ported from the MOHW mod's openvr_direct/vr_input.cpp (manifest, per-controller default bindings, grip and thumbrest
+// gestures), without its keyboard actions, magazine set, holsters and vehicles.
+
+#include "vr_input.h"
+
+#include "log.h"
+#include "settings.h"
+
+#include "../../third_party/openvr/headers/openvr.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace bpvr::vrinput {
+namespace {
+
+constexpr int kLeft = 0, kRight = 1;
+constexpr const char* kManifestFile = "bpvr_actions.json";
+
+enum class Layout
+{
+    Touch,        // A / B / X / Y and sticks
+    MixedReality, // sticks, no face buttons: the trackpads' north / south
+    ViveWand,     // no sticks: the trackpads move and turn, and carry the buttons
+    SteamFrame,   // a whole gamepad
+};
+enum class GripInput
+{
+    Pull,   // analog, "trigger" mode "pull"
+    Force,  // Index squeeze force
+    Button, // a button grip
+};
+struct ControllerProfile
+{
+    const char* type;
+    const char* fileName;
+    const char* name;
+    Layout layout;
+    bool indexPaths; // thumbstick for joystick, the left hand's a / b for x / y
+    GripInput grip;
+    const char* palmPose;
+    const char* restInput; // touch-only input for the double-tap bumpers
+};
+const ControllerProfile kProfiles[] = {
+    {"oculus_touch", "bpvr_bindings_oculus_touch.json", "Touch", Layout::Touch, false, GripInput::Pull, "grip", "thumbrest"},
+    {"knuckles", "bpvr_bindings_knuckles.json", "Index", Layout::Touch, true, GripInput::Force, "grip", "trackpad"},
+    {"pico_controller", "bpvr_bindings_pico.json", "Pico", Layout::Touch, false, GripInput::Pull, "handgrip", nullptr},
+    {"vive_focus3_controller", "bpvr_bindings_vive_focus3.json", "Vive Focus 3", Layout::Touch, false, GripInput::Pull,
+     "handgrip", nullptr},
+    {"hpmotioncontroller", "bpvr_bindings_hp_reverb.json", "HP Reverb G2", Layout::Touch, false, GripInput::Button, nullptr,
+     nullptr},
+    {"vive_cosmos_controller", "bpvr_bindings_vive_cosmos.json", "Vive Cosmos", Layout::Touch, false, GripInput::Button,
+     nullptr, nullptr},
+    {"holographic_controller", "bpvr_bindings_wmr.json", "Windows Mixed Reality", Layout::MixedReality, false,
+     GripInput::Button, nullptr, nullptr},
+    {"vive_controller", "bpvr_bindings_vive.json", "Vive wand", Layout::ViveWand, false, GripInput::Button, "grip", nullptr},
+    {"frame_controller", "bpvr_bindings_steam_frame.json", "Steam Frame", Layout::SteamFrame, true, GripInput::Pull,
+     "handgrip", nullptr},
+};
+
+struct LayoutBinding
+{
+    const char* pad;
+    const char* path;
+    const char* mode;
+    const char* input;
+};
+const LayoutBinding kMixedRealityBindings[] = {
+    {"A", "/user/hand/right/input/trackpad", "dpad", "south"},
+    {"B", "/user/hand/right/input/trackpad", "dpad", "north"},
+    {"X", "/user/hand/left/input/trackpad", "dpad", "south"},
+    {"Y", "/user/hand/left/input/trackpad", "dpad", "north"},
+    {"DpadLeft", "/user/hand/left/input/trackpad", "dpad", "west"},
+    {"DpadRight", "/user/hand/left/input/trackpad", "dpad", "east"},
+    {"DpadDown", "/user/hand/right/input/trackpad", "dpad", "west"},
+    {"DpadUp", "/user/hand/right/input/trackpad", "dpad", "east"},
+    {"LeftStick", "/user/hand/left/input/joystick", "joystick", "click"},
+    {"RightStick", "/user/hand/right/input/joystick", "joystick", "click"},
+    {"Start", "/user/hand/left/input/application_menu", "button", "click"},
+    {"Back", "/user/hand/right/input/application_menu", "button", "click"},
+};
+const LayoutBinding kViveWandBindings[] = {
+    {"A", "/user/hand/right/input/trackpad", "dpad", "south"},
+    {"B", "/user/hand/right/input/trackpad", "dpad", "north"},
+    {"RightStick", "/user/hand/right/input/trackpad", "dpad", "east"},
+    {"DpadRight", "/user/hand/right/input/trackpad", "dpad", "west"},
+    {"X", "/user/hand/left/input/trackpad", "dpad", "south"},
+    {"Y", "/user/hand/left/input/trackpad", "dpad", "north"},
+    {"LeftStick", "/user/hand/left/input/trackpad", "dpad", "west"},
+    {"DpadLeft", "/user/hand/left/input/trackpad", "dpad", "east"},
+    {"Start", "/user/hand/left/input/application_menu", "button", "click"},
+    {"DpadUp", "/user/hand/left/input/application_menu", "button", "double"},
+    {"Back", "/user/hand/right/input/application_menu", "button", "click"},
+    {"DpadDown", "/user/hand/right/input/application_menu", "button", "double"},
+};
+const LayoutBinding kSteamFrameBindings[] = {
+    {"A", "/user/hand/right/input/a", "button", "click"},
+    {"B", "/user/hand/right/input/b", "button", "click"},
+    {"X", "/user/hand/right/input/x", "button", "click"},
+    {"Y", "/user/hand/right/input/y", "button", "click"},
+    {"DpadUp", "/user/hand/left/input/dpad_up", "button", "click"},
+    {"DpadDown", "/user/hand/left/input/dpad_down", "button", "click"},
+    {"DpadLeft", "/user/hand/left/input/dpad_left", "button", "click"},
+    {"DpadRight", "/user/hand/left/input/dpad_right", "button", "click"},
+    {"LB", "/user/hand/left/input/bumper", "button", "click"},
+    {"RB", "/user/hand/right/input/bumper", "button", "click"},
+    {"LeftStick", "/user/hand/left/input/thumbstick", "joystick", "click"},
+    {"RightStick", "/user/hand/right/input/thumbstick", "joystick", "click"},
+    {"Start", "/user/hand/right/input/menu", "button", "click"},
+    {"Back", "/user/hand/left/input/view", "button", "click"},
+};
+
+struct PadAction
+{
+    const char* name;
+    const char* label;
+    unsigned short mask;
+    const char* defaultPath;
+    const char* defaultMode;
+    const char* defaultInput;
+};
+const PadAction kPadActions[] = {
+    {"A", "A", 0x1000, "/user/hand/right/input/a", "button", "click"},
+    {"B", "B", 0x2000, "/user/hand/right/input/b", "button", "click"},
+    {"X", "X", 0x4000, "/user/hand/left/input/x", "button", "click"},
+    {"Y", "Y", 0x8000, "/user/hand/left/input/y", "button", "click"},
+    {"LeftStick", "Left stick click", 0x0040, "/user/hand/left/input/joystick", "joystick", "click"},
+    {"RightStick", "Right stick click", 0x0080, "/user/hand/right/input/joystick", "joystick", "click"},
+    {"DpadUp", "D-pad up", 0x0001, "/user/hand/left/input/y", "button", "double"},
+    {"DpadDown", "D-pad down", 0x0002, "/user/hand/right/input/a", "button", "double"},
+    {"DpadLeft", "D-pad left", 0x0004, "/user/hand/left/input/x", "button", "double"},
+    {"DpadRight", "D-pad right", 0x0008, "/user/hand/right/input/b", "button", "double"},
+    // Start: both thumbrests held together (Update), not a long Y: the game treats a held Start as text chat, and a
+    // held Y is its own hold interaction. The action stays, unbound, for other controllers.
+    {"Start", "Start / menu", 0x0010, nullptr, nullptr, nullptr},
+    {"Back", "Back / view", 0x0020, nullptr, nullptr, nullptr},
+    // The bumpers also come from the thumbrest (and grip) double taps; these actions let them be bound to a button.
+    {"LB", "Left bumper", 0x0100, nullptr, nullptr, nullptr},
+    {"RB", "Right bumper", 0x0200, nullptr, nullptr, nullptr},
+};
+constexpr int kPadActionCount = static_cast<int>(sizeof(kPadActions) / sizeof(kPadActions[0]));
+
+std::string PadActionName(const PadAction& a) { return std::string("/actions/main/in/Pad") + a.name; }
+
+std::string BuildManifest()
+{
+    std::string s = "{\n  \"default_bindings\": [\n";
+    bool first = true;
+    for (const ControllerProfile& c : kProfiles)
+    {
+        s += std::string(first ? "" : ",\n") + "    { \"controller_type\": \"" + c.type + "\", \"binding_url\": \"" + c.fileName + "\" }";
+        first = false;
+    }
+    s += R"(
+  ],
+  "actions": [
+    { "name": "/actions/main/in/RightHandAim", "type": "pose" },
+    { "name": "/actions/main/in/LeftHandAim", "type": "pose" },
+    { "name": "/actions/main/in/RightHandPalm", "type": "pose" },
+    { "name": "/actions/main/in/LeftHandPalm", "type": "pose" },
+    { "name": "/actions/main/in/FireRight", "type": "boolean" },
+    { "name": "/actions/main/in/FireLeft", "type": "boolean" },
+    { "name": "/actions/main/in/GripRight", "type": "vector1" },
+    { "name": "/actions/main/in/GripLeft", "type": "vector1" },
+    { "name": "/actions/main/in/GripButtonRight", "type": "boolean" },
+    { "name": "/actions/main/in/GripButtonLeft", "type": "boolean" },
+    { "name": "/actions/main/in/ThumbTapRight", "type": "boolean" },
+    { "name": "/actions/main/in/ThumbTapLeft", "type": "boolean" },
+    { "name": "/actions/main/in/Recenter", "type": "boolean" },
+    { "name": "/actions/main/in/Move", "type": "vector2" },
+    { "name": "/actions/main/in/Turn", "type": "vector2" })";
+    for (const PadAction& a : kPadActions)
+        s += ",\n    { \"name\": \"" + PadActionName(a) + "\", \"type\": \"boolean\" }";
+    s += R"(
+  ],
+  "action_sets": [
+    { "name": "/actions/main", "usage": "single" }
+  ],
+  "localization": [
+    {
+      "language_tag": "en_US",
+      "/actions/main": "Gameplay",
+      "/actions/main/in/RightHandAim": "Right hand aim",
+      "/actions/main/in/LeftHandAim": "Left hand aim",
+      "/actions/main/in/RightHandPalm": "Right hand palm - bind to Grip",
+      "/actions/main/in/LeftHandPalm": "Left hand palm - bind to Grip",
+      "/actions/main/in/FireRight": "Trigger - right hand - RT when it holds the weapon, else LT",
+      "/actions/main/in/FireLeft": "Trigger - left hand - RT when it holds the weapon, else LT",
+      "/actions/main/in/GripRight": "Grip - right hand, pull",
+      "/actions/main/in/GripLeft": "Grip - left hand, pull",
+      "/actions/main/in/GripButtonRight": "Grip button - right hand: for controllers without an analog grip",
+      "/actions/main/in/GripButtonLeft": "Grip button - left hand: for controllers without an analog grip",
+      "/actions/main/in/ThumbTapRight": "Thumb rest touch - right hand: double tap = RB",
+      "/actions/main/in/ThumbTapLeft": "Thumb rest touch - left hand: double tap = LB",
+      "/actions/main/in/Recenter": "Recenter view",
+      "/actions/main/in/Move": "Move - left stick",
+      "/actions/main/in/Turn": "Turn - right stick")";
+    for (const PadAction& a : kPadActions)
+        s += ",\n      \"" + PadActionName(a) + "\": \"Gamepad: " + a.label + "\"";
+    s += R"(
+    }
+  ]
+}
+)";
+    return s;
+}
+
+struct DefaultBinding
+{
+    std::string path, mode, input, output;
+};
+
+// A button with a double press only reports its click after the double-press window, as a pulse; binding the click's
+// action to "long" as well keeps a held press held (MOHW, live 2026-09-29).
+constexpr const char* kHoldLongPressDelay = "0.3";
+
+std::string IndexPath(std::string path)
+{
+    const auto swap = [&path](const char* from, const char* to) {
+        const size_t at = path.rfind(from);
+        if (at != std::string::npos && at + strlen(from) == path.size())
+            path = path.substr(0, at) + to;
+    };
+    swap("/input/x", "/input/a");
+    swap("/input/y", "/input/b");
+    swap("/input/joystick", "/input/thumbstick");
+    return path;
+}
+
+std::string BuildBindings(const ControllerProfile& c)
+{
+    const bool index = c.indexPaths;
+    const auto path = [index](const char* touchPath) { return index ? IndexPath(touchPath) : std::string(touchPath); };
+    const bool gripButton = c.grip == GripInput::Button;
+    const std::string gripMode = c.grip == GripInput::Force ? "force_sensor" : gripButton ? "button" : "trigger";
+    const std::string gripInput = c.grip == GripInput::Force ? "force" : gripButton ? "click" : "pull";
+    const std::string gripAction = gripButton ? "/actions/main/in/GripButton" : "/actions/main/in/Grip";
+    std::vector<DefaultBinding> bindings = {
+        {"/user/hand/right/input/trigger", "trigger", "click", "/actions/main/in/FireRight"},
+        {"/user/hand/left/input/trigger", "trigger", "click", "/actions/main/in/FireLeft"},
+        {"/user/hand/right/input/grip", gripMode, gripInput, gripAction + "Right"},
+        {"/user/hand/left/input/grip", gripMode, gripInput, gripAction + "Left"},
+    };
+    if (c.layout == Layout::ViveWand)
+    {
+        bindings.push_back({"/user/hand/left/input/trackpad", "trackpad", "position", "/actions/main/in/Move"});
+        bindings.push_back({"/user/hand/right/input/trackpad", "trackpad", "position", "/actions/main/in/Turn"});
+    }
+    else
+    {
+        bindings.push_back({path("/user/hand/left/input/joystick"), "joystick", "position", "/actions/main/in/Move"});
+        bindings.push_back({path("/user/hand/right/input/joystick"), "joystick", "position", "/actions/main/in/Turn"});
+    }
+    if (c.restInput)
+    {
+        bindings.push_back({std::string("/user/hand/right/input/") + c.restInput, "button", "touch", "/actions/main/in/ThumbTapRight"});
+        bindings.push_back({std::string("/user/hand/left/input/") + c.restInput, "button", "touch", "/actions/main/in/ThumbTapLeft"});
+    }
+    const auto addLayout = [&bindings](const LayoutBinding* table, size_t count) {
+        for (size_t i = 0; i < count; ++i)
+            bindings.push_back({table[i].path, table[i].mode, table[i].input, std::string("/actions/main/in/Pad") + table[i].pad});
+    };
+    if (c.layout == Layout::MixedReality)
+        addLayout(kMixedRealityBindings, sizeof(kMixedRealityBindings) / sizeof(kMixedRealityBindings[0]));
+    else if (c.layout == Layout::ViveWand)
+        addLayout(kViveWandBindings, sizeof(kViveWandBindings) / sizeof(kViveWandBindings[0]));
+    else if (c.layout == Layout::SteamFrame)
+        addLayout(kSteamFrameBindings, sizeof(kSteamFrameBindings) / sizeof(kSteamFrameBindings[0]));
+    else
+        for (const PadAction& a : kPadActions)
+            if (a.defaultPath)
+                bindings.push_back({path(a.defaultPath), a.defaultMode, a.defaultInput, PadActionName(a)});
+
+    std::string sources;
+    std::vector<bool> done(bindings.size(), false);
+    for (size_t i = 0; i < bindings.size(); ++i)
+    {
+        if (done[i])
+            continue;
+        std::string inputs, clickOutput;
+        bool hasDouble = false, hasLong = false;
+        for (size_t j = i; j < bindings.size(); ++j)
+            if (!done[j] && bindings[j].path == bindings[i].path && bindings[j].mode == bindings[i].mode)
+            {
+                done[j] = true;
+                if (!inputs.empty())
+                    inputs += ", ";
+                inputs += "\"" + bindings[j].input + "\": { \"output\": \"" + bindings[j].output + "\" }";
+                if (bindings[j].input == "click")
+                    clickOutput = bindings[j].output;
+                hasDouble = hasDouble || bindings[j].input == "double";
+                hasLong = hasLong || bindings[j].input == "long";
+            }
+        std::string parameters;
+        if (bindings[i].mode == "button" && hasDouble && !hasLong && !clickOutput.empty())
+        {
+            inputs += ", \"long\": { \"output\": \"" + clickOutput + "\" }";
+            parameters = std::string(",\n          \"parameters\": { \"long_press_delay\": \"") + kHoldLongPressDelay + "\" }";
+        }
+        if (bindings[i].mode == "dpad")
+            parameters = ",\n          \"parameters\": { \"sub_mode\": \"click\" }";
+        if (!sources.empty())
+            sources += ",\n";
+        sources += "        {\n          \"path\": \"" + bindings[i].path + "\",\n          \"mode\": \"" + bindings[i].mode +
+                   "\",\n          \"inputs\": { " + inputs + " }" + parameters + "\n        }";
+    }
+
+    std::string s = std::string("{\n  \"controller_type\": \"") + c.type + R"(",
+  "name": "Breakpoint VR defaults",
+  "description": "Default Breakpoint VR bindings for )" + c.name + R"( controllers",
+  "bindings": {
+    "/actions/main": {
+      "poses": [
+        { "output": "/actions/main/in/RightHandAim", "path": "/user/hand/right/pose/tip" },
+        { "output": "/actions/main/in/LeftHandAim", "path": "/user/hand/left/pose/tip" })";
+    if (c.palmPose)
+        s += std::string(",\n        { \"output\": \"/actions/main/in/RightHandPalm\", \"path\": \"/user/hand/right/pose/") + c.palmPose +
+             "\" },\n        { \"output\": \"/actions/main/in/LeftHandPalm\", \"path\": \"/user/hand/left/pose/" + c.palmPose + "\" }";
+    s += R"(
+      ],
+      "sources": [
+)";
+    s += sources;
+    s += R"(
+      ]
+    }
+  }
+}
+)";
+    return s;
+}
+
+bool WriteTextFile(const std::string& path, const std::string& text)
+{
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f)
+        return false;
+    bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    fclose(f);
+    return ok;
+}
+
+vr::IVRInput* g_input = nullptr;
+vr::IVRSystem* g_system = nullptr;
+vr::VRActionSetHandle_t g_mainSet = 0;
+vr::VRActionHandle_t g_fire[2] = {}, g_grip[2] = {}, g_gripButton[2] = {}, g_thumbTap[2] = {};
+vr::VRActionHandle_t g_recenter = 0, g_move = 0, g_turn = 0;
+vr::VRActionHandle_t g_pad[kPadActionCount] = {};
+
+std::atomic<bool> g_havePad{false};
+std::atomic<unsigned> g_buttons{0}, g_lt{0}, g_rt{0};
+std::atomic<float> g_moveX{0}, g_moveY{0}, g_turnX{0}, g_turnY{0};
+std::atomic<bool> g_recenterRequested{false};
+
+// Grips: analog pull with hysteresis; a short press followed within 300 ms by another = that hand's bumper, only on
+// controllers with neither a thumbrest bumper nor real bumpers.
+constexpr float kGripOn = 0.30f, kGripOff = 0.10f, kGripOnForce = 0.50f, kGripOffForce = 0.30f;
+constexpr unsigned long long kGripDoubleTapMs = 300, kGripTapMaxMs = 300;
+struct GripGesture
+{
+    bool down = false, bumper = false;
+    unsigned long long pressedAt = 0, lastTapRelease = 0;
+};
+GripGesture g_gripGesture[2];
+bool g_isIndex[2] = {}, g_hasThumbrest[2] = {}, g_hasRealBumper[2] = {};
+
+bool UpdateGrip(int hand, float pull, bool* bumper)
+{
+    GripGesture& g = g_gripGesture[hand];
+    unsigned long long now = GetTickCount64();
+    float on = g_isIndex[hand] ? kGripOnForce : kGripOn, off = g_isIndex[hand] ? kGripOffForce : kGripOff;
+    bool down = g.down ? pull > off : pull >= on;
+    bool taps = settings::kGripDoubleTapBumpers && !g_hasRealBumper[hand] && !(g_hasThumbrest[hand] && settings::kThumbrestBumpers);
+    if (down && !g.down)
+    {
+        g.pressedAt = now;
+        g.bumper = taps && g.lastTapRelease != 0 && now - g.lastTapRelease <= kGripDoubleTapMs;
+        g.lastTapRelease = 0;
+        if (g.bumper)
+            BPVR_LOG("grip double tap (%s) -> %s", hand == kLeft ? "left" : "right", hand == kLeft ? "LB" : "RB");
+    }
+    else if (!down && g.down)
+    {
+        g.lastTapRelease = (!g.bumper && now - g.pressedAt <= kGripTapMaxMs) ? now : 0;
+        g.bumper = false;
+    }
+    g.down = down;
+    *bumper = g.bumper;
+    return down;
+}
+
+// Thumbrest double tap (MOHW / AvP timing): a tap = a touch under 300 ms after 40 ms off the rest; the second touch
+// within 450 ms of the first holds the bumper while it lasts. LB also outlasts the touch while the left stick is in use
+// (lean = LB + stick under the same thumb), for 600 ms and then while the stick is off centre.
+constexpr unsigned long long kTapMaxMs = 300, kTapGapMs = 40, kDoubleTapMs = 450, kStickReachMs = 600;
+constexpr float kStickInUse = 0.15f;
+struct ThumbTap
+{
+    bool touched = false, bumper = false, heldByTouch = false;
+    unsigned long long touchSince = 0, releasedAt = 0, tapAt = 0, reachUntil = 0;
+};
+ThumbTap g_thumb[2];
+
+bool UpdateThumbTap(int hand, bool touched, float stick)
+{
+    ThumbTap& t = g_thumb[hand];
+    unsigned long long now = GetTickCount64();
+    if (touched && !t.touched)
+    {
+        bool afterGap = t.releasedAt == 0 || now - t.releasedAt >= kTapGapMs;
+        if (t.tapAt != 0 && afterGap && now - t.tapAt <= kDoubleTapMs)
+        {
+            t.bumper = t.heldByTouch = true;
+            t.tapAt = 0;
+            t.touchSince = 0;
+            BPVR_LOG("thumbrest double tap (%s) -> %s", hand == kLeft ? "left" : "right", hand == kLeft ? "LB" : "RB");
+        }
+        else
+            t.touchSince = afterGap ? now : 0;
+    }
+    else if (!touched && t.touched)
+    {
+        t.releasedAt = now;
+        if (t.touchSince != 0 && now - t.touchSince <= kTapMaxMs && !t.bumper)
+            t.tapAt = t.touchSince;
+        t.touchSince = 0;
+        if (t.heldByTouch)
+        {
+            t.heldByTouch = false;
+            t.reachUntil = hand == kLeft ? now + kStickReachMs : now;
+        }
+    }
+    if (t.tapAt != 0 && now - t.tapAt > kDoubleTapMs)
+        t.tapAt = 0;
+    t.touched = touched;
+    if (t.bumper && !t.heldByTouch && now >= t.reachUntil && !(hand == kLeft && stick > kStickInUse))
+        t.bumper = false;
+    return t.bumper;
+}
+
+void RefreshControllerTypes()
+{
+    static unsigned long long next = 0;
+    static std::string known[2];
+    unsigned long long now = GetTickCount64();
+    if (now < next || !g_system)
+        return;
+    next = now + 2000;
+    for (int h = 0; h < 2; ++h)
+    {
+        vr::TrackedDeviceIndex_t index = g_system->GetTrackedDeviceIndexForControllerRole(
+            h == kLeft ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+        if (index == vr::k_unTrackedDeviceIndexInvalid)
+            continue;
+        char type[64] = "";
+        g_system->GetStringTrackedDeviceProperty(index, vr::Prop_ControllerType_String, type, sizeof(type));
+        if (known[h] == type)
+            continue;
+        known[h] = type;
+        g_isIndex[h] = known[h] == "knuckles";
+        g_hasThumbrest[h] = known[h] == "oculus_touch";
+        g_hasRealBumper[h] = known[h] == "frame_controller";
+        bool haveBinding = false;
+        for (const ControllerProfile& c : kProfiles)
+            haveBinding = haveBinding || known[h] == c.type;
+        BPVR_LOG("%s controller: %s%s", h == kLeft ? "left" : "right", type, haveBinding ? "" : " (no default binding: bind it in SteamVR)");
+    }
+}
+
+bool Digital(vr::VRActionHandle_t action)
+{
+    if (!action)
+        return false;
+    vr::InputDigitalActionData_t d{};
+    return g_input->GetDigitalActionData(action, &d, sizeof(d), vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None &&
+           d.bActive && d.bState;
+}
+
+bool Analog(vr::VRActionHandle_t action, vr::InputAnalogActionData_t* d)
+{
+    *d = vr::InputAnalogActionData_t{};
+    return action && g_input->GetAnalogActionData(action, d, sizeof(*d), vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None &&
+           d->bActive;
+}
+
+} // namespace
+
+bool Init(vr::IVRInput* input, vr::IVRSystem* system)
+{
+    g_input = input;
+    g_system = system;
+    if (!input)
+        return false;
+    std::string manifest = ModuleFolder() + kManifestFile;
+    bool wrote = WriteTextFile(manifest, BuildManifest());
+    for (const ControllerProfile& c : kProfiles)
+        wrote = WriteTextFile(ModuleFolder() + c.fileName, BuildBindings(c)) && wrote;
+    if (!wrote)
+    {
+        BPVR_LOG("could not write the action manifest / bindings to %s", ModuleFolder().c_str());
+        return false;
+    }
+    // IPCError: vrserver was busy but usually took the manifest (MOHW, live): retry, then carry on.
+    vr::EVRInputError err = vr::VRInputError_None;
+    for (int attempt = 1; attempt <= 5; ++attempt)
+    {
+        err = input->SetActionManifestPath(manifest.c_str());
+        BPVR_LOG("SetActionManifestPath(%s) = %d (attempt %d)", manifest.c_str(), err, attempt);
+        if (err != vr::VRInputError_IPCError)
+            break;
+        Sleep(750);
+    }
+    if (err != vr::VRInputError_None && err != vr::VRInputError_IPCError)
+        return false;
+
+    auto handle = [input](const char* name, vr::VRActionHandle_t* out) {
+        vr::EVRInputError e = input->GetActionHandle(name, out);
+        if (e != vr::VRInputError_None)
+        {
+            BPVR_LOG("action %s: error %d", name, e);
+            *out = 0;
+        }
+    };
+    input->GetActionSetHandle("/actions/main", &g_mainSet);
+    handle("/actions/main/in/FireLeft", &g_fire[kLeft]);
+    handle("/actions/main/in/FireRight", &g_fire[kRight]);
+    handle("/actions/main/in/GripLeft", &g_grip[kLeft]);
+    handle("/actions/main/in/GripRight", &g_grip[kRight]);
+    handle("/actions/main/in/GripButtonLeft", &g_gripButton[kLeft]);
+    handle("/actions/main/in/GripButtonRight", &g_gripButton[kRight]);
+    handle("/actions/main/in/ThumbTapLeft", &g_thumbTap[kLeft]);
+    handle("/actions/main/in/ThumbTapRight", &g_thumbTap[kRight]);
+    handle("/actions/main/in/Recenter", &g_recenter);
+    handle("/actions/main/in/Move", &g_move);
+    handle("/actions/main/in/Turn", &g_turn);
+    for (int i = 0; i < kPadActionCount; ++i)
+        handle(PadActionName(kPadActions[i]).c_str(), &g_pad[i]);
+    BPVR_LOG("SteamVR Input ready (action set %llu)", static_cast<unsigned long long>(g_mainSet));
+    return g_mainSet != 0;
+}
+
+void Update()
+{
+    if (!g_input || !g_mainSet)
+        return;
+    vr::VRActiveActionSet_t set{};
+    set.ulActionSet = g_mainSet;
+    vr::EVRInputError err = g_input->UpdateActionState(&set, sizeof(set), 1);
+    static int lastErr = 0;
+    if (err != lastErr)
+    {
+        BPVR_LOG("UpdateActionState = %d", err);
+        lastErr = err;
+    }
+    if (err != vr::VRInputError_None)
+        return;
+    RefreshControllerTypes();
+
+    vr::InputAnalogActionData_t move{}, turn{};
+    float mx = 0, my = 0, tx = 0, ty = 0;
+    if (Analog(g_move, &move))
+    {
+        mx = move.x;
+        my = move.y;
+    }
+    if (Analog(g_turn, &turn))
+    {
+        tx = turn.x;
+        ty = turn.y;
+    }
+
+    const unsigned long long now = GetTickCount64();
+    // Every press is held at least 100 ms: the game samples the pad slower than SteamVR's shortest pulses.
+    constexpr unsigned long long kMinHoldMs = 100;
+    static unsigned long long heldUntil[kPadActionCount] = {};
+    unsigned buttons = 0;
+    for (int i = 0; i < kPadActionCount; ++i)
+    {
+        bool down = Digital(g_pad[i]);
+        if (down && now >= heldUntil[i])
+            heldUntil[i] = now + kMinHoldMs;
+        if (down || now < heldUntil[i])
+            buttons |= kPadActions[i].mask;
+    }
+    const float stick[2] = {std::sqrt(mx * mx + my * my), std::sqrt(tx * tx + ty * ty)};
+    constexpr unsigned short kBumper[2] = {0x0100, 0x0200};
+    static unsigned long long bumperUntil[2] = {};
+    bool trigger[2] = {};
+    bool restTouched[2] = {};
+    for (int h = 0; h < 2; ++h)
+    {
+        vr::InputAnalogActionData_t pull{};
+        float p = Digital(g_gripButton[h]) ? 1.0f : Analog(g_grip[h], &pull) ? pull.x : 0.0f;
+        bool gripBumper = false;
+        UpdateGrip(h, p, &gripBumper);
+        bool touched = settings::kThumbrestBumpers && Digital(g_thumbTap[h]);
+        restTouched[h] = Digital(g_thumbTap[h]);
+        bool bumper = UpdateThumbTap(h, touched, stick[h]) || gripBumper;
+        if (bumper && now >= bumperUntil[h])
+            bumperUntil[h] = now + kMinHoldMs;
+        if (bumper || now < bumperUntil[h])
+            buttons |= kBumper[h];
+        trigger[h] = Digital(g_fire[h]);
+    }
+    // START = both thumbrests held together for kBothRestsMs: one short tap (a held Start opens the game's text chat).
+    {
+        constexpr unsigned long long kStartTapMs = 150;
+        const unsigned long long kBothRestsMs = static_cast<unsigned long long>(settings::kBothRestsSeconds * 1000.0f);
+        static unsigned long long bothSince = 0, startUntil = 0;
+        static bool fired = false;
+        if (settings::kBothRestsStart && restTouched[kLeft] && restTouched[kRight])
+        {
+            if (bothSince == 0)
+                bothSince = now;
+            if (!fired && now - bothSince >= kBothRestsMs)
+            {
+                fired = true;
+                startUntil = now + kStartTapMs;
+                BPVR_LOG("both thumbrests held -> Start");
+            }
+        }
+        else
+        {
+            bothSince = 0;
+            fired = false;
+        }
+        if (now < startUntil)
+            buttons |= 0x0010;
+    }
+    const int weapon = settings::kLeftHanded ? kLeft : kRight;
+    g_rt.store(trigger[weapon] ? 255u : 0u, std::memory_order_relaxed);
+    g_lt.store(trigger[1 - weapon] ? 255u : 0u, std::memory_order_relaxed);
+    g_buttons.store(buttons, std::memory_order_relaxed);
+    g_moveX.store(mx, std::memory_order_relaxed);
+    g_moveY.store(my, std::memory_order_relaxed);
+    g_turnX.store(tx, std::memory_order_relaxed);
+    g_turnY.store(ty, std::memory_order_relaxed);
+    g_havePad.store(true, std::memory_order_release);
+
+    static unsigned lastButtons = 0;
+    if (buttons != lastButtons)
+    {
+        BPVR_LOG("pad buttons 0x%04X", buttons);
+        lastButtons = buttons;
+    }
+    vr::InputDigitalActionData_t rc{};
+    if (g_recenter && g_input->GetDigitalActionData(g_recenter, &rc, sizeof(rc), vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None &&
+        rc.bActive && rc.bChanged && rc.bState)
+        g_recenterRequested.store(true);
+}
+
+void Shutdown()
+{
+    g_havePad.store(false);
+    g_buttons.store(0);
+    g_lt.store(0);
+    g_rt.store(0);
+    g_input = nullptr;
+    g_system = nullptr;
+    g_mainSet = 0;
+}
+
+bool GetPad(PadState* out)
+{
+    if (!g_havePad.load(std::memory_order_acquire))
+        return false;
+    out->buttons = static_cast<unsigned short>(g_buttons.load(std::memory_order_relaxed));
+    out->leftTrigger = static_cast<unsigned char>(g_lt.load(std::memory_order_relaxed));
+    out->rightTrigger = static_cast<unsigned char>(g_rt.load(std::memory_order_relaxed));
+    out->moveX = g_moveX.load(std::memory_order_relaxed);
+    out->moveY = g_moveY.load(std::memory_order_relaxed);
+    out->turnX = g_turnX.load(std::memory_order_relaxed);
+    out->turnY = g_turnY.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool ConsumeRecenter()
+{
+    return g_recenterRequested.exchange(false);
+}
+
+} // namespace bpvr::vrinput

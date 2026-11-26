@@ -1,0 +1,236 @@
+# Breakpoint VR DLL (first build, 2026-11-24)
+
+A `dxgi.dll` proxy for `GRB.exe` (DX11). Nothing in it patches game code: the only hooks are on system DLLs (Present in
+`dxgi.dll`, the game's own `xinput1_3.dll`). Game data is only written, and one static object's vtable pointer is
+swapped. Imports are only `d3d11.dll`, `USER32.dll` and `KERNEL32.dll`; `openvr_api.dll` is loaded at run time.
+
+```powershell
+& "C:\Dev\VR Mod\Breakpoint\Files\src\dll\build.ps1"     # -> src\dll\build\dxgi.dll
+& "C:\Dev\VR Mod\Breakpoint\Files\src\dll\install.ps1"   # copies dxgi.dll + openvr_api.dll into the game folder
+& "C:\Dev\VR Mod\Breakpoint\Files\src\dll\install.ps1" -Uninstall
+```
+
+The log is `bpvr.log` in the game folder. The SteamVR action manifest and the default bindings (`bpvr_*.json`) are
+written there too, at connect.
+
+## Settings: the SteamVR dashboard tab "Breakpoint VR"
+- Every setting lives in `settings.h` / `settings.cpp`. Changes apply at once and are saved to `bpvr_settings.ini`
+  in the game folder.
+- **Left column, technical:**
+  - engine stereo on/off, render scale, off-centre projection (0 off, 1 up/down only, 2 full). Modes 1 and 2 need the
+    game's ambient occlusion off: its AO assumes a centred view. Mode 2 also occlusion-culls the right eye's outer
+    edge. Then alternating-eye rendering (one eye per frame, the other view skipped; pairs share one head pose and
+    go to SteamVR together), widen the game camera (a test, off: it didn't change the terrain band), TAA history
+    per eye (taa.cpp: the game's one TAA object gets a separate history, previous camera and ping-pong for each
+    eye), submit with pose, pose lag;
+  - stereo start/stop delays, the loading threshold;
+  - diagnostics: the second view's first-time setup, the second view as primary, "Find player skeleton".
+- **Centre column, body and IK:** first person, head bone (−1 = auto), eye offsets, positional head, Recenter,
+  left-handed.
+- **Right column, weapons and in-game:** the thumbrest, grip and both-thumbrest Start gestures, stick deflection.
+- Any adjustable setting goes in that table. There are no ini-only settings.
+- **Crash log:** `bpvr_crash.log` (vectored exception handler) records any fault's module + offset, registers and
+  `GRB.exe` stack.
+- **Other outputs:** stereo steps down to the flat screen while any other engine output renders, such as the Loadout
+  tab's 3D character preview (the pause-menu crash).
+
+## Changes after the first test (2026-11-24)
+- **SteamVR connects at the first Present.** Menus and loading show on a 3 m screen 2.5 m in front of you, with
+  black behind it, so the VR controllers work in the menus. Stereo still starts only with the player camera.
+- **Exact per-eye frustum.** Set through the projection builder's own fields:
+  - vFOV `+0x44`;
+  - aspect scale `+0x38`;
+  - off-centre `+0x48`/`+0x4C`;
+  - minimum aspect `+0xACC` cleared.
+
+  Each half is submitted whole. The first build lost to `+0xACC`: the engine widened the vertical FOV to 144°, which
+  caused the low resolution, the fishbowl look and the missing depth.
+- **XInput.** Pad 0 is reported connected from the start. `XInputGetStateEx` (ordinal 100) is hooked too, in
+  `xinput1_3`, `xinput1_4` and `xinput9_1_0`. The log counts which one the game reads.
+
+## Changes after the third test (2026-11-24)
+- **Skeleton search, second version.** The player's poses are global: their bones are world positions and their
+  origin is 0. The first search compared origins, so it found nothing.
+  - It now scores every pose-shaped object near the player's components by where its bones are. The player's body
+    has at least 3/4 of its bones in a cylinder around the player, at least 1 m tall, and at least 30 bones.
+  - It runs on the background thread. The old one ran on the game thread and froze it for about 0.4 s each time,
+    which the loading detection read as a loading screen.
+  - **Head point (auto):** the bones near the body's axis, in its top 0.45 m. It takes the highest bone that has many
+    neighbours within 0.10 m (skull and face, not an antenna or a weapon tip). The head point is the centroid of the
+    bones within 0.12 m of that bone. "Head bone" ≥ 0 uses that one bone instead.
+  - A one-frame jump of more than 0.3 m is held off for up to 3 frames. A missing skeleton keeps the last offset for
+    0.5 s.
+  - Offline check: `src\tests\build_skeleton_test.ps1`.
+- **Menu pages.** Any full-screen UI flow puts a page on the state-flow manager's page holder. The shop, bivouac and
+  NPC dialogs now get the same flat transition as the back menu. The log names each page id. Dashboard: "Flat while
+  a menu page is up".
+- **The state-flow manager comes from its global** `GRB.exe+5B54A38` (manager + 0x30). The memory scan is only a
+  fallback now.
+
+## Changes after the fourth test (2026-11-24)
+- **The eyes follow the animated head.** The pose the search found was a local one: each bone is relative to its
+  parent, so only root-level helper bones came out at the right place. The search now finds that pose's animation
+  instance. Every frame the DLL asks the engine for the instance's global pose (GetGlobalPose `GRB.exe+AE2EB0`) and
+  takes the head cluster there.
+  - The log tells whether the global pose's bones read as world positions or need the entity's transform.
+  - Every 5 s it logs the head's height above the player's position, so crouch and prone show up.
+- **Conversations stay in stereo** (page 0x17). The vendor's shop page (0x18) still goes flat.
+- **The headset screen ignores the frame's alpha.** 3D content composited into menus, and the world behind a
+  conversation, has alpha 0 in the back buffer. SteamVR showed those areas as holes onto the black background.
+
+## Changes after the fifth test (2026-11-25)
+- **The skeleton is found structurally, not by proximity.** The proximity scan had latched onto data that only looked
+  like a pose, which put the eyes at a hand. The new chain:
+  - the player entity's components, up to two pointers deep;
+  - an animation owner, whose `+0x228` is the pose pool of one skeleton;
+  - that owner's animation instance;
+  - GetGlobalPose every frame.
+
+  Only the player's own skeletons qualify. Among them, the body test separates the body from the weapon or a prop.
+- **Head choice, third version.**
+  - The body's axis is the player's position itself, so the arms and the weapon (further out) can't win.
+  - It takes the highest bone within 0.25 m of that axis that has a neighbour within 0.12 m.
+  - The head point is the centroid of the bones around it.
+- **The proximity memory scans are gone.** If nothing is reachable from the components, the eyes stay on the game
+  camera and the log says so.
+
+## After the sixth test (2026-11-25)
+- **TAA works in stereo.** The right eye renders 2 px shorter, so the renderer's size-keyed pool can't hand each eye
+  the other eye's history. Without that, the near character showed a translucent sideways copy. This is on by
+  default: "Keep the eyes' TAA apart" (left column, Rendering). The headset crop allows for the 2 rows.
+  "Temporal injection" AA looks worse.
+- **Skeleton search.** The structural owner search found nothing live, so:
+  - the owner check is looser, and the log shows near misses;
+  - a fallback starts from the local pose sitting exactly at the player and accepts its animation instance only if
+    the instance points back at that pose, carries the same bone count and already has a global pose.
+
+## Eleventh build (2026-11-25)
+- **"Game supersampling"** (Rendering, 1.00–2.00, applies after a restart): the game's own supersampling beyond its
+  50–100% slider. It's written into `GRB.ini` at DLL load, before the game reads it. Back to 1.00 undoes the
+  override. The log shows the value the game ended up with.
+- **"Volumetric fog"** and **"Screen-space shadows"** fully off (Game effects). Live, screen-space shadows came out
+  wrong in the right eye (dark patches).
+- **GI flicker** happens with no motion at all, in the bivouac. So it's the two eyes feeding one GI state, not the
+  view; the hold-and-refresh stays.
+- The log counts frames in which the engine skips an eye's view (the right-eye blackouts).
+
+## Tenth build (2026-11-25)
+- **Global illumination held, with refreshes.** GI off cured the flicker, but off only stops GI updating, and a menu
+  resets it (the world went dark). So while GI is off in the dashboard:
+  - it keeps the game's value whenever the view is flat;
+  - it runs for 1.5 s each time stereo starts;
+  - it runs for 1.5 s again after the player moves 25 m.
+- **Render scale is latched at game start.** Live changes broke the engine's sizes (wrong eye offset, slow), so a
+  dashboard change now applies at the next launch.
+- **TAA test.**
+  - Every 10 s the log says whether the left view's previous-frame pose, as found at our callback, is the eye we
+    wrote last frame or this frame's game camera.
+  - "TAA: DLL keeps previous frame" writes our own record of last frame's matrices in.
+
+## Ninth build (2026-11-25)
+- **Sharpening is the game menu's own again.** The eighth build forced it off along with AA, and the menu kept
+  flipping back to off.
+- **"Global illumination" on/off added** (hidden setting; off writes 0).
+- The log lists the quality presets of global illumination, clouds and water, to read their scales off.
+- **Lens flare was already off in the game,** so it isn't the flicker.
+
+## Eighth build (2026-11-25): game effects
+- **Left column, "Game effects", plain on/off.** On = the game's own setting; off = forced off every frame, with the
+  game's value put back when the toggle goes back on.
+  - **Anti-aliasing:** off forces the AA flag, Temporal Injection, sharpening and the TAA jitter of both eyes off.
+  - **Sharpening:** the game's sharpening pass. GRB.ini had `UseSharpening=1`; it draws bright edge halos and makes
+    fine detail crawl.
+  - **Screen-space reflections:** off clears SSR's enable byte, which none of the menu's qualities do.
+  - **Lens flare:** not in the menu; off by default. In VR its source can sit in the cropped margin outside your
+    view.
+- **"TAA camera jitter"** (Rendering): 0 = the game's, 1 = off in the right eye, 2 = off in both. Live, TAA left its
+  jitter in both eyes (the shake); without jitter TAA still blends frames.
+- The log line "game effects as the game has them" reads the values back once, to check the offsets against
+  GRB.ini.
+
+## Seventh build (2026-11-25)
+- **The skeleton was not found in the sixth test.** The near misses were the engine's static empty-container
+  placeholder, and the 5 cm fallback missed a moving player. So that run's IK test had nothing to raise, and first
+  person was off.
+- **Fallback, widened.** It takes local poses within 0.5 m, with 30–600 bones and the root bone at the pose's origin.
+  It logs every pointer to them, with what an animation instance would hold around each.
+- **Path discovery.** Each pointer location is matched against every object the player's components reach, up to two
+  pointers deep. The log line `PATH: local pose … = [[component N (vtable) +X] +Y]` gives the real chain to hard-code.
+- **Shake test.** Dashboard: "Right eye TAA jitter": 0 = game, 1 = same as left, 2 = off. Both views' primary flag,
+  TAA jitter flags and scene flags are logged every 10 s.
+
+## TAA and IK tests (2026-11-25)
+- **TAA.** Each eye's previous-frame matrices, jitter and feature-resource table turned out to be its own. The
+  remaining suspect is a texture pool swapping the two same-sized eyes' history textures.
+  - The log reports, every 5 s, how many feature slots both eyes share and how many swapped between frames.
+  - Dashboard (left column, Diagnostics): "TAA test: right eye 2 px shorter", applied at stereo start.
+- **IK groundwork.** Dashboard (centre column, IK tests): "Raise the skeleton 0.3 m".
+  - 1 raises every bone of the global pose; 2 raises the local pose's root.
+  - The question it answers: does the rendered body, and the gun, follow a pose the DLL writes?
+  - The log also says how often the global pose actually changes from one frame to the next.
+
+The "What it does" list below is from the first build: its steps 3–5 are superseded by these changes.
+
+## What it does
+1. **Startup.** It hooks XInput and Present, then checks the first bytes of each engine function it calls against the
+   analysed build. If they don't match, VR stays off.
+2. **Gate.** "Player camera active" means all of these:
+   - camera mode 3 at `[GRB.exe+5A65B68]+0x5C`;
+   - a local player at `[[GRB.exe+5B5F4E8]+0x298]`;
+   - the main view on the main output.
+
+   The gate has to hold for 1 s before VR starts, and fail for 1.5 s before it stops.
+3. **Until then, nothing VR runs.** The game is on the desktop, and SteamVR shows its own home or theatre, or Desktop
+   view.
+4. **When the gate opens:**
+   - SteamVR is connected, as a scene app. This happens only while `vrserver.exe` is running, so it never launches
+     SteamVR itself.
+   - The controllers become the virtual pad.
+   - Stereo starts.
+5. **When it closes** (menus, photo mode, loading), the view goes back to one full screen and SteamVR is disconnected.
+
+## Controls (SteamVR actions → virtual XInput pad 1, as in the MOHW mod)
+- **Triggers:** right trigger = RT, left trigger = LT (`kLeftHanded` swaps them).
+- **Face buttons:** A/B/X/Y map 1:1.
+- **Stick clicks:** LS / RS.
+- **Sticks:** left = move, right = turn.
+- **D-pad:** double press X = left, Y = up, B = right, A = down.
+- **Start:** long press Y.
+- **LB / RB:** thumbrest double tap, left = LB and right = RB. LB also stays held while the left stick is in use, for
+  lean.
+- **Grip double tap** = LB / RB, but only on controllers without a thumbrest.
+- **Back, LB and RB** are also actions with no default binding: they can be bound in SteamVR's binding UI.
+
+The default bindings cover Touch, Index, Pico, Vive Focus 3, Reverb G2, Cosmos, WMR, Vive wands and Steam Frame.
+
+## Stereo
+- **Frame callback.** A shadow vtable on the static object `GRB.exe+597FB20` (slot `+0x10`) runs every frame sync. It
+  runs after the engine has written the camera into the main view, and before the frame is handed to the renderer.
+- **Two views.** The engine's own factory creates a second view, which is added to the main output. The two views sit
+  side by side (viewport mode 4) and share the camera entity.
+- **Eye pose.** Each eye gets:
+  - the game camera's position and yaw;
+  - the headset's rotation and position, relative to the recentre point;
+  - the eye offset from SteamVR.
+- **FOV.** The vertical FOV is wide enough for both eyes' tangents. The SteamVR worker then crops each eye's exact
+  tangents out of its half with texture bounds, so the projection is right without stretching.
+- **Submission.**
+  - Present copies the back buffer into one of three shared keyed-mutex slots, without ever waiting.
+  - The worker thread has its own D3D11 device. It calls WaitGetPoses, updates the input, and submits the newest slot
+    to both eyes, each with its bounds and the head pose the frame was rendered with.
+- **Fallback.** If the frame callback never fires, the views are driven from Present instead. That's not frame-synced,
+  so expect jitter.
+
+## Known limits of this first build
+- **First person is untested live.** The eyes go to the player's head once the background search finds the skeleton
+  (see the third-test changes). Until then, and whenever it isn't found, they stay on the game's third-person camera.
+- **Head look is render-only.** The game's aim, crosshair logic and objectives still follow the game camera. Turning by
+  input, 1:1 with the headset, comes later.
+- **The right eye is slightly desaturated** (it isn't a "primary" view), and a light flare may come and go. Both are
+  open, from the CE tests.
+- **The hands layer in `src\vr` isn't wired in yet.** There are no holsters or weapon grip; the grips only make the
+  double-tap bumpers.
+- **Settings are constants in `settings.h`**, grouped by their future dashboard column:
+  - left: technical;
+  - centre: body and IK;
+  - right: weapons and in-game.

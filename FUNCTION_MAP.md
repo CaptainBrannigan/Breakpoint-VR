@@ -1,0 +1,798 @@
+# Ghost Recon Breakpoint — function and address map
+
+Static analysis of the Scylla dump `Scylla\GRB_dump.exe` in Ghidra project `Ghidra\Breakpoint.gpr`.
+Every entry gives the **module offset** (`GRB.exe+X`, what Cheat Engine shows) and the **dump address**
+(what Ghidra shows). Dump image base is `0x7ff6174c0000`, so dump address = `0x7ff6174c0000 + X`.
+
+Live image base observed 2026-11-05: `0x7FF798780000` (ASLR; stays the same until reboot).
+Live address = live base + X.
+
+Status words: **confirmed** = read in decompiled code; **inferred** = deduced from behaviour or layout, not
+verified live. Nothing here has been verified with a debugger yet.
+
+---
+
+## Binary layout
+
+| Section | Role |
+|---|---|
+| `.rsrc` (`+0x1000`..`+0x4525FFF`) | Real code (names are scrambled by the protector) |
+| `.xcode` | Read-only data: vtables, strings, constants |
+| `.arch` | Read/write data: globals (live values captured in the dump) |
+| `.idata` (389 MB, RWX) | Protector bulk |
+| `.TGT1`, `.pdata` | Unwind tables (the `DATA` refs at `0x7ff637xxxxxx`) |
+
+Protection: Denuvo / VMProtect. **No inline hooks on game code.** Prefer per-object shadow vtables,
+heap/global data writes, and system-DLL hooks (dxgi). **Attaching Cheat Engine's debugger
+("Find out what writes") force-closes the game** — use read-only scans and vtable identification instead.
+
+---
+
+## Engine conventions (Anvil)
+
+- Z-up, Y-forward. World positions are **doubles**; most other math is float4.
+- Class names are stripped (TypeInfo name field points to an empty string).
+- TypeInfo: `+0x30` size, `+0x48` parent, `+0x50` type id, `+0x54/+0x56` IsA range, `+0x58` factory (in-place ctor).
+- Component vtable: slot 5 (`+0x28`) GetClassInfo; slots 7/8 (`+0x38/+0x40`) QueryInterface(hash) → `this+offset`.
+- Module objects: vtable slot 2 (`+0x10`) IsA(hash).
+- Handles: `entity = (*(int*)(h+0xc) < 0) ? *h : 0`. Null handle sentinel: `GRB.exe+5968418` (`0x7ff61ce28418`).
+- Delegate (std::function-like, 0x28 bytes): `{ object, method, adjust, manager (GRB.exe+C1B460), invoker }`.
+  Invoker `GRB.exe+C3A1B0` (`FUN_7ff6180fa1b0`) calls `method(object + adjust, a, b)`.
+  A ref-counted delegate handle is `{ delegate*, int refcount }` (0x10 bytes).
+
+---
+
+## HUD access  ← use this to read/drive the HUD
+
+### HUD camera-info object (static global)
+
+`GRB.exe+55BAD88` (`0x7ff61ca7ad88`), vtable `GRB.exe+4649C50`. Static address, no pointer chain.
+
+| Field | Address | Meaning |
+|---|---|---|
+| `+0x08` | `GRB.exe+55BAD90` | Map/compass scale = `+0x14 / ([+0x30]+0x40 × +0x0C)` (published as HUD id `0x20`) |
+| `+0x0C` | `GRB.exe+55BAD94` | Zoom/view angle (90.0), eased toward `+0x20` at rate `+0x24`; also copied to `[GRB.exe+5B5D628]+0x54` |
+| `+0x10` | `GRB.exe+55BAD98` | **Compass heading**, radians −π…π (published as HUD id `0x21`) |
+| `+0x14` | | 122.0 (scale numerator) |
+| `+0x20` / `+0x24` | | Target zoom (90.0) / ease rate (300.0) |
+| `+0x30` | | Pointer used for the scale |
+
+- Updated every frame by **`GRB.exe+2598E80`** (`FUN_7ff619a58e80`), called from `GRB.exe+2B8C540`. It
+  takes the forward row of the camera snapshot (`GRB.exe+5B5D8C0`), converts it to a heading with
+  `GRB.exe+1C9190` (`FUN_7ff617689190`, direction → heading), and publishes it to the HUD data store.
+  Read-only copy: writing the heading only moves the compass.
+- HUD consumers reach this object through the pointer at **`GRB.exe+5B660F8`**: `GRB.exe+343E410`,
+  `GRB.exe+343E570`, `GRB.exe+345AD90`, `GRB.exe+345FC50` (compass / map markers; they add `+0x10` and
+  divide by `+0x0C`). `GRB.exe+25AA810` passes the object to further HUD calls.
+
+### HUD / game data store (blackboard)
+
+- Manager global **`GRB.exe+5B5D628`** (`0x7ff61d01d628`). `+0x78` = state (`9` skips the HUD camera update),
+  `+0x54` = zoom copy. **Data store = `[[GRB.exe+5B5D628]+0x88]`** (lock-protected; `GRB.exe+3939C0`
+  also returns it).
+- Typed setters, all `(store, id, value*)`: `GRB.exe+20F74D0` (float), `GRB.exe+20F7350` (bool),
+  `GRB.exe+20F7B50` (int), `GRB.exe+20F71D0`, `GRB.exe+2995910`.
+- Known ids: `0x20` map scale, `0x21` compass heading, `0x90` tactical-map mode, `0x91` map axis value
+  (action `0x194`), `0x92`, `0xc5`, `0xdc`, `0xdd`.
+- Entries look like 8 bytes per id: the camera entity sits at table offset `0x138` (= id `0x27`).
+  **Inferred**, not verified.
+- **Store values are typed, named variable objects** (seen live in the `0x7FF4E…` mapped region). Float variable:
+  vtable `GRB.exe+48E8FA8` (base `GRB.exe+48E8D88`, ctor `GRB.exe+2B9A8D0`), 0x20 bytes: `+0x08` int id,
+  `+0x10` name string, `+0x18` float value. Set = slot 3 `GRB.exe+2BEEF70`, Get = slot 10 `GRB.exe+2BA1620`,
+  Clone = slot 0 `GRB.exe+2B9AFE0`. The compass-heading variable was found this way (a heap scan for floats
+  that change exactly with the compass); holding its value does not steer the camera — it is a copy.
+
+---
+
+## Camera
+
+### Camera copies (static globals, read-only)
+
+| What | Address | Writer |
+|---|---|---|
+| **Gameplay camera snapshot**, 64 bytes: position (float4) `+5B5D8A0`, right `+5B5D8B0`, forward `+5B5D8C0`, up `+5B5D8D0` | `GRB.exe+5B5D8A0` | `GRB.exe+25F28B0` (`FUN_7ff619ab28b0`) copies the camera entity's world matrix every frame. Getter `GRB.exe+256CEC0` |
+| Render camera copy: right `+5A4FA80`, up `+5A4FA90`, −forward `+5A4FAA0` | `GRB.exe+5A4FA80` | `GRB.exe+6E2F50` (render code) |
+| Integer world X/Y (streaming grid) | `GRB.exe+5A4F2F0` | — |
+| Camera X − 128 / X + 128 (streaming window) | `GRB.exe+59925D0` / `GRB.exe+59925D8` | — |
+| More camera X position copies | `GRB.exe+59A2760`, `GRB.exe+5B5D8E0` | — |
+| **Player look copy**: forward float4 `GRB.exe+5B5FB00`, position float4 `GRB.exe+5B5FC40` (also copied to `GRB.exe+59A2768`), `GRB.exe+5B5F778` = aim slot `+0x140` result | `GRB.exe+5B5FB00` | `GRB.exe+28A1250` (`FUN_7ff619d61250`) copies from the local player's aim interface: slot `+0x48` (interface `+0x210`) and slot `+0x10` (interface `+0x2d0`). Forward matches the camera forward exactly |
+| Copy object with no direct code refs: forward `GRB.exe+5A304E0`; right vector × 0.773 at `+5A304F0` / `+5A30500` | `GRB.exe+5A304E0` | reached through a pointer only |
+
+**Camera entity pointer path** (the snapshot writer's own path; likely the camera entity):
+base `GRB.exe+5B5D628`, offsets applied in order `0x88, 0x0, 0x138, 0x0, 0x8, 0x0` → entity pointer.
+Entity `+0x20` = position (3 doubles), `+0x40` = rotation rows.
+
+### Camera manager and camera API
+
+| Function / global | Offset | Notes |
+|---|---|---|
+| Camera manager global | `GRB.exe+5A65B68` | Object vtable `GRB.exe+4691B58`, ctor `GRB.exe+1094940` (sets the global), dtor `GRB.exe+1099030`. Matrix rows at `+0x1c0`..`+0x20f`; the row at `+0x1f0` holds the live camera forward (seen in a Cheat Engine copy search). `+0x5c` current mode, `+0x60` target mode. **Live: gameplay = mode 3, Photo Mode = mode 8** (the earlier static guess "1 = gameplay, 2 = Photo Mode" was wrong). Mode 3 final camera pose: `+0x180` quaternion (4 floats), `+0x190` position (4 doubles), `+0x1B0` vertical FOV (times `[+0x70]+0x48` when `[+0x70]+0x52`), near `+0x210`, far `+0x214`. Mode 2 applies camera manager `+0x90` (+ offset `+0xB0`) to every window view; blend `+0x110` |
+| GetCameraDirection | `GRB.exe+10C5700` | Switches on mode |
+| GetCameraPosition | `GRB.exe+10C3A60` | |
+| GetActiveCamera | `GRB.exe+10C27F0` | Returns a **render view**. Mode 1 (gameplay): **`[[GRB.exe+5A61578]+0x68]`** (via `GRB.exe+2219C0`); mode 2 (Photo Mode): camera manager `+0xE8`; modes 3–5: `+0x178` (the main output's first view); otherwise the default view at `GRB.exe+5A65B78`. Camera manager `+0x68` = main output. Component lookup by type: `GRB.exe+118FDE0` (entity vfunc `+0x178`, components array at entity `+0x90`, count `+0x9A`). No live instance of the base camera component vtable `GRB.exe+4690490` exists, so the gameplay camera uses a subclass |
+| On-screen test | `GRB.exe+10CD2F0` | |
+| Gameplay camera system global | `GRB.exe+5A61578` | Direction `GRB.exe+10709A0`, position `GRB.exe+1070320` |
+| Camera component TypeInfo | `GRB.exe+52FC160` | Component `+0xd0` position (4 doubles), `+0xf0` quaternion (4 floats). Only engine code references it |
+| **Camera component class** | vtable `GRB.exe+4690490` | ctor `GRB.exe+10487E0`, dtor `GRB.exe+1053660`, GetClassInfo (slot 5) `GRB.exe+106E5C0`. 90 slots. Find live instances by scanning for the vtable value |
+| Camera view record (copy) | heap, owner vtable `GRB.exe+4B3CCF8` at −0x1EA0 | Position float3 twice, forward, orientation quaternion (bit-identical to the aim quaternion), then horizontal FOV 1.31612 rad (75.4°) and 0.79118. Owner is in a third-party library (consumer). Another copy pair belongs to engine component `GRB.exe+46A1368` (ctor `GRB.exe+115A4C0`) |
+| `Ai::UpdateCamera` | `GRB.exe+10F94C0` | Called on the camera manager |
+| Frame graph builder | `GRB.exe+13F0C00` | Task delegate at node `+0x1c8` |
+| Camera pose setter | `GRB.exe+107EBF0` | Plus rotation setters `GRB.exe+107A030`, `GRB.exe+107B7A0` |
+| Bone-driven camera behaviour | `GRB.exe+1087E80` → `GRB.exe+10889B0` | Called from an animation node (`GRB.exe+7EDA20`). **Not** the orbit camera |
+| Camera feature flags | `GRB.exe+10E3C80` / `GRB.exe+10E8620` | Clear/set bits at `[GRB.exe+5A65BC0]+0x910` |
+| **Per-frame camera → view apply** | `GRB.exe+10F4560` | Takes the view from GetActiveCamera, skips it if `[[view+0xA30]+0x30]+0x1B2` is set, then mode 3: SetPose from camera manager `+0x180`/`+0x190`, copies the same pose to view `+0x130`..`+0x17F`, writes vFOV `+0x44`, near/far through `GRB.exe+61E660` / `GRB.exe+4D6960`. Mode 8 (Photo Mode) goes to `GRB.exe+10CAC30`; mode 1 to `GRB.exe+1086590` |
+| **Frame sync** | `GRB.exe+13F53B0` (from `GRB.exe+13BE3F0` / `GRB.exe+13BE6C0`) | Flips the double-buffer index `GRB.exe+5A6821E`, runs the deferred deletes, calls `[GRB.exe+5A68220]` vfuncs `+0x08`/`+0x10`, many subsystem updates, then **the camera → view apply**, then two static objects' virtual calls (below), and finally `GRB.exe+61A0C0(output manager)` |
+| **Per-frame callback candidates (after the view pose is set)** | static objects `GRB.exe+597FB20` (ctor `GRB.exe+73A160`, vtable `GRB.exe+45EF528`) and `GRB.exe+5A50120` (vtable `GRB.exe+45EF570`) | Live: both slot `+0x10` → `GRB.exe+82460` = `xor al,al; ret` (a shared "return false" stub), so slots `+0x18`/`+0x20` never run. Replace the object's vptr, never the stub itself. Their vptr lives in RW `.arch` data. Slot `+0x10` is called every frame from the frame sync, after the camera → view apply and before `GRB.exe+61A0C0`; slots `+0x18`/`+0x20` follow only when both `+0x10` calls return true. A shadow vtable here = Denuvo-safe game-thread callback for the eye offset. Constructed lazily on the first frame |
+
+### Photo Mode
+
+| Item | Offset |
+|---|---|
+| **State-flow manager (menus)** | setup `GRB.exe+20FAC10` | Holds every StateFlow state inline. Each state: vtable, `+0x08` = manager, **`+0x50` = active** (shared Enter `GRB.exe+212D880` sets it, Exit `GRB.exe+21358E0` clears it). **StateFlowBackMenu** (vtable `GRB.exe+481E2F8`) at manager `+0x1C68`, StateFlowMercenaryBackMenu (`GRB.exe+481BDE0`) at `+0x6B70`, StateFlowPhotoMode (`GRB.exe+481F948`) at `+0x2450`. No global found for the manager: the DLL finds it by scanning for the back-menu vtable. Some back-menu tabs crash with the second view in place (`GRB.exe+2597C2`, a render-feature pass, `GRB.exe+5F5180` → `+55D920` → `+6E8360`, reading an empty per-feature resource through the scene renderer `+0x41E8`); the first-time scene-renderer setup didn't prevent it. **Global (2026-11-24): `[GRB.exe+5B54A38]` = manager + 0x30** (written by the constructor at `GRB.exe+20FACB4`, cleared by `GRB.exe+21022F0`; 375 readers), so no scan is needed. **State query** `GRB.exe+1F1C930(id)`: `[[global+8]] + id*8` → entry → `[entry]+8` = active byte. **Menu pages:** `[manager+0x208]` is a page holder (vtable `GRB.exe+4821D48`, made in manager slot 24 `GRB.exe+21646E0`; slot `+0x10` Push(id, data) → `GRB.exe+211B2F0`, slot `+0x18` Pop(id)); one page at a time at holder `+0x08`, id at page `+0x1C` (ctor `GRB.exe+21001C0`). Page ids by state (from all 103 push/pop sites, `tools/ghidra/PagePushSites.java` → `analysis/page_push_sites.txt`): 0x0F BackMenu / MercenaryBackMenu, 0x13 InBivouac, 0x17 Dialog (its sub-machine `GRB.exe+21B9A60` swaps it for 0x18), 0x32 PhotoMode, 0x01 MainMenu, 0x4C GameOver, 0xF0 PVPBackMenu, 0x09/0x0A/0x0B join session, 0x24-0x3C PvP flows; InGame / MercenaryInGame push none. UI code outside the states pushes computed ids: `GRB.exe+EECDF0`, `+F967F0`, `+1045120`, `+14357D0`, `+2595A40`, `+2596090` (shop candidate) |
+| Live result (2026-11-05) | Camera manager mode 8. Same output and same single view as gameplay, `+0xE8` stays 0, so GetActiveCamera falls back to the default view = the main view. Photo Mode moves the main view's camera; it does not add or swap views |
+| StateFlowPhotoMode vtable | `GRB.exe+481F948` |
+| Enter / Exit / Update | `GRB.exe+2132A70` / `GRB.exe+2136940` / `GRB.exe+21B1F70` |
+| Free-cam input (actions `0x1f8`–`0x1fb`) | `GRB.exe+2187010` |
+| Camera SetTransform (quat at cam `+0x10`) / Move / Rotate | `GRB.exe+10F20B0` / `GRB.exe+10F6BE0` / `GRB.exe+10E31D0` |
+| Controller global / settings | `GRB.exe+5B5DDF8` / `GRB.exe+5B5DE28` |
+
+---
+
+## Present and rendering
+
+| Item | Offset | Notes |
+|---|---|---|
+| Swap chain wrapper ctor | `GRB.exe+75E920` | wrapper `+0x8` IDXGISwapChain, `+0x98` sync interval, `+0xa0` fps cap |
+| Present wrapper | `GRB.exe+7694C0` | |
+| **View container** (earlier mislabeled "render device") vtable / ctor | `GRB.exe+45806B8` / `GRB.exe+2ACE60` | size 0x960, dtor `GRB.exe+2B0700`. **Views array at `+0x18`, count (u16) `+0x22`**; output size floats `+0x10`/`+0x14`. Slot 4 `GRB.exe+2B4A10` and slot 5 `GRB.exe+2B4A50` pass `this` as the view set into the per-view loop (slot 5 sets the size first and runs the per-view end-of-frame `GRB.exe+618680` afterwards). Earlier slot names Present/BeginFrame/EndFrame for slots 1–3 (`GRB.exe+2B5DF0`/`+2B9B20`/`+2B9A60`) are unverified guesses |
+| Per-view render loop | `GRB.exe+71CE30` | `(renderer, container)`: for each view, sets view `+0x7C` = index, skips views with zero size (`+0xCC`/`+0xD0`) or `+0x92` set; calls renderer vfuncs `+0x48`, `+0x28`, then **`+0x30(scene = view+0xA40, …)`** to draw the view, then **renderer `+0x18` after each view**. The renderer is the heap object at `[GRB.exe+5A4FE08]`, so a shadow vtable on it gives a render-thread callback before/after every view |
+| **Render view object** | e.g. the main view `[[GRB.exe+5A61578]+0x68]` | No vtable. Camera pose `+0xE0`..`+0x12F` (position doubles + right/forward/up rows), matrix blocks `+0x4B0`, `+0x5A0`, `+0x790`, previous-frame copies `+0x8B0`..`+0x9EF` (saved by `GRB.exe+618680`), target `+0xA30`, scene `+0xA40`, near/far `+0x30`/`+0x34`, vertical FOV `+0x44`, frame counters `+0xADC`..`+0xAE4` (so ≥ 0xAE8 bytes). Viewport update `GRB.exe+626900` |
+| Output base class | vtable `GRB.exe+45E28B8`, ctor `GRB.exe+5FF5C0`, dtor `GRB.exe+600D10` | Output rect `+0x08`..`+0x14`, views array `+0x18` (Anvil array: ptr, u32 capacity in the low 14 bits at `+0x20`, u16 count `+0x22`), scene object `+0x30` (flag bit 1 of `+0x6C` = owned). The dtor destroys its views |
+| **Split-screen confirmed live (2026-11-05)** | scene mode `[[output+0x30]+0x1B4]` = 4, view `+0x10` = 4, rect width `+0xAC` = 0.5 | The engine drew the scene and the HUD only into the left half (pixel rect became 1920x2160) and left the right half frozen. The values held for 8 s |
+| **Two engine views confirmed live (2026-11-05)** | `tools/ce/second_view_test.lua` | Factory view + AddView + SetCamera(main handle) + UpdateMatrices on the main output, side by side: **both halves fully rendered, each with its own HUD fitted to its half**, and it survived graphics-settings changes. Artifacts: jitter in both halves, shimmering, TAA ghosts around the character (gone with AA off), shadows popping on walls, some flicker; SSR and background fog blur suspected. The right view's pose came from a 10 ms CE timer, not frame-synced, which alone can cause jitter |
+| **View pose parent** | view `+0x28` | The UpdateMatrices helper `GRB.exe+623820` copies the `+0x28` view's `+0xE0` pose block into this view each update. **Confirmed live:** with the second view's `+0x28` = main view and the CE timer stopped, both halves stay in sync and the TAA ghosting is gone. Remaining: a random light flare in/out (suspect shared auto-exposure or lens-flare state between the two views), right half slightly desaturated |
+| Pose rows (live) | view `+0x100` right, `+0x110` forward, `+0x120` up | e.g. right (0.990, 0.141, 0.000), forward (−0.138, 0.972, 0.193), up (0.027, −0.191, 0.981): Z-up, right × forward = up |
+| Main output view array | capacity 4 (live) | Room for a second view without reallocating |
+| Per-view prepare task | `GRB.exe+785620` | Registered by `GRB.exe+78A470` from the view ctor, so every view gets it: calls `GRB.exe+4CB1F0(view+0xA40 scene renderer, 0)` each frame (environment from the camera entity). The main output's one-time call passes 1 |
+| Scene renderer per-frame setup | `GRB.exe+4D7070(sceneRenderer, view)` | Scene renderer `+0x41D0` = its view. Copies the view's pose and matrices in, reads the environment from the camera entity, and sets flags at scene renderer `+0x250`: bit 0 = entity/scene condition, **bit 1 = view `+0x90` (primary)**, bit 2 = output slot 24 (`+0x7E8` == 0). Output-scene overrides: near `+0x348`/`+0x34C`, far `+0x349`/`+0x350`, **vFOV `+0x34A`/`+0x354` (writes view `+0x44`)**, then UpdateMatrices |
+| Primary-flag consumer | `GRB.exe+4AD1C0` | Copies scene renderer `+0x250` bit 1; for primary views it clears bit 29 of the per-frame feature dword (`+0x84` of its work struct) and the bit feeds an exposure-style calculation (`+0x1480` × …, output scene `+0x328`/`+0x32C`/`+0x334`). Likely source of the right-half desaturation, since the second view isn't primary |
+| Per-view feature resources | scene renderer `+0x41E8` | 29 features × 13 resource slots (stride 0x478). `GRB.exe+60FFC0(view, mask)` → `GRB.exe+4C3630` frees the resources of every masked feature; the renderer's own helper views use masks such as `0xFF3FFFF7`. Each view therefore owns its feature resources (history buffers etc.) |
+| **Live render settings + hidden switches (2026-11-25)** | `[GRB.exe+5991C00] + 0xFD8` (getter `GRB.exe+5122D0`) | The 7th 0x2A0-byte record after the quality presets (`+0x18 + n*0x2A0`, `GRB.exe+5125A0`). Each named setting object (0x18: vtable, wide name, flag byte; made by `GRB.exe+5FD910`) applies a preset value: slot `+0x28` reads it from a preset record, slot `+0x30` writes the live record and calls its observer `(live+0x138)->vfunc +0x50(hash)`. **Screen-space reflections: enable byte `+0x1AC`** (hash `0xF5756E4C`, quality `+0x158` / `+0x15C` / `+0x18C`; apply `GRB.exe+51BDF0`) — the menu's lowest quality still has it on. **Lens flare: byte `+0x1AD`** (hash `0xDF1CC853`; apply `GRB.exe+61FBB0`), not in the menu. **Display settings** `GRB.exe+5A30808` (+8 = the block the ini loader `GRB.exe+615060` fills): DisplayWidth/Height `+0x8C`, Temporal Injection byte `+0xAC`, SharpenLevel float `+0xB4`, **UseSharpening byte `+0xBF`** (GRB.ini had it on), EnableAntiAliasing byte `+0xC0`. GRB.ini: `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`. **Read back live (2026-11-25) and matching GRB.ini:** AA 0, TI 0, sharpening 1 (level 1.00), SSR 1, **lens flare 0 (already off: not the flicker)**. Forcing SSR's byte off works live. Hidden sub-blocks, each with its own observer: **global illumination** u32 `+0x110` (observer `+0x100`, hash `0xB2F1C35E`, apply `GRB.exe+61FB90`), **clouds** 8 values `+0xE0`..`+0xFC` (observer `+0xD8`, apply `GRB.exe+51B950`), **water** `+0x280`/`+0x284`/`+0x288`/byte `+0x28C` (observer `+0x278`, apply `GRB.exe+51C1B0`). Scene renderer flags `+0x250` differ between the eyes: left (primary) `C1A603E2`, right `37C903B0`. **Volumetric fog:** u32 `+0x19C` through the setter `GRB.exe+51A340(observer +0x138, value)` (rounds, clamps with a minimum, hash `0x210DD8EB`), more fog values `+0x150`, `+0x160`..`+0x168`. **Screen-space shadows:** byte `+0x1A6` (hash `0xB7FE1E0E`, apply `GRB.exe+61FBD0`); live they come out wrong in the right eye. **Supersampling** (GRB.ini, menu "resolution scale" 50-100%): display settings float `+0xB0` (ini loader store `GRB.exe+6157F3` into block `+0xA8`); the loader's other `+0xB0` store (`GRB.exe+61558B`, block-relative) is an earlier Display Settings float, probably FOV. GRB.ini quality values are indices (Anisotropy=4 = 16x). **GI flicker happens with no motion (bivouac)**: two eyes feeding one GI state |
+| Graphics settings | loader `GRB.exe+5FD910`, getter `GRB.exe+610DC0` | Named settings include `AmbientOcclusion`, `ScreenSpaceReflections`, `ScreenSpaceShadows`, `MotionBlur`, `Bloom`, `VolumetricFog`, **`LensFlare`**, `LongRangeShadows`, … The getter also supplies the main output's resolution (`+0x8C`/`+0x90`) |
+| Exposure / flare shaders | `UpdateExposure` compute shader registered in `GRB.exe+7911C0`; `LensFlare_*`, `LightFlare`, `LightFlareWithLUT` in `GRB.exe+79CE70` (shader table indices `0x1E9`/`0x1EA` for the light flares) | Auto exposure exists; the "light flare in / flare out" seen with two views is probably this, or the lens flare |
+| **TAA with two views (2026-11-25, static)** | | Ruled out as the cause of the sideways character copies: (1) previous-frame matrices: the end-of-frame copy `GRB.exe+618680` (from container slot 5 `GRB.exe+2B4A50`) saves each view's OWN pose `+0xE0`→`+0x8B0`, `+0x4B0`→`+0x9A0`, `+0x790`→`+0x900`, `+0x5A0`→`+0x950`; (2) jitter: index from the global frame counter `[[GRB.exe+59B8318]+0xF0]+0x2C` (the output manager), same for both views, added to the projection being built inside UpdateMatrices (`GRB.exe+623F00` → helper `GRB.exe+623820` → `GRB.exe+605280`), not to the view's `+0x48`; (3) feature resources: the scene renderer ctor `GRB.exe+4A6420` allocates its own table at `[sceneRenderer+0x41E8]` (29 features × 13 slots of 0x58, resource pointer at slot `+0x00`, back-pointer at table `+0x8250`; dtor `GRB.exe+4A8600`). **Live (2026-11-25): making the right eye 2 rows shorter FIXED the ghosting**, while the per-view feature tables logged 0 shared / 0 swapped slots: the swap is in the renderer's size-keyed render-target pool. The DLL keeps the right eye 2 px shorter by default (and crops it accordingly). TAA does not remove the grass shimmer; the "Temporal injection" AA option looks worse. **Live (2026-11-25, later):** the left view's previous-frame pose at our callback is last frame's eye in every frame checked (182/182): reprojection data is right. TAA in stereo still leaves its jitter in the whole image (shake; jitter off removes it) and gives no visible AA. Jitter in pixels: `GRB.exe+611D50(view, out)` (same table and flags as `+605280`; the only other caller of the table `GRB.exe+713990`). Per-view shader constants `GRB.exe+6F0450(block, ...)`: block `+0x538` = the view (scene renderer?), jitter px at `+0x1230`, (c, 1/c) at `+0x1240` (c = `[GRB.exe+52668E8]`), size `+0x598` / `+0x59C` and derived UV terms `+0x1250..`; the DLL logs these per eye to check whether the size is the eye's (2880) or the window's (5760) |
+| TAA jitter | view `+0x97` enable, `+0x95` pattern (1–8) | `GRB.exe+605280` adds the sub-pixel jitter to the projection's off-centre terms (`+0x40`/`+0x48`, or `+0x60`/`+0x68`), the same terms a per-eye asymmetric frustum needs. `GRB.exe+3407F20` clears `+0x97` around an UpdateMatrices to get an unjittered matrix |
+| View ctor defaults | `GRB.exe+5FEA50` | mode `+0x10` = 2, handle `+0x18` = null handle `GRB.exe+5968418`, near `+0x30` 0.1, far `+0x34` 1200, `+0x38`/`+0x3C` 1.0, vFOV `+0x44` 0.8, rect 0,0,1,1. Allocates its **own scene renderer** `+0xA40` (0x4630 bytes, ctor `GRB.exe+4A6420`, draw-list sizes 0x6000/0x400/…), `+0xA28` (0x48E0, ctor `GRB.exe+77FB10`) and `+0xA38` (0xC0, ctor `GRB.exe+5C5D90`), so a second view culls and draws on its own |
+| View type info | `GRB.exe+611C10()` returns `[GRB.exe+5151CC8]` | Pass it to the factory `GRB.exe+214140(0, 0, typeInfo)` to create a view |
+| **Per-frame view matrix task** | `GRB.exe+786210` | Runs UpdateMatrices on every gathered view whose `+0xAF8` bit 0 is clear (UpdateMatrices clears that bit; SetCamera sets it). The first view with `+0x90` = 1 is treated as the primary view (camera entity, streaming) |
+| View SetAspect | `GRB.exe+61F720(view, value)` | Writes `+0x3C`, calls UpdateMatrices, sets `+0xAF9` bit 0 |
+| Scene renderer enable (main output only) | `GRB.exe+4CB1F0(sceneRenderer, 1)` | The main output creation calls it on its view's `+0xA40` after AddView; the render-to-texture recipe does not |
+| View object size / ctor / dtor | `0xB00` / `GRB.exe+5FEA50` / `GRB.exe+602510` | Also made through the generic factory `GRB.exe+214140(0, 0, GRB.exe+611C10())` (type info: size `+0x30`, ctor `+0x58`). Owned sub-objects `+0xA28`, `+0xA38`, `+0xA40` (scene renderer). `+0x18` = ref-counted camera-entity handle (`[+0x18]+0x10` = entity), `+0x90` = primary-view flag |
+| View normalized viewport | view `+0xA4` x, `+0xA8` y, `+0xAC` w, `+0xB0` h (floats, 0..1) | **Split-screen support.** Pixel → view lookup `GRB.exe+6121C0(output, px, py)`; output SetRect `GRB.exe+61F750` recomputes each view's pixel size (`+0xCC`/`+0xD0`) from its rect |
+| **View viewport mode** | view `+0x10` (int) | ComputeViewport `GRB.exe+605CC0(rect, outputRect, mode)` rewrites the normalized rect from the mode: 0 = fill the output, 1/3 and 2 = fit to fixed aspect ratios (letterbox), **4 = leave the rect alone (custom)**. Run every frame by the view viewport update `GRB.exe+626900`. The UpdateMatrices helper `GRB.exe+623820` forces view `+0x10` to the output scene's mode `[[output+0x30]+0x1B4]`, then builds the **pixel rect `+0xC4` x, `+0xC8` y, `+0xCC` w, `+0xD0` h** from the normalized rect. Live (2026-11-05): writing the rect alone was undone within a frame. View `+0x28` looks like a pose-source view (its `+0xE0` pose is copied in when set) — unverified |
+| View UpdateMatrices | `GRB.exe+623F00(view)` | Builds the matrices from pose `+0xE0`, near/far `+0x30`/`+0x34`, vFOV `+0x44`, viewport `+0xA4`; lock at `+0xA98`. Call after writing a pose |
+| **Projection builder** | `GRB.exe+60BAE0(view, w, h, ...)` | aspect = pixel w/h x view `+0x38` (x 4:3 in mode 3). **View `+0xACC` = minimum aspect (default 16:9)**: a narrower viewport gets its vertical FOV widened to keep the 16:9 horizontal FOV (the first DLL test rendered 144 degrees for 114 asked). **View `+0x48` / `+0x4C` = off-centre x / y terms** written straight into the matrix: `(r+l)/(r-l)`, `(t+b)/(t-b)` with up-positive tangents, the form the builder uses for its own sub-window frusta (constants -2 and 0.5 confirmed in the dump). Nonzero offsets take the symmetric builder `GRB.exe+609E20` plus the offsets. The DLL uses these for exact per-eye frusta |
+| **Engine window size, per frame** | `GRB.exe+2BAD80` (window output) | Reads the window rectangle through `GRB.exe+76C5F0` (import slot `GRB.exe+4526E58`, returns to `GRB.exe+76C611`) for the HWND at output `+0x7E8`; if it differs from the output size it resizes the swap chain to the display setting (`[GRB.exe+610DC0]+0x8C/+0x90`, via `GRB.exe+7718C0`), then sets the output to the window size with `GRB.exe+61F750`. So the output always follows the window. The DLL reports a scaled rectangle to that one call to render larger than the window |
+| **Bone transforms** | `GRB.exe+A9FF70(pose, bone, float pos[4], float rot[4])` (world), `GRB.exe+A9FC40` (entity space) | Registered with the animation graph as `GetGlobalBoneTransform` (`GRB.exe+AE1640`), `GetEntitySpaceBoneTransform` (`GRB.exe+AE0C10`), `GetLocalBoneTransform` (`GRB.exe+AE29C0`), registry `[GRB.exe+50B6BD8]`, registration `GRB.exe+AF0AD0`. **Pose object:** world origin 3 doubles `+0x00`, rotation quaternion `+0x20`, flags `+0x9C` (bit 26 = bones already global), bones `+0x248` (count u16 `+0x252`), 0x20 bytes each: entity-space position float4 + quaternion. Animation instance → pose: `GRB.exe+AE2020` (instance `+0x08` / `+0x10` = poses). IK slot names table `GRB.exe+50BE710` (`IkConstraints`: Ik_Hips, Ik_Spine0, Ik_Spine2, **Ik_Head = slot 3**, ...). **Flags bit 26 = global pose: `A9FF70` returns the raw bone position (world), no origin added; otherwise origin + rotate(quaternion x,y,z,w at `+0x20`, bone).** Results are floats (world metres). **Live (2026-11-24): every pose in the local player's components had origin 0** (global poses): 1656 bones at `[[comp 57 (vtable GRB.exe+48DAEE0) +0xD28]+0x190]` = `[[comp 59 (GRB.exe+4967E20) +0x958]+0x190]`; 256 bones through comps 22-24 (vtable `GRB.exe+45E2BD0`) `+0xA88..+0xAA0`; another 256 bones through comps 51/52 (`GRB.exe+480E2C8` / `+4941768`) `+0x1C0..`; 25 bones at comp 5 (`GRB.exe+486B238`) `+0xB0`. A 62-bone local pose whose origin moved 0.85-1.47 m from the standing player is most likely the held weapon. The DLL now scores each candidate by its bones' world positions (a body cylinder around the player) on a background thread. **Second run:** no pose in the components 1.6 s after the load; the memory scan found a LOCAL pose (205 bones, origin exactly at the player) whose bones are **parent-relative** (heights -1.07..1.64 m; only root-level helpers such as bone 53 at 1.64 m come out right, so the eyes didn't follow the head). Local → global conversion `GRB.exe+AB9800(local, global, lod)` walks the skeleton at `[local+0x240]` (bone count u16 `+0x62`, 16-byte bone records from `+0x70` holding LOD bits and descendant counts; exact field layout not traced). **Animation instance:** `[inst+0x08]` = local pose, `[inst+0x10]` = global pose (made on demand by `GRB.exe+ACD620`), u16 `[inst+0x510]` = bone count, byte `+0x512` flags, `[inst+0]` = owner (`+0xB8` LOD bits, `+0x10`). **GetGlobalPose `GRB.exe+AE2EB0(inst)`** returns the global pose, converting only when the local pose is dirty (flags bit 27); GetLocalPose `GRB.exe+AE2020` is the reverse. The DLL finds the instance by scanning for pointers to the local pose and calls GetGlobalPose every frame. **Third run:** the origin-proximity memory scan latched onto 1403-entry blocks that weren't poses (bone values ~1e23): eyes at a hand, then off into space. **Structural chain (2026-11-25):** animation owner = `[inst+0]`; **`[owner+0x228]` = pose pool** (`GRB.exe+A81C20(pool, lodMask, alt, makeLocal)` hands out / recycles every pose of one skeleton): pool `+0x08` = skeleton (bone count u16 `+0x62`), `+0x10` = reference pose (alt: `[[pool+8]+0x38]`), `+0x18` = 16-byte entries (u16 flags, bit 15 = alt; u16 mask; pose pointer `+0x08`), count u16 `+0x22`; poses are 0x290 bytes (ctor `GRB.exe+A7D8E0(mem, skeleton, 0)`), initialised from the reference pose by `GRB.exe+A924A0`. GetGlobalPose's creation path `GRB.exe+ACD620` uses `[owner+0x1F0]` (or `[[owner+0x1E8]+0x38]`) as the reference. The DLL now goes player entity → components (≤ 2 pointers) → owner → instance (pointer scan for `[L]` = owner with `[L+8]` a local pose of that skeleton and u16 `[L+0x510]` = its bone count) → GetGlobalPose, and only uses the body test to choose among the player's own skeletons |
+| View SetPose | `GRB.exe+61FBF0(view, pose)` | Copies 0x50 bytes into `+0xE0`..`+0x12F` (position 4 doubles, then 3 float4 rows) |
+| View SetCamera | `GRB.exe+61FE80(view, &handle)` | Stores the entity handle at `+0x18`, takes near/far from the camera entity, sets dirty bit `+0xAF8` |
+| **AddView(output, view)** | `GRB.exe+603FD0` | Sets view `+0xA30` = output, UpdateMatrices, pushes onto output `+0x18` (generic array push `GRB.exe+2097B0`), viewport update `GRB.exe+626900`, re-applies the camera handle; primary views bump output `+0x58` |
+| Output manager | `[GRB.exe+59B8318]` | **CreateOutput** `GRB.exe+60C200(mgr, isWindow, w, h, fmt)` makes a `GRB.exe+45806B8` output through factory vtable `GRB.exe+45819A0`. Window outputs: array at mgr `+0x61` (count u16 `+0x6B`); off-screen outputs: mgr `+0x6D` (count u16 `+0x77`). View gather `GRB.exe+613130` collects the views of **every off-screen output** plus window outputs whose slot 8 (`+0x958`) is set, so an off-screen output with a view renders every frame |
+| **Main output creation** | `GRB.exe+351CC60` | Creates the main output into **`GRB.exe+59B8340`** (size from display settings, overrides `GRB.exe+5A6ACE8`/`+5A6ACEC`), creates the view, sets an identity pose, AddView, then **SetMainOutput** `GRB.exe+10A2190(camman, output)`: camera manager `+0x68` = output, `+0x178` = its view at pixel 0,0, default view `GRB.exe+5A65B78`. Later calls re-apply the camera entity (`GRB.exe+13FCB10`) to the view at pixel 0,0 |
+| Render-to-texture camera recipe | `GRB.exe+513790` (owner update `GRB.exe+521D00`) | CreateOutput(off-screen, w, h) → new scene object (0x8B0, ctor `GRB.exe+5C6690`) attached with `GRB.exe+61EB10(output, scene)` → new view → view `+0xA30` = output → UpdateMatrices → SetCamera(entity) → AddView once the output has no views. A complete engine-native "render another camera" path. Owner class not identified yet |
+| Output unregister (from the dtor) | `GRB.exe+10EC060(camman, output)` | Clears the default / `+0x178` view if they belonged to the output |
+| Renderer global | `GRB.exe+5A4FE08` | |
+| ID3D11Device global | `GRB.exe+597F7E8` | |
+| Deferred-present flag | `GRB.exe+59B8312` | |
+
+Caller of device slot 4 not found yet.
+
+---
+
+## Player and entities
+
+| Item | Offset | Notes |
+|---|---|---|
+| Player manager global | `GRB.exe+5B5F4E8` | vtable `GRB.exe+48A4E30`, ctor `GRB.exe+7CA1A0`. `+0x288` all players, `+0x298` local player handle, `+0x2b8` World (game clock `+0xf38`) |
+| GetLocalPlayer | `GRB.exe+282F9A0` | |
+| IsLocalPlayer(entity) | `GRB.exe+2849600` | Compares with player manager `+0x298` |
+| GetWorldTransform(entity, out) | `GRB.exe+28FD20` | Float 4x4; row `+0x30` = translation |
+| GetComponentByHash | `GRB.exe+118B840` | |
+| GetComponentByType(entity, TypeInfo) | `GRB.exe+118FDE0` | |
+
+Entity layout: `+0x10` parent, `+0x20` position (doubles), `+0x40` rotation rows, `+0x70` lock,
+`+0x90` components (count `+0x9a`), `+0xa8` type descriptor.
+
+### Character component
+
+| Item | Offset | Notes |
+|---|---|---|
+| Base character vtable / ctor | `GRB.exe+49BBC00` / `GRB.exe+326B400` | Character interface at component `+0xb0`, hash `0x34d62165` (vtable `GRB.exe+49BC100`) |
+| Intermediate classes | `GRB.exe+49BCBF0` (ctor `GRB.exe+326B930`) → `GRB.exe+49BDAF8` | `+49BCBF0` holds an entity-forward shot delegate at component `+0x5c0` |
+| **Player character** vtable / ctor | `GRB.exe+49D4668` / `GRB.exe+32CA4C0` | Interface vtable `GRB.exe+49D4B60`; the only class implementing interface slot `+0x3b0` |
+| Character QueryInterface | `GRB.exe+328E9D0` | |
+| Module init | `GRB.exe+327FCF0` | Fetches ~37 modules with `GRB.exe+2955AF0(container, index)` + IsA into component `+0x3c0`..`+0x5f0` |
+
+Modules: `0x5d` → component `+0x4c8` **fire subsystem** (IsA `0xac18d050`); `0xa5` → component `+0x5a0`
+**input consumer / locomotion** (IsA `0x58bb0dfc`, vtables `GRB.exe+49C9ED8` / `GRB.exe+49CA630`);
+`0xa4` → component `+0x4f0` (vtable `GRB.exe+49C97C0`).
+
+---
+
+## Input
+
+| Item | Offset | Notes |
+|---|---|---|
+| Input manager global | `GRB.exe+5A67238` | Mouse input arrives through DirectInput 8 (`dinput8.dll`); a mouse-related value was seen live at `dinput8.dll+44300` (probably an integer counter, unverified) |
+| IsActive(mgr, action) | `GRB.exe+124CA10` | |
+| Value(mgr, action) | `GRB.exe+1244B30` | |
+| **On-foot input handler** | `GRB.exe+353D2E0` | vtable `GRB.exe+4A2AB18`; player interface via handle at handler `+0x30`, QI `0x34d62165` |
+| Input modifier | `GRB.exe+2B5DA60` | Can block fire, force aim, add forced movement |
+| Interface `+0x5c8` | `GRB.exe+32C93C0` | Copies the input struct to component `+0x5a0` module `+0x90`, then calls its `+0xa0` |
+
+Input struct (built by the on-foot handler):
+
+| Offset | Contents |
+|---|---|
+| `+0x00` | Movement vector (action `0x1c`; overridden by auto-run `0x22d`) |
+| `+0x10` | Action `0x1d` vector (look — **inferred**) |
+| `+0x20` | Action `0x22` vector |
+| `+0x54` | Fire analog (action `0x26`) |
+| `+0x58` | Aim/ADS analog (action `0x25`; toggle-aim `0x22c`) |
+| `+0x5c` | Action `0x21` state |
+| `+0x60`..`+0x63` | Buttons `0x31`, `0x27` (fire), `0x28`, `0x29` |
+| `+0x64` | Button `0x1f` |
+
+Other handlers: tactical map / binoculars `GRB.exe+3538F30` (actions `0x193`, `0x194`, `0x254`);
+grenade throw `GRB.exe+34CD890` (action `0x4f`).
+
+---
+
+## Firing — trigger to bullet
+
+| Step | Offset | Notes |
+|---|---|---|
+| Player input entry (interface `+0x3b0`) | `GRB.exe+3333630` | Forwards the fire flag to interface `+0x3a8` |
+| Fire press/release | `GRB.exe+32C9450` | Starts/stops the fire subsystem |
+| Fire subsystem vtable / ctor | `GRB.exe+49CD6A0` / `GRB.exe+32CEEA0` | |
+| Fire subsystem press / release | `GRB.exe+3320030` / `GRB.exe+3320A60` | Trigger-held at `+0xb9`; IsTriggerHeld slot `+0x88` = `GRB.exe+32FDFF0`; character interface `+0x3e8` getter `GRB.exe+32C7F30` |
+| Fire subsystem update (slot `+0x90`) | `GRB.exe+3327000` | Ticks each weapon in `+0xa0` (count `+0xaa`) while held |
+| **Weapon trigger tick** | `GRB.exe+2186EB0` | Ammo/CanFire checks, `weapon+0xf4`++, dispatch, then firing slot `+0x1a0`. Release `GRB.exe+218CB60` |
+| **Shot dispatcher** | `GRB.exe+27E37C0` | Manager global `GRB.exe+5B5F6C8`. Local player → queued, drained by `GRB.exe+27FBB20`; others → immediate |
+| **Shot processor** | `GRB.exe+215B7F0` | Builds shot info, calls the weapon's provider (handle at `weapon+0x238`), then firing slot `+0x1b8`, `weapon+0xf4`-- |
+| Shoot (firing slot `+0x1b8`) | `GRB.exe+3698C80` | → firing state-machine event `GRB.exe+367DFD0` |
+| Shoot action | `GRB.exe+3686230` | Fire-rate + ammo; repeats per pellet (shot info `+0x24`) |
+| Per bullet | `GRB.exe+36859A0` | Calls `GRB.exe+3630EA0` on firing `+0x3d8`, then the emitter |
+| Projectile emitter | `GRB.exe+2A17340` | Pre-check `GRB.exe+2A173F0`; network serialize `GRB.exe+2894AD0`; spawn via emitter vfunc `+0x110` |
+
+Firing component: vtable `GRB.exe+4A3D528`, ctor `GRB.exe+36249B0`, QI `GRB.exe+364B390`
+(`0xc8b69c2d` → `+0xa8` firing interface, vtable `GRB.exe+4A3D968`; `0xbfc1686e` → `+0x20`).
+Firing interface slots: `+0x190` fail reason `GRB.exe+3698230`; **`+0x1a0` = barrel spin-up / trigger state,
+not the shot** (`GRB.exe+3697F60`, spin update `GRB.exe+368A250`); `+0x1a8` release `GRB.exe+3698100`;
+`+0x1b8` Shoot `GRB.exe+3698C80`; `+0x1c0` CanFire `GRB.exe+3697E20`; `+0x1d0` muzzle-FX visibility
+`GRB.exe+36982E0` (→ `GRB.exe+366DCA0`, also `GRB.exe+366F180`). Per-frame update `GRB.exe+3691240`
+(spread at `+0x700`); laser/attachment alignment `GRB.exe+3676B90`.
+
+Weapon item fields: `+0x98` provider mode, `+0xc0` owner handle, `+0xf4` pending shots, `+0x12c` blocked,
+`+0x12e` trigger held, `+0x190` firing component handle, `+0x238` current provider handle,
+`+0x240` / `+0x270` / `+0x2a0` providers for modes 0 / 1 / 2.
+
+### Shot providers (origin + direction)
+
+| Item | Offset | Notes |
+|---|---|---|
+| Install custom provider (mode 3) | `GRB.exe+21977A0` | `(weapon, &handle)` |
+| Reset to default (mode 0) | `GRB.exe+2197830` | |
+| Select mode 1/2 / copy from weapon | `GRB.exe+2195710` / `GRB.exe+211A610` | |
+| **Player shot provider** | **`GRB.exe+35472C0`** (`FUN_7ff61aa072c0`) | Normal: origin = muzzle `GRB.exe+2146B70(weapon)`, dir = normalize(aim target − origin), aim target = aim interface `+0x3a8`. Alternate branch: aim interface `+0x10` / `+0x48` |
+| Player handler (owns the delegate) | vtable `GRB.exe+4A2D570`, ctor `GRB.exe+34F52E0` | delegate at handler `+0x40` (**method pointer at `+0x48`**), handle `+0x38`, aim-component handle `+0x18`, current weapon `+0x20`, controller `+0x8` (IsA `0xb8682fdb`) |
+| Installs it on the weapon | `GRB.exe+3529B20` | Handler slot 10; registers `GRB.exe+3542880` to reinstall on weapon change |
+| Player inventory / current weapon / weapon type | `GRB.exe+214A000` / `GRB.exe+2153240` / `GRB.exe+21529D0` | |
+| Muzzle position (AI) | `GRB.exe+214BB50` | |
+| AI providers | `GRB.exe+32B3060`, `GRB.exe+32AA140`, `GRB.exe+3288EC0` | In AI shooting module (ctor `GRB.exe+326E7E0`, vtable `GRB.exe+49C9910`); aim at target + random spread |
+| Fire subsystem provider | `GRB.exe+3331C10` | Forwards to delegate handle at subsystem `+0x68`; installed on all weapons by `GRB.exe+32FAFE0` (handle created at `+0x70` by `GRB.exe+3303E00`) |
+| Entity-forward provider | `GRB.exe+32B1710` | Shoots along the entity transform |
+
+Open: which provider wins for the player (handler vs fire subsystem) is not confirmed.
+
+Shot info struct:
+
+| Offset | Contents |
+|---|---|
+| `+0x00` | Origin, float4 world position |
+| `+0x10` | Direction, normalized float4 |
+| `+0x24` | Pellet count |
+| `+0x28` | Source type (int) |
+| `+0x2c`..`+0x2f` | Flags |
+| `+0x40` | Weapon data id |
+| `+0x48` | Float (damage scale?) |
+| `+0x54` / `+0x58` | Launcher parameters (weapon type `0x10`) |
+| `+0x60` | Target bone position |
+| `+0x70` | Target handle |
+| `+0x80`..`+0x82` | Flags |
+| `+0xb0` | Target handle (AI) |
+
+Hit reaction: component ctor `GRB.exe+3625400` (vtable `GRB.exe+4A444E8`) uses animation parameters
+"Impact_Bone_ID", "Impact Quaternion", "Muzzle Position", "Muzzle Quaternion".
+
+---
+
+## Aim
+
+Soldier aim component: vtable `GRB.exe+4A4EB78` (derived `GRB.exe+4A523D8`, `GRB.exe+4A52750`),
+ctor `GRB.exe+36A0280` (derived `GRB.exe+369B680`, `GRB.exe+369B730`), QI `GRB.exe+36C62C0`
+(`0xdf715532` → `+0x20`, `0x92dd4705` → `+0x18`). **Aim interface at component `+0x20`**, vtable
+`GRB.exe+4A4EEF0` / `GRB.exe+4A52AC8` (304 slots; the two differ only at `+0x3f0`). Reached from an entity
+through the handle at `+0x310` of the component returned by `GRB.exe+118FDE0`.
+
+Interface slots (offsets relative to the interface):
+
+| Slot | Function | Meaning |
+|---|---|---|
+| `+0x10` | `GRB.exe+1460EA0` | Position: returns `+0x2d0` (doubles) |
+| `+0x18` | `GRB.exe+1AF1480` | **Aim ray origin**: returns `+0x330` (doubles) |
+| `+0x40` | `GRB.exe+36ED310` | **Aim direction** = forward of slot `+0x70` |
+| `+0x48` | `GRB.exe+36ED360` | **Look direction**: float4 at `+0x210`; equals the camera forward (copied to `GRB.exe+5B5FB00`) |
+| `+0x70` | `GRB.exe+36ECAC0` | **Aim rotation** = body quat `+0x730` × yaw/pitch/roll; cached at `+0x180` while dirty flag `+0x170` is clear |
+| `+0xb0` | `GRB.exe+36F0F80` | Aim frame update → `GRB.exe+36AA590` writes component `+0x200`..`+0x24F` (interface `+0x1E0`..`+0x22F`, includes the look direction `+0x210`). Frame = blend (`GRB.exe+36AADB0`) of two frames built by `GRB.exe+36C5D50` from slot `+0x70` + positions; blend weight from module 12 (IsA `0xfdbb684e`) `+0x1fc` via `GRB.exe+36C4E20` |
+| `+0x240` | `GRB.exe+36EB880` | GetAimAngle(axis, mask) — sums both layers via `GRB.exe+36C37A0` |
+| `+0x250` / `+0x268` | `GRB.exe+36EB8E0` / `GRB.exe+36EA7D0` | Get / add position at `+0x230` (doubles) |
+| `+0x260` | `GRB.exe+36EA790` | AddAimAngle(delta, axis, source, layer); sets `+0x170` |
+| `+0x280` / `+0x298` | `GRB.exe+36F07E0` / `GRB.exe+36EB410` | Set / reset yaw limits |
+| `+0x2b0` / `+0x2d8` | `GRB.exe+36F0510` / `GRB.exe+36EB220` | Aim at target entity / clear (AI) |
+| `+0x3a8` | `GRB.exe+36EC0E0` | **Aim target point** (crosshair hit) = aim-target module `+0x30` |
+
+Fields: `+0x4b0` angles `float[2 layers][11 sources][3 axes]` (axis 0 yaw, 1 pitch, 2 roll; source 0 main aim,
+source 8 scope sway); yaw limits `+0xa4/+0xa8` (±π), pitch limits `+0xb8/+0xbc` (±π/2); body quaternion
+`+0x730` (copied by `GRB.exe+36E9800` from the active behavior's `+0x88`/`+0x90` transforms); **active aim
+behavior `+0x608`** (vfunc `+0x60` update, `+0x70` evaluate, `+0x88`/`+0x90` transforms; class
+`GRB.exe+4A501E0` is a blend of two child behaviors at `+0x100`/`+0x108`, update `GRB.exe+36E85C0`, evaluate
+`GRB.exe+36E8840` → `GRB.exe+36E4A60`); module container `+0x610`. The aim angles are relative to body facing.
+
+**Live (2026-11-05), third-person free orbit:** `+0x180` (aim quaternion) carries the full yaw and pitch and
+`+0x210` is exactly its forward vector, while the whole angle array stays 0 and the body quaternion `+0x730`
+does not move. So in free look the aim quaternion is written directly (most likely from the camera), not
+composed from the angles.
+
+| Function | Offset | Notes |
+|---|---|---|
+| Aim component main update | `GRB.exe+36E6D70` | Runs swappable aim behaviours (vtables `GRB.exe+4A503B8`, `GRB.exe+4A501E0`) |
+| Recoil | `GRB.exe+36E0620` | Curve-driven; adds into source 0 of both layers |
+| Scope sway | `GRB.exe+3538D00` | AddAimAngle on source 8 |
+| Aim assist / target stickiness | `GRB.exe+36E7600` | |
+| Aim-target module update | `GRB.exe+36AB3C0` | Raycasts origin + dir × weapon range, writes hit (or end point) to module `+0x30`. Module vtable `GRB.exe+4A50C48`, embedded at `+0xb10` in the object built by `GRB.exe+36A1030` |
+| Crosshair object picker | `GRB.exe+371E9B0` | Camera ray → interactable entity |
+| Raycast query | `GRB.exe+C3B4C0` | `(query, world, &origin, &dir)` |
+
+---
+
+## Heap objects seen live (addresses change per run; layouts don't)
+
+- **Camera culling frustum** (found 2026-11-05 at `1803949CDF6`…; owner class unknown, no vtable within
+  0x2F0 bytes above it): camera position float3 at frustum `-0x20`, then six float4 planes
+  `(outward unit normal, d)`: near (normal = −forward), left, right, top, bottom, far (normal = forward,
+  ~30 km). Measured 75.4° horizontal × 47.2° vertical FOV (16:9). Floats `48, 20, 48, 4, 6` and ints `2, 2`
+  sit 0x58–0x78 before the planes. Matters for stereo: culling must cover both eyes.
+- **Active gameplay camera object** `[[GRB.exe+5A61578]+0x68]` is a plain camera-parameters struct with **no
+  vtable** (`+0x00` = 0): `+0x18` pointer into a mapped region, **near plane `+0x30` = 0.1, far plane `+0x34` =
+  30000**, `+0x38`/`+0x3C` = 1.0, `+0x40` = −5000, **vertical FOV `+0x44` = 0.8203 rad (47.0°)**. The function that
+  sets the camera system global (`GRB.exe+7FBC880`) is in the protector section (virtualized). Aim activation
+  `GRB.exe+36CC3C0` clears the aim angle array, resets camera system `+0x4C`, and forces camera manager target
+  mode 3. Further layout (not a component-bearing entity; `+0x9A` = 0):
+  position doubles at `+0xE0/+0xE8/+0xF0`, rotation rows right `+0x100`, forward `+0x110`, up `+0x120`; an exact
+  second copy at `+0x130`..`+0x17F`; another copy at `+0x500`..`+0x54F` (−forward at `+0x540`); position × 10 floats
+  at `+0x5E0`. No angle field in `0`..`0x600` — this is finished pose.
+  Hold test (Lua timer rewriting the block): holding `+0x0E0`..`+0x12F` did not stop the camera, but the held
+  pose flashed on some rendered objects in some frames, so **the renderer reads this block** (candidate for
+  per-eye pose injection, written at the right point in the frame). Holding `+0x130`..`+0x17F` had no visible
+  effect (likely a previous-frame copy). Neither block is where input is integrated. A diff of the camera system
+  object and its 20 vtable-bearing children found no angle-like field either.
+- To locate the player's aim interface live: 8-byte scan for its vtable (`GRB.exe+4A4EEF0` or
+  `GRB.exe+4A52AC8` as an absolute value); the player's instance has interface `+0x214` = live forward.y.
+  **Confirmed 2026-11-05:** the player uses the derived class with interface vtable `GRB.exe+4A52AC8`
+  (component vtable `GRB.exe+4A52750`, ctor `GRB.exe+369B730`); 5 instances of it existed, the other 4 with the
+  default look `(0,1,0)`. 160 instances used `GRB.exe+4A4EEF0` (AI). On the player's instance, interface
+  `+0x210` equals the camera forward exactly, and angle slot layer 0 / source 0 (`+0x4B0`/`+0x4B4`) read 0.
+  A Cheat Engine Lua `AOBScan` for the vtable bytes finds the instance without the debugger.
+
+## Decided VR direction (2026-11-05)
+
+- **Stereo:** call the game's own render twice per frame (AvP-style engine two-view) as the primary method;
+  alternating-eye rendering (AER, MOHW-style) as the fallback.
+- **First person.** Hide the character's head but keep the headgear mesh, and facial hair if possible.
+- **Turning through input injection** (MOHW-style), but it must be 1:1 with the HMD so the game's real look
+  direction follows the head. (On AvP, render-only head look did not trigger look-based objectives.)
+- **Full-body IK** later, when the pieces exist.
+- **Use the engine's own code as much as possible** (its render paths, camera, aim and input), within the
+  Denuvo constraint: no inline hooks on game code; system-DLL hooks, data writes, delegate pointers and
+  per-object shadow vtables only.
+
+### Stereo routes found in the engine (2026-11-05, static only)
+
+Live check: one output (`GRB.exe+59B8340`, 3840x2160) holding one view, the main view.
+
+1. **Split-screen in the main output.** Create a second view, give the two views the rects (0,0,0.5,1) and
+   (0.5,0,0.5,1), AddView it to the main output, SetCamera it to the same camera entity, offset its pose per
+   eye and call UpdateMatrices. The engine draws both views into one target, at 1920x2160 per eye for a
+   3840x2160 output. Risk: screen-space passes (TAA history, SSR, AO) may assume one view per target.
+2. **Off-screen output for the second eye** (the render-to-texture recipe): its own target and history
+   buffers, rendered every frame by the view gather. More memory, but the eyes don't share buffers.
+3. **AER fallback:** same view object, alternate the pose per frame.
+
+The main view's pose is written each frame by the camera → view apply `GRB.exe+10F4560`, inside the frame
+sync `GRB.exe+13F53B0`. The static objects `GRB.exe+597FB20` / `GRB.exe+5A50120` are called right after it
+(slot `+0x10`), so a shadow vtable there can apply eye poses (SetPose + UpdateMatrices) on the same thread
+before the frame is handed to the renderer. Untested.
+
+**DLL (2026-11-24):** `src/dll/` (dxgi.dll proxy) implements route 1 with the frame callback, SteamVR submission and the virtual pad; runs live (see `src/dll/README.md`). Live findings: 1.5x render buffer works windowed (engine window-size hook); **TAA with real eye separation shows translucent copies of the character offset sideways** (not with identical views in the CE test, so likely temporal history or reprojection shared between the two views; AA off for now); choosing Ghost War (online PvP) crashed the game with the mod installed; SteamVR raw tangents: "bottom" is the upward one. **Third test (2026-11-24):** back menus flat with no crash (state-flow back-menu flag + 1.5 s delay); black squares cover render-to-texture UI (the menu's 3D character, the brightness/gamma calibration symbols) **also in the main menu before any stereo**, so the 1.5x render buffer is the suspect (A/B with Render scale 1.00 pending); a bright/dark light flicker when moving (exposure or lens flare, see the rows above; the "Second view: primary" A/B is pending); grass shimmer with AA off; the in-game shop's UI stays in stereo (now covered by the menu-page signal, id to be confirmed); the first skeleton search ran on the game thread (~0.4 s hitches that tripped the loading detection). **Fourth test:** Render scale 1.00 did NOT remove the black boxes; they sit over 3D content composited into the UI, and a conversation shown flat was black but for its UI: the back buffer's alpha is 0 there and the SteamVR screen overlay blended by it (now `VROverlayFlags_IgnoreTextureAlpha`). Shop = page 0x18 after the vendor conversation's 0x17; conversations now stay in stereo. The game has no lens-flare or auto-exposure option. The eyes reached head height but didn't follow the head (parent-relative local pose, see the bone row).
+
+**Status (2026-11-05):** route 1 works live with two full engine views (`tools/ce/second_view_test.lua`).
+Next-session tests, all from that script's option block:
+1. `PRIMARY = true`: does the right-half desaturation go away, and does the light flare change?
+   (Primary views take a different exposure path in `GRB.exe+4AD1C0`.)
+2. With the default options, turn the game's Lens Flare setting off. If the flare stops, it's the
+   lens flare; if not, suspect auto exposure (`UpdateExposure`).
+3. Single view (`stopEye()`) at the same spot: does the flare happen without the second view at all?
+Then implement: DLL with a shadow vtable on `GRB.exe+597FB20` (slot `+0x10`) writing both eye poses
+(SetPose + UpdateMatrices) after the camera → view apply, with the second view created by the engine
+calls in the script.
+
+## VR override points (Denuvo-safe ideas, untested)
+
+- **Bullets:** overwrite the method pointer at player handler `+0x48` with a wrapper that calls
+  `GRB.exe+35472C0`, then writes controller position/forward into shot info `+0x00` / `+0x10`.
+- **Crosshair and weapon aim:** shadow vtable on the aim interface object; override slots `+0x18`, `+0x40`,
+  `+0x70`, `+0x3a8` with the controller pose.
+- **Camera pose readout:** `GRB.exe+5B5D8A0` (no pointer chain).
+- **HUD:** compass heading `GRB.exe+55BAD98`; data store setters `GRB.exe+20F74D0` etc.
+
+## Weapons, hands and equip actions (strings, 2026-11-17)
+
+Used by the VR hands layer in `src/vr/` (see its README). String addresses, not code; the code behind them is untraced.
+
+| What | Names (address of the first) |
+|---|---|
+| Equip input actions | `selectPrimaryWeapon` (`GRB.exe+456F9D0`), `selectSecondaryWeapon`, `selectSidearm`, `selectFragGrenades`, `selectFlashBangs`, `selectDiversionGrenades`, `selectC4`, `selectMines`, `selectFlareGun` (`GRB.exe+456FB18`); also `cycleItems`, `cycleVisionMode`, `switchMuzzle`, `switchScope`, `switchTrigger`, `switchUnderbarrel` |
+| Character hand bones | `Prop_RightHand` (`GRB.exe+4931720`) / `Prop_LeftHand`, `Ik_RightHand` / `Ik_LeftHand`, `RightHand` / `LeftHand`, `RightHandEffector` / `LeftHandEffector`, finger tips and effectors, `Ik_RightWrist`, `Ik_Head` |
+| Holster bone | `Holster_Chest` (`GRB.exe+4691980`) |
+| **Full-body IK (anim graph)** | Slot names at `GRB.exe+50BE710` (strings `GRB.exe+458B500`): Ik_Hips 0, Ik_Spine0 1, Ik_Spine2 2, **Ik_Head 3**, Ik_LeftHip..Ik_LeftToe 4-7, Ik_LeftShoulder 8, Ik_LeftElbow 9, Ik_LeftWrist 10, **Ik_LeftHand 11**, Ik_LeftHandMiddle 12, Ik_RightHip..Ik_RightToe 13-16, Ik_RightShoulder 17, Ik_RightElbow 18, Ik_RightWrist 19, **Ik_RightHand 20**, Ik_RightHandMiddle 21. Channels `_Rot`, `_Pos`, `_ReachRot`, `_ReachPos`, `_Pull`, `_Resist`, `_EntitySpace`. `GRB.exe+30D310` registers an "IkConstraints" input block with `Ik_<slot><channel>` members for each slot the rig maps (per-rig int table, one per slot, -1 = unmapped, from `GRB.exe+36FC60(graph)`: lazily built at graph `+0x68`, table at `+0x08` (relative when bit 60 of `+0x10` is set and bit 59 clear)). Node binds `GRB.exe+342780` / `GRB.exe+342810` reserve 0x18 bytes per constraint in the instance's node memory (`param_2[9]` running offset, node `+0x58`). Driving Ik_RightHand_Pos/_Rot is the engine-native hand → controller path; the per-rig table also names the head bone exactly |
+| Weapon parts / sockets | `Muzzle` (`GRB.exe+45D92EC`), `Muzzle Position`, `Muzzle Quaternion`, `Barrel`, `Magazine`, `Sight`, `Stock`, `Underbarrel`, `Preset_Weapon_L` |
+
+## First-person leads (head / headgear / facial hair)
+
+- Strings: `::CHR_Heads`, `::CHR_Playable_Head`, `::CHR_Civilian_Head`, `::CHR_Enemy_Head`, `::CHR_Named_Head`,
+  `::ANM_Facial`, `Ik_Head`, `MotionCloth_Blend_Head`, `DS_HeadBobbingBlend`, `AnimUpdateBonesAfterCameraFacial`.
+- Clothing categories next to the weapon-part names (`GRB.exe+45D9268` area): `GLOVES`, `HEADWEARS`, `SHOES`,
+  `PANTS`, `VESTS` — headwear is its own item slot, so it should be a separate visual part from the head.
+- Hair renders through its own shaders (`HairStrand*`, `HairScalp*`), so scalp hair and strand hair (likely facial
+  hair) are separate draw paths from the head mesh.
+
+## Open items
+
+- Code that applies look-stick input (action `0x1d`) to the aim / camera. Not via aim slot `+0x260`; no
+  gameplay code writes the main angle slots except recoil; the camera module never reads input or the aim
+  interface. Next: heap scan for the camera's own yaw, identify the owning object by its vtable.
+- Real orbit-camera yaw/pitch state (heap).
+- Which shot provider is active for the player.
+- Movement past the input struct (locomotion module at character `+0x5a0`; update `GRB.exe+327BB80`).
+
+## Tools
+
+Headless wrapper: `tools\ghidra\run.ps1 <Script.java> <args>` (Ghidra GUI must be closed; lists use `:`).
+Scripts in `tools\ghidra\`: DecompileList, DecompileRange, VtableDump, CallTree, CallerList, CrossCalls,
+GlobalRefs, NearestRefs, FieldAccess, ScalarSearch, IndirectCalls, VcallsNearGlobal, QiClasses, IsAClasses,
+InputQueries, MemDump, ExportAllStrings, RawStringXrefs, PresentCandidates, EntityUsageProfile, HashNames,
+NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`.
+
+## Off-centre culling trace (2026-11-25, static, in progress)
+
+- Culling frustum per scene renderer: the scene setup `GRB.exe+4D7070` builds planes at `sr+0x1300` with
+  `GRB.exe+5EAFD0(out, matrix)` from the matrix at `sr+0xBC0`. That function extracts the planes from a row-vector
+  view-projection matrix (the Gribb-Hartmann method: column 3 plus or minus columns 0/1/2). `GRB.exe+4CD120` copies `sr+0x1300..` to `sr+0x1890..`
+  and sets `sr+0x1820` = 1, and MainVisibilitySetup (`GRB.exe+78B950` → `GRB.exe+4DAEA0`) culls with it when
+  `sr+0x250` bit 0 is set.
+- `GRB.exe+606B50` (called just before) is the **shadow-cascade setup**, not the main frustum: its arguments are
+  (camera entity, view, `sr+0xCC0`, `sr+0xFC0`, `sr+0x12C0`, `sr+0x260`), with per-cascade blocks of 0xC0.
+- Projection builder `GRB.exe+60BAE0`: with view `+0x48`/`+0x4C` nonzero, **every** projection it builds carries
+  the offsets. The plain path is symmetric `GRB.exe+609E20` with the offsets written at matrix `+0x40`/`+0x44`; the
+  other paths use `GRB.exe+60A430(..., offX, offY)`. So the view's own matrices are off-centre.
+- UpdateMatrices (`GRB.exe+623F00`) passes these view outputs to the helper `GRB.exe+623820`: `+0x4B0`, `+0x550`,
+  `+0x5A0`, `+0x5F0`, `+0x670`, `+0x6C0`, `+0x740`, `+0x790`, `+0x7E0`, `+0x830`, `+0x400`, `+0x410`, `+0x460`,
+  `+0x500`, `+0xB4`, `+0xAD0`. The helper ends by building its own frustum planes (`GRB.exe+5EAFD0`).
+- A field scan of `GRB.exe+400000..+700000` found **no direct writer of `sr+0xBC0`**, so the copy is indirect.
+- **UpdateMatrices helper outputs, mapped from the call's stack arguments** (helper parameter → view offset):
+  - pose `+0xE0`;
+  - **`+0x460` = projection**: the builder's main output, jittered afterwards when `+0x97` is set;
+  - `+0x550` = its inverse;
+  - `+0x790` = a copy of `+0x460` taken before the jitter;
+  - `+0x740` = the builder's second projection (the forward-Z one when output scene `+0x1C5` is set, otherwise a copy
+    of `+0x460`), multiplied by the view matrix afterwards;
+  - `+0x4B0` = a copy of `+0x740` taken before that multiply;
+  - `+0x410` = view-projection;
+  - `+0x500` = camera-relative view;
+  - `+0x5A0` / `+0x5F0` = inverse forms;
+  - `+0xAD0` = aspect out;
+  - **`[view+0xA38]` = the view's frustum planes**, built from `+0x740`.
+
+  The view-projection blocks are 0x50 bytes: **row 3 as 4 doubles at `+0x00`, then rows 0–2 as float4 at `+0x20`**.
+  The engine converts row 3 to float when it builds planes.
+- **Plane block layout** (`GRB.exe+5EAFD0`): `+0x10` left (c3+c0), `+0x20` right (c3−c0), `+0x30` top (c3−c1),
+  `+0x40` bottom (c3+c1), then near `+0x00` and far `+0x50`. Every normal is negated (outward) and normalised.
+- **The scene setup `GRB.exe+4D7070`** builds `sr+0x1300` from `sr+0xBC0` **before** its own UpdateMatrices, which it
+  calls unconditionally. Afterwards it copies `[view+0xA38]` (0xC0 bytes) to `sr+0xD0`, and the view's pose,
+  projection `+0x460` and view-projection `+0x410` into the scene renderer's head (`sr+0x10`..). So `sr+0xBC0` is
+  never the frame's fresh view frustum.
+- **Live (2026-11-25), a diagnostic build** that logged each frustum's edges as tangents in the eye's axes, in both
+  projection modes:
+  - **The view's own frustum `[view+0xA38]` and `+0x740` are exact per eye**: −1.376 / 0.839 / −1.428 / 0.966 for the
+    left eye in off-centre mode, matching the eye. This also confirmed the plane-to-tangent maths. The scene setup
+    copies this frustum to `sr+0xD0`.
+  - **`sr+0xBC0` → `sr+0x1300` (and its copy `+0x1890`, flag `+0x1820` = 1) is NOT a camera frustum.** The matrix is
+    affine: its w column is (0, 0, 0, 1), so its side planes come in parallel pairs and make a box. It is the same in
+    both views, the same in both projection modes, and its row 3 is roughly (−37, −2, 0.7, 1), drifting slowly. It
+    is some world-space volume, and `sr+0x250` bit 0 (whether MainVisibilitySetup uses it) changes from moment to
+    moment. A fix that rewrote it (kCullFix) never matched the view's matrices, wrote nothing, and was removed.
+  - So the edge culling seen in off-centre mode is **not** the per-view frustum cull. Remaining suspects:
+    - a consumer that rebuilds a **symmetric** frustum from vFOV `+0x44` / aspect `+0xAD0` or from P00/P11. This is
+      known for the shadow-cascade fit `GRB.exe+606B50` (`tan(vFOV/2) × [view+0xAD0]`). Such a frustum spans ±1.108
+      × ±1.197 around the view axis instead of −1.376..0.839 × −1.428..0.966, so it would cut each eye's outer and
+      bottom bands;
+    - culling done once from the **primary** (left) view and shared: off-centre, the left view no longer covers the
+      right eye's outer band (0.839..1.376).
+  - **Live, corrected by the user:** the culling is at the **right eye's outer edge only**, which fits the second
+    suspect. (The dark border on every side that lags head turns is SteamVR reprojecting slow frames: the game runs at
+    ~26 fps against a 120 Hz headset, per the frame-callback and worker counts.)
+- **CPU quadtree culling (static, 2026-11-25):**
+  - Tasks are registered by `GRB.exe+78A470`. QTVisualsCulling `GRB.exe+4CEC30` jumps to `GRB.exe+49FAC0(…, ctx =
+    [arg+8]+0x1500, viewBit)`, and TrivialAccept `GRB.exe+4CEC50` jumps to `GRB.exe+49F040`.
+  - Node test `GRB.exe+49D530`: the node's box (doubles: min `+0x10`, max `+0x30`, plane cache u16 `+0x54`) goes
+    through `GRB.exe+5D3B30` → `GRB.exe+5D3B60(min, max, planes = ctx+0x70, 6, cache)`.
+  - The scene renderer's main volume `sr+0x1500` is filled by `GRB.exe+4CBCC0`: planes `+0x1570` copied from
+    `sr+0xD0` (the view's own exact frustum), camera position `+0x1540`, LOD factor `+0x1528` = tan(vFOV/2) × …
+    The extra volume `sr+0x1820` is filled by `GRB.exe+4CD120` from `sr+0x1300`.
+  - So CPU frustum culling is exact per eye.
+- **GPU culling shaders.** They are exports of `shadercontainer_engine_win64_f.dll` (`sg_<name>_cs` = pointer to the
+  DXBC, `g_<name>_cs_size`), registered by `GRB.exe+79CE70`. `tools/shaders/dump_shaders.ps1` extracts them and
+  disassembles them with fxc (output in `analysis/shaders/`).
+  - Shaders: ClusterCulling, ClusteredInstanceCulling, IndexedInstanceCulling, and NoOcclusion variants of each;
+    GPUGrassClipmapCulling.
+  - Constants, `cb_g_MiscCulling` (cb8): ViewerPosition, ViewerDirection, **FrustumPlanes[16] + FrustumPlaneCount**,
+    MinTriangleArea, **CullingFlags (bit 2 = Hi-Z occlusion test on)**, OcclusionCullingZOffset.
+  - Constants, `cb_g_HZB` (cb7): **m_ViewProjection**, m_Viewport, m_MinMipLevel, cascade scale and offset (4 each),
+    m_HalfPixel, m_ZScaleBias. Texture `g_HZBTexture` (t4).
+  - **The Hi-Z test projects the box's 8 corners with m_ViewProjection and CLAMPS the NDC box to ±0.999.** A box
+    outside the Hi-Z buffer's own view is therefore compared with the edge texels, and culled if those are nearer.
+    That is harmless when the Hi-Z buffer belongs to the same view (the frustum test removed the box first). If the
+    right view is tested against the **left (primary) view's Hi-Z**, everything in the right eye's outer band falls
+    off the left buffer's right edge: the culling seen live. In centred mode the left view spans ±1.376 and covers
+    it.
+  - The Hi-Z shaders (HZB, HZBDepthOnly, HZBDepthOut, DownScale, HZBCompute, HZBComputeShadow) are in the same
+    container. Primary views clear bit 29 of the per-frame feature dword (`GRB.exe+4AD1C0`), a candidate for "build
+    its own Hi-Z".
+  - **Live (2026-11-25): making the second view primary changed nothing.**
+  - **DLL:** `kProjectionMode` works per axis (0 centred; 1 exact up/down only; 2 exact on both axes). Up/down the
+    two eyes are identical, so mode 1 keeps the vertical saving without the Hi-Z gap. Ways to get exact left/right
+    back:
+    - the right view's Hi-Z test off (CullingFlags bit 2, CPU writer not found yet);
+    - the right view getting its own Hi-Z;
+    - the left view also covering the right eye's outer band.
+  - **Live, the three modes (2026-11-25):**
+    - mode 0: no artifacts;
+    - mode 1: a slight lighting artifact, the same in both eyes;
+    - mode 2: artifacts mostly in the right eye, barely in the left, and rock textures look **flipped** between the
+      eyes (the pattern runs up-left in one eye, up-right in the other).
+
+    Reading: the engine has passes that assume a **centred** projection (mode 1, the same error in both eyes) and
+    passes where the right view uses **the left view's** projection data (mode 2: the eyes' horizontal shifts are
+    opposite, so the error mirrors, and it lands on the right eye). The Hi-Z test is one of the latter. Suspect for
+    both: the NVIDIA HBAO+ ambient occlusion (`GFSDK_SSAO_D3D11.win64.dll` in the game folder), which takes one
+    projection matrix. Untested.
+  - **Also live:** a horizontal band of darker, more detailed ground shading (the user thinks it is shading, not a
+    colour change). Its top is about halfway up in mode 0 and about 2/3 up in modes 1–2; its bottom is about 25% up
+    from the bottom of each eye. **It is ambient occlusion: the band goes away with AO off in the game's menu.**
+    **AO off also removes mode 2's lighting artifact.**
+  - **The game's AO is its own SSBC (screen-space bent cones)**, compute shaders `SSBC_ComputeAO` /
+    `SSBC_DeinterleaveAO_*` in the shader container. HBAO+ is not referenced by GRB.exe's strings.
+    - `cb_g_SSBC`: ViewMatrix, **ProjAspectRatio (float2), ProjFoVScale (float2)**, TextureSizeRcp, HorizonBias,
+      Intensity, **CloseRangeScale / CloseRangeFadeStart / CloseRangeFadeRange**, CameraFar.
+    - It rebuilds view positions from a field-of-view scale and aspect only, with **no off-centre term**, so it is
+      wrong under any shifted frustum. A vertical shift gives the same error in both eyes (mode 1); the bent-cone
+      directions plausibly explain the mirrored "flipped texture" look on rock in mode 2.
+    - The close-range fade is the likely source of the band's lower edge near the player.
+    - It also reads the per-frame `cb_g_Frame` (main camera position, sun-shadow cascades, GI volumes) and the
+      per-pass `cb_g_Pass` (eye position, reverse-projection matrices, view / projection / previous view-projection).
+  - **Conclusion:** off-centre modes 1 and 2 need the game's AO off. Mode 2 still has the Hi-Z culling of the right
+    eye's outer band.
+  - **The band, more (live):**
+    - the AO darkening shows on the ground only at medium/high AO; at the top three AO settings it affects foliage
+      and static meshes only;
+    - **terrain displacement follows the same band with AO off**: displaced, more detailed ground from about 25% up
+      to the band's top, flatter ground below it. So the band is the terrain displacement range, and AO only darkened
+      its bumps.
+    - ~~Likely the game's displacement fade near the camera / player~~. **Live: the band follows the game camera**
+      (it moved when the camera orbited up and down with the head still), so the terrain detail and displacement are
+      prepared from the game camera's frustum (47° tall, 16:9), not from our eyes. The in-game FOV slider is a
+      third-person modifier on that camera.
+- **Game camera FOV path:**
+  - camera manager `[GRB.exe+5A65B68]`: vertical FOV `+0x1B0` (the ctor `GRB.exe+1094940` sets 1.57);
+  - the camera → view apply `GRB.exe+10F4560`, gameplay mode 3, writes the main view `+0x44` = `cm+0x1B0` ×
+    `[cm+0x70]+0x48` (when `cm+0x150` and `[cm+0x70]+0x52` are set). `[cm+0x70]+0x4C` feeds `[cm+0x10]+0x24`/`+0x44`;
+  - the pose comes from `cm+0x180` (quaternion) and `+0x190` (position doubles), near/far from `+0x210`/`+0x214`.
+  - **DLL `kWideGameCamera`** (on by default) keeps the applied FOV ≥ the headset's vertical FOV + 15° (125° on
+    Quest 3, capped at 150°). It writes `cm+0x1B0`, and falls back to the multiplier if 30 applied frames come out
+    short; checked against the main view's `+0x44` before the eyes overwrite it. The game's values are restored when
+    stereo stops.
+  - **Live (2026-11-25):**
+    - the game rewrites `cm+0x1B0` (50°) before every apply, so the field write never lands;
+    - the multiplier works: applied 125°;
+    - **the band did not change**, so it isn't driven by the main view's FOV. The setting is now off by default (ini
+      key renamed WidenGameCamera so old saves don't keep it on).
+  - **The orbit test can't separate frustum from distance:** our eyes sit at the third-person camera (the skeleton
+    isn't found yet), so raising the camera moved our eye as well. The likely reading is now a distance band around
+    the camera: the displacement / AO near fade (SSBC CloseRangeFade*) and far fade. A head-pitch-only test settles
+    it.
+- **AO in mode 2, live (screenshot):** a rock face seen at about 60° or more looks different per eye. One eye shows
+  displacement-like shading at an angle, the other a flatter shading at another angle. Head-on it matches. AO off
+  removes it. This fits SSBC rebuilding view positions without the off-centre term: the eyes' opposite horizontal
+  shifts shear the reconstruction in opposite directions, worst at grazing angles.
+
+## TAA object and per-eye history (2026-11-25, static; DLL built, not yet run)
+
+- **TAA is one post-process effect object**:
+  - class vtable `GRB.exe+4A57D78` (10 slots), size 0x560;
+  - made in `GRB.exe+36F5640`, the post-process owner's ctor (owner vtable `GRB.exe+4A57B40`, 0x228 bytes, made
+    by `GRB.exe+370C450`, reached only through a pointer table), and kept at owner `+0x20`;
+  - embedded helper objects at `+0x2E0` (vtable `GRB.exe+4A57D70`, data `+0x310`) and `+0x470` (vtable
+    `GRB.exe+45E1108`, data `+0x4A0`).
+- **Slots:**
+  - 2 = enabled check `GRB.exe+3713280`;
+  - 3 = run `GRB.exe+36FB850`, which calls the TAA proper `GRB.exe+3708F10` for modes 1–2 (FXAA path
+    `GRB.exe+371A290` otherwise), then saves the view's pose (`view+0xE0`) as the previous camera at `+0x1F0`;
+  - 6 / 7 = input / output setters (`+0x90 + i*8` / `+0x110 + i*8`);
+  - 8 = per-view setup `GRB.exe+3716630`: mode `+0x190` from the AA setting (`[GRB.exe+5ad0dc0()]+0xC4`), and sets
+    view `+0x97` / `+0x95` (jitter on / pattern from `[ctx+0x110 getter]+0x994`);
+  - 9 = history check `GRB.exe+37193B0`: (re)makes four textures "TemporalAAColorAccumulation0/1" and
+    "TemporalAAColorAccumulationAlpha0/1" at `+0x270` / `+0x280` / `+0x290` / `+0x2A0` whenever the target size
+    differs, and sets the reset flag `+0x19C`.
+- **Per-frame state is one block, `+0x190`..`+0x2E0`:** mode, `+0x194`/`+0x198`, reset flag `+0x19C`, size terms
+  `+0x1A0`..`+0x1EF`, previous camera `+0x1F0`..`+0x26F`, history handles `+0x270`..`+0x2AF`, ping-pong index
+  `+0x2D0` (flipped by every run; the run reads `+0x278`/`+0x298` + (idx^1)*0x10 and writes idx).
+- **The render context** passed to slots 3 / 8 / 9 has getters: `+0x100` = the view, `+0x110` = AA settings
+  (`+0x980..+0x9AC`), `+0xA8` / `+0xB0` = target width / height.
+- **Why stereo TAA failed (reading):** one object serves both views. Each eye reprojected with the other eye's
+  previous camera and read the other eye's history (the sideways ghost). Making the right eye 2 rows shorter made
+  slot 9 remake the history and set the reset flag on every view, so there was never any history: no AA, jitter
+  visible, matching what was seen live.
+- **The TAA shader** (`TemporalAA_*_ps`, shader container): `cb_g_TemporalAA_Constants` (cb5) = ReprojectionMatrix,
+  IsolationVars, FullResSize(Inv), LowResSize(Inv), **SubPixelJitter**, RejectionAvoidanceMax, NoiseOffsetScale,
+  MinLiveColor near/far, MaxViewDepthParams, Hdr*, NoMotionVector.
+  - It works in target pixels (`SV_Position × FullResSizeInv`).
+  - Far pixels: it rebuilds NDC from UV and depth, and applies ReprojectionMatrix.
+  - Near pixels: it uses the motion texture (t14).
+  - History t18 / t23 is sampled at UV + motion, then colour-box clipped.
+- **DLL `taa.cpp` (kTaaPerEyeHistory, on):**
+  - at stereo start, a background scan of committed RW private memory finds the TAA object(s), checked by the
+    vtable and both embedded vtables;
+  - it points each one at a shadow vtable (a data pointer only);
+  - slots 3 / 8 / 9 first swap in the calling view's own copy of `+0x190..+0x2E0`;
+  - a new view starts with empty handles and the reset flag, so slot 9 makes its own textures; a copy unused for
+    more than 0.5 s comes back with the reset flag;
+  - it logs objects found, runs, swaps and views served every 10 s.
+- **Removed:** the obsolete test setting kTaaOwnPrevious.
+- **Live (2026-11-25): per-eye TAA history WORKS.** AA works, and the 2-row-shorter right eye (now off by default)
+  and the jitter workaround are no longer needed. Left over: an artifact while the **head** turns, growing with
+  turn speed, but not when walking through the world.
+- **The TAA reprojection is built from the view, not from the TAA object** (`GRB.exe+370E4B0`, called by the TAA
+  run with the render pass):
+  - pass `+0x38` = the view;
+  - previous pose `view+0x8B0` (through `GRB.exe+6BF420`) → matrix;
+  - previous projection `view+0x900` with the jitter applied by `GRB.exe+605280`;
+  - × the current inverse `view+0x5F0`;
+  - size from `[pass+8]+0x598/+0x59C`.
+
+  The object's `+0x1F0` (the pose saved by the run) is not used here. `GRB.exe+4B1130` converts a 0x50 pose block to
+  a double 4×4 (rows 0–2 the float rows, row 3 the doubles).
+- **Head-turn-only suspect:** something built against the game camera rather than the eye. The likeliest is the
+  per-object motion vectors (used for near pixels and the character), whose previous view-projection would describe
+  a camera that doesn't turn with the head. Untested.
+
+## Alternating-eye rendering, first draft (2026-11-25; DLL built, not yet run)
+
+- `kAlternatingEye` (dashboard "Alternating-eye rendering", off by default). Both engine views stay, and each frame
+  one gets the render loop's **skip flag `view+0x92`** (`GRB.exe+71CE30`). Each eye keeps its own scene renderer and
+  its per-eye TAA state (taa.cpp swaps by view).
+- **Pairs:** SteamVR on Steam Link uses eye 0's submitted pose for both eyes (MOHW, live).
+  - The left frame samples the head (rotation including the game's yaw, positional offset, the stamp pose).
+  - The right frame reuses it; the anchor position stays current.
+  - The stamp carries `eye` (0/1) and `pairId`.
+  - `vr::PublishEyes` (Present thread) copies each frame's fresh half of the back buffer into a pair texture, and
+    publishes the pair as a normal side-by-side frame when the right eye of the same pair arrives. It logs "pairs
+    published / right eyes without their left" every 10 s.
+- **Previous-frame data:** on a right frame the main view gets the left eye's last state back (both pose blocks,
+  FOV, aspect scale, off-centre terms), since the camera apply overwrote it. The engine's end-of-frame copy
+  (`GRB.exe+618680`) therefore keeps the pose the left eye actually rendered. The right view isn't touched on left
+  frames.
+- **Assumptions to check live:**
+  - which half of the back buffer is fresh at a Present follows the stamp lag (kRenderPoseLagFrames, default 1); a
+    wrong lag would publish stale halves;
+  - skipping the primary (main) view every other frame may starve per-frame shared passes;
+  - each eye's TAA now sees only every other jitter index.
+- The skip flags are cleared when the mode is switched off and at teardown (the main view must never stay skipped).
+- **Live (2026-11-25), first run:** AER "works fantastically" by the user's account, with occasional graphic
+  glitches all around while walking; a ghosted shader after switching AER on went away on a stereo restart.
+  - **Callbacks: ~99/s in AER against ~40/s in normal stereo**, so each eye updates at ~49 Hz; 490–500 pairs per
+    10 s, 0 broken.
+  - **But the TAA ran only ~49 times/s with 0 swaps:** in AER only ONE eye's frames run TAA, and the other eye has
+    no TAA (the user: the shimmer looks exactly like before the fix). Which eye and why is open; the new diagnostics
+    count the TAA's slot 2 ("enabled") per eye.
+- **TAA head-turn shimmer, the user's answers:** it is the shimmery jitter (not sideways copies), worst on distant
+  foliage (the depth-reprojected path), and NOT from stick turns. Reading: the render thread's TAA reprojects with
+  the live view (`+0x5F0` current inverse, `+0x8B0` previous pose, `+0x900` previous projection), which may already
+  hold the next frame's eye.
+  - **DLL `kTaaRenderedPoses`** (dashboard "TAA: rendered poses", on): the callback records each view's `+0xE0` /
+    `+0x5F0` / `+0x790` after UpdateMatrices.
+  - Around each TAA run (slot 3), the scene renderer's copy of the rendered pose (`sr+0x50` rows, `sr+0x80`
+    position floats) is compared with the live current and previous pose.
+  - On a mismatch the matching records are written in for the run and put back afterwards if unchanged.
+  - Logged per eye every 10 s ("TAA left/right eye in 10 s"): slot 2 enabled / not, runs, live = rendered counts,
+    fixes. "Widen the game camera" left the dashboard (the column was full; the code stays, off).
+- **Live (2026-11-25), per-eye TAA counts:**
+  - **Normal stereo:** both eyes run TAA every frame (slot 2 is called twice per run). The live current and previous
+    poses matched the rendered frame (scene renderer copy) in 100% of runs, so **the head-turn shimmer is not a
+    stale-pose race**; the "rendered poses" fix never engaged and was removed. The user still sees the shimmer, a
+    little less with the AO / settings changes, on distant foliage under head motion only. Likely ordinary TAA
+    history clipping under constant small motion on alpha-tested foliage. Possible knobs: the TAA settings struct
+    the run reads (`FUN_7ff617aa82f0` lookup: `+0x30`/`+0x34`/`+0x38`/`+0x3C`/`+0x86` → MinLiveColor near/far and
+    distances in the constants at TAA object `+0x4A0`), or more resolution.
+  - **AER: on right frames (main view skipped) the TAA isn't called at all for the right view** (slot 2: 0 calls).
+    The right eye gets no TAA, which likely weakens fusion (the user: less sense of depth in AER). AER also shows
+    meshes vanishing for a frame now and then; suspect per-frame work tied to the main / primary view (Hi-Z, the
+    post-process chain).
+- **Volumetric fog "follows the head"** (user, 2026-11-25). The per-FRAME constants `cb_g_Frame` (shared by all
+  views) hold the fog volume mapping (VolumeInvTransZ / VolumeTexScale / VolumeTexBias), m_MainCameraPosition, the
+  sun-shadow cascades and the GI volumes. A fog volume built for one camera and mapped onto our screen would follow
+  the head. The terrain / AO band also follows the head and was unaffected by the main view's FOV. Lead: per-frame
+  data built from the camera manager's own FOV (`cm+0x1B0`, 50°, which the game rewrites before every apply), not
+  from the views.
+- **AER second draft (2026-11-25, built, not yet run): MOHW-style single view.**
+  - The main view renders EVERY frame, alternately as the left and the right eye (frustum + pose), always in its
+    own left half. The second view is always skipped (`+0x92` = 1). TAA, Hi-Z and the post chain therefore always
+    run for the view that renders.
+  - `AerPreviousFrame`: after UpdateMatrices, the main view's previous blocks (`+0x8B0`/`+0x9A0`/`+0x900`/`+0x950`)
+    get the same eye's last render (two frames back), and this frame's `+0xE0`/`+0x4B0`/`+0x790`/`+0x5A0` are kept
+    for that eye's next render.
+  - `taa::SetAlternating(main, eye)`: the TAA key for the main view's right-eye frames is `main ^ 1`, so each eye has
+    its own history.
+  - The stamp's `sourceHalf` = 0, and `PublishEyes` copies the left half into the eye's half of the pair texture;
+    `rightHeight` = 1.
+  - The user's other notes: the dark band can't be reproduced at medium AO (dropped); the third-person FOV slider at
+    100 changed nothing for the fog or band (set back to 0); TAA tuning is wanted before more resolution.
+- **AER second draft, live (2026-11-25):** ~78 fps with TAA in both eyes (390 runs per eye per 10 s); no more
+  see-through-map disappearances. But:
+  - meshes **flickered constantly**;
+  - mode 0 showed TAA **ghosting**;
+  - mode 2 showed none, looked slightly sharper, and had no visible edge culling in AER (normal stereo still has it).
+  - Reading: overriding the main view's previous blocks for the whole frame broke the game's occlusion, which
+    reprojects the last frame's depth (the other eye's) with them; hence the flicker. The TAA ghosting / rejection
+    means it was blending the other eye's data, whose projection is close in mode 0 and far off in mode 2.
+- **AER third draft (built, not yet run):**
+  - the previous blocks stay the game's for the whole frame;
+  - the TAA run alone gets the eye's own previous render (`+0x8B0` pose, `+0x900` projection), plus this frame's
+    `+0x5F0` if the view already holds the next frame, all put back afterwards;
+  - a frame's eye is read from the scene renderer's copy of the rendered position (`sr+0x80`) against per-eye
+    records from the callback (`taa::NoteAerFrame`), so it doesn't depend on timing;
+  - logged: "TAA alternating eye in 10 s" (eye agreement, next-frame overlap, patches).
+  - Expected leftover: the motion vectors are still relative to the other eye's last frame, so near objects may
+    ghost in mode 0 (mode 2 rejects them instead).
+- **AER third draft, live (2026-11-25): TAA solved for mode 2.** Zero shimmer, zero ghosting, meshes rendered
+  cleanly. Modes 0 and 1 are heavily ghosted (the whole scene looks blurred). **Mesh pop-in unchanged**, so the
+  previous blocks were not its cause.
+  - Pop-in suspects with one view alternating eyes: (a) the GPU occlusion test, whose Hi-Z always comes from the
+    other eye; (b) per-view visibility / fade-in state, which in mode 2 flips at each eye's outer frustum edge every
+    frame; (c) LOD hysteresis.
+  - The culling constants' CPU writer (`cb_g_MiscCulling`: FrustumPlaneCount `+0x120`, MinTriangleArea `+0x124`,
+    CullingFlags `+0x128` with bit 2 = Hi-Z test, OcclusionCullingZOffset `+0x12C`) is not identified yet: about 40
+    functions in `GRB.exe+340000..+940000` write those offsets (`analysis/cull_consts.txt`).
+- **Repository (2026-11-25):** source, tools, third_party and this file moved to `C:\Dev\VR Mod\Breakpoint\Files`
+  (git, staged, not committed). The Ghidra project and backups, Scylla, and `analysis\` stay in
+  `C:\Dev\VR Mod\Breakpoint`. Scripts write to `analysis\` by absolute path; usage comments point at `Files\`.
