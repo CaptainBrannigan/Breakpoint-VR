@@ -89,12 +89,11 @@ const Entry kEntries[] = {
     {"DrawWalkHundreds", "Draw walker", "Draw number N (hundreds)", Column::Weapons, Kind::Int, &kDrawWalkHundreds, 0, 199, 1, 0,
      "x100", nullptr},
     {"DrawWalkOnes", "Draw walker", "Draw number N (ones)", Column::Weapons, Kind::Int, &kDrawWalkOnes, 0, 99, 1, 0, "", nullptr},
-    {"DrawWalkInnerMode", "Draw walker", "Inside N's list", Column::Weapons, Kind::Int, &kDrawWalkInnerMode, 0, 2, 1, 0, "",
-     "0 off, 1 hide M, 2 M on"},
-    {"DrawWalkInnerHundreds", "Draw walker", "Draw in list M (hundreds)", Column::Weapons, Kind::Int, &kDrawWalkInnerHundreds, 0, 99, 1,
-     0, "x100", nullptr},
-    {"DrawWalkInnerOnes", "Draw walker", "Draw in list M (ones)", Column::Weapons, Kind::Int, &kDrawWalkInnerOnes, 0, 99, 1, 0, "",
-     nullptr},
+    {"DrawWalkSlotMode", "Draw walker", "Indirect slot mode", Column::Weapons, Kind::Int, &kDrawWalkSlotMode, 0, 3, 1, 0, "",
+     "0 off, 1 hide B, 2 B on, 3 before B"},
+    {"DrawWalkSlotHundreds", "Draw walker", "Slot B (hundreds)", Column::Weapons, Kind::Int, &kDrawWalkSlotHundreds, 0, 99, 1, 0,
+     "x100", nullptr},
+    {"DrawWalkSlotOnes", "Draw walker", "Slot B (ones)", Column::Weapons, Kind::Int, &kDrawWalkSlotOnes, 0, 99, 1, 0, "", nullptr},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 

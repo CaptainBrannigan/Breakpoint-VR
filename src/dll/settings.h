@@ -67,9 +67,9 @@ inline float kStickFullDeflection = 0.92f; // VR stick travel that counts as ful
 inline int kDrawWalkMode = 0;              // 0 off, 1 hide unit N, 2 hide N and after, 3 hide before N
 inline int kDrawWalkHundreds = 0;          // N = hundreds x 100 + ones
 inline int kDrawWalkOnes = 0;
-inline int kDrawWalkInnerMode = 0;         // inside unit N's list (its recording context): 0 off, 1 hide draw M, 2 M and after
-inline int kDrawWalkInnerHundreds = 0;     // M = hundreds x 100 + ones
-inline int kDrawWalkInnerOnes = 0;
+inline int kDrawWalkSlotMode = 0;          // indirect draws by GPU batch slot (args offset / size): 0 off, 1 hide B, 2 B on, 3 before B
+inline int kDrawWalkSlotHundreds = 0;      // B = hundreds x 100 + ones
+inline int kDrawWalkSlotOnes = 0;
 
 // ---- The table the dashboard tab draws ----
 enum class Column

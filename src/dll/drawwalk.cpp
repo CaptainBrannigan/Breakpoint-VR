@@ -19,13 +19,18 @@
 // Live (first run): a frame is ~227 units -- 67 command-list replays, 78 dispatches, ~80 direct draws. The scene is
 // recorded on worker threads' DEFERRED contexts (d3d11 gives those their own code) and replayed as lists; the
 // flickering bushes were inside unit 35, a replay.
-// Level 2, inside a list: the deferred contexts' draws and FinishCommandList are hooked too. Each recorded list is
-// tied to the context that recorded it and its draws by type; when unit N is a replay, its recording context becomes
-// the target, and "Inside list mode" (0 off, 1 hide draw M, 2 hide draws M and after; M = hundreds x 100 + ones)
-// hides draws by their number within each list that context records (one context may record several lists a frame:
-// the log says how many). Hiding a dispatch can leave GPU-built draw lists stale. The log describes unit N (and for a
-// replay its recording context and draw breakdown) and draw M when the selection changes, and gives the frame's
-// totals every 10 s while the walker is on. All hooks are in d3d11.dll (MinHook, like Present): not game code.
+// The deferred contexts' draws and FinishCommandList are hooked too: each recorded list is tied to the context that
+// recorded it and its draws by type (the log gives a replay's breakdown).
+// Level 2 first tried "draw M inside unit N's list", targeting the context that recorded it. Live it jittered: the game
+// hands its lists to 10 worker contexts in a different order every frame (unit 35's recorder changed every frame).
+// Level 2 now walks GPU BATCH SLOTS: most draws inside the lists are indirect draws reading their arguments from one
+// shared args buffer, each at its own offset. Offset / 20 (DrawIndexedInstancedIndirect) or / 16 (DrawInstancedIndirect)
+// is a slot that stays the same every frame, whichever thread records it. "Indirect slot mode" (0 off, 1 hide slot B,
+// 2 hide slots B and after, 3 hide slots before B; B = hundreds x 100 + ones) hides indirect draws by slot, on every
+// context, independently of the unit walker. Hiding a dispatch can leave GPU-built draw lists stale. The log describes
+// unit N (for a replay its recording context and draw breakdown) and slot B when the selection changes, and gives the
+// frame's totals every 10 s while either walker is on. All hooks are in d3d11.dll (MinHook, like Present): not game
+// code.
 
 namespace bpvr::drawwalk {
 namespace {
@@ -103,8 +108,6 @@ struct Deferred
     unsigned draws = 0; // in the recording under way
     unsigned types[kTypeCount] = {};
     std::atomic<unsigned> finished{0}, finishedLastFrame{0};
-    UnitInfo innerSel; // draw M of its latest recording
-    std::atomic<unsigned> innerHidden{0};
 };
 Deferred g_def[kMaxContexts];
 std::atomic<long long> g_deferredDraws{0};
@@ -119,8 +122,11 @@ struct ListInfo
 ListInfo g_lists[512];
 int g_listNext = 0;
 std::mutex g_listMutex;
-std::atomic<int> g_targetCtx{-1}; // the context that recorded unit N's list, last time it was replayed
-ListInfo g_selectedList;           // unit N's list this frame (immediate thread)
+ListInfo g_selectedList; // unit N's list this frame (immediate thread)
+
+// ---- GPU batch slots: indirect draws on any context (worker threads too, so atomics) ----
+std::atomic<unsigned> g_slotDraws{0}, g_slotHidden{0}, g_slotMax{0}, g_slotHitsIndexed{0}, g_slotHitsPlain{0};
+std::atomic<ID3D11Buffer*> g_slotBuffers[4];
 
 int Mode()
 {
@@ -130,13 +136,13 @@ unsigned Index()
 {
     return static_cast<unsigned>(settings::kDrawWalkHundreds) * 100u + static_cast<unsigned>(settings::kDrawWalkOnes);
 }
-int InnerMode()
+int SlotMode()
 {
-    return settings::kDrawWalkMode ? settings::kDrawWalkInnerMode : 0;
+    return settings::kDrawWalkSlotMode;
 }
-unsigned InnerIndex()
+unsigned SlotIndex()
 {
-    return static_cast<unsigned>(settings::kDrawWalkInnerHundreds) * 100u + static_cast<unsigned>(settings::kDrawWalkInnerOnes);
+    return static_cast<unsigned>(settings::kDrawWalkSlotHundreds) * 100u + static_cast<unsigned>(settings::kDrawWalkSlotOnes);
 }
 
 int DeferredIndex(ID3D11DeviceContext* c)
@@ -168,37 +174,62 @@ bool FindList(ID3D11CommandList* list, ListInfo* out)
     return false;
 }
 
-bool HideDeferred(ID3D11DeviceContext* ctx, int type, unsigned a, unsigned b, unsigned c, void* p)
+// Indirect draws by slot (args offset / their argument size); true when it must be skipped.
+bool HideSlot(int type, unsigned offset, void* buffer)
+{
+    if (type != kDrawIndexedInstancedIndirect && type != kDrawInstancedIndirect)
+        return false;
+    g_slotDraws.fetch_add(1, std::memory_order_relaxed);
+    const unsigned slot = offset / (type == kDrawIndexedInstancedIndirect ? 20u : 16u);
+    unsigned top = g_slotMax.load(std::memory_order_relaxed);
+    while (slot > top && !g_slotMax.compare_exchange_weak(top, slot))
+    {
+    }
+    const int mode = SlotMode();
+    if (!mode)
+        return false;
+    const unsigned b = SlotIndex();
+    if (slot == b)
+    {
+        (type == kDrawIndexedInstancedIndirect ? g_slotHitsIndexed : g_slotHitsPlain).fetch_add(1, std::memory_order_relaxed);
+        ID3D11Buffer* buf = static_cast<ID3D11Buffer*>(buffer);
+        for (std::atomic<ID3D11Buffer*>& seen : g_slotBuffers)
+        {
+            ID3D11Buffer* expected = nullptr;
+            if (seen.load(std::memory_order_relaxed) == buf || seen.compare_exchange_strong(expected, buf))
+                break;
+        }
+    }
+    const bool hide = (mode == 1 && slot == b) || (mode == 2 && slot >= b) || (mode == 3 && slot < b);
+    if (hide)
+        g_slotHidden.fetch_add(1, std::memory_order_relaxed);
+    return hide;
+}
+
+void CountDeferred(ID3D11DeviceContext* ctx, int type)
 {
     const int i = DeferredIndex(ctx);
     g_deferredDraws.fetch_add(1, std::memory_order_relaxed);
     if (i < 0)
-        return false;
-    Deferred& d = g_def[i];
-    const unsigned m = d.draws++;
-    ++d.types[type];
-    const int inner = InnerMode();
-    if (!inner || i != g_targetCtx.load(std::memory_order_relaxed))
-        return false;
-    const unsigned mm = InnerIndex();
-    if (m == mm)
-        d.innerSel = UnitInfo{type, a, b, c, p};
-    const bool hide = (inner == 1 && m == mm) || (inner == 2 && m >= mm);
-    if (hide)
-        d.innerHidden.fetch_add(1, std::memory_order_relaxed);
-    return hide;
+        return;
+    ++g_def[i].draws;
+    ++g_def[i].types[type];
 }
 
-// Numbers the unit (immediate) or the recorded draw (deferred); true when it must be skipped.
+// Numbers the unit (immediate) or counts the recorded draw (deferred); true when it must be skipped.
 bool Hide(ID3D11DeviceContext* ctx, int type, unsigned a, unsigned b, unsigned c, void* p)
 {
+    const bool slotHide = HideSlot(type, a, p); // indirect draws: a = args offset, p = args buffer
     if (ctx != g_immediate.load(std::memory_order_relaxed))
-        return HideDeferred(ctx, type, a, b, c, p);
+    {
+        CountDeferred(ctx, type);
+        return slotHide;
+    }
     const unsigned unit = g_unit++;
     ++g_typeCount[type];
     const int mode = Mode();
     if (!mode)
-        return false;
+        return slotHide;
     const unsigned n = Index();
     if (unit == n)
     {
@@ -207,16 +238,13 @@ bool Hide(ID3D11DeviceContext* ctx, int type, unsigned a, unsigned b, unsigned c
         {
             ListInfo l;
             if (FindList(static_cast<ID3D11CommandList*>(p), &l))
-            {
                 g_selectedList = l;
-                g_targetCtx.store(l.ctx, std::memory_order_relaxed);
-            }
         }
     }
     const bool hide = (mode == 1 && unit == n) || (mode == 2 && unit >= n) || (mode == 3 && unit < n);
     if (hide)
         ++g_hidden;
-    return hide;
+    return hide || slotHide;
 }
 
 using DrawIndexedFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
@@ -416,11 +444,17 @@ void OnPresent(ID3D11Device* gameDevice)
         if (d.ctx.load(std::memory_order_relaxed))
             d.finishedLastFrame.store(d.finished.exchange(0));
 
-    const int mode = Mode(), inner = InnerMode();
-    const unsigned n = Index(), m = InnerIndex();
-    const int target = g_targetCtx.load();
-    static int lastMode = 0, lastInner = 0;
-    static unsigned lastIndex = ~0u, lastInnerIndex = ~0u;
+    // Slot counts of the frame just closed (worker threads may already be recording the next: approximate).
+    const unsigned slotDraws = g_slotDraws.exchange(0), slotHidden = g_slotHidden.exchange(0), slotMax = g_slotMax.exchange(0);
+    const unsigned hitsIndexed = g_slotHitsIndexed.exchange(0), hitsPlain = g_slotHitsPlain.exchange(0);
+    ID3D11Buffer* buffers[4];
+    for (int i = 0; i < 4; ++i)
+        buffers[i] = g_slotBuffers[i].exchange(nullptr);
+
+    const int mode = Mode(), slotMode = SlotMode();
+    const unsigned n = Index(), slot = SlotIndex();
+    static int lastMode = 0, lastSlotMode = 0;
+    static unsigned lastIndex = ~0u, lastSlot = ~0u;
     static unsigned long long nextStats = 0;
     const unsigned long long now = GetTickCount64();
     if (mode && (mode != lastMode || n != lastIndex))
@@ -449,22 +483,27 @@ void OnPresent(ID3D11Device* gameDevice)
         lastMode = 0;
         lastIndex = ~0u;
     }
-    if (inner && target >= 0 && (inner != lastInner || m != lastInnerIndex))
+    if (slotMode && (slotMode != lastSlotMode || slot != lastSlot))
     {
-        char what[200];
-        Describe(g_def[target].innerSel, what, sizeof(what));
-        BPVR_LOG("draw walker: inside deferred context #%d's lists, mode %d, M = %u: draw M is %s; %u draw(s) hidden since", target,
-                 inner, m, what, g_def[target].innerHidden.exchange(0));
-        lastInner = inner;
-        lastInnerIndex = m;
+        char bufs[120] = "";
+        size_t k = 0;
+        for (ID3D11Buffer* b : buffers)
+            if (b)
+                k += snprintf(bufs + k, sizeof(bufs) - k, "%s%p", k ? ", " : "", static_cast<void*>(b));
+        BPVR_LOG("draw walker: slot mode %d, B = %u: slot B drawn by %u DrawIndexedInstancedIndirect (args +%u) and %u "
+                 "DrawInstancedIndirect (args +%u) last frame%s%s; %u indirect draw(s) hidden of %u, highest slot %u",
+                 slotMode, slot, hitsIndexed, slot * 20, hitsPlain, slot * 16, k ? ", args buffers " : "", bufs, slotHidden,
+                 slotDraws, slotMax);
+        lastSlotMode = slotMode;
+        lastSlot = slot;
     }
-    else if (!inner && lastInner)
+    else if (!slotMode && lastSlotMode)
     {
-        BPVR_LOG("draw walker: inside lists off");
-        lastInner = 0;
-        lastInnerIndex = ~0u;
+        BPVR_LOG("draw walker: slot mode off");
+        lastSlotMode = 0;
+        lastSlot = ~0u;
     }
-    if (mode && now >= nextStats)
+    if ((mode || slotMode) && now >= nextStats)
     {
         nextStats = now + 10000;
         char b[220];
@@ -472,8 +511,9 @@ void OnPresent(ID3D11Device* gameDevice)
         int contexts = 0;
         for (const Deferred& d : g_def)
             contexts += d.ctx.load(std::memory_order_relaxed) != nullptr;
-        BPVR_LOG("draw walker: frame of %u units (%s); %d deferred contexts, %lld deferred draws in 10 s", units, b, contexts,
-                 g_deferredDraws.exchange(0));
+        BPVR_LOG("draw walker: frame of %u units (%s); %d deferred contexts, %lld deferred draws in 10 s; %u indirect draws, "
+                 "highest slot %u",
+                 units, b, contexts, g_deferredDraws.exchange(0), slotDraws, slotMax);
     }
 }
 

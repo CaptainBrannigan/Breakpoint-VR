@@ -847,3 +847,15 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   becomes the target, and "Inside N's list" (0 off, 1 hide M, 2 M and after; M = hundreds × 100 + ones) hides draws
   by number within each list that context records. The log names the context, how many lists it records a frame,
   and draw M.
+- **Live (2026-11-25), inside-list walk: jittered.** Unit 35's list was recorded by a different worker context
+  almost every frame (#8, #5, #3, #7, #9, #4, #2, #6). The game distributes its lists over **10 deferred contexts** in a
+  varying order, so "draw M of the recording context's lists" hit a random list each frame. About 375k deferred draws
+  per second (roughly 4,000 per frame at ~90 fps).
+- **The draws inside the lists are mostly `DrawIndexedInstancedIndirect`** reading one shared args buffer at per-batch
+  offsets (+0, +100, +120, +160 … +10200, all multiples of 20), plus some `DrawIndexedInstanced` (e.g. 6 indices × 128
+  instances, 2520 × 40, 924 × 15), `DrawIndexed`, `Draw` and `Dispatch` (16×16, 9×1, 4×4). GPU-driven batches: args
+  offset / 20 is a per-batch slot, the same every frame whichever thread records it.
+- **Slot walker (replaces inside-list):** "Indirect slot mode" (0 off, 1 hide B, 2 B and after, 3 before B), and B
+  = hundreds × 100 + ones. It hides `DrawIndexedInstancedIndirect` (slot = offset / 20) and `DrawInstancedIndirect`
+  (slot = offset / 16) on every context, independently of the unit walker. It logs how many draws used slot B last
+  frame, their args buffers, and the highest slot seen.
