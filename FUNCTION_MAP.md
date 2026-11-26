@@ -832,3 +832,18 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   - modes: 0 off, 1 hide N, 2 hide N and after, 3 hide before N, with N = hundreds × 100 + ones;
   - the log describes unit N when the selection changes, and the frame's totals by type every 10 s (plus
     deferred-context draws, if d3d11 shares that code).
+- **Live (2026-11-25), first walk (AER on, mode 2):**
+  - the switch found the shader table (16.8 s scan) and swapped the five slots; it was re-applied at each stereo
+    start and on toggling. **With occlusion off the bushes and rocks still flicker in AER**, so either occlusion
+    isn't the cause or the engine doesn't read the table when it culls (check: does two-view mode 2's right-eye edge
+    culling go away?);
+  - all 10 walker hooks installed; d3d11 gives deferred contexts their own code, so they were not counted;
+  - **a frame is ~227 units:** 67 command-list replays, 78 dispatches (most 1×1×1 or 1×32×1), ~13–17 DrawIndexed,
+    ~51–63 Draw, 2 DrawIndexedInstanced, 1 DrawIndexedInstancedIndirect, 5 DrawInstancedIndirect. The scene is
+    recorded on worker threads' deferred contexts and replayed;
+  - **unit 35 (a replay) holds some of the flickering bushes; unit 41 some of the rocks.**
+- **Walker level 2 (built, not yet installed):** the deferred contexts' draws and FinishCommandList are hooked too;
+  each recorded list is tied to its recording context and its draw breakdown. When unit N is a replay, its context
+  becomes the target, and "Inside N's list" (0 off, 1 hide M, 2 M and after; M = hundreds × 100 + ones) hides draws
+  by number within each list that context records. The log names the context, how many lists it records a frame,
+  and draw M.
