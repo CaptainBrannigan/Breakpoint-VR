@@ -30,6 +30,8 @@ const Entry kEntries[] = {
      "0 off, 1 up/down only, 2 full"},
     {"AlternatingEye", "Rendering", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1, 0,
      "", "one eye per frame"},
+    {"GpuOcclusion", "Rendering", "GPU occlusion culling", Column::Technical, Kind::Toggle, &kGpuOcclusion, 0, 1, 1, 0, "",
+     "off = no Hi-Z test in stereo"},
     {"SubmitWithPose", "Rendering", "Submit with render pose", Column::Technical, Kind::Toggle, &kSubmitWithPose, 0, 1, 1, 0, "",
      nullptr},
     {"SeparateTaaHistory", "Rendering", "Keep the eyes' TAA apart", Column::Technical, Kind::Toggle, &kSeparateTaaHistory, 0, 1, 1, 0,
@@ -81,6 +83,12 @@ const Entry kEntries[] = {
      nullptr},
     {"StickFullDeflection", "Controls", "Stick full deflection", Column::Weapons, Kind::Float, &kStickFullDeflection, 0.5f, 1.0f,
      0.01f, 2, "", nullptr},
+    // Draw walker (drawwalk.cpp): hides the game's draws by number, N = hundreds x 100 + ones.
+    {"DrawWalkMode", "Draw walker", "Draw walker mode", Column::Weapons, Kind::Int, &kDrawWalkMode, 0, 3, 1, 0, "",
+     "0 off, 1 hide N, 2 N on, 3 before N"},
+    {"DrawWalkHundreds", "Draw walker", "Draw number N (hundreds)", Column::Weapons, Kind::Int, &kDrawWalkHundreds, 0, 199, 1, 0,
+     "x100", nullptr},
+    {"DrawWalkOnes", "Draw walker", "Draw number N (ones)", Column::Weapons, Kind::Int, &kDrawWalkOnes, 0, 99, 1, 0, "", nullptr},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 

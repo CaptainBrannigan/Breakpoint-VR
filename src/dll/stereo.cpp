@@ -1,6 +1,7 @@
 #include "stereo.h"
 
 #include "crashlog.h"
+#include "cull.h"
 #include "game.h"
 #include "log.h"
 #include "settings.h"
@@ -179,6 +180,7 @@ void TeardownLocked(const char* why)
         g_jitterForced = false;
     }
     RestoreGameCamera(); // flat again: the game camera's own FOV
+    cull::Restore();     // flat again: the game's own GPU occlusion culling
     if (g_aerSkipping)
     {
         Write<unsigned char>(g_main + kViewSkip, 0); // alternating eye: the main view renders again
@@ -967,6 +969,7 @@ void UpdateEyesLocked()
     // IK groundwork: after the eyes are placed (so the camera isn't moved by it), the render test (game.cpp).
     PoseRenderTest(ReadGate().localPlayer, settings::kIkRenderTest);
     taa::OnStereoFrame(g_main, g_view2); // TAA history per eye: find / hook the TAA object, log
+    cull::OnStereoFrame();               // GPU occlusion switch (kGpuOcclusion)
     stamp.valid = true;
     stamp.stereo = true;
     memcpy(stamp.head, stampHead, sizeof(stamp.head)); // alternating eye: the pair's head pose

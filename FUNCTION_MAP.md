@@ -796,3 +796,39 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
 - **Repository (2026-11-25):** source, tools, third_party and this file moved to `C:\Dev\VR Mod\Breakpoint\Files`
   (git, staged, not committed). The Ghidra project and backups, Scylla, and `analysis\` stay in
   `C:\Dev\VR Mod\Breakpoint`. Scripts write to `analysis\` by absolute path; usage comments point at `Files\`.
+
+## GPU occlusion switch and draw walker (2026-11-25, branch gpu-occlusion-and-draw-walker; built, not yet run)
+
+- **AER pop-in, refined (user):** cave-wall rocks, cliffs, ferns and vines on and around the terrain pop, even up
+  close, the same in every projection mode. The motorcycle and car don't, and neither does grass. That points at
+  the GPU-culled static prop batches and their Hi-Z test: in AER the previous frame's depth is always the other
+  eye's. (A per-eye engine-state swap was tried on branch `aer-per-eye-engine-state`: worse, see its notes.)
+- **The culling shader table:**
+  - `GRB.exe+79CE70` fills a 0x10B8-byte pointer array at `[shaderManager+0x44]` (accessor `GRB.exe+7911B0` =
+    `array + idx*8`; the manager comes through `GRB.exe+708AF0` from `GRB.exe+770E40`).
+  - Compute shader objects: 0x38 bytes, vtable `GRB.exe+4580680`, `+0x08` the ID3D11ComputeShader (device `+0x58`
+    vfunc `+0x90`), `+0x10` the bytecode pointer (the container is unloaded afterwards), `+0x18` the bytecode size.
+    Init: `GRB.exe+2AD1D0`.
+  - Each occlusion slot and its no-occlusion twin (index → bytecode size):
+
+    | Occlusion version | No-occlusion version |
+    | --- | --- |
+    | ClusterCulling 0x25 → 12688 | ClusterCullingNoOcclusion 0x26 → 9744 |
+    | ClusterCullingNoTriangleCulling 0x28 → 8236 | ClusterCullingNoOcclusionNoTriangleCulling 0x27 → 5252 |
+    | ClusteredInstanceCulling 0x2B → 9548 | ClusteredInstanceCullingNoOcclusion 0x2D → 6220 |
+    | ClusteredInstanceCullingNoClusters 0x2C → 8568 | ClusteredInstanceCullingNoOcclusionNoClusters 0x2E → 5276 |
+    | IndexedInstanceCulling 0xE8 → 6644 | IndexedInstanceCullingNoOcclusion 0xE9 → 3776 |
+
+- **`cull.cpp` (kGpuOcclusion, dashboard "GPU occlusion culling", on = the game's):**
+  - when it's turned off, a background scan finds the table: compute-shader objects by vtable and the
+    ClusteredInstanceCulling size, then the slot pointing at one, checked by all ten sizes;
+  - while stereo runs, each occlusion slot then points at its twin (data only), and the game's pointers go back
+    when stereo stops or the setting is on again;
+  - logged as "GPU occlusion switch". Open: whether the engine reads the table at dispatch time or caches it.
+- **`drawwalk.cpp` (dashboard "Draw walker", right column):**
+  - MinHook on the D3D11 context methods (DrawIndexed, Draw, DrawIndexedInstanced, DrawInstanced, DrawAuto, both
+    Indirect draws, Dispatch, DispatchIndirect, ExecuteCommandList), found on the dummy device;
+  - every call on the game's immediate context is a numbered unit, from 0 each frame (Present closes the frame);
+  - modes: 0 off, 1 hide N, 2 hide N and after, 3 hide before N, with N = hundreds × 100 + ones;
+  - the log describes unit N when the selection changes, and the frame's totals by type every 10 s (plus
+    deferred-context draws, if d3d11 shares that code).

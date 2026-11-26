@@ -18,6 +18,8 @@ inline int kProjectionMode = 0;            // 0 centred + crop; 1 off-centre up/
                                            // axes (live 2026-11-25: right eye's outer edge occlusion-culled)
 inline bool kAlternatingEye = false;       // alternating-eye rendering: one eye per frame (the other view skipped, view
                                            // +0x92), pairs sharing one head pose published together (stereo.cpp)
+inline bool kGpuOcclusion = true;          // the game's GPU occlusion culling; off: while stereo runs, its culling shaders
+                                           // are swapped for their no-occlusion twins (cull.cpp; AER pop-in test)
 inline bool kWideGameCamera = false;       // NOT in the dashboard (concluded test): the game camera's FOV kept at least the
                                            // headset's (+15 deg). Live 2026-11-25: applied 125 deg, terrain/AO band unchanged
 inline bool kSubmitWithPose = true;        // stamp each frame with the head pose it was rendered for
@@ -61,6 +63,10 @@ inline bool kGripDoubleTapBumpers = true;  // grip double tap = LB / RB, only on
 inline bool kBothRestsStart = true;        // both thumbrests held together = Start
 inline float kBothRestsSeconds = 0.6f;     // how long
 inline float kStickFullDeflection = 0.92f; // VR stick travel that counts as full
+// Draw walker (drawwalk.cpp): hides the game's draws by number to find which one renders something.
+inline int kDrawWalkMode = 0;              // 0 off, 1 hide unit N, 2 hide N and after, 3 hide before N
+inline int kDrawWalkHundreds = 0;          // N = hundreds x 100 + ones
+inline int kDrawWalkOnes = 0;
 
 // ---- The table the dashboard tab draws ----
 enum class Column

@@ -3,6 +3,8 @@
 
 #include "hooks.h"
 
+#include "drawwalk.h"
+
 #include "log.h"
 #include "settings.h"
 #include "stereo.h"
@@ -243,6 +245,15 @@ std::atomic<bool> g_swapChainWindowed{true}; // exclusive fullscreen keeps the r
 
 void OnPresent(IDXGISwapChain* swapChain)
 {
+    {
+        // The draw walker's frame ends here (it numbers the game's draws on this device's immediate context).
+        ID3D11Device* gameDevice = nullptr;
+        if (SUCCEEDED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&gameDevice))) && gameDevice)
+        {
+            drawwalk::OnPresent(gameDevice);
+            gameDevice->Release();
+        }
+    }
     stereo::OnPresent();
     LogXInputUse();
     vr::FrameStamp stamp; // flat unless stereo is running
@@ -481,6 +492,8 @@ bool InstallPresent()
         if (dxgiDevice)
             dxgiDevice->Release();
     }
+    if (ctx && dev)
+        drawwalk::Install(dev, ctx); // the context methods' code is d3d11's, shared with the game's device
     if (ctx)
         ctx->Release();
     if (sc)
