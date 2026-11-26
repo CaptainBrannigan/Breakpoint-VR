@@ -755,6 +755,10 @@ void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
     const UINT dst = stamp.eye == 0 ? 0 : half;
     D3D11_BOX box{src, 0, 0, src + half, desc.Height, 1};
     context->CopySubresourceRegion(g_pair.tex, 0, dst, 0, 0, backBuffer, 0, &box);
+    // The window (the TV) would otherwise show the left half swapping between the eyes every frame and a stale right
+    // half: before the game's Present it gets both eyes from this texture instead, each in its own half (one GPU copy;
+    // the frame pacing stays the game's -- MOHW skipped the right-eye Presents instead).
+    context->CopyResource(backBuffer, g_pair.tex);
     if (stamp.eye == 0)
     {
         g_pair.leftPair = stamp.pairId;
