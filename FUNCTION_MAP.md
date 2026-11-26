@@ -813,3 +813,35 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
     setting is off and at teardown (only if the views still hold what was lent);
   - with per-eye engine state, the same eye's previous render goes into the previous blocks for the whole frame
     (AerPreviousFrame).
+- **Per-eye engine state, live (2026-11-25): worse.** The swap ran cleanly (no refusals, no crash; TAA eye detection
+  100%, the eye's own previous frame given in 100% of runs, no next-frame overlap). But:
+  - meshes flickered around the edge of the terrain overhead;
+  - nearby vehicles (motorcycles, a car) looked like cardboard cutouts, with no depth between them;
+  - glitches in general were hard to tell apart.
+
+  Reading: more of the engine's per-object render data is tied to the scene renderer than the swap covers.
+  Keep the setting off; on master the shared-state version (draft 3) stays.
+- **That session ran in exclusive fullscreen** (`WindowMode=2`): the windowed-only 1.5× render scale didn't apply, so
+  the back buffer was 3840×2160 (1920 px per eye instead of 2880; ~170 fps, 86 pairs/s). The return of the mode 2
+  head-turn shimmer most likely comes from that, not from the mode switching.
+- **GPU culling shader table (for an occlusion-off switch; not built yet).**
+  - FUN `GRB.exe+79CE70` fills a 0x10B8-byte pointer array at `[shaderManager+0x44]` (accessor `GRB.exe+7911B0` =
+    `array + idx*8`; the manager is passed by `GRB.exe+708AF0` → `GRB.exe+770E40`).
+  - Compute shader objects: 0x38 bytes, vtable `GRB.exe+4580680`, `+0x08` the ID3D11ComputeShader (device `+0x58`
+    vfunc `+0x90`), `+0x10` bytecode pointer (into the shader container, which is unloaded afterwards), `+0x18`
+    bytecode size. Init: `GRB.exe+2AD1D0`; wrapper `GRB.exe+75D560`.
+  - Each occlusion slot and its no-occlusion twin (index → bytecode size):
+
+    | Occlusion version | No-occlusion version |
+    | --- | --- |
+    | ClusterCulling 0x25 → 12688 | ClusterCullingNoOcclusion 0x26 → 9744 |
+    | ClusterCullingNoTriangleCulling 0x28 → 8236 | ClusterCullingNoOcclusionNoTriangleCulling 0x27 → 5252 |
+    | ClusteredInstanceCulling 0x2B → 9548 | ClusteredInstanceCullingNoOcclusion 0x2D → 6220 |
+    | ClusteredInstanceCullingNoClusters 0x2C → 8568 | ClusteredInstanceCullingNoOcclusionNoClusters 0x2E → 5276 |
+    | IndexedInstanceCulling 0xE8 → 6644 | IndexedInstanceCullingNoOcclusion 0xE9 → 3776 |
+
+  - Plan: find the table at runtime (shader objects by vtable + size, then the slot pointing at them); while
+    stereo runs, point each occlusion slot at its twin (data only), and restore afterwards.
+- **AER pop-in, refined (user):** cave-wall rocks, cliffs, ferns and vines on and around the terrain pop, even up
+  close; the motorcycle and car don't; grass doesn't. Points at the GPU-culled static prop batches and their Hi-Z
+  test (in AER the previous frame's depth is always the other eye's).
