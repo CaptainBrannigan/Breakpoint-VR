@@ -874,3 +874,27 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   - "Second view renders" (kAerTestSecondView): the second view isn't skipped and renders the right eye every frame
     as in two-view stereo, while the main view still alternates;
   - with the game's own fps cap at ~40 in AER (no build needed): the frame-rate test.
+- **Live results (2026-11-26):**
+  - **Frame cap** (the game's own FpsLimit): no pop-in at 70 fps or below; at 80 none at first, then some; at 90 it is
+    everywhere; at 120 less than at 90. The log agrees with the caps (70 = 350 pairs per 10 s, 80 = 399).
+  - **"Same eye twice": no difference.** The sideways swing (2) is not the cause.
+  - **"Second view renders": fixes it, even uncapped. Confounded:** rendering the second view costs about what
+    two-view stereo does. At the 70 cap the log went from 350 pairs per 10 s to 339, 263 and 286 (about 53 to 60 fps;
+    frame callbacks 605 and 528 per 10 s). The test puts the game under the ~70 fps threshold whatever the cap, so it
+    does not separate (1) from (3).
+  - **Reading:** the frame rate is the one variable that predicts the pop-in. Two-view stereo never runs above about
+    40 to 50 fps, so "regular stereo doesn't have it" is confounded the same way.
+    90 being worse than 120 hints at a fixed-time delay beating against the frame period: something finishes some
+    milliseconds after it is asked for, and is used 1 frame later at one rate and 2 frames later at another. Not tested.
+  - **Waterfall:** at the 70 cap a waterfall's shader didn't load, sometimes in one eye only (in AER each eye is a
+    different frame, so it was missing on some frames). Turning "Second view renders" on fixed it, and it stayed fixed
+    after turning it off. Something the second view asked for (streaming, a shader compile) loaded and stayed.
+  - **Next tests that separate the causes:**
+    (a) stereo off (flat on the headset screen), uncapped or at 90, in the same spot: if the game pops by itself above
+        ~80 fps, it is the engine at high frame rates and the cap is the fix;
+    (b) AER uncapped with the second view posed every frame but still skipped: does the skipped view's stale camera
+        feed something shared (streaming, LOD, batch slots)?
+    (c) the driver's low-latency mode (fewer frames queued), uncapped: does the CPU-GPU queue depth matter?
+- **Best visuals so far (user, 2026-11-26):** AER + projection mode 2 + per-eye TAA history + the 70 fps cap, with the
+  game settings and mod overrides saved in `configs/best-visuals-2026-11-26/` (README there). The game had reverted
+  GRB.ini twice by then; the `BOOT` marker next to GRB.ini is a suspect (README).
