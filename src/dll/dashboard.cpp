@@ -21,7 +21,12 @@ constexpr int kTitleHeight = 80, kColumnCount = 3;
 constexpr int kColumnX[kColumnCount] = {30, 815, 1600};
 constexpr int kColumnWidth = 755;
 constexpr int kHeaderHeight = 42, kRowHeight = 36, kButtonWidth = 52, kButtonGap = 6, kToggleWidth = 120;
-const char* const kColumnTitles[kColumnCount] = {"Technical", "Body and IK", "Weapons and in-game"};
+const char* const kColumnTitles[kColumnCount] = {"Technical", "Body", "Weapons and in-game"};
+// Each column scrolls on its own when its settings don't fit: the thumbstick / wheel over it, or its scroll bar (drag
+// the thumb, click the track to page).
+constexpr int kContentTop = kTitleHeight + kHeaderHeight + 6, kContentBottom = kHeight - 10;
+constexpr int kVisibleHeight = kContentBottom - kContentTop;
+constexpr int kScrollBarWidth = 26, kScrollGap = 10, kScrollStep = 3 * kRowHeight, kMinThumb = 60;
 
 std::mutex g_mutex;
 std::atomic<bool> g_stop{false};
@@ -37,6 +42,35 @@ struct HitBox
 };
 std::vector<HitBox> g_hits;
 int g_hover = -1;
+RECT g_clip{0, 0, kWidth, kHeight}; // the area buttons are drawn in (their hit boxes are cut to it)
+float g_mouseX = -1.0f, g_mouseY = -1.0f;
+
+struct ScrollState
+{
+    int offset = 0;  // px the column is scrolled down
+    int content = 0; // its height at the last draw
+    bool shown = false;
+    RECT track{}, thumb{};
+    float pxPerThumbPx = 0.0f; // scroll offset per pixel of thumb movement
+};
+ScrollState g_scroll[kColumnCount];
+int g_dragColumn = -1;
+float g_dragStartY = 0.0f;
+int g_dragStartOffset = 0;
+
+int Clamp(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+int MaxScroll(int col)
+{
+    const int over = g_scroll[col].content - kVisibleHeight;
+    return over > 0 ? over : 0;
+}
+bool Inside(const RECT& r, float x, float y)
+{
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+}
 
 class Canvas
 {
@@ -80,6 +114,26 @@ public:
         DrawTextA(m_dc, t, -1, &r, format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         SelectObject(m_dc, old);
     }
+    int TextWidth(const char* t, HFONT f)
+    {
+        HGDIOBJ old = SelectObject(m_dc, f);
+        SIZE size{};
+        GetTextExtentPoint32A(m_dc, t, static_cast<int>(strlen(t)), &size);
+        SelectObject(m_dc, old);
+        return size.cx;
+    }
+    // Drawing is cut to r from here on; nullptr = the whole canvas again.
+    void Clip(const RECT* r)
+    {
+        if (!r)
+        {
+            SelectClipRgn(m_dc, nullptr);
+            return;
+        }
+        HRGN region = CreateRectRgnIndirect(r);
+        SelectClipRgn(m_dc, region);
+        DeleteObject(region);
+    }
     void Upload(::vr::VROverlayHandle_t handle)
     {
         GdiFlush();
@@ -113,14 +167,60 @@ HFONT MakeFont(int height, int weight)
 
 const COLORREF kBackground = RGB(22, 24, 28), kRowA = RGB(30, 33, 38), kRowB = RGB(36, 39, 45), kText = RGB(230, 232, 236),
                kDim = RGB(150, 156, 166), kButton = RGB(58, 63, 72), kHover = RGB(80, 118, 170), kOn = RGB(46, 125, 72),
-               kAccent = RGB(214, 170, 72);
+               kAccent = RGB(214, 170, 72), kThumb = RGB(96, 104, 118);
 
 void DrawButton(Canvas& c, const RECT& r, const char* text, HFONT f, COLORREF color, int index, int steps)
 {
+    RECT hit;
+    if (!IntersectRect(&hit, &r, &g_clip))
+        return; // scrolled out of sight
     const int mine = static_cast<int>(g_hits.size());
-    g_hits.push_back(HitBox{r, index, steps});
+    g_hits.push_back(HitBox{hit, index, steps});
     c.Fill(r, mine == g_hover ? kHover : color);
     c.Text(text, r, f, kText, DT_CENTER);
+}
+
+// Each column's height: a header per group, a row per setting (the same walk DrawMenu does).
+void MeasureColumns()
+{
+    const char* lastGroup[kColumnCount] = {};
+    for (ScrollState& s : g_scroll)
+        s.content = 0;
+    for (int i = 0, n = settings::EntryCount(); i < n; ++i)
+    {
+        const settings::Entry& e = settings::EntryAt(i);
+        const int col = static_cast<int>(e.column);
+        if (!lastGroup[col] || strcmp(lastGroup[col], e.group) != 0)
+        {
+            g_scroll[col].content += kHeaderHeight;
+            lastGroup[col] = e.group;
+        }
+        g_scroll[col].content += kRowHeight;
+    }
+    for (int col = 0; col < kColumnCount; ++col)
+    {
+        g_scroll[col].offset = Clamp(g_scroll[col].offset, 0, MaxScroll(col));
+        g_scroll[col].shown = MaxScroll(col) > 0;
+    }
+}
+
+void DrawScrollBar(Canvas& c, int col)
+{
+    ScrollState& s = g_scroll[col];
+    if (!s.shown)
+        return;
+    const int right = kColumnX[col] + kColumnWidth;
+    s.track = RECT{right - kScrollBarWidth, kContentTop, right, kContentBottom};
+    c.Fill(s.track, kRowA);
+    int thumbHeight = kVisibleHeight * kVisibleHeight / s.content;
+    if (thumbHeight < kMinThumb)
+        thumbHeight = kMinThumb;
+    const int travel = kVisibleHeight - thumbHeight;
+    const int top = kContentTop + (travel > 0 ? travel * s.offset / MaxScroll(col) : 0);
+    s.thumb = RECT{s.track.left + 3, top, s.track.right - 3, top + thumbHeight};
+    s.pxPerThumbPx = travel > 0 ? static_cast<float>(MaxScroll(col)) / travel : 0.0f;
+    const bool active = g_dragColumn == col || Inside(s.thumb, g_mouseX, g_mouseY);
+    c.Fill(s.thumb, active ? kHover : kThumb);
 }
 
 void DrawMenu(Canvas& c)
@@ -128,73 +228,86 @@ void DrawMenu(Canvas& c)
     static HFONT title = MakeFont(34, FW_BOLD), column = MakeFont(28, FW_BOLD), header = MakeFont(24, FW_BOLD),
                  row = MakeFont(22, FW_NORMAL), small = MakeFont(18, FW_NORMAL);
     g_hits.clear();
+    MeasureColumns();
     RECT all{0, 0, kWidth, kHeight};
+    c.Clip(nullptr);
+    g_clip = all;
     c.Fill(all, kBackground);
     RECT t{kColumnX[0], 0, kWidth - 30, kTitleHeight};
     c.Text("Breakpoint VR settings", t, title, kAccent, DT_LEFT);
     RECT hint{kColumnX[0] + 420, 0, kWidth - 30, kTitleHeight};
-    c.Text("Changes apply and save immediately", hint, small, kDim, DT_LEFT);
+    c.Text("Changes apply and save immediately. A long column scrolls: thumbstick over it, or its bar", hint, small, kDim,
+           DT_LEFT);
 
     int y[kColumnCount];
+    int width[kColumnCount];
+    RECT area[kColumnCount];
     const char* lastGroup[kColumnCount] = {};
     int parity[kColumnCount] = {};
     for (int col = 0; col < kColumnCount; ++col)
     {
         RECT r{kColumnX[col], kTitleHeight, kColumnX[col] + kColumnWidth, kTitleHeight + kHeaderHeight};
         c.Text(kColumnTitles[col], r, column, kText, DT_LEFT);
-        y[col] = kTitleHeight + kHeaderHeight + 6;
+        y[col] = kContentTop - g_scroll[col].offset;
+        width[col] = kColumnWidth - (g_scroll[col].shown ? kScrollBarWidth + kScrollGap : 0);
+        area[col] = RECT{kColumnX[col], kContentTop, kColumnX[col] + width[col], kContentBottom};
     }
     for (int i = 0, n = settings::EntryCount(); i < n; ++i)
     {
         const settings::Entry& e = settings::EntryAt(i);
         const int col = static_cast<int>(e.column);
         const int x = kColumnX[col];
+        const int w = width[col];
+        c.Clip(&area[col]);
+        g_clip = area[col];
         if (!lastGroup[col] || strcmp(lastGroup[col], e.group) != 0)
         {
-            RECT h{x, y[col] + 6, x + kColumnWidth, y[col] + kHeaderHeight};
-            c.Text(e.group, h, header, kAccent, DT_LEFT);
+            RECT h{x, y[col] + 6, x + w, y[col] + kHeaderHeight};
+            if (h.bottom > kContentTop && h.top < kContentBottom)
+                c.Text(e.group, h, header, kAccent, DT_LEFT);
             y[col] += kHeaderHeight;
             lastGroup[col] = e.group;
             parity[col] = 0;
         }
-        RECT r{x, y[col], x + kColumnWidth, y[col] + kRowHeight};
+        RECT r{x, y[col], x + w, y[col] + kRowHeight};
         y[col] += kRowHeight;
-        if (r.bottom > kHeight)
+        const COLORREF shade = (parity[col]++ & 1) ? kRowB : kRowA;
+        if (r.bottom <= kContentTop || r.top >= kContentBottom)
             continue;
-        c.Fill(r, (parity[col]++ & 1) ? kRowB : kRowA);
-        const int right = x + kColumnWidth - 8, top = r.top + 3, bottom = r.bottom - 3;
+        c.Fill(r, shade);
+        const int right = x + w - 8, top = r.top + 3, bottom = r.bottom - 3;
         if (e.kind == settings::Kind::Button)
         {
             RECT b{x + 12, top, right, bottom};
             DrawButton(c, b, e.label, row, kButton, i, 0);
             continue;
         }
-        RECT label{x + 12, r.top, e.kind == settings::Kind::Toggle ? right - kToggleWidth - 8 : x + 400, r.bottom};
-        c.Text(e.label, label, row, kText, DT_LEFT | DT_END_ELLIPSIS);
+        // Label from the left, the control on the right; the note (dimmed) in whatever space is left between them.
         const float v = settings::ValueOf(e);
-        if (e.kind == settings::Kind::Toggle)
+        const bool toggle = e.kind == settings::Kind::Toggle;
+        const int buttonsLeft = toggle ? right - kToggleWidth : right - 4 * kButtonWidth - 3 * kButtonGap;
+        char value[64] = "";
+        if (!toggle)
+            snprintf(value, sizeof(value), "%.*f %s", e.kind == settings::Kind::Float ? e.decimals : 0, v, e.unit);
+        const int valueLeft = toggle ? buttonsLeft : buttonsLeft - 12 - c.TextWidth(value, row);
+        RECT label{x + 12, r.top, valueLeft - 12, r.bottom};
+        c.Text(e.label, label, row, kText, DT_LEFT | DT_END_ELLIPSIS);
+        const int labelEnd = x + 12 + c.TextWidth(e.label, row);
+        if (e.note && labelEnd + 20 < valueLeft - 16)
         {
-            if (e.note)
-            {
-                RECT note{x + 400, r.top, right - kToggleWidth - 12, r.bottom};
-                c.Text(e.note, note, small, kDim, DT_RIGHT);
-            }
-            RECT b{right - kToggleWidth, top, right, bottom};
+            RECT note{labelEnd + 20, r.top, valueLeft - 16, r.bottom};
+            c.Text(e.note, note, small, kDim, DT_RIGHT | DT_END_ELLIPSIS);
+        }
+        if (toggle)
+        {
+            RECT b{buttonsLeft, top, right, bottom};
             DrawButton(c, b, v != 0.0f ? "ON" : "OFF", row, v != 0.0f ? kOn : kButton, i, 1);
             continue;
         }
+        RECT valueRect{valueLeft, r.top, buttonsLeft - 12, r.bottom};
+        c.Text(value, valueRect, row, kText, DT_RIGHT);
         const char* labels[4] = {"--", "-", "+", "++"};
         const int steps[4] = {-10, -1, 1, 10};
-        const int buttonsLeft = right - 4 * kButtonWidth - 3 * kButtonGap;
-        char value[64];
-        snprintf(value, sizeof(value), "%.*f %s", e.kind == settings::Kind::Float ? e.decimals : 0, v, e.unit);
-        RECT valueRect{x + 400, r.top, buttonsLeft - 12, r.bottom};
-        if (e.note)
-        {
-            RECT note{x + 400, r.top, buttonsLeft - 140, r.bottom};
-            c.Text(e.note, note, small, kDim, DT_LEFT);
-        }
-        c.Text(value, valueRect, row, kText, DT_RIGHT);
         for (int b = 0; b < 4; ++b)
         {
             const int left = buttonsLeft + b * (kButtonWidth + kButtonGap);
@@ -202,6 +315,58 @@ void DrawMenu(Canvas& c)
             DrawButton(c, br, labels[b], row, kButton, i, steps[b]);
         }
     }
+    c.Clip(nullptr);
+    g_clip = all;
+    for (int col = 0; col < kColumnCount; ++col)
+        DrawScrollBar(c, col);
+}
+
+// The mouse moved / clicked at (px, py) with y from the top. True when the scroll bars took it.
+bool ScrollMouse(int eventType, float px, float py)
+{
+    if (eventType == ::vr::VREvent_MouseButtonUp)
+    {
+        const bool was = g_dragColumn >= 0;
+        g_dragColumn = -1;
+        return was;
+    }
+    if (g_dragColumn >= 0)
+    {
+        if (eventType == ::vr::VREvent_MouseMove)
+        {
+            const ScrollState& s = g_scroll[g_dragColumn];
+            const int offset = g_dragStartOffset + static_cast<int>((py - g_dragStartY) * s.pxPerThumbPx);
+            g_scroll[g_dragColumn].offset = Clamp(offset, 0, MaxScroll(g_dragColumn));
+        }
+        return true;
+    }
+    if (eventType != ::vr::VREvent_MouseButtonDown)
+        return false;
+    for (int col = 0; col < kColumnCount; ++col)
+    {
+        ScrollState& s = g_scroll[col];
+        if (!s.shown || !Inside(s.track, px, py))
+            continue;
+        if (Inside(s.thumb, px, py))
+        {
+            g_dragColumn = col;
+            g_dragStartY = py;
+            g_dragStartOffset = s.offset;
+        }
+        else // the track above / below the thumb: a page
+            s.offset = Clamp(s.offset + (py < s.thumb.top ? -1 : 1) * (kVisibleHeight - kRowHeight), 0, MaxScroll(col));
+        return true;
+    }
+    return false;
+}
+
+// A wheel / thumbstick notch: scrolls the column under the laser.
+void ScrollWheel(float ydelta)
+{
+    for (int col = 0; col < kColumnCount; ++col)
+        if (g_mouseX >= kColumnX[col] && g_mouseX < kColumnX[col] + kColumnWidth && g_scroll[col].shown)
+            g_scroll[col].offset =
+                Clamp(g_scroll[col].offset - static_cast<int>(ydelta * kScrollStep), 0, MaxScroll(col));
 }
 
 int HitTest(float px, float py)
@@ -254,9 +419,26 @@ void ThreadProc()
             }
             if (!got)
                 break;
-            if (ev.eventType == ::vr::VREvent_MouseMove || ev.eventType == ::vr::VREvent_MouseButtonDown)
+            if (ev.eventType == ::vr::VREvent_ScrollDiscrete)
+            {
+                ScrollWheel(ev.data.scroll.ydelta);
+                dirty = true;
+                continue;
+            }
+            if (ev.eventType == ::vr::VREvent_MouseMove || ev.eventType == ::vr::VREvent_MouseButtonDown ||
+                ev.eventType == ::vr::VREvent_MouseButtonUp)
             {
                 const float px = ev.data.mouse.x, py = static_cast<float>(kHeight) - ev.data.mouse.y;
+                g_mouseX = px;
+                g_mouseY = py;
+                if (ScrollMouse(ev.eventType, px, py))
+                {
+                    g_hover = -1;
+                    dirty = true;
+                    continue;
+                }
+                if (ev.eventType == ::vr::VREvent_MouseButtonUp)
+                    continue;
                 const int hit = HitTest(px, py);
                 if (hit != g_hover)
                 {
@@ -282,6 +464,13 @@ void ThreadProc()
             menu.Upload(g_main);
             dirty = false;
             lastDraw = now;
+            // After a scroll the rows moved under the laser: hover what is there now (drawn on the next pass).
+            const int hit = g_dragColumn < 0 && g_mouseY >= 0.0f ? HitTest(g_mouseX, g_mouseY) : -1;
+            if (hit != g_hover)
+            {
+                g_hover = hit;
+                dirty = true;
+            }
         }
         Sleep(visible ? 15 : 100);
     }

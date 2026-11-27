@@ -145,10 +145,10 @@ constexpr uintptr_t kRenderSettingsGlobal = 0x5991C00;
 constexpr uintptr_t kDisplaySettings = 0x5A30808;
 // volumetric fog: u32 +0x19C via setter GRB.exe+51A340 (observer +0x138, hash 0x210DD8EB; more fog values +0x150 / +0x160..)
 // screen-space shadows: byte +0x1A6 (observer +0x138, hash 0xB7FE1E0E; apply GRB.exe+61FBD0). Supersampling: display float +0xB0.
-// SUPERSAMPLING (2026-11-25, live: 1.5 from GRB.ini held until the settings menu re-applied its 100%): once at each
-// stereo start (after menus, loading), never per frame: the display-settings float +0xB0 back to the dashboard value
-// when the game has less.
-void EnforceSupersampling(float value);
+// SUPERSAMPLING: the display-settings float +0xB0 (GRB.ini's value at launch; the settings menu re-applies its own, live
+// 2026-11-25). It scales the scene per axis (live 2026-11-26). The mod's override was removed 2026-11-26 (render scale
+// does it better: settings.cpp GAME SUPERSAMPLING); the value is only read for the render size log.
+float CurrentSupersampling(); // the display-settings float +0xB0 as the game has it now
 void ApplyGameEffects(bool antiAliasing, bool reflections, bool lensFlare, bool globalIllumination, bool volumetricFog,
                       bool screenSpaceShadows);
 // A bone's world position (rig axes, metres) and rotation through the engine's own function. Game thread.

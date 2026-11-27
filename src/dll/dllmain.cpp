@@ -62,7 +62,7 @@ void InitThread()
         }
         Sleep(1000);
     }
-    BPVR_LOG("build check never passed: VR stays off (this GRB.exe isn't the analysed build)");
+    BPVR_ERROR("build check never passed: VR stays off (this GRB.exe isn't the analysed build)");
 }
 
 void EnsureInitialized()

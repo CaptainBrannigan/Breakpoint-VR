@@ -1,5 +1,7 @@
 #include "log.h"
 
+#include "settings.h"
+
 #include <windows.h>
 
 #include <cstdarg>
@@ -23,7 +25,12 @@ const std::string& ModuleFolder()
     return folder;
 }
 
-void Log(const char* fmt, ...)
+bool LogEnabled(LogLevel level)
+{
+    return static_cast<int>(level) <= settings::kLogLevel;
+}
+
+void Log(LogLevel level, const char* fmt, ...)
 {
     static std::mutex mutex;
     static FILE* file = nullptr;
@@ -43,8 +50,8 @@ void Log(const char* fmt, ...)
         if (!file)
             return;
     }
-    fprintf(file, "%02d:%02d:%02d.%03d [%5lu] %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
-            GetCurrentThreadId(), line);
+    fprintf(file, "%02d:%02d:%02d.%03d [%5lu] %s%s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+            GetCurrentThreadId(), level == LogLevel::Error ? "ERROR: " : "", line);
     fflush(file);
 }
 

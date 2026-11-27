@@ -15,90 +15,70 @@
 namespace bpvr::settings {
 namespace {
 
-std::atomic<bool> g_recenterButton{false}, g_findSkeletonButton{false};
+std::atomic<bool> g_recenterButton{false};
 std::mutex g_saveMutex;
 
-// Order = order within each column.
+// Order = order within each column. Every note says briefly why the setting is there.
 const Entry kEntries[] = {
     // LEFT: technical
-    {"Stereo", "Rendering", "Engine stereo (two views)", Column::Technical, Kind::Toggle, &kStereo, 0, 1, 1, 0, "", nullptr},
+    {"Stereo", "Rendering", "Engine stereo", Column::Technical, Kind::Toggle, &kStereo, 0, 1, 1, 0, "", "off: the flat game"},
     {"RenderScale", "Rendering", "Render scale (windowed)", Column::Technical, Kind::Float, &kRenderScale, 1.0f, 2.0f, 0.05f, 2, "x",
-     "after a restart"},
-    {"GameSupersampling", "Rendering", "Game supersampling", Column::Technical, Kind::Float, &kGameSupersampling, 1.0f, 2.0f, 0.05f, 2,
-     "x", "after a restart"},
+     "sharper; restart"},
     {"ProjectionMode", "Rendering", "Off-centre projection", Column::Technical, Kind::Int, &kProjectionMode, 0, 2, 1, 0, "",
-     "0 off, 1 up/down only, 2 full"},
-    {"AlternatingEye", "Rendering", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1, 0,
-     "", "one eye per frame"},
-    {"GpuOcclusion", "Rendering", "GPU occlusion culling", Column::Technical, Kind::Toggle, &kGpuOcclusion, 0, 1, 1, 0, "",
-     "off = no Hi-Z test in stereo"},
+     "2 exact, 0 / 1 centred"},
     {"SubmitWithPose", "Rendering", "Submit with render pose", Column::Technical, Kind::Toggle, &kSubmitWithPose, 0, 1, 1, 0, "",
-     nullptr},
-    {"SeparateTaaHistory", "Rendering", "Keep the eyes' TAA apart", Column::Technical, Kind::Toggle, &kSeparateTaaHistory, 0, 1, 1, 0,
-     "", "right eye 2 px shorter"},
+     "steadier image"},
     {"RenderPoseLagFrames", "Rendering", "Render pose lag", Column::Technical, Kind::Int, &kRenderPoseLagFrames, 0, 3, 1, 0, "frames",
-     nullptr},
-    {"TaaJitter", "Rendering", "TAA camera jitter", Column::Technical, Kind::Int, &kTaaJitter, 0, 2, 1, 0, "", "0 game, 1 off right, 2 off"},
-    {"TaaPerEyeHistory", "Rendering", "TAA: history per eye", Column::Technical, Kind::Toggle, &kTaaPerEyeHistory, 0, 1, 1, 0, "",
-     "own history for each eye"},    {"AntiAliasing", "Game effects", "Anti-aliasing", Column::Technical, Kind::Toggle, &kAntiAliasing, 0, 1, 1, 0, "", "off = AA + jitter off"},
+     "pose to frame"},
+    // Alternating-eye rendering and only what it depends on.
+    {"AlternatingEye", "Alternating eye (AER)", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1,
+     0, "", "one eye a frame"},
+    {"WaitForGpuReadbacks", "Alternating eye (AER)", "Wait for GPU readbacks", Column::Technical, Kind::Toggle, &kWaitForGpuReadbacks,
+     0, 1, 1, 0, "", "fixes mesh pop-in"},
+    {"TaaPerEyeHistory", "Alternating eye (AER)", "TAA history per eye", Column::Technical, Kind::Toggle, &kTaaPerEyeHistory, 0, 1, 1,
+     0, "", "no eye ghosting"},
+    {"AntiAliasing", "Game effects", "Anti-aliasing", Column::Technical, Kind::Toggle, &kAntiAliasing, 0, 1, 1, 0, "", "off: + jitter"},
     {"Reflections", "Game effects", "Screen-space reflections", Column::Technical, Kind::Toggle, &kReflections, 0, 1, 1, 0, "",
-     "off = fully off"},
-    {"LensFlare", "Game effects", "Lens flare", Column::Technical, Kind::Toggle, &kLensFlare, 0, 1, 1, 0, "", nullptr},
+     "menu can't"},
+    {"LensFlare", "Game effects", "Lens flare", Column::Technical, Kind::Toggle, &kLensFlare, 0, 1, 1, 0, "", "not in the menu"},
     {"GlobalIllumination", "Game effects", "Global illumination", Column::Technical, Kind::Toggle, &kGlobalIllumination, 0, 1, 1, 0, "",
-     nullptr},
-    {"VolumetricFog", "Game effects", "Volumetric fog", Column::Technical, Kind::Toggle, &kVolumetricFog, 0, 1, 1, 0, "", "off = fully off"},
+     "not in the menu"},
+    {"VolumetricFog", "Game effects", "Volumetric fog", Column::Technical, Kind::Toggle, &kVolumetricFog, 0, 1, 1, 0, "", "menu can't"},
     {"ScreenSpaceShadows", "Game effects", "Screen-space shadows", Column::Technical, Kind::Toggle, &kScreenSpaceShadows, 0, 1, 1, 0, "",
-     nullptr},
-    {"GateOnSeconds", "Gates", "Stereo starts after", Column::Technical, Kind::Float, &kGateOnSeconds, 0.2f, 5.0f, 0.1f, 1, "s", nullptr},
-    {"GateOffSeconds", "Gates", "Stereo stops after", Column::Technical, Kind::Float, &kGateOffSeconds, 0.2f, 5.0f, 0.1f, 1, "s", nullptr},
-    {"LoadingAfterMs", "Gates", "Loading screen after", Column::Technical, Kind::Int, &kLoadingAfterMs, 100, 2000, 50, 0, "ms", nullptr},
+     "dark patches"},
+    {"GateOnSeconds", "Gates", "Stereo starts after", Column::Technical, Kind::Float, &kGateOnSeconds, 0.2f, 5.0f, 0.1f, 1, "s",
+     "skip camera cuts"},
+    {"GateOffSeconds", "Gates", "Stereo stops after", Column::Technical, Kind::Float, &kGateOffSeconds, 0.2f, 5.0f, 0.1f, 1, "s",
+     "ride out cuts"},
+    {"LoadingAfterMs", "Gates", "Loading screen after", Column::Technical, Kind::Int, &kLoadingAfterMs, 100, 2000, 50, 0, "ms",
+     "loading goes flat"},
     {"MenuStereoDelay", "Gates", "Stereo after a menu closes", Column::Technical, Kind::Float, &kMenuStereoDelay, 0.0f, 5.0f, 0.1f, 1, "s",
-     nullptr},
+     "avoids a crash"},
     {"FlatOnMenuPage", "Gates", "Flat while a menu page is up", Column::Technical, Kind::Toggle, &kFlatOnMenuPage, 0, 1, 1, 0, "",
-     "shop, bivouac (not talk)"},
-    {"SecondViewFirstInit", "Diagnostics", "Second view: first-time setup", Column::Technical, Kind::Toggle, &kSecondViewFirstInit, 0,
-     1, 1, 0, "", "at stereo start"},
-    {"SecondViewPrimary", "Diagnostics", "Second view: primary", Column::Technical, Kind::Toggle, &kSecondViewPrimary, 0, 1, 1, 0, "",
-     "at stereo start"},
-    {"FindSkeleton", "Diagnostics", "Find player skeleton (log)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", nullptr},
-    // CENTRE: body and IK
-    {"FirstPerson", "First person", "Eyes at the head bone", Column::Body, Kind::Toggle, &kFirstPerson, 0, 1, 1, 0, "", nullptr},
-    {"HeadBone", "First person", "Head bone", Column::Body, Kind::Int, &kHeadBone, -1, 2000, 1, 0, "", "-1 = auto head point"},
+     "shop, bivouac"},
+    {"LogLevel", "Log", "Log level", Column::Technical, Kind::Int, &kLogLevel, 0, 2, 1, 0, "", "0 errors 1 events 2 all"},
+    // CENTRE: body
+    {"FirstPerson", "First person", "Eyes at the head bone", Column::Body, Kind::Toggle, &kFirstPerson, 0, 1, 1, 0, "",
+     "off: game camera"},
+    {"HeadBone", "First person", "Head bone", Column::Body, Kind::Int, &kHeadBone, -1, 2000, 1, 0, "", "-1 = auto"},
     {"EyeForward", "First person", "Eyes forward of the head", Column::Body, Kind::Float, &kEyeForward, -0.3f, 0.5f, 0.01f, 2, "m",
-     nullptr},
-    {"EyeUp", "First person", "Eyes above the head", Column::Body, Kind::Float, &kEyeUp, -0.3f, 0.3f, 0.01f, 2, "m", nullptr},
+     "out of the skull"},
+    {"EyeUp", "First person", "Eyes above the head", Column::Body, Kind::Float, &kEyeUp, -0.3f, 0.3f, 0.01f, 2, "m", "eye height"},
     {"PositionalHead", "First person", "Head movement moves the view", Column::Body, Kind::Toggle, &kPositionalHead, 0, 1, 1, 0, "",
-     nullptr},
-    {"Recenter", "First person", "Recenter view", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "", nullptr},
-    {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", nullptr},
-    {"IkRenderTest", "IK tests", "Raise the skeleton 0.3 m", Column::Body, Kind::Int, &kIkRenderTest, 0, 2, 1, 0, "",
-     "0 off, 1 global, 2 local"},
+     "lean, peek"},
+    {"Recenter", "First person", "Recenter view", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "", "forward = here"},
+    {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", "RT on the left"},
     // RIGHT: weapons and in-game
     {"ThumbrestBumpers", "Controls", "Thumbrest double tap = LB / RB", Column::Weapons, Kind::Toggle, &kThumbrestBumpers, 0, 1, 1, 0,
-     "", nullptr},
+     "", "spare buttons"},
     {"GripDoubleTapBumpers", "Controls", "Grip double tap = LB / RB", Column::Weapons, Kind::Toggle, &kGripDoubleTapBumpers, 0, 1, 1,
      0, "", "no thumbrest"},
-    {"BothRestsStart", "Controls", "Both thumbrests = Start", Column::Weapons, Kind::Toggle, &kBothRestsStart, 0, 1, 1, 0, "", nullptr},
+    {"BothRestsStart", "Controls", "Both thumbrests = Start", Column::Weapons, Kind::Toggle, &kBothRestsStart, 0, 1, 1, 0, "",
+     "no Start button"},
     {"BothRestsSeconds", "Controls", "Both thumbrests hold", Column::Weapons, Kind::Float, &kBothRestsSeconds, 0.2f, 2.0f, 0.1f, 1, "s",
-     nullptr},
+     "no accidents"},
     {"StickFullDeflection", "Controls", "Stick full deflection", Column::Weapons, Kind::Float, &kStickFullDeflection, 0.5f, 1.0f,
-     0.01f, 2, "", nullptr},
-    // Draw walker (drawwalk.cpp): hides the game's draws by number, N = hundreds x 100 + ones.
-    {"DrawWalkMode", "Draw walker", "Draw walker mode", Column::Weapons, Kind::Int, &kDrawWalkMode, 0, 3, 1, 0, "",
-     "0 off, 1 hide N, 2 N on, 3 before N"},
-    {"DrawWalkHundreds", "Draw walker", "Draw number N (hundreds)", Column::Weapons, Kind::Int, &kDrawWalkHundreds, 0, 199, 1, 0,
-     "x100", nullptr},
-    {"DrawWalkOnes", "Draw walker", "Draw number N (ones)", Column::Weapons, Kind::Int, &kDrawWalkOnes, 0, 99, 1, 0, "", nullptr},
-    {"DrawWalkSlotMode", "Draw walker", "Indirect slot mode", Column::Weapons, Kind::Int, &kDrawWalkSlotMode, 0, 3, 1, 0, "",
-     "0 off, 1 hide B, 2 B on, 3 before B"},
-    {"DrawWalkSlotHundreds", "Draw walker", "Slot B (hundreds)", Column::Weapons, Kind::Int, &kDrawWalkSlotHundreds, 0, 99, 1, 0,
-     "x100", nullptr},
-    {"DrawWalkSlotOnes", "Draw walker", "Slot B (ones)", Column::Weapons, Kind::Int, &kDrawWalkSlotOnes, 0, 99, 1, 0, "", nullptr},
-    // AER tests (stereo.cpp): each switches off one alternating-eye-only difference.
-    {"AerTestSameEye", "AER tests", "Same eye twice", Column::Weapons, Kind::Toggle, &kAerTestSameEye, 0, 1, 1, 0, "",
-     "left eye on both frames"},
-    {"AerTestSecondView", "AER tests", "Second view renders", Column::Weapons, Kind::Toggle, &kAerTestSecondView, 0, 1, 1, 0, "",
-     "right eye in view 2 too"},
+     0.01f, 2, "", "VR sticks fall short"},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 
@@ -164,8 +144,6 @@ void Adjust(int i, int steps)
     {
         if (strcmp(e.key, "Recenter") == 0)
             g_recenterButton.store(true);
-        else if (strcmp(e.key, "FindSkeleton") == 0)
-            g_findSkeletonButton.store(true);
         BPVR_LOG("dashboard: %s", e.label);
         return;
     }
@@ -207,7 +185,6 @@ void Load()
 }
 
 bool ConsumeRecenterButton() { return g_recenterButton.exchange(false); }
-bool ConsumeFindSkeletonButton() { return g_findSkeletonButton.exchange(false); }
 
 } // namespace bpvr::settings
 
@@ -215,46 +192,32 @@ namespace bpvr::settings {
 
 // NOT LOGGED HERE (2026-11-25): logging from DllMain opened bpvr.log in the game's launcher process, which loads this
 // DLL too and kept the file locked -- the real game's whole log was lost. The note is logged later (InitThread).
-char g_patchNote[200] = "";
+char g_patchNote[300] = "";
 const char* PatchGameIniNote() { return g_patchNote; }
 
+// GAME SUPERSAMPLING (removed 2026-11-26). The mod used to write a value above the menu's 100% into GRB.ini at launch.
+// Live it rendered per axis (2.25 at render scale 1.00: 4320x4860 per eye) but was shrunk back to the back buffer's
+// half (1920x2160) before SteamVR saw it, while SteamVR asked for 2064x2208. Render scale, which raises what SteamVR
+// gets, looked far clearer (user, render scale 2.00), so the setting went. Only the mod ever wrote a value above 1.00,
+// so at launch one is put back to the game's 100%.
 void PatchGameIni()
 {
-    float want = kGameSupersampling; // the default when bpvr_settings.ini has no value yet
-    FILE* f = nullptr;
-    if (fopen_s(&f, IniPath().c_str(), "r") == 0 && f)
-    {
-        char line[256];
-        while (fgets(line, sizeof(line), f))
-            if (strncmp(line, "GameSupersampling=", 18) == 0)
-                want = static_cast<float>(atof(line + 18));
-        fclose(f);
-    }
-    if (!(want >= 1.0f && want <= 2.0f))
-        want = 1.0f;
     wchar_t profile[MAX_PATH] = {};
     const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
     if (!n || n >= MAX_PATH)
         return;
     const std::wstring path = std::wstring(profile) + L"/Documents/My Games/Ghost Recon Breakpoint/GRB.ini";
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
-    {
-        snprintf(g_patchNote, sizeof(g_patchNote), "game supersampling: no GRB.ini in Documents/My Games/Ghost Recon Breakpoint, nothing set");
         return;
-    }
     wchar_t current[64] = L"";
     GetPrivateProfileStringW(L"Quality And Performance", L"Supersampling", L"", current, 64, path.c_str());
     const float now = static_cast<float>(_wtof(current));
-    // An override (> 1), or undoing an earlier one (back to 1.00); a value the game's own slider set (<= 1) stays.
-    if ((want > 1.001f || now > 1.001f) && std::fabs(now - want) > 0.001f)
+    if (now > 1.001f)
     {
-        wchar_t value[32];
-        swprintf(value, 32, L"%.5f", want);
-        const BOOL ok = WritePrivateProfileStringW(L"Quality And Performance", L"Supersampling", value, path.c_str());
-        snprintf(g_patchNote, sizeof(g_patchNote), "game supersampling: GRB.ini %.2f -> %.2f%s", now, want, ok ? "" : " (write FAILED)");
+        const BOOL ok = WritePrivateProfileStringW(L"Quality And Performance", L"Supersampling", L"1.00000", path.c_str());
+        snprintf(g_patchNote, sizeof(g_patchNote), "game supersampling: GRB.ini had %.2f from the mod's old setting, back to 1.00%s",
+                 now, ok ? "" : " (write FAILED)");
     }
-    else
-        snprintf(g_patchNote, sizeof(g_patchNote), "game supersampling: GRB.ini has %.2f, left as is", now);
 }
 
 } // namespace bpvr::settings

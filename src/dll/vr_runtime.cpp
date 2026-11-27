@@ -100,7 +100,7 @@ bool LoadOpenVr()
     g_openvr = LoadLibraryA(path.c_str());
     if (!g_openvr)
     {
-        BPVR_LOG("could not load %s (error %lu)", path.c_str(), GetLastError());
+        BPVR_ERROR("could not load %s (error %lu)", path.c_str(), GetLastError());
         return false;
     }
     g_init = reinterpret_cast<PFN_InitInternal2>(GetProcAddress(g_openvr, "VR_InitInternal2"));
@@ -109,7 +109,7 @@ bool LoadOpenVr()
     g_errorText = reinterpret_cast<PFN_InitErrorText>(GetProcAddress(g_openvr, "VR_GetVRInitErrorAsEnglishDescription"));
     if (!g_init || !g_shutdown || !g_getInterface)
     {
-        BPVR_LOG("openvr_api.dll is missing exports");
+        BPVR_ERROR("openvr_api.dll is missing exports");
         return false;
     }
     return true;
@@ -424,7 +424,7 @@ void RunSession()
     g_init(&err, ::vr::VRApplication_Scene, nullptr);
     if (err != ::vr::VRInitError_None)
     {
-        BPVR_LOG("VR_Init failed: %d %s", err, g_errorText ? g_errorText(err) : "");
+        BPVR_ERROR("VR_Init failed: %d %s", err, g_errorText ? g_errorText(err) : "");
         return;
     }
     auto system = static_cast<::vr::IVRSystem*>(g_getInterface(::vr::IVRSystem_Version, &err));
@@ -434,11 +434,17 @@ void RunSession()
     screen.overlay = static_cast<::vr::IVROverlay*>(g_getInterface(::vr::IVROverlay_Version, &err));
     if (!system || !compositor)
     {
-        BPVR_LOG("IVRSystem / IVRCompositor unavailable (%d)", err);
+        BPVR_ERROR("IVRSystem / IVRCompositor unavailable (%d)", err);
         g_shutdown();
         return;
     }
-    BPVR_LOG("SteamVR connected");
+    {
+        // The eye size SteamVR asks for (its own resolution setting included): what "Render scale" should reach, since
+        // each eye gets half the back buffer.
+        uint32_t w = 0, h = 0;
+        system->GetRecommendedRenderTargetSize(&w, &h);
+        BPVR_LOG("SteamVR connected: it recommends %ux%u per eye", w, h);
+    }
     RefreshEyes(system);
     vrinput::Init(input, system);
     dashboard::Start(screen.overlay);
@@ -502,7 +508,7 @@ void RunSession()
                 std::lock_guard<std::mutex> lock(g_slots.mutex);
                 dropped = g_slots.dropped;
             }
-            BPVR_LOG("worker: %llu loops, %llu submits, %lld frames dropped so far", static_cast<unsigned long long>(sequence),
+            BPVR_DETAIL("worker: %llu loops, %llu submits, %lld frames dropped so far", static_cast<unsigned long long>(sequence),
                      static_cast<unsigned long long>(submitted), dropped);
         }
     }
@@ -778,7 +784,7 @@ void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
     if (now >= nextLog)
     {
         nextLog = now + 10000;
-        BPVR_LOG("alternating eye: %lld pairs published, %lld right eyes without their left (in 10 s)", g_pair.pairs, g_pair.broken);
+        BPVR_DETAIL("alternating eye: %lld pairs published, %lld right eyes without their left (in 10 s)", g_pair.pairs, g_pair.broken);
         g_pair.pairs = g_pair.broken = 0;
     }
 }

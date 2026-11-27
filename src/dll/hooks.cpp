@@ -3,7 +3,8 @@
 
 #include "hooks.h"
 
-#include "drawwalk.h"
+#include "readback.h"
+#include "rendersize.h"
 
 #include "log.h"
 #include "settings.h"
@@ -219,7 +220,7 @@ bool InstallXInput()
     any = HookXInputDll<1>() || any;
     any = HookXInputDll<2>() || any;
     if (!any)
-        BPVR_LOG("no XInput DLL could be hooked: no virtual pad");
+        BPVR_ERROR("no XInput DLL could be hooked: no virtual pad");
     return any;
 }
 
@@ -235,7 +236,7 @@ void LogXInputUse()
     for (int i = 0; i < kXInputDlls; ++i)
         len += snprintf(line + len, sizeof(line) - len, " %s %lld/%lld/%lld", kXInputDllNames[i], g_stateCalls[i][0].load(),
                         g_stateCalls[i][1].load(), g_keystrokeCalls[i].load());
-    BPVR_LOG("%s (GetState/GetStateEx/GetKeystroke)", line);
+    BPVR_DETAIL("%s (GetState/GetStateEx/GetKeystroke)", line);
 }
 
 // ---- Present ----
@@ -245,15 +246,7 @@ std::atomic<bool> g_swapChainWindowed{true}; // exclusive fullscreen keeps the r
 
 void OnPresent(IDXGISwapChain* swapChain)
 {
-    {
-        // The draw walker's frame ends here (it numbers the game's draws on this device's immediate context).
-        ID3D11Device* gameDevice = nullptr;
-        if (SUCCEEDED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&gameDevice))) && gameDevice)
-        {
-            drawwalk::OnPresent(gameDevice);
-            gameDevice->Release();
-        }
-    }
+    readback::OnPresent();
     stereo::OnPresent();
     LogXInputUse();
     vr::FrameStamp stamp; // flat unless stereo is running
@@ -293,6 +286,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapChain, UINT sync, UI
     }
     g_swapChainWindowed.store(d.Windowed != FALSE);
     stereo::NoteBackBuffer(d.BufferDesc.Width, d.BufferDesc.Height);
+    rendersize::OnPresent(d.BufferDesc.Width, d.BufferDesc.Height);
     if (!(flags & DXGI_PRESENT_TEST))
         OnPresent(swapChain);
     return g_present(swapChain, sync, flags);
@@ -493,7 +487,8 @@ bool InstallPresent()
             dxgiDevice->Release();
     }
     if (ctx && dev)
-        drawwalk::Install(dev, ctx); // the context methods' code is d3d11's, shared with the game's device
+        readback::Install(ctx); // Map's code is d3d11's, shared with the game's device (the AER pop-in fix)
+        rendersize::Install(dev, ctx); // OMSetRenderTargets: the scene's real render size, logged when it changes
     if (ctx)
         ctx->Release();
     if (sc)
@@ -504,7 +499,7 @@ bool InstallPresent()
     UnregisterClassA(wc.lpszClassName, wc.hInstance);
     if (!present)
     {
-        BPVR_LOG("dummy swap chain FAILED (hr=0x%08lX): no Present hook", hr);
+        BPVR_ERROR("dummy swap chain FAILED (hr=0x%08lX): no Present hook", hr);
         return false;
     }
     MH_STATUS s = MH_CreateHook(present, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void**>(&g_present));

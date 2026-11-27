@@ -1,6 +1,7 @@
 #include "game.h"
 
 #include "log.h"
+#include "settings.h"
 
 #include <windows.h>
 
@@ -316,7 +317,7 @@ bool IsBody(const Candidate& c) { return c.h.count >= 30 && c.inside * 4 >= c.h.
 
 void LogCandidate(const Candidate& c, const char* where)
 {
-    BPVR_LOG("    pose %p%s: %d bones, %s, flags %08X, origin %.2f m from the player, %d inside the body (height %.2f..%.2f m), "
+    BPVR_DETAIL("    pose %p%s: %d bones, %s, flags %08X, origin %.2f m from the player, %d inside the body (height %.2f..%.2f m), "
              "bone 0 at %.2f %.2f %.2f%s",
              reinterpret_cast<void*>(c.pose), where, c.h.count, c.h.Global() ? "global" : "local", c.h.flags, c.originDistance,
              c.inside, c.inside ? c.low : 0.0, c.inside ? c.high : 0.0, c.firstRel[0], c.firstRel[1], c.firstRel[2],
@@ -376,7 +377,7 @@ int ChooseHead(const Candidate& c, const std::vector<float>& raw, const double p
                 pick = static_cast<int>(i);
     if (pick < 0)
     {
-        BPVR_LOG("head: no bone within 0.25 m of the player's position");
+        BPVR_DETAIL("head: no bone within 0.25 m of the player's position");
         return 0;
     }
     const int top = nearAxis[pick];
@@ -394,7 +395,7 @@ int ChooseHead(const Candidate& c, const std::vector<float>& raw, const double p
         for (int k = 0; k < 3; ++k)
             centroid[k] += rel[3 * static_cast<size_t>(close[i].second) + k] / head->count;
     }
-    BPVR_LOG("head: top bone %d at %.2f m (%d neighbours), head point = centroid of %d bones, %.2f m above the player's position, "
+    BPVR_DETAIL("head: top bone %d at %.2f m (%d neighbours), head point = centroid of %d bones, %.2f m above the player's position, "
              "%.2f m from it horizontally",
              top, z(top), neighbours[pick], head->count, centroid[2], std::hypot(centroid[0], centroid[1]));
     if (verbose)
@@ -411,7 +412,7 @@ int ChooseHead(const Candidate& c, const std::vector<float>& raw, const double p
             const int i = order[k].second, b = nearAxis[i];
             len += snprintf(line + len, sizeof(line) - len, " %d: %.2f/%.2f/%d", b, z(b), axis(b), neighbours[i]);
         }
-        BPVR_LOG("%s", line);
+        BPVR_DETAIL("%s", line);
     }
     return head->count;
 }
@@ -480,7 +481,7 @@ bool ReadOwner(uintptr_t o, OwnerInfo* out, PageCache* pages, bool* nearMiss = n
     out->bones = bones;
     out->poses = poses;
     if (skelBones && skelBones != bones)
-        BPVR_LOG("    owner %p: its pool's poses have %d bones, u16 [skeleton+0x62] says %u", reinterpret_cast<void*>(o), bones, skelBones);
+        BPVR_DETAIL("    owner %p: its pool's poses have %d bones, u16 [skeleton+0x62] says %u", reinterpret_cast<void*>(o), bones, skelBones);
     return true;
 }
 
@@ -546,11 +547,11 @@ void FindByLocalPose(const double pos[3], uintptr_t comps, unsigned compCount, P
         poses.resize(4);
     if (poses.empty())
     {
-        BPVR_LOG("skeleton search (fallback): no local pose near the player (%llu ms)", GetTickCount64() - t0);
+        BPVR_DETAIL("skeleton search (fallback): no local pose near the player (%llu ms)", GetTickCount64() - t0);
         return;
     }
     for (const Found& f : poses)
-        BPVR_LOG("    local pose %p, %.2f m from the player, %d bones", reinterpret_cast<void*>(f.pose), f.distance, f.count);
+        BPVR_DETAIL("    local pose %p, %.2f m from the player, %d bones", reinterpret_cast<void*>(f.pose), f.distance, f.count);
     // Pass 2: every pointer to them.
     std::vector<std::pair<uintptr_t, const Found*>> pointers; // location, pose
     eachChunk([&](uintptr_t chunk, size_t bytes) {
@@ -574,7 +575,7 @@ void FindByLocalPose(const double pos[3], uintptr_t comps, unsigned compCount, P
         const bool globalOk = ReadPoseHeader(global, &gh, pages) && gh.Global() && gh.count == f.count;
         const bool ok = haveOwner && count == f.count && globalOk;
         if (logged++ < 12)
-            BPVR_LOG("    pointer to local pose %p at %p: [-8] %p%s, u16 [+0x508] %u, [+8] %p%s -> %s", reinterpret_cast<void*>(f.pose),
+            BPVR_DETAIL("    pointer to local pose %p at %p: [-8] %p%s, u16 [+0x508] %u, [+8] %p%s -> %s", reinterpret_cast<void*>(f.pose),
                      reinterpret_cast<void*>(at), reinterpret_cast<void*>(owner), haveOwner ? "" : " (not readable)", count,
                      reinterpret_cast<void*>(global), globalOk ? " (a global pose of this skeleton)" : "",
                      ok ? "its animation instance" : "not an instance as expected");
@@ -588,12 +589,12 @@ void FindByLocalPose(const double pos[3], uintptr_t comps, unsigned compCount, P
             r.instance = inst;
             r.local = f.pose;
             r.bones = f.count;
-            BPVR_LOG("skeleton search (fallback): candidate %d = owner %p, instance %p, local pose %p, global pose %p, %d bones", sk->refCount,
+            BPVR_DETAIL("skeleton search (fallback): candidate %d = owner %p, instance %p, local pose %p, global pose %p, %d bones", sk->refCount,
                      reinterpret_cast<void*>(owner), reinterpret_cast<void*>(inst), reinterpret_cast<void*>(f.pose), reinterpret_cast<void*>(global),
                      f.count);
         }
     }
-    BPVR_LOG("skeleton search (fallback): %zu local pose(s) near the player, %zu pointer(s) to them, %d instance(s), %llu ms", poses.size(),
+    BPVR_DETAIL("skeleton search (fallback): %zu local pose(s) near the player, %zu pointer(s) to them, %d instance(s), %llu ms", poses.size(),
              pointers.size(), sk->refCount, GetTickCount64() - t0);
 
     // PATH DISCOVERY: is any pointer location inside an object the player's components reach?
@@ -663,14 +664,14 @@ void FindByLocalPose(const double pos[3], uintptr_t comps, unsigned compCount, P
         Read(comp, &compVtable);
         ModuleOffset(compVtable, vt, sizeof(vt));
         if (depth == 0)
-            BPVR_LOG("PATH: local pose %p = [component %u (%s) +0x%IX]", reinterpret_cast<void*>(m.pose->pose), c, vt, m.k);
+            BPVR_DETAIL("PATH: local pose %p = [component %u (%s) +0x%IX]", reinterpret_cast<void*>(m.pose->pose), c, vt, m.k);
         else if (depth == 1)
-            BPVR_LOG("PATH: local pose %p = [[component %u (%s) +0x%X] +0x%IX]", reinterpret_cast<void*>(m.pose->pose), c, vt, off, m.k);
+            BPVR_DETAIL("PATH: local pose %p = [[component %u (%s) +0x%X] +0x%IX]", reinterpret_cast<void*>(m.pose->pose), c, vt, off, m.k);
         else
-            BPVR_LOG("PATH: local pose %p = [[[component %u (%s) +0x%X] +0x%X] +0x%IX]", reinterpret_cast<void*>(m.pose->pose), c, vt, off,
+            BPVR_DETAIL("PATH: local pose %p = [[[component %u (%s) +0x%X] +0x%X] +0x%IX]", reinterpret_cast<void*>(m.pose->pose), c, vt, off,
                      off2, m.k);
     }
-    BPVR_LOG("skeleton search: path discovery over %zu reachable objects: %zu pointer location(s) inside one, %llu ms", reach.size(),
+    BPVR_DETAIL("skeleton search: path discovery over %zu reachable objects: %zu pointer location(s) inside one, %llu ms", reach.size(),
              matches.size(), GetTickCount64() - t1);
 }
 
@@ -710,7 +711,7 @@ void FindInstances(std::vector<OwnerInfo>* owners, PageCache* pages, bool verbos
                         const bool ok = pages->Ok(inst, 0x518) && Read(inst + 0x08, &local) && ReadPoseHeader(local, &h, pages) && !h.Global() &&
                                         h.count == o.bones && Read(inst + 0x510, &count) && count == o.bones;
                         if (verbose && hits < 12)
-                            BPVR_LOG("    pointer to owner %p at %p: local pose %p, bone count %u -> %s", reinterpret_cast<void*>(o.owner),
+                            BPVR_DETAIL("    pointer to owner %p at %p: local pose %p, bone count %u -> %s", reinterpret_cast<void*>(o.owner),
                                      reinterpret_cast<void*>(inst), reinterpret_cast<void*>(local), count, ok ? "its animation instance" : "no");
                         ++hits;
                         if (ok)
@@ -727,7 +728,7 @@ void FindInstances(std::vector<OwnerInfo>* owners, PageCache* pages, bool verbos
         if (address < start)
             break;
     }
-    BPVR_LOG("skeleton search: instances for %zu of %zu owner(s), %d pointer(s) checked, %llu ms", owners->size() - remaining, owners->size(),
+    BPVR_DETAIL("skeleton search: instances for %zu of %zu owner(s), %d pointer(s) checked, %llu ms", owners->size() - remaining, owners->size(),
              hits, GetTickCount64() - t0);
 }
 
@@ -758,7 +759,7 @@ void SearchSkeleton()
     if (!Read(entity + 0x90, &comps) || !Read(entity + 0x9A, &compCount) || !comps || compCount > 256)
         compCount = 0;
     if (verbose)
-        BPVR_LOG("skeleton search: local player %p (vtable %s), position %.2f %.2f %.2f, %u components", reinterpret_cast<void*>(entity),
+        BPVR_DETAIL("skeleton search: local player %p (vtable %s), position %.2f %.2f %.2f, %u components", reinterpret_cast<void*>(entity),
                  ModuleOffset(vtable, a, sizeof(a)), pos[0], pos[1], pos[2], compCount);
     // Animation owners within two pointer levels of the components (the component itself included).
     std::vector<OwnerInfo> owners;
@@ -784,13 +785,13 @@ void SearchSkeleton()
             ++nearMisses;
             uintptr_t pool = 0;
             Read(o + 0x228, &pool);
-            BPVR_LOG("    near miss %p = %s: +0x228 looks like a pose pool (%p) but none of its entries is a pose", reinterpret_cast<void*>(o),
+            BPVR_DETAIL("    near miss %p = %s: +0x228 looks like a pose pool (%p) but none of its entries is a pose", reinterpret_cast<void*>(o),
                      where, reinterpret_cast<void*>(pool));
             return;
         }
         owners.push_back(info);
         if (verbose)
-            BPVR_LOG("    animation owner %p = %s: skeleton %p, %d bones, %d pose(s) in its pool", reinterpret_cast<void*>(o), where,
+            BPVR_DETAIL("    animation owner %p = %s: skeleton %p, %d bones, %d pose(s) in its pool", reinterpret_cast<void*>(o), where,
                      reinterpret_cast<void*>(info.skeleton), info.bones, info.poses);
     };
     for (unsigned c = 0; c < compCount && owners.size() < 16; ++c)
@@ -815,7 +816,7 @@ void SearchSkeleton()
             }
         }
     }
-    BPVR_LOG("skeleton search: %zu animation owner(s) reachable from the player's components, %llu ms", owners.size(), GetTickCount64() - t0);
+    BPVR_DETAIL("skeleton search: %zu animation owner(s) reachable from the player's components, %llu ms", owners.size(), GetTickCount64() - t0);
     if (!owners.empty())
         FindInstances(&owners, &pages, verbose);
     // The biggest skeletons first: the body is tried before the weapon or a prop (the body test decides, PlayerHeadPoint).
@@ -829,13 +830,13 @@ void SearchSkeleton()
         r.instance = o.instance;
         r.local = o.local;
         r.bones = o.bones;
-        BPVR_LOG("skeleton search: candidate %d = owner %p, instance %p, local pose %p, %d bones", sk.refCount, reinterpret_cast<void*>(o.owner),
+        BPVR_DETAIL("skeleton search: candidate %d = owner %p, instance %p, local pose %p, %d bones", sk.refCount, reinterpret_cast<void*>(o.owner),
                  reinterpret_cast<void*>(o.instance), reinterpret_cast<void*>(o.local), o.bones);
     }
     if (!sk.refCount)
         FindByLocalPose(pos, comps, compCount, &sk, &pages, verbose);
     if (!sk.refCount)
-        BPVR_LOG("skeleton search: no animation instance found (eyes stay on the game camera; searching again in 10 s)");
+        BPVR_DETAIL("skeleton search: no animation instance found (eyes stay on the game camera; searching again in 10 s)");
     std::lock_guard<std::mutex> lock(g_skelMutex);
     g_skel = sk;
 }
@@ -1025,7 +1026,7 @@ void CountRefresh(uintptr_t global)
     if (now >= nextLog)
     {
         if (nextLog)
-            BPVR_LOG("first person: the global pose's bones changed in %lld of %lld frames", changed, frames);
+            BPVR_DETAIL("first person: the global pose's bones changed in %lld of %lld frames", changed, frames);
         nextLog = now + 10000;
         frames = changed = 0;
     }
@@ -1138,7 +1139,7 @@ void PoseRenderTest(uintptr_t entity, int mode)
     if (now >= nextLog)
     {
         nextLog = now + 5000;
-        BPVR_LOG("IK render test %d: pose %p, raised again in %lld of %lld frames (the others still held our values)", mode,
+        BPVR_DETAIL("IK render test %d: pose %p, raised again in %lld of %lld frames (the others still held our values)", mode,
                  reinterpret_cast<void*>(pose), applied, frames);
         frames = applied = 0;
     }
@@ -1470,17 +1471,11 @@ void ApplyGameEffects(bool antiAliasing, bool reflections, bool lensFlare, bool 
 
 namespace bpvr::game {
 
-void EnforceSupersampling(float value)
+float CurrentSupersampling()
 {
-    if (!(value > 1.001f))
-        return;
-    const uintptr_t at = Base() + kDisplaySettings + 0xB0;
     float current = 0.0f;
-    if (Read(at, &current) && current < value - 0.001f)
-    {
-        Write(at, value);
-        BPVR_LOG("game supersampling: the game had %.2f at stereo start, set to %.2f", current, value);
-    }
+    Read(Base() + kDisplaySettings + 0xB0, &current);
+    return current;
 }
 
 } // namespace bpvr::game

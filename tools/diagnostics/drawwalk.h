@@ -13,4 +13,8 @@ void Install(ID3D11Device* device, ID3D11DeviceContext* immediate);
 // Present thread, before the game's Present: closes the frame (stats, log) and starts numbering the next one.
 void OnPresent(ID3D11Device* gameDevice);
 
+// Present thread, after OnPresent: the eye the frame just closed rendered (0 left, 1 right, -1 both), from its stamp,
+// for the frame stats' dips.
+void NoteFrameEye(int eye);
+
 } // namespace bpvr::drawwalk

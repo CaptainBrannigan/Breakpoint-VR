@@ -383,7 +383,7 @@ bool UpdateGrip(int hand, float pull, bool* bumper)
         g.bumper = taps && g.lastTapRelease != 0 && now - g.lastTapRelease <= kGripDoubleTapMs;
         g.lastTapRelease = 0;
         if (g.bumper)
-            BPVR_LOG("grip double tap (%s) -> %s", hand == kLeft ? "left" : "right", hand == kLeft ? "LB" : "RB");
+            BPVR_DETAIL("grip double tap (%s) -> %s", hand == kLeft ? "left" : "right", hand == kLeft ? "LB" : "RB");
     }
     else if (!down && g.down)
     {
@@ -419,7 +419,7 @@ bool UpdateThumbTap(int hand, bool touched, float stick)
             t.bumper = t.heldByTouch = true;
             t.tapAt = 0;
             t.touchSince = 0;
-            BPVR_LOG("thumbrest double tap (%s) -> %s", hand == kLeft ? "left" : "right", hand == kLeft ? "LB" : "RB");
+            BPVR_DETAIL("thumbrest double tap (%s) -> %s", hand == kLeft ? "left" : "right", hand == kLeft ? "LB" : "RB");
         }
         else
             t.touchSince = afterGap ? now : 0;
@@ -503,7 +503,7 @@ bool Init(vr::IVRInput* input, vr::IVRSystem* system)
         wrote = WriteTextFile(ModuleFolder() + c.fileName, BuildBindings(c)) && wrote;
     if (!wrote)
     {
-        BPVR_LOG("could not write the action manifest / bindings to %s", ModuleFolder().c_str());
+        BPVR_ERROR("could not write the action manifest / bindings to %s", ModuleFolder().c_str());
         return false;
     }
     // IPCError: vrserver was busy but usually took the manifest (MOHW, live): retry, then carry on.
@@ -622,7 +622,7 @@ void Update()
             {
                 fired = true;
                 startUntil = now + kStartTapMs;
-                BPVR_LOG("both thumbrests held -> Start");
+                BPVR_DETAIL("both thumbrests held -> Start");
             }
         }
         else
@@ -646,7 +646,7 @@ void Update()
     static unsigned lastButtons = 0;
     if (buttons != lastButtons)
     {
-        BPVR_LOG("pad buttons 0x%04X", buttons);
+        BPVR_DETAIL("pad buttons 0x%04X", buttons);
         lastButtons = buttons;
     }
     vr::InputDigitalActionData_t rc{};

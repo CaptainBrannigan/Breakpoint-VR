@@ -465,7 +465,7 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
                 left |= s.view == mainView;
                 right |= s.view == secondView || s.view == (mainView ^ 1);
             }
-        BPVR_LOG("TAA per eye: object %p %s, %lld runs, %lld swaps, %lld new histories in 10 s; %d view(s) served%s%s",
+        BPVR_DETAIL("TAA per eye: object %p %s, %lld runs, %lld swaps, %lld new histories in 10 s; %d view(s) served%s%s",
                  reinterpret_cast<void*>(t.object), v == shadow ? "hooked" : "NOT hooked", t.runs.exchange(0),
                  t.swaps.exchange(0), t.fresh.exchange(0), served, left ? ", left" : "", right ? ", right" : "");
     }
@@ -477,12 +477,12 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
                            : d.view == secondView          ? "right"
                            : d.view == (mainView ^ 1)      ? "right (main view, alternating)"
                                                            : "other";
-        BPVR_LOG("TAA %s eye in 10 s: enabled %lld / not %lld, %lld runs", name, d.enabled.exchange(0), d.disabled.exchange(0),
+        BPVR_DETAIL("TAA %s eye in 10 s: enabled %lld / not %lld, %lld runs", name, d.enabled.exchange(0), d.disabled.exchange(0),
                  d.runs.exchange(0));
     }
     const long long aerRuns = g_aerRuns.exchange(0);
     if (aerRuns)
-        BPVR_LOG("TAA alternating eye in 10 s: %lld runs; eye from the rendered pose = latest callback's in %lld; view "
+        BPVR_DETAIL("TAA alternating eye in 10 s: %lld runs; eye from the rendered pose = latest callback's in %lld; view "
                  "already on the next frame in %lld; own previous frame given in %lld, none yet in %lld",
                  aerRuns, g_aerEyeAgrees.exchange(0), g_aerOverlap.exchange(0), g_aerPatched.exchange(0), g_aerNoPrev.exchange(0));
 }

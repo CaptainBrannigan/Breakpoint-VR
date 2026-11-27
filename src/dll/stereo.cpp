@@ -1,7 +1,6 @@
 #include "stereo.h"
 
 #include "crashlog.h"
-#include "cull.h"
 #include "game.h"
 #include "log.h"
 #include "settings.h"
@@ -65,11 +64,9 @@ StampEntry g_stamps[8];
 uint64_t g_frame = 0;
 
 bool GuardedSceneRendererFirstInit(uintptr_t view);
-void RestoreGameCamera();
 bool g_aerSkipping = false; // alternating eye has a view's skip flag (+0x92) set
 bool g_view2Primary = false; // AddView counted it in the output's +0x58
-float g_rightHeight = 1.0f;   // the right view's height as a fraction of the output (kSeparateTaaHistory)
-bool g_jitterForced = false;      // the main view's TAA jitter flag is held off (kTaaJitter 2 / AA off)
+bool g_jitterForced = false;      // the main view's TAA jitter flag is held off (AA off)
 unsigned char g_savedMainJitter = 1;
 
 float YawOf(const Vec3& forward) { return std::atan2(-forward.x, forward.y); }
@@ -179,8 +176,6 @@ void TeardownLocked(const char* why)
         Write<unsigned char>(g_main + 0x97, g_savedMainJitter); // flat again: the main view's TAA jitter is the game's
         g_jitterForced = false;
     }
-    RestoreGameCamera(); // flat again: the game camera's own FOV
-    cull::Restore();     // flat again: the game's own GPU occlusion culling
     if (g_aerSkipping)
     {
         Write<unsigned char>(g_main + kViewSkip, 0); // alternating eye: the main view renders again
@@ -248,7 +243,7 @@ bool SetupLocked(const GateInputs& gate)
     }
     if (g_view2 == 0 && !GuardedCreateView(&g_view2))
     {
-        BPVR_LOG("stereo: creating the second view FAILED: stereo off for this session");
+        BPVR_ERROR("stereo: creating the second view FAILED: stereo off for this session");
         g_view2 = 0;
         g_disabled = true;
         return false;
@@ -270,25 +265,19 @@ bool SetupLocked(const GateInputs& gate)
     Write(main + kViewMode, 4);
     Write(g_view2 + kViewMode, 4);
     SetRect(main, 0.0f, 0.5f);
-    // TAA (2026-11-25, live): with both eyes the same size, TAA blended each eye with the other eye's last frame (a
-    // translucent copy of the near character to the side). Not shared through the views' own per-feature tables
-    // ([sceneRenderer+0x41E8] logged 0 shared / 0 swapped), and per view are the previous-frame matrices (GRB.exe+618680)
-    // and the jitter (GRB.exe+605280); making the right eye 2 rows shorter fixed it, so the renderer's size-keyed
-    // render-target pool was handing the history over. The worker crops the right eye's shorter image accordingly.
-    float outSize[2] = {};
-    ReadBytes(output + kOutputSize, outSize, sizeof(outSize));
-    const bool unequal = settings::kSeparateTaaHistory && outSize[1] > 100.0f;
-    g_rightHeight = unequal ? 1.0f - 2.0f / outSize[1] : 1.0f;
-    SetRect(g_view2, 0.5f, 0.5f, g_rightHeight);
-    if (unequal)
-        BPVR_LOG("separate TAA history: the right eye renders %.0f rows, the left %.0f", outSize[1] - 2.0f, outSize[1]);
+    // TAA: both eyes the same size. (The first ghost workaround, a right eye 2 rows shorter so the renderer's
+    // size-keyed target pool stopped handing the TAA history over, was superseded by taa.cpp's per-eye history and
+    // removed 2026-11-26.)
+    SetRect(g_view2, 0.5f, 0.5f);
+    // The second view is marked primary like the main one: tested 2026-11-25 (no visible change in two-view) and
+    // the setting the AER configuration was tuned and fixed with (2026-11-26); the toggle was removed.
     // The pointer goes into the free slot first, so the renderer never sees an empty entry once the count grows.
-    g_view2Primary = settings::kSecondViewPrimary;
-    Write<unsigned char>(g_view2 + kViewPrimary, g_view2Primary ? 1 : 0);
+    g_view2Primary = true;
+    Write<unsigned char>(g_view2 + kViewPrimary, 1);
     Write(views + 8, g_view2);
     if (!GuardedAddView(output, g_view2, main + kViewHandle))
     {
-        BPVR_LOG("stereo: AddView FAILED: stereo off for this session");
+        BPVR_ERROR("stereo: AddView FAILED: stereo off for this session");
         Write<unsigned short>(output + kOutputCount, 1);
         SetRect(main, 0.0f, 1.0f);
         Write(main + kViewMode, g_savedMainMode);
@@ -296,9 +285,10 @@ bool SetupLocked(const GateInputs& gate)
         g_disabled = true;
         return false;
     }
+    // The scene renderer's first-time setup for the second view, once per view (without it the pause menu crashed).
     static uintptr_t initDoneFor = 0;
     bool firstInit = false;
-    if (settings::kSecondViewFirstInit && initDoneFor != g_view2)
+    if (initDoneFor != g_view2)
     {
         firstInit = GuardedSceneRendererFirstInit(g_view2);
         initDoneFor = g_view2;
@@ -313,7 +303,7 @@ bool SetupLocked(const GateInputs& gate)
     ReadBytes(output + kOutputSize, size, sizeof(size));
     BPVR_LOG("stereo ON: main view %p + second view %p on output %p (%.0fx%.0f, %.0f px per eye), first-time setup %s, primary %s",
              reinterpret_cast<void*>(main), reinterpret_cast<void*>(g_view2), reinterpret_cast<void*>(output), size[0], size[1],
-             size[0] * 0.5f, !settings::kSecondViewFirstInit ? "off" : initDoneFor == g_view2 && !firstInit ? "done before" : firstInit ? "run" : "FAULTED",
+             size[0] * 0.5f, initDoneFor == g_view2 && !firstInit ? "done before" : firstInit ? "run" : "FAULTED",
              g_view2Primary ? "yes" : "no");
     return true;
 }
@@ -362,7 +352,7 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
     if (used && now >= nextHeightLog)
     {
         nextHeightLog = now + 5000;
-        BPVR_LOG("first person: head %.2f m above the player's position, %.2f m out from it", head[2] - player[2],
+        BPVR_DETAIL("first person: head %.2f m above the player's position, %.2f m out from it", head[2] - player[2],
                  std::hypot(head[0] - player[0], head[1] - player[1]));
     }
     const bool recent = lastGood != 0 && now - lastGood < 500;
@@ -406,222 +396,14 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
     return true;
 }
 
-// TAA PREVIOUS FRAME (2026-11-25). TAA in stereo removes the ghosting (separate history) but neither anti-aliases nor
-// takes its jitter back out -- what TAA does when it throws its history away every frame, e.g. because it reprojects
-// with the wrong previous-frame camera. The engine saves each view's previous frame at its end-of-frame copy
-// (GRB.exe+618680: pose +0xE0 -> +0x8B0, +0x4B0 -> +0x9A0, +0x790 -> +0x900, +0x5A0 -> +0x950, 0x50 bytes each).
-// Each frame this checks, for the left view, whether the previous-frame pose found at our callback is the eye we wrote
-// last frame (right) or this frame's game camera (the copy ran between the camera update and us: wrong), logged
-// every 10 s. Live it was always last frame's eye: the view's own record is right. The TAA keeps its OWN previous
-// camera, in its one shared object (taa.cpp TAA HISTORY PER EYE).
-struct PrevBlocks
-{
-    uintptr_t view = 0;
-    uint64_t frame = 0;
-    unsigned char pose[0x50], m4b0[0x50], m790[0x50], m5a0[0x50];
-};
-PrevBlocks g_prev[2];
-uint64_t g_prevFrame = 0;
+// TAA PREVIOUS FRAME (2026-11-25, check removed 2026-11-26): the engine saves each view's previous frame at its
+// end-of-frame copy (GRB.exe+618680: pose +0xE0 -> +0x8B0, +0x4B0 -> +0x9A0, +0x790 -> +0x900, +0x5A0 -> +0x950, 0x50
+// bytes each). Live, the left view's previous-frame pose at our callback was always last frame's eye: the view's own
+// record is right. The TAA keeps its OWN previous camera, in its one shared object (taa.cpp TAA HISTORY PER EYE).
 
-void PreviousFrameCheck(const double camPos[3])
-{
-    ++g_prevFrame;
-    static long long frames = 0, matchEye = 0, matchCam = 0;
-    static unsigned long long nextLog = 0;
-    const uintptr_t views[2] = {g_main, g_view2};
-    for (int e = 0; e < 2; ++e)
-    {
-        const PrevBlocks& p = g_prev[e];
-        if (p.view != views[e] || p.frame + 1 != g_prevFrame)
-            continue; // only right after a frame we rendered
-        if (e == 0)
-        {
-            double prevPos[3];
-            if (ReadBytes(views[e] + 0x8B0, prevPos, sizeof(prevPos)))
-            {
-                ++frames;
-                if (memcmp(prevPos, p.pose, sizeof(prevPos)) == 0)
-                    ++matchEye;
-                else if (memcmp(prevPos, camPos, sizeof(prevPos)) == 0)
-                    ++matchCam;
-            }
-        }
-    }
-    const unsigned long long now = GetTickCount64();
-    if (now >= nextLog)
-    {
-        if (nextLog && frames)
-            BPVR_LOG("TAA previous frame (left view, at our callback): last frame's eye in %lld, this frame's game camera in %lld, "
-                     "something else in %lld of %lld frames",
-                     matchEye, matchCam, frames - matchEye - matchCam, frames);
-        nextLog = now + 10000;
-        frames = matchEye = matchCam = 0;
-    }
-}
-
-void SavePreviousFrame()
-{
-    const uintptr_t views[2] = {g_main, g_view2};
-    for (int e = 0; e < 2; ++e)
-    {
-        PrevBlocks& p = g_prev[e];
-        p.view = views[e];
-        p.frame = g_prevFrame;
-        ReadBytes(views[e] + 0xE0, p.pose, sizeof(p.pose));
-        ReadBytes(views[e] + 0x4B0, p.m4b0, sizeof(p.m4b0));
-        ReadBytes(views[e] + 0x790, p.m790, sizeof(p.m790));
-        ReadBytes(views[e] + 0x5A0, p.m5a0, sizeof(p.m5a0));
-    }
-}
-
-// GAME CAMERA FOV (2026-11-25). Live: terrain displacement, and the AO darkening of its bumps, covered only a band that
-// followed the game camera (it moved when the camera orbited up or down, head still). So the game prepares the terrain
-// from its own camera's frustum, 47 degrees tall, not from our eyes.
-// The camera manager [GRB.exe+5A65B68] holds that camera's vertical FOV at +0x1B0. The camera -> view apply
-// (GRB.exe+10F4560, gameplay mode 3) writes it into the main view's +0x44 every frame, multiplied by [cm+0x70]+0x48
-// when cm+0x150 and [cm+0x70]+0x52 are set. (The game's FOV slider is a third-person modifier on top of that.)
-// kWideGameCamera keeps what the apply writes at least the headset's vertical FOV plus a margin while stereo runs. It
-// checks the result against the main view's +0x44 before our eyes overwrite it:
-//  - first by writing +0x1B0, which holds if the game doesn't rewrite it before the apply;
-//  - if the apply still writes less after 30 frames, through the multiplier instead.
-// The game's own values go back when stereo stops.
-struct GameCameraFov
-{
-    uintptr_t cm = 0;
-    int method = 0;      // 0 the FOV field, 1 the multiplier
-    int shortFrames = 0; // frames in a row the apply wrote less than wanted
-    float lastEyeFov = 0.0f;
-    bool wroteFov = false;
-    float ourFov = 0.0f, gameFov = 0.0f;
-    uintptr_t mod = 0;
-    bool wroteScale = false;
-    float ourScale = 1.0f, savedScale = 1.0f;
-    unsigned char savedEnable = 0;
-    bool loggedNoMultiplier = false;
-};
-GameCameraFov g_camFov;
-constexpr uintptr_t kCameraManager = 0x5A65B68;
-constexpr float kCameraFovMargin = 0.2618f; // 15 degrees beyond the headset's vertical view, for head pitch
-
-void RestoreScale(GameCameraFov& g)
-{
-    float scale = 0.0f;
-    if (g.mod && g.wroteScale && Read(g.mod + 0x48, &scale) && scale == g.ourScale)
-    {
-        Write(g.mod + 0x48, g.savedScale);
-        Write(g.mod + 0x52, g.savedEnable);
-    }
-    g.wroteScale = false;
-}
-
-void RestoreGameCamera()
-{
-    GameCameraFov& g = g_camFov;
-    float fov = 0.0f;
-    if (g.cm && g.wroteFov && Read(g.cm + 0x1B0, &fov) && fov == g.ourFov)
-        Write(g.cm + 0x1B0, g.gameFov);
-    RestoreScale(g);
-    if (g.cm)
-        BPVR_LOG("game camera FOV: back to the game's (%.1f deg)", g.gameFov * 57.2958f);
-    g = GameCameraFov{};
-}
-
-// Called before our eyes overwrite the main view's +0x44, which then holds what the apply wrote this frame.
-void WidenGameCamera(float wanted)
-{
-    GameCameraFov& g = g_camFov;
-    if (!settings::kWideGameCamera)
-    {
-        if (g.cm)
-            RestoreGameCamera();
-        return;
-    }
-    uintptr_t cm = 0;
-    float fov = 0.0f, applied = 0.0f;
-    if (!Read(Base() + kCameraManager, &cm) || !cm || !Read(cm + 0x1B0, &fov))
-        return;
-    if (cm != g.cm)
-    {
-        RestoreGameCamera();
-        g.cm = cm;
-    }
-    Read(g_main + kViewVFov, &applied);
-    if (!g.wroteFov || fov != g.ourFov)
-        g.gameFov = fov; // the game's own value (it wrote a new one)
-    // Only frames where the apply ran: otherwise the view still holds our left eye's FOV from last frame.
-    const bool applyRan = std::fabs(applied - g.lastEyeFov) > 1e-5f;
-    if (applyRan)
-        g.shortFrames = applied < wanted - 0.01f ? g.shortFrames + 1 : 0;
-    if (g.method == 0 && g.shortFrames >= 30)
-    {
-        if (g.wroteFov && fov == g.ourFov)
-            Write(cm + 0x1B0, g.gameFov);
-        g.wroteFov = false;
-        g.method = 1;
-        g.shortFrames = 0;
-        BPVR_LOG("game camera FOV: the game rewrites +0x1B0 before applying it (applied %.1f deg): using the multiplier",
-                 applied * 57.2958f);
-    }
-    if (g.method == 0)
-    {
-        if (g.gameFov < wanted)
-        {
-            Write(cm + 0x1B0, wanted);
-            g.wroteFov = true;
-            g.ourFov = wanted;
-        }
-        else if (g.wroteFov)
-        {
-            Write(cm + 0x1B0, g.gameFov); // the game's own is wide enough
-            g.wroteFov = false;
-        }
-    }
-    else
-    {
-        unsigned char active = 0;
-        uintptr_t mod = 0;
-        Read(cm + 0x150, &active);
-        Read(cm + 0x70, &mod);
-        if (!active || !mod)
-        {
-            if (!g.loggedNoMultiplier)
-                BPVR_LOG("game camera FOV: the multiplier isn't in use (cm +0x150 %u, +0x70 %p): can't widen", active,
-                         reinterpret_cast<void*>(mod));
-            g.loggedNoMultiplier = true;
-        }
-        else
-        {
-            if (mod != g.mod)
-            {
-                RestoreScale(g);
-                g.mod = mod;
-            }
-            float scale = 1.0f;
-            unsigned char enabled = 0;
-            Read(mod + 0x48, &scale);
-            Read(mod + 0x52, &enabled);
-            if (!g.wroteScale || scale != g.ourScale)
-            {
-                g.savedScale = scale; // the game's own
-                g.savedEnable = enabled;
-            }
-            const float gameScale = g.savedEnable ? g.savedScale : 1.0f;
-            const float s = std::fmax(gameScale, g.gameFov > 0.01f ? wanted / g.gameFov : 1.0f);
-            Write(mod + 0x48, s);
-            Write<unsigned char>(mod + 0x52, 1);
-            g.wroteScale = true;
-            g.ourScale = s;
-        }
-    }
-    static unsigned long long nextLog = 0;
-    const unsigned long long now = GetTickCount64();
-    if (now >= nextLog)
-    {
-        nextLog = now + 10000;
-        BPVR_LOG("game camera FOV: the game's %.1f deg, applied %.1f, wanted %.1f (%s)", g.gameFov * 57.2958f, applied * 57.2958f,
-                 wanted * 57.2958f, g.method == 0 ? "FOV field" : "multiplier");
-    }
-}
+// GAME CAMERA FOV (2026-11-25, removed 2026-11-26): the game prepares the terrain (displacement, its AO) from its own
+// camera's 47-degree frustum, not from our eyes. Widening that camera (camera manager [GRB.exe+5A65B68] +0x1B0, or the
+// multiplier [cm+0x70]+0x48) to 125 degrees left the terrain band unchanged, so the test (kWideGameCamera) was removed.
 
 // Under g_stateMutex, stereo set up: both eyes' poses and the FOV.
 void UpdateEyesLocked()
@@ -635,7 +417,6 @@ void UpdateEyesLocked()
     ViewPose cam;
     if (!ReadViewPose(g_main, &cam))
         return;
-    PreviousFrameCheck(cam.pos);
     static unsigned long long staleSince = 0;
     if (haveLastCam && memcmp(cam.pos, lastWrittenLeft, sizeof(lastWrittenLeft)) == 0)
     {
@@ -768,16 +549,12 @@ void UpdateEyesLocked()
     }
     if (halfH < 0.2f || halfV < 0.2f)
         halfH = halfV = 1.0f;
-    // Before the eyes overwrite the main view's FOV (GAME CAMERA FOV): the game camera covers the headset's view.
-    WidenGameCamera(std::fmin(2.0f * std::atan(halfV) + kCameraFovMargin, 2.618f));
     float vfovLog = 0.0f;
     const uintptr_t views[2] = {g_main, g_view2};
     // Which eye goes into which view this frame. Two-view stereo: left -> main, right -> second. ALTERNATING EYE: this
-    // frame's eye -> main (it renders every frame). AER TESTS (2026-11-26, isolating the AER-only pop-in): kAerTestSameEye
-    // renders the LEFT eye on both frames of a pair (no sideways swing of the main view, everything else AER);
-    // kAerTestSecondView keeps the second view rendering the right eye every frame as in two-view stereo (not skipped).
-    const bool sameEye = aer && settings::kAerTestSameEye;
-    const bool secondRenders = aer && settings::kAerTestSecondView;
+    // frame's eye -> main (it renders every frame). (The AER tests that isolated the AER pop-in -- same eye twice,
+    // second view rendering, second view posed but skipped -- were removed 2026-11-26: the pop-in was the game's
+    // skipped GPU readbacks, readback.cpp.)
     struct Job
     {
         int eye;
@@ -790,16 +567,11 @@ void UpdateEyesLocked()
         jobs[jobCount++] = {1, g_view2};
     }
     else
-    {
-        jobs[jobCount++] = {sameEye ? 0 : aerEye, g_main};
-        if (secondRenders)
-            jobs[jobCount++] = {1, g_view2};
-    }
+        jobs[jobCount++] = {aerEye, g_main};
     for (int j = 0; j < jobCount; ++j)
     {
         const int e = jobs[j].eye;
         const uintptr_t target = jobs[j].target;
-        const bool shortRect = target == g_view2; // the second view's rect may be 2 rows shorter (kSeparateTaaHistory)
         const float l = eyes[e].tanLeft, r = eyes[e].tanRight;
         // Up-positive: SteamVR's raw "bottom" is the upward tangent, "top" the downward one (negative).
         const float t = eyes[e].tanBottom, b = eyes[e].tanTop;
@@ -808,8 +580,7 @@ void UpdateEyesLocked()
         const float hl = exactH ? l : -halfH, hr = exactH ? r : halfH;
         const float vb = exactV ? b : -halfV, vt = exactV ? t : halfV;
         const float vfov = 2.0f * std::atan((vt - vb) * 0.5f);
-        const float aspectScale =
-            eyeAspect > 0.01f ? ((hr - hl) / (vt - vb)) / (shortRect ? eyeAspect / g_rightHeight : eyeAspect) : 1.0f;
+        const float aspectScale = eyeAspect > 0.01f ? ((hr - hl) / (vt - vb)) / eyeAspect : 1.0f;
         const float offCenter[2] = {(hr + hl) / (hr - hl), (vt + vb) / (vt - vb)};
         Write(target + kViewVFov, vfov);
         Write(target + kViewAspectScale, aspectScale);
@@ -831,7 +602,7 @@ void UpdateEyesLocked()
     if (aer)
     {
         Write<unsigned char>(g_main + kViewSkip, 0);
-        Write<unsigned char>(g_view2 + kViewSkip, secondRenders ? 0 : 1);
+        Write<unsigned char>(g_view2 + kViewSkip, 1);
         g_aerSkipping = true;
     }
     else if (g_aerSkipping)
@@ -841,124 +612,45 @@ void UpdateEyesLocked()
         g_aerSkipping = false;
     }
     taa::SetAlternating(aer ? g_main : 0, aerEye); // TAA history per EYE when one view serves both
-    g_camFov.lastEyeFov = vfovLog; // what the main view holds until the next camera apply
-    // TAA JITTER (2026-11-25). TAA jitters each view's projection every frame (view +0x97 enable, +0x95 pattern,
-    // GRB.exe+605280); live, the jitter stayed visible in both eyes (a constant 1-2 px shake; off in the right view
-    // calmed only the right eye, AA off removed it), so TAA isn't taking it back out in stereo. kTaaJitter: 0 the
-    // game's, 1 off in the right view, 2 off in both; "Anti-aliasing" off implies 2. TAA without jitter still blends
-    // frames. The main view's own flag is put back when stereo stops.
+    // TAA JITTER: "Anti-aliasing" off takes the jitter out too (view +0x97 in both views; the main view's own flag
+    // comes back when AA is on again or stereo stops); on, the second view follows the main view's flag. (The jitter
+    // workaround kTaaJitter -- off in one or both eyes -- was superseded by the per-eye TAA history and removed
+    // 2026-11-26, as was the per-view TAA constants search that went with it.)
     {
-        const int mode = settings::kAntiAliasing ? settings::kTaaJitter : 2;
-        unsigned char jl[2] = {}, jr[2] = {}, pl = 0, pr = 0;
-        ReadBytes(g_main + 0x95, jl, 1);
-        ReadBytes(g_main + 0x97, jl + 1, 1);
-        ReadBytes(g_view2 + 0x95, jr, 1);
-        ReadBytes(g_view2 + 0x97, jr + 1, 1);
-        Read(g_main + kViewPrimary, &pl);
-        Read(g_view2 + kViewPrimary, &pr);
-        if (mode < 2 && g_jitterForced)
+        unsigned char jl = 0, jr = 0;
+        Read(g_main + 0x97, &jl);
+        Read(g_view2 + 0x97, &jr);
+        if (settings::kAntiAliasing)
         {
-            Write<unsigned char>(g_main + 0x97, g_savedMainJitter);
-            g_jitterForced = false;
-        }
-        // The right view is ours: back to what the left view has when the game's jitter is wanted again.
-        if (mode == 0 && jr[1] != jl[1])
-            Write<unsigned char>(g_view2 + 0x97, jl[1]);
-        if (mode >= 1 && jr[1] != 0)
-            Write<unsigned char>(g_view2 + 0x97, 0);
-        if (mode == 2 && jl[1] != 0)
-        {
-            if (!g_jitterForced)
-                g_savedMainJitter = jl[1];
-            g_jitterForced = true;
-            Write<unsigned char>(g_main + 0x97, 0);
-        }
-        static unsigned long long nextFlagsLog = 0;
-        static int loggedMode = -1;
-        const unsigned long long nowMs = GetTickCount64();
-        if (nowMs >= nextFlagsLog || loggedMode != mode)
-        {
-            nextFlagsLog = nowMs + 10000;
-            loggedMode = mode;
-            uintptr_t srl = 0, srr = 0;
-            unsigned fl = 0, fr = 0;
-            Read(g_main + 0xA40, &srl);
-            Read(g_view2 + 0xA40, &srr);
-            if (srl)
-                Read(srl + 0x250, &fl);
-            if (srr)
-                Read(srr + 0x250, &fr);
-            BPVR_LOG("views: left primary %u, TAA jitter %u pattern %u, scene flags %08X | right primary %u, TAA jitter %u pattern %u, "
-                     "scene flags %08X (jitter mode %d)",
-                     pl, jl[1], jl[0], fl, pr, jr[1], jr[0], fr, mode);
-            // TAA CONSTANTS (2026-11-25): GRB.exe+6F0450 fills each view's shader constants: jitter in pixels at +0x1230
-            // (from GRB.exe+611D50, the same table as the projection jitter), (c, 1/c) at +0x1240, and the size the
-            // shader turns the jitter into texture coordinates with at +0x598 / +0x59C; its block holds the view at
-            // +0x538. Live, the scene renderer (+0xA40) is NOT that block, so it's searched for: the view's sub-objects
-            // (+0xA28, +0xA38, +0xA40) and every pointer inside them (or in the view), once per view.
-            static uintptr_t blockView[2] = {}, block[2] = {};
-            static char blockWhere[2][64] = {};
-            for (int e = 0; e < 2; ++e)
+            if (g_jitterForced)
             {
-                const uintptr_t v = e == 0 ? g_main : g_view2;
-                uintptr_t back = 0;
-                if (blockView[e] != v || !block[e] || !Read(block[e] + 0x538, &back) || back != v)
-                {
-                    blockView[e] = v;
-                    block[e] = 0;
-                    snprintf(blockWhere[e], sizeof(blockWhere[e]), "not found");
-                    const uintptr_t subs[3] = {0xA28, 0xA38, 0xA40};
-                    for (int s = -1; s < 3 && !block[e]; ++s)
-                    {
-                        uintptr_t base = v;
-                        if (s >= 0 && (!Read(v + subs[s], &base) || base < 0x10000))
-                            continue;
-                        if (s >= 0 && Read(base + 0x538, &back) && back == v)
-                        {
-                            block[e] = base;
-                            snprintf(blockWhere[e], sizeof(blockWhere[e]), "[view+0x%IX]", subs[s]);
-                            break;
-                        }
-                        const uintptr_t span = s < 0 ? 0xB00 : 0x4900;
-                        for (uintptr_t off = 0; off < span && !block[e]; off += 8)
-                        {
-                            uintptr_t p = 0;
-                            if (Read(base + off, &p) && p >= 0x10000 && !(p & 7) && Read(p + 0x538, &back) && back == v)
-                            {
-                                block[e] = p;
-                                if (s < 0)
-                                    snprintf(blockWhere[e], sizeof(blockWhere[e]), "[view+0x%IX]", off);
-                                else
-                                    snprintf(blockWhere[e], sizeof(blockWhere[e]), "[[view+0x%IX]+0x%IX]", subs[s], off);
-                            }
-                        }
-                    }
-                }
-                unsigned size[2] = {};
-                float jit[2] = {}, cc[2] = {}, uvp[4] = {}, px[2] = {};
-                ReadBytes(v + 0xCC, px, sizeof(px));
-                if (block[e])
-                {
-                    ReadBytes(block[e] + 0x598, size, sizeof(size));
-                    ReadBytes(block[e] + 0x1230, jit, sizeof(jit));
-                    ReadBytes(block[e] + 0x1240, cc, sizeof(cc));
-                    ReadBytes(block[e] + 0x1250, uvp, sizeof(uvp));
-                }
-                BPVR_LOG("TAA constants, %s eye: block %s, view pixels %.0fx%.0f, shader size %ux%u, jitter %.3f %.3f px, c %.3f / %.3f, "
-                         "uv %.5f %.5f %.5f %.5f",
-                         e == 0 ? "left" : "right", blockWhere[e], px[0], px[1], size[0], size[1], jit[0], jit[1], cc[0], cc[1], uvp[0], uvp[1],
-                         uvp[2], uvp[3]);
+                Write<unsigned char>(g_main + 0x97, g_savedMainJitter);
+                g_jitterForced = false;
+                jl = g_savedMainJitter;
             }
+            if (jr != jl)
+                Write<unsigned char>(g_view2 + 0x97, jl); // the right view is ours: the left view's flag
+        }
+        else
+        {
+            if (jl != 0)
+            {
+                if (!g_jitterForced)
+                    g_savedMainJitter = jl;
+                g_jitterForced = true;
+                Write<unsigned char>(g_main + 0x97, 0);
+            }
+            if (jr != 0)
+                Write<unsigned char>(g_view2 + 0x97, 0);
         }
     }
     if (!GuardedUpdateMatrices(g_main, g_view2))
     {
-        BPVR_LOG("stereo: UpdateMatrices faulted: stereo off for this session");
+        BPVR_ERROR("stereo: UpdateMatrices faulted: stereo off for this session");
         g_disabled = true;
         TeardownLocked("fault");
         return;
     }
-    SavePreviousFrame(); // the matrices this frame renders with, for the next frame's TAA check
     if (aer)
         taa::NoteAerFrame(g_main, aerEye); // this eye's frame, for its TAA run (taa.cpp ALTERNATING EYE)
     // RIGHT-EYE BLACKOUTS (2026-11-25, live: now and then, more while moving; nothing in the log). The engine's render
@@ -982,19 +674,16 @@ void UpdateEyesLocked()
         if (nowSkip >= nextSkipLog)
         {
             if (nextSkipLog && (skipped[0] || skipped[1]))
-                BPVR_LOG("views skipped by the engine in the last 10 s: left %lld, right %lld of %lld frames", skipped[0], skipped[1], frames);
+                BPVR_DETAIL("views skipped by the engine in the last 10 s: left %lld, right %lld of %lld frames", skipped[0], skipped[1], frames);
             nextSkipLog = nowSkip + 10000;
             skipped[0] = skipped[1] = frames = 0;
         }
     }
-    // IK groundwork: after the eyes are placed (so the camera isn't moved by it), the render test (game.cpp).
-    PoseRenderTest(ReadGate().localPlayer, settings::kIkRenderTest);
     taa::OnStereoFrame(g_main, g_view2); // TAA history per eye: find / hook the TAA object, log
-    cull::OnStereoFrame();               // GPU occlusion switch (kGpuOcclusion)
     stamp.valid = true;
     stamp.stereo = true;
     memcpy(stamp.head, stampHead, sizeof(stamp.head)); // alternating eye: the pair's head pose
-    stamp.rightHeight = aer ? 1.0f : g_rightHeight; // alternating: the right eye renders in the main view's full rect
+    stamp.rightHeight = 1.0f; // each eye fills its half (the 2-row-shorter right eye was removed)
     stamp.eye = aer ? aerEye : -1;
     stamp.pairId = aerPair;
     stamp.sourceHalf = aer ? 0 : -1; // alternating: the fresh eye is always in the main view's (left) half
@@ -1008,7 +697,7 @@ void UpdateEyesLocked()
     if (now >= nextLog)
     {
         nextLog = now + 5000;
-        BPVR_LOG("eyes: left vFOV %.1f deg, half aspect %.3f, game yaw %.1f, head yaw %.1f pitch %.1f", vfovLog * 57.2958f, eyeAspect,
+        BPVR_DETAIL("eyes: left vFOV %.1f deg, half aspect %.3f, game yaw %.1f, head yaw %.1f pitch %.1f", vfovLog * 57.2958f, eyeAspect,
                  YawOf(cam.forward) * 57.2958f, YawOf(forward) * 57.2958f, std::asin(std::fmax(-1.0f, std::fmin(1.0f, forward.z))) * 57.2958f);
     }
 }
@@ -1071,7 +760,7 @@ void SyncOutputSize()
                  changes == 19 ? " (the engine keeps resetting it: no more of these lines)" : "");
     ++changes;
     if (!GuardedSetOutputSize(output, static_cast<float>(w), static_cast<float>(h)))
-        BPVR_LOG("output SetRect faulted");
+        BPVR_ERROR("output SetRect faulted");
 }
 
 void FrameUpdate()
@@ -1094,7 +783,6 @@ void FrameUpdate()
         if (g_setup && !wasSetup)
         {
             giRefreshUntil = nowMs + 1500;
-            EnforceSupersampling(settings::kGameSupersampling); // once per stereo start, not per frame
             if (havePlayer)
                 memcpy(giAt, player, sizeof(giAt));
         }
@@ -1112,11 +800,6 @@ void FrameUpdate()
         const bool allowGi = settings::kGlobalIllumination || !g_setup || nowMs < giRefreshUntil;
         ApplyGameEffects(settings::kAntiAliasing, settings::kReflections, settings::kLensFlare, allowGi, settings::kVolumetricFog,
                          settings::kScreenSpaceShadows);
-    }
-    if (settings::ConsumeFindSkeletonButton())
-    {
-        PlayerSkeleton found;
-        PlayerSkeletonFor(ReadGate().localPlayer, &found, true); // the search runs (and logs) on the background thread
     }
     const bool otherOutputs = OtherOutputsRendering();
     // A closing menu's effects outlast its state by a few frames (live: re-adding the second view 19 ms after the
@@ -1288,7 +971,7 @@ void OnPresent()
     if (now >= nextStats)
     {
         nextStats = now + 10000;
-        BPVR_LOG("frame callback: %lld calls", g_callbacks.load());
+        BPVR_DETAIL("frame callback: %lld calls", g_callbacks.load());
     }
 }
 

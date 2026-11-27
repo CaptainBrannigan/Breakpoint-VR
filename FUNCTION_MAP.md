@@ -898,3 +898,301 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
 - **Best visuals so far (user, 2026-11-26):** AER + projection mode 2 + per-eye TAA history + the 70 fps cap, with the
   game settings and mod overrides saved in `configs/best-visuals-2026-11-26/` (README there). The game had reverted
   GRB.ini twice by then; the `BOOT` marker next to GRB.ini is a suspect (README).
+- **Test (b) built (2026-11-26): "Second view posed (skipped)"** (kAerTestPoseSecondView, AER tests group). In AER the
+  second view gets the right eye's frustum and pose every frame (the same writes as two-view stereo, then the shared
+  UpdateMatrices) but keeps its skip flag. Same frame rate as plain AER, so unlike "Second view renders" it isn't
+  confounded. "Second view renders" implies it.
+- **Test (c) built (2026-11-26): "Queue one frame (low latency)"** (kAerTestFrameLatency1, AER tests group). It sets
+  DXGI maximum frame latency 1 on the game's device (`IDXGIDevice1::SetMaximumFrameLatency`, hooks.cpp; the default is
+  3), the D3D11 side of the driver's low-latency mode. The PC has neither the NVIDIA Control Panel nor the NVIDIA App.
+  It is applied on change and checked every ~600 frames; turning it off restores the game's value. Each change is logged.
+- **Live results, tests (a) to (c) (2026-11-26, log 10:53 to 11:01):**
+  - (c) frame latency: **a no-op.** The game already runs with DXGI maximum frame latency 1: it read 1 when the
+    toggle went on, so nothing was set, and "off" logged "1 -> 1". The CPU never queues more than one frame. The
+    toggle is removed.
+  - (b) "Second view posed (skipped)": no difference, uncapped or at 90. The skipped view's stale camera isn't it.
+    The windows were short (about 4 s at 10:57:13 and 1 s at 11:00:26), but the pop-in is "everywhere" at 90+.
+  - (a) stereo off: no pop-in, **but flat ran at about 66 fps** (10:59:11 to 10:59:21: 660 frame callbacks). Flat
+    renders the full 5760x3240 buffer; one AER frame is half of it (AER ran at ~93 to 108 fps in the same session).
+    So (a) is under the ~70 fps threshold too. It needs repeating with flat above ~90 fps (the game's resolution scale
+    lowered for the test).
+  - Every "fix" so far (cap at 70 or below, second view rendering, flat) also put the game under ~70 fps. Every test at
+    the same high frame rate (same eye, posed second view, GPU occlusion off, frame latency) changed nothing.
+  - Also in that log: AA off 10:57:49 to 10:58:03, TAA per-eye history off 10:59:40 to 10:59:59, and volumetric fog
+    off 10:57:47 to 11:00:11, all in AER at ~100 fps. Pop-in not reported for those windows.
+- **Shadow square (user, 2026-11-26):** with AO off, a square in the upper part of the RIGHT eye had no shadows; with
+  AO on, light leak. Suspects: something fitted to a centred frustum (shadow cascades, a froxel / tile grid), or
+  data built on the left-eye frame and reused on the right-eye frame (a pass updated every other frame). Not yet
+  narrowed down.
+- **AA off / TAA per-eye history off at ~100 fps (10:57 and 10:59 windows above): no change** (user). The TAA hooks
+  are not the cause.
+- **Resolution / AO tests (2026-11-26, log 11:15 to 11:21; RenderScale 1.0 and GameSupersampling 1.0, so a 3840x2160
+  buffer).** The log has no record of the game's AO and resolution-scale settings. Segments are matched to the user's
+  descriptions by order; fps = frame callbacks less the menu time (menus run at ~59 fps):
+  - two-view stereo, game resolution scale 50%: **~90 to 97 fps, no pop-in** (11:18:38 to 11:18:54);
+  - AER at 50%, AO off: **~150 to 160 fps, no pop-in** (11:19:03 to 11:19:35);
+  - AER at 100%, AO off: **~127 to 130 fps** (601 to 650 pairs per 10 s), **a little** pop-in (11:19:49 to 11:20:31);
+  - AER at 100%, AO very high: **~90 fps (11:17:19, 449 pairs per 10 s) or ~118 fps (11:20:49, 6 s)**, pop-in as
+    bad as before.
+  - **Reading: frame rate alone is ruled out.** AER at ~150 fps and two-view at ~90 fps were both clean. Pop-in
+    needs AER plus GPU load and/or AO. AO very high against AO off changed the pop-in far more than its ~5 to 25% fps
+    cost: AO matters beyond load. The frame-cap results fit GPU headroom: the 70 cap left ~30%, 80 was borderline,
+    90 left none.
+  - **AO very high, 100%, AER uncapped is now a reliable repro.** Next: (1) cap just under the uncapped rate (GPU
+    headroom at a high fps): GPU saturation or AO itself? (2) record the TV mirror (both eyes of each pair) during the
+    repro and step through it: are the meshes missing in the rendered images, or only in the headset (presentation)?
+- **User corrections (2026-11-26):** the TV mirror showed the same pop-in during play, so **the meshes are missing in
+  the rendered frames**, not in the trip to the headset. The cap-just-under test was already done: at the 70 cap
+  (headroom) none, 80 some, 90 lots, all with AO on. So headroom removes it even with AO on.
+- **Frame stats (drawwalk.cpp, always on, a line every 10 s), built:**
+  - draws executed per frame (each replay's recorded draws plus the immediate draws, dispatches apart):
+    min / median / max;
+  - one-frame dips against the same eye's neighbours (N-2, N+2) of 3% and 15% or more, and the worst one;
+  - command-list replays per frame, and replays not matched to a recording;
+  - how long the real Present blocked (hooks.cpp; the game runs at frame latency 1, so waiting there = GPU-bound),
+    median / 90% / max, frames over 1 ms and over 4 ms.
+  Reading: dips during the pop-in mean whole batches were dropped on the CPU. No dips means every draw was submitted
+  and the GPU drew nothing for some: instance counts from GPU culling, or instance data overwritten.
+- **Frame stats live (2026-11-26 20:46 session; AER, AO very high, render scale 1.00, 3840x2160 output):**
+
+  | Run | Window | fps | Draws a frame (min / median / max) | One-frame dips per 10 s (>= 3%) | Worst |
+  |---|---|---|---|---|---|
+  | AER uncapped (repro) | 20:49:07 to 20:50:04 | ~120 (1184 to 1222 frames per 10 s) | ~5000 / ~5500 / ~6200 | **24 to 45** (none >= 15%) | 93 to 96% |
+  | AER capped 70 | 20:50:31 to 20:51:17 | 70 (700 per 10 s) | ~5150 / ~5450 / ~5900 | **0** | 97 to 98% |
+
+  - Replays are a steady 69 a frame in both, all matched to a recording, so the dips are draws missing INSIDE the
+    lists: **the CPU recorded fewer batches on single frames** (about 150 to 400 of ~5500). The capped run's
+    same-eye neighbours are 29 ms apart against 17 ms uncapped, so natural change would give it more dips, not fewer.
+  - GPU occlusion (cull.cpp) works on instance counts inside a submitted draw, never on the draw count, which fits
+    the shader-swap test changing nothing.
+  - **Present never waited in game:** 0.1 ms median uncapped (only the main menu, ~180 fps, waited ~3.7 ms). The game
+    syncs with the GPU elsewhere, or was CPU-bound at 120. Present time dropped as the GPU measure.
+  - **VRAM budget (user's question):** unlikely. VRAM use is the same at the 70 cap (clean) as uncapped (pops), and
+    two-view stereo (clean) uses at least as much. A streaming budget evicts meshes for many frames, not one.
+- **Dip forensics, built (drawwalk.cpp):**
+  - each frame keeps its indirect draws' batch keys (args buffer 0-6 in the order first seen, slot = the slot
+    walker's B) and each replay's draw count in order;
+  - the first 4 dips of each 10 s get a `frame stats: DIP:` line: the dip's eye, the same-eye and other-eye
+    neighbours' draws, the batches both same-eye neighbours drew and the dip didn't (as slot runs `buffer:first-last
+    (draws)`, `p` = DrawInstancedIndirect), batches neither neighbour drew, the replays that came up short (position,
+    recording context, draws against the neighbours), the GPU's lag and the frame time;
+  - a `frame stats (GPU):` line every 10 s: frame time median / 90% / max; how many frames the GPU was still behind
+    when the CPU closed each frame (an event query at each frame's end), for all frames and for the dip frames; this
+    process's VRAM and shared memory against Windows' budget (IDXGIAdapter3::QueryVideoMemoryInfo);
+  - dips are counted on left- and right-eye frames (hooks.cpp passes the frame's stamp eye).
+  - Next: with the slot runs, hide one with the slot walker (mode 1) at the pop-in spot. If it is a popping rock or
+    fern, the CPU drops those batches. The dips' eye and the GPU lag at the dips then say what the drop follows.
+- **Dip forensics live (2026-11-26 21:10 session, AO very high, render scale 1.00):**
+
+  | Window | What ran | fps | Dips per 10 s | GPU 1 frame behind |
+  |---|---|---|---|---|
+  | 21:12:03 to 21:12:53 | AER, 70 cap, mode 2 | 70 | 0 to 6 | 0 frames |
+  | 21:13:43 | AER uncapped, mode 2 | ~107 | 59 | 45 of 1073 |
+  | 21:13:53 to 21:14:03 | second view rendering (AER test) | ~68 | 0 to 8 | 184 to 217 of ~680 |
+  | 21:14:23 to 21:14:43 | AER uncapped, mode 2 then 1 | ~112 to 127 | 43 to 47 | 0 to 7 |
+  | 21:14:53 to 21:15:03 | AER uncapped, modes 1 and 0 | ~121 | 67, 48 | 0 to 1 |
+
+  - **VRAM is ruled out:** 5.5 to 7.6 GB used of a 22.8 GB budget throughout, shared memory 0.2 GB.
+  - **The GPU isn't behind at the dips:** every dip frame had "0 frames behind". Uncapped AER the GPU finishes
+    each frame before the CPU closes the next one, so GPU saturation isn't the direct trigger.
+  - **Dips are on both eyes about equally** (for example 19 left / 24 right, 31 / 36).
+  - **The missing batches are the tail of one replay.** Its indirect slots run 0..count-1 in order, and the dip
+    frame's copy stops early: `#16 (context #7) 959 vs 1598 / 1336` drew slots 0 to 958 (the missing run is
+    `0:959-1335 (377)`); `#15 (context #3) 1363 vs 1580 / 1399` gives `0:1356-1391`; `#16 (context #3) 544 vs
+    684 / 692` gives `0:544-679`. Replays #15 to #20 come up short most often (#19 / #20 lose about 100 draws in
+    most dips). Separately, #43 / #44 (or #44 / #45, about 140 draws each, not indirect) come up completely
+    empty in many dips, together.
+  - **Reading:** the CPU recorded a short list, a prefix of the usual batches. That looks like a recording job
+    reading a batch count that wasn't complete yet (culling still appending), or a time budget. Both are CPU timing,
+    which fits "higher fps = more dips" with the GPU keeping up.
+  - The second-view test's no-pop-in ran at ~68 fps, i.e. like the 70 cap. Its ghosting (parts of the screen
+    following the view) is likely the shared TAA history; not pursued.
+  - Modes 0 and 1: about as many dips (48, 67) as mode 2; the user saw less pop-in in mode 0, and both blur
+    foliage heavily.
+- **Shadow square (user, 2026-11-26), parked:** a square without shadows (AO off) or with light leak (AO on),
+  upper right in both eyes. It moves partly with the head, goes away when looking far left, and seems tied to
+  particular meshes in view. Mode 2 only (not in 0 / 1); still there with volumetric fog off (user's impression).
+- **Built: each recording's targets and timing (drawwalk.cpp).** OMSetRenderTargets(AndUnorderedAccessViews) are
+  hooked on the deferred contexts to note each recording's first targets: RT count, RT 0 size and format, and depth
+  size and format. Each recording's first call and FinishCommandList are timed in ms from the frame's start (the
+  previous Present).
+  - DIP lines give the short replays' targets and recording times against the neighbours'.
+  - A `LIST MAP` every 2 minutes gives one line per replay: context, draws, slot range, targets, recording times,
+    replay time.
+  - Reading: a short list recorded earlier than its neighbours means it started before its batch list was
+    complete (a race). The same timing means the batch list itself was cut (a budget or culling).
+- **List map live (2026-11-26 21:32 session, AER uncapped ~118 fps, mode 2, AO very high).** One AER eye frame,
+  69 replays, recorded on 10 worker contexts. Formats: f40 D32_FLOAT, f20 D32_FLOAT_S8X24, f29 R8G8B8A8_SRGB,
+  f55 D16.
+
+  | Replays | Targets | What it likely is |
+  |---|---|---|
+  | #0 to #7 | none, empty | start-of-frame lists, one per worker context |
+  | #8 | depth 256x128 f40, ~340 indirect | low-res occluder depth (occlusion culling) |
+  | #10, #11 | depth 128x128 f55, 512x512 f40 | small depth passes |
+  | #13, #14 | depth 1920x2160 | depth prepass |
+  | **#15 to #21** | **6 targets 1920x2160 f29 + depth** | **G-buffer**: #15 to #18 and #21 indirect (slots 0..count-1), #19 / #20 direct (~350 to 460) |
+  | #22 to #27 | depth 1920x2160 | more depth-only (alpha-tested?) |
+  | #33 to #35 | depth 64x64 first, 12 to 14 target sets | shadow passes |
+  | #43 to #46 | depth 256x256 (when not empty) | small shadow / local light |
+  | #58 to #65 | none, empty, at ~6.6 ms | next frame's start-of-frame lists, before this Present |
+  | #66 | depth 256x128 f40, ~400 indirect | **next frame's occluder depth**, before this Present |
+
+  - Recording runs ~1.3 to 3.5 ms after the previous Present; each list is replayed right after it finishes (the
+    render thread waits for it).
+- **Dip timing (same session):** 22 to 51 dips per 10 s uncapped, mostly on RIGHT-eye frames this run (2 left /
+  42 right, 9 / 42). The short lists are the **G-buffer passes #15 to #20** (and the depth prepass #13), with shadow
+  passes never short: **the main view's culling result is short**. #19 (direct draws) loses ~100 in nearly every dip.
+  - **The short lists were recorded at the usual time** (cut and neighbours alike start at 1.3 to 3.4 ms), so
+    recording didn't start early. The batch list was already short when recording began.
+  - A 20 s stretch with **0 dips** (21:35:13 to 21:35:23) at unchanged draw counts (~5600), likely the user aiming
+    down sights: ADS "drastically reduced the pop-in" (user). The cap-80 report fits too ("none at first, only some
+    once I moved"). **The drop may follow motion.**
+  - Detailed dips come in bursts, mostly 4, 8, 16 frames apart (~33 ms at ~120 fps): a 4-frame or 30 Hz rhythm?
+  - Reading: the main view's CPU culling drops objects on single frames, more when moving. A stale-by-one-frame
+    GPU result (occlusion depth / visibility readback) reprojected with the wrong camera would do that. The error
+    grows with motion and, in AER, with the eye swing, and how stale it is depends on GPU timing (AO, resolution,
+    the cap). The next frame's occluder depth (#66) is rendered just before Present.
+  - AO and resolution may also just make the pop-in more visible (AO darkens the contact the vanishing mesh leaves).
+- **Built: readbacks, camera and rhythm (drawwalk.cpp, stereo.cpp CameraForStats):**
+  - Map(READ / READ_WRITE) on the immediate context: per resource, count, DXGI_ERROR_WAS_STILL_DRAWING (busy),
+    DO_NOT_WAIT, and time spent inside (a blocking Map waits for the GPU). GetData on the game's queries by type,
+    with not-ready (S_FALSE) counts. Map (slot 14) and GetData (slot 29) are hooked on the immediate context's code.
+  - Per frame: the game camera's distance from the head anchor (third-person offset; ADS brings it in), its
+    vertical FOV (camera manager +0x1B0), and how far the view turned since the last frame.
+  - Log lines: `DIP (cont.)` (readbacks in N-2..N+2, camera at the dip); `frame stats (camera)` (dips / frames per
+    camera-distance and turn bin); `frame stats (readbacks)` (resources, queries, dips after a busy readback);
+    `frame stats (rhythm)` (frames between dips).
+- **Readbacks / camera live (2026-11-26 21:50 session, AER uncapped ~118 fps, hip then ADS at the end):**
+  - **Motion is NOT the trigger.** Dips are ~3 to 5% of frames in every turn bin: for example 19/401 still, 7/147
+    slow, 24/602 turning. The user also saw less pop-in while moving the head in ADS than while still.
+  - The game camera sits at the head in this mode (distance 0.00 m always). Its FOV shows aiming: 50.0 deg hip,
+    26.4 deg ADS.
+  - **ADS: 0 dips for 50 s** (21:53:06 to 21:53:56), with replays 70 instead of 69 and ~200 more draws, at all turn
+    rates. But the user still SAW pop-in in ADS. So either part of the pop-in is under the 3% threshold, or it
+    happens on the GPU (draws all submitted). The earlier 0-dip stretch (21:35:13) also had 70 replays.
+  - **Readbacks:** 15 Map(READ) a frame on the immediate context, with 2 to 3 ms spent inside them on most frames.
+    These are blocking readbacks of small buffers (32 and 512 bytes, ~6 of each tracked, more untracked): this is
+    where the game waits for the GPU, not Present.
+  - **Two 50000-byte buffers are mapped DO_NOT_WAIT**, ~79 times a second each, and ~22 to 27% come back
+    DXGI_ERROR_WAS_STILL_DRAWING. The busy ones fall on alternate frames (pattern busy / ok / busy / ok / busy over
+    N-2..N+2), i.e. one eye's frames. Most dips are on right-eye frames in these runs.
+  - Occlusion queries (type 1): ~945 GetData a second, never "not ready". No other query types.
+  - Busy reads are common on the dipping eye's frames whether or not they dip. So the correlation (20 of 24 dip
+    frames busy) doesn't prove cause.
+  - Reading: two do-not-wait readbacks alternating by frame look like double-buffered GPU results, and in AER the
+    frame parity IS the eye. When this frame's result isn't ready, the CPU keeps the last one it got: the OTHER
+    eye's, a different frustum in mode 2. Objects only that frustum would cull drop for a frame. How often the
+    result isn't ready depends on GPU time against the frame interval, which fits AO, resolution and the cap.
+- **Built: "Wait for GPU readbacks" (AER tests, `AerTestWaitReadbacks`, Technical column).** It strips
+  D3D11_MAP_FLAG_DO_NOT_WAIT from the game's Map(READ) on the immediate context, so a readback waits for the GPU
+  instead of coming back busy.
+  - New log lines: `frame stats (readbacks vs dips)` (busy in the frame itself / the frame before, for all frames
+    and for dips; forced maps and their wait); dips of 1% or more; dips by FOV (aiming / hip).
+  - DIP lines show which do-not-wait buffers were mapped / busy in each of N-2..N+2 (bits).
+  - Test: the uncapped repro, ~1 minute with the toggle off, then ~1 minute on. If the dips (and the visible
+    pop-in) go with it on, a skipped GPU result is the cause, and making it wait (or pairing results by eye) is
+    the fix. Watch the fps cost.
+- **SOLVED: the AER pop-in (2026-11-26 22:05, user: "That fixed it completely", no visible fps change).**
+
+  | 10 s windows | Busy do-not-wait reads | Dips >= 3% | Dips >= 1% | Frame time (median) |
+  |---|---|---|---|---|
+  | Off, 22:04:30 to 22:05:20 | 380 to 680 of ~1130 frames | 26 to 42 | 129 to 212 | 8.6 to 8.8 ms |
+  | On, 22:05:40 to 22:06:00 | 0 | 0 (after the first ~10 s) | 4 to 12 | 8.4 to 8.5 ms |
+
+  - The full set of do-not-wait readbacks: a ring of three 50000-byte buffers (the ones that come back busy), plus
+    16-byte and 524288-byte buffers. About 4 forced maps a frame, ~100 ms waited per 10 s (~1%).
+  - The first 10 s after switching it on still had 36 dips with 0 busy reads; then none. The dashboard was likely
+    still open, or the culling state needed time to settle. Next launch it's on from the start: check the first
+    `frame stats` lines.
+  - Mechanism, as far as the D3D calls show: the game's CPU culling for the main view uses GPU results read back
+    without waiting. When one isn't ready it keeps an older one. In AER the frames alternate eyes, so that is
+    likely the other eye's result, with a different frustum in mode 2. Whatever only this eye sees is left out of
+    the G-buffer lists for that frame. The busy rate depends on GPU time against the frame interval, hence AO,
+    resolution and the cap. Two-view and flat at 60 to 70 fps rarely see a busy read.
+  - **Now a setting: "Wait for GPU readbacks" (Rendering, `WaitForGpuReadbacks`, default ON),** applied whenever
+    it's on. The AER test entry `AerTestWaitReadbacks` is gone.
+- **Cleanup after the fix (2026-11-26, user: "remove them and any other old diagnostics").**
+  - **Removed settings and their code:**
+    - the AER tests (same eye twice, second view renders, second view posed);
+    - the draw walker (unit and slot modes) and all frame stats;
+    - the GPU occlusion switch (cull.cpp);
+    - the TAA jitter workaround (kTaaJitter; AA off still takes the jitter out);
+    - the 2-row-shorter right eye (kSeparateTaaHistory);
+    - the wide game camera (kWideGameCamera, code only);
+    - the TAA previous-frame check;
+    - the skeleton search button (the search still runs by itself every 10 s);
+    - the IK render test setting (`game::PoseRenderTest` stays in game.cpp, uncalled, for the IK work).
+  - **Now fixed in code, as they were tested:**
+    - the second view always gets the scene renderer's first-time setup (the pause-menu crash fix);
+    - the second view is always marked primary (the user's tuned and fixed config had it on).
+  - **`drawwalk.cpp` and `cull.cpp` moved to `tools/diagnostics/`** (not built, README there). The readback fix now
+    lives alone in `src/dll/readback.cpp`: MinHook on Map (slot 14), dropping DO_NOT_WAIT from read Maps while
+    "Wait for GPU readbacks" is on.
+  - **Dashboard:** a new "Alternating eye (AER)" group holds Alternating-eye rendering, Wait for GPU readbacks and
+    TAA history per eye. Every setting has a short note saying why it exists. The centre column is "Body". The
+    left column fits without scrolling (966 of 1062 px).
+  - **Log level** (log.h, dashboard "Log level", default 1):
+    - 0 errors (written with "ERROR: "), 1 events, 2 everything;
+    - the macros test the level before formatting;
+    - level 2 holds the every-10-s lines (TAA per eye, eyes, frame callback count, XInput reads, worker, AER pairs,
+      head height, skipped views, first-person bone changes), the skeleton-search internals, and the per-press input
+      lines (double taps, pad buttons);
+    - failures are BPVR_ERROR.
+- **Projection modes 0 / 1 (user asked whether to keep them):**
+  - In AER they blur foliage heavily (live 2026-11-26), so AER only uses mode 2.
+  - Mode 0 renders a centred frustum wide enough for both eyes and crops it (extra pixels).
+  - Mode 1 exists for two-view stereo: there, mode 2 lost the right eye's outer band, because that view is
+    occlusion-tested against the left view's Hi-Z. AER has one view rendering each eye, so mode 2 is fine there.
+  - What's left: a two-view fallback, and an A/B check for mode-2 shader bugs (the shadow square and the light
+    leak are absent in 0 / 1).
+  - Proposal: replace the setting with exact (2) in AER and mode 1 in two-view, and drop mode 0.
+- **Render scale vs game supersampling (2026-11-26, user: "is there a reason to keep render scale?" — yes):**
+  - Render scale sizes the back buffer, i.e. the image SteamVR gets: each eye is half of it (1920x2160 at 1.00 with
+    the 3840x2160 window).
+  - Game supersampling only renders the scene larger and shrinks it back to that size before the mod sees it.
+  - So detail beyond 1920x2160 per eye can only reach the headset through render scale. Supersampling cleans the
+    pixels inside it.
+  - The eye tangents (-1.376..0.839 x -1.428..0.966) are a wide-FOV headset, which likely asks for more than
+    1920x2160.
+  - Live (22:34:17): after the game's settings menu ran, supersampling was 1.00 again and the mod wrote 2.00 back at
+    stereo start. Whether a mid-game write resizes the targets is unverified (the 2025-11-25 note: GRB.ini's value
+    held until the menu re-applied 100%).
+- **Built (2026-11-26):**
+  - **`rendersize.cpp`:** OMSetRenderTargets hooked on both kinds of context code. The first R8G8B8A8_SRGB target
+    of any pass with 3+ colour targets (the G-buffer) gives the real scene size. A size that holds for 30 frames
+    is logged at event level, with the back buffer and supersampling (game / dashboard).
+  - **SteamVR's recommended per-eye size** is logged at connect, to pick render scale = recommended width / (window
+    width / 2).
+  - **Game supersampling up to 4.00** in the dashboard. It's capped at D3D11's 16384-pixel texture limit
+    (`settings::SupersamplingLimit`), both in the GRB.ini patch at launch (DisplayWidth/Height x render scale) and
+    at stereo start (back buffer).
+  - The cap is conservative: it assumes the factor is per axis on the whole two-eye output. That gives 4.26 at
+    3840x2160, 2.84 at render scale 1.5 and 2.13 at 2.0. Once the render size line shows how the factor applies, the
+    cap can go up.
+- **Render size live (2026-11-26 22:55, render scale 1.00, supersampling 2.25):**
+  - Stereo: the G-buffer is **4320x4860 per eye**, i.e. 1920x2160 x 2.25. **The factor is per axis** (5.06x the
+    pixels).
+  - Flat (menus): 8640x4860, the whole window x 2.25. So the conservative cap (the full output width x factor
+    under 16384) is the right one: 4.26 at a 3840-wide back buffer.
+  - **SteamVR recommends 2064x2208 per eye** (this headset, at its current resolution setting) against our
+    1920x2160. Render scale ~1.05 to 1.08 matches it; more only helps if SteamVR's own resolution is raised.
+- **Game supersampling REMOVED (2026-11-26, user).** Render scale 2.00 (each eye 3840x4320, rendered and sent as
+  is) looked far clearer than supersampling, which is shrunk back to the back buffer's half before SteamVR sees it.
+  - Gone: the dashboard setting, the stereo-start enforcer and the texture-limit cap.
+  - `PatchGameIni` now only puts a GRB.ini Supersampling above 1.00 back to 1.00 (only the mod ever wrote one).
+  - `game::CurrentSupersampling` stays for the render size line, which now shows the render scale.
+  - User report at render scale 2.00: "amazing clarity in the centre", but a blurred ring towards the edges of each
+    display, like foveation. The mod renders the whole eye evenly, so the blur is added after the image leaves the
+    game: SteamVR resamples each 3840x4320 eye to its 2064x2208 target and warps it for the lens, and Steam Link
+    streams it.
+  - Check: raise SteamVR's resolution for the game. The "SteamVR connected: it recommends" line shows the new
+    target. If the ring sharpens, it was the resampling.
+- **Edge blur at high render scale: the stream, not SteamVR's resampling (user, 2026-11-26).** Raising SteamVR's
+  resolution didn't change the ring's size; the user saw the same in a native VR game. It's a fixed region on the
+  display, consistent with foveated encoding in the stream (Steam Link to the headset). An acceptable tradeoff to the
+  user. Whether render scale 2.0 is partly wasted is untested (compare 1.9: same clarity and ring?).
+- **QUEUED (user: "worthwhile eventually"): variable-rate shading for the periphery.** NVIDIA VRS through NVAPI works
+  on D3D11 (Turing and later). Shading each eye's edges at a coarser rate would win back GPU time where the stream
+  loses detail anyway. Needs the G-buffer / lighting passes found (rendersize.cpp's G-buffer test is a start) and
+  the VRS state set around them on the game's contexts.

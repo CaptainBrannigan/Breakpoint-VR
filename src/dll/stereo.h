@@ -21,5 +21,4 @@ void OnPresent();
 bool StampForPresent(vr::FrameStamp* out);
 // Present thread: the swap chain's buffer size, which the main output is kept at (kRenderScale).
 void NoteBackBuffer(unsigned width, unsigned height);
-
 } // namespace bpvr::stereo
