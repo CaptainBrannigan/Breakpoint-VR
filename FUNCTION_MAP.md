@@ -1,4 +1,4 @@
-# Ghost Recon Breakpoint — function and address map
+﻿# Ghost Recon Breakpoint — function and address map
 
 Static analysis of the Scylla dump `Scylla\GRB_dump.exe` in Ghidra project `Ghidra\Breakpoint.gpr`.
 Every entry gives the **module offset** (`GRB.exe+X`, what Cheat Engine shows) and the **dump address**
@@ -1196,3 +1196,674 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   on D3D11 (Turing and later). Shading each eye's edges at a coarser rate would win back GPU time where the stream
   loses detail anyway. Needs the G-buffer / lighting passes found (rendersize.cpp's G-buffer test is a start) and
   the VRS state set around them on the game's contexts.
+- **Mode-2 light leak and "box" artifact: the tile classification (2026-11-27, static; leading suspect).**
+  - User: AO is NOT the cause of either. The box is many small squares forming a rough figure 8, canted 20 to 30
+    degrees right: a group of screen tiles.
+  - `DeferredLightingTilingGenRectList_cs` (cs_5_0, 8x8 threads, one thread per tile; `cb_g_TileClassificationConsts`
+    at cb7, 1280 bytes):
+    - It reads the tile's depth min / max (`g_DepthMinMax`, t1), then builds the tile's view-space box: direction =
+      (tile + 0.5) x `tileIDToTileFrustum.zw` + `tileIDToTileFrustum.xy`, times depth, Y negated.
+    - It tests the box against `cascadeInnerPlanes[4]` / `cascadeOuterPlanes[4]` (view-space, 6 planes each,
+      `shadowCascadesCount`) and the local-cubemap / outdoor GI-volume inner and outer planes.
+    - It appends the tile to `g_ShadowOneCascade` / `g_ShadowFar` / `g_ShadowFull` and `g_AmbientNear` / `Far` /
+      `Full` (u1-u6), with indirect args in u0.
+    - Each list is then drawn with its own shader version (`ShadowMaskOneCascade/Far/Full_ps`,
+      `DeferredSunLightTiledAmbientNear/Far/Full_ps`) through `DeferredLightingTilingDrawRectList_vs`.
+  - **Reading:** if `tileIDToTileFrustum` doesn't match the eye that's actually rendered, the boxes are wrong
+    and tiles near a cascade or GI-volume boundary land in the wrong list. A tile classed "far" loses the near
+    shadows (the box); an ambient "far" tile loses near ambient (a brighter patch, the light leak). The blob's shape
+    follows where that boundary meets the scene.
+  - Two ways it could be wrong:
+    - **(H1)** the CPU builds the offset for a centred frustum (no off-centre term, like SSBC). That would also hit
+      mode 1 vertically, which the user didn't see.
+    - **(H2)** it's built from the previous frame's view (the other eye in AER). Mode 1 is immune because both
+      eyes share one projection; in mode 2 the eyes are mirror images (offset 2 x 0.268 in tangent units).
+  - **Next:** two-view stereo (AER off) in mode 2 tells them apart, or read the constants live:
+    - map the 1280-byte constant buffer on its WRITE_DISCARD Map / Unmap;
+    - validate it by `tileCountAndSize` (int4) matching `tileCountAndSizeFloat`;
+    - log it against the eye's tangents.
+  - **Fix:** correct `tileIDToTileFrustum` in place before Unmap, from the eye actually rendered (no game code
+    touched). Expected for the eye's tangents [hl, hr] x [vb, vt] (up-positive): x offset = hl, y offset = -vt, scales
+    = span x tile size / viewport size. To be confirmed against a mode-0 capture.
+- **Two-view mode 2 still shows the box (user, 2026-11-27)**, so the tile frustum is NOT the other eye's from the
+  previous AER frame (H2 out). Leading: (H1) a centred frustum. The user agrees it's the sun lighting, from where it
+  shows.
+- **Built (2026-11-27), not yet run:**
+  - **`suntiles.cpp`:** catches `cb_g_TileClassificationConsts` (1280-byte constant buffer) on its WRITE_DISCARD
+    Map / Unmap (readback.cpp's Map detour calls `AfterMap`; Unmap and UpdateSubresource hooked on both context
+    codes; Map on the deferred code if it differs). It's recognised by `tileCountAndSize` == `tileCountAndSizeFloat`.
+  - Every 10 s it logs `sun tiles:`: write count, tiles and tile size, the game's offset / scale, the main view's
+    frustum, the centred and the eye's expected offsets, and matched-eye / centred / neither counts.
+  - **"Sun tiles: eye's frustum" (`SunTileFix`, Rendering, default off):** in AER, it replaces the offset with the
+    eye's (`hl`, `-vt`), only when the game's equals the centred one.
+  - `stereo::ViewFrustum` gives the frustum each view renders this frame. TAA showed the render side works on the
+    latest callback's eye.
+  - **AER pair position (user: "a little cross-eyed, especially moving in AER"):** a pair shares the head rotation,
+    but the head anchor was read again for the right eye's frame. At 5 m/s that's ~4 cm per 8 ms frame against a
+    63 mm IPD, so movement changed the eye baseline. **"Hold position for a pair" (`AerHoldPairPosition`, AER
+    group, default off)** gives the right frame the left frame's anchor. Tradeoff: the static world gets the true
+    baseline, and the player's own body lags the right eye by one frame.
+  - **"IPD offset" (`IpdOffsetMm`, Body, -15..+15 mm):** added to the headset's IPD, half to each eye.
+- **Sun tile fix CONFIRMED (live 2026-11-27, 11:08):**
+  - In AER mode 2 the game writes `tileIDToTileFrustum` offset **-1.1077 / -1.1969 for both eyes, exactly the
+    centred values**, while the eyes' own are -1.3764 / -0.9657 (left) and -0.8391 / -0.9657 (right). Scales
+    0.00923 / 0.00887 = span x 16 px / 3840 / 4320, as expected.
+  - The vertical offset is centred too, so mode 1 had a vertical error.
+  - The constants arrive through **UpdateSubresource** (~1 per frame). Flat: 480x270 tiles of 16 px at 7680x4320.
+  - With the fix on, every write was corrected; user: "that sun tile fix fixes the light leak". **`SunTileFix` now
+    defaults ON** (AER group). Its log line is detail level.
+- **Shader scan (2026-11-27, all 2423 shaders, `analysis/shaders_all`):** cbuffer members that rebuild view
+  positions from a field of view or a scale and offset, instead of a matrix:
+  - `tileIDToTileFrustum`: 5 shaders, all `cb_g_TileClassificationConsts`, incl. the water variants (fixed);
+  - `ProjFoVScale` / `ProjAspectRatio`: SSBC AO, 2 shaders (centred, scale only, no offset field: open);
+  - `m_ViewScale`: screen-space shadows (`cb_g_SSShadowMask`, 10 shaders; has its own ReverseProjParams; the user
+    keeps SS shadows off, and they were wrong in the right eye);
+  - only scales and aspect, harmless with an off-centre frustum: `m_DistanceToProjectionWindow` (SSS blur width),
+    `m_InvScreenSizeAndAspectRatio` (god rays), `m_AspectRatioAndStrength` (motion blur), `m_AspectRatio`
+    (histogram / exposure).
+  - Everything else reconstructs through `cb_g_Pass` matrices (`clipXYZToViewPos`, `clipXYZToWorldPos`,
+    `m_ProjMatrix`, ...), which carry the real off-centre projection.
+- **Flat resolution (2026-11-27, built, not yet run).** User: opening a menu drops the frame rate a lot at render
+  scale 2.0, because the flat game renders the whole 7680x4320 back buffer (live render size).
+  - `game::FlatResolution`, called from `stereo::OnPresent`: while stereo is off, display float +0xB0 = the game's
+    value / render scale (0.5 at 2.0), back when stereo runs. Transitions only, logged.
+  - `PatchGameIni` also puts a GRB.ini value equal to 1 / render scale back to 1.00 (in case the game saved it).
+  - Unverified: whether the engine applies a mid-game write. The render size line shows it.
+- **Tree culling in AER (user, 2026-11-27, Erewhon, minor):** trees that should be culled by distance come and go,
+  as if the player were in range one moment and out the next. Not in two-view. Parked.
+- **Player class / skeleton (2026-11-27):**
+  - The player ENTITY is reliable: player manager `[GRB.exe+5B5F4E8]` `+0x298` (GetLocalPlayer `GRB.exe+282F9A0`).
+  - **The game's own classes have no RTTI.** GRB_dump.exe has 1041 `.?AV` names, all third-party: Havok
+    (`hkaSkeleton`, `hknpCharacterProxy`, `hknpFirstPersonCharacter`), phoenix UI, pwl. So components can't be
+    named through RTTI.
+  - Plain strings include `IAnimationComponent` (4x), `LiteRagdollComponent` and `RigidBodyComponent`: the engine's
+    own type registry. Next: from the `IAnimationComponent` string's references, find the type id the registry gives
+    it, then find the player's component of that type (instead of the 2-pointer guess, which found 0 animation
+    owners).
+- **Animation component, exact path (2026-11-27, static):**
+  - The world update graph setup `GRB.exe+11C13E0` (`FUN_7ff6186813e0`) registers job nodes named
+    `IAnimationComponent::UpdateTime` / `AnimUpdateBones` / `AnimUpdateBonesAfterCamera` / `DispatchAnimEvents`.
+    The `AnimUpdateBones` node (`param_1 + 0x8CC`) runs `GRB.exe+10568A0`, a thunk calling **vtable `+0x280` =
+    AnimUpdateBones** on each item.
+  - `GRB.exe+10FA520(this, entity, ...)` gets the item with **`GRB.exe+1192620(entity)`, the animation-component
+    getter** (374 callers): `table = [entity+0xA8]`; `index = u16 [table+0x10]` (`0xFFFF` = none); component =
+    `[[entity+0x90] + index x 8]`.
+  - The general one is **`GRB.exe+1191020(entity, typeInfo)`**: a binary search of `[entity+0x90]` (count u16
+    `+0x9A`), checked by `component->vfunc+0x28()` (GetClassInfo) == typeInfo.
+  - **Animation component class:** vtable `GRB.exe+4646620` (slot 5 = `GRB.exe+ADFC60`, returning the type-info
+    pointer at `GRB.exe+528F978`). Type info `GRB.exe+5294440`: size 0x520, parent `GRB.exe+5294540`, type id
+    0x19C2, IsA range 0x1E30..0x1E31, factory `GRB.exe+AC5B50` (ctor `GRB.exe+AC87A0`).
+  - Its AnimUpdateBones (`+0x280` -> `GRB.exe+ACF070` -> `GRB.exe+AFD1C0`) works through **`[component+0xF0]`**:
+    needs `+0x1E8` != 0, reads LOD bits `+0xB8`, flags `+0xC4E` / `+0xC55`, and `+0x1F8`. These are the animation
+    owner's fields (see the bone row). It also calls `[component+0xE0]`'s vfuncs `+0x278` / `+0x58` and writes
+    through `[component+0x108]`.
+  - The 2-level component scan always reached `[component+0xF0]`, but `ReadOwner` rejects it: no pose pool at
+    `+0x228`.
+- **Built (2026-11-27): the skeleton search takes the exact path first.** It logs once at event level: `skeleton:
+  animation component N = ..., owner [+0xF0] ...` with the owner's fields. That owner goes to `FindInstances`, with
+  the bone count taken from the local pose (30+). It also logs whether an instance (`[L]` = owner) was found. The
+  candidate line is now event level.
+- **Player controller for head look and 6DoF (user, next after the skeleton).** Known pieces:
+  - on-foot input handler `GRB.exe+353D2E0` builds the input struct (`+0x00` movement, `+0x10` look, inferred);
+  - interface `+0x5C8` hands it to the locomotion module (character `+0x5A0`, module `+0x90`);
+  - aim component look direction `+0x210` = the camera forward;
+  - camera manager pose `+0x180` / `+0x190`; aim angle array and camera system `+0x4C` (`GRB.exe+36CC3C0`).
+  - Decided direction (2026-11-05): turning by input injection, 1:1 with the HMD, so the game's own look
+    direction follows the head.
+- **Flat resolution via +0xB0 does NOT work (live 2026-11-27 11:42).** The game's value read 0.50 in menus, but
+  the render size stayed 7680x4320: the engine reads +0xB0 only when it builds its targets. Removed.
+  - The engine has a dynamic-resolution upscale shader (`AAFILTER_STRETCH_DYNAMIC_RESOLUTION`, registered by
+    `GRB.exe+7911C0` into the AA-filter shader table `[shaderManager+0xA0]+0x20`). Its ratio wasn't traced.
+- **Built: "Flat screens at window size" (`FlatAtWindowSize`, Gates, default on).** While stereo is off, the
+  main view's rectangle (`+0xA4`) = the top-left 1 / render scale of the output (0.5 x 0.5 at 2.0 = 3840x2160,
+  still 16:9). The view rectangle sizes its render, as stereo's half-width eyes show. The headset's flat screen
+  shows only that region (`vr::SetScreenRegion` -> `SetOverlayTextureBounds`).
+  - The rectangle is rewritten each Present only if the game changed it.
+  - Unknown: whether the menu UI follows the view rectangle (the HUD did in two-view). The desktop window shows the
+    quarter in its corner.
+- **Exact-path skeleton, live (11:45):** animation component index 52, vtable `GRB.exe+4646620` as expected.
+  `[component+0xF0]` = an object with its own vtable `GRB.exe+4645E28`, `+0xB8` 0x6D, and `+0x1E8` / `+0x1F0` /
+  `+0x1F8` set. `+0x228` = 0x7FF47168E6A0 is not a pose pool. **No `[L]` = that object points to a local pose**: the
+  instance isn't laid out as `[inst+0]` = owner for it. Next: the GetGlobalPose (`GRB.exe+AE2EB0`) and
+  `GRB.exe+ACD620` callers, to see where they take the instance from (the owner's `+0x1E8` / `+0x1F0` / `+0x1F8`,
+  or `[component+0xE0]`).
+- **Player skeleton path SOLVED statically (2026-11-27):**
+  - **`GRB.exe+AF9CF0(inst)`** (called by AnimUpdateBones) shows the instance layout: `[0]` = owner, `[+0x08]` =
+    local pose, `[+0x10]` = global pose (made on demand), u16 `+0x510` = bone count, byte `+0x512` flags (bit 0 =
+    use `[[owner+0x1E8]+0x38]` instead of `[owner+0x1F0]` as the reference pose, bit 2 = owns the local pose, bit 3
+    = done this frame), `+0x304` / `+0x30E`. Owner fields: `+0xB8` LOD (bits 3-5) and flags (bit 11), `+0xBB`,
+    `+0xC54`, `+0xBD8`.
+  - **For the player the instance is temporary:** AnimUpdateBones builds it on its stack each frame as `{owner =
+    [component+0xF0], local pose = [owner+0x1F8], global = 0, bone count = GRB.exe+AD3E70(component)}`. That's
+    why no stored `[L]` = owner exists. **The persistent pieces: the owner `[component+0xF0]` and its local pose
+    `[owner+0x1F8]`.**
+  - `GetGlobalPose` `GRB.exe+AE2EB0(inst)`: if the local pose lacks flag bit 26 and `inst[2]` == 0, it takes a pose
+    from the owner's pool (`GRB.exe+ACD620` -> `GRB.exe+A81C20([owner+0x228], count, flags & 1, 0)`, seeded from
+    the reference pose by `GRB.exe+AACE30`). It converts with `GRB.exe+AB9800` and returns `inst[2]`. Release:
+    `GRB.exe+AF0F30(inst)` hands the poses back (`GRB.exe+AAC430(pool, pose, count)`). So `[owner+0x228]` IS the
+    pool; `ReadOwner`'s idea of its layout was wrong.
+  - **Pose conversion `GRB.exe+AB9800(src, dst, lod)`:**
+    - skeleton = `[src+0x240]`, bone count u16 `+0x62`, 16-byte bone records at `[skeleton+0x70]`: u16 `+0x00` =
+      **parent index**, u16 `+0x12` (record word 9) = descendant count (skipped above the LOD), byte `+0x1A` bits
+      4-6 = the bone's LOD;
+    - bones: `[pose+0x248]`, 0x20 each (position float4, rotation quaternion);
+    - per bone it uses (src[i] - src[parent]) rotated by the conjugate of the parent's rotation, and parents come
+      before children.
+  - **Plan (no game calls, no pool):** each frame read `[[component+0xF0]+0x1F8]`, then:
+    - if its flag bit 26 is set, the bones are already global;
+    - otherwise walk the parents to model space (pos = parent pos + rotate(parent rot, local pos), rot = parent
+      rot x local rot), then world = pose origin + rotate(pose rotation, model) (as `GRB.exe+A9FF70`);
+    - feed the existing head-cluster logic.
+- **Bone names (2026-11-27, static):**
+  - The rig's IK table is built lazily by `GRB.exe+36FC60(graph)` into `[graph+0x68] & ~1` (object vtable
+    `GRB.exe+458EF20`) through `GRB.exe+36EE00(table, [graph+0x108], graph+0x80)`. It holds **22 u32 bone IDs**
+    (`table+0x08`, filled by the global animation interface `(*[GRB.exe+5981DD0])->vfunc+0x98(*rig, ids)`), each
+    turned into a **u16 bone index** (`table+0x18`) by `GRB.exe+3674A0([graph+0x80]+0x18, id, &index)`, an
+    id -> index map.
+  - So bones are keyed by 32-bit IDs, very likely name hashes. The string table has HumanIK-style rig names
+    (`LeftArm`, `LeftForeArmRoll`, `LeftHand`, `LeftHandMiddle2`, `LeftLeg`, `LeftFoot`, `HeadEffector`,
+    `HipsEffector`, finger tips / effectors ...), so `HashNames`-style matching (CRC32 / FNV-1a, as is and
+    lowercase) should name most bones.
+  - Bone record (16 bytes, `[skeleton+0x70]`): word 0 = parent, word 1 = descendant count, byte at +0x0A bits 4-6
+    = LOD; words 2-4 / 6-7 unread (an ID may live there).
+  - Plan: a one-time dump of the player's skeleton (records raw, the IK table's 22 IDs and indices, any per-bone
+    ID array), named offline against `strings_all.tsv`. Only unnamed helpers / sockets would need a visual pass.
+- **Built (2026-11-27): exact-path head tracking + bone dump (game.cpp `ExactHeadPoint`, tried before the old
+  search's skeleton).**
+  - Each frame: entity -> animation component -> `[+0xF0]` owner -> `[+0x1F8]` local pose, bones read.
+  - Tested once per owner and bone count, in two readings:
+    - stored (BoneWorld);
+    - through the parents (the skeleton records' word 0 -> model space, then origin + rotation).
+  - The existing body test picks the reading and `ChooseHead` the head cluster; after that, `CentroidRaw` each
+    frame. Only memory reads, no game calls.
+  - Event-level line: `first person (exact path): ... -> following it as stored / through the parents / neither is
+    body-shaped`.
+  - **One-time `bone dump:` lines:** skeleton header (32 qwords), every bone record (index, 8 raw words), the first
+    0x40 bytes behind each pointer in the skeleton header, and the rig graph found near the component / owner (an
+    object whose `[+0x68] & ~1` has vtable `GRB.exe+458EF20`). From the graph: the IK table (22 slots: id -> graph
+    index) and the graph's bone-ID list (`[graph+0x80]`). Naming offline: CRC32 / FNV-1a of `strings_all.tsv`
+    against the IDs.
+- **Flat at window size, live (12:10): the rectangle alone did nothing.** The render stayed 7680x4320, the menu UI
+  drew full size, and the cropped screen cut it. View mode 0 fills the output whatever the rectangle. **Now flat also
+  sets view `+0x10` = 4 and scene `[[output+0x30]+0x1B4]` = 4**, as stereo does (and as the 2026-11-05 split-screen
+  test showed scene and HUD both following the rectangle). The game's own modes are restored if the setting goes off
+  while flat.
+- **Exact skeleton path, live (12:11): `[owner+0x1F8]` failed the pose-shape check** (nothing logged). Now, once
+  per owner, the mod logs its raw header (origin, rotation, flags, bones, count, skeleton) and, if it isn't
+  pose-shaped, the first 0x260 bytes of it and of the owner. The rig-graph dump (IK table, bone-ID list) runs
+  regardless.
+- **Exact skeleton path, live (12:31): `[owner+0x1F8]` IS the pose, but a different header layout.** Origin
+  -3836.80 3052.26 458.89 (the world position), unit rotation, flags 0x07000000 (bit 26 set), skeleton `+0x240` ==
+  `[owner+0x1E8]`, bones `+0x248`. But `+0x250` is another pointer and `+0x258` = 0x1260, so the count at `+0x252`
+  read 59988. The rig graph was not found near the component or the owner ("no rig graph with an IK table").
+  - **Fix (12:34 build): `ReadExactPose`** takes the count from the skeleton (u16 `[skeleton+0x62]`), as the
+    engine's conversion `GRB.exe+AB9800` does. It checks the rotation is unit length and the count is 8..2000.
+  - Three readings, tested once per owner with the body test, first body-shaped one kept:
+    0. the bones as world positions (bit 26 forced on);
+    1. origin + rotation * bone (bit 26 cleared);
+    2. through the parents (skeleton records), then origin + rotation.
+  - Event line: `first person (exact path): local pose ..., N bones, ... as world / origin + rotation / through
+    the parents (inside, height range) -> following it ...`. `DumpBones` (skeleton header and records) runs once
+    after that test.
+- **Exact path, live (12:39): the parent walk is the right reading; the units are metres.** All 588 bones were
+  in the body under each reading. The height ranges:
+  - as world: 0, none inside;
+  - origin + rotation: -0.96..0.96 m;
+  - through the parents: 0.00..1.92 m.
+  - The old test picked "origin + rotation" (the plain body test only wants a 1 m range). That put the eyes at the
+    floor: bone 0 (hips) sits 0.96 m above the origin, and every other bone is a small offset from it. So
+    `[owner+0x1F8]` is the parent-relative pose, as the static path said.
+  - **Fix (12:46 build):** the readings are tried in the order parents, world, origin. A reading counts only if its
+    lowest bone is within 0.3 m of the player's position (the feet). If none counts, it is tried again every 2 s,
+    quietly. The head cluster gets an event line (`head point = centroid of N bones around bone B`).
+  - **Skeleton records (from the dump):** word 0 = parent, word 1 = descendant count; the last 4 bytes of each
+    16-byte record look like a u32 per-bone ID. Bone 0 is the root (583 descendants); bone 1's subtree is bones
+    1..72; bone 73's (parent 0, 510 descendants) is 73..583.
+- **IPD offset moved to the Rendering section** (Technical column); same ini key, `IpdOffsetMm`.
+- **Exact path, live (12:56–13:07), parent walk in use: the body is right, the animation isn't.**
+  - Auto picked a 22-bone cluster around bone 162 (1.68 m). It stays over the root: no running lean, no idle head
+    motion. Bone 357 follows the head's motion but sits at the floor, like a lever.
+  - Leaving Erewhon, the head point went to -459 m relative to the player (after a 4861 m jump) and stayed there.
+  - **Skeleton tree (from the records):**
+    - 0 root at the hips; 1 pelvis; 2 / 28 legs;
+    - 73 / 74 / 75 spine (75 = chest);
+    - 76 left arm, 372 right arm (clavicle, upper arm, forearm, hand, five finger chains each);
+    - 159 neck -> 160 head -> 169 face root (184 bones);
+    - 161 (under the head) and 357 (under the neck) are leaves of type 0x0102 (word 4);
+    - 495.. a 42-bone chain (gear?).
+    - Word 4 high byte: 01 centre, 02 left, 03 right, 04 face, 05 helpers. Word 5 bits 4–6 = LOD level (spine,
+      neck, head = 1; face 2–4; 357 = 5).
+  - **AB9800 read in full: model space -> parent-relative** (local = conj(parent) × model, standard q·v·q*). It
+    skips a bone's whole subtree if the bone's LOD is above the owner's (`[owner+0xB8]` bits 3–5), and it sets
+    bit 26 on its output. **So bit 26 = parent-relative** (the code's `PoseHeader::Global` name is backwards for
+    this). `GRB.exe+AE2EB0` ("GetGlobalPose") really returns the local pose, converting it if needed.
+  - Update code: the graph is evaluated with `{owner, [owner+0x1F8]}`. FUN_7ff617f8d620 copies a new pose from
+    `[owner+0x1F0]` (or from the skeleton's reference `[skel+0x38]`).
+  - **Build 14:07:**
+    - **Anchor:** a pose origin more than 2 m from the player puts the skeleton at the player's position (event
+      line).
+    - **Guard:** a head point more than 3 m from the player is rejected, so the game camera is used instead.
+    - **TEMPORARY `pose diag N:` lines,** once a second for 60 s per owner, for `[owner+0x1F0]` and `+0x1F8`:
+      flags, owner LOD, origin - player, and bones 0 / 73 / 75 / 159 / 160 / 161 / 162 / 357 (position relative
+      to the player plus the stored values).
+- **Pose diagnostic, live (16:43): `[owner+0x1F8]` IS the animated pose, in CHARACTER space.**
+  - This session's header: origin 0 / identity from the start (the anchor took over).
+  - `[owner+0x1F0]` = the static reference pose: identical every sample, root identity; spine 73 rotation
+    (0.493 0.507 0.507 -0.493); head 160 at 1.68 m.
+  - `+0x1F8` animates: root, spine, neck and head rotations change every sample.
+  - Running (samples 46–49): the root drops 0.94 -> 0.83–0.87 m; chest 75 moves +0.13 m along model +Y; head 160
+    moves +0.33 m along +Y and drops to 1.44–1.49 m. Idle: head 160 at +0.07..0.09 Y, 1.63–1.65 m.
+  - The root's rotation stays ~90 deg about Z (0, 0, 0.71, 0.71) +- a few degrees while the character turns: the
+    world facing is NOT in the pose. Model forward = +Y.
+  - Bone 357 stores (-1.507, 0.423, 0) under the neck: a floor-level helper (the lever). Ignore it.
+  - **So the head "not following" was the missing rotation:** placed with the identity, the lean and idle motion
+    went one fixed world direction whatever the facing.
+- **Entity world transform:** `GetWorldTransform GRB.exe+28FD20(entity, float4x4 out)`. With no parent
+  (`[entity+0x10] == 0`): rows 0–2 = 3 float4 at `entity+0x40 / +0x50 / +0x60`, row 3 = doubles `+0x20 / +0x28 /
+  +0x30 / +0x38` as floats. The copy runs under a spin counter at `+0x70`. Otherwise it walks the parent
+  (`GRB.exe+28FE40`).
+- **Build 16:48:**
+  - Bones are placed at the entity's position with the entity's rotation (rows convention, world = x*row0 + y*row1
+    + z*row2). The pose header's origin and rotation are ignored; the anchor and the pose diagnostic were removed.
+  - **Running check:** 8 samples over 2.5 m/s compare the run direction with the model's +Y / +X through the rows
+    and through the columns. It switches to the columns only if they're clearly better, and logs `facing check
+    over 8 running samples ...`.
+  - The 3 m head-point guard stays.
+- **Live (16:52): the rotation was never applied.** `[entity+0x10]` is set on the player, and the 16:48 build gave
+  up then ("a parent?"), falling back to the identity. The camera followed the body and crouch height but not the
+  lean or sway.
+  - **`GRB.exe+28FE40` read:** not a parent hierarchy. `[entity+0x10]` points to a pointer to the entity's
+    TRANSFORM BLOCK, same layout (rotation rows `+0x40/+0x50/+0x60`, position doubles `+0x20`, spin counter
+    `+0x70`). `GRB.exe+298370` brings it up to date first.
+  - **Build 16:57:** the rotation is read from `[[entity+0x10]]+0x40` (or the entity itself without the link). A
+    one-time `character transform:` line logs the block, its rows, and its position against the entity's own
+    `+0x20`. The running check uses the same block.
+- **Recenter on the flat screen (build 16:57):** only the stereo path consumed the Recenter press. Now, flat, a
+  press re-places the screen 2.5 m ahead of the headset (`vr_runtime.cpp ShowScreen`), and the stereo view recentres
+  when it next starts (`g_recenterNextStereo`).
+- **Live (16:59): rotation applied, eyes inside the head, still not following the animation.**
+  - The transform block was the entity itself this run (`[entity+0x10]` 0), rows -0.932 0.361 0 / -0.361 -0.932 0
+    / 0 0 1.
+  - The facing check confirmed the rows: run direction against row 1 = 1.00, against the columns 0.90.
+  - The head-point source never changed (exact path the whole run). The view = head point + headset offset
+    (`stereo.cpp HeadAnchor`, `UpdateEyesLocked`), and `[owner+0x1F8]` is re-read every frame. So the graph output
+    pose evidently lacks motion the visible body has: later layers (aim, IK, procedural) in another pose?
+  - **Build 17:04: TEMPORARY `pose survey` lines.**
+    - Once: every pose of this skeleton the owner points to (`owner+0..0xFF8`) plus the pool entries.
+    - Then, from the first time the player passes 2 m/s, every 0.1 s for 20 s: speed, our eye point, and each pose's
+      bone 160 in model space (`*` = ours, with flags).
+- **Skeleton tools (build 18:10, user: "I need to be able to test this manually").** The temporary pose survey is
+  removed. Dashboard, Body column, "Skeleton tools":
+  - **Pose source** (-1..63): -1 = the graph output `[owner+0x1F8]`. 0.. = the pose sources found once per owner:
+    pointers to a pose of the skeleton (`[p+0x240]` = skeleton) in the owner (+0..0xFF8), in the animation
+    component (+0..0xFF8), and every pool entry (`[owner+0x228]`, 16-byte entries at +0x18, pose at +8, count u16
+    +0x22). They're listed in the log (`skeleton tools: N pose sources ...`) and re-read every frame.
+    - A bit-26 pose is walked through the parents; otherwise it is model space.
+    - The live note names the source, its flags, and "walked" / "model space" / "empty now".
+    - With an empty source the eyes go to the game camera (no fallback search).
+  - **Head bone** (moved into this group): live note = parent, kind, LOD (or the auto cluster).
+  - **Skeleton viewer (left hand)** (`skelview.cpp`): a 0.36 m overlay above the left controller (HMD lower left
+    without one), about 12 fps.
+    - Shows side and front views (lines to the parents, coloured centre / left / right / face / helper), and a
+      0.4 m side zoom on the traced point, smoothed over 1.5 s, labelling the centre bones.
+    - Plus a 4 s trace of the traced point's height and forward offset, ±6 cm.
+    - Red cross = eyes; green = bone 160; yellow = the chosen bone.
+    - Data: `game::GetSkeletonView`, published each frame by `SkeletonTools` while the viewer is on.
+  - **Write bone list** -> `bpvr_bones.txt` next to the DLL. It holds the pose sources, then every bone: index,
+    parent, descendants, kind, type, LOD, id (record bytes 12–15), reference-pose position (`[owner+0x1F0]`),
+    current position, and the tree.
+- **Skeleton tools, live (19:50) and fixes (build 19:55).**
+  - 10 pose sources were found: 0 `owner+0x1F0` (reference), 1 `owner+0x1F8` (graph output), 2–6 `owner+0x200 ..
+    +0x220`, 7–9 pool 0–2.
+  - The viewer stopped drawing the skeleton after First person was turned off (19:51:11): only `HeadAnchor`
+    (first person) fed the tools. The Write bone list press at 19:51:39 was never consumed for the same reason.
+    Now `stereo.cpp` feeds them with First person off while the viewer is on or a bone list is pending.
+  - The dashboard tab stopped redrawing (clicks still worked) with the viewer on. Both used SetOverlayRaw; the
+    viewer sent 1200x800 ~12/s.
+    - The viewer now has its own D3D11 device and two shared R8G8B8A8 textures used in turn, handed over with
+      SetOverlayTexture, 3 times a second (user). The trace still records every game frame.
+    - (`small` is a macro from rpcndr.h via d3d11.h: don't name variables that.)
+- **Head rotation from animation (build 20:16).** The user, with the skeleton tools: the eyes on bone 198 (a face
+  bone) followed the head's position exactly. The missing piece was the rotation: bone 160 is the skull's pivot, so a
+  nod or forward lean barely moves it. Settings (First person group): **Head rotation from animation** (toggle, off
+  by default) and **Animation rotation strength** (0–1).
+  - `game.cpp UpdateHeadTurn`:
+    - Rotation bone = the chosen Head bone, else the auto cluster's top bone (162, a fixed-offset child of 160).
+    - Its model-space rotation (from the walk) is compared with a NEUTRAL, learned while standing still upright
+      (< 0.3 m/s, bone above 1.4 m, ~2 s blend), taken at once the first time, and re-taken on Recenter
+      (`ResetHeadNeutral`).
+    - World delta = B * (q * conj(neutral)) * conj(B), B = the character's rotation.
+    - `HeadAnimationRotation()` hands it to stereo (fresh within 0.25 s).
+  - `stereo.cpp`:
+    - The first-person anchor now runs BEFORE the AER pair takes its rotation, so both eyes of a pair get the same
+      turn.
+    - `headRot = slerp(identity, delta, strength) * headRot`, and the Eyes forward / above offset turns with it
+      (the eyes swing about the pivot).
+    - The SteamVR stamp pose stays the headset's.
+  - The viewer shows "bone N turned X deg from its neutral (in the view / not in the view)".
+- **Head rotation, live (20:2x) and build 20:31.**
+  - User: at strength 1.0, on any face bone, the head mesh drifted slightly out of alignment with the view while
+    moving. Run with AER on and "Hold position for a pair" on.
+  - In that mode the right eye's frame reused the left frame's anchor and (always, until now) its head turn, while
+    the game draws the head mesh with each frame's own animation. So that eye's view was one frame of head motion
+    off the mesh.
+  - **Now the turn is held per pair only when the anchor is** (kAerHoldPairPosition). Off, both are each frame's
+    own. The turn is applied after the pair takes the headset's rotation.
+  - Strength step 0.01.
+  - Other candidates if it persists:
+    1. A one-frame read lag: the pose may be read before this frame's animation update.
+    2. Body yaw vs camera yaw: the delta is measured in the character's frame, but the view's yaw is the game
+       camera's. When the body faces away from the camera (strafing, free running), the mesh turns relative to the
+       view. That needs the character to face the camera (player-controller work).
+- **Next (user, 2026-11-27): arm IK, head look, hiding the head mesh, keeping the hat / sunglasses.** AER's
+  right-eye mesh offset was confirmed and accepted.
+  - Bones 160–169 are the head candidates (160 = the skull pivot).
+  - **Near clip (build 21:05):** setting "Near clip plane" (First person, 0–0.3 m, 0 = the game's). The eyes' near
+    plane (view `+0x30`, the game camera's, from camera manager `+0x210`, rewritten every frame by the apply
+    `GRB.exe+10F4560`) is replaced for both eye views before UpdateMatrices. The hat brim / glasses sit inside the
+    game's near plane. The log line `near clip: the game's is X m` gives the value.
+  - **Hiding the head:** decide after the near-clip test. Backface culling may already hide the face from inside.
+    Otherwise: the head part's own visibility (character visual parts), or skipping its draws.
+  - **Head look plan:** in free look the aim quaternion (aim component `+0x180`, look direction `+0x210`) follows
+    the camera (table above). So drive the gameplay camera's own orbit yaw / pitch from the headset (still to find
+    in camera mode 3), and the aim and movement direction follow.
+  - **Arm IK plan:** the game's IK inputs `Ik_<slot>_<channel>` (`GRB.exe+30D310`, slots incl. Left/Right Hand,
+    channels _Pos / _Rot / _Pull / _EntitySpace; the IK GROUNDWORK notes in game.h). Hand targets come from the
+    controllers.
+- **BONE NAMES SOLVED (2026-11-27): the record id (bytes 12–15) = CRC32 of the bone name.**
+  - `tools/bones/bonehash.ps1`: every string in `strings_all.tsv`, CRC32 / FNV variants, gave 17 names.
+  - `bonehash2.ps1`: generated HumanIK names gave 42 more. Result in `tools/bones/player_bone_names.txt`.
+  - The player rig:
+    - 0 Reference, 1 Hips; 2–5 LeftUpLeg / Leg / Foot / ToeBase; 28–31 the right leg;
+    - 73 / 74 / 75 Spine / Spine1 / Spine2; 159 Neck; **160 Head**; **161 Prop_Head** (hat socket);
+    - 76–79 LeftShoulder / Arm / ForeArm / Hand (fingers 80–102), **104 Prop_LeftHand**;
+    - 372–375 the right arm (fingers 376–398), **400 Prop_RightHand** (the weapon socket, child of RightHand);
+    - Holster_Hips 54, Holster_Back 465, Holster_Chest 466.
+  - Face / helper names aren't in GRB.exe. `game.cpp BoneByName` / `BoneName` (kBoneNames) use them; the bone list
+    and the Head bone note show names.
+- **Head follows the headset (build 21:17)** = the pose-write test for arm IK.
+  - Settings, Body column "Head look": Head follows the headset (toggle), Head turn limit (deg, default 80).
+  - `game.cpp HeadLock`: the Head bone's LOCAL rotation in `[owner+0x1F8]` is written at the frame callback.
+    Model target = conj(B) * V * neutral: V = the view rotation from stereo (`SetHeadLookTarget`, headset + game
+    yaw); neutral = the head's learned standing orientation, frozen while our write sticks. Capped at the limit.
+  - It runs with First person off too (to watch from the game camera). The animation turn layering is skipped
+    while it's on.
+  - Log every 5 s: `head follows the headset: ... our last write still held in X of Y frames`. X ≈ 0: the
+    animation rewrites the pose every frame (the read is clean). Whether the rendered head turns says whether a
+    write at this point reaches the skinning.
+- **Arm IK plan (after that test):** controller poses from `WaitGetPoses` (same sample as the headset), carried
+  into the world like the eyes. Two-bone IK on Arm / ForeArm / Hand. The weapon rides Prop_RightHand, so moving the
+  hand moves the gun; aim alignment from the weapon's own Muzzle bone. Secondary grip: the off hand to the weapon's
+  foregrip, aim = primary -> secondary (AvP / MOHW).
+- **Head lock at the frame callback, live (09:08): no effect.** Our write held in 0 of ~240 frames (the graph
+  rewrites the pose every frame), and the rendered head never turned. So the body is skinned from the pose between
+  the graph's evaluation and our callback.
+- **POSE EDITS AFTER THE GRAPH (build 09:22), head lock + arm IK.**
+  - **Hook:** the animation update `GRB.exe+AFD1C0` evaluates the graph with `[[comp+0xE0]]+0x58 (graph, ctx)`,
+    then hands `[owner+0x1F8]` on (`GRB.exe+AE91E0`, callback `comp+0x320`, `GRB.exe+AF9CF0`, pool release
+    `GRB.exe+AF0F30`). The player's graph object gets its OWN vtable copy (160 slots + RTTI slot) with slot 0x58 ->
+    `HookedEval`: a data pointer swap, no code patched. It calls the original, then `ApplyPoseEdits` edits the pose in
+    place, on the evaluating thread, under `g_ikMutex`. Log: `pose edits: player's graph ... hooked`; every 5 s
+    `pose edits: hook ran N times, edited M`.
+  - **The hook hands back the animation's own head and hands** (before our edits) for the head neutral and the
+    calibration.
+  - **Head lock:** the Head bone's model rotation = rel * D^s * neutral.
+    - rel = conj(B) * V, capped at the Head turn limit.
+    - D = animated * conj(neutral).
+    - s = Animation rotation strength if "Head rotation from animation" is on, else 0 (user: in head-follow mode the
+      strength = how much of the animation stays on the bone).
+    - The view then gets the same turn in its own frame (headRot * D^s), so the head mesh stays with the view.
+  - **Arm IK:** two-bone (Arm / ForeArm / Hand by name), the elbow in the animation's bend plane, reach clamped.
+    - Controllers come from the same `WaitGetPoses` sample (`vr::LatestHands`) and are placed off the head point
+      (`stereo.cpp`).
+    - Before calibration: the wrist at the controller origin, the hand's animated rotation kept.
+    - **Calibrate hands** (button): the controller -> hand offset (position + rotation) from the animation's own
+      hands at the press; not saved across launches.
+    - The gun rides Prop_RightHand (a child of RightHand).
+    - Viewer: magenta crosses = the hand targets.
+  - Settings: Head look group (Head follows the headset, Head turn limit); Arm IK group (Arms follow the
+    controllers, Calibrate hands).
+  - Near-clip log rate-limited (it repeated many times a second while stepping the setting).
+- **Live (09:31): the HEAD LOCK WORKS through the graph hook; the hands didn't move.** The hook ran ~250/5 s, both
+  controllers were tracked, and calibration took (offsets ~0.1–0.3 m). Suspect: the game's own hand IK / weapon-hold
+  stage after the graph rewrites the arms (the head has no such stage).
+- **Build 09:37:**
+  - Left / Right hand bone settings (Arm IK group, -1 = LeftHand / RightHand by name). The chain is that bone, its
+    parent and its grandparent; the live note names them. Changing it drops that side's calibration.
+  - Per side every 5 s: `arm IK left/right (...): solved N, failed M, reach X of the arm; our forearm still in the
+    pose at the frame callback in A of B checks`. A << B = something after the graph overwrites the arm.
+- **Arm IK, live (09:44): our ForeArm was gone by the frame callback in every frame (0 of ~245); the upper arm held**
+  (the elbow moved, the hand stayed). Something after graph +0x58 re-solves the lower arm (the game's weapon-hold
+  IK?).
+  - The animation component vtable `GRB.exe+4646620` holds the update stages:
+    - +0x270 -> `GRB.exe+AFBC30(comp, 0)`, the main update: graph +0x28 / +0x50 / +0x1F0 / +0x90; `GRB.exe+AB2230`
+      writes into `[owner+0x1F8]`;
+    - +0x278 -> `GRB.exe+A64020(comp+0x130, 0)`;
+    - +0x280 -> `GRB.exe+AFD1C0`, the bones update.
+  - `GRB.exe+AE91E0` (after +0x58) is a root / bone-scale adjust, not IK.
+- **Build 10:03: four EDIT POINTS**, each a vtable-copy slot.
+  - Points: graph +0x58 (captures the animation's own head and hands), graph +0x50, component +0x270, component
+    +0x280. The arm IK and head lock are re-applied after each; the last wins. Per-point call counts are in the
+    5 s `pose edits:` line.
+  - `InstallVtableHook` sets the original-function pointers before swapping the object's table.
+  - **Head (user: the strength didn't cancel the head's animation):** with the head lock, Animation rotation
+    strength always sets how much animation stays on the head.
+    - Its turn D^s, and its position: model pos = smoothed(0.4 s) + s * (animated - smoothed), written as the Head's
+      local translation.
+    - The view gets the same turn whenever the head lock is on.
+
+### Head position feedback, weapon socket (2026-11-28, 12:05 build)
+
+- **Live 11:55-11:57 (10:03 build):** all four edit points ran every frame (~240 per 5 s each). Our ForeArm survived to
+  the frame callback in 0 of ~245 frames for most of the run, but in every frame for ~20 s (11:56:00-11:56:15), so the
+  later re-solve is conditional (most likely the weapon-hold IK). The hands still didn't follow.
+- **Head position write removed.** With strength 0 the Head bone (160) logged 0.16-0.80 m above the player while Neck
+  (159) was 1.54 m, and the user saw the body lean forward out from under the head. Most likely the graph doesn't
+  rewrite Head's local translation each frame, so our write fed back into the next frame's clean head. Only the head
+  rotation is written now (D^s). The hand targets hang off the head point, so the drift also threw them off (reach 2-3x
+  the arm).
+- **Weapon socket (`kWeaponToController`, "Gun follows the controller"):** Prop_RightHand (400, child of RightHand) gets
+  the local that puts it at the weapon-hand controller at every edit point.
+  - Rotation: from Calibrate hands (`g_weaponOffsetRot` = conj(controller) * prop), else the animated one.
+  - The original local is saved on the first write and restored when the toggle goes off.
+  - The 5 s log gives: the gun socket held at the frame callback (A of B), and the average distance of each hand and
+    the gun socket from their targets.
+  - The idea (user's): the game's own hand IK solves the arms to the gun.
+
+### The arm overwrite: the second graph pass (2026-11-28, 15:59 build)
+
+- **Live 15:38-15:47 (12:05 build):**
+  - Gun follows the controller: our Prop_RightHand local held at the frame callback in every frame, 0.02-0.03 m
+    from the controller after Calibrate hands, but the gun didn't move. So the gun isn't placed from
+    `[owner+0x1F8]`'s Prop_RightHand as we leave it.
+  - Hand bone sweep:
+    - chain 375 < 374 < 373: our ForeArm survived 0 of ~250;
+    - chain 374 < 373 < 372: our RightArm survived about half;
+    - chain 367 < 366 < 365: survived 240 of 240.
+  - User: 375 gives "perfect hand to shoulder ik, just without the hand moving". The hand stays on the gun, which
+    points to an IK onto the gun, not a clip.
+  - Bones 528-530 look backpack-related (user).
+- **The later stages** (`analysis/comp_slot168.txt`, `after_cam_seq.txt`, `fc20_vt.txt`, `second_instance.txt`):
+  - **Animation component slot +0x168 = `GRB.exe+AFB730`: a second graph pass.**
+    - Graph `[comp+0xE0]` slot +0x60 runs with {owner, `[owner+0x200]`}.
+    - If it returns true, `GRB.exe+AB9800([owner+0x200], [owner+0x1F8], lod)` converts that model-space pose back
+      over the local pose.
+    - Then graph +0x68 runs, and the callback at comp +0x348 when +0x328 / +0x330 are set.
+    - The pass starts from the local pose as we left it after +0x280, so the head survives. Its IK most likely puts
+      the hands back on the gun.
+  - **Per-entity after-camera runner `GRB.exe+10FA520(list, entity, owner)`**, called from `GRB.exe+10FA6A0`:
+    1. `GRB.exe+AFCFF0(owner)` resets the pose from `[owner+0x1F0]` (`GRB.exe+AACC00`).
+    2. Component +0x280 (through `GRB.exe+10568A0`, which also serves the tasks
+       "IAnimationComponent::AnimUpdateBones" / "AnimUpdateBonesAfterCamera").
+    3. A second component of the same type, +0x280.
+    4. `GRB.exe+AFD000` on the clip-sampler component (a direct call).
+    5. `GRB.exe+AFDE60(owner)` ("UpdateEndAnimateAfterCamera": a uniform bone scale `GRB.exe+AB0ED0`).
+    6. `GRB.exe+10FA6A0` then calls component +0x168 on every collected component.
+  - **Clip-sampler component:** vtable `GRB.exe+4646950`, type getter `GRB.exe+ADFC20`, `[c+0x148]` = the owner.
+    - Slot +0x280 is a thunk to `GRB.exe+AFD000`.
+    - The clip player at `+0x300` runs through `GRB.exe+A89F50` → `GRB.exe+A8EC90`, which samples clip tracks into
+      the pose (`GRB.exe+A61BD0`).
+    - Optional blend from `[inst+0x50]` (`GRB.exe+A8AA60`), and a transition blend from the saved pose `+0x790`
+      (`GRB.exe+A87160`).
+  - The animation component's type getter is `GRB.exe+ADFC60`. Entity component lookup by type:
+    `GRB.exe+1191020` (binary search over `[entity+0x90]`, count `+0x9A`, by type `+0x54`).
+- **Build 15:59: eight edit points**, shown in the 5 s log with each frame's order:
+  - graph +0x58 (capture), +0x50, +0x60, +0x68;
+  - component +0x270, +0x280, +0x168;
+  - clip component +0x280.
+- **After component +0x168 and the clip component:** the edited subtrees (head, arms, prop) are also written into
+  `[owner+0x200]` as model space, provided it has the same count and no bit 26.
+
+### The gun's own transform, rotation-only calibration, head neutral (2026-11-28, 17:50 build)
+
+- Live 17:35 (15:59 build): with the later points the arm IK holds (forearm in the pose at the callback in every frame,
+  hands 0.01-0.04 m from the controllers). RightHand by name = 375 already. Prop_RightHand = 400 (parent 375, no
+  descendants): held at the controller, the gun didn't move, so the gun is not skinned / hung from that bone in
+  `[owner+0x1F8]`. Order of the points per frame: 1 2 (main update), 0 3 (bones update), 4 5 6 (second pass).
+- **Calibration:** rotation only (conj(controller) * the animated hand); the hand goes exactly to the controller. The
+  old position offset (0.4-0.6 m) depended on the head position at the press.
+- **Head at strength 0 still animated:** the head lock's neutral kept easing toward the animated head while standing
+  still (2 s), letting the idle animation through. The head lock now takes it once (and on Recenter).
+- **The gun (weapon data from the firing work):**
+  - Current weapon item: `GRB.exe+2153240(entity)` = component `[[entity+0x90] + 8 * u16 [[entity+0xA8]+0x46]]`
+    (`GRB.exe+20A70D0`), then, if `[comp+0x3C0] == 0`, the handle at `comp+0x1B0` (`GRB.exe+2143060`, `GRB.exe+1214300`).
+  - Weapon entity: the handle at item `+0xD0` (`GRB.exe+2149BD0`). Handle: p = [at]; object = [p] when int [p+0xC] < 0.
+  - Muzzle: item `+0x190` firing component handle, QI `0xc8b69c2d`, method `+0x58` (`GRB.exe+2146B70`) / `+0x48`
+    (`GRB.exe+214BB50`, falls back to the weapon entity's matrix +0x30).
+  - World matrix `GRB.exe+28FD20(e)`: `[e+0x10] == 0` -> doubles `e+0x20`, 3x4 rotation `e+0x40`, lock `+0x70`;
+    else `GRB.exe+28FE40` -> `GRB.exe+298370(link)` refreshes node `[link]` when dirty (`GRB.exe+2923B0`).
+  - **Attachment link** `[e+0x10]`: `+0x08` type (1 entity: handle `+0x10`; 2 bone: parent handle `+0x18`, `+0x20` /
+    short `+0x24` (must be != -1, most likely the bone index) to the attach system `[GRB.exe+597F398]` method `+0x48`,
+    `GRB.exe+290020`); `+0x38` compose mode 0..5 and `+0x50` local offset (`GRB.exe+2949F0`, via `GRB.exe+1C4600`).
+  - The 17:50 build logs and dumps the link and its parent (the engine route: re-point the attachment), and with "Gun
+    follows the controller" writes the node directly = Prop_RightHand as edited * the gun's offset from the animated
+    Prop_RightHand (measured once per gun), after component +0x168 and at the frame callback; logs whether the write
+    survives to the next callback.
+
+### Gun = a bone of our pose; hand offsets; eyes ride the locked head (2026-11-28, 18:11 build)
+
+- Live 17:57 (17:50 build): the gun's attachment = **type 2, parent = the owner, bone 509** (link `+0x20` =
+  `0x48674E6D` = bone 509's skeleton record hash, `+0x24` = 509), compose mode 0, local identity. Writing the gun's node
+  directly never held (0 of ~130): the engine rebuilds it from the bone every frame. Bone 509 = leaf of the gear rig
+  off the spine (509 < 508 < 507 < 498 < 497 < 496 < 495 < 75; backpack 528-530 off 527 < 498), so at that moment the
+  gun was most likely slung; the link was only logged when the gun entity changed.
+- 18:11 build: the link (type, parent, bone) is read every frame and logged on every change (drawn / slung). With "Gun
+  follows the controller" the link's bone gets the model transform Prop_RightHand (as edited) * (its animated offset
+  from Prop_RightHand this frame), only while that offset is under 0.35 m (in the hand) and the bone isn't already in
+  RightHand's subtree; mirrored into `[owner+0x200]`. Guard: if the bone still holds our last write at point 0 (not
+  re-animated) the last good offset is kept. Log: frames edited / left alone / stale, our bone at the callback, and the
+  gun node's distance from that bone (~0 = the engine places the gun from this bone of this pose).
+- The hands use SteamVR's raw device pose (`mDeviceToAbsoluteTracking`, the tracking origin: near the controller's
+  tip). New per-hand offsets (cm, controller frame): forward, up, outward.
+- Head lock + pitch: the eye offset now turns with the headset's full rotation about the head bone's pivot (it was
+  horizontal forward along the game's facing + world up), so the eyes stay with the head mesh's eyes.
+
+### Gun bone 460 works; the feedback; animation off (2026-11-28, 20:53 build)
+
+- Live 20:44-20:48 (18:11 build): drawn, the gun hangs from **bone 460** (link `+0x20` = `0x08B4DDD5`), a weapon bone
+  off the chest: 75 -> 458 -> 459 -> 460 (desc 4: 461-464, gun parts). **The gun's node sat 0.000 m from bone 460 of
+  `[owner+0x1F8]` every frame: the engine places the gun from that bone of our pose.** With Gun follows the
+  controller the gun followed the controller.
+  - 460 is mostly not re-animated (held our write at point 0 in ~75-100% of frames), so our write persists into the
+    next frame's graph. The game's hand IK (second pass) reaches for that bone, and (user) the whole skeleton went
+    wild while moving: a feedback loop between our gun bone, the game's IK / aim layers and our arm IK.
+  - The right arm: reach 1.1-1.7 of the arm (target out of reach), 0.2-0.3 m off at the callback (right hand offset
+    +10 forward / -10 up in that test); "levers above me" when brought in: the elbow bend plane comes from the
+    animated (raised, rifle-hold) elbow.
+- 20:53 build: **Animation off (reference pose)** (Skeleton tools): every bone but the root = `[owner+0x1F0]` at every
+  edit point, under our edits (the root keeps its animated local: the model's 90 degree facing). The gun bone's offset
+  from the hand is not re-measured in it. The log says at how many edit points the reference went in.
+- The locked head's turned eye offset now only applies with positional head off (with it on, the headset's position
+  already carries the real neck's swing).
+
+### Body parts, body offsets, hand rotation, mesh list (2026-11-28, 21:18 build)
+
+- Live (20:53 build, user): Animation off did not give a T-pose (the reference pose is a rest pose) and made the layers
+  easy to read; the right hand's reach problem was the +10 cm offset.
+- **Animation off: keep** toggles per part, from the skeleton's structure (`BuildBodyParts`, logged as `body parts:`):
+  root/hips/other rigs, legs (hips' children off the spine chain), torso (spine chain to the chest), neck+head, face
+  (Head's descendants), left / right arm (the shoulders' subtrees), gear+weapon (the rest under the spine).
+- **Body offsets** (AvP / MOHW), character frame (+X right, +Y forward, +Z up): body right / up / forward = the root's
+  local position (taken back off the head point in ExactHeadPoint, so the view stays: MOHW); torso turn = the spine
+  bone about up at its pivot (AvP); each shoulder outward / up / forward (AvP). **Neck pitch / yaw / roll**: in the
+  head lock's target (rel * E * D^s * neutral), or without the lock the Head bone turned about the character's axes.
+  Relative edits remember the local they started from (RelEdit), since they run at every edit point and some bones
+  aren't re-animated in between.
+- **Hand rotation** pitch / yaw / roll per hand, about the controller's axes, between the controller and the
+  calibration (crot * E * calib).
+- **Mesh list** button: bpvr_meshes.txt = the player entity's components + every entity attached to the owner, found
+  by scanning for the owner's attachment handle (the gun link's `+0x18`), each validated by `[entity+0x10] == link`.
+  Bone scale is not an option for hiding: the pose's pos.w is scaled with the positions (GRB.exe+AB0ED0), not a
+  per-bone scale.
+
+### Mesh list, gun re-attachment, fingers, ADS diff (2026-11-28, 21:47 build)
+
+- **Mesh list (21:26):** the player entity (vtable `GRB.exe+46A1368`) has 72 components; [8]-[31] are 24 of vtable
+  **`GRB.exe+45E2BD0`** (the mesh / visual component class, each with its own resource pointer at `+0x38`): the
+  body's mesh pieces. [44] = the animated owner (`GRB.exe+4645E28`). 49 entities hang on the owner, all through
+  type-2 links (entity vtable `GRB.exe+46A1368`):
+  - most on **Prop_RightHand 400 / Prop_LeftHand 104** (2-7 components each: `45E2BD0` mesh + `468AF20`, some with
+    their own animated owner `4645E28`): the hand items;
+  - **#12 the drawn gun on bone 460** (20 components: 11 meshes `45E2BD0`, firing `4A3D528`, its own owner `4645E28`);
+  - **#7 a second weapon on bone 46** (13 components, firing `4A3D528`): the sidearm in the thigh holster (bone 46 is
+    in the Hips rig 1..72);
+  - **#15 bone 358** (one mesh, 1.61 m up): headgear (358 is under the neck, after the Head subtree);
+  - Hips (bone 1), Neck 159, Spine1 74: single-component `GRB.exe+4844388` entities.
+  - Bone names: 1 = **Hips** (so 1..72 = the hips / legs rig), 74 = Spine1, 159 = Neck.
+- Mesh component vtable dump: analysis/mesh_component_vt.txt (76 slots; visibility not traced yet).
+- **Gun attachment (engine route):** the attach link's local is `+0x50` doubles x y z 1 and `+0x70` a 3x4 rotation
+  (identity in the dump), composed with the bone by `GRB.exe+1C4600` (mode 0). With Gun follows the controller,
+  while the game holds the gun on kGunGameBone (460) the link gets bone kGunAttachBone (400) + that bone's hash
+  (skeleton record words 6-7) + our offset; the game's values are put back when it moves the gun (slung) or the toggle
+  goes off. The bone-460 pose edit is gone (it fed back into the game's IK: the mesh jerked).
+- Fingers: "Animation off: keep" parts 8 / 9 = each hand bone's descendants but Prop_*Hand.
+- **ADS diff** (same button): snapshots of the player's and the gun's components at the press, +1.5 s and +8 s
+  (holding ADS) -> bpvr_meshes_ads.txt with the fields that only changed on aiming.
+
+### ADS body hide found, gun link not the placer, AER pair body shift (2026-11-29, 07:35 build)
+
+- **Live 07:24 (21:47 build): re-pointing the gun's link did nothing.** The link held our bone (index and hash) in
+  every frame, yet the gun's node stayed ~0.4 m from it (on bone 460). The attach system's lookup
+  `GRB.exe+ADF0D0(sys, out, owner, &link+0x20)` takes the hash at +0x20, the cached index +0x24 and a version short
+  +0x26 (re-resolved by hash via `GRB.exe+7CDD40` when +0x26 != `[owner+0xC40]`), so the link itself is read right --
+  but whatever places the gun each frame isn't this link. The mesh list button now also writes **bpvr_gun_hash.txt**:
+  every place holding the game's in-hand bone hash (bone 460: `0x08B4DDD5`), with the object it sits in.
+- **ADS diff (07:25):** the player's mesh components (vtable `GRB.exe+45E2BD0`) are **0x60 bytes each, back to back**;
+  each has a flags dword at **+0x58**: `0xE1` -> `0xE5` while aiming on every body piece, so **bit 0x04 = hidden**
+  (the game's ADS body hide). The gun's own mesh components did not change; the player and gun entities' `+0x148` went
+  from 0 to a pointer while aiming (candidate for the gun's detail / LOD switch). Others that changed: player
+  component [43] (`46E6D60`) +0x2D8, [57] (`47D4D40`) +0x270, [61] (`47D3C90`) +0x1F0, [58] (`480E2C8`) +0x268.
+- New: **Hide body meshes** -- "Hide the whole body (as in ADS)" and a 4 x 8 grid of the player's mesh pieces (sets
+  bit 0x04 each frame; clears only what we set). Dashboard: settings::Entry::grid draws toggles as grid cells.
+- **AER pair body shift:** with Hold position for a pair, the right-eye frame reuses the left frame's eye position,
+  so the body (rendered at the new position) leaned away in the right eye when moving. stereo.cpp now predicts the
+  next frame's movement at a left frame (anchor now - anchor last frame) and the game shifts the root and the hand
+  targets by minus that in the right frame's pose (taken back off the head point).
+
+### Body piece names, the gun's cached record, AER shift removed (2026-11-29, 08:07 build)
+
+- **Body mesh pieces (user, by toggling; order on the player entity):** 0 glasses, 1 neckwear, 2 head, 6 eyebrows,
+  7 eyes, 8 mouth, 9 headwear, 10 hair, 11 facial hair, 12 plate carrier, 13 pouches, 14 shirt, 15 arms, 16 hands,
+  17 belt, 18 backpack, 19 pants, 24 pistol holster; 3-5, 20-23, 25-31 not identified. The grid buttons carry these.
+- **bpvr_gun_hash.txt (08:02):** 120 places hold bone 460's hash 0x08B4DDD5, most of them animation / skeleton tables
+  (hash + index pairs like `000E01CC 08B4DDD5`). Two hold the gun's own attachment: a heap record
+  `{index 0x1CC (low dword), the gun's link, hash (low dword), the gun entity, bone count 0x24C}` and the same values on
+  a thread's stack (in a different order: being used). With the link re-pointed (375), the record still said 460, so
+  this cached record is what places the gun. The build finds it (scan for link, hash, entity at +0x08/+0x10/+0x18)
+  and re-points its index and hash with the link's, putting the game's back the same way.
+- AER pair body shift removed (live: the right eye felt like it lagged).
+
+### Gun drive (back to the bone, without the feedback); AER body shift with its timing (2026-11-29, 08:29 build)
+
+- Live 08:20 (08:07 build): the record search never logged (not traced further); the link re-point never moved the
+  gun. **Both link and record re-pointing are removed.** What worked (18:11, 2026-11-28) was moving the game's gun
+  bone 460 itself: the engine places the gun from that bone of `[owner+0x1F8]` (node 0.000 m from it at the frame
+  callback). Its problem was feedback: it was written at every edit point (the second pass's IK saw it) and 460 is
+  not re-animated, so it also carried into the next frame's graph.
+- **GUN DRIVE:** while the game holds the gun on kGunGameBone (460), that bone gets kGunAttachBone (400) * the user's
+  offset ONLY at point 6 (component +0x168, the last stage); the game's own local is saved there and put back at the
+  frame callback (if it still holds ours), so the game's graph and IK only ever see the game's own bone.
+- **AER pair body shift, again, with its timing as a setting** (Body follows the held eye: 0 off, 1, 2; default 2).
+  Live 08:0x with timing 1 (set at left frames): the left eye's body lagged and the right eye was unchanged, so the
+  pose that frame's shift lands in is the other frame's; 2 sets it at right frames.
+- Body mesh piece order may differ per launch (user, to be confirmed on the next launch).

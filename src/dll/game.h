@@ -3,6 +3,7 @@
 // the stereo path calls. Offsets are GRB.exe+X (FUNCTION_MAP.md); nothing here patches game code.
 
 #include <cstdint>
+#include <vector>
 
 namespace bpvr::game {
 
@@ -119,6 +120,51 @@ bool PlayerSkeletonFor(uintptr_t entity, PlayerSkeleton* out, bool verbose = fal
 // Game thread, every frame: the head point in world space -- the centroid of the head cluster of the instance's
 // global pose (GetGlobalPose), or bone `bone` alone when bone >= 0. *source describes where it came from (log).
 bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** source);
+// SKELETON TOOLS (2026-11-27): what the skeleton viewer (skelview.cpp) draws, published by the game thread each frame
+// while the viewer is on. Bones in the character's frame (model space: y forward, z up), from the pose the eyes
+// follow (settings::kPoseSource).
+struct SkeletonView
+{
+    bool valid = false;
+    unsigned long long tick = 0;
+    int bones = 0;
+    std::vector<float> pos;        // 3 per bone
+    std::vector<uint16_t> parents; // 0xFFFF = root
+    std::vector<uint16_t> type;    // bone record word 4: high byte 01 centre, 02 left, 03 right, 04 face, 05+ helpers
+    int source = -1, sources = 0;  // the pose source and how many were found
+    char sourceLabel[96] = "";
+    char boneLabel[160] = "";      // the head bone: chain and children
+    int bone = -1;                 // settings::kHeadBone (-1 auto)
+    int headTop = -1, headCount = 0;
+    float eye[3] = {};             // the eye point (head point) in model space
+    float point[3] = {};           // the traced point: the chosen bone, or the eye point when auto
+    float turnDeg = 0.0f;          // the rotation bone's turn from its neutral (HEAD ROTATION FROM ANIMATION)
+    int turnBone = -1;
+    bool handValid[2] = {};        // ARM IK: the hand targets (left, right) in model space
+    float hand[2][3] = {};
+    struct Sample
+    {
+        unsigned long long tick;
+        float y, z; // the traced point
+    };
+    static constexpr int kHistory = 600;
+    Sample history[kHistory] = {};
+    int historyCount = 0, historyNext = 0;
+};
+bool GetSkeletonView(SkeletonView* out); // any thread; false while nothing has been published
+// HEAD ROTATION FROM ANIMATION (game.cpp): the head bone's animated rotation as a world-space delta from its neutral
+// (learned standing still upright), from this frame's head point; false when none is fresh (0.25 s). Game thread.
+bool HeadAnimationRotation(float q[4], float model[4] = nullptr); // model: the same turn in model space
+// ARM IK (game.cpp POSE EDITS): both controllers in the world (x, y, z; rotation x, y, z, w with +Y forward, +Z up),
+// set by the stereo path each frame. Game thread.
+void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot[2][4]);
+void ResetHeadNeutral(); // Recenter: the next frame's head orientation becomes the neutral
+// AER PAIR BODY SHIFT (stereo.cpp): a world offset for the next evaluated pose's body (root, hand targets), so the
+// right eye, which reuses the left frame's eye position, sees the body where the left frame did. Zero = none.
+void SetAerBodyShift(const double world[3]);
+// HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): the view's world rotation (x, y, z, w; +Y forward, +Z up) the head bone
+// is turned to, set by the stereo path before the head point each frame. Game thread.
+void SetHeadLookTarget(const float q[4]);
 // IK GROUNDWORK (2026-11-25). The game has a full-body IK: anim-graph inputs Ik_<slot>_<channel> made by
 // GRB.exe+30D310 for 22 slots (Ik_Hips, Ik_Spine0, Ik_Spine2, Ik_Head, Ik_Left/Right Hip, Knee, Ankle, Toe, Shoulder,
 // Elbow, Wrist, Hand, HandMiddle; names at GRB.exe+50BE710) and channels _Rot, _Pos, _ReachRot, _ReachPos, _Pull,

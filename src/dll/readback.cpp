@@ -2,6 +2,7 @@
 
 #include "log.h"
 #include "settings.h"
+#include "suntiles.h"
 
 #include "../../third_party/minhook/include/MinHook.h"
 
@@ -38,7 +39,11 @@ HRESULT STDMETHODCALLTYPE MapDetour(ID3D11DeviceContext* c, ID3D11Resource* res,
 {
     if (!settings::kWaitForGpuReadbacks || !(flags & D3D11_MAP_FLAG_DO_NOT_WAIT) ||
         (type != D3D11_MAP_READ && type != D3D11_MAP_READ_WRITE))
-        return g_map(c, res, sub, type, flags, out);
+    {
+        const HRESULT hr = g_map(c, res, sub, type, flags, out);
+        suntiles::AfterMap(res, type, hr, out); // the sun tile constants (WRITE_DISCARD; this hook is the only one on Map's code)
+        return hr;
+    }
     LARGE_INTEGER t0, t1;
     QueryPerformanceCounter(&t0);
     const HRESULT hr = g_map(c, res, sub, type, flags & ~static_cast<UINT>(D3D11_MAP_FLAG_DO_NOT_WAIT), out);

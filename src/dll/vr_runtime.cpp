@@ -3,6 +3,7 @@
 #include "log.h"
 #include "settings.h"
 #include "dashboard.h"
+#include "skelview.h"
 #include "vr_input.h"
 
 #include "../../third_party/openvr/headers/openvr.h"
@@ -38,6 +39,7 @@ std::atomic<bool> g_connected{false};
 
 std::mutex g_headMutex;
 HeadSample g_head;
+HeadSample g_hands[2]; // left, right: the controllers from the same WaitGetPoses (under g_headMutex)
 std::mutex g_eyeMutex;
 EyeInfo g_eyes[2];
 bool g_haveEyes = false;
@@ -257,7 +259,21 @@ struct Screen
     D3D11_TEXTURE2D_DESC copyDesc{};
     ID3D11Texture2D* black = nullptr;
     bool shown = false;
+    float boundsU = 1.0f, boundsV = 1.0f; // the texture region last given to the overlay
 };
+// The part of the back buffer the flat screen shows (stereo.cpp FLAT AT WINDOW SIZE: the top-left 1 / render scale).
+std::atomic<float> g_screenU{1.0f}, g_screenV{1.0f};
+
+// RECENTER ON THE FLAT SCREEN (2026-11-27): only the stereo path consumed the Recenter press, so flat (menus, loading,
+// stereo off) it did nothing. Flat, a press re-places the screen ahead of the headset, and the stereo view recentres
+// when it next starts (so both share the new forward).
+std::atomic<bool> g_recenterNextStereo{false};
+bool ConsumeRecenterPress()
+{
+    const bool button = settings::ConsumeRecenterButton();
+    const bool action = vrinput::ConsumeRecenter();
+    return button || action;
+}
 
 void ReleaseScreen(Screen& s)
 {
@@ -330,6 +346,20 @@ void ShowScreen(::vr::IVRCompositor* compositor, OwnSlots& own, Screen& s, const
     ctx->Release();
     ::vr::Texture_t tex{s.copy, ::vr::TextureType_DirectX, ::vr::ColorSpace_Auto};
     s.overlay->SetOverlayTexture(s.handle, &tex);
+    const float u = g_screenU.load(std::memory_order_relaxed), v = g_screenV.load(std::memory_order_relaxed);
+    if (u != s.boundsU || v != s.boundsV)
+    {
+        ::vr::VRTextureBounds_t b{0.0f, 0.0f, u, v};
+        s.overlay->SetOverlayTextureBounds(s.handle, &b);
+        s.boundsU = u;
+        s.boundsV = v;
+    }
+    if (s.shown && hmd.bPoseIsValid && ConsumeRecenterPress())
+    {
+        s.shown = false; // placed again just below, ahead of the headset
+        g_recenterNextStereo.store(true);
+        BPVR_LOG("recentred the flat screen (the stereo view recentres when it starts)");
+    }
     if (!s.shown && hmd.bPoseIsValid)
     {
         // 2.5 m ahead of where the head faces, level, at head height.
@@ -448,6 +478,7 @@ void RunSession()
     RefreshEyes(system);
     vrinput::Init(input, system);
     dashboard::Start(screen.overlay);
+    skelview::Start(screen.overlay, system);
     g_connected.store(true);
 
     OwnSlots own;
@@ -467,6 +498,15 @@ void RunSession()
             if (g_head.valid)
                 memcpy(g_head.m, hmd.mDeviceToAbsoluteTracking.m, sizeof(g_head.m));
             g_head.sequence = ++sequence;
+            for (int side = 0; side < 2; ++side)
+            {
+                const ::vr::TrackedDeviceIndex_t d = system->GetTrackedDeviceIndexForControllerRole(
+                    side ? ::vr::TrackedControllerRole_RightHand : ::vr::TrackedControllerRole_LeftHand);
+                g_hands[side].valid = werr == ::vr::VRCompositorError_None && d < ::vr::k_unMaxTrackedDeviceCount && poses[d].bPoseIsValid;
+                if (g_hands[side].valid)
+                    memcpy(g_hands[side].m, poses[d].mDeviceToAbsoluteTracking.m, sizeof(g_hands[side].m));
+                g_hands[side].sequence = sequence;
+            }
         }
         vrinput::Update();
         const bool have = TakeNewest(own);
@@ -524,6 +564,7 @@ void RunSession()
         own.held = -1;
     }
     ReleaseOwnTextures(own);
+    skelview::Stop();
     dashboard::Stop();
     {
         std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
@@ -582,6 +623,12 @@ void Start()
     std::call_once(once, [] { std::thread(WorkerThread).detach(); });
 }
 
+void SetScreenRegion(float u, float v)
+{
+    g_screenU.store(u, std::memory_order_relaxed);
+    g_screenV.store(v, std::memory_order_relaxed);
+}
+
 void SetWanted(bool wanted)
 {
     if (g_wanted.exchange(wanted) != wanted)
@@ -600,6 +647,14 @@ bool LatestHead(HeadSample* out)
     return g_head.valid;
 }
 
+bool LatestHands(HeadSample out[2])
+{
+    std::lock_guard<std::mutex> lock(g_headMutex);
+    out[0] = g_hands[0];
+    out[1] = g_hands[1];
+    return g_hands[0].valid || g_hands[1].valid;
+}
+
 bool GetEyes(EyeInfo out[2])
 {
     std::lock_guard<std::mutex> lock(g_eyeMutex);
@@ -611,8 +666,9 @@ bool GetEyes(EyeInfo out[2])
 
 bool ConsumeRecenter()
 {
-    const bool button = settings::ConsumeRecenterButton();
-    return vrinput::ConsumeRecenter() || button;
+    const bool press = ConsumeRecenterPress();
+    const bool fromFlat = g_recenterNextStereo.exchange(false); // pressed on the flat screen
+    return press || fromFlat;
 }
 
 void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp)

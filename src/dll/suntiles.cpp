@@ -1,0 +1,266 @@
+#include "suntiles.h"
+
+#include "log.h"
+#include "settings.h"
+#include "stereo.h"
+
+#include "../../third_party/minhook/include/MinHook.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+
+// SUN TILES (2026-11-27). Mode 2's light leak and its "box" of small squares (not AO; still there in two-view) point
+// at the sun-lighting tile classification, DeferredLightingTilingGenRectList_cs (FUNCTION_MAP). Per screen tile it
+// builds a view-space box from the tile's depth min / max and cb_g_TileClassificationConsts.tileIDToTileFrustum:
+// direction = (tile + 0.5) * .zw + .xy, times depth, Y negated -- then files the tile into shadow / ambient lists
+// (full, far, one cascade / near, far, full) by the cascade and GI-volume planes. If .xy is built for a centred
+// frustum, every tile box is shifted by the eye's off-centre and tiles near a cascade boundary land in the wrong list.
+// For the eye's frustum [hl, hr] x [vb, vt] (tangents, up-positive) the shader's math wants .xy = (hl, -vt); a centred
+// build gives (-(hr - hl) / 2, -(vt - vb) / 2). The scales are the same either way.
+// Here: the 1280-byte constant buffer is caught on its WRITE_DISCARD Map / Unmap (or UpdateSubresource), recognised
+// by tileCountAndSize (int4) matching tileCountAndSizeFloat, and compared with the frustum stereo.cpp gave the main
+// view this frame. kSunTileFix (alternating-eye only: one view renders, with the latest callback's eye) replaces
+// .xy with the eye's own values, but only when the game's are exactly the centred ones -- so it can't correct twice.
+
+namespace bpvr::suntiles {
+namespace {
+
+constexpr UINT kConstantsSize = 1280;
+
+// Candidate constant buffers (1280 bytes, constant-buffer binding), by resource pointer: 1 yes, 2 no.
+constexpr int kSlots = 4096;
+struct Slot
+{
+    std::atomic<void*> key{nullptr};
+    std::atomic<int> kind{0};
+};
+Slot g_slots[kSlots];
+
+int KindOf(ID3D11Resource* res)
+{
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    res->GetType(&dim);
+    if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
+        return 2;
+    D3D11_BUFFER_DESC d{};
+    static_cast<ID3D11Buffer*>(res)->GetDesc(&d);
+    return d.ByteWidth == kConstantsSize && (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? 1 : 2;
+}
+
+bool IsCandidate(ID3D11Resource* res)
+{
+    const uint64_t h = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) >> 4) * 0x9E3779B97F4A7C15ull;
+    const int start = static_cast<int>(h >> 52); // 12 bits
+    for (int i = 0; i < 16; ++i)
+    {
+        Slot& s = g_slots[(start + i) & (kSlots - 1)];
+        void* k = s.key.load(std::memory_order_acquire);
+        if (k == res)
+        {
+            const int kind = s.kind.load(std::memory_order_acquire);
+            if (kind)
+                return kind == 1;
+            return KindOf(res) == 1; // another thread is filling it in
+        }
+        if (!k)
+        {
+            const int kind = KindOf(res);
+            void* expected = nullptr;
+            if (s.key.compare_exchange_strong(expected, res, std::memory_order_acq_rel))
+                s.kind.store(kind, std::memory_order_release);
+            return kind == 1;
+        }
+    }
+    return KindOf(res) == 1; // table neighbourhood full: no caching
+}
+
+// The map under way on this thread (a context's Map and Unmap come from the thread using it).
+thread_local ID3D11Resource* t_mapped = nullptr;
+thread_local void* t_data = nullptr;
+
+// This 10 s window (any thread).
+std::atomic<long long> g_seen{0}, g_viaUpdate{0}, g_centred{0}, g_eye{0}, g_neither{0}, g_corrected{0}, g_noFrustum{0};
+std::atomic<int> g_lastTiles[4];
+std::atomic<float> g_lastGame[4], g_lastFrustum[4];
+
+struct Constants
+{
+    int32_t tileCountAndSize[4];
+    float tileCountAndSizeFloat[4];
+    float tileIDToTileFrustum[4]; // .xy offset, .zw scale (per tile)
+};
+
+void Process(void* data, bool viaUpdate)
+{
+    Constants* c = static_cast<Constants*>(data);
+    const int32_t* t = c->tileCountAndSize;
+    if (t[0] < 1 || t[0] > 2048 || t[1] < 1 || t[1] > 2048 || t[2] < 4 || t[2] > 256 || t[3] < 4 || t[3] > 256)
+        return;
+    for (int k = 0; k < 4; ++k)
+        if (c->tileCountAndSizeFloat[k] != static_cast<float>(t[k]))
+            return; // not the tile classification constants
+    g_seen.fetch_add(1, std::memory_order_relaxed);
+    if (viaUpdate)
+        g_viaUpdate.fetch_add(1, std::memory_order_relaxed);
+    float* f = c->tileIDToTileFrustum;
+    for (int k = 0; k < 4; ++k)
+    {
+        g_lastTiles[k].store(t[k], std::memory_order_relaxed);
+        g_lastGame[k].store(f[k], std::memory_order_relaxed);
+    }
+    float fr[4];
+    bool aer = false;
+    if (!stereo::ViewFrustum(0, fr, &aer))
+    {
+        g_noFrustum.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    for (int k = 0; k < 4; ++k)
+        g_lastFrustum[k].store(fr[k], std::memory_order_relaxed);
+    const float hl = fr[0], hr = fr[1], vb = fr[2], vt = fr[3];
+    const float centredX = -(hr - hl) * 0.5f, centredY = -(vt - vb) * 0.5f;
+    const float eyeX = hl, eyeY = -vt;
+    constexpr float kTolerance = 2e-3f;
+    const bool isCentred = std::fabs(f[0] - centredX) < kTolerance && std::fabs(f[1] - centredY) < kTolerance;
+    const bool isEye = std::fabs(f[0] - eyeX) < kTolerance && std::fabs(f[1] - eyeY) < kTolerance;
+    if (isEye)
+        g_eye.fetch_add(1, std::memory_order_relaxed); // (also when the frustum is centred: then both hold)
+    else if (isCentred)
+        g_centred.fetch_add(1, std::memory_order_relaxed);
+    else
+        g_neither.fetch_add(1, std::memory_order_relaxed);
+    if (settings::kSunTileFix && aer && isCentred && !isEye)
+    {
+        f[0] = eyeX;
+        f[1] = eyeY;
+        g_corrected.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+// ---- Hooks ----
+using MapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+using UnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
+using UpdateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
+MapFn g_deferredMap = nullptr;
+UnmapFn g_unmap[2] = {};
+UpdateFn g_update[2] = {};
+
+template <int K> void STDMETHODCALLTYPE UnmapDetour(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub)
+{
+    if (res && res == t_mapped && t_data)
+        Process(t_data, false);
+    if (res == t_mapped)
+    {
+        t_mapped = nullptr;
+        t_data = nullptr;
+    }
+    g_unmap[K](c, res, sub);
+}
+
+template <int K>
+void STDMETHODCALLTYPE UpdateDetour(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT sub, const D3D11_BOX* box, const void* src,
+                                    UINT rowPitch, UINT depthPitch)
+{
+    if (dst && src && !box && IsCandidate(dst))
+    {
+        alignas(16) unsigned char copy[kConstantsSize];
+        memcpy(copy, src, kConstantsSize);
+        Process(copy, true);
+        g_update[K](c, dst, sub, box, copy, rowPitch, depthPitch);
+        return;
+    }
+    g_update[K](c, dst, sub, box, src, rowPitch, depthPitch);
+}
+
+HRESULT STDMETHODCALLTYPE DeferredMapDetour(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub, D3D11_MAP type, UINT flags,
+                                            D3D11_MAPPED_SUBRESOURCE* out)
+{
+    const HRESULT hr = g_deferredMap(c, res, sub, type, flags, out);
+    AfterMap(res, type, hr, out);
+    return hr;
+}
+
+bool Hook(void* target, void* detour, void** original, const char* what)
+{
+    MH_STATUS s = MH_CreateHook(target, detour, original);
+    if (s == MH_OK)
+        s = MH_EnableHook(target);
+    if (s != MH_OK)
+        BPVR_ERROR("sun tiles: %s hook @ %p: %s", what, target, MH_StatusToString(s));
+    return s == MH_OK;
+}
+
+} // namespace
+
+void AfterMap(ID3D11Resource* res, D3D11_MAP type, HRESULT hr, const D3D11_MAPPED_SUBRESOURCE* out)
+{
+    if (type != D3D11_MAP_WRITE_DISCARD || FAILED(hr) || !res || !out || !out->pData || !IsCandidate(res))
+        return;
+    t_mapped = res;
+    t_data = out->pData;
+}
+
+void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
+{
+    if (!device || !immediate)
+        return;
+    void** iv = *reinterpret_cast<void***>(immediate);
+    Hook(iv[15], reinterpret_cast<void*>(&UnmapDetour<0>), reinterpret_cast<void**>(&g_unmap[0]), "Unmap (immediate)");
+    Hook(iv[48], reinterpret_cast<void*>(&UpdateDetour<0>), reinterpret_cast<void**>(&g_update[0]), "UpdateSubresource (immediate)");
+    ID3D11DeviceContext* deferred = nullptr;
+    if (SUCCEEDED(device->CreateDeferredContext(0, &deferred)) && deferred)
+    {
+        void** dv = *reinterpret_cast<void***>(deferred);
+        if (dv[14] != iv[14]) // else readback.cpp's Map hook covers it
+            Hook(dv[14], reinterpret_cast<void*>(&DeferredMapDetour), reinterpret_cast<void**>(&g_deferredMap), "Map (deferred)");
+        if (dv[15] != iv[15])
+            Hook(dv[15], reinterpret_cast<void*>(&UnmapDetour<1>), reinterpret_cast<void**>(&g_unmap[1]), "Unmap (deferred)");
+        if (dv[48] != iv[48])
+            Hook(dv[48], reinterpret_cast<void*>(&UpdateDetour<1>), reinterpret_cast<void**>(&g_update[1]),
+                 "UpdateSubresource (deferred)");
+        deferred->Release();
+    }
+}
+
+void OnPresent()
+{
+    static unsigned long long next = 0, nextNone = 0;
+    const unsigned long long now = GetTickCount64();
+    if (!next)
+        next = now + 10000;
+    if (now < next)
+        return;
+    next = now + 10000;
+    const long long seen = g_seen.exchange(0), viaUpdate = g_viaUpdate.exchange(0), centred = g_centred.exchange(0),
+                    eye = g_eye.exchange(0), neither = g_neither.exchange(0), corrected = g_corrected.exchange(0),
+                    noFrustum = g_noFrustum.exchange(0);
+    if (!seen)
+    {
+        if (now >= nextNone)
+        {
+            nextNone = now + 60000;
+            BPVR_LOG("sun tiles: no tile-classification constants seen in 10 s (a 1280-byte constant buffer through "
+                     "Map / UpdateSubresource)");
+        }
+        return;
+    }
+    float g[4], fr[4];
+    int t[4];
+    for (int k = 0; k < 4; ++k)
+    {
+        g[k] = g_lastGame[k].load(std::memory_order_relaxed);
+        fr[k] = g_lastFrustum[k].load(std::memory_order_relaxed);
+        t[k] = g_lastTiles[k].load(std::memory_order_relaxed);
+    }
+    BPVR_DETAIL("sun tiles: %lld writes in 10 s (%lld via UpdateSubresource), %dx%d tiles of %dx%d px. Last: offset %.4f %.4f, "
+             "scale %.5f %.5f; the main view's frustum x %.3f..%.3f, y %.3f..%.3f (centred offset would be %.4f %.4f, the "
+             "eye's %.4f %.4f). Matched the eye %lld, centred %lld, neither %lld, no stereo %lld; corrected %lld (fix %s)",
+             seen, viaUpdate, t[0], t[1], t[2], t[3], g[0], g[1], g[2], g[3], fr[0], fr[1], fr[2], fr[3], -(fr[1] - fr[0]) * 0.5f,
+             -(fr[3] - fr[2]) * 0.5f, fr[0], -fr[3], eye, centred, neither, noFrustum, corrected, settings::kSunTileFix ? "on" : "off");
+}
+
+} // namespace bpvr::suntiles

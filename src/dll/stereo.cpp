@@ -34,6 +34,12 @@ std::atomic<bool> g_cameraStale{false};
 std::atomic<bool> g_loading{false};
 // The back buffer's size (Present), for sizing the engine's output to it when the buffer is larger than the window.
 std::atomic<unsigned> g_backBufferW{0}, g_backBufferH{0};
+// The frustum each view renders ([0] main, [1] second; hl, hr, vb, vt in tangents, up-positive), written by the frame
+// callback with each eye; read by suntiles.cpp while the render side builds that frame (TAA showed the render side
+// always works on the latest callback's eye).
+std::atomic<float> g_viewFrustum[2][4];
+std::atomic<bool> g_viewFrustumAer{false};
+std::atomic<unsigned long long> g_viewFrustumAt{0};
 bool g_disabled = false; // an engine call faulted: stereo off for the session
 
 // Frame callback.
@@ -163,6 +169,71 @@ void SetRect(uintptr_t view, float x, float w, float h = 1.0f)
 {
     float rect[4] = {x, 0.0f, w, h};
     WriteBytes(view + kViewRect, rect, sizeof(rect));
+}
+
+// FLAT AT WINDOW SIZE (2026-11-27, user: menus drop the frame rate a lot at render scale 2.0). Flat, the engine renders
+// the main view over the whole 7680x4320 back buffer. Writing the game's resolution scale (display float +0xB0, 0.5)
+// changed nothing live: the engine only reads it when it builds its targets. But the view's own rectangle sizes its
+// render (stereo's half-width eyes render 3840x4320). So while stereo is off, the main view takes the top-left
+// 1 / render scale of the output in both directions -- the window's own size, still 16:9 -- and the headset's flat
+// screen shows only that region (vr::SetScreenRegion). Stereo setup sets its own rectangles; leaving, the whole output.
+// Called every Present: rewrites the rectangle only when the game changed it.
+// LIVE (2026-11-27, first version): the rectangle alone did nothing -- the render stayed 7680x4320 and the menu UI drew
+// full size, so the cropped screen cut it off. A view in viewport mode 0 fills the output whatever its rectangle
+// (ComputeViewport GRB.exe+605CC0); mode 4 keeps the rectangle, and with the scene in mode 4 too ([output+0x30]+0x1B4)
+// the engine drew the scene AND the HUD only into the rectangle (the split-screen test, 2026-11-05). Stereo sets both
+// to 4 for its half-width eyes. So flat now does the same; the game's own modes come back when the setting goes off.
+void FlatViewRect(bool flat)
+{
+    static bool applied = false;
+    static int savedView = 0, savedScene = 0; // the game's own modes (stereo's own save/restore may hand 4 back)
+    const float scale = settings::gActiveRenderScale;
+    const bool want = flat && settings::kFlatAtWindowSize && scale > 1.001f;
+    uintptr_t camSys = 0, main = 0, output = 0, scene = 0;
+    if (!Read(Base() + kCamSys, &camSys) || !camSys || !Read(camSys + 0x68, &main) || !main || !Read(Base() + kMainOutput, &output) ||
+        !output || !Read(output + kOutputScene, &scene) || !scene)
+        return;
+    const float f = 1.0f / scale;
+    if (want)
+    {
+        int viewMode = 0, sceneMode = 0;
+        Read(main + kViewMode, &viewMode);
+        Read(scene + 0x1B4, &sceneMode);
+        if (viewMode != 4)
+        {
+            savedView = viewMode;
+            Write(main + kViewMode, 4);
+        }
+        if (sceneMode != 4)
+        {
+            savedScene = sceneMode;
+            Write(scene + 0x1B4, 4);
+        }
+        float rect[4] = {};
+        ReadBytes(main + kViewRect, rect, sizeof(rect));
+        if (rect[0] != 0.0f || rect[1] != 0.0f || rect[2] != f || rect[3] != f)
+            SetRect(main, 0.0f, f, f);
+        if (!applied)
+        {
+            applied = true;
+            vr::SetScreenRegion(f, f);
+            BPVR_LOG("flat at window size: the main view renders the top-left %.2f x %.2f of the back buffer", f, f);
+        }
+    }
+    else if (applied)
+    {
+        applied = false;
+        if (flat)
+        {
+            // Turned off while flat: the whole output and the game's own modes again. (Going to stereo, its setup sets
+            // its own rectangles and modes.)
+            SetRect(main, 0.0f, 1.0f, 1.0f);
+            Write(main + kViewMode, savedView);
+            Write(scene + 0x1B4, savedScene);
+        }
+        vr::SetScreenRegion(1.0f, 1.0f);
+        BPVR_LOG("flat at window size: off (%s)", flat ? "setting" : "stereo");
+    }
 }
 
 
@@ -459,12 +530,122 @@ void UpdateEyesLocked()
         g_refPos = hmd.position;
         g_haveRef = true;
         BPVR_LOG("recentred: headset yaw %.1f deg", hmdYaw * 57.2958f);
+        ResetHeadNeutral(); // the head's animation neutral too (HEAD ROTATION FROM ANIMATION)
     }
     const Vec3 zAxis = V3(0, 0, 1);
     const Quat undo = FromAxisAngle(zAxis, -g_refYaw);
     const Quat game = FromAxisAngle(zAxis, YawOf(cam.forward));
     Quat headRot = NormalizeQ(Mul(game, Mul(undo, hmd.rotation)));
+    // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): where the view looks, for the head bone, before the head point.
+    {
+        const float q[4] = {headRot.x, headRot.y, headRot.z, headRot.w};
+        SetHeadLookTarget(q);
+    }
+
+    // FIRST PERSON: the eyes at the player's head bone (game camera when it can't be found). Read before the AER pair
+    // takes its rotation (2026-11-27), so the head's animated rotation below lands in both eyes of a pair.
+    double anchor[3] = {cam.pos[0], cam.pos[1], cam.pos[2]};
+    bool headAnchored = false;
+    double headPoint[3] = {};
+    bool haveHeadPoint = false;
+    if (settings::kFirstPerson)
+    {
+        double head[3];
+        if (HeadAnchor(Rotate(game, V3(0, 1, 0)), head))
+        {
+            // EYES RIDE THE LOCKED HEAD (2026-11-28, user: with the head lock "pitching up or down from center moves the
+            // head more in either direction, so that the eyes no longer line up"). The head mesh turns about the head
+            // bone's pivot with the headset's rotation, so the eye offset turns with it there: pivot + headRot * (0,
+            // forward, up), not forward along the game's horizontal facing and up along world up. Only with positional
+            // head OFF: with it on, the headset's own position already carries the real neck's swing (it would count
+            // twice).
+            if (settings::kHeadFollowsHeadset && !settings::kPositionalHead)
+            {
+                Vec3 fh = Rotate(game, V3(0, 1, 0));
+                fh.z = 0.0f;
+                if (!Normalize(&fh))
+                    fh = V3(0, 1, 0);
+                const Vec3 flat = fh * settings::kEyeForward + V3(0, 0, settings::kEyeUp);
+                const Vec3 turned = ForwardOf(headRot) * settings::kEyeForward + UpOf(headRot) * settings::kEyeUp;
+                head[0] += turned.x - flat.x;
+                head[1] += turned.y - flat.y;
+                head[2] += turned.z - flat.z;
+            }
+            memcpy(anchor, head, sizeof(anchor));
+            memcpy(headPoint, head, sizeof(headPoint));
+            headAnchored = haveHeadPoint = true;
+        }
+    }
+    else if (settings::kSkeletonViewer || settings::BoneListPending() || settings::kHeadFollowsHeadset || settings::kArmIk || settings::kWeaponToController)
+    {
+        // First person off: the skeleton tools (viewer, bone list), the head lock and the arm IK (watched from the
+        // game's own camera) still get the pose; the head point isn't used for the eyes (live 19:51: the viewer went to
+        // "waiting" and the bone list wasn't written with First person off).
+        const GateInputs gate = ReadGate();
+        const char* source = "";
+        if (gate.localPlayer)
+            haveHeadPoint = PlayerHeadPoint(gate.localPlayer, settings::kHeadBone, headPoint, &source);
+    }
+    // HEAD ROTATION FROM ANIMATION (game.cpp, kHeadRotationFromAnimation): the head bone's animated turn from its
+    // neutral, scaled by kHeadRotationStrength. Taken here, applied after the AER pair below. With the head lock on
+    // the bone = the view's rotation * that turn (game.cpp POSE EDITS), so the view gets it in its own frame
+    // (headRot * turn * conj(headRot), pre-multiplied = headRot * turn): the turned head mesh stays with the view.
+    Quat turn;
+    bool haveTurn = false;
+    if (headAnchored && (settings::kHeadRotationFromAnimation || settings::kHeadFollowsHeadset))
+    {
+        float d[4], dm[4];
+        if (HeadAnimationRotation(d, dm))
+        {
+            if (settings::kHeadFollowsHeadset)
+            {
+                const Quat local = NormalizeQ(Slerp(Quat{}, NormalizeQ(Q(dm[0], dm[1], dm[2], dm[3])), settings::kHeadRotationStrength));
+                turn = NormalizeQ(Mul(Mul(headRot, local), Conjugate(headRot)));
+            }
+            else
+                turn = NormalizeQ(Slerp(Quat{}, NormalizeQ(Q(d[0], d[1], d[2], d[3])), settings::kHeadRotationStrength));
+            haveTurn = true;
+        }
+    }
     Vec3 headOffset = settings::kPositionalHead ? Rotate(game, Rotate(undo, hmd.position - g_refPos)) : Vec3{};
+    // ARM IK (game.cpp POSE EDITS): the controllers in the world, placed off the head point the way the headset is
+    // (the headset's own offset only in first person, where it moves the eyes): world = head point + game * undo *
+    // (controller - headset), rotation = game * undo * controller. The game side turns them into hand targets.
+    if ((settings::kArmIk || settings::kWeaponToController) && haveHeadPoint)
+    {
+        vr::HeadSample hands[2];
+        if (vr::LatestHands(hands))
+        {
+            bool valid[2] = {};
+            double pos[2][3] = {};
+            float rot[2][4] = {};
+            const Quat place = Mul(game, undo);
+            for (int side = 0; side < 2; ++side)
+            {
+                valid[side] = hands[side].valid;
+                if (!valid[side])
+                    continue;
+                const Pose c = PoseFromOpenVR(hands[side].m);
+                // HAND OFFSET (settings kHand*Cm): SteamVR's raw device pose is the controller's tracking origin (near
+                // the tip / ring on most controllers, live 2026-11-28), not the palm: the wrist target is moved from
+                // it in the controller's own frame (forward along it, up, outward = away from the body).
+                const Vec3 grip = c.position + ForwardOf(c.rotation) * (settings::kHandForwardCm[side] * 0.01f) +
+                                  UpOf(c.rotation) * (settings::kHandUpCm[side] * 0.01f) +
+                                  RightOf(c.rotation) * ((side ? 1.0f : -1.0f) * settings::kHandOutCm[side] * 0.01f);
+                const Vec3 off = Rotate(place, grip - hmd.position);
+                const Vec3 base = settings::kFirstPerson ? headOffset : Vec3{};
+                pos[side][0] = headPoint[0] + base.x + off.x;
+                pos[side][1] = headPoint[1] + base.y + off.y;
+                pos[side][2] = headPoint[2] + base.z + off.z;
+                const Quat r = NormalizeQ(Mul(place, c.rotation));
+                rot[side][0] = r.x;
+                rot[side][1] = r.y;
+                rot[side][2] = r.z;
+                rot[side][3] = r.w;
+            }
+            SetHandTargets(valid, pos, rot);
+        }
+    }
     float stampHead[3][4];
     memcpy(stampHead, head.m, sizeof(stampHead));
     // ALTERNATING EYE (kAlternatingEye). Each frame renders ONE eye, MOHW-style: the main view renders every frame,
@@ -513,15 +694,79 @@ void UpdateEyesLocked()
         aerEye = 1;
         pairValid = false;
     }
+    // The head's animated turn, pre-multiplied onto the headset's rotation. Held for an AER pair exactly like the
+    // anchor (kAerHoldPairPosition, below): live 2026-11-27, with the hold on, the head mesh drifted from the view
+    // while moving. The game draws the mesh with each frame's own animation, and the right eye's frame had the left
+    // frame's turn (always, before this) and anchor. Hold off: both are each frame's own. The eye offset (Eyes
+    // forward / above) turns with it, as real eyes swing about the head's pivot.
+    {
+        static Quat pairTurn;
+        static bool pairTurnHave = false;
+        if (aer && settings::kAerHoldPairPosition)
+        {
+            if (aerEye == 0)
+            {
+                pairTurn = turn;
+                pairTurnHave = haveTurn;
+            }
+            else
+            {
+                turn = pairTurn;
+                haveTurn = pairTurnHave;
+            }
+        }
+    }
+    if (haveTurn)
+    {
+        headRot = NormalizeQ(Mul(turn, headRot));
+        Vec3 f = Rotate(game, V3(0, 1, 0));
+        f.z = 0.0f;
+        if (!Normalize(&f))
+            f = V3(0, 1, 0);
+        const Vec3 offset = V3(f.x * settings::kEyeForward, f.y * settings::kEyeForward, settings::kEyeUp);
+        const Vec3 turned = Rotate(turn, offset);
+        anchor[0] += turned.x - offset.x;
+        anchor[1] += turned.y - offset.y;
+        anchor[2] += turned.z - offset.z;
+    }
     const Vec3 right = RightOf(headRot), forward = ForwardOf(headRot), up = UpOf(headRot);
 
-    // FIRST PERSON: the eyes at the player's head bone (game camera when it can't be found).
-    double anchor[3] = {cam.pos[0], cam.pos[1], cam.pos[2]};
-    if (settings::kFirstPerson)
+    // AER PAIR POSITION (2026-11-27, user: "a little cross-eyed, especially moving in AER"). A pair's two frames share
+    // the head rotation, but the anchor (the player's head in the world) was read again for the right eye's frame.
+    // Moving at 5 m/s that is ~4 cm in one 8 ms frame, against a 63 mm IPD, so the eyes' baseline grew, shrank or
+    // tilted with the movement. kAerHoldPairPosition gives the right eye the left eye's anchor (the static world then
+    // has the true baseline; the player's own body lags the right eye by that frame).
+    // AER PAIR BODY SHIFT (settings::kAerBodyShift; user 2026-11-29: the right eye doesn't get the head mesh locked to
+    // the head when moving). The right frame's body is moved back by one frame of movement (predicted: the anchor read
+    // now - the anchor read last frame) so it sits under the held eye. Which pose that has to go into depends on
+    // whether the game evaluates the next pose before or after this callback: 1 = set at left frames (live 08:0x: the
+    // left eye's body lagged, the right unchanged -- so the wrong frames), 2 = set at right frames.
     {
-        double head[3];
-        if (HeadAnchor(Rotate(game, V3(0, 1, 0)), head))
-            memcpy(anchor, head, sizeof(anchor));
+        static double pairAnchor[3] = {}, lastRead[3] = {};
+        static bool pairAnchorValid = false, haveLastRead = false;
+        double shift[3] = {};
+        if (aer && settings::kAerHoldPairPosition)
+        {
+            const int mode = settings::kAerBodyShift;
+            if (haveLastRead && ((mode == 1 && aerEye == 0) || (mode == 2 && aerEye == 1)))
+                for (int k = 0; k < 3; ++k)
+                {
+                    const double d = anchor[k] - lastRead[k];
+                    shift[k] = std::fabs(d) < 0.5 ? -d : 0.0; // a teleport / respawn isn't movement
+                }
+            memcpy(lastRead, anchor, sizeof(lastRead));
+            haveLastRead = true;
+            if (aerEye == 0 || !pairAnchorValid)
+            {
+                memcpy(pairAnchor, anchor, sizeof(pairAnchor));
+                pairAnchorValid = true;
+            }
+            else
+                memcpy(anchor, pairAnchor, sizeof(anchor));
+        }
+        else
+            pairAnchorValid = haveLastRead = false;
+        SetAerBodyShift(shift);
     }
 
     // EXACT PER-EYE FRUSTUM through the engine's own projection fields (projection builder GRB.exe+60BAE0):
@@ -586,17 +831,49 @@ void UpdateEyesLocked()
         Write(target + kViewAspectScale, aspectScale);
         WriteBytes(target + kViewOffCenter, offCenter, sizeof(offCenter));
         Write(target + kViewMinAspect, 0.0f);
+        // NEAR CLIP (2026-11-27, user: the hat and sunglasses are "mostly culled out of view" with the eyes in the
+        // head). The view's near plane (+0x30) is the game camera's (camera manager +0x210, written every frame by
+        // the camera -> view apply GRB.exe+10F4560); the hat brim / glasses frames sit a few cm from the eyes, inside
+        // it. kNearClip > 0 replaces it for our eyes (UpdateMatrices runs after this). The game's value is logged.
+        if (target == g_main)
+        {
+            static float loggedNear = -1.0f;
+            static unsigned long long nextNearLog = 0;
+            float gameNear = 0.0f;
+            // (At most every 30 s: live 09:08 it repeated many times a second while the setting was stepped.)
+            if (Read(target + kViewNearFarFov, &gameNear) && std::fabs(gameNear - loggedNear) > 0.0005f &&
+                std::fabs(gameNear - settings::kNearClip) > 0.0005f && GetTickCount64() >= nextNearLog)
+            {
+                loggedNear = gameNear;
+                nextNearLog = GetTickCount64() + 30000;
+                BPVR_LOG("near clip: the game's is %.3f m%s", gameNear, settings::kNearClip > 0.0f ? " (replaced for the eyes)" : "");
+            }
+        }
+        if (settings::kNearClip > 0.0f)
+            Write(target + kViewNearFarFov, settings::kNearClip);
         if (target == g_main)
             vfovLog = vfov;
+        {
+            // For the sun tile fix (suntiles.cpp): the frustum this view renders, in tangents.
+            std::atomic<float>* f = g_viewFrustum[target == g_main ? 0 : 1];
+            f[0].store(hl, std::memory_order_relaxed);
+            f[1].store(hr, std::memory_order_relaxed);
+            f[2].store(vb, std::memory_order_relaxed);
+            f[3].store(vt, std::memory_order_relaxed);
+        }
 
         // Eye offset from the head, SteamVR head axes -> rig.
-        const Vec3 eyeLocal = V3(eyes[e].eyeToHead[0][3], -eyes[e].eyeToHead[2][3], eyes[e].eyeToHead[1][3]);
+        Vec3 eyeLocal = V3(eyes[e].eyeToHead[0][3], -eyes[e].eyeToHead[2][3], eyes[e].eyeToHead[1][3]);
+        // IPD offset (dashboard, mm): half to each eye, outward when positive.
+        eyeLocal.x += (eyeLocal.x < 0.0f ? -0.0005f : 0.0005f) * settings::kIpdOffsetMm;
         const Vec3 off = headOffset + Rotate(headRot, eyeLocal);
         const double pos[3] = {anchor[0] + off.x, anchor[1] + off.y, anchor[2] + off.z};
         WriteViewPose(target, pos, right, forward, up);
         if (target == g_main)
             memcpy(lastWrittenLeft, pos, sizeof(lastWrittenLeft)); // what the main view holds (staleness check)
     }
+    g_viewFrustumAer.store(aer, std::memory_order_relaxed);
+    g_viewFrustumAt.store(GetTickCount64(), std::memory_order_relaxed);
     // ALTERNATING EYE: the second view is skipped, the main view always renders; both cleared when it's off (and at
     // teardown).
     if (aer)
@@ -967,6 +1244,16 @@ void OnPresent()
     else if (!callbackAlive && g_setup && !g_gateActive.load())
         FrameUpdate(); // let the views go back to one even when the callback stops
 
+    // FLAT AT WINDOW SIZE: while stereo is off, the flat game renders at the window's size, not the render scale's.
+    {
+        bool setup;
+        {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
+            setup = g_setup;
+        }
+        FlatViewRect(!setup);
+    }
+
     static unsigned long long nextStats = 0;
     if (now >= nextStats)
     {
@@ -979,6 +1266,18 @@ void NoteBackBuffer(unsigned width, unsigned height)
 {
     g_backBufferW.store(width);
     g_backBufferH.store(height);
+}
+
+bool ViewFrustum(int view, float out[4], bool* alternating)
+{
+    const unsigned long long at = g_viewFrustumAt.load(std::memory_order_relaxed);
+    if (!at || GetTickCount64() - at > 250 || view < 0 || view > 1)
+        return false;
+    for (int k = 0; k < 4; ++k)
+        out[k] = g_viewFrustum[view][k].load(std::memory_order_relaxed);
+    if (alternating)
+        *alternating = g_viewFrustumAer.load(std::memory_order_relaxed);
+    return true;
 }
 
 bool StampForPresent(vr::FrameStamp* out)

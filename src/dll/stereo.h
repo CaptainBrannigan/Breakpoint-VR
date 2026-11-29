@@ -21,4 +21,8 @@ void OnPresent();
 bool StampForPresent(vr::FrameStamp* out);
 // Present thread: the swap chain's buffer size, which the main output is kept at (kRenderScale).
 void NoteBackBuffer(unsigned width, unsigned height);
+// Any thread: the frustum a view renders this frame (view 0 main, 1 second): hl, hr, vb, vt in tangents, up-positive,
+// and whether alternating-eye rendering is on (then the main view is the one rendering, with this frame's eye).
+// False while stereo isn't running.
+bool ViewFrustum(int view, float out[4], bool* alternating);
 } // namespace bpvr::stereo

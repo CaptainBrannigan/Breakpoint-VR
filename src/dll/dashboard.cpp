@@ -184,6 +184,7 @@ void DrawButton(Canvas& c, const RECT& r, const char* text, HFONT f, COLORREF co
 void MeasureColumns()
 {
     const char* lastGroup[kColumnCount] = {};
+    int gridPos[kColumnCount] = {};
     for (ScrollState& s : g_scroll)
         s.content = 0;
     for (int i = 0, n = settings::EntryCount(); i < n; ++i)
@@ -194,7 +195,16 @@ void MeasureColumns()
         {
             g_scroll[col].content += kHeaderHeight;
             lastGroup[col] = e.group;
+            gridPos[col] = 0;
         }
+        if (e.grid > 0 && e.kind == settings::Kind::Toggle)
+        {
+            // A grid cell: a new row every e.grid cells.
+            if (gridPos[col]++ % e.grid == 0)
+                g_scroll[col].content += kRowHeight;
+            continue;
+        }
+        gridPos[col] = 0;
         g_scroll[col].content += kRowHeight;
     }
     for (int col = 0; col < kColumnCount; ++col)
@@ -244,6 +254,7 @@ void DrawMenu(Canvas& c)
     RECT area[kColumnCount];
     const char* lastGroup[kColumnCount] = {};
     int parity[kColumnCount] = {};
+    int gridPos[kColumnCount] = {}, gridTop[kColumnCount] = {};
     for (int col = 0; col < kColumnCount; ++col)
     {
         RECT r{kColumnX[col], kTitleHeight, kColumnX[col] + kColumnWidth, kTitleHeight + kHeaderHeight};
@@ -268,7 +279,31 @@ void DrawMenu(Canvas& c)
             y[col] += kHeaderHeight;
             lastGroup[col] = e.group;
             parity[col] = 0;
+            gridPos[col] = 0;
         }
+        if (e.grid > 0 && e.kind == settings::Kind::Toggle)
+        {
+            // GRID CELL (settings::Entry::grid): the label is the button, lit when on.
+            const int k = gridPos[col]++ % e.grid;
+            if (k == 0)
+            {
+                gridTop[col] = y[col];
+                y[col] += kRowHeight;
+                RECT row{x, gridTop[col], x + w, gridTop[col] + kRowHeight};
+                if (row.bottom > kContentTop && row.top < kContentBottom)
+                    c.Fill(row, (parity[col]++ & 1) ? kRowB : kRowA);
+            }
+            const int top = gridTop[col] + 3, bottom = gridTop[col] + kRowHeight - 3;
+            if (bottom <= kContentTop || top >= kContentBottom)
+                continue;
+            const int inner = w - 20, cell = (inner - (e.grid - 1) * kButtonGap) / e.grid;
+            const int left = x + 12 + k * (cell + kButtonGap);
+            RECT b{left, top, left + cell, bottom};
+            const bool on = settings::ValueOf(e) != 0.0f;
+            DrawButton(c, b, e.label, row, on ? kOn : kButton, i, 1);
+            continue;
+        }
+        gridPos[col] = 0;
         RECT r{x, y[col], x + w, y[col] + kRowHeight};
         y[col] += kRowHeight;
         const COLORREF shade = (parity[col]++ & 1) ? kRowB : kRowA;

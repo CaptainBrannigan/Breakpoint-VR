@@ -18,6 +18,8 @@ namespace bpvr::vr {
 void Start();                  // once, from the DLL's init thread
 void SetWanted(bool wanted);   // any thread
 bool IsConnected();
+// Any thread: the part of the back buffer the flat screen shows, from its top-left corner (fractions; 1, 1 = all).
+void SetScreenRegion(float u, float v);
 
 // Newest head pose from WaitGetPoses, SteamVR tracking space (column-major 3x4).
 struct HeadSample
@@ -27,6 +29,8 @@ struct HeadSample
     uint64_t sequence = 0;
 };
 bool LatestHead(HeadSample* out);
+// Both controllers (left, right) from the same sample, device pose, SteamVR tracking space. True if either is valid.
+bool LatestHands(HeadSample out[2]);
 
 // Each eye's projection tangents (left/right/top/bottom, top < 0) and eye-to-head transform.
 struct EyeInfo

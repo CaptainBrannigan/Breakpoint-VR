@@ -19,8 +19,12 @@ inline float gActiveRenderScale = 1.5f;    // the scale in effect: kRenderScale 
 inline int kProjectionMode = 0;            // 0 centred + crop; 1 off-centre up/down only (both eyes share it, so the
                                            // right eye stays inside the left eye's occlusion buffer); 2 off-centre both
                                            // axes (live 2026-11-25, two-view: right eye's outer edge occlusion-culled)
+inline bool kSunTileFix = true;            // the sun-lighting tile classification's tile frustum offset corrected to the eye's
+                                           // off-centre frustum (suntiles.cpp; mode 2's shadow box / light leak). AER only.
+                                           // Live 2026-11-27: the game writes the centred offset; corrected, the leak went
 inline bool kSubmitWithPose = true;        // stamp each frame with the head pose it was rendered for
 inline int kRenderPoseLagFrames = 1;       // frames between the game's frame callback and the Present that shows it
+inline float kIpdOffsetMm = 0.0f;          // mm added to the headset's IPD (half outward on each eye; negative = closer)
 // Alternating eye (AER) and what it depends on.
 inline bool kAlternatingEye = false;       // alternating-eye rendering: one eye per frame (the other view skipped, view
                                            // +0x92), pairs sharing one head pose published together (stereo.cpp)
@@ -29,6 +33,13 @@ inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbac
                                            // the AER pop-in (live 2026-11-26, no fps cost seen; readback.cpp)
 inline bool kTaaPerEyeHistory = true;      // each eye its own TAA history, previous camera and ping-pong in the game's one
                                            // TAA object (taa.cpp); off: the eyes share it as the game does (ghosting)
+inline bool kAerHoldPairPosition = false;  // a pair's right-eye frame reuses the left frame's head anchor (stereo.cpp AER PAIR
+                                           // POSITION: moving shifted the eye baseline by speed x frame time); off until
+                                           // checked live
+inline int kAerBodyShift = 2;              // (2026-11-29) with the pair position held, the right eye's body moved back by one
+                                           // frame of movement so the head mesh stays at the held eye (stereo.cpp AER PAIR
+                                           // BODY SHIFT): 0 off; 1 / 2 = which frames carry it (1 live: the left -- felt like
+                                           // lag, the right eye unchanged)
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
 inline bool kAntiAliasing = true;          // off: the AA flag, Temporal Injection and the TAA jitter, all off
 inline bool kReflections = true;           // screen-space reflections (the menu's lowest quality still has them on)
@@ -42,6 +53,8 @@ inline float kGateOffSeconds = 1.5f;       // and inactive this long before it s
 inline int kLoadingAfterMs = 250;          // camera / frame stopped this long = loading (flat screen)
 inline float kMenuStereoDelay = 1.5f;     // s after a back menu closes before stereo returns (its effects fade out first)
 inline bool kFlatOnMenuPage = true;        // flat while any menu page is up (shop, bivouac, NPC dialog; game.h MENU PAGES)
+inline bool kFlatAtWindowSize = true;      // while flat, the main view renders only the top-left 1 / render scale of the
+                                           // output (the window's size) and the headset screen shows that (stereo.cpp)
 inline float kFrameCallbackFallbackSeconds = 3.0f; // (fixed, not a setting) frame callback never ran: drive the views from
                                                    // Present after this
 // Log.
@@ -52,8 +65,76 @@ inline bool kFirstPerson = true;           // eyes at the player's head (game ca
 inline int kHeadBone = -1;                 // -1: the auto head point (centroid of the head cluster, logged); else this bone
 inline float kEyeForward = 0.05f;          // m from the head point toward where the view faces (horizontal)
 inline float kEyeUp = 0.0f;                // m up from the head point
+inline float kNearClip = 0.0f;             // m, the eyes' near clip plane (0 = the game camera's): close enough to show
+                                           // the hat brim / glasses from inside the head (stereo.cpp NEAR CLIP)
 inline bool kPositionalHead = true;        // head movement moves the camera (relative to the recentre point)
+inline bool kHeadRotationFromAnimation = false; // the head bone's animated turn (vs its neutral, learned standing
+                                                // still) layered over the headset's rotation (game.cpp HEAD ROTATION)
+inline float kHeadRotationStrength = 1.0f; // how much of that turn: 0 none, 1 all of it
+// Head look (2026-11-27).
+// Neck (2026-11-28, user: "the head is inherently slightly tilted downwards"): the head mesh turned by this, degrees,
+// about the character's right (pitch, + up), up (yaw, + left) and forward (roll, + right ear down). Rotation only:
+// the eye offset does the position (game.cpp BODY OFFSETS).
+inline float kNeckPitchDeg = 0.0f, kNeckYawDeg = 0.0f, kNeckRollDeg = 0.0f;
+inline bool kHeadFollowsHeadset = false;   // the character's Head bone turned to where the headset looks (game.cpp
+                                           // HeadLock; also the test of writing the pose for the arm IK)
+inline float kHeadLookMaxDeg = 80.0f;      // cap on that turn away from the body's facing
+// Arm IK (2026-11-28): the hands to the controllers, two-bone IK in the pose right after the graph (game.cpp POSE EDITS).
+inline bool kArmIk = false;                // arms follow the controllers (the gun rides Prop_RightHand)
+inline int kIkHandBone[2] = {-1, -1};      // the IK's end bone per side (left, right): -1 = LeftHand / RightHand by name;
+                                           // the chain is it, its parent and its grandparent
+inline char gIkHandNote[2][72] = {"-1 = LeftHand", "-1 = RightHand"}; // live notes (game thread)
+inline bool kWeaponToController = false;   // the gun hangs from kGunAttachBone (game.cpp GUN ATTACHMENT: its attachment link
+                                           // re-pointed, the engine carries it); without the arm IK Prop_RightHand also goes
+                                           // to the weapon hand's controller (game.cpp WEAPON SOCKET)
+inline int kGunAttachBone = 400;           // the bone the gun is attached to (400 = Prop_RightHand)
+inline int kGunGameBone = 460;             // only while the game hangs it from this bone (460 = its in-hand weapon bone; slung
+                                           // 509, holstered elsewhere); -1 = whatever bone the game uses
+inline float kGunOffsetCm[3] = {0.0f, 0.0f, 0.0f}; // the gun from that bone, along the bone's own X / Y / Z, cm
+inline float kGunRotDeg[3] = {0.0f, 0.0f, 0.0f};   // and turned about its X / Y / Z, degrees
+inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
+// Hand offsets (2026-11-28, user: the hands sat at the controller's tip, not the palm): the wrist target moved from the
+// controller's tracking origin (SteamVR's raw device pose) in the controller's own frame, cm, per hand (left, right):
+// forward (along the controller), up, outward (away from the body: left -x, right +x). stereo.cpp ARM IK.
+inline float kHandForwardCm[2] = {0.0f, 0.0f};
+inline float kHandUpCm[2] = {0.0f, 0.0f};
+inline float kHandOutCm[2] = {0.0f, 0.0f};
+// Hand rotation (2026-11-28, user: "both hands are rotated 90 degrees to the left"): the calibrated hand turned about
+// the controller's own axes, degrees: pitch (right axis), yaw (up axis), roll (forward axis).
+inline float kHandPitchDeg[2] = {0.0f, 0.0f};
+inline float kHandYawDeg[2] = {0.0f, 0.0f};
+inline float kHandRollDeg[2] = {0.0f, 0.0f};
+// BODY OFFSETS (2026-11-28, user: "recreate the body offsets from both AVPVR and MOHWVR"; game.cpp BODY OFFSETS). In
+// the character's frame. MOHW: body right / up / forward from the view (the eyes stay where they are). AvP: torso
+// turn from the stomach, each shoulder outward / up / forward.
+inline float kBodyRight = 0.0f, kBodyUp = 0.0f, kBodyForward = 0.0f; // m
+inline float kTorsoTurnDeg = 0.0f;                                   // + turns the chest left
+inline float kShoulderOutCm[2] = {0.0f, 0.0f};                       // (left, right) away from the body
+inline float kShoulderUpCm[2] = {0.0f, 0.0f};
+inline float kShoulderForwardCm[2] = {0.0f, 0.0f};
 inline bool kLeftHanded = false;           // weapon hand: RT on this hand's trigger, LT on the other
+// Skeleton tools (2026-11-27, user: "I need to be able to test this manually"; game.cpp SKELETON TOOLS, skelview.cpp).
+inline int kPoseSource = -1;               // the pose the eyes follow: -1 the animation graph's ([owner+0x1F8]); 0.. the
+                                           // poses of the player's skeleton found on the owner / component / pool
+inline bool kSkeletonViewer = false;       // the live skeleton viewer on the left controller
+// BODY MESH HIDE (2026-11-29, the ADS diff: aiming sets bit 0x04 of [component+0x58] on every body mesh piece; game.cpp
+// MESH HIDE): the player's mesh components (vtable GRB.exe+45E2BD0) in their order on the entity, hidden all at once
+// or one by one (kMeshShown: lit = shown).
+constexpr int kMeshPieces = 32;
+inline bool kHideBodyAll = false;
+inline bool kMeshShown[kMeshPieces] = {true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true,
+                                       true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
+inline char gMeshNote[48] = "";            // live: how many pieces the player has
+inline bool kAnimationOff = false;         // (2026-11-28, user: "0 all bone animation so we can peel back the layers") every
+                                           // bone but the root = the skeleton's static reference pose [owner+0x1F0], at each
+                                           // edit point, under our edits (game.cpp ANIMATION OFF)
+// Parts that keep their animation while Animation off is on (game.cpp BODY PARTS): 0 root, hips and the other rigs,
+// 1 legs, 2 torso (spine, chest), 3 neck and head, 4 face, 5 left arm, 6 right arm, 7 gear and weapon bones, 8 / 9 the
+// left / right fingers (the hand bone's descendants but Prop_*Hand: the grip pose, the IK keeps the hand itself).
+constexpr int kBodyParts = 10;
+inline bool kAnimKeep[kBodyParts] = {};
+inline char gPoseSourceNote[72] = "-1 = graph output";  // live notes, written by the game thread
+inline char gHeadBoneNote[72] = "-1 = auto";
 
 // ---- RIGHT: weapons and in-game ----
 inline bool kThumbrestBumpers = true;      // thumbrest double tap = LB (left) / RB (right)
@@ -88,6 +169,8 @@ struct Entry
     int decimals;
     const char* unit;
     const char* note;  // shown dimmed after the value, or nullptr
+    int grid = 0;      // Toggle only, > 0: drawn as one cell of a grid this many cells wide, the label on the button (lit = on);
+                       // consecutive grid toggles fill the rows
 };
 int EntryCount();
 const Entry& EntryAt(int i);
@@ -102,5 +185,9 @@ const char* PatchGameIniNote(); // what PatchGameIni did, for the log (it can't 
 
 // Button actions, consumed by whoever handles them.
 bool ConsumeRecenterButton();
+bool ConsumeBoneListButton(); // "Write bone list" (game thread)
+bool BoneListPending();       // pressed, not yet written
+bool ConsumeCalibrateHandsButton(); // "Calibrate hands" (game thread)
+bool ConsumeMeshListButton();       // "Write mesh list" (game thread)
 
 } // namespace bpvr::settings

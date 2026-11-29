@@ -5,6 +5,7 @@
 
 #include "readback.h"
 #include "rendersize.h"
+#include "suntiles.h"
 
 #include "log.h"
 #include "settings.h"
@@ -247,6 +248,7 @@ std::atomic<bool> g_swapChainWindowed{true}; // exclusive fullscreen keeps the r
 void OnPresent(IDXGISwapChain* swapChain)
 {
     readback::OnPresent();
+    suntiles::OnPresent();
     stereo::OnPresent();
     LogXInputUse();
     vr::FrameStamp stamp; // flat unless stereo is running
@@ -489,6 +491,7 @@ bool InstallPresent()
     if (ctx && dev)
         readback::Install(ctx); // Map's code is d3d11's, shared with the game's device (the AER pop-in fix)
         rendersize::Install(dev, ctx); // OMSetRenderTargets: the scene's real render size, logged when it changes
+        suntiles::Install(dev, ctx);   // Unmap / UpdateSubresource: the sun tile classification constants (mode 2 fix)
     if (ctx)
         ctx->Release();
     if (sc)
