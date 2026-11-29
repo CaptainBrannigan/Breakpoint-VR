@@ -1922,7 +1922,7 @@ struct IkShared
     // WEAPON SOCKET: Prop_RightHand (the gun's attach bone) at the weapon hand's controller.
     int prop = -1;
     bool weaponOn = false;
-    IkHand weapon;                       // model-space target (rotValid after Calibrate hands)
+    IkHand weapon;                       // model-space target (the weapon hand's controller, HAND ROTATION)
     float cleanPropRot[4] = {0, 0, 0, 1};
     float origProp[8] = {};              // the prop's local before our first write (restored when the toggle goes off)
     bool haveOrigProp = false, propDirty = false;
@@ -1956,8 +1956,6 @@ struct IkShared
     unsigned long long bodyOffTick = 0;
     uintptr_t ownerHandle = 0;    // the handle object attachments to the owner point at (the gun link's +0x18)
     float frameRot[4] = {0, 0, 0, 1}; // the character's rotation (game thread)
-    double aerShift[3] = {};              // AER PAIR BODY SHIFT (SetAerBodyShift): world offset for the next pose
-    unsigned long long aerTick = 0;
     uint32_t gunGameHash = 0;     // the hash of the bone the game holds the gun on (for the mesh list's search)
     // GUN DRIVE (IkFrame): the game's gun bone, driven at point 6 from the attach bone * our offset, put back at the
     // frame callback.
@@ -1966,6 +1964,12 @@ struct IkShared
     int gunSavedBone = -1;               // >= 0: gunSaved holds that bone's own local, to put back
     float gunSaved[8] = {}, gunWritten[8] = {};
     long long gunDrives = 0;
+    // GUN GRIP (IkFrame): the gun's wb-HandRight in the gun's own frame (pos xyz, rot xyzw), this frame.
+    bool gunGripValid = false;
+    float gunGrip[7] = {0, 0, 0, 0, 0, 0, 1};
+    // HAND BASE (ComputeHandBase): per hand, the bone rotation that lines the hand up with the controller.
+    bool haveHandBase[2] = {};
+    float handBase[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
 };
 std::mutex g_ikMutex;
 IkShared g_ik;
@@ -2282,6 +2286,19 @@ void DumpEntityComponents(FILE* f, uintptr_t e, const double player[3])
                 vt >= Base() ? static_cast<unsigned long long>(vt - Base()) : 0ull, static_cast<unsigned long long>(q[1]),
                 static_cast<unsigned long long>(q[2]), static_cast<unsigned long long>(q[3]), static_cast<unsigned long long>(q[4]),
                 static_cast<unsigned long long>(q[5]), static_cast<unsigned long long>(q[6]), static_cast<unsigned long long>(q[7]));
+        if (vt == Base() + 0x45E2BD0 && q[7])
+        {
+            // A body mesh piece (MESH HIDE): its resource (+0x38) -- the address changes per launch; something in it
+            // should not (2026-11-29, user: the pieces' order changes per launch). Two launches compared find it.
+            uint64_t r[12] = {};
+            ReadBytes(static_cast<uintptr_t>(q[7]), r, sizeof(r));
+            fprintf(f, "         resource %016llX: %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX\n",
+                    static_cast<unsigned long long>(q[7]), static_cast<unsigned long long>(r[0]), static_cast<unsigned long long>(r[1]),
+                    static_cast<unsigned long long>(r[2]), static_cast<unsigned long long>(r[3]), static_cast<unsigned long long>(r[4]),
+                    static_cast<unsigned long long>(r[5]), static_cast<unsigned long long>(r[6]), static_cast<unsigned long long>(r[7]),
+                    static_cast<unsigned long long>(r[8]), static_cast<unsigned long long>(r[9]), static_cast<unsigned long long>(r[10]),
+                    static_cast<unsigned long long>(r[11]));
+        }
     }
 }
 
@@ -2508,6 +2525,55 @@ void QuatIntoMatrix(const float q[4], bool columns, float m[12])
 // GRB.exe+45E2BD0, 0x60 bytes each, back to back) each have a flags dword at +0x58 that went 0xE1 -> 0xE5 while aiming:
 // bit 0x04 hides the piece (the game's own ADS body hide). Set each frame for the pieces asked for; cleared again only
 // where we set it. Pieces are numbered in their order on the entity.
+// MESH IDS (2026-11-29). The pieces' ORDER on the entity can change between launches (user: Arms / Hands swapped,
+// once Mouth / Headwear / Hair / Facial hair shifted), but each piece's resource [component+0x38] starts with a record
+// {pointer, counts, a 64-bit id} whose id was the same for all 24 pieces in two launches (11:04 and 11:26 mesh lists).
+// So the grid's named slots find their piece by that id; a piece with an id not listed here (other gear) uses its
+// position as before.
+struct MeshSlotId
+{
+    uint64_t id;
+    int slot;
+};
+constexpr MeshSlotId kMeshSlotIds[] = {
+    {0x00000182EEE093B2ull, 0},  // Glasses
+    {0x0000018C69401C66ull, 1},  // Neckwear
+    {0x00000186A3416C7Full, 2},  // Head
+    {0x00000186A3417247ull, 3},  // Eyelashes
+    {0x00000186A341722Full, 4},  // 4
+    {0x00000186A341725Full, 5},  // Eye shader
+    {0x00000186A341A260ull, 6},  // Eyebrows
+    {0x00000165C84C88F5ull, 7},  // Eyes
+    {0x00000165C84C8910ull, 8},  // Mouth
+    {0x00000182EEE0582Aull, 9},  // Headwear
+    {0x000001C16F91BE83ull, 10}, // Hair
+    {0x00000198A869D8B4ull, 11}, // Facial hair
+    {0x00000193A62D44BDull, 12}, // Plate carrier
+    {0x00000193A62D46BEull, 13}, // Pouches
+    {0x0000014F43A5343Aull, 14}, // Shirt
+    {0x00000165C84ED8A6ull, 15}, // Arms (was at position 16 in both launches)
+    {0x00000131AC088EB8ull, 16}, // Hands (was at position 15)
+    {0x0000015F7140081Full, 17}, // Belt
+    {0x0000019691B153CAull, 18}, // Backpack
+    {0x0000014F43AAC9FAull, 19}, // Pants
+    {0x00000182EEE00E28ull, 20}, // Pistol holster, the leg part
+    {0x00000182EEE00933ull, 21}, // Pistol holster, the pistol part
+    {0x0000014F43A486A5ull, 22}, // 22
+    {0x0000018C6940055Full, 23}, // 23
+};
+
+// The grid slot of a mesh component: by its resource id, else its position.
+int MeshSlot(uintptr_t comp, int position)
+{
+    uintptr_t res = 0;
+    uint64_t id = 0;
+    if (Read(comp + 0x38, &res) && res && Read(res + 0x10, &id))
+        for (const MeshSlotId& m : kMeshSlotIds)
+            if (m.id == id)
+                return m.slot;
+    return position;
+}
+
 void MeshHideFrame(uintptr_t entity)
 {
     using namespace settings;
@@ -2532,7 +2598,8 @@ void MeshHideFrame(uintptr_t entity)
         uint32_t flags = 0;
         if (Read(c + 0x58, &flags))
         {
-            const bool want = kHideBodyAll || !kMeshShown[piece];
+            const int slot = MeshSlot(c, piece); // MESH IDS
+            const bool want = kHideBodyAll || (slot >= 0 && slot < kMeshPieces && !kMeshShown[slot]);
             if (want)
             {
                 if (!(flags & 4u))
@@ -2568,6 +2635,480 @@ void QEuler(float pitchDeg, float yawDeg, float rollDeg, float out[4])
 }
 
 void NeckOffset(float out[4]) { QEuler(settings::kNeckPitchDeg, settings::kNeckYawDeg, settings::kNeckRollDeg, out); }
+
+// Rigid transforms (position + rotation), for the gun's grip.
+struct Xf
+{
+    float p[3] = {0, 0, 0};
+    float q[4] = {0, 0, 0, 1};
+};
+Xf XfOf(const float* pos, const float* rot)
+{
+    Xf x;
+    memcpy(x.p, pos, sizeof(x.p));
+    memcpy(x.q, rot, sizeof(x.q));
+    return x;
+}
+Xf XfMul(const Xf& a, const Xf& b) // a then b in a's frame
+{
+    Xf r;
+    float t[3];
+    QuatRotate(a.q, b.p, t);
+    for (int k = 0; k < 3; ++k)
+        r.p[k] = a.p[k] + t[k];
+    QuatMul(a.q, b.q, r.q);
+    NormalizeQuat(r.q);
+    return r;
+}
+Xf XfInv(const Xf& a)
+{
+    Xf r;
+    QConj(a.q, r.q);
+    float t[3];
+    QuatRotate(r.q, a.p, t);
+    for (int k = 0; k < 3; ++k)
+        r.p[k] = -t[k];
+    return r;
+}
+
+// GUN GRIP (2026-11-29). The gun's own skeleton (GUN BONES) names its hand points (CRC32 against the game's strings,
+// bpvr_gun_bones.txt of a rifle): 0 wb-gunroot (the back: where the gun hangs from the game's bone), 7 wb-HandRight
+// (the grip, 18 cm forward / 12 cm under the bore), 8 wb-HandRight_SYM, 18 wb-Foregrip, 19 wb-HandLeft (the secondary
+// grip), 20 wb-HandLeft_SYM, 28 wb-Muzzle, 14 wb-Scope, 11 wb-Magazine, 15 wb-Stock, 13 wb-Receiver, 27 wb-Barrel,
+// 3 wb-ChargingHandle. The grip's transform in the gun's frame (its pose walked, the root at the gun entity), this
+// frame; found by hash, so every weapon that has it works the same way.
+constexpr uint32_t kHashHandRight = 0x1BD2DF4E, kHashHandLeft = 0x68D6F1C1;
+bool GunBoneInGunFrame(uintptr_t gunEnt, uint32_t hash, Xf* out, int* index)
+{
+    static uintptr_t cachedGun = 0, cachedOwner = 0;
+    static std::vector<uint16_t> parents;
+    static std::vector<uint32_t> hashes;
+    if (gunEnt != cachedGun)
+    {
+        cachedGun = gunEnt;
+        cachedOwner = 0;
+        parents.clear();
+        hashes.clear();
+        uintptr_t comps = 0;
+        unsigned short count = 0;
+        if (gunEnt && Read(gunEnt + 0x90, &comps) && comps && Read(gunEnt + 0x9A, &count))
+            for (unsigned i = 0; i < count && i < 128 && !cachedOwner; ++i)
+            {
+                uintptr_t c = 0, vt = 0;
+                if (Read(comps + 8 * static_cast<uintptr_t>(i), &c) && c && Read(c, &vt) && vt == Base() + 0x4645E28)
+                    cachedOwner = c;
+            }
+        uintptr_t pose = 0, skel = 0, recs = 0;
+        unsigned short n = 0;
+        if (cachedOwner && Read(cachedOwner + 0x1F8, &pose) && pose && Read(pose + 0x240, &skel) && skel && Read(skel + 0x62, &n) && n && n <= 1000 &&
+            Read(skel + 0x70, &recs) && recs)
+        {
+            std::vector<uint16_t> rec(static_cast<size_t>(n) * 8);
+            if (ReadBytes(recs, rec.data(), rec.size() * sizeof(uint16_t)))
+            {
+                parents.resize(n);
+                hashes.resize(n);
+                for (int b = 0; b < n; ++b)
+                {
+                    parents[b] = rec[8 * static_cast<size_t>(b)];
+                    hashes[b] = rec[8 * static_cast<size_t>(b) + 6] | (static_cast<uint32_t>(rec[8 * static_cast<size_t>(b) + 7]) << 16);
+                }
+            }
+        }
+        int right = -1, left = -1;
+        for (size_t b = 0; b < hashes.size(); ++b)
+        {
+            if (hashes[b] == kHashHandRight)
+                right = static_cast<int>(b);
+            if (hashes[b] == kHashHandLeft)
+                left = static_cast<int>(b);
+        }
+        BPVR_LOG("gun grip: gun %p, %zu bones: wb-HandRight %d, wb-HandLeft %d", reinterpret_cast<void*>(gunEnt), hashes.size(), right, left);
+    }
+    int b = -1;
+    for (size_t i = 0; i < hashes.size(); ++i)
+        if (hashes[i] == hash)
+            b = static_cast<int>(i);
+    if (index)
+        *index = b;
+    uintptr_t pose = 0, bones = 0;
+    if (b < 0 || !cachedOwner || !Read(cachedOwner + 0x1F8, &pose) || !pose || !Read(pose + kPoseBones, &bones) || !bones)
+        return false;
+    // Compose the chain root -> b (parent-relative locals).
+    int chain[64], depth = 0;
+    for (int c = b; c >= 0 && c < static_cast<int>(parents.size()) && depth < 64; c = parents[c] == 0xFFFF ? -1 : parents[c])
+        chain[depth++] = c;
+    Xf x;
+    for (int i = depth - 1; i >= 0; --i)
+    {
+        float l[8];
+        if (!ReadBytes(bones + 0x20 * static_cast<uintptr_t>(chain[i]), l, sizeof(l)))
+            return false;
+        x = XfMul(x, XfOf(l, l + 4));
+    }
+    *out = x;
+    return true;
+}
+
+// ==== VR AIM (2026-11-29) ====
+// The player's shots: the shot processor GRB.exe+215B7F0 (weapon trigger tick -> per shot) calls the weapon item's
+// current provider -- the handle at item+0x238: delegate = [[item+0x238]] -- through the invoker at delegate+0x20
+// as method(object, &shotInfo, item). For the player the delegate sits in the player handler (vtable GRB.exe+4A2D570,
+// ctor GRB.exe+34F52E0): handler+0x40 {object = the handler, method +0x48 = GRB.exe+35472C0, the player shot
+// provider}, handed to the weapon by GRB.exe+3529B20 (analysis/shot_delegate.txt). The provider fills shot info
+// +0x00 the origin (float4, world; the muzzle) and +0x10 the direction (normalized float4, toward the crosshair's
+// hit). So the delegate's method pointer (delegate+0x08: a data pointer in a heap object, no code patched) is
+// swapped for a wrapper that calls the original and then, with "Shots follow the gun", writes the gun's wb-Muzzle and
+// its barrel axis (the gun's +Y) as the engine placed the gun at the last frame callback.
+using ShotFn = void (*)(void* object, float* shot, void* item, void* extra);
+struct ShotHook
+{
+    uintptr_t object = 0;
+    ShotFn orig = nullptr;
+};
+ShotHook g_shotHooks[4];
+std::mutex g_aimMutex;
+struct GunAim
+{
+    bool valid = false;
+    float origin[3] = {}, dir[3] = {};
+    unsigned long long tick = 0;
+};
+GunAim g_gunAim;
+std::atomic<long long> g_shotsSeen{0}, g_shotsAimed{0};
+std::atomic<float> g_lastShotTurnDeg{0.0f};
+
+void ShotWrapper(void* object, float* shot, void* item, void* extra)
+{
+    ShotFn orig = nullptr;
+    for (const ShotHook& h : g_shotHooks)
+        if (h.object == reinterpret_cast<uintptr_t>(object))
+            orig = h.orig;
+    if (!orig)
+        return; // can't happen: only objects we hooked point here
+    orig(object, shot, item, extra);
+    ++g_shotsSeen;
+    if (!settings::kAimFromGun || !shot)
+        return;
+    GunAim a;
+    {
+        std::lock_guard<std::mutex> lock(g_aimMutex);
+        a = g_gunAim;
+    }
+    if (!a.valid || GetTickCount64() - a.tick > 250)
+        return;
+    // How far the game's own direction was from ours (the log).
+    const float dot = shot[4] * a.dir[0] + shot[5] * a.dir[1] + shot[6] * a.dir[2];
+    g_lastShotTurnDeg.store(std::acos(std::fmax(-1.0f, std::fmin(1.0f, dot))) * 57.29578f);
+    shot[0] = a.origin[0];
+    shot[1] = a.origin[1];
+    shot[2] = a.origin[2];
+    shot[4] = a.dir[0];
+    shot[5] = a.dir[1];
+    shot[6] = a.dir[2];
+    shot[7] = 0.0f;
+    ++g_shotsAimed;
+}
+
+// Each frame (game thread): the current weapon's provider delegate wrapped (once per delegate object).
+void InstallShotHook(uintptr_t item)
+{
+    static int logged = 0;
+    uintptr_t handle = 0, delegate = 0, object = 0, method = 0;
+    int count = 0;
+    if (!item || !Read(item + 0x238, &handle) || !handle || !Read(handle, &delegate) || !delegate || !Read(handle + 8, &count) || count < 1 ||
+        !Read(delegate, &object) || !object || !Read(delegate + 8, &method) || !method)
+        return;
+    if (method == reinterpret_cast<uintptr_t>(&ShotWrapper))
+        return;
+    static const uintptr_t imageEnd =
+        Base() + reinterpret_cast<const IMAGE_NT_HEADERS*>(Base() + reinterpret_cast<const IMAGE_DOS_HEADER*>(Base())->e_lfanew)->OptionalHeader.SizeOfImage;
+    if (method < Base() || method >= imageEnd)
+        return;
+    ShotHook* slot = nullptr;
+    for (ShotHook& h : g_shotHooks)
+        if (h.object == object || !h.object)
+        {
+            slot = &h;
+            break;
+        }
+    if (!slot)
+        slot = &g_shotHooks[0];
+    slot->orig = reinterpret_cast<ShotFn>(method);
+    slot->object = object;
+    const uintptr_t mine = reinterpret_cast<uintptr_t>(&ShotWrapper);
+    if (WriteBytes(delegate + 8, &mine, sizeof(mine)) && logged++ < 8)
+    {
+        uintptr_t vt = 0;
+        Read(object, &vt);
+        BPVR_LOG("vr aim: weapon item %p's shot provider (delegate %p, object %p vtable GRB.exe+%llX, method GRB.exe+%llX%s) wrapped",
+                 reinterpret_cast<void*>(item), reinterpret_cast<void*>(delegate), reinterpret_cast<void*>(object),
+                 vt >= Base() ? static_cast<unsigned long long>(vt - Base()) : 0ull, static_cast<unsigned long long>(method - Base()),
+                 method == Base() + 0x35472C0 ? " = the player shot provider" : "");
+    }
+}
+
+// AIM TARGET (2026-11-29). Live 10:56: the wrapper rewrote every shot (our barrel 10-40 deg from the game's
+// direction, the gun matrix and its bone agreeing to 0 deg) and the bullets still went to the reticle: the bullet path
+// reads the crosshair's target again after the provider. User: "we can keep where the shots come from, we just need
+// to calculate the end point". The end point is the aim interface's slot +0x3a8 (GRB.exe+36EC0E0: the aim-target
+// module's crosshair hit, +0x30), float* fn(interface, float out[4]). The player's aim interface (the handler's aim
+// component, handle at handler+0x18; interface at component +0x20, vtable GRB.exe+4A52AC8) gets its own copy of its
+// vtable (304 slots + the RTTI slot; a data pointer swap) with +0x3a8 -> ours: the game's point, then moved onto the
+// gun's barrel at the same distance from the muzzle (5 m .. 2 km), so range-dependent aiming keeps its distance.
+uintptr_t ResolveHandle(uintptr_t at); // THE GUN, below
+using AimPointFn = float* (*)(void* iface, float* out, void* a, void* b);
+constexpr int kAimSlots = 304;
+uintptr_t g_aimVtCopy[kAimSlots + 1] = {};
+uintptr_t g_aimVtOrig = 0;
+std::atomic<uintptr_t> g_aimIface{0};
+AimPointFn g_origAimPoint = nullptr;
+std::atomic<long long> g_aimPointCalls{0};
+
+// AIM RAY (2026-11-29). Live 11:17 (11:06 build): the provider's direction now matched ours (0.0 deg; the target
+// point asked for twice per shot) and the bullets STILL landed on a reticle -- "it seems random which eye's reticle".
+// The per-bullet code GRB.exe+3630EA0 (firing +0x3d8, analysis/per_bullet.txt) reads the target +0x3a8, the AIM
+// DIRECTION +0x40 (out float4) and the AIM RAY ORIGIN +0x18 (returns a pointer to doubles, the interface's +0x330),
+// casts a ray from that origin along that direction and turns the bullet from the muzzle toward the ray's hit -- the
+// muzzle-to-crosshair convergence. That ray is the camera's, which our stereo moves to each eye in turn: hence the
+// reticle of whichever eye. So +0x18 returns our muzzle and +0x40 our barrel, too.
+using AimOriginFn = double* (*)(void* iface, void* a, void* b, void* c);
+using AimDirFn = float* (*)(void* iface, float* out, void* a, void* b);
+AimOriginFn g_origAimOrigin = nullptr;
+AimDirFn g_origAimDir = nullptr;
+std::atomic<long long> g_aimRayCalls{0};
+
+bool FreshGunAim(void* iface, GunAim* aim)
+{
+    if (!settings::kAimFromGun || reinterpret_cast<uintptr_t>(iface) != g_aimIface.load(std::memory_order_relaxed))
+        return false;
+    {
+        std::lock_guard<std::mutex> lock(g_aimMutex);
+        *aim = g_gunAim;
+    }
+    return aim->valid && GetTickCount64() - aim->tick <= 250;
+}
+
+double* AimOriginHook(void* iface, void* a, void* b, void* c)
+{
+    double* r = g_origAimOrigin(iface, a, b, c);
+    GunAim aim;
+    if (!r || !FreshGunAim(iface, &aim))
+        return r;
+    thread_local double buf[4];
+    buf[0] = aim.origin[0];
+    buf[1] = aim.origin[1];
+    buf[2] = aim.origin[2];
+    buf[3] = r[3];
+    ++g_aimRayCalls;
+    return buf;
+}
+
+float* AimDirHook(void* iface, float* out, void* a, void* b)
+{
+    float* r = g_origAimDir(iface, out, a, b);
+    GunAim aim;
+    if (!out || !FreshGunAim(iface, &aim))
+        return r;
+    out[0] = aim.dir[0];
+    out[1] = aim.dir[1];
+    out[2] = aim.dir[2];
+    out[3] = 0.0f;
+    return r;
+}
+
+float* AimPointHook(void* iface, float* out, void* a, void* b)
+{
+    float* r = g_origAimPoint(iface, out, a, b);
+    if (!settings::kAimFromGun || reinterpret_cast<uintptr_t>(iface) != g_aimIface.load(std::memory_order_relaxed) || !r)
+        return r;
+    GunAim aim;
+    {
+        std::lock_guard<std::mutex> lock(g_aimMutex);
+        aim = g_gunAim;
+    }
+    if (!aim.valid || GetTickCount64() - aim.tick > 250)
+        return r;
+    float d[3] = {r[0] - aim.origin[0], r[1] - aim.origin[1], r[2] - aim.origin[2]};
+    float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    dist = std::fmin(2000.0f, std::fmax(5.0f, dist));
+    for (int k = 0; k < 3; ++k)
+        r[k] = aim.origin[k] + aim.dir[k] * dist;
+    ++g_aimPointCalls;
+    return r;
+}
+
+void InstallAimTargetHook(uintptr_t item)
+{
+    uintptr_t handle = 0, delegate = 0, handler = 0, vt = 0;
+    if (!item || !Read(item + 0x238, &handle) || !handle || !Read(handle, &delegate) || !delegate || !Read(delegate, &handler) || !handler ||
+        !Read(handler, &vt) || vt != Base() + 0x4A2D570)
+        return; // only the player handler's aim
+    const uintptr_t comp = ResolveHandle(handler + 0x18);
+    if (!comp)
+        return;
+    const uintptr_t iface = comp + 0x20;
+    uintptr_t ivt = 0;
+    if (!Read(iface, &ivt) || !ivt)
+        return;
+    const uintptr_t mine = reinterpret_cast<uintptr_t>(&g_aimVtCopy[1]);
+    if (ivt == mine)
+    {
+        g_aimIface.store(iface);
+        return;
+    }
+    if (ivt != Base() + 0x4A52AC8 && ivt != Base() + 0x4A4EEF0)
+    {
+        static int warned = 0;
+        if (warned++ < 3)
+            BPVR_LOG("vr aim: the aim interface's vtable is GRB.exe+%llX, not the known ones: not hooking it",
+                     ivt >= Base() ? static_cast<unsigned long long>(ivt - Base()) : 0ull);
+        return;
+    }
+    if (g_aimVtOrig && g_aimVtOrig != ivt)
+        return; // a copy of another class is in use
+    if (!g_aimVtOrig)
+    {
+        uintptr_t copy[kAimSlots + 1];
+        if (!ReadBytes(ivt - 8, copy, sizeof(copy)))
+            return;
+        g_origAimPoint = reinterpret_cast<AimPointFn>(copy[1 + 0x3a8 / 8]);
+        g_origAimOrigin = reinterpret_cast<AimOriginFn>(copy[1 + 0x18 / 8]); // AIM RAY
+        g_origAimDir = reinterpret_cast<AimDirFn>(copy[1 + 0x40 / 8]);
+        copy[1 + 0x18 / 8] = reinterpret_cast<uintptr_t>(&AimOriginHook);
+        copy[1 + 0x40 / 8] = reinterpret_cast<uintptr_t>(&AimDirHook);
+        copy[1 + 0x3a8 / 8] = reinterpret_cast<uintptr_t>(&AimPointHook);
+        memcpy(g_aimVtCopy, copy, sizeof(copy));
+        g_aimVtOrig = ivt;
+    }
+    g_aimIface.store(iface);
+    if (WriteBytes(iface, &mine, sizeof(mine)))
+        BPVR_LOG("vr aim: aim interface %p (vtable GRB.exe+%llX) -- its target point +0x3a8 (GRB.exe+%llX), aim ray origin +0x18 and aim direction +0x40 now follow the gun's barrel",
+                 reinterpret_cast<void*>(iface), static_cast<unsigned long long>(ivt - Base()),
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_origAimPoint) - Base()));
+}
+
+// Each frame after the engine has placed the gun (the frame callback): the muzzle and the barrel axis in the world,
+// from the gun's frame = the bone it hangs from (live: the gun's node sits exactly on it, identity local), in our pose
+// at the callback. (10:17 build: read from the gun entity's 3x4 in the player's row / column layout, the barrel came
+// out ~90 deg from where it pointed -- the gun's matrix isn't laid out like the player's; the bone needs no guess.)
+// gunPos / gunRot: that bone in the world. The muzzle: wb-Muzzle in the gun's frame (else the gun's origin).
+constexpr uint32_t kHashMuzzle = 0x65EF2F27;
+float g_aimMatrixDeg = -1.0f; // the barrel from the entity's matrix vs from the bone (diagnostic)
+void UpdateGunAim(uintptr_t gunEnt, const double gunPos[3], const float gunRot[4])
+{
+    GunAim a;
+    Xf muzzle;
+    const bool haveMuzzle = GunBoneInGunFrame(gunEnt, kHashMuzzle, &muzzle, nullptr);
+    float w[3] = {};
+    const float fwd[3] = {0.0f, 1.0f, 0.0f};
+    if (haveMuzzle)
+        QuatRotate(gunRot, muzzle.p, w);
+    for (int k = 0; k < 3; ++k)
+        a.origin[k] = static_cast<float>(gunPos[k] + w[k]);
+    QuatRotate(gunRot, fwd, a.dir);
+    const float l = std::sqrt(a.dir[0] * a.dir[0] + a.dir[1] * a.dir[1] + a.dir[2] * a.dir[2]);
+    if (l > 0.5f)
+    {
+        for (float& v : a.dir)
+            v /= l;
+        a.valid = true;
+        a.tick = GetTickCount64();
+    }
+    // The entity matrix's +Y, both layouts, against the bone's (which layout the gun's 3x4 uses).
+    float gm[12], gq[4], d[3];
+    if (gunEnt && ReadBytes(gunEnt + 0x40, gm, sizeof(gm)) && MatrixQuat(gm, g_frameColumns, gq))
+    {
+        QuatRotate(gq, fwd, d);
+        g_aimMatrixDeg = std::acos(std::fmax(-1.0f, std::fmin(1.0f, d[0] * a.dir[0] + d[1] * a.dir[1] + d[2] * a.dir[2]))) * 57.29578f;
+    }
+    std::lock_guard<std::mutex> lock(g_aimMutex);
+    g_gunAim = a;
+}
+
+// HAND BASE (2026-11-29, user: "is there a different calculation space for the rotation offset? Right now I have to
+// try and manipulate all 3 axis"). The hand bone's own axes are arbitrary, so the hand rotation settings start from a
+// base that lines the hand up with the controller: the fingers (wrist -> middle knuckle) along the controller's
+// forward, the back of the hand outward (right hand +X, left -X; palm in, as on a grip). From the reference pose
+// [owner+0x1F0]: the finger direction and the back-of-hand normal (fingers x pinky->index knuckles) in the hand bone's
+// own frame. Then hand = controller * pitch/yaw/roll (about the controller's axes) * base.
+void ComputeHandBase(IkShared& s, int n)
+{
+    uintptr_t rp = 0;
+    PoseHeader rh;
+    std::vector<float> ref, model;
+    s.haveHandBase[0] = s.haveHandBase[1] = false;
+    if (!Read(s.owner + 0x1F0, &rp) || !rp || !ReadExactPose(rp, &rh) || rh.count != n || static_cast<int>(s.parents.size()) != n)
+        return;
+    ref.resize(static_cast<size_t>(n) * 8);
+    if (!ReadBytes(rh.bones, ref.data(), ref.size() * sizeof(float)))
+        return;
+    WalkParents(s.parents, ref, &model);
+    const char* side[2] = {"Left", "Right"};
+    for (int k = 0; k < 2; ++k)
+    {
+        char nm[48];
+        snprintf(nm, sizeof(nm), "%sHand", side[k]);
+        const int hand = BoneByName(nm, n);
+        snprintf(nm, sizeof(nm), "%sHandMiddle1", side[k]);
+        const int middle = BoneByName(nm, n);
+        snprintf(nm, sizeof(nm), "%sHandIndex1", side[k]);
+        const int index = BoneByName(nm, n);
+        snprintf(nm, sizeof(nm), "%sHandPinky1", side[k]);
+        const int pinky = BoneByName(nm, n);
+        if (hand < 0 || middle < 0 || index < 0 || pinky < 0)
+        {
+            BPVR_LOG("hand base: %s hand bones not all found (hand %d, middle %d, index %d, pinky %d): the raw controller mapping", side[k], hand,
+                     middle, index, pinky);
+            continue;
+        }
+        auto P = [&](int b) { return &model[8 * static_cast<size_t>(b)]; };
+        float d[3], a[3], u[3];
+        for (int j = 0; j < 3; ++j)
+        {
+            d[j] = P(middle)[j] - P(hand)[j];
+            a[j] = P(index)[j] - P(pinky)[j]; // toward the thumb side
+        }
+        // Back of the hand: right d x a, left a x d (palm down: right thumb -X, left thumb +X).
+        const float* x = k ? d : a;
+        const float* y = k ? a : d;
+        u[0] = x[1] * y[2] - x[2] * y[1];
+        u[1] = x[2] * y[0] - x[0] * y[2];
+        u[2] = x[0] * y[1] - x[1] * y[0];
+        // In the hand bone's frame.
+        float hi[4], fl[3], ul[3];
+        QConj(P(hand) + 4, hi);
+        QuatRotate(hi, d, fl);
+        QuatRotate(hi, u, ul);
+        // Target: fingers -> +Y (forward), back of the hand -> +X (right) / -X (left). base maps the bone frame's
+        // (fl, ul) onto those: base = targetFrame * conj(sourceFrame), frames from (forward, side) pairs.
+        auto frame = [](const float f[3], const float sideAxis[3], float out[4]) {
+            // Columns: X = side, Y = forward (orthogonalised), Z = X x Y.
+            float y0[3] = {f[0], f[1], f[2]}, x0[3] = {sideAxis[0], sideAxis[1], sideAxis[2]};
+            float l = std::sqrt(y0[0] * y0[0] + y0[1] * y0[1] + y0[2] * y0[2]);
+            for (float& v : y0)
+                v /= l;
+            const float dp = x0[0] * y0[0] + x0[1] * y0[1] + x0[2] * y0[2];
+            for (int j = 0; j < 3; ++j)
+                x0[j] -= dp * y0[j];
+            l = std::sqrt(x0[0] * x0[0] + x0[1] * x0[1] + x0[2] * x0[2]);
+            for (float& v : x0)
+                v /= l;
+            const float z0[3] = {x0[1] * y0[2] - x0[2] * y0[1], x0[2] * y0[0] - x0[0] * y0[2], x0[0] * y0[1] - x0[1] * y0[0]};
+            const float m[12] = {x0[0], y0[0], z0[0], 0, x0[1], y0[1], z0[1], 0, x0[2], y0[2], z0[2], 0}; // rows
+            MatrixQuat(m, true, out); // m[4i + j] = a[i][j]: the rows above
+        };
+        const float outward[3] = {k ? 1.0f : -1.0f, 0.0f, 0.0f}, fwd[3] = {0.0f, 1.0f, 0.0f};
+        float src[4], dst[4], srcInv[4];
+        frame(fl, ul, src);
+        frame(fwd, outward, dst);
+        QConj(src, srcInv);
+        QuatMul(dst, srcInv, s.handBase[k]);
+        NormalizeQuat(s.handBase[k]);
+        s.haveHandBase[k] = true;
+        BPVR_LOG("hand base: %s hand (bone %d): fingers along the controller, back of the hand outward", side[k], hand);
+    }
+}
 
 // Any body offset set (they need the pose hook).
 bool BodyEditsOn()
@@ -2635,6 +3176,70 @@ bool FindGun(uintptr_t entity, GunPath* g)
     else
         g->node = g->ent;
     return g->node >= 0x10000;
+}
+
+// GUN BONES (2026-11-29, user: the attach point is at the back of every weapon -- "look into the weapon bones and see
+// if there is a better transform that states grip for the hands"). The gun entity has its own animated owner (a
+// component with the body owner's vtable GRB.exe+4645E28): its pose [owner+0x1F8], skeleton [pose+0x240] (records at
+// +0x70: word 0 parent, words 6-7 the name hash = CRC32 of the bone's name). Appended to bpvr_gun_bones.txt each
+// time the current weapon changes: every bone's parent, hash, local position and position in the gun's own frame
+// (the gun root = the gun entity), for the names to be matched against the game's strings.
+void DumpGunSkeleton(uintptr_t gunEnt, uintptr_t item)
+{
+    uintptr_t comps = 0, owner = 0;
+    unsigned short count = 0;
+    if (!gunEnt || !Read(gunEnt + 0x90, &comps) || !comps || !Read(gunEnt + 0x9A, &count))
+        return;
+    const uintptr_t ownerVt = Base() + 0x4645E28;
+    for (unsigned i = 0; i < count && i < 128 && !owner; ++i)
+    {
+        uintptr_t c = 0, vt = 0;
+        if (Read(comps + 8 * static_cast<uintptr_t>(i), &c) && c && Read(c, &vt) && vt == ownerVt)
+            owner = c;
+    }
+    uintptr_t pose = 0, bones = 0, skel = 0, recs = 0;
+    unsigned short n = 0;
+    unsigned flags = 0;
+    const std::string path = ModuleFolder() + "bpvr_gun_bones.txt";
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "a") || !f)
+        return;
+    fprintf(f, "\n=== gun entity %p, item %p, its animated owner %p\n", reinterpret_cast<void*>(gunEnt), reinterpret_cast<void*>(item),
+            reinterpret_cast<void*>(owner));
+    if (!owner || !Read(owner + 0x1F8, &pose) || !pose || !Read(pose + kPoseBones, &bones) || !Read(pose + kPoseFlags, &flags) ||
+        !Read(pose + 0x240, &skel) || !skel || !Read(skel + 0x62, &n) || !n || n > 1000 || !Read(skel + 0x70, &recs) || !recs)
+    {
+        fprintf(f, "no pose / skeleton (pose %p, skeleton %p, %u bones)\n", reinterpret_cast<void*>(pose), reinterpret_cast<void*>(skel), n);
+        fclose(f);
+        BPVR_LOG("gun bones: the gun's skeleton not readable (owner %p)", reinterpret_cast<void*>(owner));
+        return;
+    }
+    std::vector<uint16_t> rec(static_cast<size_t>(n) * 8), parents(n);
+    std::vector<float> raw(static_cast<size_t>(n) * 8), model;
+    if (!ReadBytes(recs, rec.data(), rec.size() * sizeof(uint16_t)) || !ReadBytes(bones, raw.data(), raw.size() * sizeof(float)))
+    {
+        fclose(f);
+        return;
+    }
+    for (int b = 0; b < n; ++b)
+        parents[b] = rec[8 * static_cast<size_t>(b)];
+    const bool parentRelative = (flags & (1u << 26)) != 0;
+    if (parentRelative)
+        WalkParents(parents, raw, &model);
+    else
+        model = raw;
+    fprintf(f, "%u bones, flags %08X (%s); columns: index parent hash | local x y z | in the gun's frame x y z | rotation x y z w\n", n, flags,
+            parentRelative ? "parent-relative, walked" : "as stored");
+    for (int b = 0; b < n; ++b)
+    {
+        const uint32_t hash = rec[8 * static_cast<size_t>(b) + 6] | (static_cast<uint32_t>(rec[8 * static_cast<size_t>(b) + 7]) << 16);
+        const float* l = &raw[8 * static_cast<size_t>(b)];
+        const float* m = &model[8 * static_cast<size_t>(b)];
+        fprintf(f, "%3d %5d %08X | %7.3f %7.3f %7.3f | %7.3f %7.3f %7.3f | %6.3f %6.3f %6.3f %6.3f\n", b, parents[b] == 0xFFFF ? -1 : parents[b], hash,
+                l[0], l[1], l[2], m[0], m[1], m[2], m[4], m[5], m[6], m[7]);
+    }
+    fclose(f);
+    BPVR_LOG("gun bones: %u bones of gun %p appended to %s", n, reinterpret_cast<void*>(gunEnt), path.c_str());
 }
 
 void ApplyPoseEdits(int point)
@@ -2715,7 +3320,6 @@ void ApplyPoseEdits(int point)
         s.cleanTick = GetTickCount64();
     }
     bool edited = false;
-    float aerShiftModel[3] = {}; // AER PAIR BODY SHIFT for this pose, the character's frame (set in BODY OFFSETS)
     // BODY OFFSETS (settings: Body right / up / forward, Torso turn, shoulders, Neck pitch / yaw / roll). Character
     // frame: +X right, +Y forward, +Z up (the model's; live 16:43: model forward = +Y). Relative edits, so each one
     // starts from the bone's local before ours (IkShared::RelEdit); switched off, the bone gets that local back.
@@ -2749,26 +3353,14 @@ void ApplyPoseEdits(int point)
         };
         const float body[3] = {settings::kBodyRight, settings::kBodyForward, settings::kBodyUp};
         const bool bodyOn = body[0] != 0.0f || body[1] != 0.0f || body[2] != 0.0f;
-        // AER PAIR BODY SHIFT (SetAerBodyShift): this pose's shift in the character's frame, for the root and (below)
-        // the hand targets; taken off the head point with the body offset.
-        float aerShift[3] = {};
-        if (s.aerTick && GetTickCount64() - s.aerTick < 250)
-        {
-            const float w[3] = {static_cast<float>(s.aerShift[0]), static_cast<float>(s.aerShift[1]), static_cast<float>(s.aerShift[2])};
-            float bi[4];
-            QConj(s.frameRot, bi);
-            QuatRotate(bi, w, aerShift);
-        }
-        memcpy(aerShiftModel, aerShift, sizeof(aerShift));
-        const bool aerOn = aerShift[0] != 0.0f || aerShift[1] != 0.0f || aerShift[2] != 0.0f;
         // Root (no parent: its local is in the character's frame). The head point gets it taken off (ExactHeadPoint),
         // so the view stays and the body moves under it (MOHW).
-        bool moved = applyRel(s.relRoot, 0, bodyOn || aerOn, [&](const float* base, float* out) {
+        bool moved = applyRel(s.relRoot, 0, bodyOn, [&](const float* base, float* out) {
             for (int k = 0; k < 3; ++k)
-                out[k] = base[k] + body[k] + aerShift[k];
+                out[k] = base[k] + body[k];
         });
         for (int k = 0; k < 3; ++k)
-            s.bodyOffApplied[k] = (bodyOn ? body[k] : 0.0f) + aerShift[k];
+            s.bodyOffApplied[k] = bodyOn ? body[k] : 0.0f;
         s.bodyOffTick = GetTickCount64();
         // Torso turn: the spine (the hips' child toward the chest) about the character's up, at its own pivot.
         const float turn = settings::kTorsoTurnDeg * 0.0174533f;
@@ -2841,14 +3433,6 @@ void ApplyPoseEdits(int point)
         edited |= WriteLocalRot(h.bones, raw, s.head, local);
     }
     bool armsEdited = false;
-    // AER PAIR BODY SHIFT: the hand targets (and the socket's) move with the body for this pose only.
-    const IkHand keepTarget[2] = {s.target[0], s.target[1]}, keepWeapon = s.weapon;
-    for (int k = 0; k < 3; ++k)
-    {
-        s.target[0].pos[k] += aerShiftModel[k];
-        s.target[1].pos[k] += aerShiftModel[k];
-        s.weapon.pos[k] += aerShiftModel[k];
-    }
     if (s.armsOn)
         for (int side = 0; side < 2; ++side)
             if (s.target[side].valid)
@@ -2882,9 +3466,6 @@ void ApplyPoseEdits(int point)
         s.propDirty = false;
         s.haveWrittenProp = false;
     }
-    s.target[0] = keepTarget[0]; // the AER shift off the targets again
-    s.target[1] = keepTarget[1];
-    s.weapon = keepWeapon;
     // GUN DRIVE (IkFrame): only after the last stage, so the game's graph and IK never see it; the game's own local is
     // kept (the first write since the last put-back) for the frame callback to restore.
     bool gunDriven = false;
@@ -2897,20 +3478,27 @@ void ApplyPoseEdits(int point)
             s.gunSavedBone = gb;
         }
         WalkParents(s.parents, raw, &model);
-        const float* P = &model[8 * static_cast<size_t>(s.gunAttach)];
-        const float* G = &model[8 * static_cast<size_t>(s.parents[gb])];
-        float off[3], tp[3], tr[4], gi[4], rel[3], lpos[3], lrot[4];
-        QuatRotate(P + 4, s.gunOffPos, off);
-        for (int k = 0; k < 3; ++k)
-            tp[k] = P[k] + off[k];
-        QuatMul(P + 4, s.gunOffRot, tr);
-        QConj(G + 4, gi);
-        for (int k = 0; k < 3; ++k)
-            rel[k] = tp[k] - G[k];
-        QuatRotate(gi, rel, lpos);
-        QuatMul(gi, tr, lrot);
-        WriteLocalPos(h.bones, raw, gb, lpos);
-        gunDriven = WriteLocalRot(h.bones, raw, gb, lrot);
+        const Xf A = XfOf(&model[8 * static_cast<size_t>(s.gunAttach)], &model[8 * static_cast<size_t>(s.gunAttach) + 4]);
+        const Xf parent = XfOf(&model[8 * static_cast<size_t>(s.parents[gb])], &model[8 * static_cast<size_t>(s.parents[gb]) + 4]);
+        Xf root;
+        if (s.gunGripValid)
+        {
+            // GUN GRIP: root = hand * inv(grip) * the offset in the gun's own axes, turning about the grip:
+            // {o + g - R g, R} (move by o, turn by R about the grip point g).
+            const Xf G = XfOf(s.gunGrip, s.gunGrip + 3);
+            Xf adj;
+            memcpy(adj.q, s.gunOffRot, sizeof(adj.q));
+            float rg[3];
+            QuatRotate(adj.q, G.p, rg);
+            for (int k = 0; k < 3; ++k)
+                adj.p[k] = s.gunOffPos[k] + G.p[k] - rg[k];
+            root = XfMul(XfMul(A, XfInv(G)), adj);
+        }
+        else
+            root = XfMul(A, XfOf(s.gunOffPos, s.gunOffRot)); // the root on the bone, the offset in the bone's axes
+        const Xf local = XfMul(XfInv(parent), root);
+        WriteLocalPos(h.bones, raw, gb, local.p);
+        gunDriven = WriteLocalRot(h.bones, raw, gb, local.q);
         memcpy(s.gunWritten, &raw[8 * static_cast<size_t>(gb)], sizeof(s.gunWritten));
         ++s.gunDrives;
         edited |= gunDriven;
@@ -3124,12 +3712,6 @@ struct WorldHand
 };
 WorldHand g_worldHand[2];
 unsigned long long g_handTick = 0;
-// Calibration: controller -> hand, in the controller's frame.
-bool g_handCalibrated[2] = {};
-float g_handOffsetRot[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
-// The gun (Prop_RightHand) -> controller rotation, in the controller's frame (Calibrate hands, while the gun toggle is on).
-bool g_weaponCalibrated = false;
-float g_weaponOffsetRot[4] = {0, 0, 0, 1};
 float g_viewHand[2][3] = {};
 bool g_viewHandValid[2] = {};
 
@@ -3161,9 +3743,8 @@ void RestoreGunBone(IkShared& s)
 bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose& e, const PoseHeader& frame, const double player[3])
 {
     const bool headOn = settings::kHeadFollowsHeadset, armsOn = settings::kArmIk, weaponOn = settings::kWeaponToController;
-    const bool calibrate = settings::ConsumeCalibrateHandsButton();
     const bool meshList = settings::ConsumeMeshListButton();
-    if (!headOn && !armsOn && !weaponOn && !calibrate && !settings::kAnimationOff && !BodyEditsOn() && !meshList)
+    if (!headOn && !armsOn && !weaponOn && !settings::kAnimationOff && !BodyEditsOn() && !meshList)
     {
         std::lock_guard<std::mutex> lock(g_ikMutex);
         g_ik.headOn = g_ik.armsOn = g_ik.weaponOn = false; // the hook still puts the gun's own socket back
@@ -3199,7 +3780,6 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             s.head = BoneByName("Head", n);
             s.neck = s.head >= 0 && s.head < n && e.parents[s.head] != 0xFFFF ? e.parents[s.head] : -1;
             s.prop = BoneByName("Prop_RightHand", n);
-            g_weaponCalibrated = false;
             const char* names[2][3] = {{"LeftArm", "LeftForeArm", "LeftHand"}, {"RightArm", "RightForeArm", "RightHand"}};
             for (int side = 0; side < 2; ++side)
             {
@@ -3210,6 +3790,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             BPVR_LOG("pose edits: owner %p, Head %d (neck %d); left arm %d / %d / %d, right arm %d / %d / %d", reinterpret_cast<void*>(owner), s.head,
                      s.neck, s.arm[0], s.fore[0], s.hand[0], s.arm[1], s.fore[1], s.hand[1]);
             BuildBodyParts(s, n);
+            ComputeHandBase(s, n);
         }
     }
     static uintptr_t hookedComp = 0;
@@ -3236,7 +3817,6 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             s.fore[side] = fore;
             s.arm[side] = arm;
             s.haveWrittenFore[side] = false;
-            g_handCalibrated[side] = false; // the offsets were for the old bone
         }
         auto nm = [](int b) {
             const char* x = b >= 0 ? BoneName(b) : "";
@@ -3280,7 +3860,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             memcpy(s.headRel, rel, sizeof(rel));
         }
     }
-    // HANDS: the controllers in the character's frame, with the calibration.
+    // HANDS: the controllers in the character's frame (HAND ROTATION below).
     s.armsOn = armsOn && hooked;
     const bool handsFresh = g_handTick && now - g_handTick < 250;
     for (int side = 0; side < 2; ++side)
@@ -3297,63 +3877,52 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         QuatRotate(bInv, rel, cpos);
         QuatMul(bInv, g_worldHand[side].rot, crot);
         NormalizeQuat(crot);
-        if (calibrate && clean && s.hand[side] >= 0)
-        {
-            // controller -> hand ROTATION only: conj(C) * hand. (2026-11-28, user: the position offset taken at the
-            // press -- 0.4-0.6 m, live 17:35 -- depended on where the head was then; the hands go exactly to the
-            // controllers.)
-            float cInv[4];
-            QConj(crot, cInv);
-            QuatMul(cInv, s.cleanHandRot[side], g_handOffsetRot[side]);
-            NormalizeQuat(g_handOffsetRot[side]);
-            g_handCalibrated[side] = true;
-            BPVR_LOG("arm IK: %s hand rotation calibrated (the hand stays at the controller)", side ? "right" : "left");
-        }
+        // HAND ROTATION (2026-11-29, user: "Yes, fixed mapping"): a fixed controller -> hand rotation, the hand's
+        // pitch / yaw / roll settings about the controller's own axes, the same every launch (MOHW / AvP). It replaced
+        // Calibrate hands (conj(controller) * the animated hand at the press: different at every press and launch).
         memcpy(t.pos, cpos, sizeof(t.pos));
-        t.rotValid = g_handCalibrated[side];
-        if (t.rotValid)
+        t.rotValid = true;
+        float hr[4];
+        QEuler(settings::kHandPitchDeg[side], settings::kHandYawDeg[side], settings::kHandRollDeg[side], hr);
         {
-            // Hand rotation (settings): turned about the controller's own axes, between it and the calibration.
-            float hr[4], ch[4];
-            QEuler(settings::kHandPitchDeg[side], settings::kHandYawDeg[side], settings::kHandRollDeg[side], hr);
+            // HAND BASE: the hand lined up with the controller first, then the settings about the controller's axes.
+            float ch[4];
             QuatMul(crot, hr, ch);
-            QuatMul(ch, g_handOffsetRot[side], t.rot);
-            NormalizeQuat(t.rot);
+            if (s.haveHandBase[side])
+                QuatMul(ch, s.handBase[side], t.rot);
+            else
+                memcpy(t.rot, ch, sizeof(ch));
         }
+        NormalizeQuat(t.rot);
         t.valid = true;
         memcpy(g_viewHand[side], t.pos, sizeof(g_viewHand[side]));
         g_viewHandValid[side] = true;
     }
-    // WEAPON SOCKET: Prop_RightHand at the weapon hand's controller (the controller's own origin; the rotation from
-    // Calibrate hands -- hold the controller the way the gun is held -- else the animated one).
+    // WEAPON SOCKET (no arm IK): Prop_RightHand at the weapon hand's controller, turned like that hand (HAND ROTATION).
     s.weaponOn = weaponOn && hooked && s.prop >= 0;
     const int wside = settings::kLeftHanded ? 0 : 1;
     s.weapon.valid = false;
     if (s.prop >= 0 && handsFresh && g_worldHand[wside].valid)
     {
-        float bInv[4], rel[3], cpos[3], crot[4];
+        float bInv[4], rel[3], cpos[3], crot[4], hr[4];
         QConj(frame.rot, bInv);
         for (int k = 0; k < 3; ++k)
             rel[k] = static_cast<float>(g_worldHand[wside].pos[k] - player[k]);
         QuatRotate(bInv, rel, cpos);
         QuatMul(bInv, g_worldHand[wside].rot, crot);
         NormalizeQuat(crot);
-        if (calibrate && clean && weaponOn)
-        {
-            float cInv[4];
-            QConj(crot, cInv);
-            QuatMul(cInv, s.cleanPropRot, g_weaponOffsetRot);
-            NormalizeQuat(g_weaponOffsetRot);
-            g_weaponCalibrated = true;
-            BPVR_LOG("weapon socket: gun rotation calibrated to the %s controller", wside ? "right" : "left");
-        }
         memcpy(s.weapon.pos, cpos, sizeof(cpos));
-        s.weapon.rotValid = g_weaponCalibrated;
-        if (s.weapon.rotValid)
+        QEuler(settings::kHandPitchDeg[wside], settings::kHandYawDeg[wside], settings::kHandRollDeg[wside], hr);
         {
-            QuatMul(crot, g_weaponOffsetRot, s.weapon.rot);
-            NormalizeQuat(s.weapon.rot);
+            float ch[4];
+            QuatMul(crot, hr, ch);
+            if (s.haveHandBase[wside])
+                QuatMul(ch, s.handBase[wside], s.weapon.rot);
+            else
+                memcpy(s.weapon.rot, ch, sizeof(ch));
         }
+        NormalizeQuat(s.weapon.rot);
+        s.weapon.rotValid = true;
         s.weapon.valid = true;
     }
     // THE GUN (above ApplyPoseEdits): the weapon entity and the bone its attachment hangs from, read every frame (the
@@ -3384,7 +3953,15 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
     // the frame callback (below), so the next frame's graph and IK never see ours.
     const short gunGameBone = gunLinkBone;
     {
-        const int want = settings::kGunAttachBone;
+        // GUN GRIP: with "Hold the gun by its grip", the gun's wb-HandRight goes onto the weapon hand's IK bone.
+        Xf grip;
+        s.gunGripValid = settings::kGunUseGrip && haveGun && GunBoneInGunFrame(gun.ent, kHashHandRight, &grip, nullptr);
+        if (s.gunGripValid)
+        {
+            memcpy(s.gunGrip, grip.p, sizeof(grip.p));
+            memcpy(s.gunGrip + 3, grip.q, sizeof(grip.q));
+        }
+        const int want = s.gunGripValid ? s.hand[wside] : settings::kGunAttachBone;
         const bool onBody = haveGun && gun.link && gunType == 2 && gunParent == owner && gunLinkBone >= 0 && gunLinkBone < n;
         const bool drive = s.weaponOn && onBody && want >= 0 && want < n && want != gunLinkBone &&
                            (settings::kGunGameBone < 0 || gunLinkBone == settings::kGunGameBone);
@@ -3434,7 +4011,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                              gunParent == owner ? " = the owner" : gunParent == entity ? " = the player entity" : gunParent == comp ? " = the animation component" : "",
                              gunGameBone, *name ? name : "?", parentBone, static_cast<unsigned>(id), gunMode);
                     if (newGun)
+                    {
                         LogQwords("gun attachment link", gun.link, 0xA0 / 8);
+                        DumpGunSkeleton(gun.ent, gun.item); // GUN BONES: for a grip bone
+                    }
                 }
             }
         }
@@ -3459,7 +4039,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
     static int propChecked = 0, propHeld = 0, measured = 0, gunChecked = 0, gunHeld = 0, gunNodeN = 0;
     static double handDist[2] = {}, gunDist = 0.0, gunNodeDist = 0.0;
     const bool socketOnNow = s.weaponOn && !s.armsOn; // ApplyPoseEdits places the socket only without the arm IK
-    if (s.armsOn || s.weaponOn)
+    bool haveGunFrame = false; // VR AIM
+    double gunWorldPos[3] = {};
+    float gunWorldRot[4] = {0, 0, 0, 1};
+    if (s.armsOn || s.weaponOn || settings::kAimFromGun)
     {
         uintptr_t pose = 0;
         PoseHeader ph;
@@ -3472,6 +4055,18 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                 const float* m = &model[8 * static_cast<size_t>(b)];
                 return std::sqrt((m[0] - p[0]) * (m[0] - p[0]) + (m[1] - p[1]) * (m[1] - p[1]) + (m[2] - p[2]) * (m[2] - p[2]));
             };
+            if (gunNowBone >= 0 && gunNowBone < n)
+            {
+                // VR AIM: the gun's frame = its bone in the world (the character's position and rotation).
+                const float* gbm = &model[8 * static_cast<size_t>(gunNowBone)];
+                float w[3];
+                QuatRotate(frame.rot, gbm, w);
+                for (int k = 0; k < 3; ++k)
+                    gunWorldPos[k] = player[k] + w[k];
+                QuatMul(frame.rot, gbm + 4, gunWorldRot);
+                NormalizeQuat(gunWorldRot);
+                haveGunFrame = true;
+            }
             if (gunNowBone >= 0 && gunNowBone < n && s.gunNode)
             {
                 // THE GUN: how far is its node from the bone it hangs from (as the pose is now)? ~0 with no offset =
@@ -3505,6 +4100,15 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             }
         }
     }
+    // VR AIM: the provider wrapped, and the muzzle / barrel as the engine has placed the gun by now.
+    if (haveGun)
+    {
+        InstallShotHook(gun.item);
+        InstallAimTargetHook(gun.item); // AIM TARGET: the shot's end point
+        if (haveGunFrame && (settings::kGunGameBone < 0 || gunNowBone == settings::kGunGameBone)) // in the hands, not slung
+            UpdateGunAim(gun.ent, gunWorldPos, gunWorldRot);
+    }
+    snprintf(settings::gAimNote, sizeof(settings::gAimNote), "%s", !haveGun ? "draw a gun" : g_shotsAimed.load() ? "shots from the muzzle" : "fire to check");
     RestoreGunBone(s); // GUN DRIVE: after the measurement above, the game's own local back
     static unsigned long long nextLog = 0;
     if (now >= nextLog)
@@ -3533,9 +4137,9 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             if (s.armsOn)
                 for (int side = 0; side < 2; ++side)
                     BPVR_LOG("arm IK %s (%s): solved %lld, failed %lld, reach %.2f of the arm; our forearm still in the pose at the frame "
-                             "callback in %d of %d checks%s",
+                             "callback in %d of %d checks",
                              side ? "right" : "left", settings::gIkHandNote[side], s.ikSolved[side], s.ikFailed[side], s.ikReach[side],
-                             ikHeld[side], ikChecked[side], g_handCalibrated[side] ? ", calibrated" : "");
+                             ikHeld[side], ikChecked[side]);
             if (socketOnNow)
                 BPVR_LOG("weapon socket (%s): our gun socket still in the pose at the frame callback in %d of %d checks", settings::gWeaponNote,
                          propHeld, propChecked);
@@ -3548,6 +4152,22 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                 BPVR_LOG("gun (%s): its bone driven in %lld frames; at the frame callback the gun's node %.3f m from that bone (avg of %d: ~0 = "
                          "the engine placed it from our bone)",
                          settings::gWeaponNote, s.gunDrives, gunNodeN ? gunNodeDist / gunNodeN : -1.0, gunNodeN);
+        }
+        // VR AIM: the shots since the last line (any shot, not only while the IK is on).
+        {
+            const long long seen = g_shotsSeen.exchange(0), aimed = g_shotsAimed.exchange(0);
+            if (seen)
+            {
+                GunAim a;
+                {
+                    std::lock_guard<std::mutex> aimLock(g_aimMutex);
+                    a = g_gunAim;
+                }
+                BPVR_LOG("vr aim: %lld shots, %lld sent from the gun's muzzle along its barrel, %lld target points moved onto it, %lld aim rays from the muzzle (the last one %.1f deg from the game's own "
+                         "direction); muzzle %.2f %.2f %.2f from the player, barrel %.2f %.2f %.2f (the gun entity matrix's +Y %.0f deg from it)",
+                         seen, aimed, g_aimPointCalls.exchange(0), g_aimRayCalls.exchange(0), g_lastShotTurnDeg.load(), a.origin[0] - player[0], a.origin[1] - player[1], a.origin[2] - player[2], a.dir[0],
+                         a.dir[1], a.dir[2], g_aimMatrixDeg);
+            }
         }
         s.gunDrives = 0;
         gunChecked = gunHeld = gunNodeN = 0;
@@ -3564,8 +4184,6 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             ikChecked[side] = ikHeld[side] = 0;
         }
     }
-    if (calibrate && !clean)
-        BPVR_LOG("arm IK: calibrate pressed, but the hook hasn't run yet (turn on Arms follow the controllers first)");
     return s.headOn;
 }
 
@@ -3771,7 +4389,7 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
     // POSE EDITS (head lock, arm IK; above): the hook edits the pose right after the graph; here the targets. With
     // the head lock on, this read already holds our head, so the neutral learns from the hook's clean copy instead.
     bool headLocked = false;
-    MeshHideFrame(entity); // MESH HIDE: the body pieces asked for, every frame
+    MeshHideFrame(entity);   // MESH HIDE: the body pieces asked for, every frame
     if (e.mode == 2)
         headLocked = IkFrame(comp, entity, owner, e, modelH, player);
     if (sel < 0)
@@ -3858,13 +4476,6 @@ bool HeadAnimationRotation(float q[4], float model[4])
     if (model)
         memcpy(model, g_headDeltaModel, 4 * sizeof(float));
     return true;
-}
-
-void SetAerBodyShift(const double world[3])
-{
-    std::lock_guard<std::mutex> lock(g_ikMutex);
-    memcpy(g_ik.aerShift, world, sizeof(g_ik.aerShift));
-    g_ik.aerTick = GetTickCount64();
 }
 
 void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot[2][4])

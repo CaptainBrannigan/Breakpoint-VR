@@ -159,9 +159,6 @@ bool HeadAnimationRotation(float q[4], float model[4] = nullptr); // model: the 
 // set by the stereo path each frame. Game thread.
 void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot[2][4]);
 void ResetHeadNeutral(); // Recenter: the next frame's head orientation becomes the neutral
-// AER PAIR BODY SHIFT (stereo.cpp): a world offset for the next evaluated pose's body (root, hand targets), so the
-// right eye, which reuses the left frame's eye position, sees the body where the left frame did. Zero = none.
-void SetAerBodyShift(const double world[3]);
 // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): the view's world rotation (x, y, z, w; +Y forward, +Z up) the head bone
 // is turned to, set by the stereo path before the head point each frame. Game thread.
 void SetHeadLookTarget(const float q[4]);

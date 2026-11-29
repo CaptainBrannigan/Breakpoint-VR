@@ -461,9 +461,9 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
     Vec3 f = V3(viewForward.x, viewForward.y, 0.0f);
     if (!Normalize(&f))
         f = V3(0, 1, 0);
-    out[0] = player[0] + rel[0] + f.x * settings::kEyeForward;
-    out[1] = player[1] + rel[1] + f.y * settings::kEyeForward;
-    out[2] = player[2] + rel[2] + settings::kEyeUp;
+    out[0] = player[0] + rel[0] + f.x * (settings::kEyeForwardCm * 0.01f);
+    out[1] = player[1] + rel[1] + f.y * (settings::kEyeForwardCm * 0.01f);
+    out[2] = player[2] + rel[2] + (settings::kEyeUpCm * 0.01f);
     return true;
 }
 
@@ -534,7 +534,43 @@ void UpdateEyesLocked()
     }
     const Vec3 zAxis = V3(0, 0, 1);
     const Quat undo = FromAxisAngle(zAxis, -g_refYaw);
-    const Quat game = FromAxisAngle(zAxis, YawOf(cam.forward));
+    // TURN SMOOTHING (2026-11-29, user: stick turning "is just very jarring"; as in MOHW VR). The game's yaw changes in
+    // every frame (update-rate log: ~5 deg per frame at ~48 fps), in steps; it is low-passed with a frame-rate
+    // independent exponential filter, alpha = 1 - e^(-dt / tau) (MOHW's, tuned there to 34 ms), and the smoothed yaw is
+    // what everything here turns with -- the eyes, the head lock's target, the controllers' placement, the positional
+    // head offset -- so the hands don't swing against the view. tau 0 = off. A jump over 45 deg (respawn, cutscene)
+    // snaps.
+    float gameYaw = YawOf(cam.forward);
+    {
+        static bool have = false;
+        static float smooth = 0.0f;
+        static LARGE_INTEGER last{}, freq{};
+        LARGE_INTEGER nowQpc;
+        QueryPerformanceCounter(&nowQpc);
+        if (!freq.QuadPart)
+            QueryPerformanceFrequency(&freq);
+        auto wrap = [](float a) {
+            while (a > 3.14159265f)
+                a -= 6.2831853f;
+            while (a < -3.14159265f)
+                a += 6.2831853f;
+            return a;
+        };
+        const float tauMs = settings::kTurnSmoothingMs;
+        const float diff = wrap(gameYaw - smooth);
+        if (!have || tauMs <= 0.0f || std::fabs(diff) > 0.785f)
+            smooth = gameYaw;
+        else
+        {
+            const double dt = std::fmax(0.0, static_cast<double>(nowQpc.QuadPart - last.QuadPart) / static_cast<double>(freq.QuadPart));
+            const float alpha = static_cast<float>(1.0 - std::exp(-dt / (tauMs / 1000.0)));
+            smooth = wrap(smooth + diff * std::fmin(1.0f, std::fmax(0.0f, alpha)));
+        }
+        last = nowQpc;
+        have = true;
+        gameYaw = smooth;
+    }
+    const Quat game = FromAxisAngle(zAxis, gameYaw);
     Quat headRot = NormalizeQ(Mul(game, Mul(undo, hmd.rotation)));
     // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): where the view looks, for the head bone, before the head point.
     {
@@ -565,8 +601,8 @@ void UpdateEyesLocked()
                 fh.z = 0.0f;
                 if (!Normalize(&fh))
                     fh = V3(0, 1, 0);
-                const Vec3 flat = fh * settings::kEyeForward + V3(0, 0, settings::kEyeUp);
-                const Vec3 turned = ForwardOf(headRot) * settings::kEyeForward + UpOf(headRot) * settings::kEyeUp;
+                const Vec3 flat = fh * (settings::kEyeForwardCm * 0.01f) + V3(0, 0, (settings::kEyeUpCm * 0.01f));
+                const Vec3 turned = ForwardOf(headRot) * (settings::kEyeForwardCm * 0.01f) + UpOf(headRot) * (settings::kEyeUpCm * 0.01f);
                 head[0] += turned.x - flat.x;
                 head[1] += turned.y - flat.y;
                 head[2] += turned.z - flat.z;
@@ -585,6 +621,68 @@ void UpdateEyesLocked()
         const char* source = "";
         if (gate.localPlayer)
             haveHeadPoint = PlayerHeadPoint(gate.localPlayer, settings::kHeadBone, headPoint, &source);
+    }
+    // UPDATE RATES (2026-11-29, user: was the AER cross-eye the turning being limited to a frame rate, as in MOHW VR,
+    // where the game turned the camera at its 30 Hz simulation rate under ~80 fps rendering?). Every 2 s while turning
+    // or moving: the frame rate; in how many frames the game's yaw (cam.forward) changed, the steps, and the longest run
+    // of frames that repeated the same yaw between two changes (2 = a new yaw every 3rd frame); in how many frames the
+    // eye position (the anchor) changed. With alternating eyes, a yaw that only changes every few frames lands in one
+    // eye and not the other.
+    {
+        static unsigned long long windowStart = 0;
+        static float lastYaw = 0.0f;
+        static double lastAnchor[3] = {};
+        static bool have = false;
+        static int frames = 0, yawChanges = 0, posChanges = 0, run = 0, maxRun = 0;
+        static double yawSum = 0.0, yawMax = 0.0, posSum = 0.0;
+        const float yaw = YawOf(cam.forward);
+        const unsigned long long now = GetTickCount64();
+        if (!windowStart)
+            windowStart = now;
+        if (have)
+        {
+            ++frames;
+            float dy = yaw - lastYaw;
+            if (dy > 3.14159265f)
+                dy -= 6.2831853f;
+            else if (dy < -3.14159265f)
+                dy += 6.2831853f;
+            if (std::fabs(dy) > 1e-5f)
+            {
+                if (yawChanges && run > maxRun)
+                    maxRun = run; // a run of repeats between two changes
+                run = 0;
+                ++yawChanges;
+                yawSum += std::fabs(dy);
+                yawMax = std::fmax(yawMax, std::fabs(dy));
+            }
+            else
+                ++run;
+            const double d = std::sqrt((anchor[0] - lastAnchor[0]) * (anchor[0] - lastAnchor[0]) + (anchor[1] - lastAnchor[1]) * (anchor[1] - lastAnchor[1]) +
+                                       (anchor[2] - lastAnchor[2]) * (anchor[2] - lastAnchor[2]));
+            if (d > 1e-4 && d < 1.0)
+            {
+                ++posChanges;
+                posSum += d;
+            }
+        }
+        lastYaw = yaw;
+        memcpy(lastAnchor, anchor, sizeof(lastAnchor));
+        have = true;
+        if (now - windowStart >= 2000)
+        {
+            const double secs = (now - windowStart) / 1000.0;
+            if (frames && (yawChanges > frames / 10 || posChanges > frames / 10))
+                BPVR_LOG("update rates (%.1f s, AER %s): %.0f fps; the game's yaw changed in %d of %d frames (%.0f per s; steps avg %.2f, max %.2f "
+                         "deg; up to %d frames in a row kept the same yaw between changes); the eye position changed in %d frames (%.0f per s, "
+                         "avg %.1f cm)",
+                         secs, settings::kAlternatingEye ? "on" : "off", frames / secs, yawChanges, frames, yawChanges / secs,
+                         yawChanges ? yawSum / yawChanges * 57.29578 : 0.0, yawMax * 57.29578, maxRun, posChanges, posChanges / secs,
+                         posChanges ? posSum / posChanges * 100.0 : 0.0);
+            windowStart = now;
+            frames = yawChanges = posChanges = run = maxRun = 0;
+            yawSum = yawMax = posSum = 0.0;
+        }
     }
     // HEAD ROTATION FROM ANIMATION (game.cpp, kHeadRotationFromAnimation): the head bone's animated turn from its
     // neutral, scaled by kHeadRotationStrength. Taken here, applied after the AER pair below. With the head lock on
@@ -694,28 +792,11 @@ void UpdateEyesLocked()
         aerEye = 1;
         pairValid = false;
     }
-    // The head's animated turn, pre-multiplied onto the headset's rotation. Held for an AER pair exactly like the
-    // anchor (kAerHoldPairPosition, below): live 2026-11-27, with the hold on, the head mesh drifted from the view
-    // while moving. The game draws the mesh with each frame's own animation, and the right eye's frame had the left
-    // frame's turn (always, before this) and anchor. Hold off: both are each frame's own. The eye offset (Eyes
-    // forward / above) turns with it, as real eyes swing about the head's pivot.
-    {
-        static Quat pairTurn;
-        static bool pairTurnHave = false;
-        if (aer && settings::kAerHoldPairPosition)
-        {
-            if (aerEye == 0)
-            {
-                pairTurn = turn;
-                pairTurnHave = haveTurn;
-            }
-            else
-            {
-                turn = pairTurn;
-                haveTurn = pairTurnHave;
-            }
-        }
-    }
+    // The head's animated turn, pre-multiplied onto the headset's rotation: each frame's own. (The AER pair hold of
+    // the turn and the anchor -- kAerHoldPairPosition, 2026-11-27 -- was removed 2026-11-29: live, holding the left
+    // frame's anchor for the right eye made the head mesh drift from that eye while moving, and moving the body back
+    // to match it didn't fix it.) The eye offset (Eyes forward / above) turns with it, as real eyes swing about the
+    // head's pivot.
     if (haveTurn)
     {
         headRot = NormalizeQ(Mul(turn, headRot));
@@ -723,7 +804,7 @@ void UpdateEyesLocked()
         f.z = 0.0f;
         if (!Normalize(&f))
             f = V3(0, 1, 0);
-        const Vec3 offset = V3(f.x * settings::kEyeForward, f.y * settings::kEyeForward, settings::kEyeUp);
+        const Vec3 offset = V3(f.x * (settings::kEyeForwardCm * 0.01f), f.y * (settings::kEyeForwardCm * 0.01f), (settings::kEyeUpCm * 0.01f));
         const Vec3 turned = Rotate(turn, offset);
         anchor[0] += turned.x - offset.x;
         anchor[1] += turned.y - offset.y;
@@ -731,43 +812,6 @@ void UpdateEyesLocked()
     }
     const Vec3 right = RightOf(headRot), forward = ForwardOf(headRot), up = UpOf(headRot);
 
-    // AER PAIR POSITION (2026-11-27, user: "a little cross-eyed, especially moving in AER"). A pair's two frames share
-    // the head rotation, but the anchor (the player's head in the world) was read again for the right eye's frame.
-    // Moving at 5 m/s that is ~4 cm in one 8 ms frame, against a 63 mm IPD, so the eyes' baseline grew, shrank or
-    // tilted with the movement. kAerHoldPairPosition gives the right eye the left eye's anchor (the static world then
-    // has the true baseline; the player's own body lags the right eye by that frame).
-    // AER PAIR BODY SHIFT (settings::kAerBodyShift; user 2026-11-29: the right eye doesn't get the head mesh locked to
-    // the head when moving). The right frame's body is moved back by one frame of movement (predicted: the anchor read
-    // now - the anchor read last frame) so it sits under the held eye. Which pose that has to go into depends on
-    // whether the game evaluates the next pose before or after this callback: 1 = set at left frames (live 08:0x: the
-    // left eye's body lagged, the right unchanged -- so the wrong frames), 2 = set at right frames.
-    {
-        static double pairAnchor[3] = {}, lastRead[3] = {};
-        static bool pairAnchorValid = false, haveLastRead = false;
-        double shift[3] = {};
-        if (aer && settings::kAerHoldPairPosition)
-        {
-            const int mode = settings::kAerBodyShift;
-            if (haveLastRead && ((mode == 1 && aerEye == 0) || (mode == 2 && aerEye == 1)))
-                for (int k = 0; k < 3; ++k)
-                {
-                    const double d = anchor[k] - lastRead[k];
-                    shift[k] = std::fabs(d) < 0.5 ? -d : 0.0; // a teleport / respawn isn't movement
-                }
-            memcpy(lastRead, anchor, sizeof(lastRead));
-            haveLastRead = true;
-            if (aerEye == 0 || !pairAnchorValid)
-            {
-                memcpy(pairAnchor, anchor, sizeof(pairAnchor));
-                pairAnchorValid = true;
-            }
-            else
-                memcpy(anchor, pairAnchor, sizeof(anchor));
-        }
-        else
-            pairAnchorValid = haveLastRead = false;
-        SetAerBodyShift(shift);
-    }
 
     // EXACT PER-EYE FRUSTUM through the engine's own projection fields (projection builder GRB.exe+60BAE0):
     //  - vFOV from the eye's total vertical tangent span;

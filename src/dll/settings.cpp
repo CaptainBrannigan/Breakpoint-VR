@@ -17,7 +17,6 @@ namespace {
 
 std::atomic<bool> g_recenterButton{false};
 std::atomic<bool> g_boneListButton{false};
-std::atomic<bool> g_calibrateHandsButton{false};
 std::atomic<bool> g_meshListButton{false};
 std::mutex g_saveMutex;
 
@@ -35,6 +34,7 @@ const Entry kEntries[] = {
      "steadier image"},
     {"RenderPoseLagFrames", "Rendering", "Render pose lag", Column::Technical, Kind::Int, &kRenderPoseLagFrames, 0, 3, 1, 0, "frames",
      "pose to frame"},
+    {"Recenter", "Rendering", "Recenter view", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "forward = here"},
     // Alternating-eye rendering and only what it depends on.
     {"AlternatingEye", "Alternating eye (AER)", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1,
      0, "", "one eye a frame"},
@@ -44,10 +44,6 @@ const Entry kEntries[] = {
      0, "", "no eye ghosting"},
     {"SunTileFix", "Alternating eye (AER)", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
      "", "fixes light leak"},
-    {"AerHoldPairPosition", "Alternating eye (AER)", "Hold position for a pair", Column::Technical, Kind::Toggle,
-     &kAerHoldPairPosition, 0, 1, 1, 0, "", "no cross-eye moving"},
-    {"AerBodyShift", "Alternating eye (AER)", "Body follows the held eye", Column::Technical, Kind::Int, &kAerBodyShift, 0, 2, 1, 0, "",
-     "0 off, try 2 / 1"},
     {"AntiAliasing", "Game effects", "Anti-aliasing", Column::Technical, Kind::Toggle, &kAntiAliasing, 0, 1, 1, 0, "", "off: + jitter"},
     {"Reflections", "Game effects", "Screen-space reflections", Column::Technical, Kind::Toggle, &kReflections, 0, 1, 1, 0, "",
      "menu can't"},
@@ -73,9 +69,9 @@ const Entry kEntries[] = {
     // CENTRE: body
     {"FirstPerson", "First person", "Eyes at the head bone", Column::Body, Kind::Toggle, &kFirstPerson, 0, 1, 1, 0, "",
      "off: game camera"},
-    {"EyeForward", "First person", "Eyes forward of the head", Column::Body, Kind::Float, &kEyeForward, -0.3f, 0.5f, 0.01f, 2, "m",
+    {"EyeForwardCm", "First person", "Eyes forward of the head", Column::Body, Kind::Float, &kEyeForwardCm, -30.0f, 50.0f, 0.05f, 2, "cm",
      "out of the skull"},
-    {"EyeUp", "First person", "Eyes above the head", Column::Body, Kind::Float, &kEyeUp, -0.3f, 0.3f, 0.01f, 2, "m", "eye height"},
+    {"EyeUpCm", "First person", "Eyes above the head", Column::Body, Kind::Float, &kEyeUpCm, -30.0f, 30.0f, 0.05f, 2, "cm", "eye height"},
     {"NearClip", "First person", "Near clip plane", Column::Body, Kind::Float, &kNearClip, 0.0f, 0.3f, 0.005f, 3, "m",
      "0 = game's; hat, glasses"},
     {"PositionalHead", "First person", "Head movement moves the view", Column::Body, Kind::Toggle, &kPositionalHead, 0, 1, 1, 0, "",
@@ -100,24 +96,25 @@ const Entry kEntries[] = {
     {"RightHandForward", "Arm IK", "Right hand forward", Column::Body, Kind::Float, &kHandForwardCm[1], -30, 30, 0.5f, 1, "cm", "along the controller"},
     {"RightHandUp", "Arm IK", "Right hand up", Column::Body, Kind::Float, &kHandUpCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"RightHandOut", "Arm IK", "Right hand outward", Column::Body, Kind::Float, &kHandOutCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
-    {"LeftHandPitch", "Arm IK", "Left hand pitch", Column::Body, Kind::Float, &kHandPitchDeg[0], -180, 180, 5, 0, "deg", "after calibration"},
-    {"LeftHandYaw", "Arm IK", "Left hand yaw", Column::Body, Kind::Float, &kHandYawDeg[0], -180, 180, 5, 0, "deg", nullptr},
-    {"LeftHandRoll", "Arm IK", "Left hand roll", Column::Body, Kind::Float, &kHandRollDeg[0], -180, 180, 5, 0, "deg", nullptr},
-    {"RightHandPitch", "Arm IK", "Right hand pitch", Column::Body, Kind::Float, &kHandPitchDeg[1], -180, 180, 5, 0, "deg", "after calibration"},
-    {"RightHandYaw", "Arm IK", "Right hand yaw", Column::Body, Kind::Float, &kHandYawDeg[1], -180, 180, 5, 0, "deg", nullptr},
-    {"RightHandRoll", "Arm IK", "Right hand roll", Column::Body, Kind::Float, &kHandRollDeg[1], -180, 180, 5, 0, "deg", nullptr},
+    // Hand rotation: from a base that lines the hand up with the controller (fingers along it, back of the hand
+    // outward); steps of 1 and 5 degrees.
+    {"LeftHandPitch", "Arm IK", "Left hand pitch", Column::Body, Kind::Float, &kHandPitchDeg[0], -180, 180, 1, 0, "deg", "+ fingers up", 0, 5},
+    {"LeftHandYaw", "Arm IK", "Left hand yaw", Column::Body, Kind::Float, &kHandYawDeg[0], -180, 180, 1, 0, "deg", "+ fingers left", 0, 5},
+    {"LeftHandRoll", "Arm IK", "Left hand roll", Column::Body, Kind::Float, &kHandRollDeg[0], -180, 180, 1, 0, "deg", "about the fingers", 0, 5},
+    {"RightHandPitch", "Arm IK", "Right hand pitch", Column::Body, Kind::Float, &kHandPitchDeg[1], -180, 180, 1, 0, "deg", "+ fingers up", 0, 5},
+    {"RightHandYaw", "Arm IK", "Right hand yaw", Column::Body, Kind::Float, &kHandYawDeg[1], -180, 180, 1, 0, "deg", "+ fingers left", 0, 5},
+    {"RightHandRoll", "Arm IK", "Right hand roll", Column::Body, Kind::Float, &kHandRollDeg[1], -180, 180, 1, 0, "deg", "about the fingers", 0, 5},
     {"WeaponToController", "Gun", "Gun follows the controller", Column::Body, Kind::Toggle, &kWeaponToController, 0, 1, 1, 0, "",
      gWeaponNote},
-    {"GunAttachBone", "Gun", "Attach the gun to bone", Column::Body, Kind::Int, &kGunAttachBone, 0, 2000, 1, 0, "", "400 = Prop_RightHand"},
+    {"GunUseGrip", "Gun", "Hold the gun by its grip", Column::Body, Kind::Toggle, &kGunUseGrip, 0, 1, 1, 0, "", "wb-HandRight on the hand"},
+    {"GunAttachBone", "Gun", "Without the grip: attach to bone", Column::Body, Kind::Int, &kGunAttachBone, 0, 2000, 1, 0, "", "400 = Prop_RightHand"},
     {"GunGameBone", "Gun", "While the game holds it on bone", Column::Body, Kind::Int, &kGunGameBone, -1, 2000, 1, 0, "", "460 in hand, -1 any"},
-    {"GunOffsetX", "Gun", "Gun offset X", Column::Body, Kind::Float, &kGunOffsetCm[0], -50, 50, 0.5f, 1, "cm", "the bone's axes"},
-    {"GunOffsetY", "Gun", "Gun offset Y", Column::Body, Kind::Float, &kGunOffsetCm[1], -50, 50, 0.5f, 1, "cm", nullptr},
-    {"GunOffsetZ", "Gun", "Gun offset Z", Column::Body, Kind::Float, &kGunOffsetCm[2], -50, 50, 0.5f, 1, "cm", nullptr},
-    {"GunRotX", "Gun", "Gun rotation X", Column::Body, Kind::Float, &kGunRotDeg[0], -180, 180, 5, 0, "deg", nullptr},
-    {"GunRotY", "Gun", "Gun rotation Y", Column::Body, Kind::Float, &kGunRotDeg[1], -180, 180, 5, 0, "deg", nullptr},
-    {"GunRotZ", "Gun", "Gun rotation Z", Column::Body, Kind::Float, &kGunRotDeg[2], -180, 180, 5, 0, "deg", nullptr},
-    {"CalibrateHands", "Arm IK", "Calibrate hands", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "",
-     "rotation: hold them as its hands are"},
+    {"GunOffsetX", "Gun", "Gun offset right", Column::Body, Kind::Float, &kGunOffsetCm[0], -50, 50, 0.5f, 1, "cm", "along the gun"},
+    {"GunOffsetY", "Gun", "Gun offset forward", Column::Body, Kind::Float, &kGunOffsetCm[1], -50, 50, 0.5f, 1, "cm", nullptr},
+    {"GunOffsetZ", "Gun", "Gun offset up", Column::Body, Kind::Float, &kGunOffsetCm[2], -50, 50, 0.5f, 1, "cm", nullptr},
+    {"GunRotX", "Gun", "Gun pitch", Column::Body, Kind::Float, &kGunRotDeg[0], -180, 180, 1, 0, "deg", "+ muzzle up, about the grip", 0, 5},
+    {"GunRotY", "Gun", "Gun roll", Column::Body, Kind::Float, &kGunRotDeg[1], -180, 180, 1, 0, "deg", "about the barrel", 0, 5},
+    {"GunRotZ", "Gun", "Gun yaw", Column::Body, Kind::Float, &kGunRotDeg[2], -180, 180, 1, 0, "deg", "+ muzzle left", 0, 5},
     // Body offsets (AvP / MOHW).
     {"BodyRight", "Body", "Body right", Column::Body, Kind::Float, &kBodyRight, -1, 1, 0.01f, 2, "m", "the view stays"},
     {"BodyUp", "Body", "Body up", Column::Body, Kind::Float, &kBodyUp, -1, 1, 0.01f, 2, "m", nullptr},
@@ -129,23 +126,23 @@ const Entry kEntries[] = {
     {"RightShoulderOut", "Body", "Right shoulder outward", Column::Body, Kind::Float, &kShoulderOutCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"RightShoulderUp", "Body", "Right shoulder up", Column::Body, Kind::Float, &kShoulderUpCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"RightShoulderForward", "Body", "Right shoulder forward", Column::Body, Kind::Float, &kShoulderForwardCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
-    {"Recenter", "First person", "Recenter view", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "", "forward = here"},
     {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", "RT on the left"},
     // Skeleton tools: which pose and bone the eyes follow, seen live (notes written by the game thread).
     {"PoseSource", "Skeleton tools", "Pose source", Column::Body, Kind::Int, &kPoseSource, -1, 63, 1, 0, "", gPoseSourceNote},
     {"HeadBone", "Skeleton tools", "Head bone", Column::Body, Kind::Int, &kHeadBone, -1, 2000, 1, 0, "", gHeadBoneNote},
     {"AnimationOff", "Skeleton tools", "Animation off (reference pose)", Column::Body, Kind::Toggle, &kAnimationOff, 0, 1, 1, 0, "",
      "rest pose + our edits"},
-    {"AnimKeepRoot", "Animation off: keep", "Root, hips, other rigs", Column::Body, Kind::Toggle, &kAnimKeep[0], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepLegs", "Animation off: keep", "Legs", Column::Body, Kind::Toggle, &kAnimKeep[1], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepTorso", "Animation off: keep", "Torso (spine, chest)", Column::Body, Kind::Toggle, &kAnimKeep[2], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepHead", "Animation off: keep", "Neck and head", Column::Body, Kind::Toggle, &kAnimKeep[3], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepFace", "Animation off: keep", "Face", Column::Body, Kind::Toggle, &kAnimKeep[4], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepLeftArm", "Animation off: keep", "Left arm", Column::Body, Kind::Toggle, &kAnimKeep[5], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepRightArm", "Animation off: keep", "Right arm", Column::Body, Kind::Toggle, &kAnimKeep[6], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepGear", "Animation off: keep", "Gear and weapon bones", Column::Body, Kind::Toggle, &kAnimKeep[7], 0, 1, 1, 0, "", nullptr},
-    {"AnimKeepLeftFingers", "Animation off: keep", "Left fingers", Column::Body, Kind::Toggle, &kAnimKeep[8], 0, 1, 1, 0, "", "grip pose"},
-    {"AnimKeepRightFingers", "Animation off: keep", "Right fingers", Column::Body, Kind::Toggle, &kAnimKeep[9], 0, 1, 1, 0, "", "grip pose"},
+    // A grid, 4 wide: each part's name is its button (lit = keeps its animation).
+    {"AnimKeepRoot", "Animation off: keep", "Root, hips", Column::Body, Kind::Toggle, &kAnimKeep[0], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepLegs", "Animation off: keep", "Legs", Column::Body, Kind::Toggle, &kAnimKeep[1], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepTorso", "Animation off: keep", "Torso", Column::Body, Kind::Toggle, &kAnimKeep[2], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepHead", "Animation off: keep", "Neck, head", Column::Body, Kind::Toggle, &kAnimKeep[3], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepFace", "Animation off: keep", "Face", Column::Body, Kind::Toggle, &kAnimKeep[4], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepLeftArm", "Animation off: keep", "Left arm", Column::Body, Kind::Toggle, &kAnimKeep[5], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepRightArm", "Animation off: keep", "Right arm", Column::Body, Kind::Toggle, &kAnimKeep[6], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepGear", "Animation off: keep", "Gear, weapon", Column::Body, Kind::Toggle, &kAnimKeep[7], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepLeftFingers", "Animation off: keep", "Left fingers", Column::Body, Kind::Toggle, &kAnimKeep[8], 0, 1, 1, 0, "", nullptr, 4},
+    {"AnimKeepRightFingers", "Animation off: keep", "Right fingers", Column::Body, Kind::Toggle, &kAnimKeep[9], 0, 1, 1, 0, "", nullptr, 4},
     {"WriteMeshList", "Skeleton tools", "Write mesh list (bpvr_meshes.txt)", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "",
      "what hangs on the body"},
     {"SkeletonViewer", "Skeleton tools", "Skeleton viewer (left hand)", Column::Body, Kind::Toggle, &kSkeletonViewer, 0, 1, 1, 0, "",
@@ -154,17 +151,18 @@ const Entry kEntries[] = {
      nullptr},
     // Body mesh hide (game.cpp MESH HIDE): all at once (as in ADS), or each piece.
     {"HideBodyAll", "Hide body meshes", "Hide the whole body (as in ADS)", Column::Body, Kind::Toggle, &kHideBodyAll, 0, 1, 1, 0, "", gMeshNote},
-    // 8 rows of 4: each piece's name is its button (lit = shown). Names from the user's test (2026-11-29), in the
+    // 8 rows of 4: each piece's name is its button (lit = shown). Names from the user's tests (2026-11-29); the pieces are found by
+    // their resource id (game.cpp MESH IDS), not their order. Previously: in the
     // pieces' order on the player entity; the ones not identified keep their number.
 #define BPVR_MESH_ROW(i, name) \
     {"MeshShown" #i, "Hide body meshes", name, Column::Body, Kind::Toggle, &kMeshShown[i], 0, 1, 1, 0, "", nullptr, 4},
-    BPVR_MESH_ROW(0, "Glasses") BPVR_MESH_ROW(1, "Neckwear") BPVR_MESH_ROW(2, "Head") BPVR_MESH_ROW(3, "3")
-    BPVR_MESH_ROW(4, "4") BPVR_MESH_ROW(5, "5") BPVR_MESH_ROW(6, "Eyebrows") BPVR_MESH_ROW(7, "Eyes")
+    BPVR_MESH_ROW(0, "Glasses") BPVR_MESH_ROW(1, "Neckwear") BPVR_MESH_ROW(2, "Head") BPVR_MESH_ROW(3, "Eyelashes")
+    BPVR_MESH_ROW(4, "4") BPVR_MESH_ROW(5, "Eye shader") BPVR_MESH_ROW(6, "Eyebrows") BPVR_MESH_ROW(7, "Eyes")
     BPVR_MESH_ROW(8, "Mouth") BPVR_MESH_ROW(9, "Headwear") BPVR_MESH_ROW(10, "Hair") BPVR_MESH_ROW(11, "Facial hair")
     BPVR_MESH_ROW(12, "Plate carrier") BPVR_MESH_ROW(13, "Pouches") BPVR_MESH_ROW(14, "Shirt") BPVR_MESH_ROW(15, "Arms")
     BPVR_MESH_ROW(16, "Hands") BPVR_MESH_ROW(17, "Belt") BPVR_MESH_ROW(18, "Backpack") BPVR_MESH_ROW(19, "Pants")
-    BPVR_MESH_ROW(20, "20") BPVR_MESH_ROW(21, "21") BPVR_MESH_ROW(22, "22") BPVR_MESH_ROW(23, "23")
-    BPVR_MESH_ROW(24, "Pistol holster") BPVR_MESH_ROW(25, "25") BPVR_MESH_ROW(26, "26") BPVR_MESH_ROW(27, "27")
+    BPVR_MESH_ROW(20, "Holster leg") BPVR_MESH_ROW(21, "Holster pistol") BPVR_MESH_ROW(22, "22") BPVR_MESH_ROW(23, "23")
+    BPVR_MESH_ROW(24, "24") BPVR_MESH_ROW(25, "25") BPVR_MESH_ROW(26, "26") BPVR_MESH_ROW(27, "27")
     BPVR_MESH_ROW(28, "28") BPVR_MESH_ROW(29, "29") BPVR_MESH_ROW(30, "30") BPVR_MESH_ROW(31, "31")
 #undef BPVR_MESH_ROW
     // RIGHT: weapons and in-game
@@ -176,8 +174,10 @@ const Entry kEntries[] = {
      "no Start button"},
     {"BothRestsSeconds", "Controls", "Both thumbrests hold", Column::Weapons, Kind::Float, &kBothRestsSeconds, 0.2f, 2.0f, 0.1f, 1, "s",
      "no accidents"},
+    {"TurnSmoothingMs", "Controls", "Turn smoothing", Column::Weapons, Kind::Float, &kTurnSmoothingMs, 0.0f, 200.0f, 1.0f, 0, "ms", "0 off; MOHW 34"},
     {"StickFullDeflection", "Controls", "Stick full deflection", Column::Weapons, Kind::Float, &kStickFullDeflection, 0.5f, 1.0f,
      0.01f, 2, "", "VR sticks fall short"},
+    {"AimFromGun", "Aiming", "Shots follow the gun", Column::Weapons, Kind::Toggle, &kAimFromGun, 0, 1, 1, 0, "", gAimNote},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 
@@ -241,8 +241,6 @@ void Adjust(int i, int steps)
     const Entry& e = kEntries[i];
     if (e.kind == Kind::Button)
     {
-        if (strcmp(e.key, "CalibrateHands") == 0)
-            g_calibrateHandsButton.store(true);
         if (strcmp(e.key, "WriteMeshList") == 0)
             g_meshListButton.store(true);
         if (strcmp(e.key, "WriteBoneList") == 0)
@@ -292,7 +290,6 @@ void Load()
 bool ConsumeRecenterButton() { return g_recenterButton.exchange(false); }
 bool ConsumeBoneListButton() { return g_boneListButton.exchange(false); }
 bool BoneListPending() { return g_boneListButton.load(); }
-bool ConsumeCalibrateHandsButton() { return g_calibrateHandsButton.exchange(false); }
 bool ConsumeMeshListButton() { return g_meshListButton.exchange(false); }
 
 } // namespace bpvr::settings

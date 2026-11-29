@@ -1867,3 +1867,155 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   Live 08:0x with timing 1 (set at left frames): the left eye's body lagged and the right eye was unchanged, so the
   pose that frame's shift lands in is the other frame's; 2 sets it at right frames.
 - Body mesh piece order may differ per launch (user, to be confirmed on the next launch).
+
+### v0.25 committed; pair hold removed; high detail kept; gun skeleton dump (2026-11-29, 09:08 build)
+
+- **v0.25** committed (a06dd6f, branch gpu-occlusion-and-draw-walker): the gun follows (gun drive), head and body
+  foundation, rendering and performance solid (user).
+- Live (08:29 build): the right-eye head-mesh drift in AER was "Hold position for a pair" itself -- **removed**, with
+  the body-shift timing setting. Gun drive works: the gun attaches and follows the hand, but the gun's root (where
+  it hangs from the bone) is at the BACK of every weapon, so pistols and rifles need very different forward offsets.
+- **High detail (as in ADS):** the pointer aiming puts at `[entity+0x148]` (player and gun) also raises the arms and
+  hands to high detail (user). Kept: picked up the first time it appears per entity (with the object's first 16
+  bytes), written back while the game has it cleared, only while those bytes still match. Aim once per gun.
+- **Gun bones:** the gun entity's own animated owner (vtable `GRB.exe+4645E28`) -> pose / skeleton; each weapon
+  change appends its bones (parent, name hash, local and gun-frame positions) to bpvr_gun_bones.txt, to find a grip
+  bone (names: CRC32 against the game's strings).
+- Hand calibration (user question): ours = conj(controller at the press) * the ANIMATED hand at the press, so it
+  depends on the pose and the controller at that moment and isn't kept; MOHW / AvP use a fixed controller -> hand
+  mapping from saved settings.
+- **Fixed hand mapping (09:12 build, user: "Yes, fixed mapping"):** hand rotation = controller * the hand's pitch /
+  yaw / roll settings (about the controller's axes), always on with the arm IK, saved, the same every launch; the
+  weapon socket (no arm IK) turns the same way. Calibrate hands removed.
+- **Update-rate log (09:16 build, user: was the AER cross-eye the stick turn limited to a frame rate, as in MOHW
+  VR?):** every 2 s while turning or moving, `update rates (...)`: fps, in how many frames the game's yaw
+  (cam.forward) changed and the longest run of repeated yaw between changes, and how often the eye position changed.
+
+### Turn rate, gun grip bones, hand base, high detail dropped (2026-11-29, 09:34 build)
+
+- **Update-rate log (09:25, AER on, ~48 fps):** the game's yaw changes in every frame while stick-turning (99 of 99,
+  ~5 deg per frame) -- not rate-limited like MOHW's 30 Hz. The eye position also changes every frame, ~9.5 cm per
+  frame while running. With AER each eye of a pair is a frame apart, so the pair's eyes sit ~9 cm apart along the
+  movement on top of the IPD: that (not a stepped turn) is the moving cross-eye; the removed pair hold fixed exactly
+  that and made the body lag in the right eye.
+- **High detail via [entity+0x148]: no effect** (pointers picked up and written back, nothing changed) -- removed.
+  Likely the LOD follows the camera's FOV (ADS zooms in); not traced.
+- **Gun bones named** (rifle, 33 bones; CRC32 of the game's strings, `wb-` prefix): 0 wb-gunroot (the back), 3
+  wb-ChargingHandle, 7 **wb-HandRight** (`1BD2DF4E`, the grip), 8 wb-HandRight_SYM, 11 wb-Magazine, 13 wb-Receiver,
+  14 wb-Scope, 15 wb-Stock, 17 wb-Handguard, 18 wb-Foregrip, 19 **wb-HandLeft** (`68D6F1C1`, the secondary grip), 20
+  wb-HandLeft_SYM, 27 wb-Barrel, 28 wb-Muzzle. Gun frame: +Y forward along the barrel, +Z up.
+- **Gun grip:** "Hold the gun by its grip" (default on): gun root = weapon hand IK bone * inv(wb-HandRight in the gun's
+  frame) * the offset, which moves the gun along its own axes and turns it about the grip. Off: the old root-on-bone.
+- **Hand base:** hand = controller * pitch/yaw/roll * base, the base (from the reference pose: wrist -> middle
+  knuckle, pinky -> index knuckles) lining the fingers up with the controller's forward and the back of the hand
+  outward, so the settings are small adjustments about the controller's axes.
+- Rotation settings (hands, gun) step by 1 and 5 degrees (settings::Entry::bigStep).
+- **Turn smoothing (10:12 build, user: stick turning "is just very jarring"):** the game's yaw low-passed for the view
+  and the hands, MOHW VR's frame-rate independent exponential filter (alpha = 1 - e^(-dt/tau)), "Turn smoothing" ms
+  (default 34, 0 off), snapping on jumps over 45 deg. Everything stereo.cpp turns with uses it (eyes, head lock target,
+  controller placement, positional head offset).
+- Live (09:34 build): the grip-based gun placement and the gun-frame / hand-base offsets work well (user). The two
+  weapons' wb-HandRight grips don't align exactly the same: **per-weapon grip profiles** later (more weapons needed).
+
+### Roadmap (user, 2026-11-29)
+1. VR aiming (shots from the gun / controller) and holsters, now that the IK works.
+2. The HUD's per-eye IPD offset; objective markers (the user is looking for a case that shows them).
+3. Later: the holographic optic on **wb-Scope** (gun bone 14); the weapon's attachment data (magnifiers etc., see
+   the weapon-part names `Muzzle`, `Sight`, `Underbarrel`... at GRB.exe+45D92EC); per-weapon grip profiles; the two-handed
+   secondary grip on **wb-HandLeft** (gun bone 19, under wb-Foregrip 18); LOD / high detail (likely FOV-driven).
+- **High res on ADS (user: "either the mesh detail is increased or a blur is removed on ADS"):** not the +0x148
+  pointer. Candidates: a forced mesh LOD, or a near depth-of-field blur on the weapon / arms that hip fire applies and
+  ADS removes. ADS diff state changes to check: player component [58] (`480E2C8`) +0x268 2 -> 5 and +0x278 0x2A -> 0,
+  [43] (`46E6D60`) +0x2D8 1 -> 0x01000003, [57] (`47D4D40`) +0x270 / [61] (`47D3C90`) +0x1F0 0x100 -> 0x1000000, and the
+  camera-like blocks in [60] (`4843B18`) / [63] (`4A52750`).
+
+### VR aim: shots from the gun (2026-11-29, 10:17 build)
+
+- **The shot delegate** (analysis/shot_delegate.txt): the shot processor `GRB.exe+215B7F0` takes the weapon item's
+  provider handle `+0x238` (valid when `[h]` != 0 and int `[h+8]` >= 1), delegate = `[h]`, and calls the invoker
+  `[delegate+0x20]`(delegate, `[delegate]` = object, &shotInfo, item). The player handler's ctor `GRB.exe+34F52E0`
+  builds the delegate at handler `+0x40`: `+0x40` = the handler, `+0x48` = `GRB.exe+35472C0` (the player shot
+  provider: method(handler, shotInfo, item)); `GRB.exe+3529B20` hands the weapon a handle to it (`[handler+0x38]` =
+  &handler+0x40) and stores the aim component handle at `+0x18`, the current weapon at `+0x20`. Then the shot
+  processor fires through firing interface `+0x1b8` with {&shotInfo, item}.
+- **VR AIM (Shots follow the gun, default on):** the delegate's method pointer (`delegate+0x08`, a heap data pointer)
+  -> our wrapper: the original fills the shot, then origin (shot `+0x00`) = the gun's **wb-Muzzle** (`65EF2F27`) and
+  direction (`+0x10`) = the gun's +Y (barrel axis), from the gun entity's transform as the engine placed it at the last
+  frame callback (fresh within 250 ms). Logged every 5 s when shots happen: shots, how many redirected, the angle from
+  the game's own direction.
+- Not yet: the crosshair / laser (aim interface `+0x3a8` etc.), the game's own aim (the camera still drives where the
+  character aims / animates), ADS.
+- **Live 10:41 (10:17 build):** the wrapper ran on every shot, but our direction was ~90 deg from the game's even when
+  aiming at the reticle: the gun entity's 3x4 read in the player's row / column layout gave the wrong axis. The user
+  still saw shots go muzzle -> reticle, and two separate hit decals per shot. **10:53 build:** the gun's frame comes
+  from the bone it hangs from (in our pose at the callback; the engine places the gun exactly there), and the log
+  says how far the entity matrix's +Y is from that (which layout the gun's matrix uses). If two decals remain with the
+  direction right, a second path (the crosshair's aim target, aim interface `+0x3a8` / the aim-target module
+  `GRB.exe+36AB3C0`) still makes a hit of its own.
+- UI: eye offsets in cm (0.05 / 0.5 steps; keys EyeForwardCm / EyeUpCm), Recenter view under Rendering, the
+  animation keep parts as a 4-wide grid. Mesh list: each body piece's mesh resource (`[component+0x38]`, 0x60 bytes)
+  to find what stays the same across launches (the pieces' order doesn't; skinned pieces have no position of their own).
+- **Live 10:56 (10:53 build):** the gun's entity matrix and its bone agree to 0 deg (so the 10:41 "90 deg" was the
+  user pointing away from the reticle); the provider wrapper rewrote every shot (10-40 deg off the game's direction),
+  yet the bullets still went to the reticle: the bullet path reads the crosshair target again. **11:06 build, AIM
+  TARGET:** the player's aim interface (the handler's aim component: handle `handler+0x18`, interface at component
+  `+0x20`, vtable `GRB.exe+4A52AC8`) gets a vtable copy with slot `+0x3a8` (the target point, `GRB.exe+36EC0E0`) moved
+  onto the gun's barrel at the game's own target distance from the muzzle (5 m .. 2 km). (User: keep the origin, compute
+  the end point; MOHW cast its ray in 3 m steps -- a real raycast along the barrel is the next step if needed.)
+- **Body pieces across launches (user):** the order is the same except Arms / Hands swapped and the pistol holster's
+  leg part at 20, its pistol part at 21. Each piece's resource `[component+0x38]` points into an array of 0x18-byte
+  records `{pointer, 0x8000000N_0000000M, a 64-bit value}` (e.g. `00000182EEE093B2`): the 64-bit value looks like a
+  content id -- to be confirmed stable on a second launch, then the grid keys on it.
+- **Live 11:17 (11:06 build):** the provider's direction matched ours (0.0 deg) and the target point was asked for
+  twice per shot, yet the bullets still landed on a reticle ("random which eye's reticle"). **The second aim
+  calculation, per bullet `GRB.exe+3630EA0`** (firing `+0x3d8`): it reads the aim interface's target `+0x3a8`, aim
+  direction `+0x40` (out float4) and **aim ray origin `+0x18`** (returns a pointer to doubles, interface `+0x330`), casts
+  from that origin along that direction (the end scaled by `GRB.exe+498CE00`, the hit via `GRB.exe+1A118A0` / `GRB.exe+364D380`)
+  and turns the bullet from the muzzle toward the hit: muzzle-to-crosshair convergence on the camera's ray, which our
+  stereo moves to each eye in turn. **11:21 build, AIM RAY:** `+0x18` -> our muzzle, `+0x40` -> our barrel (same vtable
+  copy). Log: aim rays from the muzzle per 5 s.
+- Body pieces this launch (user): Mouth's slot showed the beard, Headwear's the mouth, Hair's the headwear, Facial hair's
+  the hair; Arms / Hands swapped; 20 and 21 both pistol holster -- the order shifts per launch: key on the resource ids
+  once a second launch's list confirms them.
+- **Live 11:3x (11:21 build), user:** in ADS the first shot made two things: a tracer along the gun's muzzle with a
+  decal but no impact effect, and a hit at a reticle with an impact effect but no tracer; later shots (full auto)
+  mostly land at the reticle. Ruled out: the aim-target module `GRB.exe+36AB3C0` (raycasts from slots `+0x18` / `+0x40`
+  of the interface at `[ctx+0x18]+0x20`, so it already uses ours) and the shot queue (`GRB.exe+27E37C0` queues the local
+  player's shots, `GRB.exe+27FBB20` drains them into the same shot processor). **11:37 build, LOOK RAY:** the aim
+  interface's look position `+0x10` (`GRB.exe+1460EA0`: returns this+0x2d0) and direction `+0x48` (`GRB.exe+36ED360`:
+  copies this+0x210) -> our muzzle / barrel too ("Look ray from the gun"); they feed the global player look
+  `GRB.exe+5B5FC40` / `+5B5FB00` (forward never read directly; position read by `GRB.exe+1F3C210`, `GRB.exe+282F990`,
+  `GRB.exe+282CAB0`). The gun aim is only valid while the game holds the gun on its in-hand bone.
+- **Body piece ids confirmed (11:04 and 11:26 mesh lists):** all 24 pieces' resource ids (`[[component+0x38]+0x10]`)
+  identical in both launches. The grid now finds each named slot's piece by id (game.cpp MESH IDS: Arms
+  `165C84ED8A6`, Hands `131AC088EB8`, Holster leg `182EEE00E28`, Holster pistol `182EEE00933`, ...); unknown ids
+  (other gear) keep their position.
+
+### Shot pipeline, press to hit (2026-11-29; v0.26)
+
+1. **Input:** the player's fire input (interface `+0x3b0`, `GRB.exe+3333630`) -> fire press / release `GRB.exe+32C9450`
+   -> the fire subsystem (vtable `GRB.exe+49CD6A0`): press `GRB.exe+3320030` sets trigger-held `+0xb9`.
+2. **Per frame while held:** fire subsystem update (slot `+0x90`, `GRB.exe+3327000`) ticks each weapon in `+0xa0`.
+3. **Weapon trigger tick `GRB.exe+2186EB0`:** ammo / CanFire, `weapon+0xf4` (pending shots) ++, dispatch.
+4. **Shot dispatcher `GRB.exe+27E37C0`** (manager global `GRB.exe+5B5F6C8`): the local player's shot is queued
+   (manager `+0x30`), others run now; the queue is drained later by `GRB.exe+27FBB20`, into the same processor.
+5. **Shot processor `GRB.exe+215B7F0`:** builds the shot info; the weapon's provider (delegate `[[item+0x238]]`,
+   invoker `+0x20`) = the player shot provider `GRB.exe+35472C0`: origin = the muzzle (`GRB.exe+2146B70`), direction =
+   toward the aim target `+0x3a8` (mode 3: look position `+0x10` / direction `+0x48`). **[VR AIM: our wrapper writes
+   the muzzle / barrel here.]** Then firing interface `+0x1b8` Shoot (`GRB.exe+3698C80`) with {&shotInfo, item}.
+6. **Shoot** -> firing state machine `GRB.exe+367DFD0` -> Shoot action `GRB.exe+3686230` (fire rate, ammo, per pellet)
+   -> per bullet `GRB.exe+36859A0` -> **`GRB.exe+3630EA0`** on firing `+0x3d8`: target `+0x3a8`, aim direction `+0x40`,
+   aim ray origin `+0x18` -> a ray, the bullet turned from the muzzle toward its hit, random spread. **[VR AIM: all
+   three slots replaced.]** -> the projectile emitter `GRB.exe+2A17340` (pre-check `GRB.exe+2A173F0`, network
+   serialize `GRB.exe+2894AD0`, spawn via emitter vfunc `+0x110`).
+7. **Live with all of that (11:4x):** the tracer + a decal follow the gun (the projectile), but the hit with the impact
+   effect lands at a reticle (no tracer) -- most shots in full auto. So the real hit is a SEPARATE hitscan that
+   doesn't go through those slots: it reads the camera / an eye view directly (the reticle "of whichever eye"), or the
+   aim interface's fields themselves (`+0x330` origin, `+0x180` aim quaternion, `+0x210` look), not its vtable.
+   **Look ray (`+0x10` / `+0x48`) tried and removed** (no effect on the hits; with a helmet the head followed the hand).
+- **MOHW parallel:** the same split -- a cosmetic bullet (`FUN_00A93C30` / `FUN_00606BB0`, the visible tracer) and the
+  authoritative player hitscan (`FUN_007F4D80`), redirected in the end at `GameWorld::RayCast`'s soldier hit-capsule
+  test (`FUN_007D4680`, per cast segment), single player being client-authoritative (Frostbite's local server). Next
+  here: find Breakpoint's hitscan -- callers of the raycast query `GRB.exe+C3B4C0` near the firing code, or readers of
+  the aim interface fields above.
+- Body pieces 3 = Eyelashes, 5 = Eye shader (user).

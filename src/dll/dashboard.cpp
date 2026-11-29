@@ -342,7 +342,7 @@ void DrawMenu(Canvas& c)
         RECT valueRect{valueLeft, r.top, buttonsLeft - 12, r.bottom};
         c.Text(value, valueRect, row, kText, DT_RIGHT);
         const char* labels[4] = {"--", "-", "+", "++"};
-        const int steps[4] = {-10, -1, 1, 10};
+        const int steps[4] = {-e.bigStep, -1, 1, e.bigStep}; // settings::Entry::bigStep (10 unless set)
         for (int b = 0; b < 4; ++b)
         {
             const int left = buttonsLeft + b * (kButtonWidth + kButtonGap);

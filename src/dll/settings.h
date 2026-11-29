@@ -33,13 +33,6 @@ inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbac
                                            // the AER pop-in (live 2026-11-26, no fps cost seen; readback.cpp)
 inline bool kTaaPerEyeHistory = true;      // each eye its own TAA history, previous camera and ping-pong in the game's one
                                            // TAA object (taa.cpp); off: the eyes share it as the game does (ghosting)
-inline bool kAerHoldPairPosition = false;  // a pair's right-eye frame reuses the left frame's head anchor (stereo.cpp AER PAIR
-                                           // POSITION: moving shifted the eye baseline by speed x frame time); off until
-                                           // checked live
-inline int kAerBodyShift = 2;              // (2026-11-29) with the pair position held, the right eye's body moved back by one
-                                           // frame of movement so the head mesh stays at the held eye (stereo.cpp AER PAIR
-                                           // BODY SHIFT): 0 off; 1 / 2 = which frames carry it (1 live: the left -- felt like
-                                           // lag, the right eye unchanged)
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
 inline bool kAntiAliasing = true;          // off: the AA flag, Temporal Injection and the TAA jitter, all off
 inline bool kReflections = true;           // screen-space reflections (the menu's lowest quality still has them on)
@@ -63,8 +56,8 @@ inline int kLogLevel = 1;                  // log.h LOG LEVEL: 0 errors, 1 event
 // ---- CENTRE: body ----
 inline bool kFirstPerson = true;           // eyes at the player's head (game camera until the skeleton is found)
 inline int kHeadBone = -1;                 // -1: the auto head point (centroid of the head cluster, logged); else this bone
-inline float kEyeForward = 0.05f;          // m from the head point toward where the view faces (horizontal)
-inline float kEyeUp = 0.0f;                // m up from the head point
+inline float kEyeForwardCm = 8.0f;         // cm from the head point toward where the view faces (horizontal; 2026-11-29: was m)
+inline float kEyeUpCm = 7.0f;              // cm up from the head point
 inline float kNearClip = 0.0f;             // m, the eyes' near clip plane (0 = the game camera's): close enough to show
                                            // the hat brim / glasses from inside the head (stereo.cpp NEAR CLIP)
 inline bool kPositionalHead = true;        // head movement moves the camera (relative to the recentre point)
@@ -87,11 +80,17 @@ inline char gIkHandNote[2][72] = {"-1 = LeftHand", "-1 = RightHand"}; // live no
 inline bool kWeaponToController = false;   // the gun hangs from kGunAttachBone (game.cpp GUN ATTACHMENT: its attachment link
                                            // re-pointed, the engine carries it); without the arm IK Prop_RightHand also goes
                                            // to the weapon hand's controller (game.cpp WEAPON SOCKET)
-inline int kGunAttachBone = 400;           // the bone the gun is attached to (400 = Prop_RightHand)
+inline bool kGunUseGrip = true;            // (2026-11-29) the gun held by its grip bone wb-HandRight on the IK'd hand bone (the
+                                           // weapon hand's RightHand / LeftHand); off: its root on kGunAttachBone
+inline int kGunAttachBone = 400;           // without the grip: the bone the gun's root is attached to (400 = Prop_RightHand)
 inline int kGunGameBone = 460;             // only while the game hangs it from this bone (460 = its in-hand weapon bone; slung
                                            // 509, holstered elsewhere); -1 = whatever bone the game uses
-inline float kGunOffsetCm[3] = {0.0f, 0.0f, 0.0f}; // the gun from that bone, along the bone's own X / Y / Z, cm
-inline float kGunRotDeg[3] = {0.0f, 0.0f, 0.0f};   // and turned about its X / Y / Z, degrees
+inline float kGunOffsetCm[3] = {0.0f, 0.0f, 0.0f}; // the gun moved along its own X right / Y forward / Z up (with the grip; else the bone's axes), cm
+inline float kGunRotDeg[3] = {0.0f, 0.0f, 0.0f};   // and turned about its own X / Y / Z (with the grip: about the grip), degrees
+// VR AIM (2026-11-29; game.cpp VR AIM): the shots leave the gun's wb-Muzzle along its barrel (the player's shot
+// provider delegate wrapped), not from the muzzle toward the camera's crosshair.
+inline bool kAimFromGun = true;
+inline char gAimNote[72] = "draw a gun";
 inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
 // Hand offsets (2026-11-28, user: the hands sat at the controller's tip, not the palm): the wrist target moved from the
 // controller's tracking origin (SteamVR's raw device pose) in the controller's own frame, cm, per hand (left, right):
@@ -99,8 +98,8 @@ inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
 inline float kHandForwardCm[2] = {0.0f, 0.0f};
 inline float kHandUpCm[2] = {0.0f, 0.0f};
 inline float kHandOutCm[2] = {0.0f, 0.0f};
-// Hand rotation (2026-11-28, user: "both hands are rotated 90 degrees to the left"): the calibrated hand turned about
-// the controller's own axes, degrees: pitch (right axis), yaw (up axis), roll (forward axis).
+// Hand rotation (2026-11-29, fixed mapping as in MOHW / AvP; Calibrate hands removed): the controller -> hand bone
+// rotation, about the controller's own axes, degrees: pitch (right axis), yaw (up axis), roll (forward axis). Saved.
 inline float kHandPitchDeg[2] = {0.0f, 0.0f};
 inline float kHandYawDeg[2] = {0.0f, 0.0f};
 inline float kHandRollDeg[2] = {0.0f, 0.0f};
@@ -142,6 +141,8 @@ inline bool kGripDoubleTapBumpers = true;  // grip double tap = LB / RB, only on
 inline bool kBothRestsStart = true;        // both thumbrests held together = Start
 inline float kBothRestsSeconds = 0.6f;     // how long
 inline float kStickFullDeflection = 0.92f; // VR stick travel that counts as full
+inline float kTurnSmoothingMs = 34.0f;    // (2026-11-29) the game's yaw low-passed for the view and the hands, ms time constant
+                                           // (stereo.cpp TURN SMOOTHING; MOHW VR's filter); 0 = off
 
 // ---- The table the dashboard tab draws ----
 enum class Column
@@ -171,6 +172,7 @@ struct Entry
     const char* note;  // shown dimmed after the value, or nullptr
     int grid = 0;      // Toggle only, > 0: drawn as one cell of a grid this many cells wide, the label on the button (lit = on);
                        // consecutive grid toggles fill the rows
+    int bigStep = 10;  // Int / Float: the outer buttons step by this many steps (the inner by one)
 };
 int EntryCount();
 const Entry& EntryAt(int i);
@@ -187,7 +189,6 @@ const char* PatchGameIniNote(); // what PatchGameIni did, for the log (it can't 
 bool ConsumeRecenterButton();
 bool ConsumeBoneListButton(); // "Write bone list" (game thread)
 bool BoneListPending();       // pressed, not yet written
-bool ConsumeCalibrateHandsButton(); // "Calibrate hands" (game thread)
 bool ConsumeMeshListButton();       // "Write mesh list" (game thread)
 
 } // namespace bpvr::settings
