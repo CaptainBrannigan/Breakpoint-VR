@@ -4,6 +4,7 @@
 #include "settings.h"
 
 #include <windows.h>
+#include <intrin.h>
 
 #include <algorithm>
 #include <array>
@@ -2778,6 +2779,9 @@ GunAim g_gunAim;
 std::atomic<long long> g_shotsSeen{0}, g_shotsAimed{0};
 std::atomic<float> g_lastShotTurnDeg{0.0f};
 
+uintptr_t ResolveHandle(uintptr_t at); // THE GUN, below
+std::atomic<long long> g_spreadZeroed{0}, g_recoilDropped{0};
+void NoSpreadFrame(); // NO SPREAD, below
 void ShotWrapper(void* object, float* shot, void* item, void* extra)
 {
     ShotFn orig = nullptr;
@@ -2788,6 +2792,8 @@ void ShotWrapper(void* object, float* shot, void* item, void* extra)
         return; // can't happen: only objects we hooked point here
     orig(object, shot, item, extra);
     ++g_shotsSeen;
+    NoSpreadFrame(); // NO SPREAD, per shot: the game rewrites setting 0x3b every frame with the current spread, so
+                     // it is zeroed here, right before Shoot / the per-bullet code reads it
     if (!settings::kAimFromGun || !shot)
         return;
     GunAim a;
@@ -2915,6 +2921,84 @@ float* AimDirHook(void* iface, float* out, void* a, void* b)
     out[2] = aim.dir[2];
     out[3] = 0.0f;
     return r;
+}
+
+// NO SPREAD (settings::kNoSpread, 2026-11-29). The per-bullet code GRB.exe+3630EA0, before its aim-ray work, asks
+// GRB.exe+2A93830 for game setting 0x3b (via GRB.exe+2A479B0: table [[GRB.exe+5B5D628]+0x88], entry [table][0x3b] ->
+// record, the value = float at record +0x24), keeps it at +0x14c and RETURNS when it is ~0. Otherwise it builds the
+// bullet's end point in the ACTIVE CAMERA (GRB.exe+364D380: the camera object's pose +0xE0..+0x12C, the spread scaled
+// by its FOV +0xAD0, a random angle) and turns the bullet from the muzzle toward it: the spread, and the hit at the
+// reticle of whichever eye the camera holds (AER). Only that function reads setting 0x3b. So it is kept at 0 (the
+// game's own value put back when the toggle goes off): the shots keep the provider's muzzle and barrel, no spread.
+// (Firing component +0x700, the first try, read 0 in every shot: not this.)
+float g_spreadGameValue = 0.0f;
+bool g_spreadSaved = false;
+std::atomic<float> g_spreadSeen{-1.0f};
+
+void NoSpreadFrame()
+{
+    uintptr_t mgr = 0, table = 0, array = 0, slot = 0, rec = 0;
+    if (!Read(Base() + 0x5B5D628, &mgr) || !mgr || !Read(mgr + 0x88, &table) || !table || !Read(table, &array) || !array ||
+        !Read(array + 0x3b * 8, &slot) || !slot || !Read(slot, &rec) || !rec)
+        return;
+    float v = 0.0f;
+    if (!Read(rec + 0x24, &v))
+        return;
+    if (settings::kNoSpread)
+    {
+        if (v != 0.0f)
+        {
+            if (!g_spreadSaved)
+            {
+                g_spreadGameValue = v;
+                g_spreadSaved = true;
+                BPVR_LOG("no spread: setting 0x3b (record %p +0x24) = %.4f -> 0", reinterpret_cast<void*>(rec), v);
+            }
+            Write(rec + 0x24, 0.0f);
+            ++g_spreadZeroed;
+        }
+    }
+    else if (g_spreadSaved && v == 0.0f)
+    {
+        Write(rec + 0x24, g_spreadGameValue);
+        g_spreadSaved = false;
+        BPVR_LOG("no spread: setting 0x3b back to %.4f", g_spreadGameValue);
+    }
+    g_spreadSeen.store(v);
+}
+
+// NO RECOIL (settings::kNoRecoil, 2026-11-29). The recoil GRB.exe+36E0620 (read in full, FUNCTION_MAP) adds its kick
+// straight into the aim component -- not through the interface's vtable (an AddAimAngle filter there caught nothing):
+// the interface's angle array +0x4B0 [layer][source][axis] (floats, +0x4B0 + ((layer * 11 + source) * 3 + axis) * 4) at
+// layer 0 / 1, source 0, yaw and pitch, with the dirty flag +0x170. So at every frame callback, after the game's update
+// has run the recoil, those (and roll) go back to 0 with the dirty flag set; with the hands aiming the gun the kick only
+// pulled the game's camera aim off it. Logged: the largest angle cleared per 5 s. (Its positional kick, a double at
+// interface +0x238, is left alone: the position's base value is unknown.)
+std::atomic<float> g_recoilMaxDeg{0.0f};
+
+void NoRecoilFrame()
+{
+    const uintptr_t iface = g_aimIface.load(std::memory_order_relaxed);
+    if (!settings::kNoRecoil || !iface)
+        return;
+    float a[2][3] = {};
+    const uintptr_t at[2] = {iface + 0x4B0, iface + 0x4B0 + 11 * 3 * 4}; // layer 0 / 1, source 0
+    bool any = false;
+    for (int layer = 0; layer < 2; ++layer)
+        if (ReadBytes(at[layer], a[layer], sizeof(a[layer])))
+            for (float v : a[layer])
+                if (v != 0.0f)
+                {
+                    any = true;
+                    g_recoilMaxDeg.store(std::fmax(g_recoilMaxDeg.load(), std::fabs(v) * 57.29578f));
+                }
+    if (!any)
+        return;
+    const float zero[3] = {};
+    WriteBytes(at[0], zero, sizeof(zero));
+    WriteBytes(at[1], zero, sizeof(zero));
+    Write(iface + 0x170, static_cast<uint8_t>(1));
+    ++g_recoilDropped;
 }
 
 float* AimPointHook(void* iface, float* out, void* a, void* b)
@@ -4108,6 +4192,8 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         if (haveGunFrame && (settings::kGunGameBone < 0 || gunNowBone == settings::kGunGameBone)) // in the hands, not slung
             UpdateGunAim(gun.ent, gunWorldPos, gunWorldRot);
     }
+    NoRecoilFrame(); // NO RECOIL: after the game's update ran the recoil
+    NoSpreadFrame(); // NO SPREAD: setting 0x3b kept at 0
     snprintf(settings::gAimNote, sizeof(settings::gAimNote), "%s", !haveGun ? "draw a gun" : g_shotsAimed.load() ? "shots from the muzzle" : "fire to check");
     RestoreGunBone(s); // GUN DRIVE: after the measurement above, the game's own local back
     static unsigned long long nextLog = 0;
@@ -4164,9 +4250,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                     a = g_gunAim;
                 }
                 BPVR_LOG("vr aim: %lld shots, %lld sent from the gun's muzzle along its barrel, %lld target points moved onto it, %lld aim rays from the muzzle (the last one %.1f deg from the game's own "
-                         "direction); muzzle %.2f %.2f %.2f from the player, barrel %.2f %.2f %.2f (the gun entity matrix's +Y %.0f deg from it)",
+                         "direction); muzzle %.2f %.2f %.2f from the player, barrel %.2f %.2f %.2f (the gun entity matrix's +Y %.0f deg from it); "
+                         "spread setting 0x3b zeroed in %lld frames (read %.3f), recoil cleared in %lld frames (the largest %.2f deg)",
                          seen, aimed, g_aimPointCalls.exchange(0), g_aimRayCalls.exchange(0), g_lastShotTurnDeg.load(), a.origin[0] - player[0], a.origin[1] - player[1], a.origin[2] - player[2], a.dir[0],
-                         a.dir[1], a.dir[2], g_aimMatrixDeg);
+                         a.dir[1], a.dir[2], g_aimMatrixDeg, g_spreadZeroed.exchange(0), g_spreadSeen.load(), g_recoilDropped.exchange(0), g_recoilMaxDeg.exchange(0.0f));
             }
         }
         s.gunDrives = 0;

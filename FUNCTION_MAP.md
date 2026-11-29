@@ -2019,3 +2019,83 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   here: find Breakpoint's hitscan -- callers of the raycast query `GRB.exe+C3B4C0` near the firing code, or readers of
   the aim interface fields above.
 - Body pieces 3 = Eyelashes, 5 = Eye shader (user).
+- **Replication (2026-11-29, analysis/shot_net.txt):** the projectile emitter `GRB.exe+2A17340` -> pre-check
+  `GRB.exe+2A173F0` -> the network serialize `GRB.exe+2894AD0` packs the projectile's own data: the position (`[shot]`
+  0..0xF -> message +0x38) and the direction (`[shot]+0x10` -> two angles via `GRB.exe+19FD0C0`, quantized into message
+  +0x70 / +0x74, a third value +0x78) -> emitter vfunc `+0x110` spawns. So the replicated shot already carries OUR muzzle /
+  barrel (the tracer along the gun); the reticle hit with the impact effect is not built from this message.
+- **"Whichever eye":** the only thing that knows an eye's position is the render view we set per eye (with AER the main
+  view alternates eyes per frame). The global camera pose copy `GRB.exe+5B5D8A0` (written by `GRB.exe+25F28B0`; getters
+  `GRB.exe+256CEC0` pose, `GRB.exe+256CEB0` a vector; read by `GRB.exe+2598E80`) is read from `GRB.exe+21166D0`,
+  `+2618F70`, `+276B610`, `+2AC29E0`, `+2B92180`, `+33F9E90`, `+33FB5B0`, `+344AF80` -- none in the firing code
+  (`GRB.exe+36xxxxx`); not yet checked which one runs per shot.
+- Discriminating test: AER off (engine two-view: main view = the left eye every frame) -- if the reticle hits then land
+  at ONE eye's reticle every time, the hit reads the main render view's pose. Also: ADS's first shot following the gun
+  suggests the hit path is skipped / different for a first, fully accurate ADS shot (spread / recoil state).
+- **User (12:1x):** AER is why the reticle hit picks an eye at random (no pattern per shot); on the last few ADS shots
+  there was no simultaneous reticle hit, only the muzzle one (to be reconfirmed). Working assumption: the reticle hit
+  comes with the spread / recoil step.
+- **Spread** (analysis/spread_recoil.txt): `GRB.exe+3691240` (called directly from `GRB.exe+3658990`, no vtable slot)
+  rebuilds the **firing component's `+0x700`** every frame = the weapon's base spread (`[[comp+0xC8]]` vfunc `+0x140`) +
+  the accumulator `+0x550` (`GRB.exe+3639960`), capped at 1. The per-bullet entry `GRB.exe+36859A0` is the same class
+  (handle `+0xC8`, interface `+0x20`, sub-object `+0x3d8` -> `GRB.exe+3630EA0`); the component = the weapon item's
+  handle `+0x190` (vtable `GRB.exe+4A3D528`). **12:20 build, NO SPREAD:** `+0x700` zeroed in the shot wrapper (after the
+  provider, before Shoot / the per-bullet code).
+- **Recoil:** `GRB.exe+36E0620` (size 0xF72, curve-driven) reads the aim interface's angles (`+0x248`, limits `+0x1f0` /
+  `+0x208`) and adds kicks; AddAimAngle `+0x260` = `GRB.exe+36EA790` (this, float delta, int axis, int source, int
+  layer) -> `+0x4B0 + ((layer*11 + source)*3 + axis)*4`. **NO RECOIL:** our aim vtable copy's `+0x260` drops additions
+  called from inside the recoil function (return address) and all on source 8 (scope sway).
+- Log: per 5 s, shots with the spread zeroed (and the last value) and the dropped recoil / sway additions.
+- **Live 12:2x (12:20 build): neither took effect.** The firing component's `+0x700` read 0.000 in every shot we zeroed
+  (so it is not the spread the shot uses, or not set yet at the provider), and 0 recoil / sway additions came through
+  the aim interface's AddAimAngle slot `+0x260` (the recoil doesn't add through that interface's vtable). Next: the
+  random spread inside the per-bullet code `GRB.exe+3630EA0` (its LCG `[GRB.exe+596AC78]` and where its magnitude
+  comes from), and where `GRB.exe+36E0620` actually writes its kick.
+- **The whole recoil, read (`GRB.exe+36E0620(recoil, dt, ctx)`, ctx `+0x18` = the aim COMPONENT, its interface at
+  `+0x20`):** for each active kick in `[recoil+0x20]` (count u16 `+0x2a`): progress along its curves (handles at kick
+  `+0x40` / `+0x48` / `+0x50` / `+0x58` / `+0x60` / `+0x68` / `+0x70`, sampled by `GRB.exe+1CDCD0`, scaled by the kick's
+  `+0x78..+0x9c` and the recoil's `+0x154..+0x15c`, ADS / stance factors via interface `+0x958` / `+0x970`); finished
+  kicks are freed. Then it **writes the aim component directly** (no vtable call, hence 0 through AddAimAngle):
+  `comp+0x4D0` / `+0x4D4` += (1-w) * yaw / pitch and `comp+0x554` / `+0x558` += w * yaw / pitch -- the interface's angle
+  array `+0x4B0` (layer 0, source 0) and `+0x534` (layer 1, source 0) -- each with the dirty flag `comp+0x190`
+  (interface `+0x170`) = 1; and a positional kick `comp+0x258` (double; interface position `+0x230..`) += the kick.
+  Its own outputs go to recoil `+0x70..+0xA8` (a transform, from `GRB.exe+36B2850`), `+0x118` / `+0x11C`,
+  `+0x144..+0x14C`, `+0x178`, `+0xB0`.
+- So "no recoil" = keep the player's aim interface `+0x4B0` / `+0x4B4` and `+0x534` / `+0x538` (source 0 yaw / pitch, both
+  layers) at 0 and the position kick out, written after the recoil runs (the frame callback), the dirty flag set. The
+  AddAimAngle filter in the aim vtable copy catches nothing and can go.
+- **12:35 build, NO RECOIL (per frame):** at the frame callback the player's aim interface `+0x4B0..+0x4B8` (layer 0,
+  source 0, yaw / pitch / roll) and `+0x534..+0x53C` (layer 1, source 0) go back to 0 with the dirty flag `+0x170` set,
+  whenever they're not 0. Log: frames cleared and the largest angle (deg, assuming radians). The AddAimAngle filter
+  is removed. The positional kick (`+0x238` double) is not touched.
+- **The per-bullet spread / reticle convergence, found (2026-11-29, analysis/bullet_weight.txt, setting_lookup.txt):**
+  `GRB.exe+3630EA0` gets the aim interface from a global (`GRB.exe+24140C0`: `[[GRB.exe+5B59838]]` vfunc `+0x90`), asks
+  `GRB.exe+2A93830` for **game setting `0x3b`** (`GRB.exe+2A479B0`: table `[[GRB.exe+5B5D628]+0x88]` (`GRB.exe+3939C0`),
+  `[[table] + 0x3b*8]` -> record, value = float at record `+0x24`) into `+0x14c`, and **returns when it is ~0** (the
+  shot keeps the provider's origin / direction). Otherwise `GRB.exe+364D380` builds the end point in the **active
+  camera** (`[GRB.exe+5A65B68]`-resolved camera via `GRB.exe+10C27F0`: pose `+0xE0..+0x12C`, FOV `+0xAD0`; random angle,
+  radius = the spread) and the bullet turns from the muzzle toward it: the spread AND the reticle-of-whichever-eye hit.
+  `GRB.exe+2A93830` has no other caller.
+- **Build after 12:35 (not installed: the game was running), NO SPREAD:** setting 0x3b kept at 0 each frame (the game's
+  value logged once and put back when the toggle goes off). The firing component `+0x700` zeroing is removed.
+- **Live 12:46 (12:42 build):** slow fire now follows the gun every time, hip fire included; rapid single shots and
+  full auto revert to the camera aim. The log: setting 0x3b is REWRITTEN BY THE GAME EVERY FRAME (zeroed in ~200
+  frames per 5 s; read 0.001-0.078 while firing, 0.0729 at the start): it's the current spread, not a fixed setting, so
+  the once-per-frame zero only held when it landed between the game's write and the shot. **Next build:** also zeroed
+  in the shot wrapper, per shot, right before Shoot / the per-bullet code. Recoil clears were small (0.17-1.66 deg).
+- **Live 12:5x (12:51 build): FIXED (offline).** Zeroing setting 0x3b per shot did it: every shot follows the rifle,
+  hip fire and ADS, single and full auto (user verified on an explosive target). **Committed as v0.5.**
+
+### Roadmap after v0.5 (user, 2026-11-29)
+1. **Hip fire's shoulder animation:** from the hip the character first shoulders the rifle, delaying the shot and
+   pulling our bones. Look in the firing state machine (`GRB.exe+367DFD0` / Shoot action `GRB.exe+3686230`) for the
+   "raise before firing" condition, or keep the weapon in its ready / shouldered state.
+2. **ADS from the optic's alignment** (online: other players see where we aim; gun down, where we look): detect the
+   eye lining up with wb-Scope / the barrel and press ADS through the virtual pad; while ADS, keep the body pieces shown
+   (the game's ADS sets the hide bit +0x58 0x04 on every piece: MESH HIDE would clear it) and keep our bone edits over
+   the ADS pose.
+3. **Head look for others:** only through what the game itself replicates (its aim / look angles), by driving the
+   game's aim from the headset -- no custom networking between modded clients.
+4. **The body faces the head:** keep the character's facing on the view's yaw so walking backwards doesn't turn it
+   around (the strafe / aiming locomotion: find the flag or input that keeps it).
+5. UI per eye, objective markers.

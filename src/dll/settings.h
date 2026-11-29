@@ -91,6 +91,9 @@ inline float kGunRotDeg[3] = {0.0f, 0.0f, 0.0f};   // and turned about its own X
 // provider delegate wrapped), not from the muzzle toward the camera's crosshair.
 inline bool kAimFromGun = true;
 inline char gAimNote[72] = "draw a gun";
+inline bool kNoSpread = true;             // (2026-11-29) game setting 0x3b kept at 0: the per-bullet camera spread / convergence
+                                           // skipped (game.cpp NO SPREAD)
+inline bool kNoRecoil = true;             // the recoil's kick (GRB.exe+36E0620, written into the aim angles) cleared each frame
 inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
 // Hand offsets (2026-11-28, user: the hands sat at the controller's tip, not the palm): the wrist target moved from the
 // controller's tracking origin (SteamVR's raw device pose) in the controller's own frame, cm, per hand (left, right):
