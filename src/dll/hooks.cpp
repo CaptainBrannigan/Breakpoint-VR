@@ -3,6 +3,8 @@
 
 #include "hooks.h"
 
+#include "game.h"
+
 #include "readback.h"
 #include "rendersize.h"
 #include "suntiles.h"
@@ -81,6 +83,9 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
         pad.bLeftTrigger = vr.leftTrigger;
     if (vr.rightTrigger > pad.bRightTrigger)
         pad.bRightTrigger = vr.rightTrigger;
+    // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
+    if (game::AdsWanted())
+        pad.bLeftTrigger = 0xFF;
     // Consumers skip a packet number they've seen: bump it whenever what we report changes.
     static XINPUT_GAMEPAD last{};
     static DWORD extra = 0;

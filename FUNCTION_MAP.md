@@ -2099,3 +2099,215 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
 4. **The body faces the head:** keep the character's facing on the view's yaw so walking backwards doesn't turn it
    around (the strafe / aiming locomotion: find the flag or input that keeps it).
 5. UI per eye, objective markers.
+
+### Hip-fire raise: the trigger gates (2026-11-29, after v0.5)
+- **Weapon trigger tick `GRB.exe+2186EB0(item)`** (analysis/trigger_tick.txt): sets item `+0x12E` = 1; fails with code 5
+  when item byte **`+0x12C`** != 0, code 3 when firing interface `+0x1c0` CanFire is false, code 4 on ammo
+  (`GRB.exe+2144C20` -> `GRB.exe+2144C60` / `GRB.exe+2144980`, the magazine via interface `+0x140`); else `item+0xF4`++, dispatch
+  `GRB.exe+27E37C0`, then interface `+0x1a0`. Failures report through interface `+0x190`.
+- **`+0x12C` writers** (analysis/item12c.txt, gate_writers.txt, block_setters.txt): setter `GRB.exe+2198630` (through
+  `GRB.exe+2143060`) from the weapon swap / equip character states (enter `GRB.exe+351ED30` = 1, exit `GRB.exe+34FFB10` = 0;
+  the state's update `GRB.exe+353F700` switches on its step +0x22); the dual-weapon pick `GRB.exe+215FBA0`; a timed block
+  `GRB.exe+21687F0` / release `GRB.exe+2182F30` (timer +0x100). None is the raise.
+- **CanFire `GRB.exe+3697E20`** = byte `[[iface+0x120]+0x58]` (the firing state machine object): copied from the fire mode's
+  record (`GRB.exe+3691AE0`, record +0x35), set by the follow-up states created after a shot (`GRB.exe+3692D20`,
+  `GRB.exe+3692D60`), cleared at `GRB.exe+3688E80` / `GRB.exe+3692FA4..` -- the fire-mode cycle (semi-auto release).
+- Firing state machine `GRB.exe+367DFD0`: states [+8] 0 / 1 / 2, sub-state [[+0x10]+0x18]; state 1's extra gate at
+  firing +0x870 = a timer (`GRB.exe+2A9EFD0`, value +0xF40). Shoot action `GRB.exe+3686230`: the fire-request age
+  (`now - [x+0x38c] < DAT`) and ammo `GRB.exe+211A2D0`. The fire subsystem press `GRB.exe+3320030` / ticks
+  `GRB.exe+3327000` and the dispatcher queue (drained in full each frame, `GRB.exe+27FBB20`) don't wait either.
+- So no raise gate statically in the trigger -> shot path: it holds the shot before the trigger tick (the input / the
+  character's fire request) or after the provider. **Build 13:29: live "fire gates" log** per VR trigger pull
+  (the weapon's +0x12C, CanFire, firing state / sub-state, pending +0xF4 from the pull to the first shot through the
+  provider, with times; the game's ADS / high detail [entity+0x148]).
+
+### ADS from alignment (2026-11-29, build 13:29)
+- Sight line = the bore (wb-Muzzle along the gun's +Y) raised "Sight line above the bore" (7 cm) along the gun's +Z;
+  an eye (both eyes' world positions from stereo.cpp, AER or not) within "Lined up within" (4 cm, release at 1.5x),
+  5..100 cm behind the muzzle -> the virtual pad holds LT (hooks.cpp AddVrPad). "Body stays in ADS": MESH HIDE clears
+  the game's bit 0x04 on the pieces left shown. The bone edits are not gated on ADS.
+- **Live 13:36 (13:29 build), fire gates:** from the relaxed stance a pull fired after 313-343 ms with every weapon gate
+  already open the whole time (blocked +0x12C 0, CanFire 1), even when the trigger was released before (the request is
+  buffered); while shouldered (a shot < ~1 s before) or in ADS: 15-31 ms. So the hold is the character's stance,
+  above the weapon (user: the delay returns once the "shoulder rifle" pose ends with no further shots). The game's ADS
+  = high detail [player+0x148] != 0 (on in every ADS pull).
+- **Build 13:48: stance diff** (game.cpp STANCE DIFF): snapshots of the player entity, its components (0x800), the
+  objects their first 0x400 bytes point to (0x400), the weapon item and its firing component -- relaxed R1 / R2 (3 s
+  after the last shot, 1 s apart), at a delayed first shot B and 0.7 s later C; dwords with R1 = R2, B = C, R != B
+  counted over up to 6 events -> bpvr_stance_diff.txt.
+- **ADS camera (user 13:4x):** the alignment ADS "zooms in" and the view moved down and right while the rifle stayed
+  up: the eyes ride the head point, which the game's ADS aim pose drops onto the stock. The projection builder
+  `GRB.exe+60BAE0` (via UpdateMatrices `GRB.exe+623F00`) takes its FOV from view +0x44, which we write each frame, so
+  the zoom is most likely the eye moving forward / down; build 13:48 logs the game's own requested FOV ("game fov").
+  **ADS head hold** (stereo.cpp HeadAnchor): while [player+0x148] != 0 the head point keeps its body-frame offset from
+  4 frames before, easing back over 0.25 s.
+- **Head base (user: recenter doesn't give the same camera position):** "Set standing height" stores the headset's
+  height above the floor (standing space, rig z); with it, the positional head counts its height from that, and a
+  recenter takes only the facing and the floor position.
+- **Live 14:01 (13:48 build):** the game's ADS FOV never reaches the eyes (it asks 50 -> 26.4 deg over ~0.3 s, the eyes
+  keep 100.2): no real zoom. The ADS flag [player+0x148] sets only ~350 ms after LT (the end of the shouldering), so
+  the head hold engaged after the head had dropped. **Build 14:07:** the hold starts at the request (the alignment's
+  LT, the controller's LT, or the flag).
+- **Head lock neutral (user: recentering changes the pitch; the idle animation moves the head):** the head lock writes
+  view * neck offset * D^strength * NEUTRAL, the neutral = the head's ANIMATED model rotation taken at the recenter (the
+  idle's nod at that moment). **Build 14:07, "Head base from the bind pose":** the neutral = the head bone's model
+  rotation in the reference pose [owner+0x1F0] (computed with the hand base). The user's Neck pitch (9) was tuned
+  against the old neutral. User's ini: PositionalHead 0 (the standing height only matters with it on).
+- **Stance diff, 1 event (14:02; the player turning, so rotations are noise):** leads -- firing component +0x518 0 -> 1,
+  +0x284 1 -> 0, +0x4A8 1 -> 0, +0x400 / +0x404 0 -> -1, +0x074 0 -> 312.9; player component [62] (vtable
+  `GRB.exe+4A52750`) +0x6D8 2 -> 0, +0x6E0 -2 -> 0; component [44] (vtable `GRB.exe+46C7978`) +0x448 0.643 (cos 50) ->
+  0.423 (cos 65); component [39] (vtable `GRB.exe+4A350F8`) +0x50 / +0x54 -> 0; object [52]+0x50 (vtable
+  `GRB.exe+46ACC58`) +0x160..+0x170 1.52 -> 1.93. Build 14:07: relaxed pair 2 s after a shot, 0.5 s apart; up to 10 events.
+- **Live 14:19 (14:07 build):** the bind-pose head base came out yawed 90 deg right: the reference pose's head +Y points
+  to model +X (0.98, 0, -0.21). **Build 14:27:** the base is turned about the model's up by the whole quarter turns
+  between it and the animated head (rounded, so no idle in it). ADS: at the request the live head point was already
+  ~17 cm back, 6 down, 7 right of the held one (the aim pose moves the upper body at once; hips / legs animated), so
+  the held eyes and hands left the torso behind: "both arms shift up and left". **Build 14:27:** the hold's held - live
+  (world) goes into the root body offset (`SetAdsBodyShift`), so the body stays under the eyes.
+- **Stance diff, 4 of 4 events (14:20-14:22):** player component with vtable **`GRB.exe+480E2C8`** (index 57) int
+  **+0x268: 2 relaxed -> 7 shouldered**. The rest is float jitter, counters (component [42] +0x764, [53] +0x108),
+  anim-graph node ids ([23]+0x3E8 object, vtable `GRB.exe+4665FF0`), component [42] (vtable `GRB.exe+46E6D60`) +0x45C
+  0 -> ~46.8 and +0x4B8 3.50 -> 1.31, firing component +0x074 / +0x158. Writers of +0x268 statically (stance268.txt):
+  `GRB.exe+2065020` (-1), `GRB.exe+20B2800`, `GRB.exe+20E4150`, unnamed `GRB.exe+20B953F` -- not yet tied to the class.
+  **Build 14:27:** "stance state" log of +0x268 changes (with +0x260..+0x27C); test toggle "Keep rifle shouldered"
+  writes 7 over 2.
+- **Live 14:50 (14:27 build):** the stance lead +0x268 read 0 the whole session (never 2 / 7): a false lead, so "Keep
+  rifle shouldered" did nothing; removed with the stance diff. Hip shots still 312-360 ms. The head base (quarter-turn
+  correction 90 deg; the animated head was 87.6 deg from the reference) works: recenter as intended (user).
+- **The animation component's main update** `GRB.exe+AFBC30(comp, flag)` (slot +0x270; graph +0x50 runs nested in it):
+  its step = the WORLD clock's dt, float `[[comp+0x10]+0x18]+0xF50` (the same clock object the fire-rate timer
+  `GRB.exe+2A9EFD0` reads at +0xF40), zero when the flag is set or comp +0x3B8 bit 4; scaled later by comp +0xD0 / +0xD4
+  for some terms. Shared by everything, so not a per-character speed.
+- **Build 15:03, SKIP RAISE (user: cancel the animations and trigger their states):** from a fire pull / an ADS press
+  until the shot / the ADS flag [player+0x148] (0.6 s at most), the player's +0x270 update runs "Skip raise animation"
+  (6) extra times per frame (our vtable copy calls the original again; nested edit points skip our edits): the
+  shouldering should finish in a frame or two and the graph's own events trigger the states. Log "skip raise:".
+- **Live 15:17-15:19, SKIP RAISE:** relaxed hip shot 313-344 ms with 0 extra steps, 250-266 with 1 (2x), 187-219 with
+  12 (13x): ~145 ms scale with the animation, **~185 ms don't** -- a fixed hold outside the animation's progress. The
+  user also saw the speed-up still flash the most displaced pose, and (side effect) the bullet impacts that sometimes
+  froze until they vanished (a quirk of the no-spread / no-recoil shots) played out normally while it was on.
+- **Build 15:31, FIRE INPUT:** the player's fire-input object (vtable `GRB.exe+49D4B60`, 312 slots, ctors
+  `GRB.exe+32D1040` / `GRB.exe+32CA4C0`; +0x3b0 input entry `GRB.exe+3333630`, +0x3a8 press `GRB.exe+32C9450`, fire
+  subsystem [obj+0x418] trigger-held +0xB9) gets its own vtable copy; per pull the log gives when the input entry,
+  the press and trigger-held came, and the shot. Test toggle "Fire at the pull" calls the original press at the VR
+  trigger's pull / release.
+- **User (15:3x):** the raise / ADS animation still shows with Animation off ("the hands get pulled in and the torso
+  rotates" -- another layer); cancel it, but keep the game's aim state, which is what other players see (replication).
+  Note: the model-space pose [owner+0x200] only gets our head / arm / gun subtrees mirrored at point 6, not the
+  Animation-off torso. **Build 15:44, AFTER US:** at the frame callback, once a second during the raise / ADS (and
+  every 10 s as a baseline): the bones whose local [owner+0x1F8] differs from what our last edit point left, the bones
+  where [owner+0x200] is off our locals walked (cm), and the character's facing change since the start.
+- **Live 18:34 (15:44 build):** the fire-input object was NOT found (not at a component's start nor behind its
+  pointers), so "Fire at the pull" never pressed (shots 188-203 ms as with Skip raise). AFTER US: at rest
+  [owner+0x200] is off our locals in ~41-55 bones; **during each raise / ADS transition in 278** (54 once ADS is on):
+  the transition is blended in the model-space pose, which got only our head / arm / gun subtrees. The local pose
+  differs from point 6 in ~100 bones at every check (baseline too: the next frame's graph output, 16 ms later; arm
+  helper / finger bones of parts 5 / 6 / 7 / 8 / 9). Facing: +0.3 deg in ADS (no body turn).
+- **Build 18:37:** "Block transition blends" (on): at point 6 our WHOLE pose (all bones, walked) goes into
+  [owner+0x200] whenever Animation off / the head lock / the arm IK is on. The fire-input search also finds the object
+  embedded inside a component (a qword = the vtable at some offset) or one pointer deeper. If still missing: look in
+  the player manager [GRB.exe+5B5F4E8] objects.
+- **Live 19:54 (18:37 build), Block transition blends:** user: hands and weapon no longer affected; the ADS animation
+  stops entirely, but some other pose work still moves the torso (also on movement with Animation off). Log: the
+  model pose [owner+0x200] is now off our locals in ~51 bones during ADS -- the same as at rest (was 278); the
+  transition spike is gone. Facing turned -6.2 deg in one ADS. Fire input still NOT FOUND (not embedded in a
+  component nor one pointer deeper). User: ADS isn't a concern for now, as long as the ADS state can be set later
+  (e.g. lasers only in ADS) -- it can: the virtual pad's LT (ADS FROM ALIGNMENT) sets the game's own state.
+- **The torso's hip bone (73, the root's child on the spine chain) is in the Root part** (`BuildBodyParts`:
+  `s.part[s.hips] = 0`); with "Root, hips" kept it carried all its animation (sway, lean, the ADS dip) and the
+  reference torso rode on it. **Build 2026-12-02 09:09, "Kept hips: height only" (on):** that bone takes only its
+  animated local z (crouch / prone), its rotation and x / y from the reference pose.
+- **Build 09:09, fire input:** a one-time background scan of private RW memory for objects starting with vtable
+  `GRB.exe+49D4B60`, keeping the one whose [obj+0x418] has the fire subsystem's vtable `GRB.exe+49CD6A0` -- hooked
+  only if exactly one (AI may share the class). Logged: "fire input scan:".
+- **Build 09:43, reverse references (user: x64dbg's "what contains this pointer", without a debugger):** the fire
+  input scan's pass 2 finds every qword holding a candidate's address (the container = the nearest image pointer up to
+  0x800 bytes before, its vtable, the offset; tagged when it is the player manager [GRB.exe+5B5F4E8] (within 0x2000) or
+  the player entity), pass 3 the holders of any Anvil handle found that way. With several candidates, the one the
+  player manager / entity reaches is hooked. Generic helper `ScanQwords(values, fn)` (in-process memory search).
+- **Live 09:48 (09:43 build):** 10 objects with vtable `GRB.exe+49D4B60` (most on thread stacks), one with a fire
+  subsystem at +0x418 (00000282FEFB8910); hooked, but NOTHING called it and our press never set trigger-held: not the
+  player's (32C9450 sits in 8 classes' vtables). Its holders: objects with vtables `GRB.exe+48D2DD0` +0x68,
+  `GRB.exe+5B65960` +0x38, `GRB.exe+49C9868` +0xD8, `GRB.exe+489D430` +0x48, `GRB.exe+49C3EF8` +0x50 (none the player
+  manager / entity). User: hip fire still shows a transition blend (mostly the hands) -- will use Skip raise for it;
+  ADS still shifts arms / head slightly (not a concern now).
+- **Build 09:58:** the owner is found from the WEAPON: the fire subsystems (vtable `GRB.exe+49CD6A0`) whose weapon list
+  (+0xA0 handles, +0xAA count) holds the player's current item, then the object holding one at +0x418 whose vtable
+  +0x3a8 = `GRB.exe+32C9450`. "Fire at the pull" calls `GRB.exe+32C9450(owner, pressed, 0)` directly (no vtable hook);
+  trigger-held read from the subsystem +0xB9. Re-scanned on every weapon change.
+- **Live 10:03-10:05 (09:58 build):** 15-17 fire subsystems (vtable `GRB.exe+49CD6A0`), NONE listing the player's
+  weapon item (the item from FindGun alternated between two objects, rescanning each time): the inferred
+  input -> press -> fire-subsystem path is unconfirmed for the player. Shots 312-344 ms, 203 ms with Skip raise 10.
+- **Build 10:09, FIRE TRACE:** the player weapon's firing interface (firing component [item+0x190] +0xA8, vtable
+  `GRB.exe+4A3D968`) gets its own vtable copy: +0x190 (the trigger tick's can't-fire report, code = 2nd argument),
+  +0x1a0 (the trigger tick fired), +0x1b8 (Shoot) -- per pull, the first call of each with its time and the CALL
+  STACK (CaptureStackBackTrace, GRB.exe offsets); the shot provider wrapper too. The per-pull line counts the
+  can't-fire reports during the wait. The fire-subsystem scan only runs with "Fire at the pull" on.
+
+### The player's real fire path, from live call stacks (2026-12-02 10:24, FIRE TRACE)
+Measured with CaptureStackBackTrace in our vtable copies on the weapon's firing interface and in the shot wrapper:
+- **Game thread** (frame update) -> `GRB.exe+1A12323` / `+1A1246E` -> a recursive tree walk `GRB.exe+1A12CDB` /
+  `+1A12EFE` (3 levels; behaviour / state tree) -> `+1A12CE9` -> **character state update `GRB.exe+353EDE0`** ->
+  **`GRB.exe+354FE70`** (the weapon-ready state: flags +0x28 / +0x29, events 0xd4 / 3 / 1 through `GRB.exe+20F7350`,
+  starts / stops an action via `GRB.exe+3512B10` -> vfuncs +0xe0 / +0xf0) -> **fire action update (+0xE0)
+  `GRB.exe+29CF440`** -> `GRB.exe+29CF4B0` -> **fire action run (+0xE8) `GRB.exe+2A0D1A0`** (gets the weapons via
+  `GRB.exe+29D1BC0`, per weapon the trigger tick, AI burst counter +0xE4) -> **trigger tick `GRB.exe+2186EB0`**
+  (`+2186FCE` = its firing +0x1a0 call) -> dispatch, queued.
+- **Worker thread** (job `GRB.exe+2716BB` / `+26DA8D` -> `+217B14` -> `+231F5D` -> `+24AEB3` -> `GRB.exe+36823C0` ->
+  `GRB.exe+286D98B`) -> queue drain `GRB.exe+27FBB20` (`+27FBB96`) -> shot processor `GRB.exe+215B7F0` (provider call
+  `+215B973`, Shoot call `+215BA31`).
+- **No can't-fire reports during the 313 ms**: the trigger tick isn't called at all until then. The fire subsystem
+  `GRB.exe+3327000` is NOT on the player's path (why the fire-subsystem / press-owner searches found nothing).
+- **The fire action** (vtables `GRB.exe+4A1AC88` (ctor `GRB.exe+3493820`), `+48CF320`, `+499B578`, `+49BAA38`, `+4A328E8`:
+  +0xE0 update `29CF440`, +0xE8 run `2A0D1A0`, +0x168 = `GRB.exe+29D35E0` = **return byte [this+0x130]**): the update
+  only runs the action once +0x133 is set; before that it waits for +0x168 (the READY byte +0x130) and then sets +0x132
+  and +0x134 = 0x100 and starts it (`GRB.exe+29ACBD0`). **Lead for the ~185 ms: the action's ready byte +0x130 (or
+  +0x133)** -- set when the shouldering reports ready. Next: find the player's fire action object (one of those vtables,
+  reached from the state at `GRB.exe+354FE70`) and set +0x130 at the pull (a data write).
+
+### Skeleton change (2026-12-02 10:20, NVGs put on in the menu)
+- The player's skeleton grew 588 -> 596 bones: 8 NVG bones under the head; every later index +8 (RightArm 373 -> 381,
+  the in-hand weapon bone 460 -> 468). The pose-edit state was rebuilt but with the OLD name records (BoneByName read
+  `g_records` refreshed only on an owner change): "shoulders 76 / 159", right arm IK on the wrong bones (reach 3.8 arms,
+  the right hand lost), gun drive off (index setting 460).
+- **Build 10:29:** the names come from the current skeleton's records at every rebuild (and the pose sources refresh on
+  a skeleton / bone-count change); the in-hand weapon bone by its hash `0x08B4DDD5`, the no-grip attach by name
+  Prop_RightHand; the index settings "attach to bone" (400) / "while the game holds it on bone" (460) removed. Mesh slot
+  7 renamed "Eyes/NVG" (user).
+- **Build 10:33, FIRE ACTION:** a background scan for objects with the fire action vtables (`GRB.exe+4A1AC88`,
+  `+48CF320`, `+499B578`, `+49BAA38`, `+4A328E8`); the player's = its +0xD8 handle resolving to the player's weapon
+  component (FindGun's comp) or entity (first 40 hits logged with their +0xD8 target and flags +0x130..+0x137). Per
+  pull: the flag bytes logged on every change with the time, and the shot. Test toggle "Fire ready at the pull" sets
+  +0x130 from the pull until the shot (0.6 s max). The fire-subsystem route ("Fire at the pull", the press-owner scan)
+  was removed: not on the player's path.
+- **Live 10:40, FIRE ACTION (the fix):** the player's fire action = vtable `GRB.exe+4A328E8` (its +0xD8 -> the
+  player's weapon component; 15 fire actions in all). Per pull without us: +0x130 (ready) set by the game at ~172 ms,
+  then +0x132 / +0x133 and the shot at 328-343 ms. With +0x130 set at the pull: shots at 15-32 ms. User: "That is the
+  fix for the 180 ms delay". **Build 10:48:** always on in first person, no setting; the central switch
+  `settings::FirstPersonFeatures()` (= !kThirdPersonMode, not in the dashboard until a 3rd person mode exists) gates
+  it, for the user's planned 3rd person mode to turn every first-person-only feature off at once.
+- Fire motion bones (after-us, 1 Hz -- too coarse to time the shot): with NVGs the right arm subtree's unnamed helper
+  bones 430-450 (part 6) and the fingers (parts 8 / 9, kept animated) carry the animation's values; at the frame
+  callback the model pose is 10-25 cm off our locals at bones 450 / 434 / 433 / 432 / 430 (part 6), at rest and in
+  ADS alike. Not yet tied to the moment of the shot.
+- **Build 10:51, SHOT MOTION CAPTURE:** for the first 8 pulls / ADS presses, 0.7 s of per-frame snapshots at the
+  frame callback: every bone's model position in (A) [owner+0x1F8] walked, (B) [owner+0x200], (C) our last edit
+  point's pose walked; both hands' distance from their controller targets; the facing. Logged: per source the 12 bones
+  that moved most from the first frame (cm, with the frame), named or "under <nearest named ancestor>", with the part.
+- **Live 10:54-10:55, SHOT MOTION (7 relaxed hip pulls, all fired in 15-31 ms):** the hands stayed 0-2.4 cm from their
+  controllers and the facing didn't change (one pull 48.8-56.9 deg). What moves, the same in the local pose, the model
+  pose and our own last edit: **gear bones under Spine2** (unnamed 479, 477, 466, 467, 529/530 and **Holster_Back 473**,
+  part 7, 30-59 cm, peaking ~0.3 s after the pull) and **the right leg: RightFoot 30 / RightToeBase 31 and their
+  children, RightLeg children 42 / 43, Holster_Hips 54** (part 1, 30-36 cm, at ~0.6 s: a foot shuffle into the
+  shouldered stance); every bone moved at least 1 cm (the kept hips' height). One non-kept bone: 450 under
+  RightShoulder (part 6) ~32 cm in our pose. So the firing motion is the parts kept animated -- "Gear + weapon" and
+  "Legs" (user's keep grid) -- not the arms.
+- 3rd-person gate rule (user): FirstPersonFeatures() only masks features, never writes a setting, so switching back
+  restores the user's own choices.
+- **User (11:0x):** with the Legs / Gear keeps off, hip fire still moves "the whole capsule back and slightly rotating
+  right" (with the keeps on, the upper body's lean forward hid it); user's guess: the foot IK moving the capsule back.
+  Animation off never replaces bone 0 (the root: it carries the model's 90 deg facing), so a root offset / turn comes
+  straight through. **Build 11:13:** the shot capture also logs the ROOT bone's local change (x / y / z cm, yaw) and
+  the ENTITY's world displacement (back / side / up) per pull; "Hold root while firing" (on, Skeleton tools; first
+  person only): while the trigger / LT / the ADS flag is on and 1.5 s after, bone 0 keeps its local from before
+  (`g_bodyHoldUntil`, IkShared::restRoot; the 5 s log counts the holds). If the ENTITY is what moves, this can't fix it.

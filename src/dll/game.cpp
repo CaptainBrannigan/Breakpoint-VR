@@ -2,6 +2,7 @@
 
 #include "log.h"
 #include "settings.h"
+#include "vr_input.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -1541,7 +1542,8 @@ struct PoseSource
     char label[32];
 };
 std::vector<PoseSource> g_sources;
-uintptr_t g_sourcesOwner = 0;
+uintptr_t g_sourcesOwner = 0, g_sourcesSkel = 0; // (skeleton too: gear such as NVGs swaps it, 2026-12-02)
+int g_sourcesCount = 0;
 std::vector<uint16_t> g_records; // the skeleton's 16-byte bone records, 8 words each
 std::mutex g_viewMutex;
 SkeletonView g_view;      // published for the viewer
@@ -1557,6 +1559,8 @@ void FindPoseSources(uintptr_t comp, uintptr_t owner, uintptr_t local, uintptr_t
 {
     g_sources.clear();
     g_sourcesOwner = owner;
+    g_sourcesSkel = skel;
+    g_sourcesCount = bones;
     auto scan = [&](uintptr_t base, const char* name) {
         for (uintptr_t off = 0; off < 0x1000 && g_sources.size() < 64; off += 8)
         {
@@ -1894,6 +1898,8 @@ struct IkHand
     float pos[3] = {};
     float rot[4] = {0, 0, 0, 1};
 };
+// The game's in-hand weapon bone's name hash (the drawn gun's link +0x20; bone 460 with 588 bones, 468 with NVGs).
+constexpr uint32_t kGunInHandHash = 0x08B4DDD5;
 struct IkShared
 {
     uintptr_t owner = 0;
@@ -1934,12 +1940,19 @@ struct IkShared
     std::vector<uint16_t> desc;          // descendant count per bone (skeleton record word 1; subtrees are contiguous)
     int modelCount = -1;
     unsigned modelFlags = 0;
+    std::vector<float> lastRaw; // AFTER US: the local pose as the last edit point left it
+    int lastRawPoint = -1;
+    unsigned long long lastRawTick = 0;
     long long mirrored = 0;
     // THE GUN (game.cpp GUN ATTACHMENT): the gun's attachment link re-pointed at a bone we choose, with our offset.
     uintptr_t entity = 0;
     float cleanPropPos[3] = {};
     uintptr_t gunNode = 0;
     std::vector<uint32_t> boneHash;      // per bone, the skeleton record's hash (words 6-7; the link keeps it at +0x20)
+    float restRoot[8] = {};              // HOLD ROOT WHILE FIRING: the root's local from before the shot / aim
+    bool haveRestRoot = false;
+    long long rootHeld = 0;              // edit points where it was held (log)
+    int gunInHandBone = -1;              // the bone with kGunInHandHash (the game's in-hand weapon bone) in this skeleton
     long long animOffApplied = 0, animOffFailed = 0; // ANIMATION OFF: edit points where the reference pose went in / didn't
     // BODY PARTS (settings::kAnimKeep): each bone's part, from the skeleton's structure (BuildBodyParts).
     std::vector<uint8_t> part;
@@ -1971,9 +1984,13 @@ struct IkShared
     // HAND BASE (ComputeHandBase): per hand, the bone rotation that lines the hand up with the controller.
     bool haveHandBase[2] = {};
     float handBase[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    bool haveRefHead = false;           // HEAD BASE: the head bone's model rotation in the reference pose
+    float refHead[4] = {0, 0, 0, 1};
 };
 std::mutex g_ikMutex;
 IkShared g_ik;
+// In the hands: the game holds the gun on its in-hand weapon bone (found by hash; any bone when the hash is missing).
+bool GunInHand(const IkShared& s, int bone) { return bone >= 0 && (s.gunInHandBone < 0 || bone == s.gunInHandBone); }
 
 void QConj(const float q[4], float out[4])
 {
@@ -2544,7 +2561,7 @@ constexpr MeshSlotId kMeshSlotIds[] = {
     {0x00000186A341722Full, 4},  // 4
     {0x00000186A341725Full, 5},  // Eye shader
     {0x00000186A341A260ull, 6},  // Eyebrows
-    {0x00000165C84C88F5ull, 7},  // Eyes
+    {0x00000165C84C88F5ull, 7},  // Eyes / NVG (user 2026-12-02)
     {0x00000165C84C8910ull, 8},  // Mouth
     {0x00000182EEE0582Aull, 9},  // Headwear
     {0x000001C16F91BE83ull, 10}, // Hair
@@ -2615,6 +2632,8 @@ void MeshHideFrame(uintptr_t entity)
                     Write(c + 0x58, flags & ~4u);
                 ours[piece] = false;
             }
+            else if (kAdsKeepBody && (flags & 4u))
+                Write(c + 0x58, flags & ~4u); // ADS FROM ALIGNMENT: the game's ADS body hide undone for the pieces shown
         }
         ++piece;
     }
@@ -2772,11 +2791,20 @@ std::mutex g_aimMutex;
 struct GunAim
 {
     bool valid = false;
-    float origin[3] = {}, dir[3] = {};
+    float origin[3] = {}, dir[3] = {}, up[3] = {}; // up: the gun's +Z (ADS FROM ALIGNMENT)
     unsigned long long tick = 0;
 };
 GunAim g_gunAim;
 std::atomic<long long> g_shotsSeen{0}, g_shotsAimed{0};
+std::atomic<long long> g_shotsTotal{0}; // never reset (FIRE GATES)
+std::atomic<bool> g_adsWanted{false};   // ADS FROM ALIGNMENT, read by the XInput hook
+void TraceStage(int bit, const char* what, long long code); // FIRE TRACE, below
+std::atomic<unsigned long long> g_raiseUntil{0}; // SKIP RAISE (HookedPoint): extra graph steps until this tick
+std::atomic<unsigned long long> g_bodyHoldUntil{0}; // HOLD ROOT WHILE FIRING: firing / aiming + 1.5 s
+std::atomic<long long> g_raiseExtraCalls{0};
+std::mutex g_adsShiftMutex;             // ADS HEAD HOLD: the body moved under the held head (world, m)
+float g_adsShiftWorld[3] = {};
+unsigned long long g_adsShiftTick = 0;
 std::atomic<float> g_lastShotTurnDeg{0.0f};
 
 uintptr_t ResolveHandle(uintptr_t at); // THE GUN, below
@@ -2792,6 +2820,8 @@ void ShotWrapper(void* object, float* shot, void* item, void* extra)
         return; // can't happen: only objects we hooked point here
     orig(object, shot, item, extra);
     ++g_shotsSeen;
+    ++g_shotsTotal;
+    TraceStage(8, "shot provider (our wrapper)", -999); // FIRE TRACE (below)
     NoSpreadFrame(); // NO SPREAD, per shot: the game rewrites setting 0x3b every frame with the current spread, so
                      // it is zeroed here, right before Shoot / the per-bullet code reads it
     if (!settings::kAimFromGun || !shot)
@@ -3091,6 +3121,8 @@ void UpdateGunAim(uintptr_t gunEnt, const double gunPos[3], const float gunRot[4
     for (int k = 0; k < 3; ++k)
         a.origin[k] = static_cast<float>(gunPos[k] + w[k]);
     QuatRotate(gunRot, fwd, a.dir);
+    const float zUp[3] = {0.0f, 0.0f, 1.0f};
+    QuatRotate(gunRot, zUp, a.up);
     const float l = std::sqrt(a.dir[0] * a.dir[0] + a.dir[1] * a.dir[1] + a.dir[2] * a.dir[2]);
     if (l > 0.5f)
     {
@@ -3108,6 +3140,469 @@ void UpdateGunAim(uintptr_t gunEnt, const double gunPos[3], const float gunRot[4
     }
     std::lock_guard<std::mutex> lock(g_aimMutex);
     g_gunAim = a;
+}
+
+// FIRE GATES (2026-11-29, user: from the hip "an animation plays that shows the character shouldering the rifle then
+// firing" -- "find the condition that makes the shot wait for the raise, and skip it"). Read statically
+// (analysis/trigger_tick.txt, trigger_gates.txt, gate_writers.txt, block_setters.txt): the weapon trigger tick
+// GRB.exe+2186EB0 runs every frame while the fire subsystem's trigger-held (+0xb9) is set and fires only when
+//  - the weapon item's byte +0x12C is 0 (code 5 otherwise) -- set only by the weapon swap / equip states
+//    (GRB.exe+215FBA0, +21687F0 / +2182F30 timer, +351ED30 / +34FFB10 enter / exit): not the raise;
+//  - the firing interface's CanFire +0x1c0 (GRB.exe+3697E20 = byte [[iface+0x120]+0x58]; code 3) -- the fire-mode cycle
+//    (set by the follow-up states after a shot, from the fire mode's record): not the raise either;
+//  - ammo (GRB.exe+2144C20 / +2144980 / +2144C60; code 4).
+// The queue (GRB.exe+27FBB20) drains every shot each frame, and the firing state machine GRB.exe+367DFD0 / Shoot action
+// GRB.exe+3686230 only add the fire rate and ammo. So no gate found there: the raise holds the shot BEFORE the trigger
+// tick (the input / the fire subsystem) or AFTER the provider. Live, per trigger pull (the VR right trigger): the gates
+// above on the current weapon every frame from the pull to the first shot through the provider, each change with its
+// time; and whether the game's ADS / high detail [entity+0x148] was on.
+struct FireGates
+{
+    int blocked = -1, canFire = -1, fsmState = -1, fsmSub = -1, pending = -1, ammoTick = -1;
+    bool operator!=(const FireGates& o) const
+    {
+        return blocked != o.blocked || canFire != o.canFire || fsmState != o.fsmState || fsmSub != o.fsmSub || pending != o.pending;
+    }
+};
+
+FireGates ReadFireGates(uintptr_t item)
+{
+    FireGates g;
+    uint8_t b = 0;
+    int v = 0;
+    if (Read(item + 0x12C, &b))
+        g.blocked = b;
+    if (Read(item + 0xF4, &v))
+        g.pending = v;
+    const uintptr_t comp = ResolveHandle(item + 0x190); // the firing component (QI 0xc8b69c2d -> its +0xA8 interface)
+    uintptr_t fsm = 0, sub = 0;
+    if (comp && Read(comp + 0xA8 + 0x120, &fsm) && fsm)
+    {
+        if (Read(fsm + 0x58, &b))
+            g.canFire = b;
+        if (Read(fsm + 8, &v))
+            g.fsmState = v;
+        if (Read(fsm + 0x10, &sub) && sub && Read(sub + 0x18, &v))
+            g.fsmSub = v;
+    }
+    return g;
+}
+
+// Calls fn(address) for every 8-aligned qword of the game's private read-write memory equal to one of `values`
+// (an in-process memory search, like a debugger's "find references", with no debugger attached).
+template <typename Fn>
+void ScanQwords(const std::vector<uint64_t>& values, Fn&& fn)
+{
+    if (values.empty())
+        return;
+    const uint64_t lo = *std::min_element(values.begin(), values.end()), hi = *std::max_element(values.begin(), values.end());
+    const size_t chunk = 0x100000;
+    uint64_t* buffer = static_cast<uint64_t*>(VirtualAlloc(nullptr, chunk, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    MEMORY_BASIC_INFORMATION mbi{};
+    uintptr_t address = 0x10000;
+    while (buffer && VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi)) == sizeof(mbi))
+    {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress), size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_READWRITE && base != reinterpret_cast<uintptr_t>(buffer))
+            for (uintptr_t at = base; at < base + size; at += chunk)
+            {
+                const size_t bytes = static_cast<size_t>(std::min<uintptr_t>(chunk, base + size - at));
+                if (!ReadBytes(at, buffer, bytes))
+                    continue;
+                for (size_t i = 0, n = bytes / 8; i < n; ++i)
+                {
+                    const uint64_t q = buffer[i];
+                    if (q < lo || q > hi)
+                        continue;
+                    for (uint64_t v : values)
+                        if (q == v)
+                        {
+                            fn(at + 8 * i);
+                            break;
+                        }
+                }
+            }
+        address = base + size;
+        if (address < base)
+            break;
+    }
+    if (buffer)
+        VirtualFree(buffer, 0, MEM_RELEASE);
+}
+
+// FIRE TRACE (2026-12-02, user: "Give me a step through list for the objects found"). Live 10:03-10:05: none of the
+// 15-17 fire subsystems listed the player's weapon, so the inferred input -> press -> fire subsystem path is unverified
+// for the player. Measured instead: the player weapon's firing interface (firing component [item+0x190] +0xA8, vtable
+// GRB.exe+4A3D968) gets its own vtable copy with +0x190 (the trigger tick's "can't fire" report, the code in the 2nd
+// argument), +0x1a0 (called by the trigger tick when it fires) and +0x1b8 (Shoot) wrapped: per pull, when each is first
+// reached and the CALL STACK there (our own thread's return addresses, as GRB.exe offsets) -- the real chain, no
+// debugger. The shot provider wrapper logs its stack too.
+using Gen4Fn = uintptr_t (*)(void*, void*, void*, void*);
+constexpr int kFiringSlots = 160;
+uintptr_t g_firingVtCopy[kFiringSlots + 1] = {};
+uintptr_t g_firingVtOrig = 0;
+Gen4Fn g_origFiringFail = nullptr, g_origFiringTrigger = nullptr, g_origFiringShoot = nullptr;
+std::atomic<unsigned long long> g_tracePullAt{0};
+std::atomic<int> g_traceFails{0}, g_traceLogged{0}; // bits: 1 fail, 2 trigger, 4 shoot, 8 provider
+
+void StackLine(char* out, size_t size, int skip)
+{
+    void* frames[24] = {};
+    const USHORT n = CaptureStackBackTrace(static_cast<DWORD>(skip), 24, frames, nullptr);
+    static const uintptr_t imageEnd =
+        Base() + reinterpret_cast<const IMAGE_NT_HEADERS*>(Base() + reinterpret_cast<const IMAGE_DOS_HEADER*>(Base())->e_lfanew)->OptionalHeader.SizeOfImage;
+    size_t used = 0;
+    out[0] = 0;
+    for (USHORT i = 0; i < n && used + 40 < size; ++i)
+    {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(frames[i]);
+        if (a >= Base() && a < imageEnd)
+            used += snprintf(out + used, size - used, "%sGRB.exe+%llX", used ? " <- " : "", static_cast<unsigned long long>(a - Base()));
+        else
+            used += snprintf(out + used, size - used, "%s(other %p)", used ? " <- " : "", frames[i]);
+    }
+}
+
+void TraceStage(int bit, const char* what, long long code)
+{
+    const unsigned long long pull = g_tracePullAt.load();
+    if (!pull || (g_traceLogged.load() & bit) || GetTickCount64() - pull > 2000)
+        return;
+    g_traceLogged.fetch_or(bit);
+    static int logs = 0;
+    if (logs++ > 80)
+        return;
+    char stack[1400];
+    StackLine(stack, sizeof(stack), 2);
+    char c[48] = "";
+    if (code != -999)
+        snprintf(c, sizeof(c), " (code %lld)", code);
+    BPVR_LOG("fire trace: +%llu ms %s%s; stack: %s", GetTickCount64() - pull, what, c, stack);
+}
+
+uintptr_t FiringFailHook(void* o, void* a, void* b, void* c)
+{
+    g_traceFails.fetch_add(1);
+    TraceStage(1, "firing +0x190 can't-fire report (from the trigger tick)", static_cast<long long>(static_cast<int>(reinterpret_cast<uintptr_t>(a))));
+    return g_origFiringFail(o, a, b, c);
+}
+uintptr_t FiringTriggerHook(void* o, void* a, void* b, void* c)
+{
+    TraceStage(2, "firing +0x1a0 (the trigger tick fired)", -999);
+    return g_origFiringTrigger(o, a, b, c);
+}
+uintptr_t FiringShootHook(void* o, void* a, void* b, void* c)
+{
+    TraceStage(4, "firing +0x1b8 Shoot", -999);
+    return g_origFiringShoot(o, a, b, c);
+}
+
+void InstallFiringTrace(uintptr_t item)
+{
+    const uintptr_t comp = item ? ResolveHandle(item + 0x190) : 0;
+    if (!comp)
+        return;
+    const uintptr_t iface = comp + 0xA8, mine = reinterpret_cast<uintptr_t>(&g_firingVtCopy[1]);
+    uintptr_t vt = 0;
+    if (!Read(iface, &vt) || vt == mine)
+        return;
+    if (vt != Base() + 0x4A3D968)
+    {
+        static uintptr_t warned = 0;
+        if (warned != vt)
+        {
+            warned = vt;
+            BPVR_LOG("fire trace: the firing interface's vtable is GRB.exe+%llX, not GRB.exe+4A3D968: not tracing",
+                     vt >= Base() ? static_cast<unsigned long long>(vt - Base()) : 0ull);
+        }
+        return;
+    }
+    if (!g_firingVtOrig)
+    {
+        uintptr_t copy[kFiringSlots + 1];
+        if (!ReadBytes(vt - 8, copy, sizeof(copy)))
+            return;
+        g_origFiringFail = reinterpret_cast<Gen4Fn>(copy[1 + 0x190 / 8]);
+        g_origFiringTrigger = reinterpret_cast<Gen4Fn>(copy[1 + 0x1a0 / 8]);
+        g_origFiringShoot = reinterpret_cast<Gen4Fn>(copy[1 + 0x1b8 / 8]);
+        copy[1 + 0x190 / 8] = reinterpret_cast<uintptr_t>(&FiringFailHook);
+        copy[1 + 0x1a0 / 8] = reinterpret_cast<uintptr_t>(&FiringTriggerHook);
+        copy[1 + 0x1b8 / 8] = reinterpret_cast<uintptr_t>(&FiringShootHook);
+        memcpy(g_firingVtCopy, copy, sizeof(copy));
+        g_firingVtOrig = vt;
+    }
+    if (WriteBytes(iface, &mine, sizeof(mine)))
+        BPVR_LOG("fire trace: weapon %p's firing interface %p traced (+0x190, +0x1a0, +0x1b8)", reinterpret_cast<void*>(item), reinterpret_cast<void*>(iface));
+}
+
+// FIRE ACTION (2026-12-02; FUNCTION_MAP "The player's real fire path"). The trigger tick is called by a fire ACTION
+// (classes GRB.exe+4A1AC88 / 48CF320 / 499B578 / 49BAA38 / 4A328E8: +0xE0 update GRB.exe+29CF440, +0xE8 run
+// GRB.exe+2A0D1A0), whose update only runs it once its READY byte +0x130 (slot +0x168 = GRB.exe+29D35E0) is set; the
+// trigger tick isn't called at all during the ~313 ms. The player's: a background scan for objects with those vtables
+// whose +0xD8 handle (the weapon owner the run takes the weapons from) resolves to the player's weapon component or
+// entity. Live 10:40 (flags per pull): without us the game sets +0x130 itself at ~172 ms (the shouldering's ready
+// point; then +0x132 / +0x133 and the shot at 328-343 ms); setting +0x130 at the pull fired in 15-32 ms (user: "That is
+// the fix for the 180 ms delay"). So FIRE READY AT THE PULL is always on in first person (settings::FirstPersonFeatures;
+// no setting): +0x130 set from the VR trigger's pull until the shot (0.6 s at most).
+constexpr uintptr_t kFireActionVts[] = {0x4A1AC88, 0x48CF320, 0x499B578, 0x49BAA38, 0x4A328E8};
+std::atomic<bool> g_actionScanRunning{false};
+std::mutex g_actionMutex;
+std::vector<uintptr_t> g_fireActions; // the player's (under g_actionMutex)
+
+void FireActionScanThread(uintptr_t comp, uintptr_t entity)
+{
+    std::vector<uint64_t> vts;
+    for (uintptr_t v : kFireActionVts)
+        vts.push_back(Base() + v);
+    std::vector<uintptr_t> mine;
+    int hits = 0;
+    const unsigned long long start = GetTickCount64();
+    ScanQwords(vts, [&](uintptr_t obj) {
+        ++hits;
+        uintptr_t vt = 0;
+        Read(obj, &vt);
+        const uintptr_t owner = ResolveHandle(obj + 0xD8);
+        uint8_t f[8] = {};
+        ReadBytes(obj + 0x130, f, sizeof(f));
+        const bool ours = owner && (owner == comp || owner == entity);
+        if (ours && mine.size() < 8)
+        {
+            mine.push_back(obj);
+            BPVR_LOG("fire action scan: the player's fire action %p (vtable GRB.exe+%llX), flags +0x130.. %02X %02X %02X %02X %02X %02X %02X %02X",
+                     reinterpret_cast<void*>(obj), static_cast<unsigned long long>(vt - Base()), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]);
+        }
+    });
+    BPVR_LOG("fire action scan: %d fire actions, %zu the player's (weapon component %p, entity %p; %llu ms)", hits, mine.size(),
+             reinterpret_cast<void*>(comp), reinterpret_cast<void*>(entity), GetTickCount64() - start);
+    {
+        std::lock_guard<std::mutex> lock(g_actionMutex);
+        g_fireActions = mine;
+    }
+    g_actionScanRunning.store(false);
+}
+
+void FireActionFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
+{
+    // (Re)scan when the weapon component changes.
+    static uintptr_t lastComp = 0;
+    if (comp && comp != lastComp && !g_actionScanRunning.exchange(true))
+    {
+        lastComp = comp;
+        {
+            std::lock_guard<std::mutex> lock(g_actionMutex);
+            g_fireActions.clear();
+        }
+        std::thread(FireActionScanThread, comp, entity).detach();
+    }
+    std::vector<uintptr_t> acts;
+    {
+        std::lock_guard<std::mutex> lock(g_actionMutex);
+        acts = g_fireActions;
+    }
+    static bool was = false, watching = false;
+    static unsigned long long at = 0;
+    static long long shots = 0;
+    static int logs = 0, pulls = 0;
+    vrinput::PadState p;
+    const bool d = vrinput::GetPad(&p) && p.rightTrigger > 100;
+    const unsigned long long now = GetTickCount64();
+    if (d && !was && item)
+    {
+        watching = true;
+        at = now;
+        shots = g_shotsTotal.load();
+        ++pulls;
+    }
+    was = d;
+    if (!watching)
+        return;
+    const bool shot = g_shotsTotal.load() != shots;
+    // FIRE READY AT THE PULL: the ready byte from the pull until the shot.
+    if (settings::FirstPersonFeatures() && !shot && now - at < 600)
+        for (uintptr_t a : acts)
+        {
+            uint8_t r = 0;
+            if (Read(a + 0x130, &r) && !r)
+                Write(a + 0x130, static_cast<uint8_t>(1));
+        }
+    if (shot || now - at > 1500)
+    {
+        if (logs++ < 20)
+            BPVR_LOG("fire action: pull %d %s after %llu ms (%zu fire action%s%s)", pulls, shot ? "fired" : "no shot", now - at, acts.size(),
+                     acts.size() == 1 ? "" : "s", settings::FirstPersonFeatures() ? ", ready at the pull" : "");
+        watching = false;
+    }
+}
+
+void FireGateFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
+{
+    {
+        // HOLD ROOT WHILE FIRING: the window -- the VR trigger, LT (ours or the controller's) or the game's ADS flag,
+        // and 1.5 s after the last of them.
+        vrinput::PadState hp;
+        const bool havePad = vrinput::GetPad(&hp);
+        uintptr_t ads = 0;
+        if (entity)
+            Read(entity + 0x148, &ads);
+        if (item && ((havePad && (hp.rightTrigger > 100 || hp.leftTrigger > 100)) || AdsWanted() || ads))
+            g_bodyHoldUntil.store(GetTickCount64() + 1500, std::memory_order_relaxed);
+    }
+    InstallFiringTrace(item);
+    {
+        // FIRE TRACE: a new pull starts a new trace.
+        static bool tWas = false;
+        vrinput::PadState tp;
+        const bool td = vrinput::GetPad(&tp) && tp.rightTrigger > 100;
+        if (td && !tWas)
+        {
+            g_traceLogged.store(0);
+            g_traceFails.store(0);
+            g_tracePullAt.store(GetTickCount64());
+        }
+        tWas = td;
+    }
+    FireActionFrame(item, entity, comp); // FIRE ACTION (above)
+    // (Live 13:36 answered the gate question, so the per-change gate lines are gone: one line per pull now, the
+    // pull -> first shot delay. The stance diff and the stance-state test were removed 2026-11-29: the +0x268 lead
+    // read 0 all of the next session.)
+    static bool wasDown = false, watching = false;
+    static unsigned long long pullAt = 0;
+    static long long shotsAtPull = 0;
+    static int pulls = 0;
+    vrinput::PadState pad;
+    const bool havePad = vrinput::GetPad(&pad);
+    const bool down = havePad && pad.rightTrigger > 100;
+    const unsigned long long now = GetTickCount64();
+    uintptr_t hd = 0;
+    if (entity)
+        Read(entity + 0x148, &hd);
+    // SKIP RAISE window (HookedPoint): a fire pull until its shot, an ADS press (LT, ours or the controller's) until
+    // the game's ADS flag; 0.6 s at most.
+    {
+        static bool ltWas = false, firePending = false, adsPending = false;
+        static unsigned long long fireAt = 0, adsAt = 0;
+        static long long fireShots = 0, callsAt = 0;
+        static int logs = 0;
+        const bool lt = (havePad && pad.leftTrigger > 100) || AdsWanted();
+        if (down && !wasDown && item)
+        {
+            firePending = true;
+            fireAt = now;
+            fireShots = g_shotsTotal.load();
+            callsAt = g_raiseExtraCalls.load();
+        }
+        if (lt && !ltWas && !hd)
+        {
+            adsPending = true;
+            adsAt = now;
+            callsAt = g_raiseExtraCalls.load();
+        }
+        ltWas = lt;
+        if (firePending && (g_shotsTotal.load() != fireShots || now - fireAt > 600))
+        {
+            firePending = false;
+            if (settings::kRaiseFastForward > 0 && logs++ < 60)
+                BPVR_LOG("skip raise: shot %s %llu ms after the pull (%lld extra animation updates)", g_shotsTotal.load() != fireShots ? "fired" : "NOT fired",
+                         now - fireAt, g_raiseExtraCalls.load() - callsAt);
+        }
+        if (adsPending && (hd || !lt || now - adsAt > 600))
+        {
+            adsPending = false;
+            if (settings::kRaiseFastForward > 0 && logs++ < 60)
+                BPVR_LOG("skip raise: ADS %s %llu ms after the press (%lld extra animation updates)", hd ? "on" : "not on", now - adsAt,
+                         g_raiseExtraCalls.load() - callsAt);
+        }
+        const unsigned long long from = firePending && adsPending ? std::min(fireAt, adsAt) : firePending ? fireAt : adsAt;
+        g_raiseUntil.store(firePending || adsPending ? from + 600 : 0, std::memory_order_relaxed);
+    }
+    if (down && !wasDown && item && !watching)
+    {
+        ++pulls;
+        watching = true;
+        pullAt = now;
+        shotsAtPull = g_shotsTotal.load();
+    }
+    wasDown = down;
+    long long firstShotMs = -1;
+    if (watching && g_shotsTotal.load() != shotsAtPull)
+    {
+        firstShotMs = static_cast<long long>(now - pullAt);
+        if (pulls <= 60)
+        {
+            const FireGates g = ReadFireGates(item);
+            BPVR_LOG("fire gates: pull %d fired after %lld ms (game ADS %s; blocked %d, CanFire %d)", pulls, firstShotMs, hd ? "on" : "off",
+                     g.blocked, g.canFire);
+        }
+        watching = false;
+    }
+    else if (watching && now - pullAt > 3000)
+    {
+        if (pulls <= 60)
+            BPVR_LOG("fire gates: pull %d: no shot within 3 s", pulls);
+        watching = false;
+    }
+    (void)firstShotMs;
+}
+
+// ADS FROM ALIGNMENT (settings::kAdsFromAlignment, 2026-11-29, user: for online, "trigger the ADS state when ... the
+// weapon comes into alignment" -- "for now just use the weapon alignment, we'll insert the 'when optic is visible /
+// aligned' later"). The sight line = the bore (wb-Muzzle along the barrel) raised kAdsSightHeightCm along the gun's up.
+// Aligned = an eye (stereo.cpp SetEyeWorld) within kAdsAlignCm of that line and 5..100 cm behind the muzzle; it lets go
+// past 1.5x that (no flicker at the edge). While aligned the virtual pad holds LT (hooks.cpp AddVrPad): the game's ADS
+// (its hold mode). Game thread; the flag is read by the XInput hook.
+double g_eyeWorld[2][3] = {};
+unsigned long long g_eyeTick = 0;
+
+void AdsAlignFrame(bool inHands)
+{
+    using namespace settings;
+    GunAim a;
+    {
+        std::lock_guard<std::mutex> lock(g_aimMutex);
+        a = g_gunAim;
+    }
+    const unsigned long long now = GetTickCount64();
+    float best = -1.0f;
+    int bestEye = -1;
+    if (kAdsFromAlignment && inHands && a.valid && now - a.tick <= 250 && g_eyeTick && now - g_eyeTick <= 250)
+    {
+        const float h = kAdsSightHeightCm * 0.01f;
+        for (int e = 0; e < 2; ++e)
+        {
+            float v[3];
+            for (int k = 0; k < 3; ++k)
+                v[k] = static_cast<float>(g_eyeWorld[e][k] - (a.origin[k] + a.up[k] * h));
+            const float t = v[0] * a.dir[0] + v[1] * a.dir[1] + v[2] * a.dir[2]; // < 0: behind the muzzle
+            if (t > -0.05f || t < -1.0f)
+                continue;
+            float d2 = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                d2 += (v[k] - t * a.dir[k]) * (v[k] - t * a.dir[k]);
+            const float d = std::sqrt(d2);
+            if (best < 0.0f || d < best)
+            {
+                best = d;
+                bestEye = e;
+            }
+        }
+    }
+    const bool was = g_adsWanted.load();
+    const float tol = kAdsAlignCm * 0.01f;
+    const bool want = best >= 0.0f && best <= (was ? tol * 1.5f : tol);
+    if (want != was)
+    {
+        g_adsWanted.store(want);
+        static int logged = 0;
+        if (logged++ < 60)
+            BPVR_LOG("ads from alignment: %s (the %s eye %.1f cm from the sight line)", want ? "aligned, holding LT" : "released",
+                     bestEye == 1 ? "right" : bestEye == 0 ? "left" : "-", best * 100.0f);
+    }
+    if (!kAdsFromAlignment)
+        snprintf(gAdsNote, sizeof(gAdsNote), "off");
+    else if (best < 0.0f)
+        snprintf(gAdsNote, sizeof(gAdsNote), "%s", inHands ? "no eye behind the gun" : "draw a gun");
+    else
+        snprintf(gAdsNote, sizeof(gAdsNote), "%s eye %.1f cm off%s", bestEye ? "right" : "left", best * 100.0f, want ? ": ADS" : "");
 }
 
 // HAND BASE (2026-11-29, user: "is there a different calculation space for the rotation offset? Right now I have to
@@ -3128,6 +3623,22 @@ void ComputeHandBase(IkShared& s, int n)
     if (!ReadBytes(rh.bones, ref.data(), ref.size() * sizeof(float)))
         return;
     WalkParents(s.parents, ref, &model);
+    // HEAD BASE (2026-11-29, user: recentering "doesn't put the camera in the same position every time" -- "our head
+    // bones seem to be affected by the idle animation ... pitch is"). The head lock turns the head bone to view * neck
+    // offset * NEUTRAL, and the neutral was the head's ANIMATED model rotation taken at the recenter: the idle's nod at
+    // that moment, different every time. Like the hand base, the head's own rotation in the reference pose [owner+0x1F0]
+    // is the same every time (settings::kHeadBaseFromBindPose).
+    s.haveRefHead = false;
+    if (s.head >= 0 && s.head < n)
+    {
+        memcpy(s.refHead, &model[8 * static_cast<size_t>(s.head) + 4], sizeof(s.refHead));
+        NormalizeQuat(s.refHead);
+        s.haveRefHead = true;
+        const float fwd[3] = {0.0f, 1.0f, 0.0f};
+        float f[3];
+        QuatRotate(s.refHead, fwd, f);
+        BPVR_LOG("head base: head bone %d from the reference pose (its +Y points %.2f %.2f %.2f in model space)", s.head, f[0], f[1], f[2]);
+    }
     const char* side[2] = {"Left", "Right"};
     for (int k = 0; k < 2; ++k)
     {
@@ -3370,7 +3881,38 @@ void ApplyPoseEdits(int point)
             for (int b = 1; b < h.count; ++b)
                 if (!parts || !settings::kAnimKeep[s.part[b]])
                     memcpy(&raw[8 * static_cast<size_t>(b)], &ref[8 * static_cast<size_t>(b)], 8 * sizeof(float));
+            // HIPS HEIGHT ONLY (settings::kHipsHeightOnly, 2026-11-29; user: with Animation off "there is some other pose
+            // work that still affects the torso ... a slight amount of animation ... on movement"). The torso's hip
+            // bone (the root's child on the spine chain) is in the Root part, so with Root kept it carried its whole
+            // animation -- the walk sway, lean, the ADS dip -- and the reference torso rode on it. Kept, it now takes
+            // only its animated HEIGHT (crouch / prone); its rotation and the rest of its position are the reference's.
+            if (parts && settings::kHipsHeightOnly && s.hips > 0 && s.hips < h.count && settings::kAnimKeep[s.part[s.hips]])
+            {
+                float* hp = &raw[8 * static_cast<size_t>(s.hips)];
+                const float* rp = &ref[8 * static_cast<size_t>(s.hips)];
+                const float z = hp[2];
+                memcpy(hp, rp, 8 * sizeof(float));
+                hp[2] = z;
+            }
             ok = WriteBytes(h.bones + 0x20, raw.data() + 8, (raw.size() - 8) * sizeof(float));
+            // HOLD ROOT WHILE FIRING (settings::kHoldRootWhileFiring, 2026-12-02; user: with the keeps off, hip fire still
+            // moves "the whole capsule back and slightly rotating right" -- the root bone, the one bone Animation off
+            // never replaces, and everything rides it). While firing / aiming and 1.5 s after (g_bodyHoldUntil), the
+            // root keeps its value from just before; otherwise its current value is remembered.
+            if (settings::kHoldRootWhileFiring && settings::FirstPersonFeatures())
+            {
+                if (GetTickCount64() >= g_bodyHoldUntil.load(std::memory_order_relaxed))
+                {
+                    memcpy(s.restRoot, raw.data(), sizeof(s.restRoot));
+                    s.haveRestRoot = true;
+                }
+                else if (s.haveRestRoot)
+                {
+                    memcpy(raw.data(), s.restRoot, sizeof(s.restRoot));
+                    WriteBytes(h.bones, raw.data(), sizeof(s.restRoot));
+                    ++s.rootHeld;
+                }
+            }
         }
         if (ok)
             ++s.animOffApplied;
@@ -3435,7 +3977,22 @@ void ApplyPoseEdits(int point)
             r.have = active;
             return true;
         };
-        const float body[3] = {settings::kBodyRight, settings::kBodyForward, settings::kBodyUp};
+        float body[3] = {settings::kBodyRight, settings::kBodyForward, settings::kBodyUp};
+        // ADS HEAD HOLD (stereo.cpp HeadAnchor): live 14:19, the game's aim pose drops the upper body ~17 cm back, 6 down
+        // and 7 right as soon as LT is pressed (legs / hips kept animated); with the eyes and the hands held, the arms
+        // reached up and left from the dropped shoulders. The hold's held - live head point (world) moves the root by
+        // the same, so the body stays under the eyes; the head point has it taken off like the other body offsets.
+        {
+            std::lock_guard<std::mutex> lock(g_adsShiftMutex);
+            if (g_adsShiftTick && GetTickCount64() - g_adsShiftTick < 250)
+            {
+                float inv[4], m[3];
+                QConj(s.frameRot, inv);
+                QuatRotate(inv, g_adsShiftWorld, m);
+                for (int k = 0; k < 3; ++k)
+                    body[k] += m[k];
+            }
+        }
         const bool bodyOn = body[0] != 0.0f || body[1] != 0.0f || body[2] != 0.0f;
         // Root (no parent: its local is in the character's frame). The head point gets it taken off (ExactHeadPoint),
         // so the view stays and the body moves under it (MOHW).
@@ -3587,7 +4144,7 @@ void ApplyPoseEdits(int point)
         ++s.gunDrives;
         edited |= gunDriven;
     }
-    if (edited && kPointMirrorsModel[point])
+    if ((edited || (animOff && settings::kModelPoseWhole)) && kPointMirrorsModel[point])
     {
         // Mirror the edited subtrees (head, arms, the gun's socket) into the model-space pose [owner+0x200].
         uintptr_t mp = 0;
@@ -3610,21 +4167,364 @@ void ApplyPoseEdits(int point)
                         WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, m + 4, 4 * sizeof(float));
                     }
                 };
-                if (s.headOn)
-                    mirror(s.head);
-                if (armsEdited)
-                    for (int side = 0; side < 2; ++side)
-                        mirror(s.arm[side]);
-                if (socketOn)
-                    mirror(s.prop);
-                if (gunDriven)
-                    mirror(gb);
+                // WHOLE BODY (settings::kModelPoseWhole, 2026-11-29). Live 18:34 (AFTER US): [owner+0x200] was off our
+                // locals in ~45 bones at rest but 278 during each raise / ADS transition (54 once ADS was on) -- the
+                // transition is blended in this model-space pose, which only got our head / arm / gun subtrees, so it
+                // showed (user: "the hands get pulled in and the torso rotates"). Our whole pose goes in: the game's
+                // aim state is untouched (other players still see it), only its local blend is overwritten.
+                if (settings::kModelPoseWhole && (animOff || s.headOn || armsEdited))
+                    for (int b = 0; b < h.count; ++b)
+                    {
+                        const float* m = &model[8 * static_cast<size_t>(b)];
+                        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b), m, 3 * sizeof(float));
+                        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, m + 4, 4 * sizeof(float));
+                    }
+                else
+                {
+                    if (s.headOn)
+                        mirror(s.head);
+                    if (armsEdited)
+                        for (int side = 0; side < 2; ++side)
+                            mirror(s.arm[side]);
+                    if (socketOn)
+                        mirror(s.prop);
+                    if (gunDriven)
+                        mirror(gb);
+                }
                 ++s.mirrored;
             }
         }
     }
     if (edited && capture)
         ++s.edits;
+    // AFTER US (frame callback): the local pose as this point left it.
+    s.lastRaw = raw;
+    s.lastRawPoint = point;
+    s.lastRawTick = GetTickCount64();
+}
+
+// AFTER US (2026-11-29, user: in ADS / the raise "the hands get pulled in and the torso rotates" with Animation off --
+// "the animation comes through in some other layer"; cancel it, but keep the game's aim state, which other players
+// see). Which bones does the game change AFTER our last edit point, and where: at the frame callback, (a) the local
+// pose [owner+0x1F8] against what the last point left, (b) the model-space pose [owner+0x200] against our locals
+// walked (that pose only gets our head / arms / gun subtrees mirrored), (c) the character's own facing. Logged once a
+// second while the raise / ADS is on (the ADS flag, LT or the skip-raise window), and every 10 s as a baseline.
+void AfterUsCheck(IkShared& s, uintptr_t entity, int n, const std::vector<float>& raw, const PoseHeader& frame)
+{
+    const unsigned long long now = GetTickCount64();
+    uintptr_t hd = 0;
+    if (entity)
+        Read(entity + 0x148, &hd);
+    vrinput::PadState pad;
+    const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+    const bool active = hd || lt || AdsWanted() || now < g_raiseUntil.load();
+    static unsigned long long nextLog = 0, activeSince = 0;
+    static float yawBefore = 0.0f;
+    const float yaw = std::atan2(2.0f * (frame.rot[3] * frame.rot[2] + frame.rot[0] * frame.rot[1]),
+                                 1.0f - 2.0f * (frame.rot[1] * frame.rot[1] + frame.rot[2] * frame.rot[2])) * 57.29578f;
+    if (!active)
+    {
+        activeSince = 0;
+        yawBefore = yaw;
+    }
+    else if (!activeSince)
+        activeSince = now;
+    if (now < nextLog || static_cast<int>(s.lastRaw.size()) != n * 8 || static_cast<int>(raw.size()) != n * 8)
+        return;
+    nextLog = now + (active ? 1000 : 10000);
+    static int logs = 0;
+    if (logs++ > 150)
+        return;
+    struct Diff
+    {
+        int b;
+        float v;
+    };
+    auto top = [&](std::vector<Diff>& d, char* out, size_t size) {
+        std::sort(d.begin(), d.end(), [](const Diff& x, const Diff& y) { return x.v > y.v; });
+        size_t used = 0;
+        for (size_t i = 0; i < d.size() && i < 8 && used < size; ++i)
+        {
+            const int part = static_cast<int>(s.part.size()) == n ? s.part[d[i].b] : -1;
+            used += snprintf(out + used, size - used, "%s%d %s (part %d) %.1f", i ? ", " : "", d[i].b, BoneName(d[i].b), part, d[i].v);
+        }
+        if (d.empty())
+            snprintf(out, size, "none");
+    };
+    // (a) locals: rotation change (deg) or position change (cm), whichever is bigger.
+    std::vector<Diff> local;
+    for (int b = 1; b < n; ++b)
+    {
+        const float* x = &raw[8 * static_cast<size_t>(b)];
+        const float* y = &s.lastRaw[8 * static_cast<size_t>(b)];
+        const float dp = std::sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2])) * 100.0f;
+        const float dot = std::fabs(x[4] * y[4] + x[5] * y[5] + x[6] * y[6] + x[7] * y[7]);
+        const float da = 2.0f * std::acos(std::fmin(1.0f, dot)) * 57.29578f;
+        const float v = std::fmax(dp, da);
+        if (v > 0.5f)
+            local.push_back({b, v});
+    }
+    // (b) the model-space pose against our locals walked: position change, cm.
+    std::vector<Diff> modelD;
+    int modelN = -1;
+    uintptr_t mp = 0;
+    PoseHeader mh;
+    if (Read(s.owner + 0x200, &mp) && mp && ReadExactPose(mp, &mh) && mh.count == n && !mh.Global())
+    {
+        std::vector<float> mine, theirs(static_cast<size_t>(n) * 8);
+        WalkParents(s.parents, s.lastRaw, &mine);
+        for (int b = 0; b < n; ++b)
+            ReadBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b), &theirs[8 * static_cast<size_t>(b)], 3 * sizeof(float));
+        modelN = 0;
+        for (int b = 1; b < n; ++b)
+        {
+            const float* x = &theirs[8 * static_cast<size_t>(b)];
+            const float* y = &mine[8 * static_cast<size_t>(b)];
+            const float dp = std::sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2])) * 100.0f;
+            if (dp > 1.0f)
+                modelD.push_back({b, dp});
+        }
+        modelN = static_cast<int>(modelD.size());
+    }
+    char a[640], m[640];
+    const size_t localN = local.size();
+    top(local, a, sizeof(a));
+    top(modelD, m, sizeof(m));
+    BPVR_LOG("after us (%s%s): the local pose differs from the last edit point's (point %d, %llu ms before) in %zu bones: %s | the model pose "
+             "[owner+0x200] is off our locals in %d bones (cm): %s | facing %.1f deg (%+.1f since the start)",
+             active ? "raise / ADS" : "baseline", hd ? ", game ADS on" : "", s.lastRawPoint, now - s.lastRawTick, localN, a, modelN,
+             modelN >= 0 ? m : "not read", yaw, active ? yaw - yawBefore : 0.0f);
+}
+
+// SHOT MOTION CAPTURE (2026-12-02, user: "What bone is it rotating that causes the motion when we fire?" -- "Yes,
+// capture it"). The 1 Hz AFTER US check is too coarse for the moment of the shot. From each VR trigger pull and each
+// ADS press (LT, ours or the controller's) for 0.7 s, every frame at the frame callback: every bone's model-space
+// position in (A) the local pose as it is now [owner+0x1F8] walked, (B) the model-space pose [owner+0x200] (the one we
+// overwrite whole at the last stage), (C) what our last edit point left (walked); both hands' distance from their
+// controller targets; the character's facing. At the end: per source the bones that moved most from the first frame
+// (cm), named (or under their nearest named ancestor), with their body part; the hands' worst drift; the facing range.
+// The first 8 pulls / presses.
+const char* NamedBone(const IkShared& s, int b, char* buf, size_t size)
+{
+    const char* own = BoneName(b);
+    if (*own)
+        return own;
+    int p = b;
+    for (int k = 0; k < 64 && p >= 0 && p < static_cast<int>(s.parents.size()) && s.parents[p] != 0xFFFF; ++k)
+    {
+        p = s.parents[p];
+        if (*BoneName(p))
+        {
+            snprintf(buf, size, "under %s", BoneName(p));
+            return buf;
+        }
+    }
+    return "";
+}
+
+void ShotMotionCapture(IkShared& s, uintptr_t entity, int n, const std::vector<float>& model, const PoseHeader& frame)
+{
+    static int windows = 0;
+    static bool active = false, rtWas = false, ltWas = false;
+    static const char* kind = "";
+    static unsigned long long t0 = 0;
+    static std::vector<std::vector<float>> a, b, c; // per frame, n * 3
+    static std::vector<float> handL, handR, yaws, rootX, rootY, rootZ, rootYaw;
+    static std::vector<double> entX, entY, entZ;
+    const unsigned long long now = GetTickCount64();
+    vrinput::PadState pad;
+    const bool havePad = vrinput::GetPad(&pad);
+    const bool rt = havePad && pad.rightTrigger > 100, lt = (havePad && pad.leftTrigger > 100) || AdsWanted();
+    const bool rtEdge = rt && !rtWas, ltEdge = lt && !ltWas;
+    rtWas = rt;
+    ltWas = lt;
+    if (!active && windows < 8 && (rtEdge || ltEdge) && static_cast<int>(model.size()) == n * 8)
+    {
+        active = true;
+        ++windows;
+        kind = rtEdge ? "hip / trigger pull" : "ADS press";
+        t0 = now;
+        a.clear();
+        b.clear();
+        c.clear();
+        handL.clear();
+        handR.clear();
+        yaws.clear();
+        rootX.clear();
+        rootY.clear();
+        rootZ.clear();
+        rootYaw.clear();
+        entX.clear();
+        entY.clear();
+        entZ.clear();
+    }
+    if (!active)
+        return;
+    auto positions = [&](const std::vector<float>& m) {
+        std::vector<float> p(static_cast<size_t>(n) * 3);
+        for (int i = 0; i < n; ++i)
+            memcpy(&p[3 * static_cast<size_t>(i)], &m[8 * static_cast<size_t>(i)], 3 * sizeof(float));
+        return p;
+    };
+    if (static_cast<int>(model.size()) == n * 8 && a.size() < 120)
+    {
+        a.push_back(positions(model));
+        std::vector<float> mp;
+        uintptr_t mpose = 0;
+        PoseHeader mh;
+        if (Read(s.owner + 0x200, &mpose) && mpose && ReadExactPose(mpose, &mh) && mh.count == n && !mh.Global())
+        {
+            mp.resize(static_cast<size_t>(n) * 3);
+            for (int i = 0; i < n; ++i)
+                ReadBytes(mh.bones + 0x20 * static_cast<uintptr_t>(i), &mp[3 * static_cast<size_t>(i)], 3 * sizeof(float));
+        }
+        b.push_back(mp);
+        std::vector<float> ours;
+        if (static_cast<int>(s.lastRaw.size()) == n * 8)
+        {
+            std::vector<float> walked;
+            WalkParents(s.parents, s.lastRaw, &walked);
+            ours = positions(walked);
+        }
+        c.push_back(ours);
+        auto handDist = [&](int side) {
+            const int h = s.hand[side];
+            if (h < 0 || h >= n || !s.target[side].valid)
+                return -1.0f;
+            const float* m = &model[8 * static_cast<size_t>(h)];
+            const float* t = s.target[side].pos;
+            return std::sqrt((m[0] - t[0]) * (m[0] - t[0]) + (m[1] - t[1]) * (m[1] - t[1]) + (m[2] - t[2]) * (m[2] - t[2])) * 100.0f;
+        };
+        handL.push_back(handDist(0));
+        handR.push_back(handDist(1));
+        yaws.push_back(std::atan2(2.0f * (frame.rot[3] * frame.rot[2] + frame.rot[0] * frame.rot[1]),
+                                  1.0f - 2.0f * (frame.rot[1] * frame.rot[1] + frame.rot[2] * frame.rot[2])) *
+                       57.29578f);
+        // ROOT / CAPSULE (2026-12-02, user: hip fire moves "the whole capsule back and slightly rotating right"): the root
+        // bone's own local (Animation off never replaces bone 0) and the entity's world position.
+        const float* r = &model[0];
+        rootX.push_back(r[0]);
+        rootY.push_back(r[1]);
+        rootZ.push_back(r[2]);
+        rootYaw.push_back(std::atan2(2.0f * (r[7] * r[6] + r[4] * r[5]), 1.0f - 2.0f * (r[5] * r[5] + r[6] * r[6])) * 57.29578f);
+        double wp[3] = {};
+        if (entity)
+            ReadBytes(entity + 0x20, wp, sizeof(wp));
+        entX.push_back(wp[0]);
+        entY.push_back(wp[1]);
+        entZ.push_back(wp[2]);
+    }
+    if (now - t0 < 700)
+        return;
+    active = false;
+    const size_t frames = a.size();
+    BPVR_LOG("shot motion %d (%s): %zu frames over %llu ms", windows, kind, frames, now - t0);
+    auto report = [&](const char* label, const std::vector<std::vector<float>>& src) {
+        if (src.empty() || src[0].size() != static_cast<size_t>(n) * 3)
+        {
+            BPVR_LOG("shot motion %d: %s -- not read", windows, label);
+            return;
+        }
+        struct M
+        {
+            int b;
+            float cm;
+            size_t at;
+        };
+        std::vector<M> moved;
+        for (int i = 1; i < n; ++i)
+        {
+            float best = 0.0f;
+            size_t when = 0;
+            for (size_t f = 1; f < src.size(); ++f)
+            {
+                if (src[f].size() != src[0].size())
+                    continue;
+                const float* p = &src[f][3 * static_cast<size_t>(i)];
+                const float* q = &src[0][3 * static_cast<size_t>(i)];
+                const float d = std::sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2])) * 100.0f;
+                if (d > best)
+                {
+                    best = d;
+                    when = f;
+                }
+            }
+            if (best > 1.0f)
+                moved.push_back({i, best, when});
+        }
+        std::sort(moved.begin(), moved.end(), [](const M& x, const M& y) { return x.cm > y.cm; });
+        char line[1400];
+        size_t used = 0;
+        line[0] = 0;
+        for (size_t k = 0; k < moved.size() && k < 12 && used < sizeof(line) - 120; ++k)
+        {
+            char nb[64];
+            const int part = static_cast<int>(s.part.size()) == n ? s.part[moved[k].b] : -1;
+            used += snprintf(line + used, sizeof(line) - used, "%s%d %s (part %d) %.1f cm at frame %zu", k ? ", " : "", moved[k].b,
+                             NamedBone(s, moved[k].b, nb, sizeof(nb)), part, moved[k].cm, moved[k].at);
+        }
+        BPVR_LOG("shot motion %d: %s -- %zu bones moved over 1 cm: %s", windows, label, moved.size(), moved.empty() ? "none" : line);
+    };
+    report("(A) the local pose now, walked", a);
+    report("(B) the model pose [owner+0x200]", b);
+    report("(C) what our last edit point left", c);
+    auto range = [](const std::vector<float>& v, float* lo, float* hi) {
+        *lo = 1e9f;
+        *hi = -1e9f;
+        for (float x : v)
+            if (x >= 0.0f || x < -0.5f)
+            {
+                *lo = std::fmin(*lo, x);
+                *hi = std::fmax(*hi, x);
+            }
+    };
+    float l0, l1, r0, r1, y0, y1;
+    range(handL, &l0, &l1);
+    range(handR, &r0, &r1);
+    range(yaws, &y0, &y1);
+    BPVR_LOG("shot motion %d: hands from their controller targets: left %.1f..%.1f cm, right %.1f..%.1f cm; facing %.1f..%.1f deg", windows, l0, l1,
+             r0, r1, y0, y1);
+    // ROOT / CAPSULE: the largest change from the first frame (root in the character's frame, cm / deg; the entity in
+    // the world, cm, split into along / across the facing).
+    if (!rootX.empty())
+    {
+        float dx = 0, dy = 0, dz = 0, dyaw = 0;
+        size_t atR = 0, atE = 0;
+        double eBack = 0, eSide = 0, eUp = 0, eMax = 0;
+        const float fy = yaws[0] * 0.0174533f;
+        const double fwd[2] = {-std::sin(fy), std::cos(fy)}; // +Y forward turned by the facing (approx.)
+        for (size_t f = 1; f < rootX.size(); ++f)
+        {
+            const float ddx = rootX[f] - rootX[0], ddy = rootY[f] - rootY[0], ddz = rootZ[f] - rootZ[0];
+            if (std::sqrt(ddx * ddx + ddy * ddy + ddz * ddz) > std::sqrt(dx * dx + dy * dy + dz * dz))
+            {
+                dx = ddx;
+                dy = ddy;
+                dz = ddz;
+                atR = f;
+            }
+            float dw = rootYaw[f] - rootYaw[0];
+            while (dw > 180.0f)
+                dw -= 360.0f;
+            while (dw < -180.0f)
+                dw += 360.0f;
+            if (std::fabs(dw) > std::fabs(dyaw))
+                dyaw = dw;
+            const double ex = entX[f] - entX[0], ey = entY[f] - entY[0], ez = entZ[f] - entZ[0];
+            const double em = std::sqrt(ex * ex + ey * ey + ez * ez);
+            if (em > eMax)
+            {
+                eMax = em;
+                atE = f;
+                eBack = -(ex * fwd[0] + ey * fwd[1]);
+                eSide = ex * fwd[1] - ey * fwd[0];
+                eUp = ez;
+            }
+        }
+        BPVR_LOG("shot motion %d: ROOT bone (local, never replaced by Animation off) moved up to %.1f / %.1f / %.1f cm (x / y / z) at frame %zu, "
+                 "turned up to %+.1f deg; the ENTITY moved up to %.1f cm in the world at frame %zu (%.1f back, %.1f to the side, %.1f up)",
+                 windows, dx * 100.0f, dy * 100.0f, dz * 100.0f, atR, dyaw, eMax * 100.0, atE, eBack * 100.0, eSide * 100.0, eUp * 100.0);
+    }
 }
 
 // THE HOOKS: the player's graph object, animation component and clip-sampler component, each with its own vtable copy.
@@ -3653,13 +4553,33 @@ EvalFn g_origPoint[kEditPoints] = {};
 // The order the points ran in during the last full frame (point 0 to the next point 0).
 int g_order[32] = {}, g_orderCount = 0, g_lastOrder[32] = {}, g_lastOrderCount = 0;
 
+// SKIP RAISE (settings::kRaiseFastForward, 2026-11-29, user: "why don't we just cancel the animation that plays for
+// them and immediately trigger their states?"). Hip fire from the relaxed stance waits ~320 ms and ADS ~350 ms for the
+// shouldering animation (every weapon gate open meanwhile; the ADS flag [player+0x148] sets at its end), so the game
+// logic waits on the animation graph's own progress. The graph advances in the animation component's main update
+// (slot +0x270 -> GRB.exe+AFBC30(comp, 0); the step = the WORLD clock's dt, [[comp+0x10]+0x18]+0xF50, shared by
+// everything, so not scaled). So while a raise is pending (from a fire pull / an ADS press until the shot or the ADS
+// flag, at most 0.6 s), that update runs kRaiseFastForward extra times per frame for the player only: the transition
+// plays out in a frame or two and the graph's own "raised" sends the game on. The nested points skip our edits.
+thread_local bool g_inRaiseStep = false;
+
 template <int P>
 uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
 {
     const uintptr_t r = g_origPoint[P](o, a, b, c);
+    if (g_inRaiseStep)
+        return r; // an extra step of SKIP RAISE: no edits in between
     const VtableHook& hook = kPointObject[P] == 0 ? g_graphHook : kPointObject[P] == 1 ? g_compHook : g_clipHook;
     if (reinterpret_cast<uintptr_t>(o) == hook.object.load(std::memory_order_relaxed))
     {
+        if (P == 2 && settings::kRaiseFastForward > 0 && GetTickCount64() < g_raiseUntil.load(std::memory_order_relaxed))
+        {
+            g_inRaiseStep = true;
+            for (int k = 0; k < settings::kRaiseFastForward && k < 12; ++k)
+                g_origPoint[P](o, a, b, c);
+            g_inRaiseStep = false;
+            g_raiseExtraCalls.fetch_add(settings::kRaiseFastForward, std::memory_order_relaxed);
+        }
         {
             std::lock_guard<std::mutex> lock(g_ikMutex);
             if (P == 0)
@@ -3859,8 +4779,18 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                         // The bone's hash (words 6-7; live: bone 509's 0x48674E6D = the slung gun link's +0x20).
                         s.boneHash[i] = rec[8 * static_cast<size_t>(i) + 6] | (static_cast<uint32_t>(rec[8 * static_cast<size_t>(i) + 7]) << 16);
                     }
+                    // SKELETON CHANGE (2026-12-02, live 10:20: NVGs put on in the menu grew the skeleton 588 -> 596, eight
+                    // bones under the head, every later index +8): the names below must come from THIS skeleton's
+                    // records -- BoneByName read the old ones (right arm 373 instead of 381: "shoulders 76 / 159", the
+                    // right hand lost, the gun's in-hand bone 460 -> 468 so the gun drive stopped).
+                    g_records = rec;
                 }
             }
+            // The game's in-hand weapon bone by its hash (the gun link's +0x20 when drawn), not by index.
+            s.gunInHandBone = -1;
+            for (int i = 0; i < static_cast<int>(s.boneHash.size()); ++i)
+                if (s.boneHash[i] == kGunInHandHash)
+                    s.gunInHandBone = i;
             s.head = BoneByName("Head", n);
             s.neck = s.head >= 0 && s.head < n && e.parents[s.head] != 0xFFFF ? e.parents[s.head] : -1;
             s.prop = BoneByName("Prop_RightHand", n);
@@ -3871,8 +4801,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                 s.fore[side] = BoneByName(names[side][1], n);
                 s.hand[side] = BoneByName(names[side][2], n);
             }
-            BPVR_LOG("pose edits: owner %p, Head %d (neck %d); left arm %d / %d / %d, right arm %d / %d / %d", reinterpret_cast<void*>(owner), s.head,
-                     s.neck, s.arm[0], s.fore[0], s.hand[0], s.arm[1], s.fore[1], s.hand[1]);
+            BPVR_LOG("pose edits: owner %p, %d bones, Head %d (neck %d); left arm %d / %d / %d, right arm %d / %d / %d; Prop_RightHand %d, the "
+                     "game's in-hand weapon bone %d",
+                     reinterpret_cast<void*>(owner), n, s.head, s.neck, s.arm[0], s.fore[0], s.hand[0], s.arm[1], s.fore[1], s.hand[1], s.prop,
+                     s.gunInHandBone);
             BuildBodyParts(s, n);
             ComputeHandBase(s, n);
         }
@@ -3928,6 +4860,29 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         UpdateHeadTurnQ(owner, -1, s.head, s.cleanHead, s.cleanHeadZ, frame, player, true, false);
         s.haveNeutral = g_turn.haveNeutral;
         memcpy(s.neutral, g_turn.neutral, sizeof(s.neutral));
+        if (settings::kHeadBaseFromBindPose && s.haveRefHead && g_turn.haveNeutral) // HEAD BASE: not the idle's nod
+        {
+            // Live 14:19: the reference pose's head +Y points to the model's +X (0.98, 0, -0.21) -- the head came out
+            // turned 90 deg right. So the base is turned about the model's up by the whole quarter turns between its
+            // forward and the animated head's (the neutral at the recenter): a convention offset, no idle in it.
+            const float fwd[3] = {0.0f, 1.0f, 0.0f};
+            float fb[3], fa[3];
+            QuatRotate(s.refHead, fwd, fb);
+            QuatRotate(g_turn.neutral, fwd, fa);
+            const float diff = std::atan2(fa[1], fa[0]) - std::atan2(fb[1], fb[0]);
+            const float snap = std::round(diff / 1.5707963f) * 1.5707963f;
+            const float rz[4] = {0.0f, 0.0f, std::sin(0.5f * snap), std::cos(0.5f * snap)};
+            QuatMul(rz, s.refHead, s.neutral);
+            NormalizeQuat(s.neutral);
+            s.haveNeutral = true;
+            static float loggedSnap = 999.0f;
+            if (snap != loggedSnap)
+            {
+                loggedSnap = snap;
+                BPVR_LOG("head base: the reference head turned %.0f deg about the model's up (the animated head was %.1f deg from it)",
+                         snap * 57.29578f, diff * 57.29578f);
+            }
+        }
         s.animShare = settings::kHeadRotationStrength; // with the head lock: how much animation stays on the head (user)
         if (g_headTargetTick && now - g_headTargetTick < 250)
         {
@@ -4031,8 +4986,8 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
     // GUN DRIVE (above ApplyPoseEdits, THE GUN). History: 18:11 (2026-11-28) moving the gun's bone (460) at every edit
     // point made the gun follow, but the game's IK / aim layers saw our bone (460 isn't re-animated, so it also carried
     // into the next frame) and the mesh jerked; 21:47 - 08:07 re-pointing the attachment link (and its cached record)
-    // didn't move the gun at all. Now: while the game holds the gun on kGunGameBone (460; -1 = any bone of the body),
-    // that bone gets kGunAttachBone (400 = Prop_RightHand) * our offset ONLY after the last animation stage (component
+    // didn't move the gun at all. Now: while the game holds the gun on its in-hand weapon bone (hash 0x08B4DDD5),
+    // that bone gets Prop_RightHand (or the grip's hand) * our offset ONLY after the last animation stage (component
     // +0x168, point 6) -- the engine places the gun from the pose after it -- and the game's own local is put back at
     // the frame callback (below), so the next frame's graph and IK never see ours.
     const short gunGameBone = gunLinkBone;
@@ -4045,10 +5000,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             memcpy(s.gunGrip, grip.p, sizeof(grip.p));
             memcpy(s.gunGrip + 3, grip.q, sizeof(grip.q));
         }
-        const int want = s.gunGripValid ? s.hand[wside] : settings::kGunAttachBone;
+        // (2026-12-02: by name / hash, not the old index settings 400 / 460 -- gear such as NVGs shifts the indices.)
+        const int want = s.gunGripValid ? s.hand[wside] : s.prop;
         const bool onBody = haveGun && gun.link && gunType == 2 && gunParent == owner && gunLinkBone >= 0 && gunLinkBone < n;
-        const bool drive = s.weaponOn && onBody && want >= 0 && want < n && want != gunLinkBone &&
-                           (settings::kGunGameBone < 0 || gunLinkBone == settings::kGunGameBone);
+        const bool drive = s.weaponOn && onBody && want >= 0 && want < n && want != gunLinkBone && GunInHand(s, gunLinkBone);
         if (s.gunDriveBone != (drive ? gunLinkBone : -1))
             BPVR_LOG("gun drive: %s", drive ? "the gun's bone follows the attach bone" : "off (the game's own placement)");
         s.gunDriveBone = drive ? gunLinkBone : -1;
@@ -4135,6 +5090,8 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         if (Read(owner + 0x1F8, &pose) && ReadExactPose(pose, &ph) && ph.count == n && ReadBytes(ph.bones, raw.data(), raw.size() * sizeof(float)))
         {
             WalkParents(e.parents, raw, &model);
+            AfterUsCheck(s, entity, n, raw, frame);
+            ShotMotionCapture(s, entity, n, model, frame);
             auto dist = [&](int b, const float* p) {
                 const float* m = &model[8 * static_cast<size_t>(b)];
                 return std::sqrt((m[0] - p[0]) * (m[0] - p[0]) + (m[1] - p[1]) * (m[1] - p[1]) + (m[2] - p[2]) * (m[2] - p[2]));
@@ -4189,9 +5146,11 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
     {
         InstallShotHook(gun.item);
         InstallAimTargetHook(gun.item); // AIM TARGET: the shot's end point
-        if (haveGunFrame && (settings::kGunGameBone < 0 || gunNowBone == settings::kGunGameBone)) // in the hands, not slung
+        if (haveGunFrame && GunInHand(s, gunNowBone)) // in the hands, not slung
             UpdateGunAim(gun.ent, gunWorldPos, gunWorldRot);
     }
+    AdsAlignFrame(haveGun && haveGunFrame && GunInHand(s, gunNowBone));
+    FireGateFrame(haveGun ? gun.item : 0, entity, haveGun ? gun.comp : 0);
     NoRecoilFrame(); // NO RECOIL: after the game's update ran the recoil
     NoSpreadFrame(); // NO SPREAD: setting 0x3b kept at 0
     snprintf(settings::gAimNote, sizeof(settings::gAimNote), "%s", !haveGun ? "draw a gun" : g_shotsAimed.load() ? "shots from the muzzle" : "fire to check");
@@ -4217,9 +5176,9 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             s.mirrored = 0;
             if (settings::kAnimationOff || s.animOffApplied || s.animOffFailed)
                 BPVR_LOG("animation off: the reference pose [owner+0x1F0] written at %lld edit points, not at %lld (missing, other size or "
-                         "not parent-relative)",
-                         s.animOffApplied, s.animOffFailed);
-            s.animOffApplied = s.animOffFailed = 0;
+                         "not parent-relative); the root held (firing / aiming) at %lld",
+                         s.animOffApplied, s.animOffFailed, s.rootHeld);
+            s.animOffApplied = s.animOffFailed = s.rootHeld = 0;
             if (s.armsOn)
                 for (int side = 0; side < 2; ++side)
                     BPVR_LOG("arm IK %s (%s): solved %lld, failed %lld, reach %.2f of the arm; our forearm still in the pose at the frame "
@@ -4466,7 +5425,7 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
         return false;
     uintptr_t skel = 0;
     Read(local + 0x240, &skel);
-    if (g_sourcesOwner != owner && skel)
+    if (skel && (g_sourcesOwner != owner || g_sourcesSkel != skel || g_sourcesCount != lh.count))
         FindPoseSources(comp, owner, local, skel, lh.count);
     const int single = bone >= 0 && bone < lh.count ? bone : -1;
     bool ok = false;
@@ -4574,6 +5533,22 @@ void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot
         memcpy(g_worldHand[side].rot, rot[side], sizeof(g_worldHand[side].rot));
     }
     g_handTick = GetTickCount64();
+}
+
+void SetEyeWorld(const double eyes[2][3])
+{
+    memcpy(g_eyeWorld, eyes, sizeof(g_eyeWorld));
+    g_eyeTick = GetTickCount64();
+}
+
+bool AdsWanted() { return settings::kAdsFromAlignment && g_adsWanted.load(std::memory_order_relaxed); }
+
+void SetAdsBodyShift(const double world[3])
+{
+    std::lock_guard<std::mutex> lock(g_adsShiftMutex);
+    for (int k = 0; k < 3; ++k)
+        g_adsShiftWorld[k] = static_cast<float>(world[k]);
+    g_adsShiftTick = GetTickCount64();
 }
 
 void ResetHeadNeutral() { g_resetNeutral = true; }

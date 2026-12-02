@@ -16,6 +16,7 @@ namespace bpvr::settings {
 namespace {
 
 std::atomic<bool> g_recenterButton{false};
+std::atomic<bool> g_standingButton{false};
 std::atomic<bool> g_boneListButton{false};
 std::atomic<bool> g_meshListButton{false};
 std::mutex g_saveMutex;
@@ -76,6 +77,11 @@ const Entry kEntries[] = {
      "0 = game's; hat, glasses"},
     {"PositionalHead", "First person", "Head movement moves the view", Column::Body, Kind::Toggle, &kPositionalHead, 0, 1, 1, 0, "",
      "lean, peek"},
+    {"StandingHeightCm", "First person", "Standing eye height", Column::Body, Kind::Float, &kStandingHeightCm, 0.0f, 230.0f, 0.5f, 1, "cm",
+     gStandingNote},
+    {"SetStandingHeight", "First person", "Set standing height", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "", "stand straight"},
+    {"AdsHoldHead", "First person", "Head holds still in ADS", Column::Body, Kind::Toggle, &kAdsHoldHead, 0, 1, 1, 0, "",
+     "no drop to the stock"},
     {"HeadRotationFromAnimation", "First person", "Head rotation from animation", Column::Body, Kind::Toggle,
      &kHeadRotationFromAnimation, 0, 1, 1, 0, "", "view nods with the head"},
     {"HeadRotationStrength", "First person", "Animation rotation strength", Column::Body, Kind::Float, &kHeadRotationStrength, 0.0f,
@@ -83,6 +89,8 @@ const Entry kEntries[] = {
     {"NeckPitch", "Head look", "Neck pitch", Column::Body, Kind::Float, &kNeckPitchDeg, -60, 60, 1, 0, "deg", "+ tilts the head up"},
     {"NeckYaw", "Head look", "Neck yaw", Column::Body, Kind::Float, &kNeckYawDeg, -60, 60, 1, 0, "deg", "+ left"},
     {"NeckRoll", "Head look", "Neck roll", Column::Body, Kind::Float, &kNeckRollDeg, -60, 60, 1, 0, "deg", "+ right ear down"},
+    {"HeadBaseFromBindPose", "Head look", "Head base from the bind pose", Column::Body, Kind::Toggle, &kHeadBaseFromBindPose, 0, 1, 1, 0, "",
+     "same every recenter"},
     {"HeadFollowsHeadset", "Head look", "Head follows the headset", Column::Body, Kind::Toggle, &kHeadFollowsHeadset, 0, 1, 1, 0, "",
      "character's head = yours"},
     {"HeadLookMaxDeg", "Head look", "Head turn limit", Column::Body, Kind::Float, &kHeadLookMaxDeg, 10.0f, 120.0f, 5.0f, 0, "deg",
@@ -107,8 +115,6 @@ const Entry kEntries[] = {
     {"WeaponToController", "Gun", "Gun follows the controller", Column::Body, Kind::Toggle, &kWeaponToController, 0, 1, 1, 0, "",
      gWeaponNote},
     {"GunUseGrip", "Gun", "Hold the gun by its grip", Column::Body, Kind::Toggle, &kGunUseGrip, 0, 1, 1, 0, "", "wb-HandRight on the hand"},
-    {"GunAttachBone", "Gun", "Without the grip: attach to bone", Column::Body, Kind::Int, &kGunAttachBone, 0, 2000, 1, 0, "", "400 = Prop_RightHand"},
-    {"GunGameBone", "Gun", "While the game holds it on bone", Column::Body, Kind::Int, &kGunGameBone, -1, 2000, 1, 0, "", "460 in hand, -1 any"},
     {"GunOffsetX", "Gun", "Gun offset right", Column::Body, Kind::Float, &kGunOffsetCm[0], -50, 50, 0.5f, 1, "cm", "along the gun"},
     {"GunOffsetY", "Gun", "Gun offset forward", Column::Body, Kind::Float, &kGunOffsetCm[1], -50, 50, 0.5f, 1, "cm", nullptr},
     {"GunOffsetZ", "Gun", "Gun offset up", Column::Body, Kind::Float, &kGunOffsetCm[2], -50, 50, 0.5f, 1, "cm", nullptr},
@@ -132,6 +138,10 @@ const Entry kEntries[] = {
     {"HeadBone", "Skeleton tools", "Head bone", Column::Body, Kind::Int, &kHeadBone, -1, 2000, 1, 0, "", gHeadBoneNote},
     {"AnimationOff", "Skeleton tools", "Animation off (reference pose)", Column::Body, Kind::Toggle, &kAnimationOff, 0, 1, 1, 0, "",
      "rest pose + our edits"},
+    {"HipsHeightOnly", "Skeleton tools", "Kept hips: height only", Column::Body, Kind::Toggle, &kHipsHeightOnly, 0, 1, 1, 0, "",
+     "no torso sway"},
+    {"HoldRootWhileFiring", "Skeleton tools", "Hold root while firing", Column::Body, Kind::Toggle, &kHoldRootWhileFiring, 0, 1, 1, 0, "",
+     "no stance shift"},
     // A grid, 4 wide: each part's name is its button (lit = keeps its animation).
     {"AnimKeepRoot", "Animation off: keep", "Root, hips", Column::Body, Kind::Toggle, &kAnimKeep[0], 0, 1, 1, 0, "", nullptr, 4},
     {"AnimKeepLegs", "Animation off: keep", "Legs", Column::Body, Kind::Toggle, &kAnimKeep[1], 0, 1, 1, 0, "", nullptr, 4},
@@ -157,7 +167,7 @@ const Entry kEntries[] = {
 #define BPVR_MESH_ROW(i, name) \
     {"MeshShown" #i, "Hide body meshes", name, Column::Body, Kind::Toggle, &kMeshShown[i], 0, 1, 1, 0, "", nullptr, 4},
     BPVR_MESH_ROW(0, "Glasses") BPVR_MESH_ROW(1, "Neckwear") BPVR_MESH_ROW(2, "Head") BPVR_MESH_ROW(3, "Eyelashes")
-    BPVR_MESH_ROW(4, "4") BPVR_MESH_ROW(5, "Eye shader") BPVR_MESH_ROW(6, "Eyebrows") BPVR_MESH_ROW(7, "Eyes")
+    BPVR_MESH_ROW(4, "4") BPVR_MESH_ROW(5, "Eye shader") BPVR_MESH_ROW(6, "Eyebrows") BPVR_MESH_ROW(7, "Eyes/NVG")
     BPVR_MESH_ROW(8, "Mouth") BPVR_MESH_ROW(9, "Headwear") BPVR_MESH_ROW(10, "Hair") BPVR_MESH_ROW(11, "Facial hair")
     BPVR_MESH_ROW(12, "Plate carrier") BPVR_MESH_ROW(13, "Pouches") BPVR_MESH_ROW(14, "Shirt") BPVR_MESH_ROW(15, "Arms")
     BPVR_MESH_ROW(16, "Hands") BPVR_MESH_ROW(17, "Belt") BPVR_MESH_ROW(18, "Backpack") BPVR_MESH_ROW(19, "Pants")
@@ -180,6 +190,15 @@ const Entry kEntries[] = {
     {"AimFromGun", "Aiming", "Shots follow the gun", Column::Weapons, Kind::Toggle, &kAimFromGun, 0, 1, 1, 0, "", gAimNote},
     {"NoSpread", "Aiming", "No weapon spread", Column::Weapons, Kind::Toggle, &kNoSpread, 0, 1, 1, 0, "", "the gun aims"},
     {"NoRecoil", "Aiming", "No recoil", Column::Weapons, Kind::Toggle, &kNoRecoil, 0, 1, 1, 0, "", "your hands do"},
+    {"RaiseFastForward", "Aiming", "Skip raise animation", Column::Weapons, Kind::Int, &kRaiseFastForward, 0, 12, 1, 0, "x",
+     "0 off; extra steps"},
+    {"ModelPoseWhole", "Aiming", "Block transition blends", Column::Weapons, Kind::Toggle, &kModelPoseWhole, 0, 1, 1, 0, "",
+     "whole body to model pose"},
+    {"AdsFromAlignment", "Aiming", "ADS when the sights line up", Column::Weapons, Kind::Toggle, &kAdsFromAlignment, 0, 1, 1, 0, "", gAdsNote},
+    {"AdsSightHeightCm", "Aiming", "Sight line above the bore", Column::Weapons, Kind::Float, &kAdsSightHeightCm, 0.0f, 15.0f, 0.5f, 1, "cm",
+     "rifle ~7"},
+    {"AdsAlignCm", "Aiming", "Lined up within", Column::Weapons, Kind::Float, &kAdsAlignCm, 1.0f, 15.0f, 0.5f, 1, "cm", "eye to sight line"},
+    {"AdsKeepBody", "Aiming", "Body stays in ADS", Column::Weapons, Kind::Toggle, &kAdsKeepBody, 0, 1, 1, 0, "", "the game hides it"},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 
@@ -249,6 +268,8 @@ void Adjust(int i, int steps)
             g_boneListButton.store(true);
         if (strcmp(e.key, "Recenter") == 0)
             g_recenterButton.store(true);
+        if (strcmp(e.key, "SetStandingHeight") == 0)
+            g_standingButton.store(true);
         BPVR_LOG("dashboard: %s", e.label);
         return;
     }
@@ -290,6 +311,8 @@ void Load()
 }
 
 bool ConsumeRecenterButton() { return g_recenterButton.exchange(false); }
+bool ConsumeStandingHeightButton() { return g_standingButton.exchange(false); }
+void SaveNow() { Save(); }
 bool ConsumeBoneListButton() { return g_boneListButton.exchange(false); }
 bool BoneListPending() { return g_boneListButton.load(); }
 bool ConsumeMeshListButton() { return g_meshListButton.exchange(false); }

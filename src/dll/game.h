@@ -158,6 +158,13 @@ bool HeadAnimationRotation(float q[4], float model[4] = nullptr); // model: the 
 // ARM IK (game.cpp POSE EDITS): both controllers in the world (x, y, z; rotation x, y, z, w with +Y forward, +Z up),
 // set by the stereo path each frame. Game thread.
 void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot[2][4]);
+// ADS FROM ALIGNMENT (game.cpp): both eyes in the world this frame (stereo path, game thread), and whether an eye is
+// lined up with the gun's sights now (any thread: the XInput hook holds LT while it is).
+void SetEyeWorld(const double eyes[2][3]);
+bool AdsWanted();
+// ADS HEAD HOLD (stereo.cpp): how far the held head point is from the live one (world, m; 0 when not holding) -- the
+// body offset moves the root by it, so the body stays under the eyes. Stereo path, every frame.
+void SetAdsBodyShift(const double world[3]);
 void ResetHeadNeutral(); // Recenter: the next frame's head orientation becomes the neutral
 // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): the view's world rotation (x, y, z, w; +Y forward, +Z up) the head bone
 // is turned to, set by the stereo path before the head point each frame. Game thread.

@@ -61,6 +61,15 @@ inline float kEyeUpCm = 7.0f;              // cm up from the head point
 inline float kNearClip = 0.0f;             // m, the eyes' near clip plane (0 = the game camera's): close enough to show
                                            // the hat brim / glasses from inside the head (stereo.cpp NEAR CLIP)
 inline bool kPositionalHead = true;        // head movement moves the camera (relative to the recentre point)
+// HEAD BASE (2026-11-29, user: "recentering doesn't put the camera in the same position every time"): the height the
+// positional head counts from = this standing eye height above the floor (SteamVR's standing space), not the
+// headset's height at the recenter; recenter then only takes the facing and the spot on the floor. 0 = the recenter's.
+inline float kStandingHeightCm = 0.0f;
+inline char gStandingNote[72] = "set it standing straight";
+// ADS HEAD HOLD (2026-11-29, user: in ADS "the camera appears to move down and to the right while the rifle stays up"):
+// the game's ADS animation drops the head onto the stock; while the game is in ADS the head point keeps its place on
+// the body from just before (stereo.cpp HeadAnchor), and eases back after.
+inline bool kAdsHoldHead = true;
 inline bool kHeadRotationFromAnimation = false; // the head bone's animated turn (vs its neutral, learned standing
                                                 // still) layered over the headset's rotation (game.cpp HEAD ROTATION)
 inline float kHeadRotationStrength = 1.0f; // how much of that turn: 0 none, 1 all of it
@@ -69,6 +78,8 @@ inline float kHeadRotationStrength = 1.0f; // how much of that turn: 0 none, 1 a
 // about the character's right (pitch, + up), up (yaw, + left) and forward (roll, + right ear down). Rotation only:
 // the eye offset does the position (game.cpp BODY OFFSETS).
 inline float kNeckPitchDeg = 0.0f, kNeckYawDeg = 0.0f, kNeckRollDeg = 0.0f;
+inline bool kHeadBaseFromBindPose = true; // (2026-11-29) the head lock's neutral = the head in the reference pose, not
+                                          // the animated head at the recenter (the idle's nod; game.cpp HEAD BASE)
 inline bool kHeadFollowsHeadset = false;   // the character's Head bone turned to where the headset looks (game.cpp
                                            // HeadLock; also the test of writing the pose for the arm IK)
 inline float kHeadLookMaxDeg = 80.0f;      // cap on that turn away from the body's facing
@@ -77,14 +88,12 @@ inline bool kArmIk = false;                // arms follow the controllers (the g
 inline int kIkHandBone[2] = {-1, -1};      // the IK's end bone per side (left, right): -1 = LeftHand / RightHand by name;
                                            // the chain is it, its parent and its grandparent
 inline char gIkHandNote[2][72] = {"-1 = LeftHand", "-1 = RightHand"}; // live notes (game thread)
-inline bool kWeaponToController = false;   // the gun hangs from kGunAttachBone (game.cpp GUN ATTACHMENT: its attachment link
-                                           // re-pointed, the engine carries it); without the arm IK Prop_RightHand also goes
-                                           // to the weapon hand's controller (game.cpp WEAPON SOCKET)
+inline bool kWeaponToController = false;   // the gun follows Prop_RightHand (game.cpp GUN ATTACHMENT); without the arm IK
+                                           // Prop_RightHand also goes to the weapon hand's controller (game.cpp WEAPON SOCKET)
 inline bool kGunUseGrip = true;            // (2026-11-29) the gun held by its grip bone wb-HandRight on the IK'd hand bone (the
-                                           // weapon hand's RightHand / LeftHand); off: its root on kGunAttachBone
-inline int kGunAttachBone = 400;           // without the grip: the bone the gun's root is attached to (400 = Prop_RightHand)
-inline int kGunGameBone = 460;             // only while the game hangs it from this bone (460 = its in-hand weapon bone; slung
-                                           // 509, holstered elsewhere); -1 = whatever bone the game uses
+                                           // weapon hand's RightHand / LeftHand); off: its root on Prop_RightHand
+// (2026-12-02: the index settings "attach to bone" (400) and "while the game holds it on bone" (460) were removed: gear
+// such as NVGs shifts bone indices. Prop_RightHand by name, the in-hand weapon bone by its hash, game.cpp.)
 inline float kGunOffsetCm[3] = {0.0f, 0.0f, 0.0f}; // the gun moved along its own X right / Y forward / Z up (with the grip; else the bone's axes), cm
 inline float kGunRotDeg[3] = {0.0f, 0.0f, 0.0f};   // and turned about its own X / Y / Z (with the grip: about the grip), degrees
 // VR AIM (2026-11-29; game.cpp VR AIM): the shots leave the gun's wb-Muzzle along its barrel (the player's shot
@@ -94,6 +103,35 @@ inline char gAimNote[72] = "draw a gun";
 inline bool kNoSpread = true;             // (2026-11-29) game setting 0x3b kept at 0: the per-bullet camera spread / convergence
                                            // skipped (game.cpp NO SPREAD)
 inline bool kNoRecoil = true;             // the recoil's kick (GRB.exe+36E0620, written into the aim angles) cleared each frame
+// SKIP RAISE (2026-11-29; game.cpp HookedPoint): from a fire pull / an ADS press until the shot / the ADS state, the
+// player's animation graph is stepped this many extra times per frame, so the shouldering plays out at once. 0 = off.
+inline int kRaiseFastForward = 6;
+// THIRD PERSON (planned; user 2026-12-02: "any first person specific settings need to be toggled off en masse when
+// that is enabled ... even [those] not shown in our settings table"). Every first-person-only behaviour checks
+// FirstPersonFeatures(); the future 3rd person mode's toggle sets kThirdPersonMode. Not in the dashboard until that mode
+// exists. Gated so far: FIRE READY AT THE PULL (game.cpp FIRE ACTION; always on in first person, no setting), HOLD ROOT
+// WHILE FIRING (kHoldRootWhileFiring).
+// RULE (user 2026-12-02: settings turned off must stay off when switching back): the gate NEVER writes a setting.
+// Each first-person feature tests `setting && FirstPersonFeatures()` where it runs, so 3rd person only masks them;
+// turning it off again gives back exactly the user's own choices (nothing saved, nothing restored, nothing to drift).
+inline bool kThirdPersonMode = false;
+inline bool FirstPersonFeatures() { return !kThirdPersonMode; }
+// WHOLE BODY INTO THE MODEL POSE (2026-11-29; game.cpp): at the last stage our whole pose goes into the model-space
+// pose [owner+0x200], where the game blends its raise / ADS transitions; off = only the head / arm / gun subtrees.
+inline bool kModelPoseWhole = true;
+// HIPS HEIGHT ONLY (2026-11-29; game.cpp ANIMATION OFF): with Root kept, the torso's hip bone keeps only its animated
+// height (crouch / prone); its sway, lean and turn come from the reference pose, so the torso stops riding them.
+inline bool kHipsHeightOnly = true;
+// HOLD ROOT WHILE FIRING (2026-12-02; game.cpp ANIMATION OFF): the root bone (never replaced by Animation off) keeps its
+// value from just before while firing / aiming and 1.5 s after: hip fire shifts the whole body back and turns it right
+// through it. First person only (FirstPersonFeatures).
+inline bool kHoldRootWhileFiring = true;
+// ADS FROM ALIGNMENT (2026-11-29; game.cpp): an eye lined up with the gun's sight line holds the game's ADS (LT).
+inline bool kAdsFromAlignment = true;
+inline float kAdsSightHeightCm = 7.0f;     // the sight line above the bore (wb-Muzzle along the barrel), cm
+inline float kAdsAlignCm = 4.0f;           // an eye this close to it = aligned (released past 1.5x), cm
+inline bool kAdsKeepBody = true;           // the game's ADS body hide (mesh +0x58 bit 0x04) undone for the pieces shown
+inline char gAdsNote[72] = "draw a gun";
 inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
 // Hand offsets (2026-11-28, user: the hands sat at the controller's tip, not the palm): the wrist target moved from the
 // controller's tracking origin (SteamVR's raw device pose) in the controller's own frame, cm, per hand (left, right):
@@ -190,6 +228,8 @@ const char* PatchGameIniNote(); // what PatchGameIni did, for the log (it can't 
 
 // Button actions, consumed by whoever handles them.
 bool ConsumeRecenterButton();
+bool ConsumeStandingHeightButton(); // "Set standing height" (stereo path)
+void SaveNow();                     // writes bpvr_settings.ini (a value set by code, not the dashboard)
 bool ConsumeBoneListButton(); // "Write bone list" (game thread)
 bool BoneListPending();       // pressed, not yet written
 bool ConsumeMeshListButton();       // "Write mesh list" (game thread)

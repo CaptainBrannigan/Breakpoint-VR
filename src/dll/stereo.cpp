@@ -5,6 +5,7 @@
 #include "log.h"
 #include "settings.h"
 #include "taa.h"
+#include "vr_input.h"
 
 #include "../vr/bp_math.h"
 
@@ -461,6 +462,72 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
     Vec3 f = V3(viewForward.x, viewForward.y, 0.0f);
     if (!Normalize(&f))
         f = V3(0, 1, 0);
+    // ADS HEAD HOLD (settings kAdsHoldHead, 2026-11-29). The game's ADS (high detail [player+0x148] set, as the fire
+    // gate log showed) plays an aim pose that drops the head down and right onto the stock; the eyes ride the head point,
+    // so the view sank while the hands (the IK) kept the rifle up. While it's on, the head point keeps its offset in the
+    // body's frame (right / forward of the view's facing, up) from 4 frames before ADS (the pose may lead the flag), and
+    // eases back to the live one over 0.25 s after.
+    {
+        static double ring[8][3] = {};
+        static int ringCount = 0, ringNext = 0;
+        static double held[3] = {};
+        static bool holding = false;
+        static unsigned long long releasedAt = 0;
+        const Vec3 r = V3(f.y, -f.x, 0.0f);
+        const double local[3] = {rel[0] * r.x + rel[1] * r.y, rel[0] * f.x + rel[1] * f.y, rel[2]};
+        // From the REQUEST (live 14:01: the game's flag only sets ~350 ms after LT, when the shouldering has ended, and
+        // the head had dropped by then): the alignment's LT, the controller's own LT, or the game's ADS still on.
+        uintptr_t hd = 0;
+        Read(gate.localPlayer + 0x148, &hd);
+        vrinput::PadState pad;
+        const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+        const bool ads = settings::kAdsHoldHead && (hd != 0 || AdsWanted() || lt);
+        double use[3] = {local[0], local[1], local[2]};
+        if (ads)
+        {
+            if (!holding)
+            {
+                const int back = ringCount >= 4 ? 4 : ringCount;
+                if (back > 0)
+                    memcpy(held, ring[(ringNext - back + 8) % 8], sizeof(held));
+                else
+                    memcpy(held, local, sizeof(held));
+                holding = true;
+                static int logs = 0;
+                if (logs++ < 20)
+                    BPVR_LOG("ads head hold: on (the live head point is %.1f cm right, %.1f forward, %.1f up of the held one)",
+                             (local[0] - held[0]) * 100.0, (local[1] - held[1]) * 100.0, (local[2] - held[2]) * 100.0);
+            }
+            memcpy(use, held, sizeof(use));
+        }
+        else
+        {
+            if (holding)
+            {
+                holding = false;
+                releasedAt = now;
+            }
+            if (releasedAt && now - releasedAt < 250)
+            {
+                const double t = (now - releasedAt) / 250.0;
+                for (int k = 0; k < 3; ++k)
+                    use[k] = held[k] + (local[k] - held[k]) * t;
+            }
+            memcpy(ring[ringNext], local, sizeof(local));
+            ringNext = (ringNext + 1) % 8;
+            if (ringCount < 8)
+                ++ringCount;
+        }
+        // The body moves under the held head (game.cpp body offsets): held - live, in the world.
+        {
+            const double d[3] = {use[0] - local[0], use[1] - local[1], use[2] - local[2]};
+            const double shift[3] = {d[0] * r.x + d[1] * f.x, d[0] * r.y + d[1] * f.y, d[2]};
+            SetAdsBodyShift(shift);
+        }
+        rel[0] = use[0] * r.x + use[1] * f.x;
+        rel[1] = use[0] * r.y + use[1] * f.y;
+        rel[2] = use[2];
+    }
     out[0] = player[0] + rel[0] + f.x * (settings::kEyeForwardCm * 0.01f);
     out[1] = player[1] + rel[1] + f.y * (settings::kEyeForwardCm * 0.01f);
     out[2] = player[2] + rel[2] + (settings::kEyeUpCm * 0.01f);
@@ -524,14 +591,30 @@ void UpdateEyesLocked()
 
     const Pose hmd = PoseFromOpenVR(head.m);
     const float hmdYaw = YawOf(ForwardOf(hmd.rotation));
+    // HEAD BASE (settings kStandingHeightCm): "Set standing height" stores the headset's height above the floor now
+    // (SteamVR's standing space: rig z = height); the positional head then counts from that height every time, so a
+    // recenter taken slouched or crouched no longer shifts the eyes for the rest of the session.
+    if (settings::ConsumeStandingHeightButton())
+    {
+        settings::kStandingHeightCm = std::round(hmd.position.z * 200.0f) * 0.5f;
+        settings::SaveNow();
+        BPVR_LOG("head base: standing eye height set to %.1f cm above the floor%s", settings::kStandingHeightCm,
+                 hmd.position.z < 0.6f ? " -- that's low for standing: the tracking space may be seated (its origin at the seated head)" : "");
+    }
     if (!g_haveRef || vr::ConsumeRecenter())
     {
         g_refYaw = hmdYaw;
         g_refPos = hmd.position;
         g_haveRef = true;
-        BPVR_LOG("recentred: headset yaw %.1f deg", hmdYaw * 57.2958f);
+        BPVR_LOG("recentred: headset yaw %.1f deg, %.1f cm above the floor (%s)", hmdYaw * 57.2958f, hmd.position.z * 100.0f,
+                 settings::kStandingHeightCm > 0.0f ? "the height counts from the standing eye height" : "the height counts from here");
         ResetHeadNeutral(); // the head's animation neutral too (HEAD ROTATION FROM ANIMATION)
     }
+    Vec3 refPos = g_refPos;
+    if (settings::kStandingHeightCm > 0.0f)
+        refPos.z = settings::kStandingHeightCm * 0.01f;
+    snprintf(settings::gStandingNote, sizeof(settings::gStandingNote), "headset now %.0f cm%s", hmd.position.z * 100.0f,
+             settings::kStandingHeightCm > 0.0f ? "" : "; 0 = recenter's");
     const Vec3 zAxis = V3(0, 0, 1);
     const Quat undo = FromAxisAngle(zAxis, -g_refYaw);
     // TURN SMOOTHING (2026-11-29, user: stick turning "is just very jarring"; as in MOHW VR). The game's yaw changes in
@@ -705,7 +788,7 @@ void UpdateEyesLocked()
             haveTurn = true;
         }
     }
-    Vec3 headOffset = settings::kPositionalHead ? Rotate(game, Rotate(undo, hmd.position - g_refPos)) : Vec3{};
+    Vec3 headOffset = settings::kPositionalHead ? Rotate(game, Rotate(undo, hmd.position - refPos)) : Vec3{};
     // ARM IK (game.cpp POSE EDITS): the controllers in the world, placed off the head point the way the headset is
     // (the headset's own offset only in first person, where it moves the eyes): world = head point + game * undo *
     // (controller - headset), rotation = game * undo * controller. The game side turns them into hand targets.
@@ -871,6 +954,21 @@ void UpdateEyesLocked()
         const float vfov = 2.0f * std::atan((vt - vb) * 0.5f);
         const float aspectScale = eyeAspect > 0.01f ? ((hr - hl) / (vt - vb)) / eyeAspect : 1.0f;
         const float offCenter[2] = {(hr + hl) / (hr - hl), (vt + vb) / (vt - vb)};
+        if (target == g_main)
+        {
+            // ADS (2026-11-29, user: the alignment ADS "zooms in"): the game's own vertical FOV as its camera wrote it
+            // this frame (replaced below), logged when it changes -- whether its ADS zoom reaches the view this way.
+            static float loggedFov = -1.0f;
+            static int fovLogs = 0;
+            float gameFov = 0.0f;
+            if (Read(target + kViewVFov, &gameFov) && std::fabs(gameFov - vfov) > 0.001f && std::fabs(gameFov - loggedFov) > 0.0175f &&
+                fovLogs < 40)
+            {
+                ++fovLogs;
+                loggedFov = gameFov;
+                BPVR_LOG("game fov: the game's camera asks %.1f deg vertical (the eyes get %.1f)", gameFov * 57.2958f, vfov * 57.2958f);
+            }
+        }
         Write(target + kViewVFov, vfov);
         Write(target + kViewAspectScale, aspectScale);
         WriteBytes(target + kViewOffCenter, offCenter, sizeof(offCenter));
@@ -915,6 +1013,21 @@ void UpdateEyesLocked()
         WriteViewPose(target, pos, right, forward, up);
         if (target == g_main)
             memcpy(lastWrittenLeft, pos, sizeof(lastWrittenLeft)); // what the main view holds (staleness check)
+    }
+    // ADS FROM ALIGNMENT (game.cpp): both eyes in the world this frame, the same way as the views get them (with AER
+    // too, where only one is rendered).
+    {
+        double eyesWorld[2][3];
+        for (int e = 0; e < 2; ++e)
+        {
+            Vec3 eyeLocal = V3(eyes[e].eyeToHead[0][3], -eyes[e].eyeToHead[2][3], eyes[e].eyeToHead[1][3]);
+            eyeLocal.x += (eyeLocal.x < 0.0f ? -0.0005f : 0.0005f) * settings::kIpdOffsetMm;
+            const Vec3 off = headOffset + Rotate(headRot, eyeLocal);
+            eyesWorld[e][0] = anchor[0] + off.x;
+            eyesWorld[e][1] = anchor[1] + off.y;
+            eyesWorld[e][2] = anchor[2] + off.z;
+        }
+        SetEyeWorld(eyesWorld);
     }
     g_viewFrustumAer.store(aer, std::memory_order_relaxed);
     g_viewFrustumAt.store(GetTickCount64(), std::memory_order_relaxed);
