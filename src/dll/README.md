@@ -13,6 +13,22 @@ swapped. Imports are only `d3d11.dll`, `USER32.dll` and `KERNEL32.dll`; `openvr_
 The log is `bpvr.log` in the game folder. The SteamVR action manifest and the default bindings (`bpvr_*.json`) are
 written there too, at connect.
 
+## v0.75 (2026-12-03)
+
+- **Defaults** are the tested settings: `settings.h` = `configs/v0.75-2026-12-03/bpvr_settings.ini`; the game's
+  own settings at the same time are in that folder's `GRB.ini` (see its README).
+- **The game's ADS view option must be first person** (not over the shoulder). The ADS features below were built and
+  tested with first-person ADS only and may break otherwise.
+- **Hold root in shooter stance** (Body column): the root bone holds its pre-stance value while hip firing or aiming
+  down sights and 1.5 s after, so the shooter stance no longer moves the body back / down / right (the hands stay on
+  the controllers through the arm IK).
+- **Cancel ADS camera** (Weapons column): the game's ADS camera rig is not switched in (no view jump on ADS).
+- **Depth of field** (Technical column, default off): the game's gameplay DoF (blurred arms / gun at the hip), which
+  the game's menu has no switch for; postfx.cpp.
+- Also since v0.55: manual reload with the off hand (magazine out, pouch, seat, drop / throw), two-handed grip, upper
+  body lean, root modes, animation preserve groups, sun tile fix at any render scale.
+- Removed: "ADS animation inputs dropped", the ADS camera modes 1 / 2, "Body stays in ADS".
+
 ## Settings: the SteamVR dashboard tab "Breakpoint VR"
 - Every setting lives in `settings.h` / `settings.cpp`. Changes apply at once and are saved to `bpvr_settings.ini`
   in the game folder.

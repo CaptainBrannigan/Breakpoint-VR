@@ -162,9 +162,23 @@ void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot
 // lined up with the gun's sights now (any thread: the XInput hook holds LT while it is).
 void SetEyeWorld(const double eyes[2][3]);
 bool AdsWanted();
-// ADS HEAD HOLD (stereo.cpp): how far the held head point is from the live one (world, m; 0 when not holding) -- the
-// body offset moves the root by it, so the body stays under the eyes. Stereo path, every frame.
-void SetAdsBodyShift(const double world[3]);
+// ROOT FACES THE CAMERA (test, stereo.cpp): the game camera's yaw (world, rad, about up), every frame.
+void SetCameraYaw(float yaw);
+// UPPER BODY LEAN (stereo.cpp): the head's lean in the world (clamped to the camera radius, m) for the spine, and the
+// left-stick input past the input radius (view frame, -1..1). LeanStick: that input while it's fresh (XInput hook).
+void SetLean(const float world[3], float stickX, float stickY);
+// HEAD STICKS (stereo.cpp UpdateEyesLocked): where the head bone belongs this frame (the eyes' centre less the eye
+// offset), relative to the player's position, world axes.
+void SetHeadPivot(const double rel[3]);
+// ADS POSITION TRACE (stereo.cpp, every frame): the eyes' centre and the game camera's position, relative to the
+// player's position, world axes (m).
+void SetEyeTrace(const double eyeRel[3], const double camRel[3]);
+bool LeanStick(float* x, float* y);
+// MANUAL RELOAD (game.cpp): true while firing is blocked (magazine out); *pressReload while the game's reload button
+// (X) is to be held for its tap.
+bool ManualReloadPad(bool* pressReload);
+// HUD SIZE (game.cpp): the UI movies' rects shrunk about their centre while `stereo` (settings::kHudScale).
+void HudScaleFrame(bool stereo);
 void ResetHeadNeutral(); // Recenter: the next frame's head orientation becomes the neutral
 // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): the view's world rotation (x, y, z, w; +Y forward, +Z up) the head bone
 // is turned to, set by the stereo path before the head point each frame. Game thread.

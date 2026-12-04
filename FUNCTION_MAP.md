@@ -2311,3 +2311,993 @@ Measured with CaptureStackBackTrace in our vtable copies on the weapon's firing 
   the ENTITY's world displacement (back / side / up) per pull; "Hold root while firing" (on, Skeleton tools; first
   person only): while the trigger / LT / the ADS flag is on and 1.5 s after, bone 0 keeps its local from before
   (`g_bodyHoldUntil`, IkShared::restRoot; the 5 s log counts the holds). If the ENTITY is what moves, this can't fix it.
+
+### Two-handed grip, upper body lean, toggle watch (2026-12-02, build after v0.55)
+- **Two-handed grip** (from MOHW VR's vr_hands.cpp): the off hand's grip (vr_input `GripDown`, MOHW's hysteresis),
+  pressed with the off controller within "Two-hand grab radius" (12 cm) of the barrel line and up to "Two-hand reach"
+  (70 cm) along it from the weapon hand's grip, holds the gun with both hands until released. At point 6 the gun turns
+  about its grip point by the shortest turn taking its own **wb-HandLeft** (hash 0x68D6F1C1) toward the off hand's
+  target (no per-weapon secondary-grip offsets: the gun's skeleton gives the support point), and the off arm's IK is
+  solved again onto wb-HandLeft (the hand keeps the controller's rotation). Pistols (wb-HandLeft within 12 cm of
+  wb-HandRight) keep the weapon hand's aim (MOHW's PISTOLS rule). Shots follow (they come from the gun's bone).
+- **Upper body lean:** stereo measures the headset's horizontal offset from the recentre spot (recentred frame); up to
+  "Head moves the camera up to" (25 cm) the spine (s.spine) tips by asin(offset / spine-to-head) toward it (game.cpp,
+  with the torso turn), so the head bone and the eyes riding it follow; from "Lean input begins at" (25 cm) to "full at"
+  (45 cm) the extra lean is added to the left stick (hooks.cpp AddVrPad) in that direction through a curve (0 linear,
+  1 / 2 relaxed t^2 / t^3, 3 / 4 steep 1-(1-t)^2 / 1-(1-t)^3). Replaces the positional head's horizontal part. Planned:
+  move the player capsule under the head with the hips offset back (so the body stays and can still be shot around a
+  corner).
+- **Toggle watch:** on every player / gun change the gun's mesh pieces are listed (resource ids); then the player and
+  gun entities (0x200), all their components (0x100) and mesh pieces (0x60) are read every frame, 5 s learning (changing
+  dwords ignored), then each change of a steady dword logged with [game ADS] / [trigger] / [LT]. For the magazine
+  piece (a game reload should set its hide bit) and the ADS high-res switch.
+- **Live 12:07-12:12 (toggle watch):** rifle 11 mesh pieces (ids 0x1579093E57E..582, 0x157909xxxxx, 0x140A1D20280 and
+  **piece 2 = 0x181B2D0A1EA**), a 4-piece gun on the swap (0x18864C35960 / 93E / 91C, 0x157909419D0). **Piece 2 (id
+  0x181B2D0A1EA) set flags +0x58 bit 0x02 for ~0.3 s twice (12:07:25, 12:11:47): the magazine candidate** (no other gun
+  piece changed; its id is from another family). ADS: **player entity +0xB4 bit 0x200** set with the +0x148 pointer
+  (08400030 <-> 08400230) on every ADS; ~0.3 s before, the player's animation owner (vtable `GRB.exe+4645E28`) +0xB8
+  0xF6D -> 0x76D and back; the gun entity's flags didn't change with ADS. Two-handed grip engaged once (0.33 m along,
+  0.12 m off). User: lean works -- split its input per axis; the head mesh moved around the view; hold off on forcing
+  the capsule forward (ADS enforces the facing; adjust ADS's forward / lateral max speed later).
+- **Build 12:3x:** lean input per axis (forward / back and lateral start, full and curve; one camera radius); **head
+  sticks to the view** (at point 6 the head bone's local position is set so it sits at this frame's camera pivot from
+  stereo `SetHeadPivot`, within 25 cm of its rest place, only with Animation off and the head part not kept; the camera
+  now reads the neck + the head's reference local offset instead of the head bone, so it can't feed on our write);
+  "ADS detail always (test)" holds the player entity +0xB4 bit 0x200.
+
+### Head sticks fixed, ADS detail test mode 2, magazine confirmed (2026-12-02, 13:44 build)
+
+- **Live 13:38-13:40:** the head was placed every frame (~270 per 5 s) yet the mesh still moved around the view (user).
+  Cause: the pivot sent was HeadAnchor's head point *before* the headset's own offset (headOffset: real height /
+  neck swing; its horizontal part is zeroed under Lean) and before the eye offset turned with the headset -- i.e.
+  where the head already was. Now stereo.cpp UpdateEyesLocked sends `anchor + headOffset - headRot*(0, EyeForward,
+  EyeUp) - player` (relative to the player position, so entity motion between the eye update and pose stage 6 doesn't
+  count); game.cpp places the head there, clamped to 40 cm from its rest place under the neck (was: skipped past
+  25 cm). The log line adds "up to N cm off its rest place".
+- **ADS detail mode 1** (entity +0xB4 bit 0x200 held, 08400030 -> 08400230): no visible change (user). The setting is
+  now 0-3: 2 holds the player's animation owner (vtable GRB.exe+4645E28, found in the entity's components) +0xB8
+  bit 0x800 clear (ADS: 0xF6D -> 0x76D), 3 both.
+- **Magazine:** the user reloaded near the end; gun mesh piece 2 (resource id 0x181B2D0A1EA) +0x58 went A1 -> A3 at
+  13:40:17.970 and back at 13:40:18.287 -- the hide bit 0x02 during the reload, as at 12:07 / 12:11. Taken as the
+  magazine.
+
+### Manual reload v1, HUD size, head timing (2026-12-02, 14:20 build)
+
+- **Live 13:49-13:59 (13:44 build):** the head was placed at the eyes' centre every frame (up to 16-18 cm off its rest
+  place under the neck), yet head-worn meshes still moved, "in all axes, more so when moving around" (user). AER ran
+  at 50-56 fps, so each eye gets a new image only ~26 times a second, and the compositor reprojects every one to the
+  current headset pose: anything fixed to the head (glasses, hat brim) is moved by that reprojection exactly as if it
+  were world content. Matching the head to the camera inside each rendered frame can't fix that. The log line now
+  adds the pivot's age at placement and placements that reused the previous one's (an eye update / pose stage
+  ordering check).
+- **Magazine:** rifle reloads at 13:59:18 (button) and 13:59:27 (shot empty, [trigger]) both hid piece 2 (0x181B2D0A1EA,
+  A1 -> A3 -> A1 in ~0.3 s). The pistol (4 mesh pieces, ids 0x18864C35960 / 593E / 591C, 0x157909419D0) showed no
+  flip in the log (it ended 12 s after the switch).
+- **Gun bone names (CRC32):** 0 wb-gunroot, 3 wb-ChargingHandle, 6 wb-EjectionFx, 7 wb-HandRight, 11 **wb-Magazine
+  (0xB1EAD5FE)**, 12 **wb-Magwell (0x1F27D31F)**, 13 wb-Receiver, 14 wb-Scope, 15 wb-Stock, 17 wb-Handguard,
+  18 wb-Foregrip, 19 wb-HandLeft, 27 wb-Barrel, 28 wb-Muzzle. Bone 10 (0x6D3E417D, wb-Magazine's parent, same place)
+  not named. The player skeleton has **Holster_Chest** (also Holster_Hips / Holster_Back).
+- **MANUAL RELOAD (game.cpp, settings Reload group, Weapons column):** off-hand grip within MagGrabRadius of
+  wb-Magazine takes the magazine (the two-handed grip doesn't take that press); bone 10 (wb-Magazine's top ancestor
+  under the gun's body) follows the hand: written in [gunOwner+0x1F8] (local) and, with its descendants, in
+  [gunOwner+0x200] if that is a model-space pose of the same skeleton, at the frame callback. Pulled MagPull out ->
+  X tapped 150 ms on the VR pad (the game's reload: its own dropped magazine), the magazine piece hidden (bit 0x02,
+  every frame), RT zeroed until seated. Off-hand grip in the pouch zone (Spine2 + body forward * PouchForward - body up
+  * PouchDown, radius PouchRadius; forward = feet -> toes, up = hips -> neck, at point 6) takes a new one (piece shown,
+  bone follows the hand, same hold as when pulled); within MagInsertRadius of its place = seated (bone restored, RT
+  back). Let go on the way = dropped (Empty again). The log says whether the bone write survived to the next frame
+  callback ("held in N of M frames"). Magazine pieces learned from the game's reloads (the one piece whose bit 0x02
+  rises and falls within 1 s) -> bpvr_magazines.txt; 0x181B2D0A1EA built in. Guns without wb-Magazine: game reload only.
+- **Phoenix UI (static):** the job "PhoenixPostAIUpdate" (registered in GRB.exe+13F0C00) runs **GRB.exe+B0FE80** on
+  the manager **[GRB.exe+5A52388]**: movie handles at [mgr+0x5C] (u16 count +0x66; object = [h] when int [h+0xC] < 0).
+  Per movie: +0x20 scale mode (1 / 2 aspect fit / 3), +0x48 the Phoenix player, **+0x7C x, +0x80 y, +0x84 w, +0x88 h**
+  (floats), +0x8C flags (0x02 rect changed, 0x10 active, 0x20 laid out this pass), +0x9C flags. GRB.exe+B165A0 lays the
+  player out in the rect (GRB.exe+B08170 fits it; GRB.exe+3E0E1C0 / 3E0E250 position / size) and sends a
+  ViewportInfoEvent (vtable **GRB.exe+4B3BBF0**, RTTI .?AVViewportInfoEvent@phoenix@@).
+- **HUD SIZE (setting HUD size (centred), Technical column, default 0.7):** while in stereo each movie's rect is
+  shrunk about its centre and marked changed (0x02 set, 0x20 cleared); the game's rect comes back at 1.0 or when
+  stereo stops. Each movie and its rect is logged once ("hud: UI movie ...") -- the per-element list for a future
+  tactical watch (if HUD elements are separate movies, they can be chosen one by one).
+
+### Manual reload live, dropped-magazine takeover (17:41 build)
+
+- **Live 17:23-17:24 (14:20 build, render scale 2.00):** 6 manual reloads went through (grab, pull, pouch, seat). The
+  gun bone write (bone 10 in [gun owner+0x1F8] / +0x200 at the frame callback) held in **0 of 3-156 frames**: the gun's
+  own animation rewrites it before the next callback, so the magazine never followed the hand. Grab distances were
+  17-21 cm every time (the hand target is ~18 cm off where the user's hand meets the magazine); user set the grab radius
+  to 25 and the pull to 3 cm. Pouch takes at 15-30 cm ahead / 12-15 cm below Spine2.
+- User: the game's reload then spawns its own magazine near the well and throws it to the ground, where it stays.
+- **Frame rate:** the update-rates log counts game frames (one eye each in AER): 54-61 fps at render scale 2.00
+  (3840x4320 per eye), 62-68 near the end. Earlier ~93-108 (render scale 1.5) and 100-130 (1.0).
+- **Head pivot timing:** the camera pivot was 4.1-4.7 ms old on average (max ~9.8) when the head was placed, never
+  reused: the head placement isn't a frame behind. The remaining head-mesh motion is the per-eye update rate
+  (~29 Hz at render scale 2.0) under SteamVR reprojection.
+- **New (settings::kDroppedMag, Reload group, 0 leave / 1 in the hand / 2 hide):** at the pull a background search
+  looks for a NEW mesh component (vtable GRB.exe+45E2BD0) whose resource is the gun magazine piece's [piece+0x38]
+  (baseline of the existing ones taken when the gun is first seen; the gun's component regions first, whole memory
+  after 1.5 s; a whole-memory pass takes ~3 s), then its entity (pointer in the component, or a search for the
+  component list [e+0x90]). Mode 1 writes the entity's transform block (EntityTransform: rows +0x40/+0x50/+0x60,
+  position doubles +0x20) each frame from the off hand until the grip is let go; mode 2 sets +0x58 bit 0x02.
+  Logs: `dropped magazine:` lines (found / how / offset / held N of M).
+
+### Head riders, skip to the magazine drop (17:59 build)
+
+- User (17:23 session, 70 fps cap): the helmet kept the animation's motion while moving and "finishing out" after
+  stopping with the head still. Cause: the headgear entity hangs from bone 358, a child of the NECK; head sticks only
+  placed the head bone. Now the neck's other children within 35 cm of the head (reference pose) keep their
+  reference-pose offset from the placed head at point 6 (`head sticks: N of the neck's other children ride the head`).
+- User: on the manual reload there's a pause before the game's animation ejects its magazine (like the old fire delay).
+  New settings::kReloadFastForward (Reload group, default 6): the SKIP RAISE mechanism (extra animation component
+  updates at point 2, HookedPoint) runs from the pull until the game hides the magazine piece itself (bit 0x02 = its
+  drop), 1.5 s at most. To keep 0x02 readable our hide is bit 0x04 until then, 0x06 after. The piece now stays hidden
+  from the pull until seated (showing it while holding the new one put it back in the gun). Log: `manual reload: the
+  game's reload dropped its magazine N ms after the pull (M extra animation steps)`.
+- User wants MOHW's grab-zone view (README "Grab zone view": holster rings, pouch, magazine box, seat dots) here when
+  holsters are done.
+
+### Head sticks REMOVED (18:15 build)
+
+- User: turning "Head sticks to the view" off fixed the helmet moving with the animation; the head riders changed
+  nothing. Head sticks is gone entirely: the setting, the point 6 head placement and riders, the camera read-back
+  (neck + rest offset), stereo.cpp's pivot (SetHeadPivot) and the pivot timing log. The camera reads the head as before.
+
+### Head sticks back with a neck mode; dropped magazine by entity diff (18:21 build)
+
+- User: head sticks was wanted (without it the camera and the head mesh disagree in rotation); only the helmet
+  motion with it on was the problem. Restored as an Int setting (0 off, 1 head bone as before, **2 the neck**,
+  default 2): mode 2 writes the NECK's local position so the head (keeping its own local) lands at the pivot; the
+  head and everything on the neck move as one and the separation is at the neck's base. The camera read-back builds
+  the head's rest place from the neck's parent + refNeckLocal + refHeadLocal. Riders removed for good (18:06 log:
+  the neck's children here were 365 (a lever, 1.67 m off), 366-373 within 11 cm of the head; riding them changed
+  nothing). Log: `head sticks (mode N) placed it in N frames, up to X cm off its rest place` in the animation off line.
+- **Live 18:06-18:08 (17:59 build):** skip to the drop worked: the game hid its piece 234-281 ms after the pull
+  (120-216 extra steps). The resource search found 4 components sharing the gun magazine's mesh before and none new
+  after 5 reloads: **the dropped magazine is a different mesh.** Pouch takes worked at 23-38 cm ahead / 5-8 cm below
+  Spine2 (the user then set the zone to 48 / 5, which put it out of reach); the new magazine is invisible in the hand
+  (bone write held 0 of N), so each was let go within a second.
+- **Search v2:** the baseline and the whole-memory pass also list every entity (vtable GRB.exe+46A1368, sorted); after
+  the game's drop + 0.4 s, new entities within 3 m are logged with their components (`dropped magazine: new entity`),
+  the one with a mesh and the fewest components is taken, and its mesh resource is learned for the next reload's fast
+  pass (also the regions where one was found).
+
+### Dropped magazine found, reload timing, neck / hat bones (18:58 build)
+
+- **Live 18:41-18:48 (18:21 build):**
+  - Natural reload: the game hides its magazine piece (= drops it) **~844 ms** after the X (skip to the drop 0); with
+    skip 6x / 12x: 234-281 ms.
+  - **The dropped magazine:** a new entity (vtable GRB.exe+46A1368) 0.8-0.9 m from the player at floor height, 3
+    components: a mesh (its own resource per instance: ids F001EE49 / F001ED92 / F001F04D), an animation owner
+    GRB.exe+4645E28 and GRB.exe+4654960. Found by the whole-memory entity diff ~2.84 s after the pull. Mode 1 wrote it
+    to the hand for 15 frames and **our transform write held in 14 of 14** (the user had let go by then).
+  - Bug: at the first reload the fast pass (baseline unfinished) took the GUN's own magazine piece and mode 2 hid it
+    (which also faked the game's drop at 16 ms).
+- **Search v3:** by signature (a mesh + 4645E28 + 4654960, <= 6 components, within 3 m, not the gun, not found
+  before, not in the last whole-memory pass), fast passes every ~5 ms over the regions where dropped magazines were
+  found before (and the gun's), whole memory after the drop + 0.4 s otherwise. The resource search is gone.
+- **New magazine shown:** at the pouch, mode 1 takes a dropped magazine found earlier (an earlier reload's, else this
+  one's) to the hand each frame; seated, it's hidden (+0x58 bit 0x02) and dropped from the pool; let go, it falls.
+  The mesh's offset from the gun's magazine bone is learned when one is found at the well (< 15 cm).
+- **Head sticks read-back:** any camera bone in the moved bone's subtree gets the correction (live 18:35-18:38 the
+  user swept "Head bone"; off the head bone our move fed back into the camera and ran to the 40 cm bound, so mode 2
+  wasn't really tested).
+- **Neck / hat:** neck = 159 (the Head bone's parent), chest 75 (Spine2), spine 74, hips 73 (the upper body's chain;
+  the legs are a separate rig under bone 1 "Hips"). The hat entity hung from hash A8D41082 (bone 358 on 2026-11-28;
+  8 more face bones now, so probably 366, a neck child 5 cm from the head); the build logs it (`the hat's bone`).
+  With Animation off, **AnimKeepRoot = 1** keeps hips 73 animated, the base of hips -> spine -> chest -> neck -> head.
+
+## 2026-12-02 19:32 build: RELOAD TRACE (where the dropped magazine is made)
+
+Static, done first:
+- The dropped magazine's constructors (dump VA -> GRB.exe offset):
+  - 4654960 component: FUN_7ff6180e5220 = GRB.exe+C25220.
+  - animation owner (4645E28): GRB.exe+AC9590, +ACAB50.
+  - entity (46A1368): FUN_7ff6186148e0 = GRB.exe+11548E0 (FUN_7ff61861a4c0 = +115A4C0 likely the dtor).
+  - mesh (45E2BD0): GRB.exe+5FF700, +600F10.
+- None of them is stored anywhere in the dump as a pointer or an RVA except the unwind tables, so there's no type-registry slot to swap.
+- Every visible caller of C25220 makes a DERIVED class (vtables 7ff61bb15b40, 7ff61bd04388, ...). FUN_7ff619760be0 (GRB.exe+22A0BE0) builds an entity plus a 7ff61bd04388 object, so it isn't ours.
+- A plain 4654960 object is therefore made by code Ghidra doesn't see (likely Denuvo-hidden).
+- Derived-class factory thunks have entries in the writable section at RVA 529C3D8 / 556C7B8: {20800, 0, 7FF61C7606B0, packed ids, ctor, 0...}.
+
+Live trace (`settings::kReloadTrace`, dashboard Reload > "Reload trace (test)", on):
+- These objects get vtable copies in which EVERY slot is a 159-byte stub:
+  - the gun entity and all its components (mesh pieces included);
+  - the weapon item, its firing component [item+0x190] and the weapon component;
+  - the player entity.
+- The stubs live in our 6 MB RWX block, with one unwind record registered by RtlAddFunctionTable.
+- Each stub saves rcx/rdx/r8/r9 in the home area and xmm0-5 in its frame, calls RtSlotHit(ctx, this, ret), then jumps to the original function.
+- A test program checked this: register, float and stack arguments pass through, m128 return values come back, and the manual RtlVirtualUnwind walker goes stub -> caller -> main.
+- RtlCaptureStackBackTrace stops at the stub, so the trace uses its own walker.
+- From the magazine pull (the game's X) for 3 s, each slot that was not called in the 1.5 s before is logged once, up to 200 lines: object, slot, function, thread, caller, stack.
+- The found dropped magazine's entity and components are traced too; all of their first calls are logged.
+- Our own vtable checks use ReadVt, which sees through the copies. Turning the setting off puts every object back on its own vtable.
+- Log lines: "reload trace: +N ms <object> <ptr> slot +0xS = GRB.exe+F (...), called from GRB.exe+R; stack: ...".
+
+## 2026-12-02 19:42 live: RELOAD TRACE result, the magazine drop code (static follow-up in analysis\reload_trace_funcs.txt, reload_drop_spawn.txt)
+
+Every reload, 812-828 ms after the pull (the game's drop at 828-843 ms), the gun entity's slot +0x180 (GRB.exe+1196380, the attached-children list) was called from the magazine-hide path, and the weapon item's slot +0x178 (GRB.exe+2149BD0) from the drop step. Decompiled:
+
+- **Reload action update**: FUN_7ff6197bdb90 = GRB.exe+22FDB90 (this = the reload action, float dt).
+  - It is a vtable slot; the vtable entries are at dump 7ff61bd0e1b8 = GRB.exe+484E1B8 and 7ff61bef8d68 = GRB.exe+4A38D68 (two classes).
+  - It times the reload from the rounds (+0x41b / +0x41e per-round times on the weapon data) and animation event 0x1000082.
+  - While +0x15e is set, it runs the drop step.
+- **Magazine drop step**: FUN_7ff619794ab0 = GRB.exe+22D4AB0.
+  - Reload action fields:
+    - +0x154 = the attachment slot; 8 = done.
+    - +0x15c = armed (the step runs on the next frame).
+    - +0x120 = the owner handle.
+    - +0x128 = the drop data handle.
+    - +0x130 = the magazine's transform source; +0x100 / +0x110 = its previous position / rotation, for the throw velocity.
+  - Order of the step:
+    1. HIDE the gun's magazine part: GRB.exe+22C1430 (this, slot, 1) -> weapon part object vt+0x278 = GRB.exe+3650210 (slot, hide) -> GRB.exe+288E130 -> GRB.exe+283AB10 (gun entity vt+0x180, the children list) -> GRB.exe+61DAE0 (child, visible).
+    2. Get the weapon item (GRB.exe+2143060 = FUN_7ff619603060).
+    3. Pick the dropped magazine's template from the slot's attachment data, item vt+0x178: GRB.exe+22B9D70 = FUN_7ff619779d70.
+    4. **INSTANTIATE**: GRB.exe+116F550 = FUN_7ff61862f550 (template, &entity). It calls template->vt[0x18](template, 0, 0), which clones through code Ghidra doesn't see (why the constructors had no visible callers). Then it sets flags +0xB0 |= 8 and |= 0x800010, calls entity->vt[0x150] (init) and GRB.exe+11CC590 (entity, 0).
+    5. Place it at the magazine's current transform: GRB.exe+296B30 (entity, transform, 1).
+    6. Add it to the world with the magazine's velocity ((now - previous) / dt) and angular velocity: GRB.exe+11B4C30 on [GRB.exe+5A66390].
+    7. Set +0x154 = 8.
+- After the spawn, the dropped magazine's 4654960 component slot +0x250 (GRB.exe+C930C0) is called from the world update (GRB.exe+26999D <- +2600E4).
+
+Uses (all allowed, no inline hooks):
+- Find the reload action live (its vtable).
+- Set +0x15e early to drop at the pull.
+- Stop the drop with +0x154 = 8.
+- Spawn a magazine on demand (the pouch) by calling GRB.exe+22B9D70 and then GRB.exe+116F550.
+
+Live 19:47-19:48: four pulls logged no calls and no dropped magazine. The game's drop step didn't run in those, so the game itself didn't reload.
+
+## 2026-12-02 20:27 build: head sticks at every edit point + RELOAD ACTION WATCH
+
+- **Head sticks.** Live 19:5x: mode 2 behaved like mode 1, "Root, hips" off changed nothing, and the helmet has always turned with the head.
+  - The head look rotation is written at every edit point. Head sticks was only written at point 6.
+  - So the helmet (placed from an earlier stage) saw our rotation but the head's position before head sticks.
+  - Head sticks now runs at every edit point.
+- **Reload action vtables** (NearestRefs from the update slot entries):
+  - dump 7ff61bd0e0f8 = GRB.exe+484E0F8 (ctor FUN_7ff6197430d0);
+  - dump 7ff61bef8ca8 = GRB.exe+4A38CA8 (ctor FUN_7ff61aa2a180).
+  - The update is at slot +0xC0 in both.
+- **+0x130 is a BONE REFERENCE**, read by GRB.exe+AE1DD0 (position) / +AE1F40 (rotation) / +AE17A0 (transform):
+  - +0: an animated owner's handle (resolved like ResolveHandle);
+  - +8: a dword;
+  - +0xC: the bone index;
+  - +0xE: the skeleton generation, checked against [owner+0xC40]; otherwise looked up through [owner+0x1E8] by +8.
+  - The position is read from [owner+0x200] (GRB.exe+A9FCE0 = FUN_7ff617f5fce0).
+  - So the dropped magazine spawns at a BONE, with that bone's motion as its velocity.
+- **Watch** (ReloadActionFrame):
+  - Scans for the two vtables at weapon change, and at a pull when none are known. Logs each action's +0x120 / its +0x188 / +0xD8 handles against the weapon component / item / gun entity / player entity.
+  - From the pull for 3 s: the player's actions' dwords +0x100..+0x17F, logged as they change.
+  - The bone reference is resolved at first sight and whenever +0x154 / +0x15C change: whose owner (player / gun), bone index, name hash.
+
+### Reload design (user 2026-12-02; to build after the watch)
+
+Steps:
+1. **Pull.** The gun's own magazine part rides the off hand. The game's drop is held off: the reload action's +0x154 = 8 until release; or, if the reload action only starts at X, X waits.
+2. **Release away from the well.** The drop step is triggered (slot restored, +0x15e / +0x15c armed). The game spawns the magazine at the bone reference, with the hand's last-frame velocity, if that bone is the one we move. Otherwise the spawn's transform is set right after.
+3. **Slide it back into the well instead.** It reseats; no reload, ammo unchanged.
+4. **Pouch.** A NEW magazine object: template GRB.exe+22B9D70, then instantiate GRB.exe+116F550, held kinematic in the hand.
+5. **Insert the new magazine.** This starts the game's real reload (ammo).
+
+Keep a weapon state for bolt lock / charging handle later:
+- magazine: in / out, rounds;
+- chamber: round or empty;
+- bolt: forward / locked back.
+
+The insert reloads the magazine only. When the chamber is empty (the bolt locked back after the last shot), a bolt release or charging handle pull is what chambers. So the game's reload has to be split: the magazine's ammo on insert, the chambering on the bolt. Look for that in the reload action (+0x41b / +0x41e per-round times, and the ammo writes) when it's built.
+
+## 2026-12-02 20:41 live (20:27 build) + 20:46 build
+
+- **Head sticks at every edit point:** no visible difference (user). It now places the head every point; the 5 s log shows up to 24-30 cm off its rest place at times.
+- **Reload action, live:**
+  - A NEW reload action is created per reload (19CFC0A0710, then 19D38EB3410).
+  - Its +0x120 resolves to the WEAPON COMPONENT.
+  - The scan found it 1.2-1.5 s after the pull. The drop was already done by then: +0x154 = 8, and the bone reference was reset by GRB.exe+AF0ED0 (handle -> the null sentinel, +8 = FFFFFFFF, +0xC = FFFF). +0x128 was also the null sentinel.
+  - Field values seen:
+    - +0x100: the bone's last world position (e.g. -3831.9 2907.8 457.9).
+    - +0x110: its rotation quaternion.
+    - +0x148: a timer counting down 1/s from ~18.9 (the update: below 0, or +0x15f == 0, calls vt+0x80 = finish).
+    - +0x14C: 2.635.
+    - +0x158 = 0xA.
+    - +0x15C..+0x15F = 01 01 01 01; +0x15C went to 0 at ~1969 ms.
+- **20:46 build:**
+  - The scan learns the pointer path from the weapon component / item / gun entity / player entity to the action (directly in the first 0x2000 bytes, or one pointer on), and logs it.
+  - Each frame from the next pull, the action is read through that path, so it is caught before the drop.
+  - Root: its own keep toggle ("Root", bone 0 only; "Hips" is now the old "Root, hips" button). Off = held at rest: position 0, rotation = the nearest quarter turn about +Z.
+  - Every 5 s the log has the animation's root position range and its largest turn off the facing.
+
+## 2026-12-02 21:20 build: ROOT MODE + reload action STACK CATCH
+
+**Root (live 21:00-21:04 log).** Bone 0's local z is the PELVIS HEIGHT: 82.6-94.2 cm standing / crouching (standing
+~93.5, crouch ~79-83), 53-105 cm in a vault / climb; x / y within +-23 cm; turned up to 69 deg off the model's facing in
+a vault (2.5-35 deg otherwise). The old "Root" keep toggle held it at position 0, so the hips dropped ~0.9 m into the
+floor. Replaced by the Int `RootMode` (Skeleton tools; with Animation off) + `RootSmoothMs` (default 250):
+- 0 animated (the game's).
+- 1 held: x / y 0, rotation = the model's facing (nearest quarter turn, kept through turns past 45 deg: a new quarter
+  only once within 20 deg of it), height = the animation's.
+- 2 the same, height smoothed (time-based exponential, tau = RootSmoothMs).
+- 3 root animated; each top bone of the neck part (part 3, parent in another part) gets local' = P^-1 * D * P * L with
+  D = held(mode 2) * root^-1, so the neck / head / camera sit where mode 2's root would carry them while the body
+  keeps the root's motion. Bones still holding our write start from the remembered local (several edit points).
+- Log: `root: ... mode N ... (held at N edit points; neck part put back at N, up to X cm; smoothed height Z cm)`.
+
+**Reload action (live 21:05-21:06).** The heap scans at the pull ran 1.3-2.2 s and found 0 of the player's: the
+action lives only through the reload (~0.8 s to the drop). The "ms" in the scan lines is the scan's own duration.
+STACK CATCH: within the 3 s trace window, each stub call (once per calling site) scans the calling thread's stack (32 KB
+up) for a pointer whose vtable is GRB.exe+484E0F8 / +4A38CA8 (also q-8 for the second vtable: the live scans show the
+pairs 8 apart), accepted when +0x120 / its +0x188 / +0xD8 resolve to the player's weapon component / item / gun entity
+/ entity. It then logs `CAUGHT`, the +0x100.. dump and the bone reference, and the game thread learns the path
+(LearnReloadActionPath) for the next reload. The window-close line now gives the stub calls in the window, which tells
+apart "the traced copies aren't called" (0) from "every slot was called within 1.5 s before" (the 21:05 windows
+logged 0 calls).
+
+## 2026-12-02 21:47 build: ROOT MODE 3 through the camera + the reload action CAUGHT
+
+**Root mode 3 live (21:27-21:28).** Third person (no head sticks: "placed it in 0 frames"): "the body is animating
+exactly as intended but the head looks like it's on a gyro stabilizer" (user). First person: "all the root bone motion,
+regardless of smoothing". Cause: HEAD STICKS mode 2 builds the view from the neck's PARENT (the chest, on the animated
+root) + the neck's rest offset (ExactHeadPoint), then moves the neck there at every edit point (ApplyPoseEdits), so it
+undid the put-back. Fix: the hook stores D (IkShared rootDq / rootDp / rootDTick). ExactHeadPoint applies D to that
+rest place, and to the read's neck-part top bones where they are still the graph's (rotation not our write). The
+hook's 40 cm head-sticks bound is measured from the D-moved rest. Mode 3's own put-back now takes position and rotation
+each from the remembered base, because head sticks re-places the position after it.
+**Root input.** At the later edit points the root read back was our own write (the smoothed height logged 96 cm, above
+the animation's 94 cm max: a body offset). Now the animation's root is taken at the capture point (point 0), and
+wherever the buffer still holds our last root output (IkShared rootLastOut, after the body-offset applyRel) that capture
+is used. The smoothing steps once per frame at point 0.
+The log line adds "the camera: moved by D at N reads, the read's neck part moved at N".
+
+**Reload action CAUGHT (live 21:40, STACK CATCH).** Each pull: the player's action (vtable GRB.exe+484E0F8) is on the
+stack +0x230 above a call from GRB.exe+21533E8 at +172 ms; +0x120 -> the weapon component. Path learning found NO
+pointer to it in the ids' first 0x2000 bytes (or one pointer on): it is held elsewhere (a list walked by the function
+around GRB.exe+21533E8). Fields before the drop: +0x154 = 8 (idle), bone ref empty (null sentinel), +0x148 = 20.0
+counting down, +0x14C = 1.0, +0x15C.. 00 00 00 01 -> 00 01 01 01. THE DROP IS ONE FRAME at +828..844 ms: +0x100..+0x10C
+= the magazine's world position (-3836, 2920, 458), +0x110..+0x11C its rotation, +0x128 the drop data handle,
++0x130 the bone reference = the GUN's animated owner (vtable 4645E28), bone 11 of 33 (hash B1EAD5FE, parent 10 = our
+"wb-Magazine bone 11, moving bone 10"), +0x154 = 0, +0x15C byte 0 = 1 (armed). The very next frame (12 ms) everything is
+reset and +0x154 is back to 8. Next for the redesign: the action is known 650 ms before the drop, so a per-object vtable
+copy on it (update slot +0xC0 = GRB.exe+22FDB90) can hold or release the drop. Decompile 22FDB90 / 22D4AB0 for the arm
+conditions first. Then on release, write +0x100/+0x110 = the hand's previous transform for the throw velocity.
+
+## 2026-12-02 21:58 build: MAGAZINE DROP HOLD (kMagDropHold, Reload column "Magazine drop", default 2)
+
+**The drop step GRB.exe+22D4AB0** (FUN_7ff619794ab0, analysis/reload_trace_funcs.txt), called by the action update
+GRB.exe+22FDB90 while +0x15E != 0. The update also counts +0x148 down by dt and calls vt+0x80 (finish) when it goes
+below 0 or +0x15F == 0.
+- +0x154 == 8: nothing. Otherwise, if +0x15C == 0 it only sets +0x15C = 1 (arms) and returns.
+- Next update:
+  - hide the gun's magazine piece (GRB.exe+2241430);
+  - if +0x128 (drop data), the bone reference +0x130 (valid by GRB.exe+AE8800) and +0x120 resolve, the item's
+    template (vt+0x178) is instantiated (GRB.exe+22B9D70);
+  - velocity = (bone pos GRB.exe+AE1DD0 - +0x100) * (1/dt); spin from +0x110 vs the bone rotation (GRB.exe+AE1F40)
+    through GRB.exe+C6A190;
+  - placed at the bone transform (GRB.exe+AE17A0 / +AE16E0) and added to the world (GRB.exe+11B4C30 on
+    [GRB.exe+5A66390]);
+  - then +0x154 = 8, +0x128 released, the bone reference reset (GRB.exe+AF0ED0: handle released, +8 = -1, +0xC = 0xFFFF).
+**Bone reference** = {+0 a refcounted handle object (null sentinel GRB.exe+5968418): [h] = the animated owner, [h+8] its
+count, [h+0xC] < 0 = valid; +8 the bone's name hash; +0xC the index; +0xE the generation vs [owner+0xC40], else
+looked up by hash via [owner+0x1E8]}. The readers read [owner+0x200] (rebuilt first if [owner+0xC4C] < 0).
+
+**The build (MagDropFrame, run from ExactHeadPoint right after IkFrame, g_ikMutex free).**
+- With a drop pending on this pull's action (STACK CATCH -> g_mdAction), while the off hand has the pulled magazine
+  (ManualReloadFrame publishes g_mdWantHold / g_mdOff):
+  - +0x15C is written 0 each frame (the update re-arms, never drops);
+  - +0x148 is kept >= 5 s;
+  - +0x100 / +0x110 are refreshed from the bone through the game's readers (velocity = one frame's motion).
+- On letting go: +0x15C = 1, so it drops at the next update.
+- Mode 2 also moves the bone reference to the off hand's Prop_LeftHand / Prop_RightHand (IkShared propHand, its hash
+  from boneHash), through a handle object to the player's animated owner. That handle comes from a memory scan at each
+  new owner (MdHandleScanThread: [p] == owner, count 1..1e6, flags < 0); candidates in the gun handle's block come
+  first, and each is checked with GRB.exe+AE8800 and read back.
+- The new handle gets +1 on its count (the drop's reset releases it); the gun's loses 1 unless that would reach 0
+  (then a leak, never a free).
+- Until the drop, an earlier dropped magazine from the pool stands in, in the hand (placeInHand), hidden at the let-go.
+  The dropped-magazine search restarts at the let-go.
+- The trace stubs stay on while this is > 0 (the STACK CATCH needs them); their call logging only with Reload trace.
+
+## 2026-12-02 22:37 build: MAGAZINE DROP HOLD -- the action's finish held
+
+**Live 22:10-22:11 (mode 2 once, then mode 1 from 22:11:13).** The catch, the event, the retarget and the hold all worked.
+- Retarget: the bone reference was moved to Prop bone 104 (hash 85562B5C) through handle 7FF4C5F95798, the only
+  candidate (count 776, flags 80000000, in the gun handle's block). The handle scan took 3.25 s at load.
+- Hold: +0x100 / +0x110 were refreshed from the hand.
+- But ~1.1 s after the drop event (~1.9-2.0 s after the pull) the action read as freed: the update calls vt+0x80
+  (finish) once +0x15F goes 0. The pending drop was lost, so nothing dropped. User: "grabbing the mag made it work like
+  it has from the start, though the magazine does seem to drop/disappear instantly".
+- Writes into the freed action went on while its vtable still read right. Now guarded: stop when +0x120 no longer
+  resolves to the weapon component it had.
+
+**Fix.** At the catch the action (vtable GRB.exe+484E0F8) gets a copy of its vtable whose slot +0x80 (MdFinishHook)
+returns at once while the drop is held, and calls the game's finish otherwise. On release the next update runs the drop
+step first (it drops) and then finishes through the game's own. IsReloadActionVt accepts the copy.
+
+**Still open.**
+- The pouch magazine is invisible and there is no stand-in: the dropped-magazine search has found nothing all session
+  ("not found", 7 new entities within 3 m but none with the signature), so the pool stays empty.
+- User 2026-12-02: the LEAN is the cause of the head glitching while moving and moves the camera a lot when on. The
+  reference-pose / zero-pose writes cause hard flash frames of meshes. Next session: re-examine every way we
+  manipulate the player bones.
+
+### Bone edits: one stage per frame, base facing, root faces the camera (2026-12-03, 07:17 build)
+
+- **The pipeline as it was (read back from the code):** the eight hooks run `ApplyPoseEdits` after their original. Live
+  order each frame (22:31): **1 2 | 0 3 | 4 5 6**: graph +0x50 inside component +0x270 (main update), graph +0x58
+  (capture) inside component +0x280 (bones update), graph +0x60, `GRB.exe+AB9800` ([owner+0x200] converted back over
+  the whole local pose), graph +0x68, all inside component +0x168. The clip component's +0x280 (point 7) has 0 calls.
+  Every edit (Animation off's reference pose, root, body offsets, torso / lean, shoulders, neck, head lock, head
+  sticks, arm IK, socket) was re-solved and written at all 7 stages; gun drive and the model-pose mirror at point 6 only.
+- **EDIT AT THE LAST STAGE ONLY** (`kPoseEditLastOnly`, Skeleton tools "Edit bones at last stage only", default on):
+  edits are solved and written once, at point 6. The capture stage runs the steps before the capture DRY (writes land
+  in a scratch copy of the bones), so the clean head / hands / root are what they were. Root mode 3's put-back is
+  skipped in the dry run. Off = the old every-stage behaviour (A/B for the flash frames, head glitch, and anything --
+  the helmet, 2026-12-02 -- that reads the pose before the last stage).
+- **Root facing** is now the constant 90 deg (`kRootBaseFacing`): the nearest-quarter-turn rule could snap the held
+  facing 90 deg in one frame.
+- **ROOT FACES THE CAMERA** (`kRootFacesCamera`, test, "Root faces camera (test)": 1 the game camera's yaw from
+  stereo.cpp `SetCameraYaw`, 2 the headset's `g_headTarget`): root rotation = Rz(camera yaw in the character's frame +
+  90 deg), position untouched; with or without Animation off. Hold root while firing then holds only the position.
+  User question: does the root or the capsule decide the movement-facing animation (back input turns the character;
+  ADS strafes / backs up)?
+- **Removed:** the ADS head hold's body shift (`SetAdsBodyShift`, `g_adsShiftWorld`); the ADS head hold itself stays.
+- **Renamed:** "Kept hips: height only" -> "Lock hips lateral movement" (ini key HipsHeightOnly unchanged).
+- **Next (user):** find the game's ADS function and the firing root-motion animation's trigger and stop the animation
+  change there (toggle first), the logic still running; replaces Hold root while firing.
+- Log: the "pose edits:" line now says where edits are written and the root-faces-camera writes.
+
+### Live 07:2x-07:4x (07:17 build) and the 07:51 build (2026-12-03)
+
+- **User, live:** with "Edit bones at last stage only" no more flashes of other poses; vaulting and running cause no
+  glitches. Root mode 3 with smoothing +250 ms smooths the hat's movement. Lean off: head sticks 0 = the hat stays on
+  the head; 1 / 2 = the hat follows the camera but takes movement animation. Lean on, head sticks 0: turning the head
+  moved the head mesh away from the camera in the turn's direction.
+- **Root faces camera (user):** ADS has no separate locomotion animation (the legs are hidden in ADS); with the root
+  held to the game camera the game still plays its turn-to-face-the-direction animation without turning the mesh,
+  then the forward animation, so no lateral / backwards animation exists. ADS seems only to switch the root's rotation
+  to the movement-direction behaviour (so strafing / backing up look right). With the root held, the head still turns
+  toward the movement direction.
+- **07:51 build:**
+  - LEAN from the head point: the headset less the eye offset (Eyes forward / above) turned with it; the reference
+    is the recentre spot's head point looking level. Turning the head no longer reads as a lean.
+  - Removed: the weapon socket (Prop_RightHand to the controller without Arm IK) and its log lines; the ADS head hold
+    (`kAdsHoldHead`, user: the camera stayed put in ADS with it off).
+  - HOLD ROOT WHILE FIRING is hip fire only: the VR trigger outside ADS starts it, LT / AdsWanted / the ADS flag end it.
+  - SUN TILES: nothing was caught all session (07:21-07:40, render scale 1.75: "no tile-classification constants").
+    Suspect: the candidate cache by resource pointer kept a freed address's "no" (render size changed twice while
+    loading). The cache is gone (GetType / GetDesc every call); the "none" log line now counts all 1280-byte constant
+    buffer writes, to tell a missed buffer from a filtered one.
+- **TODO (user):** refactor the dashboard layout of the animation / body settings (the user wants the game up to
+  review them first).
+
+### 08:21 build (2026-12-03): dashboard layout, Animation off always on, lean eye orbit, sun tile match
+
+- **Dashboard (Body column, user's layout):** First person (both halves joined, + Head bone) / Skeleton (Lock hips
+  lateral movement, Hold root while hip firing, Root mode, Root height smoothing) / "Preserve Animation For:" grid /
+  Lean / Head look / Arm IK / Gun / Body / Hands / Hide body meshes / Skeleton tools at the bottom (Pose source, Root
+  faces camera (test), mesh list, skeleton viewer, bone list).
+- **Removed settings:** `AnimationOff` (now `constexpr true`: every part not preserved takes the reference pose; all
+  preserved = full animation) and `PoseEditLastOnly` (last-stage editing permanent). Defaults now the user's tested set:
+  preserve hips, legs, gear, fingers; Root mode 3, smoothing 500 ms.
+- **Lean eye orbit (user: with lean on and head sticks off the head mesh translated around the camera when turning
+  the head):** stereo.cpp turned the eye offset about the head pivot only with Positional head OFF, because the
+  headset's position carries the real neck swing. The lean zeroes the headset's horizontal offset, so with lean on
+  nothing swung the eyes horizontally. Now the turned offset's x / y apply with lean on too (z only without
+  positional head). Hand targets ride the same point.
+- **Sun tiles, 08:02-08:16 (07:51 build):** ~1430 writes of 1280-byte constant buffers per 10 s, none matched. Likely
+  cause: the recognition needed tileCountAndSizeFloat == tileCountAndSize exactly; at render scale 1.75 an eye is
+  3780 px high = 236.25 tiles of 16 (the float may be the exact quotient, the int rounded up), at 2.0 every count was
+  whole. Now a float count within (int - 1, int], sizes exact; the "none" line logs the last rejected tile-like ints
+  and floats.
+- **Choppy turning (user):** RootFacesCamera was still 1 all session (708-812 writes per 5 s). Suspect it first.
+- **Head facing (user):** the game has no head facing of its own -- the head faces the body plus an additive look
+  animation -- so some layer of head / neck bones follows the movement direction independently of the root (why the
+  head turns toward the movement direction with the root held, and the movement animation reaching the hat with head
+  sticks 1 / 2). Not yet found.
+
+### 08:28 build: BONE MOTION LOG (test, Skeleton tools "Bone motion log (test)")
+
+- User: the head has no facing of its own (body facing + an additive look), so some head-chain layer follows the
+  movement direction apart from the root; "start from the head and capture down the furthest parent that moved".
+- At the capture point (graph +0x58, the animation's pose before our edits), for each bone from the head down its
+  parent chain to the root: its OWN rotation against the reference pose as model-space yaw (P * (L * Lref^-1) * P^-1,
+  P = the parent's animated model rotation, so a parent's turn isn't counted twice), averaged per movement sector,
+  and its local rotation / position change per frame, still vs moving. The movement comes from IkFrame: the player
+  position's velocity in the character's frame; still < 0.2 m/s; over 1 m/s forward within 30 deg, left / right
+  60-120 deg, back past 150 deg.
+- Every 5 s: "bone motion (head down its parents, 5 s)" with the frame counts per sector and the furthest parent that
+  moved (turns > 0.05 deg or shifts > 0.02 cm per frame while moving, or own yaw differing > 1 deg between sectors),
+  then one line per bone from the head down to it.
+
+### Live 08:43-08:48 (08:28 build) and the 08:53 build
+
+- **Head chain (live):** Head 160 <- Neck 159 <- Spine2 75 <- Spine1 74 <- Spine 73 <- root 0. The spine hangs from the
+  ROOT directly; the Hips bone is not in the head's chain. Running: every chain bone turns 0.7-1.6 deg per frame (the
+  run cycle), the root shifts ~0.35 cm per frame; own yaw while running forward: Head -2.7, Neck +2.2, spines ~0,
+  root +89-91 (its 90 deg base). Standing: Head +8.4.
+- The 08:28 logger sorted directions against the CAPSULE: every moving frame was "forward", because outside ADS the
+  capsule turns to face the way it moves. 08:53: directions against the game camera's yaw, the capsule's yaw against
+  the camera per direction is logged, the whole chain is printed, and the furthest bone whose own yaw follows the
+  direction (> 2 deg between directions) is named.
+- **User:** with head sticks off, Eyes forward 9.2 / above 6.75 cm centre the head on the view in pitch too (a little
+  drift only at the pitch extremes). The view hitching was the headset on low power (stick turning smooth).
+- **Sun tiles:** no "none" line all session in the 08:43 log (LogLevel 1 hides the matched line), so the constants
+  are being caught since the 08:21 tile-count fix.
+
+## 2026-12-03 09:57 build: head turn limit from the faced root
+
+- Bone motion log 09:48 (RootFacesCamera 0, but the logger reads the animation's pose at point 0, before any of our
+  edits, so 0 vs 1 does not change its data): the CAPSULE swings to the movement direction outside ADS (yaw from the
+  camera: fwd ~0..+13, left +94..+104, right -78..-97). No head-chain bone turns by direction (Head's own yaw -1..-11
+  with no left/right sign flip, Neck / Spines within +-3-4 deg, the root 87-94 in every direction). So there is no
+  animated "head faces movement" layer; the head follows the capsule frame.
+- Root faces camera 1 disparity (body faces the camera, head turns with the capsule): ours. The head lock's rel =
+  conj(capsule) * headset was clamped to Head turn limit (HeadLookMaxDeg, ini 90) measured from the CAPSULE. Strafing
+  puts the headset ~90 deg off the capsule, backing up up to ~180, so the clamp scaled the head back toward the capsule.
+- Fix: RootFaceYaw(frameRot, &yaw) shared by ApplyPoseEdits (faceQ) and IkFrame; with Root faces camera on the limit is
+  measured from the faced root (rel' = Rz(yaw)^-1 * rel, clamp, Rz(yaw) * rel'). New 5 s log line "head lock: the turn
+  limit ... held the head back in N frames, the widest asked X deg".
+
+## 2026-12-03 10:31 build: the throw from the controller, the gun's magazine on the hand
+
+- Settings: "Lock root to camera forward" (ini RootFacesCamera) and Pose source moved to Skeleton.
+- **Live (user, 22:37 build):** the finish hold WORKS: the let-go drops the game's magazine from the hand. But it fell
+  with no velocity; the pulled magazine vanished at the pull; nothing showed at the chest (seating still worked).
+- **The throw.** Drop step GRB.exe+22D4AB0: velocity = (bone pos now, GRB.exe+AE1DD0 - +0x100) * (1/dt); spin from
+  +0x110 vs the bone's rotation (GRB.exe+AE1F40 -> GRB.exe+812A190). Nothing stores a velocity. MagDropFrame copied the
+  bone into +0x100 / +0x110 in the let-go frame and the bone hadn't moved by the drop's update -> 0. Now (user: the
+  controller's velocity, not the bone's) at the let-go: +0x100 = bone - v * dt, +0x110 = conj(step) * bone rot, with v /
+  step from the off controller's world poses (HAND HISTORY: SetHandTargets samples, QPC time; >= 45 ms window), dt =
+  the smoothed game frame (MagDropFrame call period). Log: "the throw: the hand's X m/s (...), spin N deg/s, game frame
+  N ms". If it comes out doubled (the bone also moved one frame by the drop), drop the extra frame.
+- **GUN MAGAZINE IN THE HAND.** The frame-callback write of the gun's bone 10 held 0 frames (17:24): the gun's own
+  animation rewrites it. Now the gun entity's animation component (getter GRB.exe+1192620: [[gun+0xA8]+0x10] into
+  [gun+0x90]; +0xF0 = the gun's owner, vtable GRB.exe+4645E28) gets the PLAYER's component vtable copy (same class
+  GRB.exe+4646620, else logged and off); HookedPoint, for that object, applies the target (bone 10 in the gun's model
+  frame = root^-1 * hand * grabOff) after component +0x270 / +0x280 / +0x168, local [owner+0x1F8] and the subtree in
+  [owner+0x200]. A reload-trace stub copy of the same class is taken over. ManualReloadFrame: the piece stays SHOWN and
+  rides the hand from the pull to the let-go (then hidden, the game's held drop takes over), and from the pouch grab to
+  the seat (bits 0x06 cleared against the game's hide). The dropped-magazine search / stand-in / pool are skipped while
+  the hook is on (kept for now; remove once this works). Logs: "gun magazine in the hand: gun ... hooked" (or why not),
+  and on let-go / seat / drop "at the gun's stages (component +0x270 N, ...; N failed)".
+- Not done: letting go of a NEW magazine (from the pouches) just hides it (no drop); reseat; bolt / charging handle.
+
+## 2026-12-03 10:42 build: gun magazine after the player's stages, throw strength, full-magazine pull
+
+- **Live 10:35-10:36 (10:31 build).** Throw works (0.9-3.2 m/s logged, spin 140-1300 deg/s); user wants it +50%. No
+  visual change for the magazine: "gun magazine in the hand: ... no animation component on the gun entity" -- the gun's
+  [[gun+0xA8]+0x10] index is 0xFFFF / no table, so the gun's pose isn't updated by an animation component of its own
+  (the getter GRB.exe+1192620 has nothing). The gun's owner (vtable GRB.exe+4645E28) is a component on the gun entity.
+- **Hidden velocity flag?** No: the drop step's velocity is exactly (bone - +0x100) * (DAT_7ff61b9f8250 / dt) with no
+  other scale; the spawn request (GRB.exe+11B4C30) gets it as is. Our 45 ms average under-reads the release peak.
+  New setting **Throw strength** (Reload, kMagThrowScale, default 1.5): the controller's velocity times it (spin as is).
+- **Gun's bone after the PLAYER's stages:** GunMagApply also runs after each player point (HookedPoint, after
+  ApplyPoseEdits). The frame callback compares the bone with the last write; once one survives for this gun
+  ("gun magazine in the hand: our write ... survived to the frame callback") the piece is shown on the hand, else the
+  old hidden behaviour. Logs on let-go / seat: "player's <point> N ... survived N of M".
+- **Who poses the gun (diagnostic, once per gun when it has no animation component):** every component of the gun and
+  of the player entity, and the player's owner / animation component / graph, with the offsets in their first 0x800
+  bytes that hold the gun's animated owner ("who poses the gun: ...").
+- **Full magazine (live 10:36:05 / :12):** grab + release right after seating: the game ignored the reload (no action,
+  no drop, no sound / HUD) but we went to Empty with the piece hidden. Now no reload action caught 1.5 s after the pull
+  (drop hold on; 3 s without a drop seen with it off) puts the magazine back (Idle, shown, fire unblocked).
+
+## 2026-12-03 11:08 build: magazine frozen in the hand, drop from the magazine, flight, skip to the pending drop
+
+- **Live 10:55-10:57 (10:42 build):** the gun's magazine rides the hand. Our write after the PLAYER's stages survived to
+  the frame callback in every frame (206 / 206 ...): the gun's pose is written inside the player's animation (the gun
+  entity has no animation component; its owner [15] vtable GRB.exe+4645E28 holds itself at +0x428 / +0x468; nothing
+  of the player's holds it). User: the magazine shows from the well and from the chest, works on the pistol too; but the
+  reload animation plays on it in the hand, and an early let-go hid it until the drop event (~830 ms), which then
+  spawned it at the hand. Full-magazine revert worked ("didn't start a reload ... 1515 ms").
+- **Approach (user: "stop animations from playing and control their state ourselves" for the magazine and ADS):** the
+  game's logic waits on the graph (reload drop / finish are animation events; the ADS flag [player+0x148] sets at the
+  raise's end), so the graph keeps running, unseen: every visible bone is ours (Animation off for the body, the gun's
+  magazine subtree now), and the timing is ours (extra graph steps to reach an event now; the action held to wait).
+- **MAGAZINE FROZEN IN THE HAND:** the moved bone's whole subtree (wb-Magazine ...) gets its rest locals (captured at
+  Idle) at each stage write while the magazine is off the gun.
+- **Drop from the magazine:** with the piece following, MagDropHold 2 no longer retargets to the Prop bone: the drop
+  spawns at the gun's wb-Magazine, i.e. exactly where the visible magazine is.
+- **MAGAZINE FLIGHT:** at the let-go the piece flies on in the world (hand velocity x Throw strength, the hand's spin,
+  gravity, a rough floor at the player's feet) until the game's drop: MagDropFrame takes the flight's velocity / spin
+  and freezes it; two frames later the piece is hidden (the drop step hides it anyway). 4 s cap. An early let-go
+  (before the drop event) now keeps flying instead of vanishing. A pouch grab ends a flight.
+- **SKIP TO THE DROP** (ReloadFastForward) now stops when the drop is pending (MagDropFrame), not on the game's hide
+  (which never comes while held). The user's ini has it 0.
+
+## 2026-12-03 11:19 build: ADS WATCH (what moves the rifle to the camera)
+
+- User: "The arm bones bring the rifle to center on the camera ... find the logic in the functions to neutralize".
+- Read back: the eyes AND the hand targets both hang off the same head point (stereo.cpp: head bone of [owner+0x1F8]
+  walked, placed with the entity; targets = head point + game*undo*(controller - headset)). Live 10:55 SHOT MOTION
+  (ADS press): both hands stayed within 2 cm of their targets at the frame callback, the gun link stayed on bone 468.
+  So in the pose arrays nothing pulls the arms; the visible pull is somewhere those numbers don't cover.
+- Toggle watch 10:55:31 (ADS press): component [49] (vtable `GRB.exe+46C7978`) +0xE0..+0xE8 goes 0 -> a ~1.1-long
+  vector (-0.35, -0.99, -0.29), changing per frame; component [44] (vtable `GRB.exe+4A350F8`) +0x50..+0x60 likewise
+  (+0x5C -1.34 -> 0, +0x60 0 -> 0.60). Aim-direction / aim-target candidates for the ADS alignment.
+- **ADS WATCH** (game.cpp `AdsWatchFrame`, at the frame callback): from 0.3 s before an LT press / the ADS flag to
+  1.2 s after, per frame, measured from the eye midpoint (`g_eyeWorld`): R / L hand bone, its target, the hand-target
+  gap, the head bone, the gun's node [node+0x20], node from its bone (468), eyes off the bore line (cm) and the angle
+  off the barrel. First 6 presses. Log lines "ads watch N ...".
+
+### Live 12:03 (11:19 build): ADS WATCH result; 12:13 build: graph / ammo watch, pouch magazine
+
+- **ADS WATCH, press 1 (12:03:04):** from the eyes, the targets stayed put (R 50.5, L 56.8 cm), the head bone stayed
+  11.2 cm away, the gun node sat on bone 468 (0.0 cm). From +234 ms (the shouldering) the HANDS left their targets:
+  R 9.8 cm, L 15.6 cm short, pulled toward the eyes (R 50.5 -> 43.1, L 56.8 -> 45.4), held for the whole ADS. Arm IK
+  in that period: "reach 1.26 / 1.19 of the arm" (targets out of reach), forearms still ours at the callback.
+- **Cause:** the root line for the ADS period: the animation's root went to y -17.7..-5.0 cm (back), z 85.4..90.3 cm
+  (down from ~93.5), turned up to 39 deg -- the ADS stance's root motion. RootMode=3 keeps the animated root and only
+  puts the NECK part back ("up to 18.3 cm"), so the head / eyes stay while the shoulders slide ~15 cm back and 8 cm
+  down: the targets fall out of reach and the hands stop short, toward the camera. The camera itself does not move to
+  the gun (head-to-eye constant).
+- **[player+0x148] is a POINTER** set on ADS (0x7FF475E884D0; the gun entity +0x148 gets one too), not a flag. ~15 ms
+  after LT the animation owner (component [48], vtable `GRB.exe+4645E28`) +0xB8 0xF6D -> 0x76D (bit 0x800), i.e. at the
+  start of the stance, ~330 ms before +0x148.
+- **12:13 build:**
+  - TOGGLE WATCH now also reads the player's animation graph (`g_graphHook.object`) and animation component
+    (`g_compHook.object`), 0x800 each, plus up to 48 heap objects each points to in its first 0x400 bytes (0x200 each);
+    and the gun's weapon item and firing component (0x800) -- for the graph input that turns the ADS stance on, and the
+    ammo dword (steps down per [trigger] shot) for a reload without the game's reload (no HUD symbol / sounds). Cap 1500 lines.
+  - POUCH MAGAZINE: in the empty state with the hand empty and no flight, the gun's own magazine piece rests on the
+    pouch (as in a level gun along the body's forward, magazine centred on the pouch zone), hide bits 0x06 cleared; a
+    grab there keeps it where it is in the hand (grabOff from the pouch pose). Before the first pull the magazine is
+    still in the gun, so nothing on the pouch then.
+
+### Live 12:25-12:27 (12:13 build) and the 12:31 build: finish at the seat, event diff
+
+- **Live:** the pouch magazine shows (user); seated before the game's reload ended it doesn't count (user: "can't be
+  seated before the reload finishes"). The toggle watch filled its 1500-line cap from the graph objects in 9 s (590
+  graph lines, 331 from graph +0x070 ->, 188 from +0x138 ->, ...), before any ADS: nothing usable for ADS / ammo.
+- **Reload action update `GRB.exe+22FDB90`** (decompile in analysis\reload_trace_funcs.txt): while +0x15E (drop armed)
+  it runs the drop step, then the float timer **+0x148** -= dt; when it goes below 0 (or +0x15F == 0) it calls the
+  action's **finish vt+0x80** and returns. Separately, once (+0x160) on animation event 0x1000082 it sets the timing:
+  rounds to load (`GRB.exe+2259D20`) x per-round time (weapon data +0x41B / +0x41E) x +0x14C, + data +0x35C when the
+  chamber is empty, passed to `GRB.exe+2ABD720`.
+- **12:31 build:**
+  - FINISH AT THE SEAT (`g_reloadSeatPending`): MdFinishHook holds the finish from the pull while the magazine is out
+    (empty / holding a new one); at the seat the action's timer +0x148 is set to -1, so its next update finishes.
+    Log: "finish at the seat: the reload action ... ends now (its timer read N s ...)".
+  - EVENT DIFF (in ToggleWatchFrame; graph objects no longer logged per change): per ADS press (LT held >= 1.2 s,
+    then released >= 1.2 s) the dwords steady before / in / after ADS that differ only in ADS, scored over presses;
+    per trigger pull the dwords (1..2000) that stepped down by 1..10 in 0.25 s, scored over pulls. Log "event diff:".
+
+### Live 12:36-12:37 (12:31 build) and the 12:42 build: early pouch grab, seated hold, ADS stance candidates, ammo is obfuscated
+
+- **Finish at the seat works** (the action's timer read 16-19 s at each seat; set to -1). **Early pouch grab** (user: a
+  second magazine flew out of the hand, then the hand's vanished and slid into the well): the pouch grab came before the
+  game's drop event (~830 ms after the pull), so the drop spawned from the hand (it's the gun's piece now) with the
+  hand's speed and hid the piece; after the seat the reload animation, still running, slid the piece in.
+- **12:42 build:** an early pouch grab sets `g_mdCancelDrop`; MagDropFrame writes +0x154 = 8 when the drop comes (no
+  spawn, no hide). SEATED HOLD: 2.5 s after the seat the moved bone is written at its rest place (and the idle rest
+  capture waits), over the reload animation. The user's ReloadFastForward is 0 (default 6): at 12 the drop event comes
+  within ~0.1 s of the pull, so the game's own dropped magazine leaves the hand at the let-go.
+- **EVENT DIFF, 3 ADS presses agreeing (94 dwords):** the player entity +0xB4 bit 0x200, +0x148 / gun +0x148 pointers;
+  animation owner (vtable `GRB.exe+4645E28`) +0xB8 bit 0x800 cleared; the animation component (heap vtable = our copy)
+  +0xA0 byte 1 -> 0; player graph +0x144 / +0x194 / +0x19C pointer bytes; **graph +0x400.. state records, 0x18 apart:
+  {+0 state id, +4 flags}: ids 0x7F9 / 0x76D -> 0x129C / 0x3D9 (the ADS stance states)**, +0x400 0x10 -> 0x11; the
+  same records mirrored at [graph+0x70] +0x08..; [graph+0x20] +0xD2 byte 0 -> 1; [graph+0x30] +0x94 0x153 -> 0;
+  [graph+0x38] +0x38 2 -> 5, +0x44 0x2A -> -1, +0x48 0x2A -> 0.
+- **ADS STANCE TEST** (Body, "ADS stance block (test)", `kAdsStanceTest`): 1 [graph+0x20]+0xD2 held 0, 2 [graph+0x38]
+  +0x38 held at its non-ADS value, 3 the owner's +0xB8 bit 0x800 held set, 4 the component's +0xA0 held 1; written at
+  the frame callback and before the graph's main update (HookedPoint point 1). Log "ads stance test N: W writes, F
+  found the game's other value". Judge by the ADS watch's hand-target gap.
+- **Ammo is obfuscated** (why the shot diff found none; its "every pull" hits were refcounts at entity +0x138): rounds
+  in magazine idx = `GRB.exe+21448F0`(item, idx) = Dec(item + 0x1E8 + idx*0x28) + Dec(item + 0x198 + cur*0x28), cur =
+  `GRB.exe+2146EF0`(item) (item+0x190 handle -> vt+0x40(0xC8B69C2D) -> vt+0x140). **Dec = `GRB.exe+1A52020`**: a
+  5-qword record {4 byte pointers, key dword at +0x20}; value = key ^ bit-interleave(byte0..3) (bit 4j+m = bit j of
+  byte m). Capacity `GRB.exe+214A890`(item, idx); rounds to load `GRB.exe+22B9D20` = capacity - rounds. Writing it means
+  encoding through that scheme -- the game's own finish (vt+0x80) does the refill instead.
+
+## 2026-12-03 12:54 build: no game reload animation (the reload's logic, not its animation)
+- Reload action (vtable GRB.exe+484E0F8) start, slot +0xB8 = GRB.exe+22F2CC0. It asks for the reload animation with
+  GRB.exe+AF64A0(&[action+0x140 animation component]+0x110, 0x760BE06, rate +0x14C, 0, 0), which calls
+  [comp+0x110] vt+0x28(signal, ...). It also sets the graph variables (GRB.exe+2304F00), calls weapon component
+  vt+0x10(1) and posts message 0xBB96607D (GRB.exe+2268540; HUD/sound?).
+- Update, slot +0xC0 = GRB.exe+22FDB90:
+  - It only waits on the animation: event 0x1000082 sets the timing, and events 200–0xCE start the drop phase +0x15E.
+  - In the drop phase: timer +0x148 < 0, or +0x15F == 0, calls finish (vt+0x80).
+- Finish, vt+0x80 = GRB.exe+2A13FE0, only marks it done (+0x56). The manager then calls end GRB.exe+2A251A0, which runs
+  complete, vt+0x108 = GRB.exe+22F0E40.
+- Complete (the ammo refill):
+  - If +0x150 != 2 and !+0x161: event 0x6F on the weapon component +0x48 (GRB.exe+2167E70).
+  - If GRB.exe+214EDE0(item) == 1:
+    - rounds = GRB.exe+22B61A0(action) = byte [GRB.exe+2147170(item)] +0x41B (+0x41E when +0x15D); 1 if none.
+    - GRB.exe+22D11F0(action) ? GRB.exe+2141560(comp, item, rounds) : GRB.exe+2140FF0(comp, rounds).
+  - Then weapon component vt+0x258.
+- GRB.exe+2140FF0(comp, n) → GRB.exe+21413C0(comp, [comp+0x158] magazine, n, 3):
+  - Reserve record = [comp+0x410] vt+0x30(item, ammo type); take = min(n, reserve), or all when n = 0.
+  - GRB.exe+218CD60(item, take, type) loads the gun and returns the excess.
+  - Reserve written back via GRB.exe+21B9180(comp+0x408, ...); event 0x67 on comp+0x48.
+- **GRB.exe+218CD60 contains an `ANTITAMPER_TRIGGER_DATABLOCK` "TamperedMag...". When tampered, the loaded rounds are
+  divided by 4.** We never call it directly; the refill runs only through the game's own complete.
+- Mod (settings `ReloadAnimBlock`):
+  - [player animation component +0x110] gets a table copy whose slot +0x28 is a stub (SigHit). Within 1 s of our
+    pull it drops 0x760BE06 and catches the action from the nonvolatile registers / stack (`g_mdAction`).
+  - Without the action found, the request passes.
+  - At the seat, with no drop phase, the action's own finish is called. Complete then refills.
+
+## 2026-12-03 13:22 build: MOHW magazine handling, reload at the drop, animation request log
+- The animation input [player animation component +0x110] has three request slots, each called as
+  (object, id, value, ?, optional pointer):
+  - +0x20 variable (via GRB.exe+AF6460);
+  - +0x28 signal (via GRB.exe+AF64A0);
+  - +0x30 flag (via GRB.exe+AF65C0).
+  All three are stubbed (SigHit). Every distinct request (kind, id, caller GRB.exe+X) in the 1.5 s after each of the
+  first 12 LT / ADS edges, and after the reload press, is logged once, and again on value changes. The first 40
+  per window carry a stack. Purpose: find the function that asks for the ADS stance.
+- Removed: the ADS STANCE TEST byte holds (user: they don't work) and Skip to the magazine drop (no speedups).
+- Reload flow:
+  - Grab: the magazine slides down the magwell line (seat → aim point, default 20 cm up the gun).
+  - Pull force: it starts once the hand is 1.5 cm past it. Past "Travel to clear the magwell" it is free in the hand.
+  - Pushed back in after moving out, it clicks in.
+  - Slide-in (MOHW DriveMagazine): it turns toward the aim point from 25 cm, locks onto the line at 6 cm, and seats
+    within 2 cm below the seat.
+  - The pulled magazine reseats with no reload. X (the game's reload) is pressed only when it is dropped elsewhere.
+  - Pouch grab (MOHW PouchGrabInHand) mode 1: the turn comes from the last gun grab plus the hold degrees, at the
+    grip's height up the magazine; 160 ms glide.
+  - The mesh never needed the game's reload: it is the gun's own magazine piece, moved by its bone.
+
+## 2026-12-03 14:43 — ADS stance: the function, and NO GAME ADS ANIMATION
+
+From the 13:22 build's ADS request log (5 presses, 5 releases; analysis\ads_requests.txt, ads_helpers.txt, ads_setters.txt):
+
+- Slot kinds on the animation input object [animComp+0x110] (table GRB.exe+458F510): +0x20 set int variable
+  (GRB.exe+AF6460), **+0x28 set FLOAT variable** (GRB.exe+AF64A0; logged as "signal" before; value in xmm2), +0x30 set
+  flag (GRB.exe+AF65C0). Reads: **+0x90 get int** (via GRB.exe+AE00D0), **+0xA0 get flag** (via GRB.exe+AE03A0).
+- **ADS-only requests:** variable 0x4898B86A (1 press / 2 release) and flag 0x4BD7CFBA (1 / 0), both from
+  GRB.exe+2A3B206 / +2A3B223; flag 0x76E084B5 (1 / 0, GRB.exe+36197D0, driver +0x18C3); float 0x7036B6F3 (press);
+  release floats 0x8E148FEF / 0xC5BAFDFD / 0xDBF118E6 (GRB.exe+298B174).
+- **Character animation driver** (the object the per-frame pushes run on; +0x600 handle = the player's animation
+  component, +0x5F0 a second one, +0x6D4 == 1 = pushes off):
+  - **+0x650 pending stance**: 0 none, 1 hip, 2 ADS, 3 ADS + aim flag, **5 = nothing pending**. +0x654 a second pending
+    value (6 = none; variable 0x6C7B0D3C), set by GRB.exe+2A1E0C0.
+  - **SetStance = GRB.exe+2A1E040** (0x7ff619ede040): if +0x6D4 != 1 and (stance != GetStance() or a different one is
+    pending) -> +0x650 = stance. 13 callers (the gameplay states asking for it), e.g. 0x7ff61a94a9c0, 0x7ff61a97aa90,
+    0x7ff61a99f410, 0x7ff61a9d8810, 0x7ff61a9fc7f0 (dump addresses; not yet decompiled).
+  - **Push = GRB.exe+2A3B120** (0x7ff619efb120; called first by GRB.exe+36197D0, a vtable slot): stance != 5 ->
+    variable 0x4898B86A = GRB.exe+229E2C0(stance) (1 -> 2, 2/3 -> 1), flag 0x4BD7CFBA = stance in {2,3}, only when it
+    differs from GetStance(); then +0x650 = 5.
+  - **GetStance = GRB.exe+29D4B60** (0x7ff619e94b60; 38 callers — the game's logic reads the stance BACK from the
+    graph): variable 0x4898B86A == 1 and (flag 0x76E084B5 or 0x23793BFD) -> 3, else GRB.exe+229D670(variable)
+    (1 -> 2, 2 -> 1).
+- **NO GAME ADS ANIMATION** (settings AdsStanceBlock, Aiming, default on; game.cpp ANIMATION REQUESTS): the four ADS
+  values (variable 0x4898B86A = 1, flags 0x4BD7CFBA / 0x76E084B5 / 0x23793BFD = 1) are dropped at the input stubs, and
+  two new read stubs (slots +0x90 / +0xA0, call the game's read then SigRead) answer those four ids with the last value
+  asked for. So GetStance (and SetStance's compare) see ADS while the graph stays at hip. Log: "ADS stance: the game asks
+  for ... DROPPED (its reads answered)". Untested.
+
+## 2026-12-03 14:57 — first-person ADS torso shift: not the stance; the aim offset (test build)
+
+- 14:52 log: the stance drop works (every first-person press "DROPPED", third person "passed on"). The torso still
+  moves in first-person ADS: root bone 0 turned -35.4 deg on press 1 (1-7 deg later), root x -9.1..+7.2 cm in 5 s
+  windows with ADS vs ~1 cm without. Third person (full ADS animation) looked less drastic to the user.
+- **GRB.exe+2A17090** (0x7ff619ed7090; called by GRB.exe+35F4CA0, a driver vtable slot, from the push's vt+0x258 call):
+  graph floats from the driver's aim block +0x180:
+  - 0x195903AD = wrap(-(+0x194) - (+0x1A4)) deg: the aim's yaw off the body's; 0x82169F23 the same in 0..360;
+    0xC30E66EF = +0x198 (aim pitch) deg.
+  - 0x61E32BE5 / 0xFB1A35D9 = look yaw off the body (+0x19C), 0x5D0C325D / 0xF2040835 = look pitch (+0x1A0), only when
+    GRB.exe+2964D70(driver+0x608) is false.
+  - The push GRB.exe+2A3B120 sends another pair: 0x2B1D2D2C = wrap(-(+0xF4) - (+0x104)), 0x886AE32B = +0xF8.
+- Outside ADS the body follows the aim (0x195903AD < 1 deg); during ADS it ramps 0.6 -> 24 deg and sits at 24-35, and
+  decays after the release: the game logic (which still sees ADS through the read answers) stops turning the body.
+- Test build: settings AdsAimHold (Aiming, 0 off / 1 yaw / 2 yaw + pitch) drops those floats while the game asks for
+  ADS (held at the pre-press value); "ads root N +ms" lines trace root x/y/z/turn beside the inputs every other frame of
+  a 1.5 s ADS window (14 windows).
+
+## 2026-12-03 15:18 — ADS aim offset hold: no effect; Root off (test) toggle
+
+- User: AdsAimHold 1 / 2 made no difference; "the whole thing still shifts up and left". 15:10 log: the hold did drop
+  the inputs (aim yaw off frozen), the root still moved. Several presses had root x / y exactly 0 (Root mode 1 / 2) and
+  still turned up to 5 deg (the camera facing). The aim yaw offset kept growing press to press (30 -> 63 deg).
+- Settings RootOff (Skeleton, test): bone 0 frozen whole -- x / y 0, height and rotation as when switched on, over Root
+  mode and the camera facing. Log "root off: bone 0 frozen at ...".
+
+## 2026-12-03 15:40 — Root off: not the root; the arms' parent and the ADS torso trace
+
+- User: Root off made no difference ("It's not the root"); in ADS the arms' mutual parent "follows head look exactly".
+- The removed camera lock = v0.55 (cfab39d) stereo.cpp HeadAnchor "ADS HEAD HOLD" (kAdsHoldHead, "Head holds still
+  in ADS"): from the ADS request the head point kept its body-frame offset from 4 frames before (the game's ADS drops the
+  head down / right onto the stock), eased back over 0.25 s; game.cpp SetAdsBodyShift moved the body under it.
+- Skeleton: the shoulders 76 / 380 hang off **Spine2 (75)**; chain 159 neck <- 75 Spine2 <- 74 spine <- 73 hips <- 0.
+  s.chest = 75, s.spine = 74 (torso part 2, the reference pose under Animation off). Our only writers of them: torso
+  turn and the UPPER BODY LEAN (spine 74 tipped toward the headset's horizontal head-point offset, stereo.cpp ~741 ->
+  game.cpp SetLean); the arm IK places the controllers off the head point.
+- Trace: ADS press AND release windows, 3 s; "ads torso N" lines: Spine2 / spine / head bone turn since the window
+  start (model; yaw about up + tip) beside the headset's (world) and the lean offset.
+
+### 2026-12-03 16:50 — ADS torso trace result (log 16:42, RootMode 3, RootFacesCamera 1, Lean 1)
+- In all 6 ADS windows (3 presses, 3 releases), within ~100 ms the ROOT (bone 0) turns +2..+6 deg (always the same way,
+  +left) and holds. Spine2 (75), spine (74) and the head bone turn by exactly the root's amount, with tip <= 2.6 deg.
+  So nothing writes Spine2 on its own; the arms ride the root. Upper-body lean stays under 2 cm in every window.
+- The HEADSET (g_headTarget = smoothed gameYaw * HMD) steps by the same amount. The game camera's yaw (cam.forward)
+  jumps in one frame: update-rate lines show "steps max 6.25 deg" / "4.01 deg" in those windows. With
+  RootFacesCamera=1 (RootFaceYaw) the root takes the camera yaw, so the whole body turns with the step.
+- The game's "aim yaw off body" (wrap(-(+0x194) - (+0x1A4))) drops by the same step each time:
+  9.6 -> 3.4 -> -1.2 -> -4.5 -> -8.7 -> -11.2 -> -13.7. It crosses 0, so this is a fixed one-way step per ADS change,
+  not an alignment to the body. The capsule facing stays at 168.2 throughout.
+- The root position (mode 3, animated) also slides: 12 cm in x in window 1 (+6.1 -> -6.4 -> +1), 2-4 cm in the others.
+- Root off can't fix it: with the root frozen, the camera still steps and the body turns against the view instead.
+- VR AIM only rewrites shot info (the provider delegate), never the camera, so the step comes from the game.
+- NEXT: find which of +0x194 / +0x1A4 steps and who writes it (the camera's ADS transition).
+
+### 2026-12-03 16:58 — the driver's aim block, and the ADS AIM TRACE build
+- **Character animation driver vtable = GRB.exe+4A308E0** (dump 0x7ff61bef08e0; 78 slots; analysis/driver_vt.txt;
+  ctor-side refs in GRB.exe+3568610). Slot +0x220 = GRB.exe+36197D0 (the push caller), +0x258 = GRB.exe+35F4CA0.
+- **Aim block at driver +0x180** (analysis/aimvec.txt, aimblk_writers.txt, aimblk_setters.txt):
+  - +0x1B0 (block +0x30) = the aim rotation (quaternion, world). The setter GRB.exe+2A1C700 (block, &quat) writes it
+    with mode +0x190 = 2. Then **GRB.exe+29B7090** (0x7ff619e77090) derives +0x194 (block +0x14) = the aim yaw and
+    +0x198 = the pitch, measured against the frame rows at block +0x60..+0x88; +0x19C is the look yaw.
+  - **+0x1A4 = the body yaw**: setter GRB.exe+2A184A0 (skipped when +0x6D4 == 1). Driver slot +0x90 =
+    GRB.exe+360FD40 fills it from the aim interface (QI 0xdf715532 on handle +0x1840) through slot +0x3D8.
+  - GRB.exe+35F4CA0 (slot +0x258), when [GRB.exe+5B54428]+0x3E is set: it puts the aim quaternion from +0x19E0 into the
+    block, runs GRB.exe+2A17090 (the graph floats), restores the previous +0x1B0 quaternion, and stores it at +0x19E0.
+  - So the 16:42 step in "aim yaw off body" is a step in the player's AIM rotation (+0x194), not the body (+0x1A4).
+- Build 16:58: AdsAimTrace (game.cpp, ADS windows of ShotMotionCapture) logs "ads aim N: start | ..." at the window
+  start, then on every traced frame "ads aim N +ms": the change in the yaws of the aim interface's aim quat +0x180,
+  body quat +0x730, look dir +0x210 and the camera snapshot GRB.exe+5B5D8C0, plus every angle-array entry
+  (+0x4B0 [layer][source][axis]) that moved since the window opened. NoRecoil=1 zeroes L0/L1 source 0 every frame.
+
+### 2026-12-03 18:15 — ADS POSITION TRACE build
+- User: "Why aren't you capturing position? Something is moving, be it the camera or one of the bones." The earlier
+  ADS trace only logged rotations, plus the root's own position.
+- stereo.cpp now publishes each frame, through SetEyeTrace (game.h), our eyes' centre (anchor + headset offset) and the
+  game camera's position (view pose), both relative to the player's position.
+- game.cpp AdsPosTrace, in the same ADS windows (every other frame), in the character frame (inverse frame.rot; x right,
+  y forward, z up), in cm:
+  - "ads pos N: start": the absolute positions.
+  - "ads pos N +ms": how far each moved: EYES, game cam, root, hips, spine, Spine2, neck, head, both shoulders, both
+    hands.
+  - Then "from the eyes": Spine2, shoulders and hands relative to the eyes, i.e. what the view shows moving.
+
+### 2026-12-03 18:27 — ADS POSITION TRACE result: it's the game camera's yaw, not a bone
+Log 18:25–18:27, 14 windows. Windows 1–4 used the regular settings. Windows 5–8 had Lock root to camera forward set to 0.
+Windows 9–12 had the root frozen. Windows 13–14 had the lock back on.
+- **No bone moves much.** In the character frame, at the end of each window:
+  - Spine2 and the shoulders move at most 5 cm relative to the eyes (mostly 0.2–2 cm in windows 5–14).
+  - Vertical movement is under 2 cm everywhere.
+  - The EYES move under 2.2 cm.
+- **What does move is the game's camera yaw, in every configuration.** The aim quat, the look dir and the camera
+  forward are always identical, and they turn in one step 100–200 ms after each ADS press or release:
+  - regular settings: −10.6, −13.8, −13.3, −4.9
+  - lock off: −6.9, +3.0, +3.0, +3.6
+  - root frozen: −3.8, −2.9, −3.5, −0.6
+  - lock on again: −1.9, −0.7
+  - The body quat (+0x730) stays at 0.
+  - The angle array does not move: only L0 source 1 pitch, ±0.27 deg. So it's not recoil, sway, or an angle source.
+    The aim rotation is written directly, as in the 11-05 free-look test.
+- **Seen in the view frame** (window 2, a 13.8 deg step): Spine2 and both hands move under 1 cm relative to the eyes.
+  The view, the controller placement and (with the lock) the root all turn with the game yaw, so in the headset the
+  WORLD turns by the step. With the lock off or the root frozen, the body stays behind and swings across the view.
+- **The game camera's position during ADS:** about 30 cm right, 10 cm forward and 157 cm up from the player (over the
+  shoulder). From the hip it's about 130–150 cm behind. The step size varies and changes sign, which fits a
+  re-aim done when the third-person camera moves between the hip and ADS rigs (keeping the crosshair on its target).
+- The mod only feeds the right stick (vr.turnX/Y in hooks.cpp); nothing of ours writes the game yaw.
+- NEXT: find the camera's hip/ADS re-aim, or absorb the step in our view yaw.
+
+### 2026-12-03 18:38 — the ADS camera jump's source: the aim behavior switch; "No game ADS camera" build
+Static (analysis/aim_main_update.txt, aim_behavior_switch.txt, aim_behavior_ctor.txt, aim_behavior_enter.txt,
+gamecam_tasks.txt):
+- **Aim component main update = GRB.exe+36E6D70** (0x7ff61aba6d70; component = aim interface − 0x20, so component
+  +0x628 = interface +0x608 = the active aim behavior).
+  - It resolves the object behind the handle at component +0x28 and calls its **vtable +0xC8**
+    (object, [component +0x10], &descriptor). The descriptor starts as the one at handle +0x40.
+  - If the answer differs from the current descriptor (handle +0x48), and the active behavior allows leaving
+    (vt+0x28), it builds the new behavior:
+    - from GRB.exe+36B35E0 (a 0x100-byte object), or as a 0x120-byte object of class GRB.exe+4A503B8, filled by
+      GRB.exe+36CB510;
+    - the base ctor is GRB.exe+369FF80, base vtable **GRB.exe+4A50008**.
+  - With a behavior already active it also builds a **blend** (class GRB.exe+4A501E0, 0x250 bytes). The blend
+    duration comes from GRB.exe+1072970. The blend is set up by GRB.exe+36CB8E0 (blend, comp, old, new):
+    - new→vt+0x8(old) = GRB.exe+36D0A90: per-behavior tuning floats, then GRB.exe+36DA590 / **GRB.exe+36DA140**,
+      which pushes the behavior data's camera setup (data +0x190, tag 0x824a23ba) onto the character's camera stack
+      (manager from GRB.exe+12096E0(owner));
+    - old→vt+0x10(new);
+    - blend vt+0x60.
+  - So each aim behavior brings its own camera: hip = 130–150 cm behind, ADS = over the shoulder. The camera's
+    re-aim follows the switch.
+- "UpdateGameplayCamera" / "PostUpdateCamera" are Theater (cinematics) runtime functions (GRB.exe+D53460), not
+  the gameplay camera.
+- **Build 18:38: NO GAME ADS CAMERA** (settings kAdsKeepHipAim, Aiming, "No game ADS camera", default on; it replaces
+  the AdsAimHold test, which had no effect and is removed).
+  - AimBehaviorFrame gives the chooser (handle at component +0x28) its own vtable copy (256 slots + RTTI) with
+    +0xC8 → AimDescHook.
+  - The hook filters on the owner argument = [component +0x10], so it only touches the player.
+  - While g_adsWant[0] == 1 (first person, the setting on), it answers with the last descriptor picked outside ADS.
+  - Log: "aim behavior: the chooser ... now goes through ours"; "aim behavior: the game picks X (data, was),
+    ADS asked N -> HELD / passed on". The dashboard note shows "hip" / "ADS switch held".
+
+### 2026-12-03 18:58 — ADS camera: swap the camera setup instead of holding the behavior
+- User on the 18:38 build (hip behavior held through ADS): the jump is gone, BUT:
+  - movement locks: no movement if standing still at the press, or only in the direction held at the press;
+  - no high-res arms / gun;
+  - the red dot's opaque lens turns clear in ADS (it stays opaque from the hip).
+  So the game's ADS logic needs the ADS aim behavior itself.
+- Setting is now **AdsCameraMode** (Aiming, "ADS camera", Int 0–3, default 1; replaces AdsKeepHipAim):
+  - 0: the game's own camera setups.
+  - 1: the hip behavior's data +0x190 (its camera setup handle) = the ADS behavior's.
+  - 2: the ADS behavior's = the hip one's.
+  - 3: the 18:38 hold.
+- In modes 1 and 2 the behaviors still switch; only the camera rig they push is the same.
+  - AdsCameraSwapFrame (from AimBehaviorFrame) learns the hip and ADS descriptors from AimDescHook.
+  - Handle refcount at handle +8 (+1 while copied); the empty handle GRB.exe+5968418 is never copied.
+  - It takes effect at the next switch, so the first ADS after a load still jumps once.
+  - Log: "ads camera: hip behavior data ... camera setup ... (parent's too: N) | ADS data ..." and "ads camera: the hip
+    behavior now pushes the ADS camera setup".
+- Open: is the high-res arms/gun the ADS behavior or the close ADS camera (LOD)? Mode 1 vs 2 will tell.
+
+### 2026-12-03 19:18 — ADS aim behavior: the 0xd88dc792 "aim frame" interface = the camera system
+- QI 0xd88dc792 implementations: GRB.exe+36C62E0 (returns this+0x18) and GRB.exe+2149E80 (returns this+0x20).
+  - Tiny 0x20-byte class, vtable GRB.exe+4A520A0, interface vtable GRB.exe+4A522E8 at +0x18 (ctor GRB.exe+369B5E0):
+    slot 0 = position of the entity at obj+0x10 (GRB.exe+0C6C360), slot 3 = its rotation (GRB.exe+028FD20 matrix -> quat). Mode ignored.
+  - 107-slot classes (interface at +0x20): A vt GRB.exe+48244F8 (iface +4824850), B +486ADF0 (iface +486B148),
+    C +487A070/+487AE30/+487B458 (iface +487A3C8), D +48A7058/+48A74A0 (iface +48A73B0).
+    A reads GRB.exe+139A100 on [GRB.exe+5A68000]; B/C/D read the CAMERA MANAGER singleton [GRB.exe+5B5D5D8]
+    (getter GRB.exe+2565340; B uses player index [GRB.exe+5B5B6D8]+0x40, C/D the int at iface+8).
+- Camera manager layout: per-player slot idx (0..0x1A, 0x1C = none) at +0x88 + idx*0x50 = camera entity handle;
+  +0x91 + idx*0x50 = "override" flag, +0xB0 + idx*0x50 = position offset, (idx+2)*0x50 = stored rotation; +0x30 handle -> fallback list (+0x20 + idx*8 -> +0x28).
+  - GRB.exe+2572D00(mgr, out, idx) = camera rotation quat; GRB.exe+2572DD0(mgr, out, idx) = position (float);
+    GRB.exe+256B1F0(mgr, out, mode, idx) = position by mode (via GRB.exe+1195480 / +0ADEA20 / +0AE0CA0), or the
+    cinematic override at [GRB.exe+5B5F5F0]+0x60 / +0x84 when +0x36A set.
+  - Our camera snapshot GRB.exe+5B5D8C0 is inside this manager's static area (0x5B5D8C0 - 0x5B5D5D8 = +0x2E8).
+- So the behaviors build their aim from the CAMERA's position/rotation. In B/C/D slot 0 (position) and slot 3 (rotation) take no
+  mode, so the hip/ADS "mode 2" only matters for slot 1/2 (positions by mode). Behavior slot +0x98 = GRB.exe+36AA990: point
+  (mode ads+1) transformed into the camera frame (rotation slot 3 + position slot 0) -> float4; caches the ADS flag
+  (descriptor +0x5C) in behavior +0xDA; behavior +0x10 -> +8 / +9 / +4 / +0xC = the config bytes it branches on.
+- Live diff build: bpvr_ads_behavior.txt (game folder) — descriptors / data / live behavior / camera interface class.
+
+### 2026-12-03 19:34 — movement lock = the ADS stance block; ADS bone trace
+- User test: ADS camera 3 (behavior held at hip) with "No game ADS animation" OFF -> ADS works and movement is free. The movement
+  lock came from the stance block (kAdsStanceBlock), not from the behavior hook.
+- Earlier observations still to explain: with the behavior held (mode 3) the optics still turned transparent in ADS -> optics follow
+  the ADS aim state, not the behavior switch; the high-res arms / gun did NOT come in -> tied to the ADS behavior (or what it pushes).
+- ADS BONE TRACE (game.cpp AdsBoneTrace / AdsBoneReport, before ApplyPoseEdits): the game's own [owner+0x1F8] before our edits at
+  GRAPH (graph +0x58) and FINAL (component +0x168) vs a 16-frame pre-press baseline; per bone own move / own turn / model move in
+  the character frame; first 6 presses -> bpvr_ads_bones.txt + "ads bones N" log lines. Caveat: a local the graph doesn't rewrite
+  each frame can carry our previous frame's write into FINAL.
+
+### 2026-12-03 20:10 — ADS bone trace results (log 19:56-19:57, 6 presses; 1-3 VR on, 4-6 most VR features off)
+- The ADS animation's only real OWN translation is the ROOT (bone 0 "Reference"): back 17-22 cm (y), down 6-8.5 cm (z),
+  0-6 cm sideways, yaw -35..-51 deg (turns right: the bladed stance), pitch ~-3. Same at GRAPH and FINAL. Hips (1) has
+  no own motion: the torso rides the root (Spine2 ends up 9-13 cm back, 8-9 cm down) -> the arm IK stretch.
+- Everything else is rotation: Spine (73) pitch -7..-14 (forward), Spine1 (74) -7..-9 (or +2 when Spine is -14),
+  Spine2 (75) -3..-9; Neck / Head counter-turn (head pitch up to +12, yaw ±19); thighs flex +18..+34, knees -12..-45
+  (legs differ GRAPH vs FINAL: foot IK in the later pass); LeftArm +44..+57 pitch, RightArm +19..+37 pitch / +30..+35 roll.
+- Bone 466 (gear part 7, under Spine2): own move 11-15 cm left (x) + 4-9 cm back, turn 35-48 deg -- a weapon / sling helper.
+- Face bones under Head: ~1 cm (expression), ignorable.
+- High-res arms / gun on ADS, not yet found. Evidence: with the behavior held at hip (ADS camera 3) the optics still
+  went clear but no high-res -> tied to the behavior switch (camera rig: ADS camera ~30 cm from the gun vs ~1.4 m behind
+  at the hip). Candidates: (a) a near depth-of-field blur set by the hip rig (VR eyes put the arms at ~0.4 m), (b) texture /
+  mesh streaming driven by the game camera's distance (the render views' own LOD camera is our eye, so mesh LOD alone
+  shouldn't do it). The ADS behavior data diff (bpvr_ads_behavior.txt 20:00) shows no obvious detail flag.
+- New camera interface class seen live at component +0x618: vtable GRB.exe+4A1B290.
+
+### 2026-12-03 20:38 — Depth of field found + toggle; ADS animation inputs split
+- User: the hip blur on the arms / gun IS depth of field (no menu setting). The "Depth of Field Settings.*" property hashes
+  (GRB.exe+5A68018..34, setter GRB.exe+13A8410) are photo-mode camera settings, not this.
+- PFX type table (.arch, sorted names, 0x20 each): PFX_DepthOfField entry GRB.exe+57E78F8, its pass type GRB.exe+4A57238:
+  +0x10 GRB.exe+36F3020 (resource decl), +0x20 GRB.exe+36F3090 (setup: two half-res targets, effect vt+0x48),
+  +0x30 GRB.exe+36F3260 (execute: ctx = [[p2+0x530]+0x48] = the post-process owner; runs [ctx+0xA0] slot 3).
+- DoF effect = post-process owner +0xA0 (made in GRB.exe+36F5640), vtable GRB.exe+4A581D0 (10 slots), 0x2F0 bytes,
+  helpers +0x1B0 (GRB.exe+45D0790) / +0x210 (GRB.exe+45EA6C8). Slot 2 enabled GRB.exe+3713440: view +0x9D / +0x9B force it,
+  else [post settings +0x300]->vt+0x58() unless view +0xAF9 bit 0x02. Slot 3 run GRB.exe+36FEE60 (near blur: settings
+  +0x32C / camera +0x213, far: camera +0x214, values settings +0x310..+0x328, +0x1B9 = off). Slot 8 GRB.exe+3716BB0 adds the
+  pass (GRB.exe+706B20(graph, GRB.exe+57E7910, 2)) only if slot 2 says so.
+- postfx.cpp: "Depth of field" (Game effects, default off) -> vtable copy on the effect with slot 2 = false unless on;
+  background scan for the vtable (like taa.cpp), every 30 s while not hooked.
+- NO GAME ADS ANIMATION is now settings::kAdsStanceMask "ADS animation inputs dropped" (0..15): 1 stance variable
+  0x4898B86A, 2 stance flag 0x4BD7CFBA, 4 aiming flag 0x76E084B5, 8 aiming flag 0x23793BFD (all four locked movement).
+
+### 2026-12-03 21:11 build (v0.75) — shooter stance root hold, ADS settings cleaned up, defaults = the user's settings
+- **User (21:0x, mask test):** "the hip fire and ADS shooter stance are the exact same." So the root hold covers both:
+  "Hold root while hip firing" → **"Hold root in shooter stance"** (ini key still `HoldRootWhileFiring`). Window
+  (game.cpp FireGateFrame): the VR trigger, LT (ours / the controller's) or the game's ADS flag (entity +0x148), with a
+  gun, and 1.5 s after (`g_bodyHoldUntil`). ADS no longer ends it.
+- **Removed:** "ADS animation inputs dropped" (`kAdsStanceMask` 0-15): SigHit only tracks the four stance inputs
+  (`g_adsWant`, still used by AimDescHook), SigRead no longer answers reads (the read stubs stay installed, doing
+  nothing). "ADS camera" 0-3 → the toggle **"Cancel ADS camera"** (`kCancelAdsCamera`, ini `CancelAdsCamera`) = the old
+  mode 3 (the aim behavior chooser's ADS answer replaced with the hip one); the camera-setup swaps (old modes 1 / 2,
+  `AdsCameraSwapFrame`, data +0x190) are gone. "Body stays in ADS" (`kAdsKeepBody`) removed (user: a misunderstanding):
+  the game's ADS body hide (mesh +0x58 bit 0x04) is left alone again.
+- **Defaults:** settings.h now holds the user's bpvr_settings.ini values (67 changed); snapshot with the game's GRB.ini
+  in `configs/v0.75-2026-12-03/`.
+- **Game option:** the game's ADS view must be **first person**, not over the shoulder (an in-game option, not in
+  GRB.ini). Everything ADS here was found / tested with first-person ADS; over the shoulder likely uses other aim
+  behaviors / camera setups.
+- **Next (user):** the HUD. "HUD size (centred)" (`kHudScale`, `HudScaleFrame`) never worked: find every separate HUD
+  element and how to centre each with the right offset and scale.

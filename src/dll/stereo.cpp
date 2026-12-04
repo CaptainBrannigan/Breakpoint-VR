@@ -4,6 +4,7 @@
 #include "game.h"
 #include "log.h"
 #include "settings.h"
+#include "postfx.h"
 #include "taa.h"
 #include "vr_input.h"
 
@@ -462,72 +463,7 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
     Vec3 f = V3(viewForward.x, viewForward.y, 0.0f);
     if (!Normalize(&f))
         f = V3(0, 1, 0);
-    // ADS HEAD HOLD (settings kAdsHoldHead, 2026-11-29). The game's ADS (high detail [player+0x148] set, as the fire
-    // gate log showed) plays an aim pose that drops the head down and right onto the stock; the eyes ride the head point,
-    // so the view sank while the hands (the IK) kept the rifle up. While it's on, the head point keeps its offset in the
-    // body's frame (right / forward of the view's facing, up) from 4 frames before ADS (the pose may lead the flag), and
-    // eases back to the live one over 0.25 s after.
-    {
-        static double ring[8][3] = {};
-        static int ringCount = 0, ringNext = 0;
-        static double held[3] = {};
-        static bool holding = false;
-        static unsigned long long releasedAt = 0;
-        const Vec3 r = V3(f.y, -f.x, 0.0f);
-        const double local[3] = {rel[0] * r.x + rel[1] * r.y, rel[0] * f.x + rel[1] * f.y, rel[2]};
-        // From the REQUEST (live 14:01: the game's flag only sets ~350 ms after LT, when the shouldering has ended, and
-        // the head had dropped by then): the alignment's LT, the controller's own LT, or the game's ADS still on.
-        uintptr_t hd = 0;
-        Read(gate.localPlayer + 0x148, &hd);
-        vrinput::PadState pad;
-        const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
-        const bool ads = settings::kAdsHoldHead && (hd != 0 || AdsWanted() || lt);
-        double use[3] = {local[0], local[1], local[2]};
-        if (ads)
-        {
-            if (!holding)
-            {
-                const int back = ringCount >= 4 ? 4 : ringCount;
-                if (back > 0)
-                    memcpy(held, ring[(ringNext - back + 8) % 8], sizeof(held));
-                else
-                    memcpy(held, local, sizeof(held));
-                holding = true;
-                static int logs = 0;
-                if (logs++ < 20)
-                    BPVR_LOG("ads head hold: on (the live head point is %.1f cm right, %.1f forward, %.1f up of the held one)",
-                             (local[0] - held[0]) * 100.0, (local[1] - held[1]) * 100.0, (local[2] - held[2]) * 100.0);
-            }
-            memcpy(use, held, sizeof(use));
-        }
-        else
-        {
-            if (holding)
-            {
-                holding = false;
-                releasedAt = now;
-            }
-            if (releasedAt && now - releasedAt < 250)
-            {
-                const double t = (now - releasedAt) / 250.0;
-                for (int k = 0; k < 3; ++k)
-                    use[k] = held[k] + (local[k] - held[k]) * t;
-            }
-            memcpy(ring[ringNext], local, sizeof(local));
-            ringNext = (ringNext + 1) % 8;
-            if (ringCount < 8)
-                ++ringCount;
-        }
-        // The body moves under the held head (game.cpp body offsets): held - live, in the world.
-        {
-            const double d[3] = {use[0] - local[0], use[1] - local[1], use[2] - local[2]};
-            const double shift[3] = {d[0] * r.x + d[1] * f.x, d[0] * r.y + d[1] * f.y, d[2]};
-            SetAdsBodyShift(shift);
-        }
-        rel[0] = use[0] * r.x + use[1] * f.x;
-        rel[1] = use[0] * r.y + use[1] * f.y;
-        rel[2] = use[2];
-    }
+    // (2026-12-03, user: "we don't need the camera locked during ADS") The ADS HEAD HOLD (kAdsHoldHead) is gone.
     out[0] = player[0] + rel[0] + f.x * (settings::kEyeForwardCm * 0.01f);
     out[1] = player[1] + rel[1] + f.y * (settings::kEyeForwardCm * 0.01f);
     out[2] = player[2] + rel[2] + (settings::kEyeUpCm * 0.01f);
@@ -654,6 +590,7 @@ void UpdateEyesLocked()
         gameYaw = smooth;
     }
     const Quat game = FromAxisAngle(zAxis, gameYaw);
+    SetCameraYaw(gameYaw); // ROOT FACES THE CAMERA (test, game.cpp)
     Quat headRot = NormalizeQ(Mul(game, Mul(undo, hmd.rotation)));
     // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): where the view looks, for the head bone, before the head point.
     {
@@ -677,8 +614,12 @@ void UpdateEyesLocked()
             // bone's pivot with the headset's rotation, so the eye offset turns with it there: pivot + headRot * (0,
             // forward, up), not forward along the game's horizontal facing and up along world up. Only with positional
             // head OFF: with it on, the headset's own position already carries the real neck's swing (it would count
-            // twice).
-            if (settings::kHeadFollowsHeadset && !settings::kPositionalHead)
+            // twice). LEAN (2026-12-03, user: with lean on and head sticks off "our camera isn't turning the head from its
+            // center point, so the rest of the head translates around the camera rather than with"): the lean takes the
+            // headset's horizontal offset away (headOffset x / y = 0 below; the lean itself counts from the head point),
+            // so the horizontal swing has to come from here too; the vertical one still rides the headset's height.
+            const bool leanOn = settings::kLean && settings::FirstPersonFeatures() && settings::kFirstPerson;
+            if (settings::kHeadFollowsHeadset && (!settings::kPositionalHead || leanOn))
             {
                 Vec3 fh = Rotate(game, V3(0, 1, 0));
                 fh.z = 0.0f;
@@ -688,7 +629,8 @@ void UpdateEyesLocked()
                 const Vec3 turned = ForwardOf(headRot) * (settings::kEyeForwardCm * 0.01f) + UpOf(headRot) * (settings::kEyeUpCm * 0.01f);
                 head[0] += turned.x - flat.x;
                 head[1] += turned.y - flat.y;
-                head[2] += turned.z - flat.z;
+                if (!settings::kPositionalHead)
+                    head[2] += turned.z - flat.z;
             }
             memcpy(anchor, head, sizeof(anchor));
             memcpy(headPoint, head, sizeof(headPoint));
@@ -789,6 +731,54 @@ void UpdateEyesLocked()
         }
     }
     Vec3 headOffset = settings::kPositionalHead ? Rotate(game, Rotate(undo, hmd.position - refPos)) : Vec3{};
+    // UPPER BODY LEAN (2026-12-02, user: "an upper body lean system that makes the head follow our head, and
+    // subsequently leans the upper body with us, with a bounds. When that bounds is hit we move the camera no further but
+    // start inputting in that direction based on the amount we lean into it"). The headset's horizontal offset from the
+    // recentre spot, in the recentred frame (x right, y forward): up to kLeanCameraCm (one radius, any direction) it
+    // tips the spine that far (game.cpp: the head bone -- and the eyes riding it -- go there). The stick input is per
+    // axis (2026-12-02, user: "separate the lean settings into forward and lateral"): forward / back from |y| between
+    // kLeanFwdStartCm and kLeanFwdMaxCm, lateral from |x| between kLeanSideStartCm and kLeanSideMaxCm, each through its
+    // own curve. Its horizontal part replaces the positional head's (the body carries it). First person only.
+    if (settings::kLean && settings::FirstPersonFeatures() && settings::kFirstPerson)
+    {
+        // From the HEAD POINT, not the headset (2026-12-03, user: with lean on, "when turning the head we aren't
+        // centered so the head mesh moves away from the camera in the same direction as head movement"): the headset
+        // sits Eyes forward / above ahead of the head point, so turning the head alone moved it sideways and that read
+        // as a lean. The head point = the headset less that offset turned with it; its reference is the recentre spot's,
+        // looking level along the recentre yaw (eyes Eyes forward ahead, +y). The eyes go round the head point anyway
+        // (the eye offset is turned with the headset below), so only real head movement leans.
+        const float ef = settings::kEyeForwardCm * 0.01f, eu = settings::kEyeUpCm * 0.01f;
+        const Vec3 eyeNow = ForwardOf(hmd.rotation) * ef + UpOf(hmd.rotation) * eu;
+        Vec3 d = Rotate(undo, hmd.position - eyeNow - refPos);
+        d.y += ef;
+        const float r = std::sqrt(d.x * d.x + d.y * d.y);
+        Vec3 lean{};
+        if (r > 0.001f)
+        {
+            const float cam = std::fmin(r, settings::kLeanCameraCm * 0.01f);
+            lean = Rotate(game, V3(d.x / r * cam, d.y / r * cam, 0.0f));
+        }
+        auto axisInput = [](float v, float startCm, float maxCm, int curve) {
+            const float start = startCm * 0.01f, full = std::fmax(start + 0.01f, maxCm * 0.01f);
+            float t = std::fmin(1.0f, std::fmax(0.0f, (std::fabs(v) - start) / (full - start)));
+            switch (curve)
+            {
+            case 1: t = t * t; break;                                        // relaxed: slow, then ramps up
+            case 2: t = t * t * t; break;                                    // more relaxed
+            case 3: t = 1.0f - (1.0f - t) * (1.0f - t); break;               // steep: fast, then levels off
+            case 4: t = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); break;  // more steep
+            default: break;                                                  // linear
+            }
+            return v < 0.0f ? -t : t;
+        };
+        const float stickX = axisInput(d.x, settings::kLeanSideStartCm, settings::kLeanSideMaxCm, settings::kLeanSideCurve);
+        const float stickY = axisInput(d.y, settings::kLeanFwdStartCm, settings::kLeanFwdMaxCm, settings::kLeanFwdCurve);
+        const float w[3] = {lean.x, lean.y, 0.0f};
+        SetLean(w, stickX, stickY);
+        headOffset.x = headOffset.y = 0.0f; // the body carries the horizontal head movement now
+        snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "fwd %+.0f cm (%.0f%%), side %+.0f cm (%.0f%%)", d.y * 100.0f,
+                 std::fabs(stickY) * 100.0f, d.x * 100.0f, std::fabs(stickX) * 100.0f);
+    }
     // ARM IK (game.cpp POSE EDITS): the controllers in the world, placed off the head point the way the headset is
     // (the headset's own offset only in first person, where it moves the eyes): world = head point + game * undo *
     // (controller - headset), rotation = game * undo * controller. The game side turns them into hand targets.
@@ -894,7 +884,33 @@ void UpdateEyesLocked()
         anchor[2] += turned.z - offset.z;
     }
     const Vec3 right = RightOf(headRot), forward = ForwardOf(headRot), up = UpOf(headRot);
-
+    // ADS POSITION TRACE (game.cpp AdsPosTrace): the eyes' centre and the game camera, relative to the player.
+    {
+        const GateInputs gate = ReadGate();
+        double player[3];
+        if (gate.localPlayer && ReadBytes(gate.localPlayer + 0x20, player, sizeof(player)))
+        {
+            const double eyeRel[3] = {anchor[0] + headOffset.x - player[0], anchor[1] + headOffset.y - player[1],
+                                      anchor[2] + headOffset.z - player[2]};
+            const double camRel[3] = {cam.pos[0] - player[0], cam.pos[1] - player[1], cam.pos[2] - player[2]};
+            SetEyeTrace(eyeRel, camRel);
+        }
+    }
+    // HEAD STICKS (game.cpp, 2026-12-02). The head bone goes where the eyes' centre is this frame, less the eye offset
+    // turned with the headset (Eyes forward / above): the head mesh then rides the headset rigidly. Sent relative to the
+    // player's position, so the entity moving between this and the pose stage doesn't count.
+    if (headAnchored && settings::kHeadSticks > 0)
+    {
+        const GateInputs gate = ReadGate();
+        double player[3];
+        if (gate.localPlayer && ReadBytes(gate.localPlayer + 0x20, player, sizeof(player)))
+        {
+            const Vec3 eyeOff = forward * (settings::kEyeForwardCm * 0.01f) + up * (settings::kEyeUpCm * 0.01f);
+            const double rel[3] = {anchor[0] + headOffset.x - eyeOff.x - player[0], anchor[1] + headOffset.y - eyeOff.y - player[1],
+                                   anchor[2] + headOffset.z - eyeOff.z - player[2]};
+            SetHeadPivot(rel);
+        }
+    }
 
     // EXACT PER-EYE FRUSTUM through the engine's own projection fields (projection builder GRB.exe+60BAE0):
     //  - vFOV from the eye's total vertical tangent span;
@@ -1201,6 +1217,7 @@ void FrameUpdate()
 {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     SyncOutputSize();
+    HudScaleFrame(g_setup); // HUD SIZE (game.cpp): the UI centred and shrunk while in stereo
     // Effects the menu can't switch off, every frame (the game may re-apply its own value; game.h GAME EFFECTS).
     // GI HOLD (2026-11-25, live): GI off cured the bright/dark flicker, but "off" only stops GI updating -- after a menu
     // (which resets it) the held state was dark until GI ran once (on, then off, by hand). So GI keeps the game's value
@@ -1234,6 +1251,7 @@ void FrameUpdate()
         const bool allowGi = settings::kGlobalIllumination || !g_setup || nowMs < giRefreshUntil;
         ApplyGameEffects(settings::kAntiAliasing, settings::kReflections, settings::kLensFlare, allowGi, settings::kVolumetricFog,
                          settings::kScreenSpaceShadows);
+        postfx::Frame(); // DEPTH OF FIELD (postfx.cpp): the game's, or the pass dropped
     }
     const bool otherOutputs = OtherOutputsRendering();
     // A closing menu's effects outlast its state by a few frames (live: re-adding the second view 19 ms after the

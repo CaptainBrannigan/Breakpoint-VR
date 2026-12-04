@@ -76,7 +76,20 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
         *outX = ToThumb(x * scale);
         *outY = ToThumb(y * scale);
     };
-    apply(vr.moveX, vr.moveY, &pad.sThumbLX, &pad.sThumbLY);
+    // UPPER BODY LEAN (game.cpp / stereo.cpp): leaning past the input radius adds to the left stick in that direction.
+    float moveX = vr.moveX, moveY = vr.moveY, leanX = 0.0f, leanY = 0.0f;
+    if (game::LeanStick(&leanX, &leanY))
+    {
+        moveX += leanX;
+        moveY += leanY;
+        const float len = std::sqrt(moveX * moveX + moveY * moveY);
+        if (len > 1.0f)
+        {
+            moveX /= len;
+            moveY /= len;
+        }
+    }
+    apply(moveX, moveY, &pad.sThumbLX, &pad.sThumbLY);
     apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
     pad.wButtons |= vr.buttons;
     if (vr.leftTrigger > pad.bLeftTrigger)
@@ -86,6 +99,14 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
     if (game::AdsWanted())
         pad.bLeftTrigger = 0xFF;
+    // MANUAL RELOAD (game.cpp): no firing with the magazine out; the game's reload tapped when it's pulled.
+    {
+        bool reloadPress = false;
+        if (game::ManualReloadPad(&reloadPress))
+            pad.bRightTrigger = 0;
+        if (reloadPress)
+            pad.wButtons |= XINPUT_GAMEPAD_X;
+    }
     // Consumers skip a packet number they've seen: bump it whenever what we report changes.
     static XINPUT_GAMEPAD last{};
     static DWORD extra = 0;

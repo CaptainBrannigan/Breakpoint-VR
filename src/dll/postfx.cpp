@@ -1,0 +1,174 @@
+#include "postfx.h"
+
+#include "game.h"
+#include "log.h"
+#include "settings.h"
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+
+// DEPTH OF FIELD (2026-12-03, static; user: the arms / gun are blurred at the hip and sharp in ADS -- "it is actually a
+// depth of field, but there is no depth of field setting in the game menus").
+// The post-process owner (vtable GRB.exe+4A57B40, ctor GRB.exe+36F5640; also the render context the effects get, with
+// getters +0x100 = the view, +0x110 = the post settings) keeps the DoF effect at +0xA0: class vtable GRB.exe+4A581D0,
+// 0x2F0 bytes, embedded helpers at +0x1B0 (vtable GRB.exe+45D0790) and +0x210 (GRB.exe+45EA6C8). Slots:
+//  - 2 enabled check GRB.exe+3713440(self, ctx): on when the view's +0x9D or +0x9B is set (forced: cinematics / photo
+//    mode), or when [settings +0x300]->vt+0x58() says so and the view's byte +0xAF9 bit 0x02 is clear;
+//  - 3 run GRB.exe+36FEE60 (near / far blur from the post settings +0x310..+0x32C and the camera's +0x213 / +0x214);
+//  - 8 per-frame setup GRB.exe+3716BB0: copies its inputs / outputs, asks slot 2, and only then adds the
+//    PFX_DepthOfField pass to the frame (GRB.exe+706B20(graph, type GRB.exe+57E7910, 2)). The pass's execute
+//    (GRB.exe+36F3260) runs [[ctx+0x530]+0x48] +0xA0's slot 3.
+// So "Depth of field" off: the object gets a copy of its vtable (a data pointer, no code patched) whose slot 2 answers
+// false -- the pass is never added, the same as the game's own DoF off. On: the game's answer.
+// Found by a background scan for the vtable (as taa.cpp), again every 30 s while none is hooked (rebuilt on settings
+// changes).
+
+namespace bpvr::postfx {
+namespace {
+
+using namespace bpvr::game;
+
+constexpr uintptr_t kDofVtable = 0x4A581D0;
+constexpr uintptr_t kDofHelperVt1 = 0x45D0790; // at +0x1B0
+constexpr uintptr_t kDofHelperVt2 = 0x45EA6C8; // at +0x210
+constexpr int kDofSlots = 10;
+constexpr int kMaxObjects = 4;
+
+using EnabledFn = uintptr_t (*)(uintptr_t self, uintptr_t ctx);
+EnabledFn g_origEnabled = nullptr;
+uintptr_t g_shadow[kDofSlots + 1] = {};
+std::atomic<uintptr_t> g_objects[kMaxObjects] = {};
+std::atomic<bool> g_scanning{false};
+unsigned long long g_lastScan = 0;
+std::atomic<long long> g_blocked{0}, g_asked{0};
+
+uintptr_t DofEnabled(uintptr_t self, uintptr_t ctx)
+{
+    const uintptr_t game = g_origEnabled(self, ctx);
+    ++g_asked;
+    if ((game & 0xFF) && !settings::kDepthOfField)
+    {
+        ++g_blocked;
+        return 0;
+    }
+    return game;
+}
+
+bool ShadowReady()
+{
+    if (g_shadow[1])
+        return true;
+    uintptr_t copy[kDofSlots + 1];
+    if (!ReadBytes(Base() + kDofVtable - sizeof(uintptr_t), copy, sizeof(copy)) || !copy[1 + 2])
+        return false;
+    g_origEnabled = reinterpret_cast<EnabledFn>(copy[1 + 2]);
+    copy[1 + 2] = reinterpret_cast<uintptr_t>(&DofEnabled);
+    memcpy(g_shadow, copy, sizeof(copy));
+    return true;
+}
+
+bool LooksLikeDof(uintptr_t p, uintptr_t vt, uintptr_t shadow)
+{
+    uintptr_t v = 0, h1 = 0, h2 = 0;
+    return Read(p, &v) && (v == vt || v == shadow) && Read(p + 0x1B0, &h1) && h1 == Base() + kDofHelperVt1 && Read(p + 0x210, &h2) &&
+           h2 == Base() + kDofHelperVt2;
+}
+
+// Committed read-write private memory, for DoF objects by their vtable (no C++ objects here: __try).
+int ScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t found[kMaxObjects], unsigned long long* scannedOut)
+{
+    int count = 0;
+    unsigned long long scanned = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t a = 0x10000; a < 0x7FFFFFFF0000ull && count < kMaxObjects;)
+    {
+        if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress), size = mbi.RegionSize;
+        const DWORD prot = mbi.Protect & 0xFF;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) &&
+            (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE))
+        {
+            scanned += size;
+            __try
+            {
+                const uintptr_t* q = reinterpret_cast<const uintptr_t*>(base);
+                const size_t n = size / sizeof(uintptr_t);
+                for (size_t i = 0; i < n && count < kMaxObjects; ++i)
+                    if ((q[i] == vt || q[i] == shadow) && LooksLikeDof(base + i * 8, vt, shadow))
+                        found[count++] = base + i * 8;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+        }
+        a = base + size;
+    }
+    *scannedOut = scanned;
+    return count;
+}
+
+// Background thread.
+void Scan()
+{
+    const unsigned long long t0 = GetTickCount64();
+    const uintptr_t vt = Base() + kDofVtable, shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
+    uintptr_t found[kMaxObjects] = {};
+    unsigned long long scanned = 0;
+    const int count = ScanRegions(vt, shadow, found, &scanned);
+    int hooked = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        g_objects[i].store(found[i]);
+        uintptr_t v = 0;
+        if (Read(found[i], &v) && v == vt && Write(found[i], shadow))
+            ++hooked;
+    }
+    for (int i = count; i < kMaxObjects; ++i)
+        g_objects[i].store(0);
+    BPVR_LOG("depth of field: %d effect object(s) found, %d hooked (%.1f GB scanned in %llu ms)", count, hooked, scanned / 1073741824.0,
+             GetTickCount64() - t0);
+    g_scanning.store(false);
+}
+
+} // namespace
+
+void Frame()
+{
+    // The game's own DoF and nothing hooked yet: nothing to do (no scan).
+    if (!ShadowReady())
+        return;
+    const uintptr_t shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
+    bool hooked = false;
+    for (auto& o : g_objects)
+    {
+        uintptr_t v = 0;
+        const uintptr_t p = o.load();
+        if (p && Read(p, &v) && v == shadow)
+            hooked = true;
+    }
+    const unsigned long long now = GetTickCount64();
+    if (!hooked && !settings::kDepthOfField && !g_scanning.load() && (!g_lastScan || now - g_lastScan > 30000))
+    {
+        g_lastScan = now;
+        g_scanning.store(true);
+        std::thread(Scan).detach();
+    }
+    snprintf(settings::gDofNote, sizeof(settings::gDofNote), "%s", hooked ? (settings::kDepthOfField ? "game's DoF" : "off (pass dropped)")
+                                                                           : (settings::kDepthOfField ? "game's DoF" : "looking for it"));
+    static unsigned long long nextLog = 0;
+    if (hooked && now >= nextLog)
+    {
+        nextLog = now + 30000;
+        const long long asked = g_asked.exchange(0), blocked = g_blocked.exchange(0);
+        if (asked)
+            BPVR_DETAIL("depth of field: asked %lld times in 30 s, %lld dropped (setting %s)", asked, blocked,
+                        settings::kDepthOfField ? "on" : "off");
+    }
+}
+
+} // namespace bpvr::postfx

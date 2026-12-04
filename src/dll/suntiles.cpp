@@ -31,15 +31,10 @@ namespace {
 
 constexpr UINT kConstantsSize = 1280;
 
-// Candidate constant buffers (1280 bytes, constant-buffer binding), by resource pointer: 1 yes, 2 no.
-constexpr int kSlots = 4096;
-struct Slot
-{
-    std::atomic<void*> key{nullptr};
-    std::atomic<int> kind{0};
-};
-Slot g_slots[kSlots];
-
+// Candidate constant buffers: 1280 bytes, constant-buffer binding. (2026-12-03) Checked on every call, no cache: the
+// old cache by resource pointer kept a freed address's answer, so a tile-constants buffer created at an address that
+// had held another resource was never caught again (live 2026-12-03: nothing seen all session, after the render size
+// changed twice while loading). GetType / GetDesc are plain accessors.
 int KindOf(ID3D11Resource* res)
 {
     D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
@@ -51,32 +46,7 @@ int KindOf(ID3D11Resource* res)
     return d.ByteWidth == kConstantsSize && (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? 1 : 2;
 }
 
-bool IsCandidate(ID3D11Resource* res)
-{
-    const uint64_t h = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) >> 4) * 0x9E3779B97F4A7C15ull;
-    const int start = static_cast<int>(h >> 52); // 12 bits
-    for (int i = 0; i < 16; ++i)
-    {
-        Slot& s = g_slots[(start + i) & (kSlots - 1)];
-        void* k = s.key.load(std::memory_order_acquire);
-        if (k == res)
-        {
-            const int kind = s.kind.load(std::memory_order_acquire);
-            if (kind)
-                return kind == 1;
-            return KindOf(res) == 1; // another thread is filling it in
-        }
-        if (!k)
-        {
-            const int kind = KindOf(res);
-            void* expected = nullptr;
-            if (s.key.compare_exchange_strong(expected, res, std::memory_order_acq_rel))
-                s.kind.store(kind, std::memory_order_release);
-            return kind == 1;
-        }
-    }
-    return KindOf(res) == 1; // table neighbourhood full: no caching
-}
+bool IsCandidate(ID3D11Resource* res) { return KindOf(res) == 1; }
 
 // The map under way on this thread (a context's Map and Unmap come from the thread using it).
 thread_local ID3D11Resource* t_mapped = nullptr;
@@ -84,6 +54,11 @@ thread_local void* t_data = nullptr;
 
 // This 10 s window (any thread).
 std::atomic<long long> g_seen{0}, g_viaUpdate{0}, g_centred{0}, g_eye{0}, g_neither{0}, g_corrected{0}, g_noFrustum{0};
+std::atomic<long long> g_candidates{0}; // writes of any 1280-byte constant buffer (2026-12-03 diagnostic)
+// The last write that looked like tile counts / sizes (ints in range) but whose floats didn't match (diagnostic).
+std::atomic<long long> g_rejected{0};
+std::atomic<int> g_rejectInt[4];
+std::atomic<float> g_rejectFloat[4];
 std::atomic<int> g_lastTiles[4];
 std::atomic<float> g_lastGame[4], g_lastFrustum[4];
 
@@ -97,12 +72,26 @@ struct Constants
 void Process(void* data, bool viaUpdate)
 {
     Constants* c = static_cast<Constants*>(data);
+    g_candidates.fetch_add(1, std::memory_order_relaxed);
     const int32_t* t = c->tileCountAndSize;
     if (t[0] < 1 || t[0] > 2048 || t[1] < 1 || t[1] > 2048 || t[2] < 4 || t[2] > 256 || t[3] < 4 || t[3] > 256)
         return;
-    for (int k = 0; k < 4; ++k)
-        if (c->tileCountAndSizeFloat[k] != static_cast<float>(t[k]))
-            return; // not the tile classification constants
+    // The tile COUNTS may be the exact quotient as floats while the ints are rounded up (2026-12-03: at render scale 1.75
+    // an eye is 3780 px high = 236.25 tiles of 16 -- the old exact match never caught it; at 2.0 every count was whole):
+    // a float count within (int - 1, int]; the tile SIZES exactly.
+    const float* tf = c->tileCountAndSizeFloat;
+    const bool match = tf[0] > t[0] - 1 && tf[0] <= t[0] && tf[1] > t[1] - 1 && tf[1] <= t[1] && tf[2] == static_cast<float>(t[2]) &&
+                       tf[3] == static_cast<float>(t[3]);
+    if (!match)
+    {
+        for (int k = 0; k < 4; ++k)
+        {
+            g_rejectInt[k].store(t[k], std::memory_order_relaxed);
+            g_rejectFloat[k].store(tf[k], std::memory_order_relaxed);
+        }
+        g_rejected.fetch_add(1, std::memory_order_relaxed);
+        return; // not the tile classification constants
+    }
     g_seen.fetch_add(1, std::memory_order_relaxed);
     if (viaUpdate)
         g_viaUpdate.fetch_add(1, std::memory_order_relaxed);
@@ -237,14 +226,17 @@ void OnPresent()
     next = now + 10000;
     const long long seen = g_seen.exchange(0), viaUpdate = g_viaUpdate.exchange(0), centred = g_centred.exchange(0),
                     eye = g_eye.exchange(0), neither = g_neither.exchange(0), corrected = g_corrected.exchange(0),
-                    noFrustum = g_noFrustum.exchange(0);
+                    noFrustum = g_noFrustum.exchange(0), candidates = g_candidates.exchange(0), rejected = g_rejected.exchange(0);
     if (!seen)
     {
         if (now >= nextNone)
         {
             nextNone = now + 60000;
-            BPVR_LOG("sun tiles: no tile-classification constants seen in 10 s (a 1280-byte constant buffer through "
-                     "Map / UpdateSubresource)");
+            BPVR_LOG("sun tiles: no tile-classification constants seen in 10 s (%lld writes of 1280-byte constant buffers through "
+                     "Map / UpdateSubresource, none of them the tile constants; %lld had tile-like ints, the last: %d %d %d %d "
+                     "with floats %.3f %.3f %.3f %.3f)",
+                     candidates, rejected, g_rejectInt[0].load(), g_rejectInt[1].load(), g_rejectInt[2].load(), g_rejectInt[3].load(),
+                     g_rejectFloat[0].load(), g_rejectFloat[1].load(), g_rejectFloat[2].load(), g_rejectFloat[3].load());
         }
         return;
     }

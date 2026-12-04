@@ -368,6 +368,7 @@ struct GripGesture
     unsigned long long pressedAt = 0, lastTapRelease = 0;
 };
 GripGesture g_gripGesture[2];
+std::atomic<bool> g_gripDownPub[2] = {}; // GripDown (two-handed grip, 2026-12-02)
 bool g_isIndex[2] = {}, g_hasThumbrest[2] = {}, g_hasRealBumper[2] = {};
 
 bool UpdateGrip(int hand, float pull, bool* bumper)
@@ -598,7 +599,7 @@ void Update()
         vr::InputAnalogActionData_t pull{};
         float p = Digital(g_gripButton[h]) ? 1.0f : Analog(g_grip[h], &pull) ? pull.x : 0.0f;
         bool gripBumper = false;
-        UpdateGrip(h, p, &gripBumper);
+        g_gripDownPub[h].store(UpdateGrip(h, p, &gripBumper), std::memory_order_relaxed);
         bool touched = settings::kThumbrestBumpers && Digital(g_thumbTap[h]);
         restTouched[h] = Digital(g_thumbTap[h]);
         bool bumper = UpdateThumbTap(h, touched, stick[h]) || gripBumper;
@@ -683,6 +684,11 @@ bool GetPad(PadState* out)
 bool ConsumeRecenter()
 {
     return g_recenterRequested.exchange(false);
+}
+
+bool GripDown(int hand)
+{
+    return hand >= 0 && hand < 2 && g_gripDownPub[hand].load(std::memory_order_relaxed);
 }
 
 } // namespace bpvr::vrinput

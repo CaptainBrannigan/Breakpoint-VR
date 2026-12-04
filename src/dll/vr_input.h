@@ -26,5 +26,7 @@ struct PadState
 bool GetPad(PadState* out);
 
 bool ConsumeRecenter();
+// Any thread: the grip held (with its hysteresis), 0 left, 1 right (two-handed grip).
+bool GripDown(int hand);
 
 } // namespace bpvr::vrinput
