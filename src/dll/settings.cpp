@@ -19,6 +19,8 @@ std::atomic<bool> g_recenterButton{false};
 std::atomic<bool> g_standingButton{false};
 std::atomic<bool> g_boneListButton{false};
 std::atomic<bool> g_meshListButton{false};
+std::atomic<bool> g_uiListButton{false};
+std::atomic<bool> g_uiScanButton{false};
 std::mutex g_saveMutex;
 
 // Order = order within each column. Every note says briefly why the setting is there.
@@ -37,6 +39,12 @@ const Entry kEntries[] = {
      "pose to frame"},
     {"Recenter", "Rendering", "Recenter view", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "forward = here"},
     {"HudScale", "HUD", "HUD size (centred)", Column::Technical, Kind::Float, &kHudScale, 0.3f, 1.0f, 0.05f, 2, "", gHudNote},
+    {"HudOffsetX", "HUD", "HUD offset right", Column::Technical, Kind::Float, &kHudOffsetX, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = left"},
+    {"HudOffsetY", "HUD", "HUD offset down", Column::Technical, Kind::Float, &kHudOffsetY, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = up"},
+    {"HudPerEye", "HUD", "HUD placed per eye", Column::Technical, Kind::Toggle, &kHudPerEye, 0, 1, 1, 0, "", "stereo: IPD for the HUD"},
+    {"HudDistanceM", "HUD", "HUD distance", Column::Technical, Kind::Float, &kHudDistanceM, 0.5f, 10.0f, 0.1f, 1, "m", "how far it looks"},
+    {"WriteUiList", "HUD", "Write UI list (bpvr_ui.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "every UI entry"},
+    {"FindUiPlayers", "HUD", "Find UI players (memory scan)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gUiScanNote},
     // Alternating-eye rendering and only what it depends on.
     {"AlternatingEye", "Alternating eye (AER)", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1,
      0, "", "one eye a frame"},
@@ -44,6 +52,8 @@ const Entry kEntries[] = {
      0, 1, 1, 0, "", "fixes mesh pop-in"},
     {"TaaPerEyeHistory", "Alternating eye (AER)", "TAA history per eye", Column::Technical, Kind::Toggle, &kTaaPerEyeHistory, 0, 1, 1,
      0, "", "no eye ghosting"},
+    {"AerPrevPerEye", "Alternating eye (AER)", "Previous frame per eye", Column::Technical, Kind::Int, &kAerPrevPerEye, 0, 2, 1, 0, "",
+     "mode 2 leaf shimmer"},
     {"SunTileFix", "Alternating eye (AER)", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
      "", "fixes light leak"},
     {"AntiAliasing", "Game effects", "Anti-aliasing", Column::Technical, Kind::Toggle, &kAntiAliasing, 0, 1, 1, 0, "", "off: + jitter"},
@@ -321,6 +331,10 @@ void Adjust(int i, int steps)
     {
         if (strcmp(e.key, "WriteMeshList") == 0)
             g_meshListButton.store(true);
+        if (strcmp(e.key, "FindUiPlayers") == 0)
+            g_uiScanButton.store(true);
+        if (strcmp(e.key, "WriteUiList") == 0)
+            g_uiListButton.store(true);
         if (strcmp(e.key, "WriteBoneList") == 0)
             g_boneListButton.store(true);
         if (strcmp(e.key, "Recenter") == 0)
@@ -373,6 +387,8 @@ void SaveNow() { Save(); }
 bool ConsumeBoneListButton() { return g_boneListButton.exchange(false); }
 bool BoneListPending() { return g_boneListButton.load(); }
 bool ConsumeMeshListButton() { return g_meshListButton.exchange(false); }
+bool ConsumeUiListButton() { return g_uiListButton.exchange(false); }
+bool ConsumeUiScanButton() { return g_uiScanButton.exchange(false); }
 
 } // namespace bpvr::settings
 

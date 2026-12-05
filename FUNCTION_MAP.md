@@ -3301,3 +3301,230 @@ gamecam_tasks.txt):
   behaviors / camera setups.
 - **Next (user):** the HUD. "HUD size (centred)" (`kHudScale`, `HudScaleFrame`) never worked: find every separate HUD
   element and how to centre each with the right offset and scale.
+
+### 2026-12-03 21:17 build — HUD ELEMENTS: why "HUD size" may not take, the UI pick and list
+- **Static (analysis/ui_layout2.txt, ui_player.txt, ui_player2.txt, ui_vpfields.txt).** The layout pass
+  GRB.exe+B0FE80 (job "PhoenixPostAIUpdate") calls GRB.exe+B165A0 for movies with +0x8C bit 0x10 set and 0x20 clear,
+  and is time-budgeted (it stops the walk after a tick budget, DAT GRB.exe+5A528C8). GRB.exe+B165A0 lays out only while
+  the player's state (core +0x3C8 low byte, read by GRB.exe+3E0D7A0) is 4, 7 or 8, and only with +0x8C bit 0x02: rect
+  +0x7C fitted by GRB.exe+B08170 (mode 1: an aspect table, 2: keep the movie's aspect from GRB.exe+3E0D430, 3: a
+  pixel-snapped size), then:
+  - position: GRB.exe+3E0E1C0 -> GRB.exe+3E2A5F0: core +0x328 / +0x32C (ints), dirty bit 0x02 of core +0x3CC;
+  - size: GRB.exe+3E0E250 -> GRB.exe+3E2A630: core +0x318 / +0x31C, dirty bit 0x04;
+  - a ViewportInfoEvent (vtable GRB.exe+4B3BBF0) with the rect (GRB.exe+3E0DCA0).
+  The core = [player+8]; its native size is +0x320 / +0x324 (set by GRB.exe+3E29F60, which also starts the size there
+  if unset). The core's update GRB.exe+3E2A790 (states 4 / 7 / 8): dirty 0x02 -> the stage translation
+  (GRB.exe+3E13400 on core +0x3B0), dirty 0x04 -> the stage scale = size / native (GRB.exe+3E13500), then clears +0x3CC.
+  So the rect path does reach the renderer's stage transform. Open: whether the HUD movies re-lay themselves out from
+  the ViewportInfoEvent (anchoring to the new edges), and whether every HUD element is its own movie.
+- **Built (HUD group, Technical column):** "UI element pick (test)" (`kUiPick`, -1 none, the index in the manager's
+  list) + "Picked element" (`kUiPickTest`: 0 as is, 1 hidden = moved 4 widths right, 2 half size about its centre).
+  The pick's live note: index, the name found, flags +0x8C, state, and the core's applied position / size (if those
+  follow our rect, the layout took). "Write UI list (bpvr_ui.txt)" writes every movie: objects, state, scale mode,
+  flags, the game's rect and ours, the core's position / size / native size, and every string found through pointers
+  in the movie object (+one level), the player and the core. Our rect marks are re-applied for 4 frames (the job's own
+  read-modify-write of +0x8C can drop one). HUD SIZE uses the same path.
+- Earlier live data (20:53 log): 60+ movies, all with the rect 0, 0, 6720 x 3780 (the full render size at scale 1.75),
+  scale modes 0-4, flags +0x8C 0x03 / 0x43 at load.
+
+### 2026-12-04 live (09:37-09:40, 21:17 build) + the 09:53 build — HUD: the rect path is dormant for most movies
+- **User:** stepping every pick with "hidden", then HUD size 0.5-0.7, changed nothing visible (HUD or escape menu).
+- **bpvr_ui.txt (81 handles):** every movie's rect is now 0, 0, 3168 x 3564 (the eye's render size), but the cores'
+  applied values are stale leftovers of older layouts: 3840 x 2160 (the window), 6336 x 3564 (two eyes wide),
+  0, 891 3168 x 1782 (16:9 fitted into the eye rect), 1920 x 1080 (never laid out, state 4). No movie has +0x8C bit 0x10;
+  most keep 0x02 (rect changed) pending: GRB.exe+B165A0 isn't running for them, so neither the rect nor HUD size can
+  reach them. Only two (#62, #65 at the time) took HUD size 0.7 at the core (475, 535 2218 x 2495 = 0.7 of the eye rect;
+  #65 also 16:9 fitted) -- with no visible change either. Indices shifted between the sweep and the list (movies come
+  and go). No names: the strings found through the player were weapon stats (not the movie's), "zimbabwean" in a core.
+- GRB.exe+3E2A790 (the core's update: play time core +0x390 += dt, dirty position / size -> the stage) has one caller,
+  GRB.exe+3E0E4B0, called only from GRB.exe+B165A0; B165A0 is reached from the job (bit 0x10) and from the thunk
+  GRB.exe+B16870 (edx = 0), referenced from the movie class vtable at GRB.exe+4648618 (slot +0xD8 of the table at
+  GRB.exe+4648540). So a movie that isn't stepped this way doesn't advance at all.
+- **09:53 build:** a movie is LIVE when its core's play time (+0x390) moved in the last second; the pick now counts live
+  ones only (L0, L1, ...), the HUD note shows "N live". New tests 3 / 4: write the core's position / size directly
+  (+0x328 / +0x32C, +0x318 / +0x31C) every frame with its dirty bits (+0x3CC |= 0x06), restored when unpicked. The pick
+  is logged at the change and once a second for 3 s (core values, flags, play time). If the visibly animated HUD has
+  no live movie here at all, it isn't drawn through this manager.
+- **Weapon stat names seen in passing (09:38 list, user: "they may come in handy"):** objects with a name string at
+  +0x18, pointed to from qwords +0x10..+0x70 of the 0x7FF45D11xxxx memory reached as [movie+0x48] of two UI entries
+  (so likely not those movies' players; that region is the engine's mapped data area, like the HUD data store's named
+  variables). #53: "Stance Spread", "Spread Recovery Rate", "Spread Min Radius", "Spread Max Radius", "Rotation Spread
+  Recovery"; #57: "Damage", "Default Spread", "Default Spread Ironsight", "Detection Range Weapon Base", "Max Range
+  Weapon", "Muzzle Velocity Weapon". Not traced: what owns them (a weapon stat table? cf. the spread setting 0x3b that
+  NO SPREAD zeroes). To find again: scan for the string, then for pointers to (string - 0x18).
+
+### 2026-12-04 10:31 build — the ADS D-pad HUD element: static search, then UI WATCH
+- User: an ADS-only HUD element appears on ADS showing the D-pad inputs; find it from the ADS code.
+- Static: GRB.exe+36197D0 (writes the aiming flags) only pushes animation graph inputs (0x76E084B5 / 0x23793BFD ...,
+  graph +0x110), no HUD. The HUD data-store setters (GRB.exe+20F74D0 float 90 callers, 20F7350 bool 824, 20F7B50 int
+  164, 20F71D0 251, 2995910 62; analysis/hud_setters.txt with the ids) cluster at GRB.exe+3600000-3620000 among others;
+  no ADS one identified statically. The exe has no UI names for it (the movies are data); "dpadUp".."dpadRight" are input
+  names (GRB.exe+1D4F60), "DISABLE_DPAD" a data string. "AIMING" belongs to GRB.exe+1A79440: the weapon STAT MODIFIER
+  source names (BASIC, SCALING PARAMETERS, MODIFIERS FROM WEAPON, PROFICIENCIES, WEAPON DB ENTRY, WEAPON ATTACHMENT,
+  COMBAT RATION, PLAYSTYLE, STUN, AIMING, STANCE PRONE / CROUCH / STAND, GRAB, ALERT STATE, DAMAGE LEVEL, INJURY,
+  FATIGUE, EXHAUSTED, UNDER FIRE ADVERSARIAL, ...) -- a stat breakdown (debug display?), the family of the "Stance
+  Spread" / "Default Spread Ironsight" stat names.
+- **UI WATCH (HudScaleFrame):** every UI entry whose flags (+0x8C without our 0x02 / 0x20, +0x9C), core state or live
+  status changes is logged "hud watch: #i ..." with the ADS state (stance input 0x4898B86A, ADS from alignment), and
+  the handle count when it changes; cap 400 lines. Pressing ADS should name the entry that shows the D-pad element.
+- **D-pad down toggles the HUD (user 2026-12-04).** "toggleHud" in the exe is a Steam Input digital action name: GRB.exe+1D4F60
+  registers 112 Steam Input action / action-set handles (GetDigitalActionHandle through the ISteamInput interface
+  [GRB.exe+59678E8], vt+0x40) into its object: "toggleHud" at +0xC18, "dpadUp" / "dpadDown" / "dpadLeft" / "dpadRight"
+  at +0xE48 / +0xE50 / +0xE58 / +0xE60, the action sets ("Empty", "OnFoot", "FastTuning", "Binoculars",
+  "VehiclePassenger", ...) from +0xEB8. Nothing else in GRB.exe+1C0000-200000 reads +0xC18 (handles likely walked as a
+  table). That's the Steam Input layer only; the game's own HUD toggle (from the XInput pad we drive) isn't traced. The
+  10:31 UI WATCH catches it live instead: D-pad down should log the HUD entries' flag / state changes.
+
+### 2026-12-04 10:44 — HUD toggle (D-pad down) read from the UI WATCH
+
+Test: D-pad down x6, ADS x3, down x2 (log 10:37–10:40). Flags = (+0x8C & ~0x22, +0x9C), state = core +0x3C8.
+- **Show** (every entry, also first load): `01 xx` → `11 xD` (0x10 set, state 4) → `50 xD` (state 8) → `C0 xD` (state 7).
+  0x10 is set only for these frames. The layout job (GRB.exe+B0FE80 → B165A0) only runs entries with 0x10, so **an entry
+  is laid out only when it is shown**. That is why the HUD size rect (and the 0x02 re-mark) never did anything.
+- **Hide** (HUD toggle): +0x8C 0xC0 cleared (`C1 0F` → `01 03`), +0x9C 0x0C cleared. The entry stays loaded (state 7).
+- **HUD toggle set (this session, by core):** C68DE2C1C0, C699FDF860, C68BBC2010 (hide/show), C68B5378A0 (+0x9C 0x0C only),
+  C68DE2B060 (hid at 10:39:51). C699BB4B80 goes LIVE when the HUD hides.
+  Events: 10:38:07 hide, 10:38:15 show, 10:38:46 hide, 10:38:58 show (+~40 entries loaded at the same time).
+- **ADS-only entry:** core C68FED93D0. It is LIVE exactly while stance 1 (10:39:01, 31.8, 37.0, 43.3) and idle at stance 2.
+- **Entry indices shift between frames** (2C1C0 was #61, #62 and #70). Core pointers are stable only within one session.
+- Build 10:44: "hud show" log (rect at the show and the core's position/size 150 ms later); +0x8C 0x04 left out of the
+  watch (it blinks); watch cap 1500.
+
+### 2026-12-04 11:22 — HUD size never applied at a show; all-UI size + offset build
+
+- Log 11:15–11:19: **every show happened with stereo off** (a menu closing re-shows the HUD ~100 ms before "stereo ON";
+  the load-in show was before the first stereo ON). HudScaleFrame only applied the size in stereo, so it was 1.0 at each show.
+- **The layout does take the rect:** at 11:18:58 entries laid out from the per-eye rect 0,0 3168x3564 ended with core
+  0,891 3168x1782 (scale mode 2 fits 16:9 into the eye). Entries left with +0x8C 0x02 pending kept the old core size.
+- Build 11:22: the one-element pick tests are removed. HUD size + offset right / down (% of each entry's own size)
+  apply to every entry, in and out of stereo. A changed rect on a displayed (+0x8C 0xC0), state-7 entry is followed by
+  +0x8C |= 0x12, &= ~0x20 (at most every 500 ms per entry), so the job lays it out at once. Hidden entries get
+  0x02 only (setting 0x10 is what shows them). The "hud show" log labels our re-layouts.
+
+### 2026-12-04 11:30 — the 81-entry Phoenix manager list is the MENUS, not the HUD
+
+- Live (user, 11:25–11:28): HUD size 0.5 on every manager entry shrank the main menu; **the HUD was not affected at all.**
+  So the manager `[GRB.exe+5A52388]` list = menu pages. The D-pad flag changes seen earlier were menu entries reacting.
+- Phoenix is still the only UI system in the exe: shaders `Phoenix_VS_*` / `Phoenix_*` (strings near GRB.exe+4617138 and
+  GRB.exe+4622078; their dump addresses are 0x7ff61bad7138 and 0x7ff61bae2078). Other HUD strings: `HUDMarkersList`,
+  `HUDWorldMapManager`, `mHudTutorialManager`, `HUD Menu Preset`. There is no Scaleform or Coherent.
+- Build 11:30: the **Find UI players** button scans memory for objects starting with a listed core's vtable. Those not
+  in the list (and plausible: sizes, state) get the HUD size / offset written straight to the core (position / size + dirty
+  0x06 on +0x3CC). The log says whether the dirty bits are consumed. Output file: `bpvr_ui_scan.txt`.
+- Fallback if the HUD has no such player: the render side. Phoenix draws use known shaders, so the HUD could be shrunk
+  through the viewport while a Phoenix VS is bound (d3d11 vtable hooks are allowed).
+
+### 2026-12-04 11:45 — Steam Input action → game action layer (static)
+
+- Steam Input manager vtable GRB.exe+456E7A0 (slot +0x160 = update GRB.exe+1E6A70). Per controller (array at
+  mgr+0x9E0, stride 0x10B0), GRB.exe+1E6620 polls the **92 digital action handles at +0xB98 + 8*i** (vt+0x48
+  GetDigitalActionData). Each lands in byte +0x6C+i (previous frame at +0x10+i) and float +0xC8+4*i. It also polls 8 analog
+  handles at +0xE78. Action sets are at +0xEB8, activated by GRB.exe+1E28A0 (vt+0x30).
+- Index = (handle offset − 0xB98) / 8: **toggleHud = 16**. Indices 75–90 are the raw pad buttons (A … dpadRight). Full list:
+  awk over analysis/input_names.txt.
+- **Our pad is XInput, not Steam Input**, so this layer isn't in our path. Both layers feed the game's action layer:
+  **IsActive(mgr = [GRB.exe+5A67238], id)** GRB.exe+124CA10 (402 call sites) and Value GRB.exe+1244B30. IsActive caches
+  per frame: bitmap +0x688 = "asked", +0x634 = result; both are 21 dwords (672 ids), with an rw lock at +0x730.
+  analysis/input_queries_all.txt lists every caller with the immediate ids it asks for (InputQueries.java).
+- Which id is the HUD toggle comes from the binding data, not code. Build 11:45 logs "input actions:" 60 ms after
+  every pad-button change: every id asked through IsActive, and the ids on with the buttons that are off without.
+  The HUD toggle's id → its caller in input_queries_all.txt → the HUD code.
+- (The 11:30 "Find UI players" scan never ran: no "core vtable" log line, i.e. [core] of the menu cores isn't a pointer
+  into GRB.exe, so there was no vtable to search for.)
+- Live 11:57–12:00 (11:45 build): IsActive asked for all 672 ids 60 ms after each button change returned **nothing in
+  gameplay**, for D-pad down ×12, A, LB and RB alike. Only id 0x236 showed, with A in a menu. Build 12:01 instead reads the
+  manager's asked (+0x688) and result (+0x634) bitmaps every frame, ORed over the 400 ms after each button change.
+
+### 2026-12-04 12:07 — the HUD toggle is game action 0x17C (live), asked through data, not a constant
+
+- Passive bitmap log (12:06–12:07, D-pad down ×6 in gameplay): **action 0x17C turns on in the window right after every
+  D-pad down release**, and at no other time. It's a tap, firing on release. Gameplay asks 61 ids every frame through the
+  manager [GRB.exe+5A67238] (0x17C among them), so the gameplay actions do go through this manager. Other ids seen:
+  A = 0x73 (menu) / 0x1D1, LB = 0x72, RB = 0x84, menu release = 0x235.
+- **No code passes 0x17C as an immediate to IsActive.** The 4 `MOV EDX,0x17c` sites are a settings-table init
+  (GRB.exe+18EFC60 → GRB.exe+189E950), a float table (GRB.exe+25E3B90 via GRB.exe+18E3700, [GRB.exe+5B0CFD0]), and
+  GRB.exe+2510810's member init. So the asking code takes the id from data: a table of action ids (a UI input-listener
+  list?). Next static step: search the data sections for the dword 0x17C next to code / vtable pointers.
+
+### 2026-12-04 12:14 — action manager structure (static) + HUD toggle context dump
+
+Manager `[GRB.exe+5A67238]`:
+- `+0x634` result bitmap. Set by GRB.exe+124CD50 (`BTS`), cleared by GRB.exe+1251C30 (`BTR`).
+- `+0x688` "asked this frame" bitmap. `+0x730` rw lock.
+- `+0x718` layers (12 bytes each: qword list of contexts, u16 count at +0xA). The u16 layer count is at `+0x722` and the
+  capacity at `+0x720` (grown by GRB.exe+1247380). Cleanup: GRB.exe+12492D0. A second list at `+0x724`, count at +0x72E.
+
+Context:
+- `+8` int context id. GRB.exe+1248030(mgr, id) = "is context <id> pushed", 38 callers.
+- `+0x18` bindings, u16 count at `+0x22`. Each binding entry is 32 bytes: u32 action id, `+4` qword list of binding objects
+  (u16 count at +0xE), `+0x10` the current binding object.
+- `+0x28` blocker. Its vt+0x18 true = lower layers blocked (GRB.exe+1246D20).
+
+IsActive walks the layers top-down. GRB.exe+124CD50 picks the binding with the highest value (binding object +0x24
+float, its +0x18 modifier vt+0x18) and sets the result bit. The others are reset through vt+0x58.
+
+Binding objects: vt+0x40 state (2 = on); +0x20 byte; +0x24 float value; +0x40..+0x5F; +0x60; +0x70 state (4 = reset).
+
+Build 12:14 ("hud toggle:" lines): once the context holding 0x17C appears, it is dumped (vtable, id, all its actions,
+first 0x80 bytes, GRB.exe pointers before it, the 0x17C binding objects). Memory is then searched for pointers to it,
+logging the nearest GRB.exe pointer before each one, which is the owner's vtable.
+
+### 2026-12-04 13:20 -- 0x17C context owner (live 13:08) + static dead ends; asker watch
+- Live: 0x17C is bound in context id 0 (layer 0, 159 actions = the general gameplay context), class vtable GRB.exe+487F568
+  (2 slots: dtor GRB.exe+251D3D0, size 0x50; constructed in GRB.exe+25845E0). Its binding objects: vtable GRB.exe+487E168.
+  The "owner" candidate (pointer at +0x28 after GRB.exe+457F760) is NOT a class: GRB.exe+457F760 is a 1-slot empty
+  base vtable used by hundreds of functions (a generic handle/listener base). Dead end.
+- 0x17C is in the gameplay "asked" set every frame (with 0x15A, 0x15E, 0x184, 0x191, 0x192, 0x1C2 ...), so some code
+  calls IsActive with the id from memory.
+- Every scalar 0x17C in code checked: none is an input id. GRB.exe+79CE70 = alloc size, GRB.exe+3711410 = shader
+  permutation id (0x172..0x181 picked by flags, set by GRB.exe+2ABD70), the rest assert line numbers / settings / member init.
+- GRB.exe+21A9790 = the gameplay MENU OPENER: static table at GRB.exe+5B54B40 of {enabled byte, menu id, action id}:
+  0x72->9, 0x13D->9, 0xDE->0, 0x1C2->6, 0xA5->2, 0xA8->0xB, 0x178->0xB, 0x66->0xE, 0xB8->0xF, 0x70->4; then
+  menu id -> GRB.exe+2575BA0/GRB.exe+2571500 and [this+8]+0x1C90/+0x43B8. 0x15A -> GRB.exe+1E2330([GRB.exe+59651C8]).
+- IsActive GRB.exe+124CA10: first manager access at GRB.exe+124CA45 (MOV EAX,[mgr+0x688+4*(id>>5)]), EBX = id,
+  return address at [RSP+0x78].
+- ASKER WATCH (13:20 build): guard page on that manager page for 3 s (5 s after the 0x17C context is seen); records each
+  distinct caller of IsActive(0x17C) + its stack; single-step re-arm. Log lines "hud toggle asker:".
+
+### 2026-12-04 16:47 -- HUD toggle asker FOUND -> HUD manager singleton
+- Asker watch (16:41): IsActive(0x17C) has ONE caller, returning to GRB.exe+25BB36B = FUN GRB.exe+25BB250 (the HUD
+  manager's update, registered by its init GRB.exe+25A18E0 into the update list GRB.exe+5B5DC18 via thunk GRB.exe+2502E50;
+  the list is run by GRB.exe+24A0D0: {obj, ?, fn} 24-byte entries, u16 count +0xA). 50k guard hits in 3 s, no crash.
+- HUD MANAGER = singleton [GRB.exe+5B5D628], ctor GRB.exe+2510810 (called by GRB.exe+2510640), vtable GRB.exe+4876A80.
+  +0x10 groups (u16 count +0x1A); +0x28/+0x30 group handle (current/wanted; resolve [[h+0x18]], tag [+0xC] < 0);
+  +0x44 layout mode; +0x50 default layout (2); +0x58 / +0x5B flags; +0x78 HUD context (0xB / 0x2C ...); +0x88 HUD
+  option store (0xCD props; vt get/set GRB.exe+20F7350(store, id, &val); 0x8A = HUD on, toggled by 0x17C);
+  +0xC0 168 x 0x40 entries (per-element option rows) up to +0x2AC0; +0x2AC0..+0x2AD8 toggle fade timer;
+  +0x2B50 colour source (vt+0x40(hash 0xDF715532) -> vt+0xE8 fills HUD colours into GRB.exe+5B5D8A0..D8EC);
+  +0x2B58 action id member (0x17C, registered with [GRB.exe+5B615A8]+0x158 vt+0x18).
+- Show/hide all: GRB.exe+25F71C0 -> GRB.exe+2B88F40(group, on): group +0x30 component handles (u16 +0x3A), component
+  +0x1C visible, +0x1D dirty, vt+0x108 SetVisible, vt+0x110 update.
+- Layout mode: GRB.exe+252A200 picks 4 (aspect <= [GRB.exe+4882B10]) or 2 -> GRB.exe+25DF460 -> GRB.exe+2B86C00(group,
+  mode) -> per entry in group +0x3C (u16 count +0x46): GRB.exe+B15200 = entry +0x20 = mode, +0x8C |= 0x02. Same entry
+  class as the Phoenix manager list -> the HUD's UI entries are reachable here.
+- 16:47 build: HudScaleFrame takes these entries too (#1000..), logs "hud manager:" with each entry's in-list status.
+
+### 2026-12-04 16:59 -- HUD size/offset: HUD manager entries only + pending re-layout
+- 16:56 log: ~25 of the HUD manager's 33 entries are ALSO in the Phoenix list (rect 0,0 3840x2160). At a HUD show the game writes its rect and lays out in the same frame, so our rect came too late; the re-layout fired only on the write frame (= the show frame). Only #64 took our rect (core 864,918 2112x1188 = size 0.55, offset Y 20%).
+- Now: only entries in the HUD manager's groups are changed (menus keep the game's layout); a written rect stays pending until a re-layout (0x10|0x02, ~0x20) runs on a displayed, state-7 entry.
+
+### 2026-12-04 17:13 -- HUD entries: rect +0x7C rewritten EVERY FRAME by the game
+- 17:10 HUD trace: of the HUD manager's entries, ~2880 of 2880 entry-frames per 2 s had our +0x7C rect replaced by the
+  game's (0,0 6336x3564 / 3840x2160). Writing +0x7C cannot work for the HUD (menus keep theirs). For HUD entries,
+  +0x8C 0xC0 is mostly clear even while visible (not a "displayed" bit there).
+- 17:13 build: WRITER WATCH -- once, 3 s guard page on a shown HUD entry; logs each instruction writing +0x7C..+0x8C with
+  its stack ("hud writer watch:"). That writer is the HUD's per-frame layout input.
+
+### 2026-12-04 19:34 -- HUD = the Phoenix manager's SAFE ZONE; hand targets rebased onto the same frame's head
+- Writer watch 19:02: on a shown HUD entry only 3 writes in 3 s, by GRB.exe+B169FF (rbx = entry) in GRB.exe+B16880
+  (called from GRB.exe+B10770 = the manager update, while [GRB.exe+59E7F20] != 0). GRB.exe+B16880, per frame, per entry
+  of [mgr+0x5C] (u16 count +0x66): target rect = [mgr+0xDC..+0xE8] (x, y, w, h), or for entries with +0x25 set (the HUD)
+  the SAFE-ZONE rect w' = w*[mgr+0xB0], h' = h*[mgr+0xB4], x' = (w - w')*0.5 + x, y' likewise (0.5 = [GRB.exe+45382D4]),
+  unless GRB.exe+82460(GRB.exe+76BFC0()) is true (then the full rect). Rect differs -> written + 0x8C |= 0x02. Also:
+  resolution change (+0xA8 vs [GRB.exe+610DC0()+0x98]) -> 0x02 on all; +0x94 2 -> 3 (start), +0x90 language/text layer.
+- 19:30 build: HUD size = [mgr+0xB0]/[mgr+0xB4] scaled (game values kept); per-entry rect writes removed. No offset
+  term exists there (x, y shared with menus).
+- 19:34 build HAND REBASE: stereo sends hands also as offsets from the raw head point it used
+  (SetHandHeadOffsets); PlayerHeadPoint -> RebaseHandTargets(out, player) rebuilds s.target from that frame's head
+  point + player + frame rotation. Removes the one-frame movement error (speed x frame) and a frame of head bob between
+  the eyes and the hands. Log "hand rebase: ... moved up to X cm".

@@ -397,6 +397,10 @@ void PushStamp(const vr::FrameStamp& s)
 //    job writes the pose);
 //  - a frame without the skeleton keeps the last head offset for up to 0.5 s, so the view never drops to the
 //    third-person camera for a frame.
+// HAND REBASE (game.cpp): the raw head point (the player's position + the head's offset, before the eye offsets) of
+// the last HeadAnchor -- the hands are sent as offsets from it.
+double g_headRawWorld[3] = {};
+
 bool HeadAnchor(const Vec3& viewForward, double out[3])
 {
     static bool loggedMissing = false;
@@ -467,6 +471,8 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
     out[0] = player[0] + rel[0] + f.x * (settings::kEyeForwardCm * 0.01f);
     out[1] = player[1] + rel[1] + f.y * (settings::kEyeForwardCm * 0.01f);
     out[2] = player[2] + rel[2] + (settings::kEyeUpCm * 0.01f);
+    for (int k = 0; k < 3; ++k)
+        g_headRawWorld[k] = player[k] + rel[k];
     return true;
 }
 
@@ -815,6 +821,15 @@ void UpdateEyesLocked()
                 rot[side][3] = r.w;
             }
             SetHandTargets(valid, pos, rot);
+            // HAND REBASE: the same hands as offsets from the raw head point this frame placed them from.
+            {
+                double rel[2][3] = {};
+                const double* raw = settings::kFirstPerson ? g_headRawWorld : headPoint;
+                for (int side = 0; side < 2; ++side)
+                    for (int k = 0; k < 3; ++k)
+                        rel[side][k] = pos[side][k] - raw[k];
+                SetHandHeadOffsets(valid, rel);
+            }
         }
     }
     float stampHead[3][4];
@@ -1217,7 +1232,7 @@ void FrameUpdate()
 {
     std::lock_guard<std::mutex> lock(g_stateMutex);
     SyncOutputSize();
-    HudScaleFrame(g_setup); // HUD SIZE (game.cpp): the UI centred and shrunk while in stereo
+    HudScaleFrame(g_setup); // HUD SIZE / OFFSET (game.cpp): every UI entry resized / moved (stereo or not)
     // Effects the menu can't switch off, every frame (the game may re-apply its own value; game.h GAME EFFECTS).
     // GI HOLD (2026-11-25, live): GI off cured the bright/dark flicker, but "off" only stops GI updating -- after a menu
     // (which resets it) the held state was dark until GI ran once (on, then off, by hand). So GI keeps the game's value

@@ -1,6 +1,7 @@
 #include "rendersize.h"
 
 #include "game.h"
+#include "hudeye.h"
 #include "log.h"
 #include "settings.h"
 
@@ -61,6 +62,7 @@ void STDMETHODCALLTYPE ImmediateDetour(ID3D11DeviceContext* c, UINT count, ID3D1
                                        ID3D11DepthStencilView* depth)
 {
     Note(count, views);
+    hudeye::OnSetTargets(c, 0, count, views);
     g_immediateOriginal(c, count, views, depth);
 }
 
@@ -68,6 +70,7 @@ void STDMETHODCALLTYPE DeferredDetour(ID3D11DeviceContext* c, UINT count, ID3D11
                                       ID3D11DepthStencilView* depth)
 {
     Note(count, views);
+    hudeye::OnSetTargets(c, 1, count, views);
     g_deferredOriginal(c, count, views, depth);
 }
 

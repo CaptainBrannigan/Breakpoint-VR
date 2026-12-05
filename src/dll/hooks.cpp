@@ -7,6 +7,7 @@
 
 #include "readback.h"
 #include "rendersize.h"
+#include "hudeye.h"
 #include "suntiles.h"
 
 #include "log.h"
@@ -47,6 +48,7 @@ XInputGetStateFn g_getState[kXInputDlls] = {};
 XInputGetStateFn g_getStateEx[kXInputDlls] = {};
 XInputGetCapabilitiesFn g_getCaps[kXInputDlls] = {};
 std::atomic<long long> g_stateCalls[kXInputDlls][2] = {}; // [dll][0 = GetState, 1 = GetStateEx], user 0 only
+std::atomic<unsigned short> g_lastButtons{0};
 
 SHORT ToThumb(float v)
 {
@@ -116,6 +118,7 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
         ++extra;
     }
     state->dwPacketNumber += extra;
+    g_lastButtons.store(pad.wButtons, std::memory_order_relaxed);
     return result;
 }
 
@@ -316,7 +319,16 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapChain, UINT sync, UI
     stereo::NoteBackBuffer(d.BufferDesc.Width, d.BufferDesc.Height);
     rendersize::OnPresent(d.BufferDesc.Width, d.BufferDesc.Height);
     if (!(flags & DXGI_PRESENT_TEST))
+    {
+        // HUD PER EYE: the back buffer (compared by pointer only; the reference is dropped at once) and this frame's shift.
+        ID3D11Texture2D* back = nullptr;
+        if (SUCCEEDED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back)
+        {
+            hudeye::OnPresent(back, d.BufferDesc.Width, d.BufferDesc.Height);
+            back->Release();
+        }
         OnPresent(swapChain);
+    }
     return g_present(swapChain, sync, flags);
 }
 
@@ -517,6 +529,7 @@ bool InstallPresent()
     if (ctx && dev)
         readback::Install(ctx); // Map's code is d3d11's, shared with the game's device (the AER pop-in fix)
         rendersize::Install(dev, ctx); // OMSetRenderTargets: the scene's real render size, logged when it changes
+        hudeye::Install(dev, ctx);     // HUD PER EYE: viewport / scissor / draw calls (the HUD moved per eye in stereo)
         suntiles::Install(dev, ctx);   // Unmap / UpdateSubresource: the sun tile classification constants (mode 2 fix)
     if (ctx)
         ctx->Release();
@@ -561,5 +574,7 @@ void InstallAll()
     InstallPresent();
     vr::Start();
 }
+
+unsigned short LastPadButtons() { return g_lastButtons.load(std::memory_order_relaxed); }
 
 } // namespace bpvr::hooks

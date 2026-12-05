@@ -1,4 +1,6 @@
 #include "game.h"
+#include "hooks.h"
+#include "hudeye.h"
 
 #include "log.h"
 #include "settings.h"
@@ -1989,6 +1991,19 @@ struct IkShared
     bool haveRootFacing = false;
     long long rootHeadBack = 0;          // ROOT MODE 3: edit points where the neck part was put back (log)
     float rootHeadBackMax = 0.0f;        // and the largest move it took, cm (log)
+    long long rootPosTurned = 0;         // ROOT POSITION TURNED WITH IT: edit points (log)
+    float rootPosTurnMax = 0.0f;         // and the largest turn, deg (log)
+    struct RootShift
+    {
+        int bone = -1;
+        bool have = false;
+        float base[3] = {}, written[3] = {};
+    };
+    std::vector<RootShift> rootShift;    // ROOT MODE 3 HORIZONTAL MOTION ON THE LEGS: the root's other children
+    uintptr_t rootShiftOwner = 0;
+    int rootShiftCount = 0;
+    long long rootShifted = 0;           // edit points (log)
+    float rootShiftMax = 0.0f;           // the largest x / y moved off the torso, cm (log)
     struct RootComp
     {
         int bone = -1;
@@ -1997,6 +2012,13 @@ struct IkShared
     };
     std::vector<RootComp> rootComp;      // ROOT MODE 3: per top bone of the neck part, its base and our write
     float rootDq[4] = {0, 0, 0, 1}, rootDp[3] = {}; // ROOT MODE 3: D = held * root^-1 (for the camera, ExactHeadPoint)
+    float rootDpAnim[3] = {};            // the same from the animated root (its x / y kept): for reads whose root is the graph's
+    // BODY VS CAMERA TIMING (test, 2026-12-04): the player position at our last pose edit, and the stats against the
+    // head-point read (IkFrame).
+    double editPlayer[3] = {}, cbPrevPlayer[3] = {};
+    bool haveEditPlayer = false, haveCbPrev = false;
+    long long timingMoving = 0, timingStill = 0;
+    double timingSpeed = 0.0, timingAlong = 0.0, timingAcross = 0.0, timingAlongMax = 0.0, timingStillGap = 0.0;
     unsigned long long rootDTick = 0;
     float animRoot[8] = {}, rootLastOut[8] = {};    // the animation's root this frame; the root as our edits last left it
     bool haveAnimRoot = false, haveRootLastOut = false;
@@ -8375,6 +8397,7 @@ void AdsBoneTrace(IkShared& s, int stageIdx)
 }
 } // namespace
 
+void ChestWatch(const IkShared& s, int n, const std::vector<float>& locals, int where); // CHEST WATCH (below)
 void ApplyPoseEdits(int point)
 {
     std::lock_guard<std::mutex> lock(g_ikMutex);
@@ -8469,6 +8492,7 @@ void ApplyPoseEdits(int point)
             // logged (at the capture point, before our write).
             const int rootMode = settings::FirstPersonFeatures() ? std::clamp(settings::kRootMode, 0, 3) : 0;
             float heldRoot[8] = {};
+            float rootXY[3] = {}; // ROOT MODE 3: the x / y moved off the root onto the legs (model)
             {
                 float* rq = raw.data();
                 // The animation's root: at the capture point (the frame's first edit point) as the graph left it; where it
@@ -8500,6 +8524,26 @@ void ApplyPoseEdits(int point)
                     const float d = std::fabs(x * bq[0] + y * bq[1] + z * bq[2] + w * bq[3]);
                     s.rootTurnMax = std::fmax(s.rootTurnMax, 2.0f * std::acos(std::fmin(1.0f, d)) * 57.29578f);
                 }
+                // ROOT POSITION TURNED WITH IT (2026-12-04, user: "that spine is still somehow getting the roots forward
+                // direction for movement"). The animated root's x / y (mode 3) is in the capsule's frame, which turns to the
+                // movement and keeps the last facing after a stop; only its rotation was replaced by the camera's, so the
+                // pelvis offset (live 20:09: up to 14 cm, the neck part held back up to 19.9 cm) pointed along the last
+                // movement and the chest leaned that way under the held neck. Now the x / y is turned by the same yaw the
+                // rotation was (the animation's root yaw -> the camera facing's), as if the animation had faced the camera.
+                if (faceCam && rootMode == 3)
+                {
+                    const float animYaw = std::atan2(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
+                    const float faceYawNow = std::atan2(2.0f * (faceQ[3] * faceQ[2] + faceQ[0] * faceQ[1]),
+                                                        1.0f - 2.0f * (faceQ[1] * faceQ[1] + faceQ[2] * faceQ[2]));
+                    const float dy = faceYawNow - animYaw;
+                    const float c = std::cos(dy), sn = std::sin(dy);
+                    const float px = rq[0], py = rq[1];
+                    rq[0] = c * px - sn * py;
+                    rq[1] = sn * px + c * py;
+                    WriteBytes(h.bones, rq, 2 * sizeof(float));
+                    ++s.rootPosTurned;
+                    s.rootPosTurnMax = std::fmax(s.rootPosTurnMax, std::fabs(std::remainder(dy, 6.2831853f)) * 57.29578f);
+                }
                 // ROOT FACES THE CAMERA: the root's rotation now, so a held hold / mode 3 start from it (mode 3's D then
                 // has no turn, only the position).
                 if (faceCam)
@@ -8507,6 +8551,57 @@ void ApplyPoseEdits(int point)
                     memcpy(rq + 4, faceQ, sizeof(faceQ));
                     WriteBytes(h.bones + 0x10, faceQ, sizeof(faceQ));
                     ++g_rootFaced;
+                }
+                // ROOT MODE 3: THE ROOT'S HORIZONTAL MOTION ON THE LEGS ONLY (2026-12-04, user: with every part off and
+                // mode 3, "the spine translating ... an upper spine bone actually moving rather than leaning"). The whole
+                // upper body (bone 73 Spine, the root's child on the chest chain) rode the animated root's x / y (the
+                // stride's pelvis offset, live 20:09 up to 14 cm) while the neck part was put back where the held root
+                // (no x / y) would carry it: the chest, shoulders and arms slid under a held neck (neck part put back up to
+                // 17.7 cm, live 20:26) and dragged the hands. Now the root keeps its height and rotation but no x / y; the
+                // x / y goes onto the root's other children (the leg rig under Hips 1, the bones under the root), so the
+                // torso and neck stay over the capsule, the legs keep the stride, and D (the neck put-back) is height only.
+                if (rootMode == 3 && s.hips > 0 && s.hips < h.count)
+                {
+                    const float off[3] = {rq[0], rq[1], 0.0f};
+                    rootXY[0] = off[0];
+                    rootXY[1] = off[1];
+                    rq[0] = rq[1] = 0.0f;
+                    WriteBytes(h.bones, rq, 2 * sizeof(float));
+                    s.rootShiftMax = std::fmax(s.rootShiftMax, std::sqrt(off[0] * off[0] + off[1] * off[1]) * 100.0f);
+                    if (!dry)
+                    {
+                        if (s.rootShiftOwner != s.owner || s.rootShiftCount != h.count)
+                        {
+                            s.rootShift.clear();
+                            s.rootShiftOwner = s.owner;
+                            s.rootShiftCount = h.count;
+                            for (int b = 1; b < h.count; ++b)
+                                if (s.parents[b] == 0 && b != s.hips)
+                                {
+                                    IkShared::RootShift c;
+                                    c.bone = b;
+                                    s.rootShift.push_back(c);
+                                }
+                        }
+                        float rInv[4], lo[3];
+                        QConj(rq + 4, rInv);
+                        QuatRotate(rInv, off, lo);
+                        for (IkShared::RootShift& c : s.rootShift)
+                        {
+                            float* cur = &raw[8 * static_cast<size_t>(c.bone)];
+                            float base[3];
+                            if (c.have && memcmp(cur, c.written, sizeof(base)) == 0)
+                                memcpy(base, c.base, sizeof(base)); // still our write: from the remembered local
+                            else
+                                memcpy(base, cur, sizeof(base));
+                            memcpy(c.base, base, sizeof(base));
+                            const float out[3] = {base[0] + lo[0], base[1] + lo[1], base[2] + lo[2]};
+                            WriteLocalPos(h.bones, raw, c.bone, out);
+                            memcpy(c.written, cur, sizeof(c.written));
+                            c.have = true;
+                        }
+                        ++s.rootShifted;
+                    }
                 }
                 // The smoothed height (time-based), stepped once per frame at the capture point.
                 if (capture)
@@ -8630,6 +8725,13 @@ void ApplyPoseEdits(int point)
                 // on a gyro stabilizer", first person "all the root bone motion, regardless of smoothing").
                 memcpy(s.rootDq, dq, sizeof(dq));
                 memcpy(s.rootDp, dp, sizeof(dp));
+                {
+                    // For a read whose root is still the graph's (x / y on it): D from that root, so it is taken off too.
+                    float t[3];
+                    QuatRotate(dq, rootXY, t);
+                    for (int k = 0; k < 3; ++k)
+                        s.rootDpAnim[k] = dp[k] - t[k];
+                }
                 s.rootDTick = GetTickCount64();
                 ++s.rootHeadBack;
             }
@@ -9074,10 +9176,115 @@ void ApplyPoseEdits(int point)
     }
     if (edited && point == kLastEditPoint)
         ++s.edits;
+    if (point == kLastEditPoint)
+    {
+        ChestWatch(s, h.count, raw, 0); // CHEST WATCH (test, 2026-12-04)
+        s.haveEditPlayer = s.entity && ReadBytes(s.entity + 0x20, s.editPlayer, sizeof(s.editPlayer)); // BODY VS CAMERA TIMING
+    }
     // AFTER US (frame callback): the local pose as this point left it.
     s.lastRaw = raw;
     s.lastRawPoint = point;
     s.lastRawTick = GetTickCount64();
+}
+
+// BODY VS CAMERA TIMING (test, 2026-12-04 22:40, user: whatever moves the chest "pulls our hand back, it has to be
+// skeletal"). The chest watch found the drawn pose = our locals (0.0 cm) and the gun check the drawn transform = ours
+// at the callback, so the remaining suspect is time: the body is posed (and its hand targets turned into the model) at
+// our last pose edit, the eyes and the hand targets are built from the head-point read. If the player's position
+// moves in between, the body trails (or leads) the camera by that much along the movement -- chest and hands together.
+// Per 5 s: frames moving (over 0.5 cm a frame) and standing, the average speed, and the position change between the
+// last edit and this read, along / across the movement (cm; + = the read is ahead of the edit).
+void BodyCameraTiming(IkShared& s, const double player[3])
+{
+    static unsigned long long nextLog = 0;
+    static int logs = 0;
+    if (s.haveCbPrev)
+    {
+        const double v[2] = {player[0] - s.cbPrevPlayer[0], player[1] - s.cbPrevPlayer[1]};
+        const double sp = std::sqrt(v[0] * v[0] + v[1] * v[1]);
+        if (s.haveEditPlayer)
+        {
+            const double g[2] = {player[0] - s.editPlayer[0], player[1] - s.editPlayer[1]};
+            if (sp > 0.005)
+            {
+                const double along = (g[0] * v[0] + g[1] * v[1]) / sp, across = (g[1] * v[0] - g[0] * v[1]) / sp;
+                ++s.timingMoving;
+                s.timingSpeed += sp;
+                s.timingAlong += along;
+                s.timingAcross += std::fabs(across);
+                s.timingAlongMax = std::fmax(s.timingAlongMax, std::fabs(along));
+            }
+            else
+            {
+                ++s.timingStill;
+                s.timingStillGap += std::sqrt(g[0] * g[0] + g[1] * g[1]);
+            }
+        }
+    }
+    memcpy(s.cbPrevPlayer, player, sizeof(s.cbPrevPlayer));
+    s.haveCbPrev = true;
+    s.haveEditPlayer = false;
+    const unsigned long long now = GetTickCount64();
+    if (now < nextLog)
+        return;
+    nextLog = now + 5000;
+    if (s.timingMoving + s.timingStill > 0 && logs < 60)
+    {
+        ++logs;
+        const double m = s.timingMoving ? static_cast<double>(s.timingMoving) : 1.0;
+        BPVR_LOG("body vs camera timing (5 s): %lld frames moving (avg %.1f cm a frame), %lld standing; the player's position "
+                 "between our last pose edit and the head-point read: moving avg %+.1f cm along the movement (largest %.1f), %.1f "
+                 "across; standing avg %.2f cm",
+                 s.timingMoving, s.timingSpeed / m * 100.0, s.timingStill, s.timingAlong / m * 100.0, s.timingAlongMax * 100.0,
+                 s.timingAcross / m * 100.0, s.timingStill ? s.timingStillGap / s.timingStill * 100.0 : 0.0);
+    }
+    s.timingMoving = s.timingStill = 0;
+    s.timingSpeed = s.timingAlong = s.timingAcross = s.timingAlongMax = s.timingStillGap = 0.0;
+}
+
+// CHEST WATCH (2026-12-04 21:50, user: with every part's animation off and the root's x / y on the legs, "the upper
+// portion moves around to the direction of the original forward direction ... somehow the chest still leaks through").
+// Our locals can't carry it (every chest-chain local is the reference pose's), so the question is whether the game's
+// MODEL-space pose [owner+0x200] -- what the body is drawn from -- holds the chest where our locals put it. Per bone:
+// the model pose's position minus our locals walked (cm), in the capsule's frame (x right, y forward, z up; the capsule
+// faces the movement), and the chest's rotation difference. Taken right after our last write (point 6) and at the frame
+// callback (end of the frame's stages). Once a second each, while Animation off is on; 150 lines at most each.
+void ChestWatch(const IkShared& s, int n, const std::vector<float>& locals, int where)
+{
+    if (!settings::kAnimationOff || where < 0 || where > 1)
+        return;
+    static unsigned long long next[2] = {};
+    static int logs[2] = {};
+    const unsigned long long now = GetTickCount64();
+    if (now < next[where] || logs[where] >= 150 || static_cast<int>(locals.size()) != n * 8 || static_cast<int>(s.parents.size()) != n)
+        return;
+    uintptr_t mp = 0;
+    PoseHeader mh;
+    if (!Read(s.owner + 0x200, &mp) || !mp || !ReadExactPose(mp, &mh) || mh.count != n || mh.Global())
+        return;
+    next[where] = now + 1000;
+    ++logs[where];
+    std::vector<float> mine, theirs(static_cast<size_t>(n) * 8);
+    WalkParents(s.parents, locals, &mine);
+    if (!ReadBytes(mh.bones, theirs.data(), theirs.size() * sizeof(float)))
+        return;
+    const int bones[] = {0, s.hips, s.spine, s.chest, s.shoulder[0], s.shoulder[1], s.neck, s.head, s.hand[0], s.hand[1]};
+    char line[1400];
+    size_t u = 0;
+    line[0] = 0;
+    for (int b : bones)
+    {
+        if (b < 0 || b >= n || u + 90 > sizeof(line))
+            continue;
+        const float* x = &theirs[8 * static_cast<size_t>(b)];
+        const float* y = &mine[8 * static_cast<size_t>(b)];
+        const float dot = std::fabs(x[4] * y[4] + x[5] * y[5] + x[6] * y[6] + x[7] * y[7]);
+        u += snprintf(line + u, sizeof(line) - u, " | %d %s %+.1f %+.1f %+.1f cm, %.1f deg", b, BoneName(b), (x[0] - y[0]) * 100.0f, (x[1] - y[1]) * 100.0f,
+                      (x[2] - y[2]) * 100.0f, 2.0f * std::acos(std::fmin(1.0f, dot)) * 57.29578f);
+    }
+    BPVR_LOG("chest watch (%s): capsule %s%.0f deg from the camera; model pose [owner+0x200] minus our locals walked (x right / y fwd / z up "
+             "in the capsule's frame):%s",
+             where == 0 ? "after our last write" : "frame callback", s.capsuleYawRelValid ? "" : "(no camera) ", s.capsuleYawRel, line);
 }
 
 // AFTER US (2026-11-29, user: in ADS / the raise "the hands get pulled in and the torso rotates" with Animation off --
@@ -9171,6 +9378,91 @@ void AfterUsCheck(IkShared& s, uintptr_t entity, int n, const std::vector<float>
              "[owner+0x200] is off our locals in %d bones (cm): %s | facing %.1f deg (%+.1f since the start)",
              active ? "raise / ADS" : "baseline", hd ? ", game ADS on" : "", s.lastRawPoint, now - s.lastRawTick, localN, a, modelN,
              modelN >= 0 ? m : "not read", yaw, active ? yaw - yawBefore : 0.0f);
+}
+
+// SPINE WATCH (2026-12-04 19:50, user: "Whatever bone is in the middle of the spine from the stomach up still follows the
+// old forward animation ... even when root is frozen and all mesh portions have animation turned off. It also stops and
+// sits in the last 'facing' direction of that movement"). With Animation off every local but the root's is the reference
+// pose's, so at this callback (the pose as the game left it, after its last stage) each bone's local against the
+// reference [owner+0x1F0] says who moved it: the chain from the head down to the root, then the biggest anywhere off
+// the arms / fingers. Per bone: its own move (cm, in its parent's frame) and turn (deg), and its model position's offset
+// from its parent (x right, y fwd, z up, character frame). With the capsule's yaw against the camera (the "facing").
+// Once a second, 120 lines at most.
+void SpineWatch(const IkShared& s, int n, const std::vector<float>& raw, const std::vector<float>& model)
+{
+    if (!settings::kAnimationOff)
+        return;
+    static unsigned long long next = 0;
+    static int logs = 0;
+    const unsigned long long now = GetTickCount64();
+    if (now < next || logs >= 120 || static_cast<int>(raw.size()) != n * 8 || static_cast<int>(s.parents.size()) != n || s.head < 0 || s.head >= n)
+        return;
+    next = now + 1000;
+    static std::vector<float> ref;
+    static uintptr_t refOwner = 0;
+    if (refOwner != s.owner || static_cast<int>(ref.size()) != n * 8)
+    {
+        uintptr_t rp = 0;
+        PoseHeader rh;
+        ref.assign(static_cast<size_t>(n) * 8, 0.0f);
+        if (!Read(s.owner + 0x1F0, &rp) || !rp || !ReadExactPose(rp, &rh) || rh.count != n || !ReadBytes(rh.bones, ref.data(), ref.size() * sizeof(float)))
+            return;
+        refOwner = s.owner;
+    }
+    ++logs;
+    auto diff = [&](int b, float* dp, float* da) {
+        const float* x = &raw[8 * static_cast<size_t>(b)];
+        const float* y = &ref[8 * static_cast<size_t>(b)];
+        *dp = std::sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2])) * 100.0f;
+        const float dot = std::fabs(x[4] * y[4] + x[5] * y[5] + x[6] * y[6] + x[7] * y[7]);
+        *da = 2.0f * std::acos(std::fmin(1.0f, dot)) * 57.29578f;
+    };
+    char chain[1400];
+    size_t u = 0;
+    chain[0] = 0;
+    int guard = 0;
+    for (int b = s.head; b >= 0 && b < n && guard < 40 && u + 120 < sizeof(chain); ++guard)
+    {
+        float dp = 0, da = 0;
+        diff(b, &dp, &da);
+        const int p = s.parents[b];
+        float off[3] = {};
+        if (p < n)
+            for (int k = 0; k < 3; ++k)
+                off[k] = (model[8 * static_cast<size_t>(b) + k] - model[8 * static_cast<size_t>(p) + k]) * 100.0f;
+        u += snprintf(chain + u, sizeof(chain) - u, " | %d %s: %.1f cm %.1f deg, at %+.0f %+.0f %+.0f", b, BoneName(b), dp, da, off[0], off[1], off[2]);
+        if (p >= n)
+            break;
+        b = p;
+    }
+    // Anywhere else (not the arms 5 / 6, fingers 8 / 9): the biggest locals off the reference.
+    struct D
+    {
+        int b;
+        float v;
+    };
+    std::vector<D> other;
+    const bool parts = static_cast<int>(s.part.size()) == n;
+    for (int b = 1; b < n; ++b)
+    {
+        if (parts && (s.part[b] == 5 || s.part[b] == 6 || s.part[b] == 8 || s.part[b] == 9))
+            continue;
+        float dp = 0, da = 0;
+        diff(b, &dp, &da);
+        const float v = std::fmax(dp, da);
+        if (v > 0.5f)
+            other.push_back({b, v});
+    }
+    std::sort(other.begin(), other.end(), [](const D& x, const D& y) { return x.v > y.v; });
+    char oth[600];
+    size_t w = 0;
+    oth[0] = 0;
+    for (size_t i = 0; i < other.size() && i < 8 && w + 60 < sizeof(oth); ++i)
+        w += snprintf(oth + w, sizeof(oth) - w, "%s%d %s (part %d) %.1f", i ? ", " : "", other[i].b, BoneName(other[i].b), parts ? s.part[other[i].b] : -1,
+                      other[i].v);
+    BPVR_LOG("spine watch: capsule %s%.0f deg from the camera; head -> root (own move / turn vs the reference, model offset from the parent cm):%s",
+             s.capsuleYawRelValid ? "" : "(no camera) ", s.capsuleYawRel, chain);
+    BPVR_LOG("spine watch:   off the reference elsewhere (not arms / fingers; max of cm / deg), %zu bones: %s", other.size(), other.empty() ? "none" : oth);
 }
 
 // ADS WATCH (2026-12-03, user: "The arm bones bring the rifle to center on the camera. The animation isn't important, we
@@ -10977,6 +11269,8 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         {
             WalkParents(e.parents, raw, &model);
             AfterUsCheck(s, entity, n, raw, frame);
+            ChestWatch(s, n, s.lastRaw, 1); // CHEST WATCH (test, 2026-12-04; replaces SPINE WATCH, which read the next frame's locals)
+            BodyCameraTiming(s, player);
             ShotMotionCapture(s, entity, n, model, frame);
             AdsWatchFrame(s, entity, n, model, frame, player, gunNowBone >= 0 ? s.gunNode : 0, gunNowBone); // ADS WATCH
             auto dist = [&](int b, const float* p) {
@@ -11078,10 +11372,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                                                               "animated, the neck part put back"};
                 const int rm = settings::FirstPersonFeatures() ? std::clamp(settings::kRootMode, 0, 3) : 0;
                 BPVR_LOG("root: the animation's root position %.1f..%.1f / %.1f..%.1f / %.1f..%.1f cm (x / y / z), turned up to %.1f deg off the "
-                         "facing (%.0f deg); mode %d %s (held at %lld edit points; neck part put back at %lld, up to %.1f cm; smoothed height %.1f cm; the camera: moved by D at %lld reads, the read's neck part moved at %lld)",
+                         "facing (%.0f deg); mode %d %s (held at %lld edit points; neck part put back at %lld, up to %.1f cm; smoothed height %.1f cm; the camera: moved by D at %lld reads, the read's neck part moved at %lld; position turned to the camera facing at %lld, up to %.0f deg; x / y moved off the torso onto the legs at %lld, up to %.1f cm)",
                          s.rootMin[0] * 100.0f, s.rootMax[0] * 100.0f, s.rootMin[1] * 100.0f, s.rootMax[1] * 100.0f, s.rootMin[2] * 100.0f,
                          s.rootMax[2] * 100.0f, s.rootTurnMax, s.rootFacing * 57.29578f, rm, kRootModeNames[rm], s.rootOff, s.rootHeadBack,
-                         s.rootHeadBackMax, s.rootZ * 100.0f, g_rootCamD.exchange(0), g_rootCamRaw.exchange(0));
+                         s.rootHeadBackMax, s.rootZ * 100.0f, g_rootCamD.exchange(0), g_rootCamRaw.exchange(0), s.rootPosTurned, s.rootPosTurnMax, s.rootShifted, s.rootShiftMax);
             }
             for (int k = 0; k < 3; ++k)
             {
@@ -11091,6 +11385,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             s.rootTurnMax = 0.0f;
             s.rootOff = s.rootHeadBack = 0;
             s.rootHeadBackMax = 0.0f;
+            s.rootPosTurned = 0;
+            s.rootPosTurnMax = 0.0f;
+            s.rootShifted = 0;
+            s.rootShiftMax = 0.0f;
             s.animOffApplied = s.animOffFailed = s.rootHeld = s.headStuck = 0;
             s.headOffMax = 0.0f;
             if (s.armsOn)
@@ -11372,7 +11670,10 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
                 {
                     rootD = true;
                     memcpy(rdq, g_ik.rootDq, sizeof(rdq));
-                    memcpy(rdp, g_ik.rootDp, sizeof(rdp));
+                    // The read's root still the graph's (not our last write: its x / y not yet moved onto the legs):
+                    // D from the animated root, so its x / y is taken off the neck part here too.
+                    const bool ourRoot = g_ik.haveRootLastOut && raw.size() >= 8 && memcmp(raw.data(), g_ik.rootLastOut, 3 * sizeof(float)) == 0;
+                    memcpy(rdp, ourRoot ? g_ik.rootDp : g_ik.rootDpAnim, sizeof(rdp));
                     for (const auto& c : g_ik.rootComp)
                         if (c.have)
                             rootTops.push_back({c.bone, {c.written[4], c.written[5], c.written[6], c.written[7]}});
@@ -11517,6 +11818,70 @@ bool HeadAnimationRotation(float q[4], float model[4])
     return true;
 }
 
+// HAND REBASE (2026-12-04, user: "why are our hand attachments being affected by any animation? When I move around I see
+// them (and the weapon) bouncing around with each step, and moving backwards pulls the left hands back quite a ways").
+// The eyes and the hand targets both hang off the animated head point, but not the same frame's: stereo built the
+// hands' world positions from the head point it read, and IkFrame (inside the NEXT head-point read) turned those
+// positions into the character's frame with that later read's player position -- so each frame's movement (its speed
+// times a frame) and the head's bob since then showed up as the hands moving against the view. Now stereo also gives
+// each hand as an offset from the raw head point it used, and right after PlayerHeadPoint has the head point of the
+// pose being read (the one the eyes take), the targets are rebuilt from it with the same player position and rotation.
+double g_handRel[2][3] = {};
+bool g_handRelValid[2] = {};
+unsigned long long g_handRelTick = 0;
+
+void SetHandHeadOffsets(const bool valid[2], const double rel[2][3])
+{
+    for (int side = 0; side < 2; ++side)
+    {
+        g_handRelValid[side] = valid[side];
+        memcpy(g_handRel[side], rel[side], sizeof(g_handRel[side]));
+    }
+    g_handRelTick = GetTickCount64();
+}
+
+void RebaseHandTargets(const double head[3], const double player[3])
+{
+    const unsigned long long now = GetTickCount64();
+    if (!g_handRelTick || now - g_handRelTick > 250)
+        return;
+    static float maxShift[2] = {};
+    static unsigned long long nextLog = 0;
+    static int logs = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_ikMutex);
+        IkShared& s = g_ik;
+        float inv[4];
+        QConj(s.frameRot, inv);
+        for (int side = 0; side < 2; ++side)
+        {
+            IkHand& t = s.target[side];
+            if (!t.valid || !g_handRelValid[side])
+                continue;
+            float rel[3], pos[3];
+            for (int k = 0; k < 3; ++k)
+                rel[k] = static_cast<float>(head[k] + g_handRel[side][k] - player[k]);
+            QuatRotate(inv, rel, pos);
+            const float d = std::sqrt((pos[0] - t.pos[0]) * (pos[0] - t.pos[0]) + (pos[1] - t.pos[1]) * (pos[1] - t.pos[1]) +
+                                      (pos[2] - t.pos[2]) * (pos[2] - t.pos[2]));
+            maxShift[side] = std::fmax(maxShift[side], d);
+            memcpy(t.pos, pos, sizeof(pos));
+            memcpy(g_viewHand[side], pos, sizeof(pos));
+        }
+    }
+    if (now >= nextLog)
+    {
+        if (nextLog && logs < 200 && (maxShift[0] > 0.005f || maxShift[1] > 0.005f))
+        {
+            ++logs;
+            BPVR_LOG("hand rebase: the hand targets moved up to %.1f cm (left) / %.1f cm (right) onto this frame's head point (last 5 s)",
+                     maxShift[0] * 100.0f, maxShift[1] * 100.0f);
+        }
+        maxShift[0] = maxShift[1] = 0.0f;
+        nextLog = now + 5000;
+    }
+}
+
 void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot[2][4])
 {
     for (int side = 0; side < 2; ++side)
@@ -11553,33 +11918,589 @@ bool ManualReloadPad(bool* pressReload)
 // movie a ViewportInfoEvent (vtable GRB.exe+4B3BBF0); then sets 0x20. So while in stereo every movie's rect is shrunk
 // about its centre by kHudScale and marked changed (0x02 set, 0x20 cleared); the game's own rect is put back when
 // the setting is 1 or stereo stops. A rect the game writes again is taken as its new own one.
+// 2026-12-03 (user: the HUD size "never worked"; static, analysis/ui_layout2.txt, ui_player.txt, ui_player2.txt): the
+// layout only runs while the player's state ([[obj+0x48]+8] +0x3C8, low byte) is 4 / 7 / 8. It hands the fitted rect
+// to the player's core [player+8]: position GRB.exe+3E0E1C0 -> core +0x328 / +0x32C (ints, dirty bit 0x02 of +0x3CC),
+// size GRB.exe+3E0E250 -> core +0x318 / +0x31C (dirty bit 0x04); the core's own native size is +0x320 / +0x324. The
+// core's update GRB.exe+3E2A790 turns those into the stage's translation (GRB.exe+3E13400) and scale = size / native
+// (GRB.exe+3E13500). So the rect path is real; what's unknown is whether the HUD movies honour it. HUD ELEMENTS (the
+// pick, the list) answer that live: the note shows the core's applied position / size next to our rect. Our marks are
+// re-applied for a few frames (the job's own read-modify-write of +0x8C can drop one).
+namespace
+{
+// A printable ASCII or UTF-16 string (>= 4 characters) at p.
+bool ReadUiString(uintptr_t p, char* out, size_t n)
+{
+    if (p < 0x10000 || p > 0x7FFFFFFFFFFFull || n < 8)
+        return false;
+    unsigned char b[96] = {};
+    size_t got = sizeof(b);
+    if (!ReadBytes(p, b, got))
+    {
+        got = 24;
+        if (!ReadBytes(p, b, got))
+            return false;
+    }
+    auto ok = [](unsigned char c) { return c >= 0x20 && c < 0x7F; };
+    size_t k = 0;
+    while (k < got && ok(b[k]))
+        ++k;
+    if (k >= 4 && (k == got || b[k] == 0))
+    {
+        const size_t m = std::min(k, n - 1);
+        memcpy(out, b, m);
+        out[m] = 0;
+        return true;
+    }
+    k = 0;
+    while (2 * k + 1 < got && ok(b[2 * k]) && b[2 * k + 1] == 0)
+        ++k;
+    if (k >= 4 && (2 * k + 1 >= got || (b[2 * k] == 0 && b[2 * k + 1] == 0)))
+    {
+        const size_t m = std::min(k, n - 1);
+        for (size_t i = 0; i < m; ++i)
+            out[i] = static_cast<char>(b[2 * i]);
+        out[m] = 0;
+        return true;
+    }
+    return false;
+}
+
+bool LooksLikeName(const char* s)
+{
+    bool letter = false;
+    for (const char* c = s; *c; ++c)
+        if ((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z'))
+            letter = true;
+    return letter && strlen(s) >= 4;
+}
+
+// The strings in a movie's objects: pointers in the movie object (and one level below), in its player and the player's
+// core. found(where, text) for each; returns the best guess for a name (a path / file-like one first).
+template <typename F> std::string FindUiStrings(uintptr_t obj, uintptr_t player, uintptr_t core, F found)
+{
+    std::string best, any;
+    auto consider = [&](const char* where, const char* s) {
+        found(where, s);
+        if (!LooksLikeName(s))
+            return;
+        if (any.empty())
+            any = s;
+        if (best.empty() && (strchr(s, '.') || strchr(s, '/') || strchr(s, '\\') || strchr(s, ':')))
+            best = s;
+    };
+    struct Area
+    {
+        const char* name;
+        uintptr_t base;
+        size_t size;
+        bool deeper;
+    } areas[] = {{"movie", obj, 0x100, true}, {"player", player, 0x80, true}, {"core", core, 0x3D0, false}};
+    char s[100], where[48];
+    for (const Area& a : areas)
+    {
+        if (!a.base)
+            continue;
+        for (size_t off = 0; off < a.size; off += 8)
+        {
+            uintptr_t q = 0;
+            if (!Read(a.base + off, &q))
+                break;
+            if (ReadUiString(q, s, sizeof(s)))
+            {
+                snprintf(where, sizeof(where), "%s +0x%zX", a.name, off);
+                consider(where, s);
+                continue;
+            }
+            if (!a.deeper)
+                continue;
+            for (size_t off2 = 0; off2 < 0x20; off2 += 8)
+            {
+                uintptr_t q2 = 0;
+                if (q < 0x10000 || !Read(q + off2, &q2))
+                    break;
+                if (ReadUiString(q2, s, sizeof(s)))
+                {
+                    snprintf(where, sizeof(where), "%s +0x%zX -> +0x%zX", a.name, off, off2);
+                    consider(where, s);
+                }
+            }
+        }
+    }
+    return best.empty() ? any : best;
+}
+
+// ASKER WATCH (2026-12-04, user: "Keep tracing 0x17C"). Action 0x17C (HUD toggle) is asked every gameplay frame, but no
+// code passes it as a constant, so its asker reads the id from data. IsActive (GRB.exe+124CA10) first touches the
+// manager at GRB.exe+124CA45 (MOV EAX,[RAX] = the "asked" bitmap dword), with EBX = the id and the caller's return
+// address at [RSP+0x78] (SUB RSP,0x68 + 2 pushes). For a few seconds the manager page holding 0x17C's bitmap dword is a
+// guard page (data only, no code touched): each hit is checked for that RIP and EBX == 0x17C (caller recorded), then the
+// thread single-steps one instruction and the page is guarded again.
+namespace asker {
+constexpr int kMaxCallers = 8;
+constexpr int kStack = 64;
+constexpr int kMaxRips = 24;
+struct Caller
+{
+    uintptr_t ret;
+    uintptr_t regs[8]; // rbp rsi rdi r12 r13 r14 r15 rcx
+    uintptr_t stack[kStack]; // from the caller's RSP
+    DWORD thread;
+};
+std::atomic<bool> g_active{false};
+std::atomic<uintptr_t> g_page{0};
+DWORD g_protect = 0;
+std::atomic<uintptr_t> g_ipAddr{0}; // GRB.exe+124CA45
+std::atomic<unsigned> g_target{0x17C};
+std::atomic<long> g_hits{0}, g_targetHits{0};
+std::atomic<int> g_nCallers{0};
+Caller g_callers[kMaxCallers];
+std::atomic<uintptr_t> g_rips[kMaxRips];
+std::atomic<long> g_ripCount[kMaxRips];
+thread_local bool t_rearm = false;
+bool g_installed = false;
+// WRITER WATCH (2026-12-04 17:12): writes into [g_wLo, g_wHi) on the guarded page (a HUD entry's rect +0x7C..+0x8C,
+// rewritten by the game every frame): each distinct writing instruction, with its stack.
+constexpr int kMaxWriters = 8;
+struct Writer
+{
+    uintptr_t rip;
+    long count;
+    uintptr_t rsp;
+    uintptr_t stack[kStack];
+    uintptr_t regs[8]; // rcx rdx r8 r9 rbx rsi rdi rbp
+};
+std::atomic<uintptr_t> g_wLo{0}, g_wHi{0};
+std::atomic<int> g_nWriters{0};
+Writer g_writers[kMaxWriters];
+
+LONG CALLBACK Veh(EXCEPTION_POINTERS* info)
+{
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    CONTEXT* c = info->ContextRecord;
+    if (code == STATUS_SINGLE_STEP && t_rearm)
+    {
+        t_rearm = false;
+        c->EFlags &= ~0x100u;
+        if (g_active.load())
+        {
+            DWORD old = 0;
+            VirtualProtect(reinterpret_cast<void*>(g_page.load()), 0x1000, g_protect | PAGE_GUARD, &old);
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code != STATUS_GUARD_PAGE_VIOLATION || info->ExceptionRecord->NumberParameters < 2)
+        return EXCEPTION_CONTINUE_SEARCH;
+    const uintptr_t page = g_page.load();
+    const uintptr_t at = static_cast<uintptr_t>(info->ExceptionRecord->ExceptionInformation[1]);
+    if (!page || (at & ~0xFFFull) != page)
+        return EXCEPTION_CONTINUE_SEARCH;
+    g_hits.fetch_add(1);
+    const uintptr_t rip = static_cast<uintptr_t>(c->Rip);
+    for (int i = 0; i < kMaxRips; ++i)
+    {
+        uintptr_t cur = g_rips[i].load();
+        if (cur == rip || (cur == 0 && g_rips[i].compare_exchange_strong(cur, rip)) || cur == rip)
+        {
+            g_ripCount[i].fetch_add(1);
+            break;
+        }
+    }
+    if (at >= g_wLo.load() && at < g_wHi.load() && info->ExceptionRecord->ExceptionInformation[0] == 1)
+    {
+        const int n = g_nWriters.load();
+        int found = -1;
+        for (int i = 0; i < n; ++i)
+            if (g_writers[i].rip == rip)
+                found = i;
+        if (found >= 0)
+            ++g_writers[found].count;
+        else if (n < kMaxWriters)
+        {
+            Writer& w = g_writers[n];
+            w.rip = rip;
+            w.count = 1;
+            w.rsp = c->Rsp;
+            memset(w.stack, 0, sizeof(w.stack));
+            ReadBytes(c->Rsp, w.stack, sizeof(w.stack));
+            const uintptr_t r[8] = {c->Rcx, c->Rdx, c->R8, c->R9, c->Rbx, c->Rsi, c->Rdi, c->Rbp};
+            memcpy(w.regs, r, sizeof(r));
+            g_nWriters.store(n + 1);
+        }
+    }
+    if (rip == g_ipAddr.load() && static_cast<uint32_t>(c->Rbx) == g_target.load())
+    {
+        g_targetHits.fetch_add(1);
+        uintptr_t ret = 0;
+        ReadBytes(c->Rsp + 0x78, &ret, sizeof(ret));
+        const int n = g_nCallers.load();
+        bool known = false;
+        for (int i = 0; i < n; ++i)
+            known |= g_callers[i].ret == ret;
+        if (!known && n < kMaxCallers)
+        {
+            Caller& k = g_callers[n];
+            k.ret = ret;
+            const uintptr_t r[8] = {c->Rbp, c->Rsi, c->Rdi, c->R12, c->R13, c->R14, c->R15, c->Rcx};
+            memcpy(k.regs, r, sizeof(r));
+            memset(k.stack, 0, sizeof(k.stack));
+            ReadBytes(c->Rsp + 0x80, k.stack, sizeof(k.stack));
+            k.thread = GetCurrentThreadId();
+            g_nCallers.store(n + 1);
+        }
+    }
+    // The guard is gone after this hit: step one instruction, then guard again.
+    t_rearm = true;
+    c->EFlags |= 0x100u;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+bool Start(uintptr_t watchAddr, uintptr_t ip)
+{
+    if (!g_installed)
+    {
+        AddVectoredExceptionHandler(1, Veh);
+        g_installed = true;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    const uintptr_t page = watchAddr & ~0xFFFull;
+    if (!VirtualQuery(reinterpret_cast<void*>(page), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)))
+        return false;
+    g_protect = mbi.Protect;
+    g_ipAddr.store(ip);
+    g_page.store(page);
+    g_active.store(true);
+    DWORD old = 0;
+    return VirtualProtect(reinterpret_cast<void*>(page), 0x1000, g_protect | PAGE_GUARD, &old) != 0;
+}
+
+void Stop()
+{
+    g_active.store(false);
+    DWORD old = 0;
+    VirtualProtect(reinterpret_cast<void*>(g_page.load()), 0x1000, g_protect, &old);
+    // g_page stays set: a hit already raised on another thread is still recognised (and stepped) after this.
+}
+} // namespace asker
+} // namespace
+
 void HudScaleFrame(bool stereo)
 {
+    (void)stereo; // 2026-12-04: applied in and out of stereo -- the HUD is shown (laid out) right as a menu closes, before stereo is back
     struct Movie
     {
-        uintptr_t obj = 0;
+        uintptr_t obj = 0, core = 0;
         float game[4] = {}, ours[4] = {};
         bool applied = false, seen = false;
+        // LIVE: the core's play time (+0x390, advanced by its update GRB.exe+3E2A790) changed within the last second.
+        long long lastT = 0;
+        unsigned long long changedAt = 0;
+        // UI WATCH: the last flags (+0x8C without 0x02 / 0x04 / 0x20, +0x9C), state and live seen.
+        uint32_t sig = 0;
+        bool sigKnown = false, wasLive = false;
+        // SHOW LOG: +0x8C 0x10 is set only while the entry is shown (the HUD toggle, a menu closing) or re-laid out by us;
+        // that is when the layout job (B165A0) runs for it, so the rect it had and the core's result ~150 ms later are logged.
+        uint8_t last8c = 0;
+        bool last8cKnown = false;
+        unsigned long long showCheckAt = 0;
+        // RE-LAYOUT: when we last asked the game to lay this entry out again.
+        unsigned long long relayoutAt = 0;
+        bool relayoutOurs = false;
+        // PENDING (2026-12-04): a rect we wrote that the game has not laid out yet. Written at a show (0x10 set), the layout
+        // already ran with the game's own rect, so it is laid out again once the show is over (16:56 log: only #64 took).
+        bool pendingLayout = false;
+        // HUD FLAG: the game's own +0x25 before we set it (-1 = not ours).
+        int orig25 = -1;
     };
     static std::vector<Movie> movies;
-    static int logs = 0;
+    static int watchLogs = 0, showLogs = 0;
+    static unsigned short lastCount = 0;
+    const unsigned long long now = GetTickCount64();
     uintptr_t mgr = 0, list = 0;
     unsigned short count = 0;
     if (!Read(Base() + 0x5A52388, &mgr) || !mgr || !Read(mgr + 0x5C, &list) || !list || !Read(mgr + 0x66, &count) || count > 512)
     {
         snprintf(settings::gHudNote, sizeof(settings::gHudNote), "no UI manager");
+        hudeye::SetHudInGame(false);
         return;
     }
-    const float s = stereo ? std::fmin(1.0f, std::fmax(0.3f, settings::kHudScale)) : 1.0f;
+    // Every UI entry the same: its rect shrunk about its centre by the HUD size, then moved by the offsets (% of its own size).
+    const float s = std::fmin(1.0f, std::fmax(0.3f, settings::kHudScale));
+    const float ox = std::fmin(50.0f, std::fmax(-50.0f, settings::kHudOffsetX)) * 0.01f;
+    const float oy = std::fmin(50.0f, std::fmax(-50.0f, settings::kHudOffsetY)) * 0.01f;
+    const bool change = s < 0.999f || ox != 0.0f || oy != 0.0f;
+    // HUD SHOWN (below): the HUD manager's own show / hide rule, logged on every change.
+    bool hudShown = false;
+    {
+        uintptr_t hm = 0;
+        uint32_t ctx = 0;
+        uint8_t b58 = 0;
+        if (Read(Base() + 0x5B5D628, &hm) && hm && Read(hm + 0x78, &ctx) && Read(hm + 0x58, &b58))
+        {
+            const bool hide = (ctx == 0x2C || ctx == 0xB || b58 == 0) && (ctx > 0xC || ((0x1301u >> (ctx & 0x1F)) & 1u) == 0);
+            hudShown = !hide;
+            static uint32_t lastCtx = 0xFFFFFFFF;
+            static uint8_t lastB58 = 0xFF;
+            static int ctxLogs = 0;
+            if ((ctx != lastCtx || b58 != lastB58) && ctxLogs < 200)
+            {
+                ++ctxLogs;
+                BPVR_LOG("hud context: [hud+0x78] %u (0x%X), [hud+0x58] %u -> HUD %s", ctx, ctx, b58, hudShown ? "shown" : "hidden");
+            }
+            lastCtx = ctx;
+            lastB58 = b58;
+        }
+    }
+    // IN-GAME HUD ONLY (2026-12-04 20:20, user: the 19:59 build scaled every HUD element, "but it still affects some menu
+    // pages (but not all)"). The HUD manager's own rule says "shown" behind every menu (live 20:09: the back menu = context
+    // 9, the title / main menu 9 and 8, gameplay 0x2A -- all "shown"), so menus whose entries sit in the HUD manager's
+    // groups were scaled too. Now also: no menu page up and no back menu (the same test that takes stereo off).
+    {
+        const int page = MenuPageId();
+        const bool back = BackMenuOpen();
+        const int why = !hudShown ? 1 : back ? 2 : page != 0 ? 3 : 0;
+        static int lastWhy = -1, whyLogs = 0;
+        if (why != lastWhy && whyLogs < 200)
+        {
+            ++whyLogs;
+            BPVR_LOG("hud scale: %s (page 0x%X)", why == 0 ? "on, in-game HUD" : why == 1 ? "off, the HUD manager hides the HUD" : why == 2 ? "off, back menu open" : "off, a menu page is up",
+                     page);
+            lastWhy = why;
+        }
+        hudShown = why == 0;
+        hudeye::SetHudInGame(hudShown); // HUD PER EYE: only the in-game HUD is moved per eye
+    }
+    // SAFE ZONE (2026-12-04 19:20; writer watch 19:02 -> GRB.exe+B16880, the manager's per-frame update): every frame each
+    // entry's rect (+0x7C) is set to the manager rect [mgr+0xDC..+0xE8] (x, y, w, h) -- or, for entries with +0x25 set (the
+    // HUD), the safe-zone rect: w' = w * [mgr+0xB0], h' = h * [mgr+0xB4], centred ((w - w') * 0.5 + x); a changed rect
+    // gets +0x8C 0x02 (laid out again). So the HUD size scales [mgr+0xB0] / [mgr+0xB4] (the game's own values kept), and
+    // only the HUD changes, centred. No offset term exists there (x, y are shared with the menus).
+    {
+        static float gameSafe[2] = {}, ourSafe[2] = {};
+        static bool haveSafe = false;
+        static int safeLogs = 0;
+        float cur[2] = {};
+        if (ReadBytes(mgr + 0xB0, cur, sizeof(cur)) && std::isfinite(cur[0]) && std::isfinite(cur[1]) && cur[0] > 0.05f && cur[1] > 0.05f &&
+            cur[0] <= 2.0f && cur[1] <= 2.0f)
+        {
+            if (!haveSafe || cur[0] != ourSafe[0] || cur[1] != ourSafe[1])
+            {
+                gameSafe[0] = cur[0];
+                gameSafe[1] = cur[1];
+                haveSafe = true;
+                if (safeLogs < 40)
+                {
+                    ++safeLogs;
+                    float scr[4] = {};
+                    ReadBytes(mgr + 0xDC, scr, sizeof(scr));
+                    BPVR_LOG("hud safe zone: the game's %.3f x %.3f (manager %p, screen rect %.0f, %.0f, %.0f x %.0f); HUD size %.2f", cur[0], cur[1],
+                             reinterpret_cast<void*>(mgr), scr[0], scr[1], scr[2], scr[3], s);
+                }
+            }
+            // HUD SHOWN only (2026-12-04 19:55, user: the safe zone moved only the compass in the HUD, and the menu
+            // content under its tabs): applied only while the HUD manager shows the HUD -- its own rule (GRB.exe+25F71C0):
+            // hidden when (context [hud+0x78] is 0x2C or 0xB, or byte [hud+0x58] is 0) and the context is not 0, 8, 9 or
+            // 12. The HUD manager's own entries get +0x25 set below (HUD FLAG) so they all take the safe-zone rect.
+            // BASE 1.0 (2026-12-04 22:10, user: the menus stuck at 0.5 and the HUD size did nothing): the game now loads 0.5
+            // as its own value (an earlier write of ours kept in its options), so the learned value is only logged and the
+            // full screen (1.0) is the base: menus 1.0, the HUD the HUD size.
+            const float k = hudShown ? s : 1.0f;
+            const float want[2] = {k, k};
+            if (cur[0] != want[0] || cur[1] != want[1])
+                WriteBytes(mgr + 0xB0, want, sizeof(want));
+            ourSafe[0] = want[0];
+            ourSafe[1] = want[1];
+        }
+    }
+    const bool writeList = settings::ConsumeUiListButton();
+    FILE* f = nullptr;
+    if (writeList)
+    {
+        const std::string path = ModuleFolder() + "bpvr_ui.txt";
+        if (fopen_s(&f, path.c_str(), "w") != 0)
+            f = nullptr;
+        if (f)
+            fprintf(f, "UI entries (Phoenix manager %p, %u handles). index: entry object, player, core | LIVE (the core's play time +0x390 "
+                       "moved in the last second) | state, scale mode, flags +0x8C +0x9C +0x78 | the game's rect, the rect now (x, y, w, h) "
+                       "| the core's applied position, size, native size\n"
+                       "+0x8C: 0x02 rect changed (pending), 0x10 being laid out (show), 0x20 laid out, 0xC0 displayed (cleared = hidden "
+                       "by the HUD toggle); state 4 / 7 / 8 = running\n\n",
+                    reinterpret_cast<void*>(mgr), count);
+    }
     for (Movie& m : movies)
         m.seen = false;
-    int active = 0, scaled = 0;
+    int active = 0, changed = 0, live = 0, relayouts = 0;
+    static struct
+    {
+        long seen, changed, wrote, rewritten, relayouts, hidden, showing, notRunning;
+        int rewriteLogs, logs;
+        unsigned long long next;
+    } hudTr = {};
+    if (now >= hudTr.next)
+    {
+        if (hudTr.next && hudTr.seen && hudTr.changed && hudTr.logs < 200)
+        {
+            ++hudTr.logs;
+            BPVR_LOG("hud trace (2 s, HUD-manager entries, frames x entries): seen %ld, changed %ld, wrote %ld, game rewrote ours %ld, re-laid out %ld | "
+                     "no re-layout because hidden (+0x8C 0xC0 clear) %ld, showing (0x10) %ld, state not 7 %ld",
+                     hudTr.seen, hudTr.changed, hudTr.wrote, hudTr.rewritten, hudTr.relayouts, hudTr.hidden, hudTr.showing, hudTr.notRunning);
+        }
+        const int rl = hudTr.rewriteLogs, lg = hudTr.logs;
+        hudTr = {};
+        hudTr.rewriteLogs = rl;
+        hudTr.logs = lg;
+        hudTr.next = now + 2000;
+    }
+    // WRITER WATCH run (2026-12-04 17:12, the trace: the game rewrites every HUD entry's rect every frame): once, 3 s of
+    // guard page on the first HUD entry whose rect was seen rewritten; every instruction writing its +0x7C..+0x8C.
+    static uintptr_t hudRewriteObj = 0;
+    {
+        static int wState = 2; // off: answered 19:02 (writer GRB.exe+B169FF in GRB.exe+B16880)
+        static unsigned long long wEnd = 0;
+        if (wState == 0 && hudRewriteObj)
+        {
+            asker::g_wLo.store(hudRewriteObj + 0x7C);
+            asker::g_wHi.store(hudRewriteObj + 0x8C);
+            const bool ok = asker::Start(hudRewriteObj + 0x7C, 0);
+            BPVR_LOG("hud writer watch: HUD entry %p, guard on page %p for 3 s: %s", reinterpret_cast<void*>(hudRewriteObj),
+                     reinterpret_cast<void*>((hudRewriteObj + 0x7C) & ~0xFFFull), ok ? "on" : "FAILED");
+            wState = ok ? 1 : 2;
+            wEnd = now + 3000;
+        }
+        else if (wState == 1 && now >= wEnd)
+        {
+            asker::Stop();
+            wState = 2;
+            const uintptr_t imgLo = Base(), imgHi = Base() + 0x8000000;
+            auto off = [&](uintptr_t p) { return static_cast<unsigned long long>(p >= imgLo && p < imgHi ? p - imgLo : p); };
+            BPVR_LOG("hud writer watch: done, %ld guard hits, %d writing instructions", asker::g_hits.load(), asker::g_nWriters.load());
+            for (int k = 0; k < asker::g_nWriters.load(); ++k)
+            {
+                const asker::Writer& w = asker::g_writers[k];
+                char chain[900] = "";
+                size_t v = 0;
+                for (int j = 0; j < asker::kStack && v + 40 < sizeof(chain); ++j)
+                    if (w.stack[j] >= imgLo && w.stack[j] < imgHi)
+                        v += snprintf(chain + v, sizeof(chain) - v, " [+0x%X] GRB.exe+%llX", j * 8, off(w.stack[j]));
+                BPVR_LOG("hud writer watch: writer %d at GRB.exe+%llX x%ld; rcx %llX rdx %llX r8 %llX r9 %llX rbx %llX rsi %llX rdi %llX rbp %llX", k,
+                         off(w.rip), w.count, static_cast<unsigned long long>(w.regs[0]), static_cast<unsigned long long>(w.regs[1]),
+                         static_cast<unsigned long long>(w.regs[2]), static_cast<unsigned long long>(w.regs[3]), static_cast<unsigned long long>(w.regs[4]),
+                         static_cast<unsigned long long>(w.regs[5]), static_cast<unsigned long long>(w.regs[6]), static_cast<unsigned long long>(w.regs[7]));
+                BPVR_LOG("hud writer watch:   writer %d stack GRB.exe pointers (from RSP):%s", k, v ? chain : " none");
+            }
+        }
+    }
+    // The entries: the Phoenix manager's list (#0..), then the HUD's own (#1000..), which that list does not hold.
+    // HUD MANAGER (2026-12-04, asker watch: IsActive(0x17C) is called only by GRB.exe+25BB250 = the HUD manager's
+    // update): the HUD manager is the singleton [GRB.exe+5B5D628] (ctor GRB.exe+2510810, vtable GRB.exe+4876A80; +0x2B58
+    // the toggle action 0x17C, +0x88 the HUD option store, property 0x8A = HUD on). Its UI: a group by handle at +0x28
+    // ([[h+0x18]], tag [+0xC] < 0) and groups at +0x10 (u16 count +0x1A); a group's UI entries at +0x3C (u16 count +0x46),
+    // the same entry class as the Phoenix list (GRB.exe+B15200 sets +0x20 = layout mode 2 / 4 by aspect, +0x8C |= 0x02).
+    struct Ent
+    {
+        uintptr_t obj;
+        unsigned idx;
+        bool hud; // in the HUD manager's groups: the only entries the HUD settings change (the menus are left as the game lays them out)
+    };
+    std::vector<Ent> ents;
     for (unsigned i = 0; i < count; ++i)
     {
-        uintptr_t h = 0, obj = 0, player = 0;
+        uintptr_t h = 0, obj = 0;
         int tag = 0;
-        if (!Read(list + 8 * static_cast<uintptr_t>(i), &h) || !h || !Read(h + 0xC, &tag) || tag >= 0 || !Read(h, &obj) || !obj ||
-            !Read(obj + 0x48, &player) || !player)
+        if (Read(list + 8 * static_cast<uintptr_t>(i), &h) && h && Read(h + 0xC, &tag) && tag < 0 && Read(h, &obj) && obj)
+            ents.push_back({obj, i, false});
+    }
+    {
+        static std::vector<uintptr_t> lastHud;
+        std::vector<uintptr_t> hudEnts, groups;
+        uintptr_t hudMgr = 0;
+        if (Read(Base() + 0x5B5D628, &hudMgr) && hudMgr)
+        {
+            uintptr_t h = 0, p = 0, g = 0;
+            int tag = 0;
+            if (Read(hudMgr + 0x28, &h) && h && Read(h + 0x18, &p) && p && Read(p + 0xC, &tag) && tag < 0 && Read(p, &g) && g)
+                groups.push_back(g);
+            uintptr_t gl = 0;
+            unsigned short ng = 0;
+            if (Read(hudMgr + 0x10, &gl) && gl && Read(hudMgr + 0x1A, &ng) && ng < 64)
+                for (unsigned k = 0; k < ng; ++k)
+                    if (Read(gl + 8 * k, &g) && g && std::find(groups.begin(), groups.end(), g) == groups.end())
+                        groups.push_back(g);
+            for (uintptr_t grp : groups)
+            {
+                uintptr_t el = 0;
+                unsigned short ne = 0;
+                if (!Read(grp + 0x3C, &el) || !el || !Read(grp + 0x46, &ne) || ne > 256)
+                    continue;
+                for (unsigned k = 0; k < ne; ++k)
+                {
+                    uintptr_t e = 0;
+                    if (Read(el + 8 * k, &e) && e && std::find(hudEnts.begin(), hudEnts.end(), e) == hudEnts.end())
+                        hudEnts.push_back(e);
+                }
+            }
+        }
+        if (hudEnts != lastHud)
+        {
+            lastHud = hudEnts;
+            uintptr_t vt = 0;
+            Read(hudMgr, &vt);
+            BPVR_LOG("hud manager: %p (vtable GRB.exe+%llX), %zu groups, %zu UI entries", reinterpret_cast<void*>(hudMgr),
+                     static_cast<unsigned long long>(vt ? vt - Base() : 0), groups.size(), hudEnts.size());
+            for (uintptr_t grp : groups)
+            {
+                uintptr_t gvt = 0, el = 0;
+                unsigned short ne = 0;
+                Read(grp, &gvt);
+                Read(grp + 0x3C, &el);
+                Read(grp + 0x46, &ne);
+                BPVR_LOG("hud manager:   group %p vtable GRB.exe+%llX, %u entries", reinterpret_cast<void*>(grp),
+                         static_cast<unsigned long long>(gvt ? gvt - Base() : 0), ne);
+            }
+            unsigned n = 0;
+            for (uintptr_t e : hudEnts)
+            {
+                int inList = -1;
+                for (const Ent& x : ents)
+                    if (x.obj == e)
+                        inList = static_cast<int>(x.idx);
+                uintptr_t evt = 0, pl = 0;
+                int mode = 0;
+                uint8_t f8c = 0;
+                float r[4] = {};
+                Read(e, &evt);
+                Read(e + 0x48, &pl);
+                Read(e + 0x20, &mode);
+                Read(e + 0x8C, &f8c);
+                ReadBytes(e + 0x7C, r, sizeof(r));
+                BPVR_LOG("hud manager:   #%u entry %p vtable GRB.exe+%llX player %p, %s, mode %d, +0x8C %02X, rect %.0f, %.0f, %.0f x %.0f", 1000 + n,
+                         reinterpret_cast<void*>(e), static_cast<unsigned long long>(evt ? evt - Base() : 0), reinterpret_cast<void*>(pl),
+                         inList >= 0 ? "ALSO in the Phoenix list" : "not in the Phoenix list", mode, f8c, r[0], r[1], r[2], r[3]);
+                ++n;
+            }
+        }
+        unsigned k = 0;
+        for (uintptr_t e : hudEnts)
+        {
+            bool inList = false;
+            for (Ent& x : ents)
+                if (x.obj == e)
+                {
+                    x.hud = true;
+                    inList = true;
+                }
+            if (!inList)
+                ents.push_back({e, 1000 + k, true});
+            ++k;
+        }
+    }
+    for (const Ent& ent : ents)
+    {
+        const unsigned i = ent.idx;
+        const uintptr_t obj = ent.obj;
+        uintptr_t player = 0;
+        if (!Read(obj + 0x48, &player) || !player)
             continue;
         float r[4];
         if (!ReadBytes(obj + 0x7C, r, sizeof(r)) || !std::isfinite(r[0]) || !std::isfinite(r[1]) || !(r[2] > 1.0f) || !(r[3] > 1.0f) ||
@@ -11597,45 +12518,676 @@ void HudScaleFrame(bool stereo)
             m->obj = obj;
         }
         m->seen = true;
+        uintptr_t core = 0;
+        Read(player + 8, &core);
+        if (core != m->core)
+        {
+            m->core = core;
+            m->lastT = 0;
+            m->changedAt = 0;
+        }
+        long long t = 0;
+        if (core && Read(core + 0x390, &t) && t != m->lastT)
+        {
+            if (m->lastT)
+                m->changedAt = now;
+            m->lastT = t;
+        }
+        const bool isLive = m->changedAt && now - m->changedAt < 1000;
+        if (isLive)
+            ++live;
+        uint8_t w8c = 0, w9c = 0;
+        int wst = 0;
+        Read(obj + 0x8C, &w8c);
+        Read(obj + 0x9C, &w9c);
+        if (core)
+            Read(core + 0x3C8, &wst);
+        const uint8_t read8c = w8c;
+        {
+            // UI WATCH (2026-12-04): every change of an entry's flags / state / live, with the ADS state. 0x04 (+0x8C) flips
+            // every few frames on animating entries: left out.
+            const uint32_t sig = (w8c & ~0x26u) | (static_cast<uint32_t>(w9c) << 8) | (static_cast<uint32_t>(wst & 0xFF) << 16);
+            if (m->sigKnown && (sig != m->sig || isLive != m->wasLive) && watchLogs < 1500)
+            {
+                ++watchLogs;
+                BPVR_LOG("hud watch: #%u (entry %p core %p) %sflags %02X %02X -> %02X %02X, state %u -> %u (ADS: stance %d, LT's ADS %d)", i,
+                            reinterpret_cast<void*>(obj), reinterpret_cast<void*>(core),
+                            isLive != m->wasLive ? (isLive ? "LIVE now, " : "idle now, ") : "", m->sig & 0xFF, (m->sig >> 8) & 0xFF, sig & 0xFF,
+                            (sig >> 8) & 0xFF, (m->sig >> 16) & 0xFF, (sig >> 16) & 0xFF, g_adsWant[0].load(std::memory_order_relaxed),
+                            AdsWanted() ? 1 : 0);
+            }
+            m->sig = sig;
+            m->sigKnown = true;
+            m->wasLive = isLive;
+        }
+        auto coreRect = [core](int c4[4]) {
+            if (!core)
+                return;
+            Read(core + 0x328, &c4[0]);
+            Read(core + 0x32C, &c4[1]);
+            Read(core + 0x318, &c4[2]);
+            Read(core + 0x31C, &c4[3]);
+        };
+        if (m->last8cKnown && !(m->last8c & 0x10) && (w8c & 0x10) && showLogs < 300)
+        {
+            ++showLogs;
+            int c4[4] = {};
+            coreRect(c4);
+            BPVR_LOG("hud show: #%u core %p %s, +0x8C %02X state %u, rect %.0f, %.0f, %.0f x %.0f (size %.2f, offset %.0f%% %.0f%%); core before: "
+                     "at %d, %d size %d x %d",
+                     i, reinterpret_cast<void*>(core), m->relayoutOurs ? "re-laid out by us" : "shown by the game", w8c, wst & 0xFF, r[0], r[1],
+                     r[2], r[3], s, ox * 100.0f, oy * 100.0f, c4[0], c4[1], c4[2], c4[3]);
+            m->showCheckAt = now + 150;
+        }
+        if (m->showCheckAt && now >= m->showCheckAt)
+        {
+            m->showCheckAt = 0;
+            int c4[4] = {};
+            float rn[4] = {};
+            ReadBytes(obj + 0x7C, rn, sizeof(rn));
+            coreRect(c4);
+            BPVR_LOG("hud show: #%u core %p after: +0x8C %02X state %u, rect %.0f, %.0f, %.0f x %.0f; core at %d, %d size %d x %d", i,
+                     reinterpret_cast<void*>(core), w8c, wst & 0xFF, rn[0], rn[1], rn[2], rn[3], c4[0], c4[1], c4[2], c4[3]);
+        }
+        // HUD TRACE (2026-12-04 17:05, user: "No hud effect"): per HUD entry, what happened each frame, counted over 2 s.
+        if (ent.hud)
+        {
+            ++hudTr.seen;
+            if (m->applied && memcmp(r, m->ours, sizeof(r)))
+            {
+                ++hudTr.rewritten;
+                if (!hudRewriteObj && (w8c & 0xC0) == 0xC0 && (wst & 0xFF) == 7)
+                    hudRewriteObj = obj; // a shown, running one
+                if (hudTr.rewriteLogs < 6)
+                {
+                    ++hudTr.rewriteLogs;
+                    BPVR_LOG("hud trace: #%u entry %p: the game rewrote our rect %.0f, %.0f, %.0f x %.0f -> %.0f, %.0f, %.0f x %.0f (+0x8C %02X state %u)", i,
+                             reinterpret_cast<void*>(obj), m->ours[0], m->ours[1], m->ours[2], m->ours[3], r[0], r[1], r[2], r[3], w8c, wst & 0xFF);
+                }
+            }
+            if ((w8c & 0xC0) != 0xC0)
+                ++hudTr.hidden;
+            else if (w8c & 0x10)
+                ++hudTr.showing;
+            else if ((wst & 0xFF) != 7)
+                ++hudTr.notRunning;
+        }
         if (!(m->applied && !memcmp(r, m->ours, sizeof(r))))
         {
-            if (memcmp(r, m->game, sizeof(r)) && logs < 60)
-            {
-                ++logs;
-                int mode = 0;
-                uint8_t f8c = 0, f9c = 0;
-                Read(obj + 0x20, &mode);
-                Read(obj + 0x8C, &f8c);
-                Read(obj + 0x9C, &f9c);
-                BPVR_LOG("hud: UI movie %p (player %p, scale mode %d, flags %02X / %02X): the game's rect %.0f, %.0f, %.0f x %.0f",
-                         reinterpret_cast<void*>(obj), reinterpret_cast<void*>(player), mode, f8c, f9c, r[0], r[1], r[2], r[3]);
-            }
-            memcpy(m->game, r, sizeof(r));
+            memcpy(m->game, r, sizeof(r)); // a rect the game wrote is its new own one
             m->applied = false;
         }
         float want[4];
-        if (s < 0.999f)
+        memcpy(want, m->game, sizeof(want));
+        // Only the HUD manager's entries are changed; a menu entry changed by an older build gets the game's rect back.
+        // 2026-12-04 19:20: no per-entry rects any more. Every frame GRB.exe+B16880 sets each entry rect to the manager rect
+        // (+0xDC) or, for HUD entries (+0x25), the safe-zone rect -- so HUD size is applied there (SAFE ZONE above).
+        const bool chg = false;
+        // HUD FLAG (2026-12-04 19:55): the HUD manager's own entries get +0x25 (take the safe-zone rect) while the HUD
+        // size is set and the HUD is shown; the game's own value is put back otherwise (and kept per entry).
+        {
+            uint8_t f25 = 0;
+            if (Read(obj + 0x25, &f25))
+            {
+                const bool want25 = ent.hud && change && hudShown;
+                if (want25 && f25 != 1)
+                {
+                    if (m->orig25 < 0)
+                        m->orig25 = f25;
+                    Write(obj + 0x25, static_cast<uint8_t>(1));
+                }
+                else if (!want25 && m->orig25 >= 0)
+                {
+                    if (f25 != static_cast<uint8_t>(m->orig25))
+                        Write(obj + 0x25, static_cast<uint8_t>(m->orig25));
+                    m->orig25 = -1;
+                }
+            }
+        }
+        if (chg)
+            ++hudTr.changed;
+        if (chg)
         {
             want[2] = m->game[2] * s;
             want[3] = m->game[3] * s;
-            want[0] = m->game[0] + (m->game[2] - want[2]) * 0.5f;
-            want[1] = m->game[1] + (m->game[3] - want[3]) * 0.5f;
-            ++scaled;
+            want[0] = m->game[0] + (m->game[2] - want[2]) * 0.5f + ox * m->game[2];
+            want[1] = m->game[1] + (m->game[3] - want[3]) * 0.5f + oy * m->game[3];
+            ++changed;
         }
-        else
-            memcpy(want, m->game, sizeof(want));
+        bool wrote = false;
         if (memcmp(r, want, sizeof(r)))
         {
             WriteBytes(obj + 0x7C, want, sizeof(want));
-            uint8_t f = 0;
-            if (Read(obj + 0x8C, &f))
-                Write(obj + 0x8C, static_cast<uint8_t>((f | 0x02u) & ~0x20u));
+            wrote = true;
+            m->pendingLayout = true;
+            if (ent.hud)
+                ++hudTr.wrote;
         }
         memcpy(m->ours, want, sizeof(want));
-        m->applied = s < 0.999f;
+        m->applied = chg;
+        // RE-LAYOUT (2026-12-04, live: the layout only runs while +0x8C 0x10 is set, i.e. while the game shows the entry; an
+        // entry the game re-showed with 0x10 at state 7 was laid out and kept 0x10 only until then): a rect we changed on a
+        // displayed (0xC0), running (state 7) entry is followed by 0x10 + 0x02 set and 0x20 cleared, so the job lays it out
+        // now instead of at its next show. Hidden entries (0xC0 clear) are left for their next show (0x10 is what shows them).
+        // At most every 500 ms per entry, in case the game keeps writing its rect. PENDING: also on later frames, so a rect
+        // written during a show (laid out with the game's own) is laid out again once the show is over.
+        if (m->pendingLayout && (w8c & 0xC0) == 0xC0 && !(w8c & 0x10) && (wst & 0xFF) == 7 && now - m->relayoutAt > 500)
+        {
+            Write(obj + 0x8C, static_cast<uint8_t>((w8c | 0x12u) & ~0x20u));
+            m->relayoutAt = now;
+            m->relayoutOurs = true;
+            m->pendingLayout = false;
+            ++relayouts;
+            if (ent.hud)
+                ++hudTr.relayouts;
+            w8c = static_cast<uint8_t>((w8c | 0x12u) & ~0x20u);
+        }
+        else if (wrote)
+        {
+            uint8_t fl = 0;
+            if (Read(obj + 0x8C, &fl))
+                Write(obj + 0x8C, static_cast<uint8_t>((fl | 0x02u) & ~0x20u)); // picked up at its next show
+        }
+        if (!(w8c & 0x10) && m->relayoutOurs && now - m->relayoutAt > 2000)
+            m->relayoutOurs = false;
+        if (m->last8cKnown && (m->last8c & 0x10) && !(read8c & 0x10))
+            m->relayoutOurs = false;
+        m->last8c = read8c;
+        m->last8cKnown = true;
+        if (f)
+        {
+            int mode = 0, c4[4] = {}, native[2] = {};
+            uint8_t f78 = 0;
+            Read(obj + 0x20, &mode);
+            Read(obj + 0x78, &f78);
+            coreRect(c4);
+            if (core)
+            {
+                Read(core + 0x320, &native[0]);
+                Read(core + 0x324, &native[1]);
+            }
+            fprintf(f, "#%u: entry %p, player %p, core %p | %s | state %d, mode %d, flags %02X %02X %02X | game %.0f, %.0f, %.0f x %.0f, now "
+                       "%.0f, %.0f, %.0f x %.0f | core at %d, %d size %d x %d native %d x %d | play time %lld\n",
+                    i, reinterpret_cast<void*>(obj), reinterpret_cast<void*>(player), reinterpret_cast<void*>(core), isLive ? "LIVE" : "idle",
+                    wst & 0xFF, mode, w8c, w9c, f78, m->game[0], m->game[1], m->game[2], m->game[3], want[0], want[1], want[2], want[3], c4[0],
+                    c4[1], c4[2], c4[3], native[0], native[1], m->lastT);
+            FindUiStrings(obj, 0, core, [f](const char* where, const char* text) { fprintf(f, "    %s: \"%s\"\n", where, text); });
+        }
     }
+    {
+        // FIND UI PLAYERS (2026-12-04, user: the 81-entry list "is not the hud, it's the main menu. The hud was not affected in
+        // any way"). Phoenix is the game's one UI system (its shaders sg_Phoenix_*), so the HUD is most likely Phoenix players
+        // that no manager entry owns. The button scans memory for every object starting with one of the listed cores'
+        // vtables; each that looks like a core (sizes, state) and isn't a listed one is kept. Those get the HUD size / offset
+        // written to the core itself (position +0x328 / +0x32C, size +0x318 / +0x31C, dirty bits 0x02 / 0x04 of +0x3CC, which
+        // the core's update GRB.exe+3E2A790 turns into the stage transform), every frame while it differs. Whether anything
+        // consumes the dirty bits is logged (+0x3CC 0x06 still set 200 ms after the write = nothing updated it).
+        struct Extra
+        {
+            uintptr_t core = 0, vt = 0;
+            int base[4] = {}, ours[4] = {};
+            bool applied = false;
+            long long lastT = 0;
+            unsigned long long changedAt = 0, checkAt = 0;
+        };
+        static std::vector<Extra> extras;
+        static std::vector<uint64_t> coreVts;
+        static unsigned long long scanFileAt = 0;
+        static int dirtyLogs = 0;
+        for (const Movie& m : movies)
+        {
+            uintptr_t vt = 0;
+            if (m.seen && m.core && Read(m.core, &vt) && vt > Base() && vt < Base() + 0x8000000 &&
+                std::find(coreVts.begin(), coreVts.end(), vt) == coreVts.end() && coreVts.size() < 32)
+            {
+                coreVts.push_back(vt);
+                BPVR_LOG("hud: Phoenix core vtable GRB.exe+%llX (%zu known)", static_cast<unsigned long long>(vt - Base()), coreVts.size());
+            }
+        }
+        auto looksLikeCore = [](uintptr_t c) {
+            int v[6] = {};
+            uint32_t st = 0;
+            if (!Read(c + 0x318, &v[0]) || !Read(c + 0x31C, &v[1]) || !Read(c + 0x320, &v[2]) || !Read(c + 0x324, &v[3]) ||
+                !Read(c + 0x328, &v[4]) || !Read(c + 0x32C, &v[5]) || !Read(c + 0x3C8, &st))
+                return false;
+            for (int k = 0; k < 4; ++k)
+                if (v[k] < 0 || v[k] > 20000)
+                    return false;
+            return v[4] > -20000 && v[4] < 20000 && v[5] > -20000 && v[5] < 20000 && (st & 0xFF) < 16;
+        };
+        if (settings::ConsumeUiScanButton())
+        {
+            if (coreVts.empty())
+                snprintf(settings::gUiScanNote, sizeof(settings::gUiScanNote), "no listed core yet (no vtable to look for)");
+            else
+            {
+                const unsigned long long t0 = GetTickCount64();
+                std::vector<uintptr_t> found;
+                ScanQwords(coreVts, [&](uintptr_t p) {
+                    if (found.size() < 2000)
+                        found.push_back(p);
+                });
+                int listed = 0, kept = 0;
+                for (uintptr_t c : found)
+                {
+                    bool inList = false;
+                    for (const Movie& m : movies)
+                        if (m.core == c)
+                            inList = true;
+                    if (inList)
+                    {
+                        ++listed;
+                        continue;
+                    }
+                    if (!looksLikeCore(c))
+                        continue;
+                    bool known = false;
+                    for (const Extra& x : extras)
+                        if (x.core == c)
+                            known = true;
+                    if (known)
+                        continue;
+                    Extra x;
+                    x.core = c;
+                    Read(c, &x.vt);
+                    extras.push_back(x);
+                    ++kept;
+                }
+                BPVR_LOG("hud: UI player scan: %zu objects with a core vtable, %d listed (menu), %d new others, %zu others in all (%llu ms)",
+                         found.size(), listed, kept, extras.size(), GetTickCount64() - t0);
+                snprintf(settings::gUiScanNote, sizeof(settings::gUiScanNote), "%zu others found (+%d), %d menu; list in 2 s", extras.size(), kept,
+                         listed);
+                scanFileAt = GetTickCount64() + 2000; // the list after 2 s, so LIVE is known
+            }
+        }
+        int extraLive = 0, extraChanged = 0;
+        for (Extra& x : extras)
+        {
+            uintptr_t vt = 0;
+            if (!Read(x.core, &vt) || vt != x.vt || !looksLikeCore(x.core))
+            {
+                x.core = 0; // freed / reused
+                continue;
+            }
+            long long t = 0;
+            if (Read(x.core + 0x390, &t) && t != x.lastT)
+            {
+                if (x.lastT)
+                    x.changedAt = now;
+                x.lastT = t;
+            }
+            if (x.changedAt && now - x.changedAt < 1000)
+                ++extraLive;
+            int cur[4] = {};
+            Read(x.core + 0x328, &cur[0]);
+            Read(x.core + 0x32C, &cur[1]);
+            Read(x.core + 0x318, &cur[2]);
+            Read(x.core + 0x31C, &cur[3]);
+            if (!(x.applied && !memcmp(cur, x.ours, sizeof(cur))))
+            {
+                memcpy(x.base, cur, sizeof(cur)); // the game's own (new) values
+                x.applied = false;
+            }
+            int want[4];
+            memcpy(want, x.base, sizeof(want));
+            if (change)
+            {
+                want[2] = static_cast<int>(std::lround(x.base[2] * s));
+                want[3] = static_cast<int>(std::lround(x.base[3] * s));
+                want[0] = x.base[0] + (x.base[2] - want[2]) / 2 + static_cast<int>(std::lround(ox * x.base[2]));
+                want[1] = x.base[1] + (x.base[3] - want[3]) / 2 + static_cast<int>(std::lround(oy * x.base[3]));
+                ++extraChanged;
+            }
+            if (memcmp(cur, want, sizeof(cur)))
+            {
+                Write(x.core + 0x328, want[0]);
+                Write(x.core + 0x32C, want[1]);
+                Write(x.core + 0x318, want[2]);
+                Write(x.core + 0x31C, want[3]);
+                uint8_t d = 0;
+                if (Read(x.core + 0x3CC, &d))
+                    Write(x.core + 0x3CC, static_cast<uint8_t>(d | 0x06u));
+                if (dirtyLogs < 40)
+                    x.checkAt = now + 200;
+            }
+            memcpy(x.ours, want, sizeof(want));
+            x.applied = change;
+            if (x.checkAt && now >= x.checkAt)
+            {
+                x.checkAt = 0;
+                ++dirtyLogs;
+                uint8_t d = 0;
+                Read(x.core + 0x3CC, &d);
+                BPVR_LOG("hud: other UI player core %p: wrote at %d, %d size %d x %d (from %d, %d %d x %d); 200 ms later dirty bits %02X (%s)",
+                         reinterpret_cast<void*>(x.core), want[0], want[1], want[2], want[3], x.base[0], x.base[1], x.base[2], x.base[3], d & 0x06,
+                         (d & 0x06) ? "NOT taken: nothing updated it" : "taken");
+            }
+        }
+        extras.erase(std::remove_if(extras.begin(), extras.end(), [](const Extra& x) { return !x.core; }), extras.end());
+        if (scanFileAt && now >= scanFileAt)
+        {
+            scanFileAt = 0;
+            FILE* sf = nullptr;
+            const std::string path = ModuleFolder() + "bpvr_ui_scan.txt";
+            if (fopen_s(&sf, path.c_str(), "w") == 0 && sf)
+            {
+                fprintf(sf, "Phoenix player cores NOT in the menu list (%zu). core, vtable | LIVE (play time +0x390 moved in the last second) | "
+                            "state +0x3C8, dirty +0x3CC | position, size (as written now), native size | play time\n\n",
+                        extras.size());
+                for (const Extra& x : extras)
+                {
+                    int v[6] = {};
+                    uint32_t st = 0;
+                    uint8_t d = 0;
+                    Read(x.core + 0x328, &v[0]);
+                    Read(x.core + 0x32C, &v[1]);
+                    Read(x.core + 0x318, &v[2]);
+                    Read(x.core + 0x31C, &v[3]);
+                    Read(x.core + 0x320, &v[4]);
+                    Read(x.core + 0x324, &v[5]);
+                    Read(x.core + 0x3C8, &st);
+                    Read(x.core + 0x3CC, &d);
+                    fprintf(sf, "core %p, vt GRB.exe+%llX | %s | state %u, dirty %02X | at %d, %d size %d x %d (game's %d, %d %d x %d) native %d x %d | play "
+                                "time %lld\n",
+                            reinterpret_cast<void*>(x.core), static_cast<unsigned long long>(x.vt - Base()),
+                            x.changedAt && now - x.changedAt < 1000 ? "LIVE" : "idle", st & 0xFF, d, v[0], v[1], v[2], v[3], x.base[0], x.base[1],
+                            x.base[2], x.base[3], v[4], v[5], x.lastT);
+                    FindUiStrings(0, 0, x.core, [sf](const char* where, const char* text) { fprintf(sf, "    %s: \"%s\"\n", where, text); });
+                }
+                fclose(sf);
+                BPVR_LOG("hud: bpvr_ui_scan.txt written (%zu other UI players)", extras.size());
+            }
+        }
+        if (!coreVts.empty() && extras.size())
+            snprintf(settings::gUiScanNote, sizeof(settings::gUiScanNote), "%zu other players, %d live, %d changed", extras.size(), extraLive,
+                     extraChanged);
+    }
+    {
+        // INPUT ACTIONS (2026-12-04, user: "Can we trace where the input from the steam action goes via static?"). Static:
+        // Steam Input (GRB.exe+1D4F60 / update GRB.exe+1E6A70) fills 92 digital actions per controller (toggleHud = 16), but
+        // our pad is XInput; both feed the game's action layer, read by IsActive(mgr [GRB.exe+5A67238], id) GRB.exe+124CA10
+        // (402 call sites; analysis/input_queries_all.txt lists every caller with its ids). Which id the HUD toggle is comes
+        // from the bindings (data). 11:45 build: asking IsActive for every id 60 ms after a button change found nothing in
+        // gameplay (only 0x236 in a menu) -- the per-frame cache is likely gone by then, or gameplay asks another manager.
+        // So now, passively, every frame: the manager's "asked" bitmap (+0x688) and result bitmap (+0x634), 21 dwords each
+        // (672 ids), ORed over the 400 ms after each button change; logged with the ids on with the buttons and not in the
+        // last no-button window, and the ids asked at all (does gameplay use this manager?).
+        static constexpr int kWords = 21;
+        static unsigned short lastButtons = 0;
+        static unsigned long long windowEnd = 0;
+        static unsigned short windowButtons = 0;
+        static uint32_t winOn[kWords] = {}, winAsked[kWords] = {}, baseOn[kWords] = {};
+        static bool haveBase = false;
+        static int actionLogs = 0;
+        const unsigned short buttons = hooks::LastPadButtons();
+        uintptr_t inMgr = 0;
+        Read(Base() + 0x5A67238, &inMgr);
+        auto flush = [&]() {
+            if (!windowEnd)
+                return;
+            windowEnd = 0;
+            auto ids = [](const uint32_t* bits, const uint32_t* minus, char* out, size_t n) {
+                size_t u = 0;
+                int count = 0;
+                out[0] = 0;
+                for (int w = 0; w < kWords; ++w)
+                    for (int k = 0; k < 32; ++k)
+                        if ((bits[w] >> k) & 1u && !(minus && ((minus[w] >> k) & 1u)))
+                        {
+                            ++count;
+                            if (u + 8 < n)
+                                u += snprintf(out + u, n - u, " %X", w * 32 + k);
+                        }
+                return count;
+            };
+            char extra[600], on[900], asked[1400];
+            const int nExtra = ids(winOn, haveBase ? baseOn : nullptr, extra, sizeof(extra));
+            const int nOn = ids(winOn, nullptr, on, sizeof(on));
+            const int nAsked = ids(winAsked, nullptr, asked, sizeof(asked));
+            if (actionLogs < 300)
+            {
+                ++actionLogs;
+                BPVR_LOG("input actions: pad buttons %04X%s (400 ms, manager %p): on and not in the last no-button window (%d):%s | on (%d):%s | "
+                         "asked (%d):%s",
+                         windowButtons, (windowButtons & 0x0002) ? " (D-pad DOWN)" : "", reinterpret_cast<void*>(inMgr), nExtra,
+                         haveBase ? extra : " (no baseline yet)", nOn, on, nAsked, asked);
+            }
+            if (windowButtons == 0)
+            {
+                memcpy(baseOn, winOn, sizeof(baseOn));
+                haveBase = true;
+            }
+        };
+        if (buttons != lastButtons)
+        {
+            flush();
+            lastButtons = buttons;
+            windowButtons = buttons;
+            windowEnd = now + 400;
+            memset(winOn, 0, sizeof(winOn));
+            memset(winAsked, 0, sizeof(winAsked));
+        }
+        if (windowEnd && inMgr)
+        {
+            uint32_t r[kWords], a[kWords];
+            if (ReadBytes(inMgr + 0x634, r, sizeof(r)) && ReadBytes(inMgr + 0x688, a, sizeof(a)))
+                for (int w = 0; w < kWords; ++w)
+                {
+                    winOn[w] |= r[w];
+                    winAsked[w] |= a[w];
+                }
+        }
+        if (windowEnd && now >= windowEnd)
+            flush();
+        // HUD TOGGLE CONTEXT (2026-12-04, user: "Keep tracing 0x17C"). The 12:07 log: D-pad down's release turns on action
+        // 0x17C, asked every frame, but no code passes 0x17C as a constant. The manager's structure (static,
+        // analysis/inmgr_ctx.txt): [mgr+0x718] = layers (12 bytes: qword list of contexts, u16 count at +0xA; u16 layer
+        // count [mgr+0x722]); a context has its id at +8 (GRB.exe+1248030 = "is context <id> pushed"), its bindings at
+        // [+0x18] (u16 count +0x22; 32-byte entries: u32 action id, +4 qword list of binding objects with u16 count at +0xE,
+        // +0x10 the current one) and a blocker at +0x28. Whoever pushed the context holding 0x17C is the HUD toggle's owner:
+        // once it is found (again whenever it changes, 3 times at most) it is dumped, and memory is searched for
+        // pointers to it, with the nearest GRB.exe pointer before each (the owner's vtable).
+        static uintptr_t lastCtx = 0;
+        static int ctxDumps = 0;
+        if (inMgr && ctxDumps < 3)
+        {
+            static unsigned long long nextLook = 0;
+            if (now >= nextLook)
+            {
+                nextLook = now + 1000;
+                uintptr_t layers = 0;
+                unsigned short nLayers = 0;
+                uintptr_t found = 0, foundEntry = 0;
+                int foundLayer = -1;
+                if (Read(inMgr + 0x718, &layers) && layers && Read(inMgr + 0x722, &nLayers) && nLayers < 64)
+                    for (int li = 0; li < nLayers && !found; ++li)
+                    {
+                        uintptr_t list = 0;
+                        unsigned short n = 0;
+                        if (!Read(layers + 0xC * li, &list) || !list || !Read(layers + 0xC * li + 0xA, &n) || n > 256)
+                            continue;
+                        for (int ci = 0; ci < n && !found; ++ci)
+                        {
+                            uintptr_t ctx = 0, binds = 0;
+                            unsigned short nb = 0;
+                            if (!Read(list + 8 * ci, &ctx) || !ctx || !Read(ctx + 0x18, &binds) || !binds || !Read(ctx + 0x22, &nb) || nb > 1024)
+                                continue;
+                            for (int bi = 0; bi < nb; ++bi)
+                            {
+                                uint32_t id = 0;
+                                if (Read(binds + 32 * bi, &id) && id == 0x17C)
+                                {
+                                    found = ctx;
+                                    foundEntry = binds + 32 * bi;
+                                    foundLayer = li;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                if (found && found != lastCtx)
+                {
+                    lastCtx = found;
+                    ++ctxDumps;
+                    const uintptr_t imgLo = Base(), imgHi = Base() + 0x8000000;
+                    auto off = [&](uintptr_t p) { return p >= imgLo && p < imgHi ? static_cast<unsigned long long>(p - imgLo) : 0ull; };
+                    uintptr_t vt = 0, binds = 0;
+                    int ctxId = 0;
+                    unsigned short nb = 0;
+                    Read(found, &vt);
+                    Read(found + 8, &ctxId);
+                    Read(found + 0x18, &binds);
+                    Read(found + 0x22, &nb);
+                    char ids[900] = "";
+                    size_t u = 0;
+                    for (int bi = 0; bi < nb && u + 8 < sizeof(ids); ++bi)
+                    {
+                        uint32_t id = 0;
+                        Read(binds + 32 * bi, &id);
+                        u += snprintf(ids + u, sizeof(ids) - u, " %X", id);
+                    }
+                    BPVR_LOG("hud toggle: action 0x17C is in context %p (layer %d), vtable GRB.exe+%llX, context id %d (0x%X), %u actions:%s", reinterpret_cast<void*>(found),
+                             foundLayer, off(vt), ctxId, ctxId, nb, ids);
+                    for (int k = 0; k < 0x80; k += 0x20)
+                    {
+                        uint64_t q[4] = {};
+                        ReadBytes(found + k, q, sizeof(q));
+                        BPVR_LOG("hud toggle:   context +0x%02X: %016llX %016llX %016llX %016llX", k, q[0], q[1], q[2], q[3]);
+                    }
+                    // In case the context is a member of its owner: the GRB.exe pointers in the 0x400 bytes before it.
+                    {
+                        char before[600] = "";
+                        size_t v = 0;
+                        for (uintptr_t a = found - 8; a + 0x400 > found && v + 40 < sizeof(before); a -= 8)
+                        {
+                            uintptr_t q = 0;
+                            if (Read(a, &q) && q >= imgLo && q < imgHi)
+                                v += snprintf(before + v, sizeof(before) - v, " -0x%llX: GRB.exe+%llX", static_cast<unsigned long long>(found - a), off(q));
+                        }
+                        BPVR_LOG("hud toggle:   GRB.exe pointers before the context:%s", v ? before : " none");
+                    }
+                    // The 0x17C entry's binding objects.
+                    uintptr_t bl = 0, cur = 0;
+                    unsigned short nbo = 0;
+                    ReadBytes(foundEntry + 4, &bl, sizeof(bl));
+                    Read(foundEntry + 0xE, &nbo);
+                    Read(foundEntry + 0x10, &cur);
+                    for (int k = 0; k < nbo && k < 6; ++k)
+                    {
+                        uintptr_t b = 0, bvt = 0;
+                        if (!Read(bl + 8 * k, &b) || !b)
+                            continue;
+                        Read(b, &bvt);
+                        uint64_t q[16] = {};
+                        ReadBytes(b, q, sizeof(q));
+                        BPVR_LOG("hud toggle:   binding %d%s %p vtable GRB.exe+%llX: %llX %llX %llX %llX %llX %llX %llX %llX | %llX %llX %llX %llX %llX %llX %llX %llX", k,
+                                 b == cur ? " (current)" : "", reinterpret_cast<void*>(b), off(bvt), q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8],
+                                 q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
+                    }
+                    // Who points at the context: each hit and the nearest GRB.exe pointer at or before it (within 0x300).
+                    const unsigned long long t0 = GetTickCount64();
+                    std::vector<uintptr_t> hits;
+                    ScanQwords({static_cast<uint64_t>(found)}, [&](uintptr_t p) {
+                        if (hits.size() < 40)
+                            hits.push_back(p);
+                    });
+                    BPVR_LOG("hud toggle: %zu pointers to the context (%llu ms)", hits.size(), GetTickCount64() - t0);
+                    for (uintptr_t h : hits)
+                    {
+                        uintptr_t ownerVt = 0, at = 0;
+                        for (uintptr_t a = h & ~7ull; a + 0x300 > h && a > 0x10000; a -= 8)
+                        {
+                            uintptr_t q = 0;
+                            if (Read(a, &q) && q >= imgLo && q < imgHi)
+                            {
+                                ownerVt = q;
+                                at = a;
+                                break;
+                            }
+                        }
+                        BPVR_LOG("hud toggle:   pointer at %p: nearest GRB.exe pointer before it %s%llX at -0x%llX (object %p?)", reinterpret_cast<void*>(h),
+                                 ownerVt ? "GRB.exe+" : "none ", off(ownerVt), static_cast<unsigned long long>(ownerVt ? h - at : 0),
+                                 reinterpret_cast<void*>(at));
+                    }
+                }
+            }
+        }
+        // ASKER WATCH run: once, 5 s after the context is first found (in gameplay), for 3 s.
+        {
+            static int watchState = 2; // 0 waiting, 1 running, 2 done. Off: answered at 16:41 (caller GRB.exe+25BB250)
+            static unsigned long long watchAt = 0;
+            if (watchState == 0 && lastCtx && inMgr)
+            {
+                if (!watchAt)
+                    watchAt = now + 5000;
+                else if (now >= watchAt)
+                {
+                    const uintptr_t dw = inMgr + 0x688 + 4 * (0x17C >> 5);
+                    const bool ok = asker::Start(dw, Base() + 0x124CA45);
+                    BPVR_LOG("hud toggle asker: guard on manager page %p (0x17C's asked dword %p): %s", reinterpret_cast<void*>(dw & ~0xFFFull),
+                             reinterpret_cast<void*>(dw), ok ? "on for 3 s" : "FAILED");
+                    watchState = ok ? 1 : 2;
+                    watchAt = now + 3000;
+                }
+            }
+            else if (watchState == 1 && now >= watchAt)
+            {
+                asker::Stop();
+                watchState = 2;
+                const uintptr_t imgLo = Base(), imgHi = Base() + 0x8000000;
+                BPVR_LOG("hud toggle asker: done, %ld guard hits, %ld at IsActive with id 0x17C, %d distinct callers", asker::g_hits.load(),
+                         asker::g_targetHits.load(), asker::g_nCallers.load());
+                char rips[900] = "";
+                size_t u = 0;
+                for (int i = 0; i < asker::kMaxRips && u + 48 < sizeof(rips); ++i)
+                {
+                    const uintptr_t r = asker::g_rips[i].load();
+                    if (!r)
+                        break;
+                    if (r >= imgLo && r < imgHi)
+                        u += snprintf(rips + u, sizeof(rips) - u, " GRB.exe+%llX x%ld", static_cast<unsigned long long>(r - imgLo), asker::g_ripCount[i].load());
+                    else
+                        u += snprintf(rips + u, sizeof(rips) - u, " %p x%ld", reinterpret_cast<void*>(r), asker::g_ripCount[i].load());
+                }
+                BPVR_LOG("hud toggle asker: instructions touching the page:%s", rips);
+                for (int i = 0; i < asker::g_nCallers.load(); ++i)
+                {
+                    const asker::Caller& k = asker::g_callers[i];
+                    char chain[700] = "";
+                    size_t v = 0;
+                    for (int j = 0; j < asker::kStack && v + 40 < sizeof(chain); ++j)
+                        if (k.stack[j] >= imgLo && k.stack[j] < imgHi)
+                            v += snprintf(chain + v, sizeof(chain) - v, " [+0x%X] GRB.exe+%llX", j * 8, static_cast<unsigned long long>(k.stack[j] - imgLo));
+                    BPVR_LOG("hud toggle asker: caller %d thread %lu returns to GRB.exe+%llX; rbp %llX rsi %llX rdi %llX r12 %llX r13 %llX r14 %llX r15 %llX rcx %llX",
+                             i, k.thread, static_cast<unsigned long long>(k.ret >= imgLo && k.ret < imgHi ? k.ret - imgLo : k.ret),
+                             static_cast<unsigned long long>(k.regs[0]), static_cast<unsigned long long>(k.regs[1]), static_cast<unsigned long long>(k.regs[2]),
+                             static_cast<unsigned long long>(k.regs[3]), static_cast<unsigned long long>(k.regs[4]), static_cast<unsigned long long>(k.regs[5]),
+                             static_cast<unsigned long long>(k.regs[6]), static_cast<unsigned long long>(k.regs[7]));
+                    BPVR_LOG("hud toggle asker:   caller %d stack GRB.exe pointers (from the caller's RSP):%s", i, v ? chain : " none");
+                    for (int j = 0; j < 16; j += 4)
+                        BPVR_LOG("hud toggle asker:   caller %d stack +0x%02X: %016llX %016llX %016llX %016llX", i, j * 8,
+                                 static_cast<unsigned long long>(k.stack[j]), static_cast<unsigned long long>(k.stack[j + 1]),
+                                 static_cast<unsigned long long>(k.stack[j + 2]), static_cast<unsigned long long>(k.stack[j + 3]));
+                }
+            }
+        }
+    }
+    if (f)
+    {
+        fclose(f);
+        BPVR_LOG("hud: bpvr_ui.txt written (%d UI entries, %d live)", active, live);
+    }
+    if (relayouts)
+        BPVR_DETAIL("hud: %d UI entries re-laid out (size %.2f, offset %.0f%% %.0f%%)", relayouts, s, ox * 100.0f, oy * 100.0f);
+    if (count != lastCount && watchLogs < 1500)
+    {
+        ++watchLogs;
+        BPVR_LOG("hud watch: %u UI handles (was %u), %d listed, %d live (ADS: stance %d)", count, lastCount, active, live,
+                    g_adsWant[0].load(std::memory_order_relaxed));
+    }
+    lastCount = count;
     movies.erase(std::remove_if(movies.begin(), movies.end(), [](const Movie& m) { return !m.seen; }), movies.end());
-    snprintf(settings::gHudNote, sizeof(settings::gHudNote), "%d UI movies, %d shrunk", active, scaled);
+    snprintf(settings::gHudNote, sizeof(settings::gHudNote), "%d UI entries, %d live, %d changed", active, live, changed);
 }
 
 void SetEyeTrace(const double eyeRel[3], const double camRel[3])
@@ -11703,7 +13255,10 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
         // The exact path first (the animation component's owner and its live pose); the old search's skeleton after.
         double player[3];
         if (entity && ReadBytes(entity + 0x20, player, sizeof(player)) && ExactHeadPoint(entity, bone, player, out, source))
+        {
+            RebaseHandTargets(out, player); // HAND REBASE: the hands onto this head point
             return true;
+        }
         // A pose source picked by hand (skeleton tools) that is empty: the game camera, not the old search.
         if (settings::kPoseSource >= 0)
             return false;

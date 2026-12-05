@@ -114,12 +114,12 @@ struct AerEye
     bool valid = false, havePrev = false;
     unsigned long long ms = 0;
     float pos[3] = {};
-    unsigned char curPose[0x50], cur790[0x50], cur5f0[0x80];
-    unsigned char prevPose[0x50], prev790[0x50];
+    unsigned char curPose[0x50], cur790[0x50], cur5f0[0x80], cur4b0[0x50], cur5a0[0x50];
+    unsigned char prevPose[0x50], prev790[0x50], prev4b0[0x50], prev5a0[0x50];
 };
 AerEye g_aer[2];
 std::mutex g_aerMutex;
-std::atomic<long long> g_aerRuns{0}, g_aerEyeAgrees{0}, g_aerOverlap{0}, g_aerPatched{0}, g_aerNoPrev{0};
+std::atomic<long long> g_aerRuns{0}, g_aerEyeAgrees{0}, g_aerOverlap{0}, g_aerPatched{0}, g_aerNoPrev{0}, g_aerWholeFrame{0}, g_aerStillOurs{0};
 
 // The eye an alternating view's current frame was rendered as; -1 when its rendered position matches neither record.
 int EyeOfFrame(uintptr_t view)
@@ -303,6 +303,9 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
         }
         if (rec.valid && rec.havePrev)
         {
+            unsigned char held[0x50];
+            if (settings::kAerPrevPerEye > 0 && ReadBytes(raw + 0x900, held, sizeof(held)) && memcmp(held, rec.prev790, sizeof(held)) == 0)
+                g_aerStillOurs.fetch_add(1, std::memory_order_relaxed); // the whole-frame write still in place at the TAA
             Apply(patches[0], raw + 0x8B0, rec.prevPose, sizeof(rec.prevPose));
             Apply(patches[1], raw + 0x900, rec.prev790, sizeof(rec.prev790));
             unsigned char live[0x50];
@@ -481,10 +484,15 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
                  d.runs.exchange(0));
     }
     const long long aerRuns = g_aerRuns.exchange(0);
+    static int aerLogs = 0;
+    const bool aerLoud = settings::kAerPrevPerEye > 0 && aerLogs < 60; // the whole-frame test: in the normal log
+    if (aerRuns && aerLoud)
+        ++aerLogs;
     if (aerRuns)
-        BPVR_DETAIL("TAA alternating eye in 10 s: %lld runs; eye from the rendered pose = latest callback's in %lld; view "
-                 "already on the next frame in %lld; own previous frame given in %lld, none yet in %lld",
-                 aerRuns, g_aerEyeAgrees.exchange(0), g_aerOverlap.exchange(0), g_aerPatched.exchange(0), g_aerNoPrev.exchange(0));
+        BPVR_LOG_AT(aerLoud ? ::bpvr::LogLevel::Event : ::bpvr::LogLevel::Detail, "TAA alternating eye in 10 s: %lld runs; eye from the rendered pose = latest callback's in %lld; view "
+                 "already on the next frame in %lld; own previous frame given in %lld, none yet in %lld; whole frame (setting %d): written %lld, still ours at the TAA %lld",
+                 aerRuns, g_aerEyeAgrees.exchange(0), g_aerOverlap.exchange(0), g_aerPatched.exchange(0), g_aerNoPrev.exchange(0),
+                 settings::kAerPrevPerEye, g_aerWholeFrame.exchange(0), g_aerStillOurs.exchange(0));
 }
 
 void SetAlternating(uintptr_t view, int eye)
@@ -497,7 +505,8 @@ void NoteAerFrame(uintptr_t view, int eye)
 {
     AerEye next;
     if (!view || !ReadBytes(view + 0xE0, next.curPose, sizeof(next.curPose)) ||
-        !ReadBytes(view + 0x790, next.cur790, sizeof(next.cur790)) || !ReadBytes(view + 0x5F0, next.cur5f0, sizeof(next.cur5f0)))
+        !ReadBytes(view + 0x790, next.cur790, sizeof(next.cur790)) || !ReadBytes(view + 0x5F0, next.cur5f0, sizeof(next.cur5f0)) ||
+        !ReadBytes(view + 0x4B0, next.cur4b0, sizeof(next.cur4b0)) || !ReadBytes(view + 0x5A0, next.cur5a0, sizeof(next.cur5a0)))
         return;
     const double* p = reinterpret_cast<const double*>(next.curPose);
     for (int i = 0; i < 3; ++i)
@@ -510,9 +519,34 @@ void NoteAerFrame(uintptr_t view, int eye)
     {
         memcpy(next.prevPose, a.curPose, sizeof(next.prevPose));
         memcpy(next.prev790, a.cur790, sizeof(next.prev790));
+        memcpy(next.prev4b0, a.cur4b0, sizeof(next.prev4b0));
+        memcpy(next.prev5a0, a.cur5a0, sizeof(next.prev5a0));
         next.havePrev = true;
     }
     a = next;
+    // PREVIOUS FRAME PER EYE FOR THE WHOLE FRAME (2026-12-04, user: distant leaves shimmer in projection mode 2 only).
+    // Only the TAA run gets the eye's own previous render (Hook3); the rest of the frame keeps the game's previous
+    // blocks, the OTHER eye's last frame. Meshes that write their own motion (wind-blown foliage, skinned meshes) then
+    // measure it against the other eye's projection. In modes 0 / 1 both eyes share one frustum shape (only the IPD
+    // apart, small far away); mode 2's exact frusta flip the horizontal centre between the eyes (+-0.24 in clip space,
+    // about 12% of the eye's width at every depth), so that motion is wrong everywhere and the TAA throws those pixels'
+    // history away: the leaves shimmer. kAerPrevPerEye puts the eye's own previous blocks in for the whole frame, the
+    // pose (+0x8B0) kept the game's (the other eye, only the IPD apart):
+    //   1 = the projection block (+0x790 -> +0x900) only;
+    //   2 = every previous block but the pose (also +0x4B0 -> +0x9A0, +0x5A0 -> +0x950).
+    // (The 2026-11-25 draft wrote all of them, pose included, and meshes flickered: the occlusion reprojects the last
+    // frame's depth, the other eye's, with them. Which blocks it uses is what the two levels tell apart.)
+    const int level = settings::kAerPrevPerEye;
+    if (level > 0 && a.havePrev)
+    {
+        WriteBytes(view + 0x900, a.prev790, sizeof(a.prev790));
+        if (level >= 2)
+        {
+            WriteBytes(view + 0x9A0, a.prev4b0, sizeof(a.prev4b0));
+            WriteBytes(view + 0x950, a.prev5a0, sizeof(a.prev5a0));
+        }
+        g_aerWholeFrame.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 } // namespace bpvr::taa

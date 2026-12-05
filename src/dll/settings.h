@@ -13,7 +13,7 @@ namespace bpvr::settings {
 
 // ---- LEFT: technical ----
 inline bool kStereo = true;                // engine two-view stereo (off: the game flat on the headset screen)
-inline float kRenderScale = 1.75f;          // render buffer vs window (windowed); the dashboard value, used from the next launch
+inline float kRenderScale = 1.65f;          // render buffer vs window (windowed); the dashboard value, used from the next launch
 inline float gActiveRenderScale = 1.5f;    // the scale in effect: kRenderScale as loaded at startup (live changes broke the
                                            // engine's sizes: wrong eye offset, slow; 2026-11-25)
 inline int kProjectionMode = 2;            // 0 centred + crop; 1 off-centre up/down only (both eyes share it, so the
@@ -33,6 +33,10 @@ inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbac
                                            // the AER pop-in (live 2026-11-26, no fps cost seen; readback.cpp)
 inline bool kTaaPerEyeHistory = true;      // each eye its own TAA history, previous camera and ping-pong in the game's one
                                            // TAA object (taa.cpp); off: the eyes share it as the game does (ghosting)
+// PREVIOUS FRAME PER EYE (taa.cpp NoteAerFrame, 2026-12-04, user: distant leaves shimmer in projection mode 2 only): the
+// eye's own previous frame for the whole frame, not just the TAA run, so meshes that write their own motion measure it
+// against their own eye. 0 off; 1 the previous projection block; 2 every previous block but the pose. Test setting.
+inline int kAerPrevPerEye = 0;
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
 inline bool kAntiAliasing = true;          // off: the AA flag, Temporal Injection and the TAA jitter, all off
 inline bool kReflections = false;           // screen-space reflections (the menu's lowest quality still has them on)
@@ -57,8 +61,8 @@ inline int kLogLevel = 1;                  // log.h LOG LEVEL: 0 errors, 1 event
 
 // ---- CENTRE: body ----
 inline bool kFirstPerson = true;           // eyes at the player's head (game camera until the skeleton is found)
-inline int kHeadBone = 161;                 // -1: the auto head point (centroid of the head cluster, logged); else this bone
-inline float kEyeForwardCm = 9.35f;         // cm from the head point toward where the view faces (horizontal; 2026-11-29: was m)
+inline int kHeadBone = 160;                 // -1: the auto head point (centroid of the head cluster, logged); else this bone
+inline float kEyeForwardCm = 9.25f;         // cm from the head point toward where the view faces (horizontal; 2026-11-29: was m)
 inline float kEyeUpCm = 6.15f;              // cm up from the head point
 inline float kNearClip = 0.01f;             // m, the eyes' near clip plane (0 = the game camera's): close enough to show
                                            // the hat brim / glasses from inside the head (stereo.cpp NEAR CLIP)
@@ -162,10 +166,22 @@ inline int kMagDropHold = 2;
 // THROW STRENGTH (2026-12-03, user: "increase that velocity by half"): the released magazine's velocity = the off
 // controller's (its world motion over the last ~45 ms) times this; the spin is the controller's as is.
 inline float kMagThrowScale = 2.5f;
-// HUD SIZE (2026-12-02, game.cpp HudScaleFrame): the Phoenix UI movies' rects shrunk about their centre while in stereo
-// (1 = the game's own).
-inline float kHudScale = 1.0f;
+// HUD SIZE / OFFSET (2026-12-04, user: "Until we find the actual hud, I want all elements to be manipulated by our
+// settings at once"; game.cpp HudScaleFrame): every Phoenix UI entry's rect shrunk about its centre (1 = the game's own),
+// then moved by the offsets (% of its own width / height, + = right / down), in and out of stereo, and re-laid out at once
+// (the game otherwise only lays an entry out when it shows it). Replaces the one-element pick tests (2026-12-03).
+inline float kHudScale = 0.9f;
+inline float kHudOffsetX = 0.0f; // stereo: % of the eye's width (hudeye.cpp), both eyes
+inline float kHudOffsetY = 0.0f; // stereo: % of the eye's height
+// HUD PER EYE (2026-12-04, hudeye.cpp; user: "Now we need to IPD offset when in stereo"): in stereo the HUD's draws are
+// moved per eye so its centre sits straight ahead at this distance (and at eye level), plus the offsets above.
+inline bool kHudPerEye = true;
+inline float kHudDistanceM = 0.6f;
 inline char gHudNote[96] = "-";
+// FIND UI PLAYERS (2026-12-04, user: the 81-entry list "is not the hud, it's the main menu"): a memory scan for every
+// Phoenix player core (by the cores' vtables), the ones outside the menu list get the same size / offset (written to the
+// core directly); bpvr_ui_scan.txt lists them.
+inline char gUiScanNote[96] = "not run";
 // (2026-12-02: the index settings "attach to bone" (400) and "while the game holds it on bone" (460) were removed: gear
 // such as NVGs shifts bone indices. Prop_RightHand by name, the in-hand weapon bone by its hash, game.cpp.)
 inline float kGunOffsetCm[3] = {0.0f, 0.5f, 0.0f}; // the gun moved along its own X right / Y forward / Z up (with the grip; else the bone's axes), cm
@@ -232,7 +248,7 @@ inline float kBodyRight = 0.0f, kBodyUp = 0.0f, kBodyForward = 0.0f; // m
 inline float kTorsoTurnDeg = 0.0f;                                   // + turns the chest left
 inline float kShoulderOutCm[2] = {0.0f, 0.0f};                       // (left, right) away from the body
 inline float kShoulderUpCm[2] = {0.0f, 0.0f};
-inline float kShoulderForwardCm[2] = {8.0f, 8.0f};
+inline float kShoulderForwardCm[2] = {9.0f, 9.0f};
 inline bool kLeftHanded = false;           // weapon hand: RT on this hand's trigger, LT on the other
 // Skeleton tools (2026-11-27, user: "I need to be able to test this manually"; game.cpp SKELETON TOOLS, skelview.cpp).
 inline int kPoseSource = -1;               // the pose the eyes follow: -1 the animation graph's ([owner+0x1F8]); 0.. the
@@ -267,7 +283,7 @@ inline bool kAnimKeep[kBodyParts] = {true, true, true, false, false, false, fals
 // put back where mode 2's root would carry them (the body keeps the root's motion, the head and the view do not).
 // Defaults = the user's tested set (2026-12-03: mode 3, smoothing 500 ms).
 inline int kRootMode = 3;
-inline int kRootSmoothMs = 500;
+inline int kRootSmoothMs = 1000;
 // ROOT OFF (test, 2026-12-03; game.cpp ROOT OFF): bone 0 frozen whole (x / y 0, height and rotation as when switched
 // on, over Root mode and the camera facing). User: to see whether the first-person ADS shift is the root.
 inline bool kRootOff = false;
@@ -342,5 +358,7 @@ void SaveNow();                     // writes bpvr_settings.ini (a value set by 
 bool ConsumeBoneListButton(); // "Write bone list" (game thread)
 bool BoneListPending();       // pressed, not yet written
 bool ConsumeMeshListButton();       // "Write mesh list" (game thread)
+bool ConsumeUiListButton();         // "Write UI list" (game thread)
+bool ConsumeUiScanButton();         // "Find UI players" (game thread)
 
 } // namespace bpvr::settings
