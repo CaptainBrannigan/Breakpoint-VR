@@ -228,6 +228,41 @@ inline float kAdsAlignCm = 4.0f;           // an eye this close to it = aligned 
 // behavior -- no camera switch (the ADS stance / animation still plays). (v0.75: the old "ADS
 // camera" 0-3 is this toggle = its mode 3; the camera-setup swaps 1 / 2 were removed.)
 inline bool kCancelAdsCamera = true;
+// HOLD ADS STANCE (2026-12-05, user: "keep ADS and adjust speed values from our custom to the default when the rifle is
+// brought up"): with a gun in the hands the virtual pad holds LT, so the game stays in its ADS stance -- the body faces
+// the aim and strafes, instead of forcing the root to the head. A left stick click (sprint) lets go of it, the click
+// passed on late so the game is out of ADS first, until the stick rests, LT or RT is pulled. (Off by default since
+// 20:45: the held stance strafes but at the ADS walk speed; neither the ADS speed curve (19:57) nor sending the graph
+// run / sprint (20:32) changed that: both removed.)
+inline bool kHoldAdsStance = false;
+// SHOOTER STANCE (2026-12-05; was the "graph at the hip" test, user: "setting one gives us the ADS stance movement
+// animations but does not affect speed, so go ahead and change that setting to permanent shooter stance"). With a gun
+// in the hands the animation graph gets the ADS stance each frame (variable 0x4898B86A = 1, flags 0x4BD7CFBA /
+// 0x76E084B5 = 1, through the input object's own setters) while the game's logic stays at the hip (its reads of those
+// inputs answered with its own values). Lets go while the game sprints (speed level 3) or isn't in the hip / ADS stance.
+// HOLD ROOT IN SHOOTER STANCE holds the root while it is on. First person only. Off by default (21:4x, user: forcing
+// it on may cause animation issues when interacting with the world -- in the stance the root had to be held so the body
+// turn didn't stretch the IK hands away from the controllers).
+inline bool kShooterStance = false;
+// (SHOOTER STANCE INPUTS test, 22:1x, user, shooter stance on: stance variable alone or aiming flag alone = the normal
+// stance facing the movement; the stance flag (with or without one other) = the shooter pose facing the movement; the
+// stance variable + the aiming flag (5, or all 7) = the shooter pose facing the camera. No input gives the normal stance
+// facing the camera -- the forward walk belongs to the shooter pose. Removed; SHOOTER STANCE LEGS covers the feet.)
+// CUSTOM ADS STATE (test, 2026-12-06, user: "maybe we only use our custom ADS for our sight alignment ADS state, and
+// leave the regular ADS state on the left trigger press for compatibility ... pushes the anim graph param where we're in
+// forward facing ADS movement but with hip speed, and then set the ADS speed modifiers to only modify that custom
+// state"). With the sights lined up (ADS from alignment) the virtual pad no longer holds LT: the graph gets the shooter
+// stance instead (the ADS movement animations facing the camera, at the hip's speed, root held, legs turned back) and
+// the ADS speed multipliers apply to it. The game's own ADS stays on the left trigger at its own speed (the custom move
+// speeds leave it alone).
+inline bool kCustomAdsState = false;
+// ADS FACING TEST (test, 2026-12-05, user: "it's meant to see if without being in the shooter stance (ads) if we can
+// force the model to face forward without locking the root"). At the hip (shooter stance off, the graph at the hip),
+// these GetStance callers are told ADS -- the game's logic, not the animation (the stance machinery -- SetStance, the
+// push, GRB.exe+2A23B40 -- and the movement speed factor never): 1 all the others, 2 GRB.exe+2A32780 (writes an
+// orientation-like transform from the stance), 3 the locomotion speed controller (GRB.exe+29D4C10 / 29D5C30 / 29E1EC0 /
+// 29E2050), 4 the 26 others. 0 = off.
+inline int kAdsFacingTest = 0;
 inline char gAdsNote[72] = "draw a gun";
 inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
 // Hand offsets (2026-11-28, user: the hands sat at the controller's tip, not the palm): the wrist target moved from the
@@ -307,6 +342,21 @@ inline bool kGripDoubleTapBumpers = true;  // grip double tap = LB / RB, only on
 inline bool kBothRestsStart = true;        // both thumbrests held together = Start
 inline float kBothRestsSeconds = 0.6f;     // how long
 inline float kStickFullDeflection = 0.92f; // VR stick travel that counts as full
+// CUSTOM MOVE SPEEDS (2026-12-05, user: "a speed setting for two modes, ADS and Default, split into forward, lateral,
+// and backwards multipliers. All 0-1 where 1 is the game's max running speed (not sprint speed)"). The game's movement
+// step (GRB.exe+3616470, and GRB.exe+35FBC40 for the animation's speed) scales the move by GRB.exe+35A8C30: the
+// posture's speed stat (stand / crouch / prone, GRB.exe+5B5E928 / 920 / 918), x the sprint stat (930) when sprinting,
+// x the ADS stat (990) and the gun's ADS mobility when GetStance says ADS. The player's stat object gets its own vtable
+// copy (game.cpp CUSTOM MOVE SPEEDS): the posture stat comes back x our multiplier, blended by the stick's direction
+// (the stick the game gets, relative to the view) from forward / lateral / backward; in ADS that one GetStance call is
+// answered "hip" so 1 = the run speed there too. Sprinting is left alone. Off = the game's own speeds (ADS slowdown).
+inline bool kMoveSpeedCustom = true;
+inline float kMoveSpeedForward = 1.0f;
+inline float kMoveSpeedLateral = 0.9f;
+inline float kMoveSpeedBackward = 0.75f;
+inline float kAdsSpeedForward = 0.7f;
+inline float kAdsSpeedLateral = 0.65f;
+inline float kAdsSpeedBackward = 0.5f;
 inline float kTurnSmoothingMs = 30.0f;    // (2026-11-29) the game's yaw low-passed for the view and the hands, ms time constant
                                            // (stereo.cpp TURN SMOOTHING; MOHW VR's filter); 0 = off
 

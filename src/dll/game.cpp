@@ -2029,6 +2029,7 @@ struct IkShared
     // BODY PARTS (settings::kAnimKeep): each bone's part, from the skeleton's structure (BuildBodyParts).
     std::vector<uint8_t> part;
     int hips = -1, spine = -1, chest = -1, shoulder[2] = {-1, -1};
+    int legs = -1; // the bone named Hips (the legs rig, the root's other child; SHOOTER STANCE LEGS)
     // BODY OFFSETS: relative edits (root position, spine turn, shoulder positions, head turn) are applied at every
     // edit point, so each remembers the local it started from and what it wrote: a bone that still holds our write
     // (not re-animated since) starts from the remembered base, not from our own result.
@@ -2302,7 +2303,7 @@ bool WriteLocalPos(uintptr_t bones, std::vector<float>& raw, int b, const float 
 void BuildBodyParts(IkShared& s, int n)
 {
     s.part.assign(static_cast<size_t>(n), 0);
-    s.hips = s.spine = s.chest = -1;
+    s.hips = s.spine = s.chest = s.legs = -1;
     s.shoulder[0] = s.shoulder[1] = -1;
     if (s.neck < 0 || s.head < 0 || static_cast<int>(s.desc.size()) != n || static_cast<int>(s.parents.size()) != n)
         return;
@@ -2340,7 +2341,12 @@ void BuildBodyParts(IkShared& s, int n)
     // the thigh holster at 46), when it is not on the chest's chain.
     const int legs = BoneByName("Hips", n);
     if (legs >= 0 && std::find(chain.begin(), chain.end(), legs) == chain.end())
+    {
         mark(legs, 1);
+        s.legs = parent(legs) == 0 ? legs : -1;
+    }
+    else
+        s.legs = -1;
     // Fingers: each hand bone's descendants but the Prop_*Hand sockets (the gun's attach point stays with the arm).
     const char* hands[2] = {"LeftHand", "RightHand"};
     const char* props[2] = {"Prop_LeftHand", "Prop_RightHand"};
@@ -4756,6 +4762,9 @@ GunAim g_gunAim;
 std::atomic<long long> g_shotsSeen{0}, g_shotsAimed{0};
 std::atomic<long long> g_shotsTotal{0}; // never reset (FIRE GATES)
 std::atomic<bool> g_adsWanted{false};   // ADS FROM ALIGNMENT, read by the XInput hook
+std::atomic<bool> g_holdInHands{false};             // HOLD ADS STANCE: a gun in the hands (AdsAlignFrame)
+std::atomic<unsigned long long> g_holdInHandsTick{0};
+std::atomic<bool> g_realAim{false}, g_adsHeld{false}; // really aiming (LT / sights) and our hold on, from the XInput hook
 void TraceStage(int bit, const char* what, long long code); // FIRE TRACE, below
 std::atomic<unsigned long long> g_raiseUntil{0}; // SKIP RAISE (HookedPoint): extra graph steps until this tick
 std::mutex g_headPivotMutex;            // HEAD STICKS (stereo.cpp SetHeadPivot): this frame's head place, relative to the player
@@ -6932,6 +6941,230 @@ const char* const kSigKindName[kSigKinds] = {"variable", "float", "flag", "read 
 constexpr uint32_t kAdsStanceIds[4] = {0x4898B86A, 0x4BD7CFBA, 0x76E084B5, 0x23793BFD};
 constexpr int kAdsStanceKind[4] = {0, 2, 2, 2};
 std::atomic<int> g_adsWant[4]{{-1}, {-1}, {-1}, {-1}}; // the last value the game asked for (-1 none yet)
+// MOVE SPEED WATCH (2026-12-05, user: ADS locks the body to the aim but slows movement a lot; wants strafing at a natural
+// speed, backward slower than sideways, sideways slightly slower than forward). Static trace: the game's logic (not the
+// animation graph -- sending the graph ADS did not strafe) reads the stance back with GetStance GRB.exe+29D4B60 (anim
+// variable 0x4898B86A = 1 and aiming flag 0x76E084B5 or 0x23793BFD -> 3 ADS; else variable 0 -> 0, 1 -> 2, 2 -> 1). The
+// character animation driver (the push GRB.exe+2A3B120's this; its +0x600 = handle to the animation component whose
+// +0x110 is the input object our stubs sit on) holds the speed controller at +0x220 (updated by GRB.exe+2A3AB50):
+//   ctrl+0x20  handle to its data; data+0x28 = desired speed table, data+0x20 = the animations' own speed table
+//   desired table: per stance {int mode, ptr} at +0x18/+0x20 (stance 0), +0x28/+0x30 (1, 2), +0x48/+0x50 (3) (mode
+//     GRB.exe+29D5C30, default 4); speeds GRB.exe+29E1EC0(ctrl, var 0x6C7B0D3C, direction)
+//   anim table: stance 0 +0x18, 1/2 +0x20, 3 +0x30; GRB.exe+29D4C10(ctrl)
+//   speeds entry GRB.exe+29DFDF0: ptr +8 / +0x10 (ctrl+0x9C == 5 / not) -> +8 / +0x10 / +0x18 (gait 0x8ACFFE95 0/1/2) -> E;
+//     var 0x6C7B0D3C 1: E+8 int (!0 -> constants E+0x38 / +0x3C) else curve handle E+0x10; 2: E+0x18 int (constants
+//     E+0x40 / +0x44) else curve E+0x20; 3: curve E+0x28; 4: curve E+0x30. Curves are evaluated at the direction
+//     GRB.exe+29D2040(ctrl, ctrl+0xC0) (the move against the facing) and the two results averaged.
+//   mode 1 -> ctrl+0x30 = desired / animation speed (presumably the locomotion's play rate).
+// Curve (GRB.exe+1CDCD0): +0x10 keys, +0x1A u16 count, key 32 bytes {int interp 0 step 1 linear 2 hermite, float x, float
+// y, tangents}; +0x2C / +0x1C..+0x20 x clamp, +0x2D / +0x24..+0x28 y clamp. Handles: [h] valid when the int at h+0xC < 0.
+// This logs the tables once (and again when they change) and the live values every second while moving.
+uintptr_t g_msDriver = 0;
+std::atomic<float> g_msSpeedSum{0.0f}, g_msSpeedTop{0.0f}; // the measured ground speed (IkFrame, m/s) while over 0.5 m/s
+std::atomic<int> g_msSpeedN{0};
+uintptr_t MsHandle(uintptr_t at)
+{
+    uintptr_t h = 0, p = 0;
+    int32_t flag = 0;
+    if (!Read(at, &h) || h < 0x10000 || !Read(h + 0xC, &flag) || flag >= 0 || !Read(h, &p) || p < 0x10000)
+        return 0;
+    return p;
+}
+void MsCurve(char* out, size_t n, uintptr_t curve)
+{
+    uint16_t count = 0;
+    uintptr_t keys = 0;
+    if (!curve || !Read(curve + 0x1A, &count) || !Read(curve + 0x10, &keys) || !keys)
+    {
+        snprintf(out, n, "none");
+        return;
+    }
+    size_t used = static_cast<size_t>(snprintf(out, n, "%p %u keys", reinterpret_cast<void*>(curve), count));
+    for (unsigned k = 0; k < count && k < 12 && used + 40 < n; ++k)
+    {
+        int32_t key[3] = {};
+        if (!ReadBytes(keys + 32ull * k, key, sizeof(key)))
+            break;
+        float x = 0.0f, y = 0.0f;
+        memcpy(&x, &key[1], 4);
+        memcpy(&y, &key[2], 4);
+        used += static_cast<size_t>(snprintf(out + used, n - used, " [%d %.3g -> %.3g]", key[0], x, y));
+    }
+}
+void MsDumpEntries(const char* what, uintptr_t p)
+{
+    for (int st = 0; st < 2; ++st)
+    {
+        uintptr_t g = 0;
+        if (!Read(p + 8 + 8ull * st, &g) || !g)
+            continue;
+        for (int gait = 0; gait < 3; ++gait)
+        {
+            uintptr_t e = 0;
+            if (!Read(g + 8 + 8ull * gait, &e) || !e)
+                continue;
+            int32_t i8 = 0, i18 = 0;
+            float c[4] = {};
+            Read(e + 8, &i8);
+            Read(e + 0x18, &i18);
+            ReadBytes(e + 0x38, c, sizeof(c));
+            char c1[600], c2[600], c3[600], c4[600];
+            MsCurve(c1, sizeof(c1), MsHandle(e + 0x10));
+            MsCurve(c2, sizeof(c2), MsHandle(e + 0x20));
+            MsCurve(c3, sizeof(c3), MsHandle(e + 0x28));
+            MsCurve(c4, sizeof(c4), MsHandle(e + 0x30));
+            BPVR_LOG("move speed table %s, state %s, gait %d (%p): kind 1 %s (const %.3g %.3g) curve %s; kind 2 %s (const %.3g %.3g) curve %s; "
+                     "kind 3 curve %s; kind 4 curve %s",
+                     what, st ? "not 5" : "5", gait, reinterpret_cast<void*>(e), i8 ? "CONST" : "curve", c[0], c[1], c1, i18 ? "CONST" : "curve", c[2],
+                     c[3], c2, c3, c4);
+        }
+    }
+}
+// A driver candidate: its +0x600 handle's animation component holds at +0x110 a pointer to the input object the stubs
+// see (19:40 / 19:47 logs: rbx = driver, rdi = component+0x110, the stub's object = [component+0x110]).
+bool MsMatches(uintptr_t cand, uintptr_t obj)
+{
+    const uintptr_t comp = MsHandle(cand + 0x600);
+    uintptr_t inner = 0;
+    return comp && (comp + 0x110 == obj || (Read(comp + 0x110, &inner) && inner == obj));
+}
+void GhDescribe(char* out, size_t n, uintptr_t obj); // GRAPH AT THE HIP, below
+void MoveSpeedWatch(uintptr_t hookObj, const uint8_t* frame)
+{
+    const uintptr_t obj = hookObj, rcx = *reinterpret_cast<const uintptr_t*>(frame + 0xE0);
+    auto matches = [&](uintptr_t c) { return MsMatches(c, obj) || MsMatches(c, rcx); };
+    static int finds = 0;
+    // The driver: the push's this, in one of the saved nonvolatile registers (rbx rbp rsi rdi r12-r15 at frame+0x90).
+    uintptr_t drv = g_msDriver;
+    if (drv && !matches(drv))
+        drv = 0;
+    if (!drv)
+    {
+        // (19:28 log: not in the registers -- the callers' frames above ours are searched too, 2 KB up from the home area.)
+        const uintptr_t* regs = reinterpret_cast<const uintptr_t*>(frame + 0x90);
+        int where = -1;
+        for (int k = 0; k < 8 && !drv; ++k)
+            if (regs[k] > 0x10000 && matches(regs[k]))
+                drv = regs[k], where = k;
+        const uintptr_t stack = reinterpret_cast<uintptr_t>(frame) + 0xE0;
+        for (int k = 0; k < 256 && !drv; ++k)
+        {
+            uintptr_t v = 0;
+            if (!Read(stack + 8ull * k, &v))
+                break;
+            if (v > 0x10000 && (v & 7) == 0 && matches(v))
+                drv = v, where = 100 + k;
+        }
+        if (!drv)
+        {
+            if (finds++ < 3)
+            {
+                char line[900];
+                size_t used = static_cast<size_t>(snprintf(line, sizeof(line), "move speed watch: no driver for input object %p; registers (handle +0x600):",
+                                                           reinterpret_cast<void*>(obj)));
+                for (int k = 0; k < 8 && used + 60 < sizeof(line); ++k)
+                    used += static_cast<size_t>(snprintf(line + used, sizeof(line) - used, " %p (%p)", reinterpret_cast<void*>(regs[k]),
+                                                         regs[k] > 0x10000 ? reinterpret_cast<void*>(MsHandle(regs[k] + 0x600)) : nullptr));
+                BPVR_LOG("%s", line);
+            }
+            return;
+        }
+        BPVR_LOG("move speed watch: driver found at %s %d", where >= 100 ? "stack qword" : "register", where >= 100 ? where - 100 : where);
+        g_msDriver = drv;
+        BPVR_LOG("move speed watch: character animation driver %p (input object %p)", reinterpret_cast<void*>(drv), reinterpret_cast<void*>(obj));
+    }
+    const uintptr_t ctrl = drv + 0x220, data = MsHandle(ctrl + 0x20), in = MsHandle(drv + 0x600) + 0x110; // (the reads take component+0x110)
+    const uintptr_t desired = data ? MsHandle(data + 0x28) : 0, anim = data ? MsHandle(data + 0x20) : 0;
+    static uintptr_t dumped = 0;
+    static int dumps = 0;
+    if (desired && desired != dumped && dumps++ < 4)
+    {
+        dumped = desired;
+        int32_t modes[4] = {};
+        uintptr_t ptrs[4] = {};
+        for (int s = 0; s < 4; ++s)
+        {
+            Read(desired + 0x18 + 0x10ull * s, &modes[s]);
+            Read(desired + 0x20 + 0x10ull * s, &ptrs[s]);
+        }
+        uintptr_t aptr[4] = {};
+        if (anim)
+            for (int s = 0; s < 4; ++s)
+                Read(anim + 0x18 + 8ull * s, &aptr[s]);
+        BPVR_LOG("move speed tables: data %p desired %p (modes/ptrs: stance 0 %d %p, 1-2 %d %p, +0x38 %d %p, 3 %d %p) animation %p (stance 0 %p, "
+                 "1-2 %p, +0x28 %p, 3 %p)",
+                 reinterpret_cast<void*>(data), reinterpret_cast<void*>(desired), modes[0], reinterpret_cast<void*>(ptrs[0]), modes[1],
+                 reinterpret_cast<void*>(ptrs[1]), modes[2], reinterpret_cast<void*>(ptrs[2]), modes[3], reinterpret_cast<void*>(ptrs[3]),
+                 reinterpret_cast<void*>(anim), reinterpret_cast<void*>(aptr[0]), reinterpret_cast<void*>(aptr[1]), reinterpret_cast<void*>(aptr[2]),
+                 reinterpret_cast<void*>(aptr[3]));
+        const char* names[4] = {"desired stance 0", "desired stance 1-2", "desired +0x40", "desired stance 3"};
+        for (int s = 0; s < 4; ++s)
+            if (ptrs[s])
+                MsDumpEntries(names[s], ptrs[s]);
+        const char* anames[4] = {"animation stance 0", "animation stance 1-2", "animation +0x28", "animation stance 3"};
+        for (int s = 0; s < 4; ++s)
+            if (aptr[s])
+                MsDumpEntries(anames[s], aptr[s]);
+    }
+    // The driver's movement mode block +0x2B8..+0x2CB, logged when it changes (the "strafe mode at the hip" test that
+    // wrote its ADS request bytes / mode at the hip had no effect: removed; the watch shows whether the graph test moves it).
+    {
+        uint8_t blk[0x14] = {};
+        if (ReadBytes(drv + 0x2B8, blk, sizeof(blk)))
+        {
+            static uint8_t last[0x14] = {};
+            static bool have = false;
+            static int logs = 0;
+            if ((!have || memcmp(blk, last, sizeof(blk)) != 0) && logs++ < 300)
+            {
+                int32_t modeA = 0, modeB = 0;
+                memcpy(&modeA, blk, 4);
+                memcpy(&modeB, blk + 4, 4);
+                BPVR_LOG("strafe mode watch: +0x2B8 %d, +0x2BC %d; bytes +0x2C0..+0x2C9: %u %u %u %u %u | %u %u %u %u %u; +0x2CA %u %u (game ADS "
+                         "stance %d, shooter stance %d)",
+                         modeA, modeB, blk[8], blk[9], blk[10], blk[11], blk[12], blk[13], blk[14], blk[15], blk[16], blk[17], blk[18], blk[19],
+                         g_adsWant[0].load(std::memory_order_relaxed), settings::kShooterStance ? 1 : 0);
+            }
+            memcpy(last, blk, sizeof(last));
+            have = true;
+        }
+    }
+    // Live, every second while moving (the game's own functions, on the game's thread inside its push).
+    static unsigned long long next = 0;
+    static int lives = 0;
+    const unsigned long long now = GetTickCount64();
+    if (now < next || lives >= 1500)
+        return;
+    next = now + 1000;
+    using StanceFn = int (*)(uintptr_t);
+    using DirFn = float (*)(uintptr_t, uintptr_t);
+    using DesiredFn = float (*)(uintptr_t, int, float);
+    using AnimFn = float (*)(uintptr_t);
+    using ModeFn = int (*)(uintptr_t);
+    using VarFn = void (*)(uintptr_t, uint32_t, void*);
+    int v6c = 0, gait = 5;
+    reinterpret_cast<VarFn>(Base() + 0xAE00D0)(in, 0x6C7B0D3C, &v6c);
+    reinterpret_cast<VarFn>(Base() + 0xAE00D0)(in, 0x8ACFFE95, &gait);
+    const float dir = reinterpret_cast<DirFn>(Base() + 0x29D2040)(ctrl, ctrl + 0xC0);
+    const float want = reinterpret_cast<DesiredFn>(Base() + 0x29E1EC0)(ctrl, v6c, dir);
+    const float own = reinterpret_cast<AnimFn>(Base() + 0x29D4C10)(ctrl);
+    const int stance = reinterpret_cast<StanceFn>(Base() + 0x29D4B60)(drv);
+    const int mode = reinterpret_cast<ModeFn>(Base() + 0x29D5C30)(ctrl);
+    float ratio = 0.0f;
+    int32_t state = 0;
+    float move[4] = {};
+    Read(ctrl + 0x30, &ratio);
+    Read(ctrl + 0x9C, &state);
+    ReadBytes(ctrl + 0xC0, move, sizeof(move));
+    if (want == 0.0f && own == 0.0f && fabsf(move[0]) + fabsf(move[1]) + fabsf(move[2]) < 1e-4f)
+        return;
+    ++lives;
+    char graph[1700];
+    GhDescribe(graph, sizeof(graph), hookObj);
+    BPVR_LOG("move speed (1 s): stance %d mode %d var6C7B %d gait %d state %d move %.2f %.2f %.2f %.2f direction %.3f desired %.3f animation %.3f "
+             "rate %.3f; %s",
+             stance, mode, v6c, gait, state, move[0], move[1], move[2], move[3], dir, want, own, ratio, graph);
+}
 // AIM OFFSET INPUTS (2026-12-03 14:52 log: with the stance dropped the root still turns / shifts in first-person ADS):
 // GRB.exe+2A17090 sends the aim's yaw off the body's (driver -(+0x194) - (+0x1A4), deg) as 0x195903AD / 0x82169F23
 // (0..360), its pitch (+0x198) as 0xC30E66EF, the look's (+0x19C / +0x1A0) as 0x61E32BE5 / 0xFB1A35D9 and 0x5D0C325D /
@@ -6948,6 +7181,642 @@ uintptr_t g_sigVt[kSigSlots + 1] = {}; // our copy of the object's table ([0] = 
 uintptr_t g_sigVtOrig = 0;
 std::atomic<uintptr_t> g_sigObject{0};
 std::atomic<uintptr_t> g_sigBlockedAction{0}; // the action whose animation we dropped (the seat finishes it)
+
+// SHOOTER STANCE (settings::kShooterStance; 2026-12-05, from the "graph at the hip" test -- user: "setting one gives us
+// the ADS stance movement animations but does not affect speed, so go ahead and change that setting to permanent
+// shooter stance"). The game pushes these graph inputs only when its value differs from what it reads back (the stance
+// push GRB.exe+2A3B120 compares with GetStance, the speed level with its read), so rewriting its pushes alone never
+// reaches the graph at the hip. Instead, each frame (from the aim offset push, GRB.exe+2A17090) the graph's own value is
+// read and, when it isn't ours, set -- both with the input object's ORIGINAL slots (g_sigOrigCell: +0x20 variable, +0x30
+// flag, +0x90 / +0xA0 reads; not the wrappers GRB.exe+AF6460 / AF65C0 / AE00D0 / AE03A0, which call through the object's
+// table, i.e. our stubs). The game's own pushes of a forced input are recorded and rewritten to ours; its reads of it
+// (the stubs) are answered with its own value, so its logic stays at the hip. Inputs: 0 variable 0x4898B86A (stance: 2
+// hip, 1 ADS, 0 other), 1 flag 0x4BD7CFBA (stance 2 / 3), 2 flag 0x76E084B5 (aiming; the 20:53 ADS presses set
+// 0x4BD7CFBA and this one, not 0x23793BFD), 3 variable 0x6C7B0D3C (speed level 0 idle, 1 walk, 2 run, 3 sprint; only
+// tracked, for the sprint let-go). The 21:02 test (user): the ADS movement animations at the hip, the speed unchanged --
+// the graph picks the animations, the logic sets the speed.
+constexpr int kGhCount = 4;
+constexpr uint32_t kGhId[kGhCount] = {0x4898B86A, 0x4BD7CFBA, 0x76E084B5, 0x6C7B0D3C};
+constexpr bool kGhIsFlag[kGhCount] = {false, true, true, false};
+std::atomic<int> g_ghGame[kGhCount]{{-1}, {-1}, {-1}, {-1}}; // the game's own value (its last push, or the graph's while not forced)
+std::atomic<bool> g_ghForced[kGhCount]{};                    // forced as of the last frame
+std::atomic<int> g_ghResets{0};                               // times the graph's value wasn't ours (since the last 1 s log)
+
+int GhIndex(uint32_t id)
+{
+    for (int i = 0; i < kGhCount; ++i)
+        if (kGhId[i] == id)
+            return i;
+    return -1;
+}
+
+// The shooter stance applies now: a gun in the hands, the game in its hip or ADS stance, not sprinting.
+bool GhShooterActive()
+{
+    if (!settings::kShooterStance || !settings::FirstPersonFeatures())
+        return false;
+    if (!g_holdInHands.load(std::memory_order_relaxed) || GetTickCount64() - g_holdInHandsTick.load(std::memory_order_relaxed) > 250)
+        return false;
+    const int stance = g_ghGame[0].load(std::memory_order_relaxed);
+    return (stance == 1 || stance == 2) && g_ghGame[3].load(std::memory_order_relaxed) != 3;
+}
+
+// CUSTOM ADS STATE (settings::kCustomAdsState, test): the sights lined up (ADS from alignment, which no longer holds LT
+// then) with a gun in the hands, the game at the hip (or in its own ADS from LT), not sprinting.
+bool CustomAdsActive()
+{
+    if (!settings::kCustomAdsState || !settings::kAdsFromAlignment || !settings::FirstPersonFeatures() || !g_adsWanted.load(std::memory_order_relaxed))
+        return false;
+    if (!g_holdInHands.load(std::memory_order_relaxed) || GetTickCount64() - g_holdInHandsTick.load(std::memory_order_relaxed) > 250)
+        return false;
+    const int stance = g_ghGame[0].load(std::memory_order_relaxed);
+    return (stance == 1 || stance == 2) && g_ghGame[3].load(std::memory_order_relaxed) != 3;
+}
+
+// Our value for input i now, -1 = the game's.
+float MoveStickLength(); // CUSTOM MOVE SPEEDS, below
+int GhForcedValue(int i)
+{
+    if (i <= 2)
+        return GhShooterActive() || CustomAdsActive() ? 1 : -1;
+    // ADS RUN LEVEL (CUSTOM MOVE SPEEDS; 22:0x log: in ADS the game asks for speed level 1, walk, even at full stick --
+    // the hip asks 2, run -- so "1 = the run speed" was the walk): the graph gets run while the game asks walk in ADS
+    // with the stick past 0.7; the game's logic keeps reading its own walk. (Not with the custom ADS state: the game's
+    // ADS is left as it is.)
+    if (i == 3 && settings::kMoveSpeedCustom && !settings::kCustomAdsState && g_adsWant[0].load(std::memory_order_relaxed) == 1 &&
+        g_ghGame[3].load(std::memory_order_relaxed) == 1 && MoveStickLength() >= 0.7f)
+        return 2;
+    return -1;
+}
+
+// The graph's own value (the original read slot), -1 if it can't be read.
+int GhGraphValue(uintptr_t obj, int i)
+{
+    const uintptr_t cell = g_sigOrigCell[kGhIsFlag[i] ? 4 : 3];
+    if (!obj || !cell)
+        return -1;
+    using ReadFn = uint64_t (*)(uintptr_t, uint32_t, void*);
+    if (kGhIsFlag[i])
+    {
+        uint8_t v = 0xFF;
+        reinterpret_cast<ReadFn>(cell)(obj, kGhId[i], &v);
+        return v == 0xFF ? -1 : (v != 0 ? 1 : 0);
+    }
+    int32_t v = -1;
+    reinterpret_cast<ReadFn>(cell)(obj, kGhId[i], &v);
+    return v;
+}
+
+void GhSetGraph(uintptr_t obj, int i, int v)
+{
+    const uintptr_t cell = g_sigOrigCell[kGhIsFlag[i] ? 2 : 0];
+    if (!obj || !cell || v < 0)
+        return;
+    using SetFn = uint64_t (*)(uintptr_t, uint32_t, uint64_t, uint64_t, void*);
+    reinterpret_cast<SetFn>(cell)(obj, kGhId[i], kGhIsFlag[i] ? static_cast<uint64_t>(v != 0) : static_cast<uint64_t>(static_cast<uint32_t>(v)), 0, nullptr);
+}
+
+// Each frame, on the game thread (obj = the input object the stubs sit on).
+void GdFrame(uintptr_t obj); // GRAPH INPUT DIFF, below
+void GhApply(uintptr_t obj)
+{
+    static int logs = 0;
+    for (int i = 0; i < kGhCount; ++i)
+    {
+        const int f = GhForcedValue(i);
+        const bool before = g_ghForced[i].load(std::memory_order_relaxed);
+        if (f < 0)
+        {
+            if (before)
+            {
+                // Back to the game's value (the graph has ours).
+                const int game = g_ghGame[i].load(std::memory_order_relaxed);
+                GhSetGraph(obj, i, game);
+                g_ghForced[i].store(false, std::memory_order_relaxed);
+                if (logs++ < 200)
+                    BPVR_LOG("shooter stance: input 0x%08X back to the game's %d (game stance %d, speed level %d)", kGhId[i], game, g_ghGame[0].load(),
+                             g_ghGame[3].load());
+            }
+            continue;
+        }
+        const int graph = GhGraphValue(obj, i);
+        if (!before)
+        {
+            // The graph holds the game's value until now.
+            if (graph >= 0)
+                g_ghGame[i].store(graph, std::memory_order_relaxed);
+            g_ghForced[i].store(true, std::memory_order_relaxed);
+            if (logs++ < 200)
+                BPVR_LOG("shooter stance: input 0x%08X forced to %d (the game's %d)", kGhId[i], f, graph);
+        }
+        else if (graph != f)
+            g_ghResets.fetch_add(1, std::memory_order_relaxed);
+        if (graph != f)
+            GhSetGraph(obj, i, f);
+    }
+    // HOLD ROOT IN SHOOTER STANCE: the stance shifts / turns the root, as in the game's own ADS.
+    if (g_ghForced[0].load(std::memory_order_relaxed))
+        g_bodyHoldUntil.store(GetTickCount64() + 1500, std::memory_order_relaxed);
+    GdFrame(obj); // (GRAPH INPUT DIFF)
+}
+
+// The game's push of a forced input (kinds 0 / 2, before its slot): recorded, then rewritten to ours.
+void GhOnPush(uint32_t id, int kind, uint8_t* frame)
+{
+    const int i = GhIndex(id);
+    if (i < 0 || (kind == 2) != kGhIsFlag[i])
+        return;
+    uint64_t* r8 = reinterpret_cast<uint64_t*>(frame + 0xF0);
+    const int v = kGhIsFlag[i] ? static_cast<int>(static_cast<uint8_t>(*r8) != 0) : static_cast<int>(static_cast<uint32_t>(*r8));
+    g_ghGame[i].store(v, std::memory_order_relaxed);
+    const int f = GhForcedValue(i);
+    if (f >= 0 && f != v)
+        *r8 = kGhIsFlag[i] ? static_cast<uint64_t>(f != 0) : static_cast<uint64_t>(static_cast<uint32_t>(f));
+}
+
+// GETSTANCE PER CALLER (settings::kMoveSpeedCustom, kAdsFacingTest; 2026-12-05, user: "how does our state 1 differ from the
+// game's functions for setting ADS state? That should be where we can learn to manipulate movement speed and locking
+// the root to the forward direction through the game code"). GetStance GRB.exe+29D4B60 reads flag 0x76E084B5, flag
+// 0x23793BFD, then variable 0x4898B86A through the read stubs (3 = variable 1 and a flag). At the first read the stack
+// is walked (RtWalk) to the GetStance call it belongs to; the two later reads of that call use the answer. The 36 call
+// sites (GRB.exe+ the CALL; returns +5, checked once at run time: E8 to GetStance):
+//   0 the stance machinery (never changed): SetStance 2A1E040, the push 2A3B120 (two), GRB.exe+2A23B40 (writes +0x650)
+//   1 the movement speed factor GRB.exe+35A8C30 (posture stat x, in ADS, stat [GRB.exe+5B5E990] x the gun's +0xE4;
+//     used by the movement step GRB.exe+3616470 and GRB.exe+35FBC40)
+//   2 GRB.exe+2A32780 (+0xE8 from "stance 2 / 3", then a transform into +0x70..+0xA8)
+//   3 the locomotion speed controller (29D4C10 animation speed, 29D5C30 mode, 29E1EC0 desired, 29E2050)
+//   4 the others
+struct GhSite
+{
+    uint32_t call;
+    int8_t group;
+};
+constexpr GhSite kGhSites[] = {
+    {0x2A1E058, 0}, {0x2A3B1DD, 0}, {0x2A3B238, 0}, {0x2A2430D, 0}, {0x35A8CD3, 1}, {0x2A333E7, 2}, {0x29D4CB0, 3}, {0x29D5C40, 3},
+    {0x29E1F38, 3}, {0x29E209E, 3}, {0x1F0FEDD, 4}, {0x224C081, 4}, {0x29CCEC2, 4}, {0x29EDAF0, 4}, {0x2A3D1D2, 4}, {0x2A62559, 4},
+    {0x2FFCCE5, 4}, {0x31CE28C, 4}, {0x348B64E, 4}, {0x35042E3, 4}, {0x3504BA0, 4}, {0x3505249, 4}, {0x3507068, 4}, {0x35072CA, 4},
+    {0x3535DF5, 4}, {0x353B5B6, 4}, {0x35418F2, 4}, {0x354E6F5, 4}, {0x354F21A, 4}, {0x35799A0, 4}, {0x357B5F5, 4}, {0x35DA7B3, 4},
+    {0x35F3F89, 4}, {0x3613D3F, 4}, {0x36148BA, 4}, {0x3614945, 4},
+};
+constexpr int kGhSiteCount = static_cast<int>(sizeof(kGhSites) / sizeof(kGhSites[0]));
+constexpr uintptr_t kGetStance = 0x29D4B60, kGetStanceEnd = 0x29D4B60 + 154;
+thread_local int t_ghSite = -1; // the GetStance call being read (index into kGhSites), -1 none
+std::atomic<int> g_ghSiteHits[kGhSiteCount];
+std::atomic<int> g_ghSiteAnswered[kGhSiteCount];
+std::atomic<long long> g_ghWalkTicks{0}; // QPC ticks spent finding GetStance's caller (since the last 1 s log)
+
+bool GhSitesChecked()
+{
+    static int state = 0; // 0 unchecked, 1 ok
+    if (state)
+        return true;
+    int bad = 0;
+    for (int k = 0; k < kGhSiteCount; ++k)
+    {
+        uint8_t op = 0;
+        int32_t rel = 0;
+        const uintptr_t at = Base() + kGhSites[k].call;
+        if (!Read(at, &op) || !Read(at + 1, &rel) || op != 0xE8 || at + 5 + static_cast<intptr_t>(rel) != Base() + kGetStance)
+        {
+            ++bad;
+            BPVR_LOG("getstance per caller: GRB.exe+%X is not a call to GetStance (byte %02X)", kGhSites[k].call, op);
+        }
+    }
+    BPVR_LOG("getstance per caller: %d call sites checked, %d not a direct call", kGhSiteCount, bad);
+    state = 1;
+    return true;
+}
+
+// The GetStance call this read belongs to, -1 if it isn't one of the table's.
+__declspec(noinline) int GhFindSite()
+{
+    static const bool checked = GhSitesChecked();
+    (void)checked;
+    uintptr_t frames[10];
+    const int n = RtWalk(frames, 10);
+    const uintptr_t base = Base();
+    for (int k = 0; k + 1 < n; ++k)
+        if (frames[k] >= base + kGetStance && frames[k] < base + kGetStanceEnd)
+        {
+            const uintptr_t ret = frames[k + 1];
+            for (int s = 0; s < kGhSiteCount; ++s)
+                if (ret == base + kGhSites[s].call + 5)
+                    return s;
+            return -1;
+        }
+    return -1;
+}
+
+// What this GetStance call is told: -1 the default, 1 hip (variable 2), 3 ADS (variable 1 + aiming flag).
+int GhSiteAnswer(int site)
+{
+    if (site < 0)
+        return -1;
+    const int group = kGhSites[site].group;
+    if (group == 1)
+        return settings::kMoveSpeedCustom && !settings::kCustomAdsState && g_adsWant[0].load(std::memory_order_relaxed) == 1 ? 1 : -1; // (the game in ADS)
+    const int test = settings::kAdsFacingTest;
+    if (group == 0 || !test || g_adsWant[0].load(std::memory_order_relaxed) == 1)
+        return -1;
+    return test == 1 || test == group ? 3 : -1;
+}
+
+// CUSTOM MOVE SPEEDS (settings::kMoveSpeedCustom and the six multipliers; 2026-12-05, user: "a speed setting for two
+// modes, ADS and Default, split into forward, lateral, and backwards multipliers. All 0-1 where 1 is the game's max
+// running speed (not sprint speed)"). The movement step GRB.exe+3616470 (and GRB.exe+35FBC40, the driver's +0x6C0 speed
+// for the animation) scales the move by GRB.exe+35A8C30(driver, speed level 0x6C7B0D3C, posture 0x8ACFFE95):
+//   the posture's speed stat [GRB.exe+5B5E928] stand / [5B5E920] crouch / [5B5E918] prone, x [5B5E930] at speed
+//   level 3 (sprint), x [5B5E990] (ADS) and the gun's ADS mobility (+0xE4) when GetStance says 3.
+// Stats are read with GRB.exe+26DA490(stats, descriptor): the entity's stat component (GRB.exe+20AA220(entity), the
+// entity = GRB.exe+295B480(driver)) +0x48 -> slot +0xE0(object, descriptor) -> float, else the descriptor's +0x28.
+// The player's stat object gets its own vtable copy with +0xE0 wrapped: a posture speed stat comes back x g_moveMult
+// (this frame's: forward / lateral / backward of the mode blended by the stick's direction, the stick the game gets,
+// relative to the view; 1 while sprinting). The posture stat is read just before the speed factor's GetStance, so it
+// marks the thread (t_speedPending): that GetStance call, checked with a stack walk, is answered "hip" while the game is
+// in ADS -- no ADS slowdown, 1 = the run speed in ADS too.
+std::atomic<float> g_moveStickX{0.0f}, g_moveStickY{0.0f};
+std::atomic<float> g_moveMult{1.0f};
+using StatFn = float (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+constexpr int kStatSlots = 256;
+uintptr_t g_statVtCopy[kStatSlots + 1] = {};
+uintptr_t g_statVtOrig = 0;
+StatFn g_origStat = nullptr;
+std::atomic<uintptr_t> g_statObject{0};
+constexpr int kStatCount = 5;
+constexpr uintptr_t kStatDescAt[kStatCount] = {0x5B5E928, 0x5B5E920, 0x5B5E918, 0x5B5E930, 0x5B5E990}; // stand crouch prone sprint ADS
+std::atomic<uintptr_t> g_statDesc[kStatCount];
+std::atomic<float> g_statLast[kStatCount]; // the game's own values, last read
+std::atomic<int> g_speedScaled{0}, g_speedHipAnswered{0}, g_speedMismatch{0};
+thread_local bool t_speedPending = false;
+
+float StatHook(void* self, uintptr_t desc, uintptr_t a3, uintptr_t a4)
+{
+    const float r = g_origStat(self, desc, a3, a4);
+    if (reinterpret_cast<uintptr_t>(self) != g_statObject.load(std::memory_order_relaxed) || !desc)
+        return r;
+    int k = -1;
+    for (int i = 0; i < kStatCount; ++i)
+        if (desc == g_statDesc[i].load(std::memory_order_relaxed))
+        {
+            k = i;
+            break;
+        }
+    if (k < 0)
+    {
+        t_speedPending = false; // (another stat: not the speed factor)
+        return r;
+    }
+    g_statLast[k].store(r, std::memory_order_relaxed);
+    if (k > 2)
+        return r; // (sprint / ADS: kept)
+    t_speedPending = true;
+    if (!settings::kMoveSpeedCustom)
+        return r;
+    g_speedScaled.fetch_add(1, std::memory_order_relaxed);
+    return r * g_moveMult.load(std::memory_order_relaxed);
+}
+
+float MoveStickLength()
+{
+    const float x = g_moveStickX.load(std::memory_order_relaxed), y = g_moveStickY.load(std::memory_order_relaxed);
+    return sqrtf(x * x + y * y);
+}
+
+void StoreMoveStick(float x, float y)
+{
+    g_moveStickX.store(x, std::memory_order_relaxed);
+    g_moveStickY.store(y, std::memory_order_relaxed);
+}
+
+// Each frame on the game thread: this frame's multiplier; the stat object hooked (looked up again every 2 s).
+void MoveSpeedFrame()
+{
+    {
+        static float last = 1.0f;
+        float m = 1.0f;
+        // CUSTOM ADS STATE: the ADS multipliers are its, and the game's own ADS (LT) keeps its own speed.
+        const bool gameAds = g_adsWant[0].load(std::memory_order_relaxed) == 1;
+        if (settings::kMoveSpeedCustom && g_ghGame[3].load(std::memory_order_relaxed) != 3 && !(settings::kCustomAdsState && gameAds))
+        {
+            const float x = g_moveStickX.load(std::memory_order_relaxed), y = g_moveStickY.load(std::memory_order_relaxed);
+            const float len = sqrtf(x * x + y * y);
+            if (len > 0.15f)
+            {
+                const float dx = x / len, dy = y / len;
+                const bool ads = settings::kCustomAdsState ? CustomAdsActive() : gameAds;
+                const float f = ads ? settings::kAdsSpeedForward : settings::kMoveSpeedForward;
+                const float l = ads ? settings::kAdsSpeedLateral : settings::kMoveSpeedLateral;
+                const float b = ads ? settings::kAdsSpeedBackward : settings::kMoveSpeedBackward;
+                m = (dy >= 0.0f ? f : b) * dy * dy + l * dx * dx;
+            }
+            else
+                m = last; // (stopping: no jump)
+        }
+        last = std::clamp(m, 0.0f, 1.0f);
+        g_moveMult.store(last, std::memory_order_relaxed);
+    }
+    const uintptr_t drv = g_msDriver;
+    static unsigned long long next = 0;
+    const unsigned long long now = GetTickCount64();
+    if (!drv || now < next)
+        return;
+    next = now + 2000;
+    using OneFn = uintptr_t (*)(uintptr_t);
+    const uintptr_t entity = reinterpret_cast<OneFn>(Base() + 0x295B480)(drv);
+    const uintptr_t stats = entity ? reinterpret_cast<OneFn>(Base() + 0x20AA220)(entity) : 0;
+    uintptr_t object = 0, vt = 0;
+    static int warned = 0;
+    if (!stats || !Read(stats + 0x48, &object) || object < 0x10000 || !Read(object, &vt) || !vt)
+    {
+        if (warned++ < 3)
+            BPVR_LOG("custom move speeds: no stat object (driver %p, entity %p, stat component %p, +0x48 %p): speeds not applied",
+                     reinterpret_cast<void*>(drv), reinterpret_cast<void*>(entity), reinterpret_cast<void*>(stats), reinterpret_cast<void*>(object));
+        return;
+    }
+    for (int i = 0; i < kStatCount; ++i)
+    {
+        uintptr_t d = 0;
+        Read(Base() + kStatDescAt[i], &d);
+        g_statDesc[i].store(d, std::memory_order_relaxed);
+    }
+    const uintptr_t mine = reinterpret_cast<uintptr_t>(&g_statVtCopy[1]);
+    if (vt == mine)
+    {
+        g_statObject.store(object, std::memory_order_relaxed);
+        return;
+    }
+    if (vt < Base() || vt >= Base() + 0x8000000)
+        return;
+    if (g_statVtOrig && g_statVtOrig != vt)
+    {
+        if (warned++ < 3)
+            BPVR_LOG("custom move speeds: the stat object's vtable is now GRB.exe+%llX (copy made of GRB.exe+%llX): not hooking it",
+                     static_cast<unsigned long long>(vt - Base()), static_cast<unsigned long long>(g_statVtOrig - Base()));
+        return;
+    }
+    if (!g_statVtOrig)
+    {
+        uintptr_t copy[kStatSlots + 1];
+        if (!ReadBytes(vt - 8, copy, sizeof(copy)))
+            return;
+        g_origStat = reinterpret_cast<StatFn>(copy[1 + 0xE0 / 8]);
+        copy[1 + 0xE0 / 8] = reinterpret_cast<uintptr_t>(&StatHook);
+        memcpy(g_statVtCopy, copy, sizeof(copy));
+        g_statVtOrig = vt;
+    }
+    g_statObject.store(object, std::memory_order_relaxed);
+    if (WriteBytes(object, &mine, sizeof(mine)))
+        BPVR_LOG("custom move speeds: the player's stat object %p (stat component %p +0x48, vtable GRB.exe+%llX, slot +0xE0 = GRB.exe+%llX) now goes "
+                 "through ours; descriptors stand %p crouch %p prone %p sprint %p ADS %p",
+                 reinterpret_cast<void*>(object), reinterpret_cast<void*>(stats), static_cast<unsigned long long>(vt - Base()),
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_origStat) - Base()), reinterpret_cast<void*>(g_statDesc[0].load()),
+                 reinterpret_cast<void*>(g_statDesc[1].load()), reinterpret_cast<void*>(g_statDesc[2].load()), reinterpret_cast<void*>(g_statDesc[3].load()),
+                 reinterpret_cast<void*>(g_statDesc[4].load()));
+}
+
+// The graph values and the game's, for the 1 s log.
+void GhDescribe(char* out, size_t n, uintptr_t obj)
+{
+    char sites[700] = "";
+    size_t used = 0;
+    for (int s = 0; s < kGhSiteCount && used + 24 < sizeof(sites); ++s)
+    {
+        const int hits = g_ghSiteHits[s].exchange(0), answered = g_ghSiteAnswered[s].exchange(0);
+        if (hits)
+            used += static_cast<size_t>(snprintf(sites + used, sizeof(sites) - used, " %X:%d/%d", kGhSites[s].call, answered, hits));
+    }
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const double walkMs = 1000.0 * static_cast<double>(g_ghWalkTicks.exchange(0)) / static_cast<double>(freq.QuadPart);
+    // The measured ground speed and the driver's speed fields (the movement scalar GRB.exe+29E1E90 = +0x6B4, or +0x250
+    // when that is the sentinel, x +0x6C0; +0x6BC the other path's; +0x1A16 the movement step's flags).
+    const int sn = g_msSpeedN.exchange(0);
+    const float avg = sn ? g_msSpeedSum.exchange(0.0f) / static_cast<float>(sn) : 0.0f, top = g_msSpeedTop.exchange(0.0f);
+    float f6b4 = 0.0f, f250 = 0.0f, f6c0 = 0.0f, f6bc = 0.0f;
+    uint8_t b1a16 = 0;
+    if (const uintptr_t d = g_msDriver)
+    {
+        Read(d + 0x6B4, &f6b4);
+        Read(d + 0x250, &f250);
+        Read(d + 0x6C0, &f6c0);
+        Read(d + 0x6BC, &f6bc);
+        Read(d + 0x1A16, &b1a16);
+    }
+    const int head = snprintf(out, n, "measured %.2f m/s (top %.2f, %d frames); driver +0x6B4 %.3f +0x250 %.3f +0x6C0 %.3f +0x6BC %.3f +0x1A16 %02X; ",
+                              avg, top, sn, f6b4, f250, f6c0, f6bc, b1a16);
+    if (head < 0 || static_cast<size_t>(head) >= n)
+        return;
+    out += head;
+    n -= static_cast<size_t>(head);
+    snprintf(out, n, "move x%.2f (stick %.2f %.2f, %s; game stats stand %.3f crouch %.3f prone %.3f sprint %.3f ADS %.3f; scaled %d, speed factor "
+                     "told hip %d, not it %d); shooter stance %d: graph stance %d flags %d %d, game's %d %d %d level %d, re-set %d; GetStance calls "
+                     "(answered/all by GRB.exe+ call, %.2f ms finding them):%s",
+             g_moveMult.load(), g_moveStickX.load(), g_moveStickY.load(), CustomAdsActive() ? "custom ADS" : g_adsWant[0].load() == 1 ? "ADS" : "default", g_statLast[0].load(),
+             g_statLast[1].load(), g_statLast[2].load(), g_statLast[3].load(), g_statLast[4].load(), g_speedScaled.exchange(0),
+             g_speedHipAnswered.exchange(0), g_speedMismatch.exchange(0), GhShooterActive() ? 1 : 0, GhGraphValue(obj, 0), GhGraphValue(obj, 1),
+             GhGraphValue(obj, 2), g_ghGame[0].load(), g_ghGame[1].load(), g_ghGame[2].load(), g_ghGame[3].load(), g_ghResets.exchange(0), walkMs, sites);
+}
+
+// GRAPH INPUT DIFF (2026-12-06, user: "the 0-1 is the regular ADS speed modifier, not the hip speed" -- the ADS 1 must
+// be the hip run). The movement is the graph's root motion x the posture stat (the movement step GRB.exe+3616470); the
+// speed controller's rate ctrl+0x30 (desired / animation speed) is used only in desired-table mode 1 (GRB.exe+2A3AB50,
+// the mode's only caller), and ADS is mode 2 (09:38 log: "rate 1.000", desired 1.5 unused). In ADS the graph walks even
+// with speed level 2 forced, while the hip with the same three stance inputs ran in the ADS pose (the shooter stance
+// mask test, masks 5 / 7). So some other graph input differs: every input the game pushes is recorded while moving
+// (stick past 0.7, not sprinting) at the hip (bucket 0) and in the game's ADS (bucket 1) -- variables and flags also
+// read back from the graph each second -- and the ones that differ are logged every 20 s.
+struct GdEntry
+{
+    std::atomic<uint32_t> id{0};
+    std::atomic<int> kind{-1};
+    std::atomic<uintptr_t> ret{0};
+    std::atomic<unsigned> seen{0};       // bit per bucket
+    std::atomic<uint32_t> last[2]{};     // variables / flags: the last value
+    std::atomic<float> lo[2]{}, hi[2]{}; // floats: the range
+};
+constexpr int kGdSlots = 2048;
+GdEntry g_gd[kGdSlots];
+std::atomic<int> g_gdRecords[2]{};
+
+int GdBucket()
+{
+    if (g_ghGame[3].load(std::memory_order_relaxed) == 3 || MoveStickLength() < 0.7f)
+        return -1;
+    return g_adsWant[0].load(std::memory_order_relaxed) == 1 ? 1 : 0;
+}
+
+GdEntry* GdFind(uint32_t id, int kind, bool add)
+{
+    const unsigned h = (id * 2654435761u) >> 21;
+    for (int k = 0; k < 64; ++k)
+    {
+        GdEntry& e = g_gd[(h + k) & (kGdSlots - 1)];
+        uint32_t cur = e.id.load(std::memory_order_acquire);
+        if (cur == 0)
+        {
+            if (!add)
+                return nullptr;
+            if (e.id.compare_exchange_strong(cur, id))
+            {
+                e.kind.store(kind);
+                return &e;
+            }
+        }
+        if (cur == id && e.kind.load(std::memory_order_relaxed) == kind)
+            return &e;
+    }
+    return nullptr;
+}
+
+void GdStore(GdEntry& e, int b, int kind, uint32_t bits)
+{
+    if (kind == 1)
+    {
+        float x = 0.0f;
+        memcpy(&x, &bits, 4);
+        if (!(e.seen.load(std::memory_order_relaxed) & (1u << b)))
+            e.lo[b].store(x), e.hi[b].store(x);
+        else
+        {
+            if (x < e.lo[b].load(std::memory_order_relaxed))
+                e.lo[b].store(x);
+            if (x > e.hi[b].load(std::memory_order_relaxed))
+                e.hi[b].store(x);
+        }
+    }
+    e.last[b].store(bits, std::memory_order_relaxed);
+    e.seen.fetch_or(1u << b, std::memory_order_relaxed);
+}
+
+// A push (kinds 0-2, after GhOnPush's rewrite: what the graph gets).
+void GdPush(uint32_t id, int kind, const uint8_t* frame)
+{
+    const int b = GdBucket();
+    if (b < 0)
+        return;
+    GdEntry* e = GdFind(id, kind, true);
+    if (!e)
+        return;
+    uint32_t bits = 0;
+    if (kind == 1)
+        memcpy(&bits, frame + 0x50, 4);
+    else
+    {
+        const uint64_t r8 = *reinterpret_cast<const uint64_t*>(frame + 0xF0);
+        bits = kind == 2 ? static_cast<uint32_t>(static_cast<uint8_t>(r8) != 0) : static_cast<uint32_t>(r8);
+    }
+    uintptr_t none = 0;
+    e->ret.compare_exchange_strong(none, *reinterpret_cast<const uintptr_t*>(frame + 0xD8));
+    GdStore(*e, b, kind, bits);
+    g_gdRecords[b].fetch_add(1, std::memory_order_relaxed);
+}
+
+// Each frame from GhApply: the graph's variables / flags read back once a second; the differences every 20 s.
+void GdFrame(uintptr_t obj)
+{
+    static unsigned long long nextRead = 0, nextDump = 0;
+    static int dumps = 0, lastRecords[2] = {};
+    const unsigned long long now = GetTickCount64();
+    const int b = GdBucket();
+    if (b >= 0 && now >= nextRead && obj)
+    {
+        nextRead = now + 1000;
+        using ReadFn = uint64_t (*)(uintptr_t, uint32_t, void*);
+        for (GdEntry& e : g_gd)
+        {
+            const uint32_t id = e.id.load(std::memory_order_acquire);
+            const int kind = e.kind.load(std::memory_order_relaxed);
+            if (!id || (kind != 0 && kind != 2))
+                continue;
+            const uintptr_t cell = g_sigOrigCell[kind == 2 ? 4 : 3];
+            if (!cell)
+                continue;
+            if (kind == 2)
+            {
+                uint8_t v = 0xFF;
+                reinterpret_cast<ReadFn>(cell)(obj, id, &v);
+                if (v != 0xFF)
+                    GdStore(e, b, kind, v != 0);
+            }
+            else
+            {
+                int32_t v = INT32_MIN;
+                reinterpret_cast<ReadFn>(cell)(obj, id, &v);
+                if (v != INT32_MIN)
+                    GdStore(e, b, kind, static_cast<uint32_t>(v));
+            }
+        }
+    }
+    if (now < nextDump || dumps >= 8)
+        return;
+    const int r0 = g_gdRecords[0].load(), r1 = g_gdRecords[1].load();
+    if (r0 - lastRecords[0] < 200 || r1 - lastRecords[1] < 200)
+        return;
+    nextDump = now + 20000;
+    lastRecords[0] = r0, lastRecords[1] = r1;
+    ++dumps;
+    char line[1800];
+    size_t used = 0;
+    int listed = 0, part = 0, same = 0;
+    auto flush = [&](bool last) {
+        if (used || last)
+            BPVR_LOG("graph input diff #%d part %d (hip / ADS, running; floats as ranges): %s%s", dumps, ++part, line,
+                     last ? (used ? "; end" : "end") : "");
+        used = 0;
+        line[0] = 0;
+    };
+    line[0] = 0;
+    for (GdEntry& e : g_gd)
+    {
+        const uint32_t id = e.id.load(std::memory_order_acquire);
+        if (!id)
+            continue;
+        const int kind = e.kind.load(std::memory_order_relaxed);
+        const unsigned seen = e.seen.load(std::memory_order_relaxed);
+        char a[48] = "-", c[48] = "-";
+        bool differs = seen != 3;
+        if (kind == 1)
+        {
+            const float l0 = e.lo[0].load(), h0 = e.hi[0].load(), l1 = e.lo[1].load(), h1 = e.hi[1].load();
+            if (seen & 1)
+                snprintf(a, sizeof(a), "%.3g..%.3g", l0, h0);
+            if (seen & 2)
+                snprintf(c, sizeof(c), "%.3g..%.3g", l1, h1);
+            if (seen == 3)
+            {
+                const float eps = 0.02f * (1.0f + std::max(std::max(fabsf(l0), fabsf(h0)), std::max(fabsf(l1), fabsf(h1))));
+                differs = h0 < l1 - eps || h1 < l0 - eps || fabsf((h0 - l0) - (h1 - l1)) > 10.0f * eps;
+            }
+        }
+        else
+        {
+            const uint32_t v0 = e.last[0].load(), v1 = e.last[1].load();
+            if (seen & 1)
+                snprintf(a, sizeof(a), "%d", static_cast<int>(v0));
+            if (seen & 2)
+                snprintf(c, sizeof(c), "%d", static_cast<int>(v1));
+            if (seen == 3)
+                differs = v0 != v1;
+        }
+        if (!differs)
+        {
+            ++same;
+            continue;
+        }
+        const uintptr_t r = e.ret.load();
+        char item[200];
+        const int n = snprintf(item, sizeof(item), "0x%08X %c %s / %s (GRB.exe+%llX)", id, "vfF"[kind == 0 ? 0 : kind == 2 ? 1 : 2], a, c,
+                               r >= Base() ? static_cast<unsigned long long>(r - Base()) : 0ull);
+        if (used + static_cast<size_t>(n) + 8 >= sizeof(line))
+            flush(false);
+        used += static_cast<size_t>(snprintf(line + used, sizeof(line) - used, "%s%s", used ? ", " : "", item));
+        ++listed;
+    }
+    flush(true);
+    BPVR_LOG("graph input diff #%d: %d inputs differ or seen on one side only, %d the same (v variable, f flag, F float; records hip %d ADS %d)",
+             dumps, listed, same, r0, r1);
+}
+
 // The logging window.
 struct SigKey
 {
@@ -7064,18 +7933,27 @@ int SigHit(uintptr_t obj, uint32_t id, const uint8_t* frame, int kind)
         }
     }
     if (kind == 0 || kind == 2)
+    {
+        const uint64_t r8 = *reinterpret_cast<const uint64_t*>(frame + 0xF0); // the game's value (before the graph test's rewrite)
+        GhOnPush(id, kind, const_cast<uint8_t*>(frame));
+        GdPush(id, kind, frame); // (GRAPH INPUT DIFF: what the graph gets)
         for (int i = 0; i < 4; ++i)
             if (id == kAdsStanceIds[i] && kind == kAdsStanceKind[i])
             {
-                const uint64_t r8 = *reinterpret_cast<const uint64_t*>(frame + 0xF0);
                 const int v = kind == 2 ? static_cast<int>(static_cast<uint8_t>(r8) != 0) : static_cast<int>(static_cast<uint32_t>(r8));
                 const int prev = g_adsWant[i].exchange(v);
                 static std::atomic<int> logs{0};
                 if (prev != v && logs.fetch_add(1) < 60)
                     BPVR_DETAIL("ADS stance: the game asks for %s 0x%08X = %d (was %d) from GRB.exe+%llX", kSigKindName[kind], id, v, prev,
                                 ret >= Base() ? static_cast<unsigned long long>(ret - Base()) : 0ull);
+                if (i == 0)
+                    MoveSpeedWatch(obj, frame);
                 return 0;
             }
+        return 0;
+    }
+    if (kind == 1)
+        GdPush(id, kind, frame); // (GRAPH INPUT DIFF)
     if (kind == 1)
         for (int i = 0; i < kAimInCount; ++i)
             if (id == kAimInIds[i])
@@ -7083,6 +7961,12 @@ int SigHit(uintptr_t obj, uint32_t id, const uint8_t* frame, int kind)
                 float x = 0.0f;
                 memcpy(&x, frame + 0x50, 4);
                 g_aimIn[i].store(x, std::memory_order_relaxed);
+                if (i == 0)
+                {
+                    GhApply(obj);              // (each frame)
+                    MoveSpeedWatch(obj, frame); // (each frame; the stance push only on changes)
+                    MoveSpeedFrame();           // (CUSTOM MOVE SPEEDS; needs the driver MoveSpeedWatch found)
+                }
                 return 0;
             }
     if (kind != 1 || id != kReloadAnimSignal)
@@ -7112,14 +7996,80 @@ int SigHit(uintptr_t obj, uint32_t id, const uint8_t* frame, int kind)
     return 1;
 }
 
-// The read stubs' call, after the game's read (kind 3 variable -> int, 4 flag -> byte). It answered the dropped ADS
-// stance reads; with that drop removed (v0.75) it leaves the game's result alone (the stubs stay for future use).
+// The read stubs' call, after the game's read (kind 3 variable -> int, 4 flag -> byte). SHOOTER STANCE: a read of an
+// input it forces is answered with the game's own value; any other read of those inputs is the game's value too
+// (recorded). (The old "strafe facing" test answered the reads the same way but only rewrote the game's pushes, which
+// at the hip never happen -- so it never reached the graph.) Then GETSTANCE PER CALLER: inside a GetStance call that
+// the settings change, its answer.
 void SigRead(uintptr_t obj, uint32_t id, void* out, int kind)
 {
     (void)obj;
-    (void)id;
-    (void)out;
-    (void)kind;
+    if (!out)
+        return;
+    const int i = GhIndex(id);
+    if (i >= 0 && (kind == 4) == kGhIsFlag[i])
+    {
+        if (!g_ghForced[i].load(std::memory_order_relaxed))
+        {
+            const int v = kGhIsFlag[i] ? static_cast<int>(*static_cast<const uint8_t*>(out) != 0) : *static_cast<const int32_t*>(out);
+            if (v >= 0 && v <= 16) // (a failed read leaves the caller's buffer as it was)
+                g_ghGame[i].store(v, std::memory_order_relaxed);
+        }
+        else if (const int game = g_ghGame[i].load(std::memory_order_relaxed); game >= 0)
+        {
+            if (kGhIsFlag[i])
+                *static_cast<uint8_t*>(out) = static_cast<uint8_t>(game != 0);
+            else
+                *static_cast<int32_t*>(out) = game;
+        }
+    }
+    // GetStance reads flag 0x76E084B5 first: find its caller there -- after a posture speed stat (CUSTOM MOVE SPEEDS, the
+    // speed factor's call) or for the facing test.
+    if (kind == 4 && id == 0x76E084B5)
+    {
+        const bool speed = t_speedPending;
+        t_speedPending = false;
+        const bool need = (speed && settings::kMoveSpeedCustom && !settings::kCustomAdsState && g_adsWant[0].load(std::memory_order_relaxed) == 1) ||
+                          settings::kAdsFacingTest != 0;
+        int site = -1;
+        if (need)
+        {
+            LARGE_INTEGER t0, t1;
+            QueryPerformanceCounter(&t0);
+            site = GhFindSite();
+            QueryPerformanceCounter(&t1);
+            g_ghWalkTicks.fetch_add(t1.QuadPart - t0.QuadPart, std::memory_order_relaxed);
+            if (site >= 0)
+                g_ghSiteHits[site].fetch_add(1, std::memory_order_relaxed);
+            if (speed && (site < 0 || kGhSites[site].group != 1))
+                g_speedMismatch.fetch_add(1, std::memory_order_relaxed);
+        }
+        t_ghSite = site;
+    }
+    const int site = t_ghSite;
+    if (site < 0)
+        return;
+    const bool isVar = kind == 3 && id == 0x4898B86A;
+    if (!isVar && !(kind == 4 && (id == 0x76E084B5 || id == 0x23793BFD)))
+        return;
+    const int answer = GhSiteAnswer(site);
+    if (answer == 1 && isVar)
+        *static_cast<int32_t*>(out) = 2; // hip (GetStance: variable 2 -> 1)
+    else if (answer == 3)
+    {
+        if (isVar)
+            *static_cast<int32_t*>(out) = 1; // ADS (with the aiming flag -> 3)
+        else if (id == 0x76E084B5)
+            *static_cast<uint8_t*>(out) = 1;
+    }
+    if (isVar)
+    {
+        if (answer > 0)
+            g_ghSiteAnswered[site].fetch_add(1, std::memory_order_relaxed);
+        if (answer == 1)
+            g_speedHipAnswered.fetch_add(1, std::memory_order_relaxed);
+        t_ghSite = -1;
+    }
 }
 
 // The stubs (one block): requests (kinds 0-2) keep the argument registers in the caller's home area, xmm0-5 and the
@@ -7645,6 +8595,8 @@ unsigned long long g_eyeTick = 0;
 void AdsAlignFrame(bool inHands)
 {
     using namespace settings;
+    g_holdInHands.store(inHands, std::memory_order_relaxed); // (HOLD ADS STANCE)
+    g_holdInHandsTick.store(GetTickCount64(), std::memory_order_relaxed);
     GunAim a;
     {
         std::lock_guard<std::mutex> lock(g_aimMutex);
@@ -8111,6 +9063,55 @@ void BoneMotionLog(IkShared& s)
     memset(s.chainCapsule, 0, sizeof(s.chainCapsule));
 }
 
+// SHOOTER STANCE LEGS (2026-12-05, user: with the shooter stance and "Lock root to camera forward" "the feet walk at a
+// slight angle since the root is normally slightly rotated right in shooter stance ... counter rotate the hips down from
+// the root's desired rotation that we overwrite"). No setting: while the shooter stance is on and the root's rotation is
+// replaced by the camera's, the legs rig (bone Hips, the root's other child; the upper body is under Spine) gets the
+// difference back, D = camera root^-1 * animated root, about the root's origin (its local position and rotation turned
+// by D), so the legs and feet stay where the animation put them while the upper body faces the camera. The turn is
+// capped at 90 deg.
+std::atomic<int> g_legsCountered{0};
+std::atomic<float> g_legsCounterDeg{0.0f};
+void ShooterLegsCounter(const IkShared& s, uintptr_t bones, std::vector<float>& raw, const float animQ[4], const float faceQ[4], int count)
+{
+    if (!g_ghForced[0].load(std::memory_order_relaxed) || s.legs <= 0 || s.legs >= count)
+        return;
+    float inv[4], d[4];
+    QConj(faceQ, inv);
+    QuatMul(inv, animQ, d);
+    NormalizeQuat(d);
+    if (d[3] < 0.0f)
+        for (float& c : d)
+            c = -c;
+    float ang = 2.0f * std::acos(std::fmin(1.0f, d[3]));
+    const float cap = 1.5707963f;
+    if (ang > cap)
+    {
+        // Same axis, 90 deg.
+        const float sn = std::sqrt(std::fmax(1e-12f, 1.0f - d[3] * d[3]));
+        const float h = 0.5f * cap, k = std::sin(h) / sn;
+        d[0] *= k, d[1] *= k, d[2] *= k, d[3] = std::cos(h);
+        ang = cap;
+    }
+    float* L = &raw[8 * static_cast<size_t>(s.legs)];
+    // Still our own last write (not re-animated since): not turned twice. (Rotation only: ROOT MODE 3 moves this bone's
+    // position after us and keeps its own "still ours" check.)
+    static float lastRot[4] = {};
+    if (memcmp(L + 4, lastRot, sizeof(lastRot)) == 0)
+        return;
+    float p[3], q[4];
+    QuatRotate(d, L, p);
+    QuatMul(d, L + 4, q);
+    NormalizeQuat(q);
+    memcpy(L, p, sizeof(p));
+    memcpy(L + 4, q, sizeof(q));
+    WriteBytes(bones + 0x20 * static_cast<uintptr_t>(s.legs), p, sizeof(p));
+    WriteBytes(bones + 0x20 * static_cast<uintptr_t>(s.legs) + 0x10, q, sizeof(q));
+    memcpy(lastRot, q, sizeof(lastRot));
+    g_legsCountered.fetch_add(1, std::memory_order_relaxed);
+    g_legsCounterDeg.store(ang * 57.29578f, std::memory_order_relaxed);
+}
+
 // ROOT FACES THE CAMERA (settings::kRootFacesCamera): the camera's yaw in the character's (capsule's) frame, radians,
 // +left (1 the game camera, 2 the headset). False when off or the source is stale. The root's rotation is then the
 // base facing turned by it; the head lock's turn limit is measured from it (the body's facing is no longer the capsule's).
@@ -8464,6 +9465,46 @@ void ApplyPoseEdits(int point)
             ref.resize(raw.size());
             ok = ReadBytes(rh.bones, ref.data(), ref.size() * sizeof(float));
         }
+        // REFERENCE WATCH (test, 2026-12-05): camera vs chest locals showed Spine1 / Spine2's own rotation latching after
+        // each move with every part off, where both come from this "static" reference pose. Is it static? Each bone of
+        // the chest chain against the first copy seen (deg / cm), per 2 s.
+        if (ok && capture)
+        {
+            static std::vector<float> first;
+            static uintptr_t firstOwner = 0;
+            static float maxDeg[6] = {}, maxCm[6] = {};
+            static unsigned long long nextLog = 0;
+            static int logs = 0;
+            if (firstOwner != s.owner || first.size() != ref.size())
+            {
+                first = ref;
+                firstOwner = s.owner;
+            }
+            const int bs[6] = {0, s.hips, s.spine, s.chest, s.neck, s.head};
+            for (int i = 0; i < 6; ++i)
+            {
+                const int b = bs[i];
+                if (b < 0 || b >= h.count)
+                    continue;
+                const float* a = &first[8 * static_cast<size_t>(b)];
+                const float* c = &ref[8 * static_cast<size_t>(b)];
+                const float dot = std::fabs(a[4] * c[4] + a[5] * c[5] + a[6] * c[6] + a[7] * c[7]);
+                maxDeg[i] = std::fmax(maxDeg[i], 2.0f * std::acos(std::fmin(1.0f, dot)) * 57.29578f);
+                maxCm[i] = std::fmax(maxCm[i], std::sqrt((a[0] - c[0]) * (a[0] - c[0]) + (a[1] - c[1]) * (a[1] - c[1]) + (a[2] - c[2]) * (a[2] - c[2])) * 100.0f);
+            }
+            const unsigned long long now = GetTickCount64();
+            if (now >= nextLog && logs < 90)
+            {
+                nextLog = now + 2000;
+                ++logs;
+                BPVR_LOG("reference watch (2 s): the reference pose [owner+0x1F0] against its first copy: root %.1f deg %.1f cm | %d %.1f deg %.1f cm | "
+                         "%d %.1f deg %.1f cm | %d %.1f deg %.1f cm | neck %d %.1f deg %.1f cm | head %d %.1f deg %.1f cm; our spine lean / turn edit on: %d",
+                         maxDeg[0], maxCm[0], bs[1], maxDeg[1], maxCm[1], bs[2], maxDeg[2], maxCm[2], bs[3], maxDeg[3], maxCm[3], bs[4], maxDeg[4], maxCm[4],
+                         bs[5], maxDeg[5], maxCm[5], s.relSpine.have ? 1 : 0);
+                for (int i = 0; i < 6; ++i)
+                    maxDeg[i] = maxCm[i] = 0.0f;
+            }
+        }
         if (ok)
         {
             // BODY PARTS: the parts ticked under "Animation off: keep" keep the animation's values.
@@ -8548,9 +9589,12 @@ void ApplyPoseEdits(int point)
                 // has no turn, only the position).
                 if (faceCam)
                 {
+                    float animQ[4];
+                    memcpy(animQ, rq + 4, sizeof(animQ));
                     memcpy(rq + 4, faceQ, sizeof(faceQ));
                     WriteBytes(h.bones + 0x10, faceQ, sizeof(faceQ));
                     ++g_rootFaced;
+                    ShooterLegsCounter(s, h.bones, raw, animQ, faceQ, h.count); // SHOOTER STANCE LEGS
                 }
                 // ROOT MODE 3: THE ROOT'S HORIZONTAL MOTION ON THE LEGS ONLY (2026-12-04, user: with every part off and
                 // mode 3, "the spine translating ... an upper spine bone actually moving rather than leaning"). The whole
@@ -8744,8 +9788,11 @@ void ApplyPoseEdits(int point)
     // ROOT FACES THE CAMERA without Animation off (with it, the root block above writes it).
     if (faceCam && !animOff)
     {
+        float animQ[4];
+        memcpy(animQ, &raw[4], sizeof(animQ));
         WriteLocalRot(h.bones, raw, 0, faceQ);
         ++g_rootFaced;
+        ShooterLegsCounter(s, h.bones, raw, animQ, faceQ, h.count); // SHOOTER STANCE LEGS
     }
     WalkParents(s.parents, raw, &model);
     if (capture)
@@ -8802,7 +9849,25 @@ void ApplyPoseEdits(int point)
             r.have = active;
             return true;
         };
-        const float body[3] = {settings::kBodyRight, settings::kBodyForward, settings::kBodyUp};
+        // THE BODY'S FRAME (2026-12-06, chest leak watch, user: with the root locked to the headset and weapons stowed,
+        // "that deforming chest bone pushing the shoulders in the direction of the game's forward movement direction").
+        // These offsets were in the CAPSULE's frame, which turns to the movement (and holds after a stop); with the root
+        // turned to the camera, the shoulders' 9 cm "forward" pushed them toward the movement (live 10:40-10:43: the
+        // shoulders' midpoint ~10 cm off, on a circle following the capsule's angle, every chest rotation unchanged).
+        // Now they are turned by the root's yaw off its base facing: forward = the way the body faces.
+        float bodyQ[4], bodyQi[4];
+        {
+            const float* rr = &raw[4];
+            const float rootYaw = std::atan2(2.0f * (rr[3] * rr[2] + rr[0] * rr[1]), 1.0f - 2.0f * (rr[1] * rr[1] + rr[2] * rr[2]));
+            const float fy = std::remainder(rootYaw - kRootBaseFacing, 6.2831853f);
+            bodyQ[0] = bodyQ[1] = 0.0f;
+            bodyQ[2] = std::sin(0.5f * fy);
+            bodyQ[3] = std::cos(0.5f * fy);
+            QConj(bodyQ, bodyQi);
+        }
+        const float bodyIn[3] = {settings::kBodyRight, settings::kBodyForward, settings::kBodyUp};
+        float body[3];
+        QuatRotate(bodyQ, bodyIn, body);
         // (The ADS head hold's body shift was added here until 2026-12-03: removed, ADS is to be stopped at the game's
         // own ADS functions instead.)
         const bool bodyOn = body[0] != 0.0f || body[1] != 0.0f || body[2] != 0.0f;
@@ -8864,13 +9929,15 @@ void ApplyPoseEdits(int point)
             });
         if (moved)
             WalkParents(s.parents, raw, &model);
-        // Shoulders: outward (away from the body), up, forward in the character's frame.
+        // Shoulders: outward (away from the body), up, forward in the body's frame (above).
         bool shouldersMoved = false;
         for (int side = 0; side < 2; ++side)
         {
             const int b = s.shoulder[side];
-            const float off[3] = {(side ? 1.0f : -1.0f) * settings::kShoulderOutCm[side] * 0.01f, settings::kShoulderForwardCm[side] * 0.01f,
-                                  settings::kShoulderUpCm[side] * 0.01f};
+            const float offIn[3] = {(side ? 1.0f : -1.0f) * settings::kShoulderOutCm[side] * 0.01f, settings::kShoulderForwardCm[side] * 0.01f,
+                                    settings::kShoulderUpCm[side] * 0.01f};
+            float off[3];
+            QuatRotate(bodyQ, offIn, off);
             if (b >= 0 && s.parents[b] != 0xFFFF)
                 shouldersMoved |= applyRel(s.relShoulder[side], b, off[0] != 0.0f || off[1] != 0.0f || off[2] != 0.0f,
                                            [&](const float* base, float* out) {
@@ -8885,8 +9952,13 @@ void ApplyPoseEdits(int point)
         // character's axes at its pivot.
         if (s.head >= 0 && s.neck >= 0)
         {
-            float e[4];
-            NeckOffset(e);
+            float e[4], et[4];
+            NeckOffset(et);
+            {
+                float t[4];
+                QuatMul(bodyQ, et, t);
+                QuatMul(t, bodyQi, e); // (in the body's frame, above)
+            }
             const bool neckOn = !s.headOn && (settings::kNeckPitchDeg != 0.0f || settings::kNeckYawDeg != 0.0f || settings::kNeckRollDeg != 0.0f);
             shouldersMoved |= applyRel(s.relHead, s.head, neckOn, [&](const float* base, float* out) {
                 const float* nm = &model[8 * static_cast<size_t>(s.neck) + 4];
@@ -9285,6 +10357,138 @@ void ChestWatch(const IkShared& s, int n, const std::vector<float>& locals, int 
     BPVR_LOG("chest watch (%s): capsule %s%.0f deg from the camera; model pose [owner+0x200] minus our locals walked (x right / y fwd / z up "
              "in the capsule's frame):%s",
              where == 0 ? "after our last write" : "frame callback", s.capsuleYawRelValid ? "" : "(no camera) ", s.capsuleYawRel, line);
+}
+
+// CHEST LEAK WATCH (test, 2026-12-06, user: in Erewhon -- weapons stowed, no shooter stance, the root facing the
+// headset -- "there is that deforming chest bone pushing the shoulders in the direction of the game's forward movement
+// direction. So we still need to find how that bone is slipping through our locks"). With the shooter stance the root
+// is held and the ADS pose keeps the torso forward; without it the hip locomotion's torso animation plays under a root
+// turned off the capsule. At the frame callback, per chest-chain bone: its rotation against the root, minus the same in
+// the reference pose [owner+0x1F0] (locals, walked), split into the twist about up (+ left) and the tilt (deg; the
+// rotation vector's x / y parts in the root's frame), min..max a second; the shoulders' midpoint against Spine's in the
+// root's frame (cm, minus the reference's); and the drawn pose [owner+0x200] against ours (max deg / cm). Only while the
+// root faces the camera and the shooter stance isn't forced, moving or within 3 s of it; 300 lines.
+void ChestLeakWatch(const IkShared& s, int n, const std::vector<float>& locals)
+{
+    struct Track
+    {
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+        void add(int k, float v) { lo[k] = std::fmin(lo[k], v), hi[k] = std::fmax(hi[k], v); }
+    };
+    constexpr int kBones = 6;
+    static Track tr[kBones], mid, capsule;
+    static float drawnDeg = 0.0f, drawnCm = 0.0f;
+    static int frames = 0, logs = 0, moving = 0;
+    static unsigned long long nextLog = 0, movedAt = 0;
+    const unsigned long long now = GetTickCount64();
+    if (logs >= 300 || settings::kRootFacesCamera == 0 || !settings::FirstPersonFeatures() || g_ghForced[0].load(std::memory_order_relaxed))
+        return;
+    if (s.moveSpeed > 0.5f)
+        movedAt = now;
+    if (now - movedAt > 3000 || static_cast<int>(locals.size()) != n * 8 || static_cast<int>(s.parents.size()) != n)
+        return;
+    uintptr_t rp = 0, mp = 0;
+    PoseHeader rh, mh;
+    if (!Read(s.owner + 0x1F0, &rp) || !rp || !ReadExactPose(rp, &rh) || rh.count != n)
+        return;
+    static std::vector<float> refLocal, ref, mine, drawn;
+    refLocal.resize(static_cast<size_t>(n) * 8);
+    if (!ReadBytes(rh.bones, refLocal.data(), refLocal.size() * sizeof(float)))
+        return;
+    WalkParents(s.parents, refLocal, &ref);
+    WalkParents(s.parents, locals, &mine);
+    if (static_cast<int>(ref.size()) != n * 8 || static_cast<int>(mine.size()) != n * 8)
+        return;
+    const int bones[kBones] = {s.hips, s.spine, s.chest, s.shoulder[0], s.shoulder[1], s.neck};
+    float rootInv[4], refRootInv[4];
+    QConj(&mine[4], rootInv);
+    QConj(&ref[4], refRootInv);
+    for (int i = 0; i < kBones; ++i)
+    {
+        const int b = bones[i];
+        if (b <= 0 || b >= n)
+            continue;
+        float rel[4], relRef[4], relRefInv[4], d[4];
+        QuatMul(rootInv, &mine[8 * static_cast<size_t>(b) + 4], rel);
+        QuatMul(refRootInv, &ref[8 * static_cast<size_t>(b) + 4], relRef);
+        QConj(relRef, relRefInv);
+        QuatMul(rel, relRefInv, d); // in the root's frame
+        if (d[3] < 0.0f)
+            for (float& c : d)
+                c = -c;
+        const float twist = 2.0f * std::atan2(d[2], d[3]);
+        const float tw[4] = {0.0f, 0.0f, -std::sin(0.5f * twist), std::cos(0.5f * twist)}; // twist^-1
+        float sw[4];
+        QuatMul(d, tw, sw);
+        if (sw[3] < 0.0f)
+            for (float& c : sw)
+                c = -c;
+        const float vl = std::sqrt(sw[0] * sw[0] + sw[1] * sw[1] + sw[2] * sw[2]);
+        const float scale = vl > 1e-7f ? 2.0f * std::atan2(vl, sw[3]) * 57.29578f / vl : 0.0f;
+        tr[i].add(0, std::remainder(twist * 57.29578f, 360.0f));
+        tr[i].add(1, sw[0] * scale);
+        tr[i].add(2, sw[1] * scale);
+    }
+    if (s.hips > 0 && s.shoulder[0] > 0 && s.shoulder[1] > 0 && s.shoulder[0] < n && s.shoulder[1] < n && s.hips < n)
+    {
+        float m[3], r[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            m[k] = 0.5f * (mine[8 * static_cast<size_t>(s.shoulder[0]) + k] + mine[8 * static_cast<size_t>(s.shoulder[1]) + k]) -
+                   mine[8 * static_cast<size_t>(s.hips) + k];
+            r[k] = 0.5f * (ref[8 * static_cast<size_t>(s.shoulder[0]) + k] + ref[8 * static_cast<size_t>(s.shoulder[1]) + k]) -
+                   ref[8 * static_cast<size_t>(s.hips) + k];
+        }
+        float mr[3], rr[3];
+        QuatRotate(rootInv, m, mr);
+        QuatRotate(refRootInv, r, rr);
+        for (int k = 0; k < 3; ++k)
+            mid.add(k, (mr[k] - rr[k]) * 100.0f);
+    }
+    if (s.capsuleYawRelValid)
+        capsule.add(0, s.capsuleYawRel);
+    if (s.moveSpeed > 0.5f)
+        ++moving;
+    if (Read(s.owner + 0x200, &mp) && mp && ReadExactPose(mp, &mh) && mh.count == n && !mh.Global())
+    {
+        drawn.resize(static_cast<size_t>(n) * 8);
+        if (ReadBytes(mh.bones, drawn.data(), drawn.size() * sizeof(float)))
+            for (int i = 0; i < kBones; ++i)
+            {
+                const int b = bones[i];
+                if (b < 0 || b >= n)
+                    continue;
+                const float* x = &drawn[8 * static_cast<size_t>(b)];
+                const float* y = &mine[8 * static_cast<size_t>(b)];
+                const float dot = std::fabs(x[4] * y[4] + x[5] * y[5] + x[6] * y[6] + x[7] * y[7]);
+                drawnDeg = std::fmax(drawnDeg, 2.0f * std::acos(std::fmin(1.0f, dot)) * 57.29578f);
+                drawnCm = std::fmax(drawnCm, std::sqrt((x[0] - y[0]) * (x[0] - y[0]) + (x[1] - y[1]) * (x[1] - y[1]) + (x[2] - y[2]) * (x[2] - y[2])) * 100.0f);
+            }
+    }
+    ++frames;
+    if (now < nextLog)
+        return;
+    nextLog = now + 1000;
+    ++logs;
+    char line[1500];
+    int u = snprintf(line, sizeof(line), "chest leak watch (1 s, %d frames, %d moving; capsule %+.0f..%+.0f deg from the camera; lean %d, torso keep %d, "
+                                         "legs keep %d): against the root, minus the reference pose (twist + left / tilt x / tilt y, deg):",
+                     frames, moving, capsule.lo[0], capsule.hi[0], s.relSpine.have ? 1 : 0, settings::kAnimKeep[2] ? 1 : 0, settings::kAnimKeep[1] ? 1 : 0);
+    for (int i = 0; i < kBones && u > 0 && u < static_cast<int>(sizeof(line)) - 140; ++i)
+        if (bones[i] > 0 && tr[i].lo[0] < 1e8f)
+            u += snprintf(line + u, sizeof(line) - u, " | %d %s %+.1f..%+.1f / %+.1f..%+.1f / %+.1f..%+.1f", bones[i], BoneName(bones[i]), tr[i].lo[0],
+                          tr[i].hi[0], tr[i].lo[1], tr[i].hi[1], tr[i].lo[2], tr[i].hi[2]);
+    if (u > 0 && u < static_cast<int>(sizeof(line)) - 220)
+        snprintf(line + u, sizeof(line) - u, "; shoulders' midpoint off Spine minus the reference (root frame, cm) %+.1f..%+.1f %+.1f..%+.1f %+.1f..%+.1f; "
+                                             "drawn [owner+0x200] vs ours max %.1f deg %.1f cm",
+                 mid.lo[0], mid.hi[0], mid.lo[1], mid.hi[1], mid.lo[2], mid.hi[2], drawnDeg, drawnCm);
+    BPVR_LOG("%s", line);
+    for (Track& t : tr)
+        t = Track{};
+    mid = Track{};
+    capsule = Track{};
+    drawnDeg = drawnCm = 0.0f;
+    frames = moving = 0;
 }
 
 // AFTER US (2026-11-29, user: in ADS / the raise "the hands get pulled in and the torso rotates" with Animation off --
@@ -11088,6 +12292,13 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         lastAt = tnow;
         haveLast = true;
         s.moveSpeed = speed;
+        if (speed > 0.5f) // (the 1 s move speed log: the measured speed while moving)
+        {
+            g_msSpeedSum.store(g_msSpeedSum.load(std::memory_order_relaxed) + speed, std::memory_order_relaxed);
+            g_msSpeedN.fetch_add(1, std::memory_order_relaxed);
+            if (speed > g_msSpeedTop.load(std::memory_order_relaxed))
+                g_msSpeedTop.store(speed, std::memory_order_relaxed);
+        }
         s.moveSector = sector;
     }
     GunPath gun;
@@ -11270,6 +12481,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             WalkParents(e.parents, raw, &model);
             AfterUsCheck(s, entity, n, raw, frame);
             ChestWatch(s, n, s.lastRaw, 1); // CHEST WATCH (test, 2026-12-04; replaces SPINE WATCH, which read the next frame's locals)
+            ChestLeakWatch(s, n, s.lastRaw); // CHEST LEAK WATCH (test, 2026-12-06)
             BodyCameraTiming(s, player);
             ShotMotionCapture(s, entity, n, model, frame);
             AdsWatchFrame(s, entity, n, model, frame, player, gunNowBone >= 0 ? s.gunNode : 0, gunNowBone); // ADS WATCH
@@ -11346,10 +12558,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             for (int i = 0; i < g_lastOrderCount && used < sizeof(order); ++i)
                 used += snprintf(order + used, sizeof(order) - used, "%s%d", i ? " " : "", g_lastOrder[i]);
             BPVR_LOG("pose edits: hook ran %lld times, edited %lld (head %s, arms %s, gun %s; hands %s / %s); edit points: %s; last frame's "
-                     "order: %s; root faces the camera: %s (%lld writes)",
+                     "order: %s; root faces the camera: %s (%lld writes); shooter stance legs turned back %d times (last %.1f deg)",
                      s.calls, s.edits, s.headOn ? "on" : "off", s.armsOn ? "on" : "off", s.weaponOn ? "on" : "off", s.target[0].valid ? "tracked" : "-",
                      s.target[1].valid ? "tracked" : "-", points, order,
-                     settings::kRootFacesCamera == 1 ? "game camera" : settings::kRootFacesCamera == 2 ? "headset" : "off", g_rootFaced.exchange(0));
+                     settings::kRootFacesCamera == 1 ? "game camera" : settings::kRootFacesCamera == 2 ? "headset" : "off", g_rootFaced.exchange(0), g_legsCountered.exchange(0), g_legsCounterDeg.load());
             BPVR_LOG("pose edits: model-space pose [owner+0x200]: %d bones, flags %08X (%s); our edits mirrored into it %lld times", s.modelCount,
                      s.modelFlags, s.modelCount < 0 ? "not read" : (s.modelFlags & 0x4000000) ? "parent-relative" : "model space", s.mirrored);
             s.mirrored = 0;
@@ -11524,6 +12736,172 @@ void SkeletonTools(uintptr_t owner, uintptr_t local, const ExactPose& e, const P
     v.historyCount = std::min(v.historyCount + 1, SkeletonView::kHistory);
     std::lock_guard<std::mutex> lock(g_viewMutex);
     g_view = v;
+}
+
+// CAMERA VS CHEST (test, 2026-12-04 22:55, user: with the root's rotation forced to the camera, "moving left shifts
+// the upper body and its children to the left and leaves them there until I move in a different direction"; with
+// Root off -- bone 0 frozen whole, x / y 0 -- the offset just made stays with the mesh as it turns to the movement).
+// So it is not bone 0's value. What the user sees is the body against the camera: here, from the very pose and moment
+// the camera's head point was built from, each bone's world position minus that head point, in the root's facing
+// frame (bone 0's rotation = the camera facing: x right, y forward, z up, cm), as min..max per second, with the head
+// point's own motion in that frame (cm a frame, avg) and the capsule's angle from the facing. If the chest's x / y
+// jumps with the movement and holds, the offset is in the pose under the root; if it stays put while the user sees the
+// shift, it is on the camera / drawing side.
+void CameraChestWatch(const PoseHeader& modelH, const std::vector<float>& model, const double head[3])
+{
+    struct Track
+    {
+        int bone = -1;
+        float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
+    };
+    static Track tracks[6];
+    // Each joint's own local (from the model pose: the child in its parent's frame), position cm and rotation vector deg.
+    struct LocalTrack
+    {
+        int bone = -1;
+        float lo[6] = {1e9f, 1e9f, 1e9f, 1e9f, 1e9f, 1e9f}, hi[6] = {-1e9f, -1e9f, -1e9f, -1e9f, -1e9f, -1e9f};
+    };
+    static LocalTrack locals[6];
+    int localBones[6] = {0, -1, -1, -1, -1, -1}, localParents[6] = {-1, -1, -1, -1, -1, -1};
+    static double prevHead[3] = {};
+    static bool havePrev = false;
+    static double motion[3] = {};
+    static int frames = 0, logs = 0;
+    static float capsuleLo = 1e9f, capsuleHi = -1e9f;
+    static unsigned long long nextLog = 0;
+    int bones[6] = {-1, -1, -1, -1, -1, -1};
+    {
+        std::lock_guard<std::mutex> lock(g_ikMutex);
+        bones[0] = g_ik.hips;    // 73 Spine
+        bones[1] = g_ik.spine;   // 74 Spine1
+        bones[2] = g_ik.chest;   // 75 Spine2
+        bones[3] = g_ik.shoulder[0];
+        bones[4] = g_ik.shoulder[1];
+        bones[5] = g_ik.neck;
+        localBones[1] = g_ik.hips;
+        localBones[2] = g_ik.spine;
+        localBones[3] = g_ik.chest;
+        localBones[4] = g_ik.neck;
+        localBones[5] = g_ik.head;
+        for (int i = 1; i < 6; ++i)
+            if (localBones[i] > 0 && localBones[i] < static_cast<int>(g_ik.parents.size()) && g_ik.parents[localBones[i]] != 0xFFFF)
+                localParents[i] = g_ik.parents[localBones[i]];
+    }
+    const int n = static_cast<int>(model.size() / 8);
+    if (n < 1 || logs >= 120)
+        return;
+    // The facing frame in the world: the character's rotation times bone 0's (its local is its model transform).
+    float rw[4], inv[4];
+    QuatMul(modelH.rot, &model[4], rw);
+    NormalizeQuat(rw);
+    QConj(rw, inv);
+    const float* rq = &model[4];
+    const float rootYaw = std::atan2(2.0f * (rq[3] * rq[2] + rq[0] * rq[1]), 1.0f - 2.0f * (rq[1] * rq[1] + rq[2] * rq[2])) * 57.29578f;
+    const float capsule = std::remainder(rootYaw - 90.0f, 360.0f); // the root's base facing is 90 deg in the capsule
+    capsuleLo = std::fmin(capsuleLo, capsule);
+    capsuleHi = std::fmax(capsuleHi, capsule);
+    for (int i = 0; i < 6; ++i)
+    {
+        Track& t = tracks[i];
+        t.bone = bones[i];
+        if (bones[i] < 0 || bones[i] >= n)
+            continue;
+        double w[3];
+        BoneWorld(modelH, &model[8 * static_cast<size_t>(bones[i])], w);
+        const float d[3] = {static_cast<float>(w[0] - head[0]), static_cast<float>(w[1] - head[1]), static_cast<float>(w[2] - head[2])};
+        float f[3];
+        QuatRotate(inv, d, f);
+        for (int k = 0; k < 3; ++k)
+        {
+            t.lo[k] = std::fmin(t.lo[k], f[k] * 100.0f);
+            t.hi[k] = std::fmax(t.hi[k], f[k] * 100.0f);
+        }
+    }
+    for (int i = 0; i < 6; ++i)
+    {
+        LocalTrack& t = locals[i];
+        const int b = localBones[i], p = localParents[i];
+        t.bone = b;
+        if (b < 0 || b >= n || (i > 0 && (p < 0 || p >= n)))
+            continue;
+        const float* bm = &model[8 * static_cast<size_t>(b)];
+        float lp[3], lq[4];
+        if (i == 0)
+        {
+            memcpy(lp, bm, sizeof(lp));
+            memcpy(lq, bm + 4, sizeof(lq));
+        }
+        else
+        {
+            const float* pm = &model[8 * static_cast<size_t>(p)];
+            float pi[4];
+            QConj(pm + 4, pi);
+            const float d[3] = {bm[0] - pm[0], bm[1] - pm[1], bm[2] - pm[2]};
+            QuatRotate(pi, d, lp);
+            QuatMul(pi, bm + 4, lq);
+        }
+        if (lq[3] < 0.0f)
+            for (float& c : lq)
+                c = -c;
+        const float vl = std::sqrt(lq[0] * lq[0] + lq[1] * lq[1] + lq[2] * lq[2]);
+        const float ang = vl > 1e-7f ? 2.0f * std::atan2(vl, lq[3]) * 57.29578f / vl : 0.0f;
+        const float v[6] = {lp[0] * 100.0f, lp[1] * 100.0f, lp[2] * 100.0f, lq[0] * ang, lq[1] * ang, lq[2] * ang};
+        for (int k = 0; k < 6; ++k)
+        {
+            t.lo[k] = std::fmin(t.lo[k], v[k]);
+            t.hi[k] = std::fmax(t.hi[k], v[k]);
+        }
+    }
+    if (havePrev)
+    {
+        const float d[3] = {static_cast<float>(head[0] - prevHead[0]), static_cast<float>(head[1] - prevHead[1]), static_cast<float>(head[2] - prevHead[2])};
+        float f[3];
+        QuatRotate(inv, d, f);
+        for (int k = 0; k < 3; ++k)
+            motion[k] += f[k] * 100.0f;
+        ++frames;
+    }
+    memcpy(prevHead, head, sizeof(prevHead));
+    havePrev = true;
+    const unsigned long long now = GetTickCount64();
+    if (now < nextLog)
+        return;
+    nextLog = now + 1000;
+    if (frames > 0)
+    {
+        ++logs;
+        char line[1600];
+        int u = snprintf(line, sizeof(line), "camera vs chest (1 s): head point moving %+.1f / %+.1f / %+.1f cm a frame, capsule %+.0f..%+.0f deg from the "
+                                             "facing; bone minus the camera's head point, facing frame (x right / y fwd / z up, cm):",
+                         motion[0] / frames, motion[1] / frames, motion[2] / frames, capsuleLo, capsuleHi);
+        for (const Track& t : tracks)
+            if (t.bone >= 0 && t.lo[0] < 1e8f && u > 0 && u < static_cast<int>(sizeof(line)) - 120)
+                u += snprintf(line + u, sizeof(line) - u, " | %d %s x %+.1f..%+.1f y %+.1f..%+.1f z %+.1f..%+.1f", t.bone, BoneName(t.bone), t.lo[0], t.hi[0],
+                              t.lo[1], t.hi[1], t.lo[2], t.hi[2]);
+        BPVR_LOG("%s", line);
+        u = snprintf(line, sizeof(line), "camera vs chest locals (1 s; position cm, rotation vector deg, in the parent's frame):");
+        for (const LocalTrack& t : locals)
+            if (t.bone >= 0 && t.lo[0] < 1e8f && u > 0 && u < static_cast<int>(sizeof(line)) - 150)
+                u += snprintf(line + u, sizeof(line) - u, " | %d %s p %+.1f..%+.1f %+.1f..%+.1f %+.1f..%+.1f r %+.1f..%+.1f %+.1f..%+.1f %+.1f..%+.1f", t.bone,
+                              BoneName(t.bone), t.lo[0], t.hi[0], t.lo[1], t.hi[1], t.lo[2], t.hi[2], t.lo[3], t.hi[3], t.lo[4], t.hi[4], t.lo[5], t.hi[5]);
+        BPVR_LOG("%s", line);
+    }
+    for (Track& t : tracks)
+        for (int k = 0; k < 3; ++k)
+        {
+            t.lo[k] = 1e9f;
+            t.hi[k] = -1e9f;
+        }
+    for (LocalTrack& t : locals)
+        for (int k = 0; k < 6; ++k)
+        {
+            t.lo[k] = 1e9f;
+            t.hi[k] = -1e9f;
+        }
+    motion[0] = motion[1] = motion[2] = 0.0;
+    frames = 0;
+    capsuleLo = 1e9f;
+    capsuleHi = -1e9f;
 }
 
 bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double out[3], const char** source)
@@ -11801,6 +13179,8 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
         if (tooFar)
             return false;
     }
+    if (ok && bonesModel)
+        CameraChestWatch(modelH, *bonesModel, out); // CAMERA VS CHEST (test, 2026-12-04)
     if (ok)
         *source = single >= 0 ? "one bone of the player's pose (exact path)" : "the head point of the player's pose (exact path)";
     return ok;
@@ -11902,6 +13282,59 @@ void SetEyeWorld(const double eyes[2][3])
 }
 
 bool AdsWanted() { return settings::kAdsFromAlignment && g_adsWanted.load(std::memory_order_relaxed); }
+void SetMoveStick(float x, float y) { StoreMoveStick(x, y); } // CUSTOM MOVE SPEEDS (hooks.cpp AddVrPad: the stick the game gets)
+
+// HOLD ADS STANCE (settings::kHoldAdsStance; XInput hook, any thread): hold LT with a gun in the hands (AdsAlignFrame's
+// inHands, fresh within 250 ms) so the game stays in its ADS stance. Sprint: a left stick click (0x0040) lets go; the
+// click is held back 150 ms (the game leaves ADS first) and then sent for 150 ms; the hold comes back once the stick has
+// rested 400 ms, or LT / RT is pulled. Also records "really aiming" (LT pulled or sights lined up) for the speed curve.
+bool HoldAdsPad(unsigned short* buttons, unsigned char rawLeftTrigger, unsigned char rawRightTrigger, float moveX, float moveY)
+{
+    static bool sprint = false, wasClick = false;
+    static unsigned long long clickAt = 0, restSince = 0;
+    const unsigned long long now = GetTickCount64();
+    const bool realAim = rawLeftTrigger > 100 || AdsWanted();
+    g_realAim.store(realAim, std::memory_order_relaxed);
+    const bool inHands = g_holdInHands.load(std::memory_order_relaxed) && now - g_holdInHandsTick.load(std::memory_order_relaxed) <= 250;
+    const bool click = (*buttons & 0x0040) != 0;
+    const bool active = settings::kHoldAdsStance && inHands;
+    if (!active)
+    {
+        sprint = false;
+        wasClick = click;
+        g_adsHeld.store(false, std::memory_order_relaxed);
+        return false;
+    }
+    if (click && !wasClick && !sprint)
+    {
+        sprint = true;
+        clickAt = now;
+        restSince = 0;
+        BPVR_DETAIL("hold ADS stance: sprint click, letting go of ADS");
+    }
+    wasClick = click;
+    if (sprint)
+    {
+        // The delayed click: masked for 150 ms, then held for 150 ms.
+        const unsigned long long t = now - clickAt;
+        if (t < 150)
+            *buttons &= static_cast<unsigned short>(~0x0040);
+        else if (t < 300)
+            *buttons |= 0x0040;
+        const bool resting = moveX * moveX + moveY * moveY < 0.25f * 0.25f;
+        if (!resting)
+            restSince = 0;
+        else if (!restSince)
+            restSince = now;
+        if (t >= 300 && ((restSince && now - restSince >= 400) || realAim || rawRightTrigger > 100))
+        {
+            sprint = false;
+            BPVR_DETAIL("hold ADS stance: sprint over, holding ADS again");
+        }
+    }
+    g_adsHeld.store(!sprint, std::memory_order_relaxed);
+    return !sprint;
+}
 
 bool ManualReloadPad(bool* pressReload)
 {

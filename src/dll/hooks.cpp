@@ -99,7 +99,12 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     if (vr.rightTrigger > pad.bRightTrigger)
         pad.bRightTrigger = vr.rightTrigger;
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
-    if (game::AdsWanted())
+    const unsigned char rawLt = pad.bLeftTrigger, rawRt = pad.bRightTrigger;
+    // (CUSTOM ADS STATE, test: not with it -- the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
+    if (game::AdsWanted() && !settings::kCustomAdsState)
+        pad.bLeftTrigger = 0xFF;
+    // HOLD ADS STANCE (game.cpp): a gun in the hands holds LT too (the body faces the aim); sprint lets go.
+    if (game::HoldAdsPad(&pad.wButtons, rawLt, rawRt, moveX, moveY))
         pad.bLeftTrigger = 0xFF;
     // MANUAL RELOAD (game.cpp): no firing with the magazine out; the game's reload tapped when it's pulled.
     {
@@ -119,6 +124,7 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     }
     state->dwPacketNumber += extra;
     g_lastButtons.store(pad.wButtons, std::memory_order_relaxed);
+    game::SetMoveStick(pad.sThumbLX / 32767.0f, pad.sThumbLY / 32767.0f); // CUSTOM MOVE SPEEDS: the direction blend
     return result;
 }
 

@@ -254,6 +254,13 @@ const Entry kEntries[] = {
     {"TurnSmoothingMs", "Controls", "Turn smoothing", Column::Weapons, Kind::Float, &kTurnSmoothingMs, 0.0f, 200.0f, 1.0f, 0, "ms", "0 off; MOHW 34"},
     {"StickFullDeflection", "Controls", "Stick full deflection", Column::Weapons, Kind::Float, &kStickFullDeflection, 0.5f, 1.0f,
      0.01f, 2, "", "VR sticks fall short"},
+    {"MoveSpeedCustom", "Movement", "Custom move speeds", Column::Weapons, Kind::Toggle, &kMoveSpeedCustom, 0, 1, 1, 0, "", "1 = the game's run"},
+    {"MoveSpeedForward", "Movement", "Default forward", Column::Weapons, Kind::Float, &kMoveSpeedForward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
+    {"MoveSpeedLateral", "Movement", "Default lateral", Column::Weapons, Kind::Float, &kMoveSpeedLateral, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
+    {"MoveSpeedBackward", "Movement", "Default backward", Column::Weapons, Kind::Float, &kMoveSpeedBackward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
+    {"AdsSpeedForward", "Movement", "ADS forward", Column::Weapons, Kind::Float, &kAdsSpeedForward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
+    {"AdsSpeedLateral", "Movement", "ADS lateral", Column::Weapons, Kind::Float, &kAdsSpeedLateral, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
+    {"AdsSpeedBackward", "Movement", "ADS backward", Column::Weapons, Kind::Float, &kAdsSpeedBackward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
     {"AimFromGun", "Aiming", "Shots follow the gun", Column::Weapons, Kind::Toggle, &kAimFromGun, 0, 1, 1, 0, "", gAimNote},
     {"NoSpread", "Aiming", "No weapon spread", Column::Weapons, Kind::Toggle, &kNoSpread, 0, 1, 1, 0, "", "the gun aims"},
     {"NoRecoil", "Aiming", "No recoil", Column::Weapons, Kind::Toggle, &kNoRecoil, 0, 1, 1, 0, "", "your hands do"},
@@ -266,6 +273,13 @@ const Entry kEntries[] = {
      "rifle ~7"},
     {"AdsAlignCm", "Aiming", "Lined up within", Column::Weapons, Kind::Float, &kAdsAlignCm, 1.0f, 15.0f, 0.5f, 1, "cm", "eye to sight line"},
     {"CancelAdsCamera", "Aiming", "Cancel ADS camera", Column::Weapons, Kind::Toggle, &kCancelAdsCamera, 0, 1, 1, 0, "", "hip camera kept in ADS"},
+    {"HoldAdsStance", "Aiming", "Hold ADS stance (strafe)", Column::Weapons, Kind::Toggle, &kHoldAdsStance, 0, 1, 1, 0, "",
+     "body faces the aim; sprint lets go"},
+    {"ShooterStance", "Aiming", "Shooter stance", Column::Weapons, Kind::Toggle, &kShooterStance, 0, 1, 1, 0, "", "ADS animations at the hip"},
+    {"CustomAdsState", "Aiming", "Custom ADS state (test)", Column::Weapons, Kind::Toggle, &kCustomAdsState, 0, 1, 1, 0, "",
+     "aligned sights = shooter stance, not LT"},
+    {"AdsFacingTest", "Aiming", "ADS facing test", Column::Weapons, Kind::Int, &kAdsFacingTest, 0, 4, 1, 0, "",
+     "1 all 2 orient 3 loco 4 rest"},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 
