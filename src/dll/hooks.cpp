@@ -94,17 +94,15 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     apply(moveX, moveY, &pad.sThumbLX, &pad.sThumbLY);
     apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
     pad.wButtons |= vr.buttons;
+    pad.wButtons |= game::SlotPadButtons(); // BODY SLOTS: a held slot's action
     if (vr.leftTrigger > pad.bLeftTrigger)
         pad.bLeftTrigger = vr.leftTrigger;
     if (vr.rightTrigger > pad.bRightTrigger)
         pad.bRightTrigger = vr.rightTrigger;
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
-    const unsigned char rawLt = pad.bLeftTrigger, rawRt = pad.bRightTrigger;
-    // (CUSTOM ADS STATE, test: not with it -- the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
-    if (game::AdsWanted() && !settings::kCustomAdsState)
-        pad.bLeftTrigger = 0xFF;
-    // HOLD ADS STANCE (game.cpp): a gun in the hands holds LT too (the body faces the aim); sprint lets go.
-    if (game::HoldAdsPad(&pad.wButtons, rawLt, rawRt, moveX, moveY))
+    // (Not with the SHOOTER STANCE: the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
+    // (OPTIC ADS TEST mode 4: with it too -- the real ADS for the optic, its speed taken back out, game.cpp RealAdsHipSpeed.)
+    if (game::AdsWanted() && (!settings::kShooterStance || settings::kOpticAdsTest == 4))
         pad.bLeftTrigger = 0xFF;
     // MANUAL RELOAD (game.cpp): no firing with the magazine out; the game's reload tapped when it's pulled.
     {

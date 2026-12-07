@@ -569,7 +569,10 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
             if (u + 120 < sizeof(cand))
                 u += snprintf(cand + u, sizeof(cand) - u, "%s t%d %p %ux%u fmt %u: %u draws into it (%u indexed)", u ? ";" : "", k, r.srvRes[k],
                               r.srvW[k], r.srvH[k], r.srvFmt[k], d, real);
-            if (real >= 4 && r.srvRes[k] != pick && r.srvRes[k] != pick2)
+            // (2026-12-06: also an eye-sized texture with any indexed draw -- a nearly empty HUD, e.g. in Erewhon, drew only 2 into it
+            // and the 4-draw minimum never picked it, so the HUD stayed unshifted all session.)
+            const bool eyeSized = bw && r.srvW[k] * 2 == bw && r.srvH[k] == bh;
+            if ((real >= 4 || (eyeSized && real >= 1)) && r.srvRes[k] != pick && r.srvRes[k] != pick2)
             {
                 if (!pick)
                     pick = r.srvRes[k];
@@ -769,7 +772,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         if (files < 3)
             ++files;
         state = 0;
-        nextTry = g_uiTarget.load() ? ~0ull : now + 10000;
+        nextTry = ~0ull; // (2026-12-06: no timed retry -- the next look is when the HUD shows again, below)
     }
     if (on)
     {
@@ -781,7 +784,9 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     }
     else
         inGameSince = 0;
-    if (state == 0 && on && passes < 20 && now >= nextTry)
+    // (2026-12-06, user: seek when a menu closes or the HUD is shown again, if not found yet): a look 3 s after each time the
+    // in-game HUD comes back (a menu closed, the HUD shown) while no target is known; once found, 20 looks in all.
+    if (state == 0 && on && (passes < 20 || !g_uiTarget.load()) && now >= nextTry)
     {
         g_recCount.store(0, std::memory_order_relaxed);
         g_seq.store(0, std::memory_order_relaxed);

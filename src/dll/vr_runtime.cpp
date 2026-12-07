@@ -4,6 +4,7 @@
 #include "settings.h"
 #include "dashboard.h"
 #include "skelview.h"
+#include "slotview.h"
 #include "vr_input.h"
 
 #include "../../third_party/openvr/headers/openvr.h"
@@ -479,6 +480,7 @@ void RunSession()
     vrinput::Init(input, system);
     dashboard::Start(screen.overlay);
     skelview::Start(screen.overlay, system);
+    slotview::Start(screen.overlay, compositor); // BODY SLOTS view
     g_connected.store(true);
 
     OwnSlots own;
@@ -565,6 +567,7 @@ void RunSession()
     }
     ReleaseOwnTextures(own);
     skelview::Stop();
+    slotview::Stop();
     dashboard::Stop();
     {
         std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());

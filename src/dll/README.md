@@ -1,8 +1,9 @@
-# Breakpoint VR DLL (first build, 2026-11-24)
+# Breakpoint VR DLL (v0.85, 2026-12-07)
 
-A `dxgi.dll` proxy for `GRB.exe` (DX11). Nothing in it patches game code: the only hooks are on system DLLs (Present in
-`dxgi.dll`, the game's own `xinput1_3.dll`). Game data is only written, and one static object's vtable pointer is
-swapped. Imports are only `d3d11.dll`, `USER32.dll` and `KERNEL32.dll`; `openvr_api.dll` is loaded at run time.
+A `dxgi.dll` proxy for `GRB.exe` (DX11). Nothing in it patches game code (Denuvo): the only hooks are on system DLLs
+(Present in `dxgi.dll`, the game's own `xinput1_3.dll`). Game objects are changed only by data writes, by game
+functions called directly, and by per-object vtable copies (a data pointer swapped to our copy of the table). Imports
+are only `d3d11.dll`, `USER32.dll`, `GDI32.dll` and `KERNEL32.dll`; `openvr_api.dll` is loaded at run time.
 
 ```powershell
 & "C:\Dev\VR Mod\Breakpoint\Files\src\dll\build.ps1"     # -> src\dll\build\dxgi.dll
@@ -12,6 +13,75 @@ swapped. Imports are only `d3d11.dll`, `USER32.dll` and `KERNEL32.dll`; `openvr_
 
 The log is `bpvr.log` in the game folder. The SteamVR action manifest and the default bindings (`bpvr_*.json`) are
 written there too, at connect.
+
+## Setup
+- **The game's ADS view option must be first person** (not over the shoulder). The ADS features were built and tested
+  with first-person ADS only.
+- **Defaults** (v0.85) are the author's tested settings, built in (`default_settings.h`, generated from
+  `configs/v0.85-2026-12-07/bpvr_settings.ini`): every key, the three view profiles and the M4's weapon profile.
+  `bpvr_settings.ini` in the game folder is read over them, so a key it lacks keeps the built-in value.
+- **Game graphics baseline** (left column, Rendering, "Apply the game graphics baseline"): writes the author's game
+  graphics settings into `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`, then restart the game. Graphics only:
+  the whole `[Quality And Performance]` section plus Temporal Injection and Fog Blur, and window mode 1 (see below);
+  resolution, VSync, frame limits, FOV, HDR and the monitor are left alone. The first press keeps the old file as
+  `GRB.ini.bpvr_backup`. The game seems to save its own settings over GRB.ini on exit, so the next launch writes the
+  baseline once more before the game reads the file.
+- **Window mode 1 (a windowed swap chain) is needed for render scale.** The mod renders larger than the window by
+  enlarging a windowed swap chain; in exclusive fullscreen the buffer stays at the real size and render scale does
+  nothing. The log's first `Present:` line says `windowed` or `fullscreen`.
+- **HDR off (untested):** the mod hands the back buffer to SteamVR in the format the game uses (8-bit RGBA without HDR);
+  an HDR buffer would most likely show wrong colours in the headset.
+- **No frame limit** is best: a game FPS limit caps the headset's frame rate too.
+
+## Features (v0.85)
+- **Stereo:** the engine's own two views side by side with an exact per-eye frustum, alternating-eye rendering (one
+  eye per frame, the pair submitted together), render scale, TAA history per eye, sun tile fix, game-effect switches
+  (AA, sharpening, reflections, lens flare, depth of field, GI, volumetric fog, screen-space shadows).
+- **HUD per eye:** the in-game HUD and conversations are IPD-offset per eye, with HUD scale and distance. The search
+  for the HUD target runs when a menu closes or the HUD is shown.
+- **View profiles** (centre column, top): Third Person, First Person Immersive, First Person Smoothed (the head pinned
+  to a smoothed anchor). Each keeps its own values for the whole Body column. One button recenters and sets the
+  standing height; an option does it on leaving a menu.
+- **Body:** first-person head on the animated skeleton, positional head, lean, the **Shooter Stance** (with a gun in
+  the hands the body faces the aim with the ADS pose; the root is held and the legs turned back), arm IK to the
+  controllers, two-handed grip, body offsets in the body's facing frame.
+- **Aiming:** shots follow the gun, optional no spread / no recoil, ADS from lining the sights up with an eye, the
+  game's ADS camera cancelled.
+- **Weapon profiles** (right column, top): per weapon (keyed by its skeleton, optic and socket parts excluded) the gun
+  offset and rotation, the sight height, a magazine box and a secondary-grip box on the weapon's bones; the optic in
+  use is detected and shown.
+- **Manual reload:** the magazine out with the off hand, into the pouch or dropped / thrown, a new one from the pouch
+  and seated.
+- **Body slots:** 9 boxes (2 each on the stomach, chest, hips and shoulders, plus the magazine pouch), each with a
+  priority, an "in use" multiplier and a SteamVR action to send while a hand holds a grip in it. A visualizer shows
+  the boxes in the headset (off / ready / edited / hover / held).
+- **Custom move speeds:** forward, lateral and backward multipliers for the hip and for the Shooter Stance's ADS.
+- **Controls:** SteamVR actions to a virtual XInput pad (see Controls below); default bindings for most controllers.
+- **Dashboard:** every setting is in the SteamVR dashboard tab "Breakpoint VR"; there are no ini-only settings.
+
+## Known issues (v0.85)
+- **Scopes stay opaque without the game's real ADS.** The see-through glass is the optic's full-detail model (LOD 0),
+  which the game only picks in its own ADS with the eye within ~80 cm of the muzzle (render node vtable slot
+  `GRB.exe+4AD1C0`). Lining the sights up with the Shooter Stance on doesn't enter the game's ADS, so the glass stays
+  opaque. Pressing LT (the real ADS) clears it but brings back the ADS walk speed. Forcing the gun's "nearest LOD" flag
+  (gun entity `+0x134` bit 12) didn't change it. Very close to the eye, the game's ADS also culls part of the optic.
+  The Weapons column's "Optic ADS test" and "Optic glass test" are the investigation's switches (default 0).
+- **The Erewhon shop menu** (page 0x18) is shown flat and its UI is not IPD-offset per eye.
+- **Weapon profile key:** the gun's skeleton is read once per gun entity, so swapping an attachment on the same gun
+  doesn't re-check the key. An attachment that adds bones outside the known sockets could give the gun a new key.
+- **First Person Smoothed** pins the head, so the head loses the movement animation (by design; the Immersive profile
+  keeps it).
+- **HUD elements** can't be placed one by one yet (next: centre each element with its own offset and scale).
+- **Co-op is untested:** whether the shots from the gun are authoritative for other players is unknown. A fallback
+  would aim with the head on the game's reticle.
+- **Once, at load,** the game went into its own ADS by itself until the trigger was pulled (2026-12-06, not seen again).
+- **Render scale and the graphics baseline** apply after a game restart. The baseline looks for GRB.ini under
+  `%USERPROFILE%\Documents`, so a redirected Documents folder isn't found.
+
+## v0.8 (2026-12-06)
+- Custom move speeds (posture stat hook), the Shooter Stance (graph mask 7: the shooter pose facing the camera, the
+  capsule following it), the custom ADS state (now part of the Shooter Stance), body offsets in the body's facing
+  frame (fixed the chest pushed forward with the weapon stowed).
 
 ## v0.75 (2026-12-03)
 
@@ -237,7 +307,7 @@ The default bindings cover Touch, Index, Pico, Vive Focus 3, Reverb G2, Cosmos, 
 - **Fallback.** If the frame callback never fires, the views are driven from Present instead. That's not frame-synced,
   so expect jitter.
 
-## Known limits of this first build
+## Known limits of the first build (2026-11-24; superseded by "Known issues" above)
 - **First person is untested live.** The eyes go to the player's head once the background search finds the skeleton
   (see the third-test changes). Until then, and whenever it isn't found, they stay on the game's third-person camera.
 - **Head look is render-only.** The game's aim, crosshair logic and objectives still follow the game camera. Turning by

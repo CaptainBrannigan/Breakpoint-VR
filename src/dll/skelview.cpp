@@ -308,7 +308,7 @@ void Draw(Canvas& c, const game::SkeletonView& v, bool fresh)
     RECT r2{20, 46, kW - 20, 80};
     c.Text(v.boneLabel, r2, mid, kYellow);
     snprintf(line, sizeof(line), "eyes (red x) at x %.2f  y %.2f  z %.2f m   |   bone %d turned %.1f deg from its neutral%s   |   green = 160", v.eye[0],
-             v.eye[1], v.eye[2], v.turnBone, v.turnDeg, settings::kHeadRotationFromAnimation ? " (in the view)" : " (not in the view)");
+             v.eye[1], v.eye[2], v.turnBone, v.turnDeg, settings::kHeadRotationStrength > 0.0f ? " (in the view)" : " (not in the view)");
     RECT r3{20, 80, kW - 20, 106};
     c.Text(line, r3, smallFont, kDim);
     RECT r4{20, 104, kW - 20, 128};

@@ -189,11 +189,14 @@ void MeasureColumns()
         s.content = 0;
     for (int i = 0, n = settings::EntryCount(); i < n; ++i)
     {
+        if (!settings::EntryVisible(i)) // (VIEW PROFILES: hidden in this profile)
+            continue;
         const settings::Entry& e = settings::EntryAt(i);
         const int col = static_cast<int>(e.column);
         if (!lastGroup[col] || strcmp(lastGroup[col], e.group) != 0)
         {
-            g_scroll[col].content += kHeaderHeight;
+            if (e.group[0]) // (untitled: no header)
+                g_scroll[col].content += kHeaderHeight;
             lastGroup[col] = e.group;
             gridPos[col] = 0;
         }
@@ -265,6 +268,8 @@ void DrawMenu(Canvas& c)
     }
     for (int i = 0, n = settings::EntryCount(); i < n; ++i)
     {
+        if (!settings::EntryVisible(i)) // (VIEW PROFILES: hidden in this profile)
+            continue;
         const settings::Entry& e = settings::EntryAt(i);
         const int col = static_cast<int>(e.column);
         const int x = kColumnX[col];
@@ -274,9 +279,10 @@ void DrawMenu(Canvas& c)
         if (!lastGroup[col] || strcmp(lastGroup[col], e.group) != 0)
         {
             RECT h{x, y[col] + 6, x + w, y[col] + kHeaderHeight};
-            if (h.bottom > kContentTop && h.top < kContentBottom)
+            if (e.group[0] && h.bottom > kContentTop && h.top < kContentBottom)
                 c.Text(e.group, h, header, kAccent, DT_LEFT);
-            y[col] += kHeaderHeight;
+            if (e.group[0]) // (an untitled group -- the view profile's -- has no header)
+                y[col] += kHeaderHeight;
             lastGroup[col] = e.group;
             parity[col] = 0;
             gridPos[col] = 0;
@@ -315,6 +321,20 @@ void DrawMenu(Canvas& c)
         {
             RECT b{x + 12, top, right, bottom};
             DrawButton(c, b, e.label, row, kButton, i, 0);
+            continue;
+        }
+        if (e.kind == settings::Kind::Choice)
+        {
+            // [<] name [>] (MOHW's weapon profile row): steps through the choices, wrapping.
+            RECT label{x + 12, r.top, x + 200, r.bottom};
+            c.Text(e.label, label, row, kText, DT_LEFT | DT_END_ELLIPSIS);
+            RECT next{right - kButtonWidth, top, right, bottom};
+            RECT prev{x + 200, top, x + 200 + kButtonWidth, bottom};
+            RECT name{prev.right + 8, r.top, next.left - 8, r.bottom};
+            const int v = static_cast<int>(settings::ValueOf(e)) - static_cast<int>(e.min);
+            DrawButton(c, prev, "<", row, kButton, i, -1);
+            c.Text(e.choices ? e.choices[v] : "?", name, row, kAccent, DT_CENTER | DT_END_ELLIPSIS);
+            DrawButton(c, next, ">", row, kButton, i, 1);
             continue;
         }
         // Label from the left, the control on the right; the note (dimmed) in whatever space is left between them.

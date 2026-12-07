@@ -23,6 +23,12 @@ namespace {
 using namespace bpvr::game;
 
 std::atomic<bool> g_gateActive{false};
+// WORLD TO TRACKING (BODY SLOTS' view): this frame's controller placement, to invert (FrameState).
+std::mutex g_w2tMutex;
+Quat g_w2tPlace{};
+Vec3 g_w2tHmd{};
+double g_w2tOrigin[3] = {};
+unsigned long long g_w2tTick = 0;
 std::atomic<bool> g_buildOk{false}; // VR only starts on the build the offsets come from
 std::atomic<unsigned long long> g_lastCallbackMs{0};
 std::atomic<long long> g_callbacks{0};
@@ -624,8 +630,8 @@ void UpdateEyesLocked()
             // center point, so the rest of the head translates around the camera rather than with"): the lean takes the
             // headset's horizontal offset away (headOffset x / y = 0 below; the lean itself counts from the head point),
             // so the horizontal swing has to come from here too; the vertical one still rides the headset's height.
-            const bool leanOn = settings::kLean && settings::FirstPersonFeatures() && settings::kFirstPerson;
-            if (settings::kHeadFollowsHeadset && (!settings::kPositionalHead || leanOn))
+            const bool leanOn = settings::LeanOn();
+            if (settings::HeadFollowsHeadsetOn() && (!settings::PositionalHeadOn() || leanOn))
             {
                 Vec3 fh = Rotate(game, V3(0, 1, 0));
                 fh.z = 0.0f;
@@ -635,7 +641,7 @@ void UpdateEyesLocked()
                 const Vec3 turned = ForwardOf(headRot) * (settings::kEyeForwardCm * 0.01f) + UpOf(headRot) * (settings::kEyeUpCm * 0.01f);
                 head[0] += turned.x - flat.x;
                 head[1] += turned.y - flat.y;
-                if (!settings::kPositionalHead)
+                if (!settings::PositionalHeadOn())
                     head[2] += turned.z - flat.z;
             }
             memcpy(anchor, head, sizeof(anchor));
@@ -715,13 +721,13 @@ void UpdateEyesLocked()
             yawSum = yawMax = posSum = 0.0;
         }
     }
-    // HEAD ROTATION FROM ANIMATION (game.cpp, kHeadRotationFromAnimation): the head bone's animated turn from its
+    // HEAD ROTATION FROM ANIMATION (game.cpp; its strength kHeadRotationStrength, 0 = off -- the toggle merged into it 2026-12-06): the head bone's animated turn from its
     // neutral, scaled by kHeadRotationStrength. Taken here, applied after the AER pair below. With the head lock on
     // the bone = the view's rotation * that turn (game.cpp POSE EDITS), so the view gets it in its own frame
     // (headRot * turn * conj(headRot), pre-multiplied = headRot * turn): the turned head mesh stays with the view.
     Quat turn;
     bool haveTurn = false;
-    if (headAnchored && (settings::kHeadRotationFromAnimation || settings::kHeadFollowsHeadset))
+    if (headAnchored && !settings::ViewAnchorOn() && settings::kHeadRotationStrength > 0.0f) // (VIEW ANCHOR: none; 0 = off)
     {
         float d[4], dm[4];
         if (HeadAnimationRotation(d, dm))
@@ -736,7 +742,7 @@ void UpdateEyesLocked()
             haveTurn = true;
         }
     }
-    Vec3 headOffset = settings::kPositionalHead ? Rotate(game, Rotate(undo, hmd.position - refPos)) : Vec3{};
+    Vec3 headOffset = settings::PositionalHeadOn() ? Rotate(game, Rotate(undo, hmd.position - refPos)) : Vec3{};
     // UPPER BODY LEAN (2026-12-02, user: "an upper body lean system that makes the head follow our head, and
     // subsequently leans the upper body with us, with a bounds. When that bounds is hit we move the camera no further but
     // start inputting in that direction based on the amount we lean into it"). The headset's horizontal offset from the
@@ -745,7 +751,7 @@ void UpdateEyesLocked()
     // axis (2026-12-02, user: "separate the lean settings into forward and lateral"): forward / back from |y| between
     // kLeanFwdStartCm and kLeanFwdMaxCm, lateral from |x| between kLeanSideStartCm and kLeanSideMaxCm, each through its
     // own curve. Its horizontal part replaces the positional head's (the body carries it). First person only.
-    if (settings::kLean && settings::FirstPersonFeatures() && settings::kFirstPerson)
+    if (settings::LeanOn()) // (off under VIEW ANCHOR)
     {
         // From the HEAD POINT, not the headset (2026-12-03, user: with lean on, "when turning the head we aren't
         // centered so the head mesh moves away from the camera in the same direction as head movement"): the headset
@@ -784,6 +790,19 @@ void UpdateEyesLocked()
         headOffset.x = headOffset.y = 0.0f; // the body carries the horizontal head movement now
         snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "fwd %+.0f cm (%.0f%%), side %+.0f cm (%.0f%%)", d.y * 100.0f,
                  std::fabs(stickY) * 100.0f, d.x * 100.0f, std::fabs(stickX) * 100.0f);
+    }
+    // WORLD TO TRACKING (2026-12-06, BODY SLOTS' view): the inverse of the controllers' placement below -- tracking =
+    // headset + conj(game * undo) * (world - (head point + the head offset)), this frame's.
+    if (haveHeadPoint)
+    {
+        const Quat place = Mul(game, undo);
+        const Vec3 base = settings::kFirstPerson ? headOffset : Vec3{};
+        std::lock_guard<std::mutex> lock(g_w2tMutex);
+        g_w2tPlace = place;
+        g_w2tHmd = hmd.position;
+        for (int k = 0; k < 3; ++k)
+            g_w2tOrigin[k] = headPoint[k] + (k == 0 ? base.x : k == 1 ? base.y : base.z);
+        g_w2tTick = GetTickCount64();
     }
     // ARM IK (game.cpp POSE EDITS): the controllers in the world, placed off the head point the way the headset is
     // (the headset's own offset only in first person, where it moves the eyes): world = head point + game * undo *
@@ -914,7 +933,7 @@ void UpdateEyesLocked()
     // HEAD STICKS (game.cpp, 2026-12-02). The head bone goes where the eyes' centre is this frame, less the eye offset
     // turned with the headset (Eyes forward / above): the head mesh then rides the headset rigidly. Sent relative to the
     // player's position, so the entity moving between this and the pose stage doesn't count.
-    if (headAnchored && settings::kHeadSticks > 0)
+    if (headAnchored && settings::HeadSticksMode() > 0)
     {
         const GateInputs gate = ReadGate();
         double player[3];
@@ -979,7 +998,7 @@ void UpdateEyesLocked()
         // Up-positive: SteamVR's raw "bottom" is the upward tangent, "top" the downward one (negative).
         const float t = eyes[e].tanBottom, b = eyes[e].tanTop;
         // The frustum this half renders: [hl, hr] x [vb, vt] in tangents, up-positive.
-        const bool exactH = settings::kProjectionMode >= 2, exactV = settings::kProjectionMode >= 1;
+        const bool exactH = settings::ProjectionMode() >= 2, exactV = settings::ProjectionMode() >= 1;
         const float hl = exactH ? l : -halfH, hr = exactH ? r : halfH;
         const float vb = exactV ? b : -halfV, vt = exactV ? t : halfV;
         const float vfov = 2.0f * std::atan((vt - vb) * 0.5f);
@@ -1153,8 +1172,8 @@ void UpdateEyesLocked()
     stamp.pairId = aerPair;
     stamp.sourceHalf = aer ? 0 : -1; // alternating: the fresh eye is always in the main view's (left) half
     // Per axis: a centred axis is cropped by the worker, an exact one is submitted whole.
-    stamp.tanHalfH = settings::kProjectionMode >= 2 ? 0.0f : halfH;
-    stamp.tanHalfV = settings::kProjectionMode >= 1 ? 0.0f : halfV;
+    stamp.tanHalfH = settings::ProjectionMode() >= 2 ? 0.0f : halfH;
+    stamp.tanHalfV = settings::ProjectionMode() >= 1 ? 0.0f : halfV;
     PushStamp(stamp);
 
     static unsigned long long nextLog = 0;
@@ -1295,7 +1314,11 @@ void FrameUpdate()
         BPVR_LOG(menuState ? "menu OPEN: flat screen" : "menu closed");
         lastMenu = menuState;
         if (!menuState)
+        {
             menuClosedAt = GetTickCount64();
+            if (settings::kRecenterOnMenuExit) // (2026-12-06) recenter + standing height on leaving a menu
+                settings::PressRecenterStanding();
+        }
     }
     const bool menu = menuState || (menuClosedAt && GetTickCount64() - menuClosedAt < static_cast<unsigned long long>(settings::kMenuStereoDelay * 1000.0f));
     const bool want = !g_disabled && settings::kStereo && !otherOutputs && !menu && g_gateActive.load() && vr::IsConnected();
@@ -1485,6 +1508,26 @@ bool StampForPresent(vr::FrameStamp* out)
     uint64_t want = g_frame > static_cast<uint64_t>(settings::kRenderPoseLagFrames) ? g_frame - settings::kRenderPoseLagFrames : 1;
     const StampEntry& e = g_stamps[want % 8];
     *out = e.frame == want ? e.stamp : g_stamps[g_frame % 8].stamp;
+    return true;
+}
+
+bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3], float rot[4])
+{
+    std::lock_guard<std::mutex> lock(g_w2tMutex);
+    if (!g_w2tTick || GetTickCount64() - g_w2tTick > 250)
+        return false;
+    const Quat inv = Conjugate(g_w2tPlace);
+    const Vec3 d = V3(static_cast<float>(world[0] - g_w2tOrigin[0]), static_cast<float>(world[1] - g_w2tOrigin[1]),
+                      static_cast<float>(world[2] - g_w2tOrigin[2]));
+    const Vec3 t = Rotate(inv, d);
+    pos[0] = g_w2tHmd.x + t.x;
+    pos[1] = g_w2tHmd.y + t.y;
+    pos[2] = g_w2tHmd.z + t.z;
+    const Quat r = NormalizeQ(Mul(inv, Q(worldRot[0], worldRot[1], worldRot[2], worldRot[3])));
+    rot[0] = r.x;
+    rot[1] = r.y;
+    rot[2] = r.z;
+    rot[3] = r.w;
     return true;
 }
 

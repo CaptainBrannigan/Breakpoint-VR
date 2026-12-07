@@ -167,9 +167,8 @@ void SetEyeWorld(const double eyes[2][3]);
 bool AdsWanted();
 // CUSTOM MOVE SPEEDS (game.cpp): the left stick the game gets this poll (-1..1, relative to the view).
 void SetMoveStick(float x, float y);
-// HOLD ADS STANCE (game.cpp, XInput hook): true = hold LT (the game's ADS stance); may change the left stick click
-// (sprint is passed on late). Raw triggers / move stick = the pad before our own LT holds.
-bool HoldAdsPad(unsigned short* buttons, unsigned char rawLeftTrigger, unsigned char rawRightTrigger, float moveX, float moveY);
+// BODY SLOTS (game.cpp): the pad buttons the held slots press (their SteamVR actions), for the virtual pad.
+unsigned short SlotPadButtons();
 // ROOT FACES THE CAMERA (test, stereo.cpp): the game camera's yaw (world, rad, about up), every frame.
 void SetCameraYaw(float yaw);
 // UPPER BODY LEAN (stereo.cpp): the head's lean in the world (clamped to the camera radius, m) for the spine, and the

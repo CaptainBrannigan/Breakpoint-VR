@@ -25,4 +25,7 @@ void NoteBackBuffer(unsigned width, unsigned height);
 // and whether alternating-eye rendering is on (then the main view is the one rendering, with this frame's eye).
 // False while stereo isn't running.
 bool ViewFrustum(int view, float out[4], bool* alternating);
+// WORLD TO TRACKING (BODY SLOTS' view, any thread): a game-world point and rotation into SteamVR's tracking space, by this
+// frame's controller placement inverted (the hands land where the controllers are). False before stereo has run.
+bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3], float rot[4]);
 } // namespace bpvr::stereo

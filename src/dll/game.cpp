@@ -4,6 +4,8 @@
 
 #include "log.h"
 #include "settings.h"
+#include "slotview.h"
+#include "stereo.h"
 #include "vr_input.h"
 
 #include <windows.h>
@@ -11,6 +13,7 @@
 #include <map>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1918,8 +1921,6 @@ struct IkShared
     // game thread -> hook
     bool headOn = false, haveNeutral = false;
     float headRel[4] = {0, 0, 0, 1}, neutral[4] = {0, 0, 0, 1};
-    long long headClamped = 0; // the head lock's turn limit hits since the last log, and the widest turn asked (deg)
-    float headClampMaxDeg = 0.0f;
     float animShare = 0.0f;
     bool armsOn = false;
     IkHand target[2];
@@ -1976,54 +1977,19 @@ struct IkShared
     float cleanPropPos[3] = {};
     uintptr_t gunNode = 0;
     std::vector<uint32_t> boneHash;      // per bone, the skeleton record's hash (words 6-7; the link keeps it at +0x20)
-    float restRoot[8] = {};              // HOLD ROOT WHILE FIRING: the root's local from before the shot / aim
-    bool haveRestRoot = false;
     long long rootHeld = 0;              // edit points where it was held (log)
     float rootMin[3] = {1e9f, 1e9f, 1e9f}, rootMax[3] = {-1e9f, -1e9f, -1e9f}; // ROOT: the animation's root position range (log)
     float rootTurnMax = 0.0f;            // and its largest turn away from the facing, degrees (log)
-    long long rootOff = 0;               // edit points where it was held at its rest (log)
-    float rootZ = 0.0f;                  // ROOT MODE 2 / 3: the smoothed root height
-    float rootFrozen[8] = {};            // ROOT OFF (test): the root as it was when switched on (x / y 0)
-    bool haveRootFrozen = false;
-    std::chrono::steady_clock::time_point rootZAt{};
-    bool haveRootZ = false;
     float rootFacing = 0.0f;             // the model's base facing (kRootBaseFacing, a constant since 2026-12-03)
     bool haveRootFacing = false;
-    long long rootHeadBack = 0;          // ROOT MODE 3: edit points where the neck part was put back (log)
-    float rootHeadBackMax = 0.0f;        // and the largest move it took, cm (log)
-    long long rootPosTurned = 0;         // ROOT POSITION TURNED WITH IT: edit points (log)
-    float rootPosTurnMax = 0.0f;         // and the largest turn, deg (log)
-    struct RootShift
-    {
-        int bone = -1;
-        bool have = false;
-        float base[3] = {}, written[3] = {};
-    };
-    std::vector<RootShift> rootShift;    // ROOT MODE 3 HORIZONTAL MOTION ON THE LEGS: the root's other children
-    uintptr_t rootShiftOwner = 0;
-    int rootShiftCount = 0;
-    long long rootShifted = 0;           // edit points (log)
-    float rootShiftMax = 0.0f;           // the largest x / y moved off the torso, cm (log)
-    struct RootComp
-    {
-        int bone = -1;
-        bool have = false;
-        float base[8] = {}, written[8] = {};
-    };
-    std::vector<RootComp> rootComp;      // ROOT MODE 3: per top bone of the neck part, its base and our write
-    float rootDq[4] = {0, 0, 0, 1}, rootDp[3] = {}; // ROOT MODE 3: D = held * root^-1 (for the camera, ExactHeadPoint)
-    float rootDpAnim[3] = {};            // the same from the animated root (its x / y kept): for reads whose root is the graph's
     // BODY VS CAMERA TIMING (test, 2026-12-04): the player position at our last pose edit, and the stats against the
     // head-point read (IkFrame).
     double editPlayer[3] = {}, cbPrevPlayer[3] = {};
     bool haveEditPlayer = false, haveCbPrev = false;
     long long timingMoving = 0, timingStill = 0;
     double timingSpeed = 0.0, timingAlong = 0.0, timingAcross = 0.0, timingAlongMax = 0.0, timingStillGap = 0.0;
-    unsigned long long rootDTick = 0;
     float animRoot[8] = {}, rootLastOut[8] = {};    // the animation's root this frame; the root as our edits last left it
     bool haveAnimRoot = false, haveRootLastOut = false;
-    uintptr_t rootCompOwner = 0;
-    int rootCompCount = 0;
     int gunInHandBone = -1;              // the bone with kGunInHandHash (the game's in-hand weapon bone) in this skeleton
     long long animOffApplied = 0, animOffFailed = 0; // ANIMATION OFF: edit points where the reference pose went in / didn't
     // BODY PARTS (settings::kAnimKeep): each bone's part, from the skeleton's structure (BuildBodyParts).
@@ -2076,6 +2042,16 @@ struct IkShared
     int spine2 = -1, holsterChest = -1, foot[2] = {-1, -1}, toe[2] = {-1, -1};
     bool chestValid = false;
     float chestPos[3] = {}, bodyFwd[3] = {0, 1, 0}, bodyUp[3] = {0, 0, 1}, holsterChestPos[3] = {};
+    // BODY SLOTS (settings.h): each box's centre in the character's frame and the boxes' rotation (the body's facing), from the
+    // last stage; the slot each hand holds (-1 none).
+    float slotCenter[settings::kSlotCount][3] = {};
+    float slotQ[4] = {0, 0, 0, 1};
+    bool slotValid = false;
+    int slotHeld[2] = {-1, -1};
+    // WEAPON PROFILES: the magazine box [0] and the secondary grip box [1] (character frame; the gun's rotation), when last set.
+    float gunBoxCenter[2][3] = {};
+    float gunBoxQ[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    unsigned long long gunBoxTick[2] = {};
 };
 std::mutex g_ikMutex;
 IkShared g_ik;
@@ -3111,6 +3087,139 @@ int GunMeshPieces(uintptr_t gunEnt, uintptr_t* comps, uint32_t* flags, int max)
     return k;
 }
 
+// GUN PARTS / OPTICS (2026-12-06, user: "can you identify scopes?"). Every attachment is one of the gun's mesh pieces,
+// each with a resource id stable across launches. On a new gun, a change of its pieces, or the dashboard's Optic row:
+// each piece's id and flags, and the printable strings its component and its resource [comp+0x38] point to (one and
+// two pointers deep) -- if the game keeps asset names there, the optic is the piece named scope / sight / optic / holo /
+// reflex / acog / dot. Per weapon (its skeleton key) the last piece set is kept, so a swap at the gunsmith logs exactly
+// which ids went and came: the optic's id, even without names.
+bool GunPartString(uintptr_t p, char* out, size_t n)
+{
+    if (p < 0x10000 || p > 0x7FFFFFFFFFFFull || n < 8)
+        return false;
+    unsigned char b[80] = {};
+    if (!ReadBytes(p, b, sizeof(b)) && !ReadBytes(p, b, 16))
+        return false;
+    size_t k = 0, letters = 0;
+    while (k < sizeof(b) && b[k] >= 0x20 && b[k] < 0x7F)
+    {
+        letters += (b[k] | 0x20) >= 'a' && (b[k] | 0x20) <= 'z';
+        ++k;
+    }
+    if (k < 5 || k == sizeof(b) || b[k] != 0 || letters < 3)
+        return false;
+    const size_t m = std::min(k, n - 1);
+    memcpy(out, b, m);
+    out[m] = 0;
+    return true;
+}
+
+void GunPartsFrame(uintptr_t gunEnt, unsigned key, unsigned opticSig, int opticBones, int keptBones)
+{
+    static uintptr_t lastGun = 0;
+    static std::vector<uint64_t> lastIds;
+    static unsigned long long next = 0;
+    static std::map<unsigned, std::vector<uint64_t>> seen; // per weapon: its last piece set
+    const bool rescan = settings::ConsumeGunPartsRescan();
+    const unsigned long long now = GetTickCount64();
+    if (!gunEnt || !key || (!rescan && gunEnt == lastGun && now < next))
+        return;
+    next = now + 500;
+    uintptr_t comps[32];
+    uint32_t flags[32];
+    const int n = GunMeshPieces(gunEnt, comps, flags, 32);
+    std::vector<uint64_t> ids(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+        ids[i] = MeshResourceId(comps[i]);
+    static unsigned lastSig = 0;
+    if (!rescan && gunEnt == lastGun && ids == lastIds && opticSig == lastSig)
+        return;
+    lastGun = gunEnt;
+    lastIds = ids;
+    lastSig = opticSig;
+    static int logs = 0;
+    const bool loud = logs++ < 60 || rescan;
+    // The optic, by name.
+    static const char* const kOpticWords[] = {"scope", "sight", "optic", "holo", "reflex", "acog", "reddot", "red_dot", "magnif"};
+    int optic = -1;
+    char opticName[80] = "";
+    for (int i = 0; i < n; ++i)
+    {
+        char found[4][80] = {};
+        int nf = 0;
+        auto take = [&](uintptr_t q) {
+            char sbuf[80];
+            if (nf >= 4 || !GunPartString(q, sbuf, sizeof(sbuf)))
+                return;
+            for (int j = 0; j < nf; ++j)
+                if (!strcmp(found[j], sbuf))
+                    return;
+            memcpy(found[nf++], sbuf, sizeof(sbuf));
+        };
+        uintptr_t res = 0;
+        Read(comps[i] + 0x38, &res);
+        for (uintptr_t obj : {comps[i], res})
+        {
+            uintptr_t q[32] = {};
+            if (!obj || !ReadBytes(obj, q, sizeof(q)))
+                continue;
+            for (uintptr_t p : q)
+            {
+                if (p < 0x10000 || p > 0x7FFFFFFFFFFFull)
+                    continue;
+                take(p);
+                uintptr_t p2 = 0;
+                if (Read(p, &p2))
+                    take(p2);
+            }
+        }
+        if (optic < 0)
+            for (int j = 0; j < nf && optic < 0; ++j)
+            {
+                char lower[80];
+                size_t L = strlen(found[j]);
+                for (size_t c = 0; c <= L; ++c)
+                    lower[c] = static_cast<char>(tolower(static_cast<unsigned char>(found[j][c])));
+                for (const char* w : kOpticWords)
+                    if (strstr(lower, w))
+                    {
+                        optic = i;
+                        snprintf(opticName, sizeof(opticName), "%s", found[j]);
+                        break;
+                    }
+            }
+        if (loud)
+            BPVR_LOG("gun parts: weapon %08X piece %d id %016llX flags %08X%s%s%s%s%s%s%s%s", key, i, static_cast<unsigned long long>(ids[i]), flags[i],
+                     nf > 0 ? ": " : "", nf > 0 ? found[0] : "", nf > 1 ? " | " : "", nf > 1 ? found[1] : "", nf > 2 ? " | " : "", nf > 2 ? found[2] : "",
+                     nf > 3 ? " | " : "", nf > 3 ? found[3] : "");
+    }
+    // The swap since this weapon was last seen: what went, what came.
+    auto it = seen.find(key);
+    if (it != seen.end() && it->second != ids)
+    {
+        char went[300] = "", came[300] = "";
+        size_t uw = 0, uc = 0;
+        for (uint64_t id : it->second)
+            if (std::find(ids.begin(), ids.end(), id) == ids.end() && uw + 20 < sizeof(went))
+                uw += static_cast<size_t>(snprintf(went + uw, sizeof(went) - uw, " %llX", static_cast<unsigned long long>(id)));
+        for (uint64_t id : ids)
+            if (std::find(it->second.begin(), it->second.end(), id) == it->second.end() && uc + 20 < sizeof(came))
+                uc += static_cast<size_t>(snprintf(came + uc, sizeof(came) - uc, " %llX", static_cast<unsigned long long>(id)));
+        BPVR_LOG("gun parts: weapon %08X attachments changed -- gone:%s; new:%s", key, uw ? went : " none", uc ? came : " none");
+    }
+    seen[key] = ids;
+    // The optic: by the bones under wb-Scope (its own fingerprint; live 19:34-19:36 the two M4 optics were pieces
+    // 181B2D0D45E / 140A1D20280 and no asset names came through), else a piece named like one.
+    if (opticSig)
+        snprintf(settings::gOpticNote, sizeof(settings::gOpticNote), "optic %08X (%d bones on wb-Scope)", opticSig, opticBones);
+    else if (optic >= 0)
+        snprintf(settings::gOpticNote, sizeof(settings::gOpticNote), "%s (piece %d, %llX)", opticName, optic,
+                 static_cast<unsigned long long>(ids[optic]));
+    else
+        snprintf(settings::gOpticNote, sizeof(settings::gOpticNote), "none found on wb-Scope (%d parts in the log)", n);
+    BPVR_LOG("gun parts: weapon %08X (%d bones outside the attachment sockets), %d pieces; %s", key, keptBones, n, settings::gOpticNote);
+}
+
 // Learns the magazine piece: the one piece that sets bit 0x02 while the others don't (the game's reload).
 void MagLearnFrame(uintptr_t gunEnt, bool ours)
 {
@@ -3564,6 +3673,242 @@ float Dist3(const float a[3], const float b[3])
 
 // Called from the frame function's GUN GRIP block (g_ikMutex held). Returns true while it has the off hand (the
 // two-handed grip doesn't take that press).
+// BODY SLOTS (settings.h): which slot a hand at p (character frame) would take -- inside its box, the highest priority x
+// active (0 never); -1 none. Active: something there to grab -- the pouch only while the gun waits for a magazine
+// (MANUAL RELOAD's kEmpty); the others always for now (their weapons / gear aren't traced yet).
+std::atomic<unsigned long long> g_pouchWantTick{0};
+std::atomic<unsigned short> g_slotPadMask{0};
+bool SlotActive(int i)
+{
+    if (i == settings::kSlotPouch)
+        return settings::kManualReload && GetTickCount64() - g_pouchWantTick.load(std::memory_order_relaxed) < 250;
+    return true;
+}
+bool SlotInside(const IkShared& s, int i, const float p[3])
+{
+    float d[3], inv[4], l[3];
+    for (int k = 0; k < 3; ++k)
+        d[k] = p[k] - s.slotCenter[i][k];
+    QConj(s.slotQ, inv);
+    QuatRotate(inv, d, l);
+    for (int k = 0; k < 3; ++k)
+        if (std::fabs(l[k]) > 0.005f * settings::kSlotSizeCm[i][k])
+            return false;
+    return true;
+}
+// WEAPON PROFILES: a box in the gun's frame (rotation q, character frame) on a base point, offset / sized in cm (x right,
+// y forward along the barrel, z up): its centre, and whether p is inside.
+void GunBoxCentre(const float base[3], const float q[4], const float offCm[3], float out[3])
+{
+    float off[3], r[3];
+    for (int k = 0; k < 3; ++k)
+        off[k] = offCm[k] * 0.01f;
+    QuatRotate(q, off, r);
+    for (int k = 0; k < 3; ++k)
+        out[k] = base[k] + r[k];
+}
+bool InGunBox(const float centre[3], const float q[4], const float sizeCm[3], const float p[3])
+{
+    float d[3], inv[4], l[3];
+    for (int k = 0; k < 3; ++k)
+        d[k] = p[k] - centre[k];
+    QConj(q, inv);
+    QuatRotate(inv, d, l);
+    for (int k = 0; k < 3; ++k)
+        if (std::fabs(l[k]) > 0.005f * sizeCm[k])
+            return false;
+    return true;
+}
+// The weapon's key (WEAPON PROFILES): FNV-1a over its skeleton's bone hashes (GunBoneInGunFrame's last read), leaving
+// out every bone under an attachment socket -- live 19:34-19:36 (user, an M4 with its two optics) the whole skeleton's
+// hash changed with the optic (89D77398 / 31959C30: the optic brings its own bones), so the same gun counted as two.
+// Bone hashes are CRC32s of the names (wb-Magazine B1EAD5FE, wb-Scope 63E0810E). The bones under wb-Scope are the
+// optic's own: their hash (*optic, 0 = none / no bones) tells optics apart. 0 = not read.
+uint32_t BoneNameCrc(const char* s)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (; *s; ++s)
+    {
+        c ^= static_cast<uint8_t>(*s);
+        for (int k = 0; k < 8; ++k)
+            c = (c & 1u) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+    }
+    return ~c;
+}
+unsigned GunSkeletonKey(unsigned* optic = nullptr, int* kept = nullptr, int* opticBones = nullptr)
+{
+    if (optic)
+        *optic = 0;
+    const size_t n = g_gunHashes.size();
+    if (!n || g_gunParents.size() != n)
+        return 0;
+    static const char* const kSockets[] = {"wb-Scope",   "wb-Muzzle",   "wb-Magazine", "wb-Stock",     "wb-Barrel",  "wb-Underbarrel",
+                                           "wb-Rail",    "wb-Laser",    "wb-Flashlight", "wb-Grip",    "wb-Bipod",   "wb-Handguard",
+                                           "wb-Sight",   "wb-RearSight", "wb-FrontSight", "wb-Silencer", "wb-Suppressor"};
+    static uint32_t socketHash[sizeof(kSockets) / sizeof(kSockets[0])] = {};
+    static const uint32_t scopeHash = BoneNameCrc("wb-Scope");
+    if (!socketHash[0])
+        for (size_t i = 0; i < sizeof(kSockets) / sizeof(kSockets[0]); ++i)
+            socketHash[i] = BoneNameCrc(kSockets[i]);
+    auto isSocket = [&](uint32_t h) { return std::find(std::begin(socketHash), std::end(socketHash), h) != std::end(socketHash); };
+    // Per bone: under a socket (any), and under wb-Scope; by walking up its parents (no order assumed).
+    std::vector<int8_t> under(n, -1), underScope(n, -1);
+    for (size_t b = 0; b < n; ++b)
+    {
+        bool sock = false, scope = false;
+        int guard = 0;
+        for (size_t p = g_gunParents[b]; p < n && guard < 64; p = g_gunParents[p], ++guard)
+        {
+            if (isSocket(g_gunHashes[p]))
+                sock = true;
+            if (g_gunHashes[p] == scopeHash)
+                scope = true;
+            if (p == g_gunParents[p])
+                break;
+        }
+        under[b] = sock;
+        underScope[b] = scope;
+    }
+    auto fnv = [](unsigned h, uint32_t v) {
+        for (int b = 0; b < 4; ++b)
+        {
+            h ^= (v >> (8 * b)) & 0xFF;
+            h *= 16777619u;
+        }
+        return h;
+    };
+    unsigned h = 2166136261u, o = 2166136261u;
+    int k = 0, ob = 0;
+    for (size_t b = 0; b < n; ++b)
+    {
+        if (!under[b])
+        {
+            h = fnv(h, g_gunHashes[b]);
+            ++k;
+        }
+        if (underScope[b])
+        {
+            o = fnv(o, g_gunHashes[b]);
+            ++ob;
+        }
+    }
+    if (optic)
+        *optic = ob ? (o ? o : 1u) : 0u;
+    if (kept)
+        *kept = k;
+    if (opticBones)
+        *opticBones = ob;
+    h = fnv(h, static_cast<uint32_t>(k));
+    return h ? h : 1u;
+}
+
+int SlotResolve(const IkShared& s, const float p[3])
+{
+    if (!s.slotValid)
+        return -1;
+    int best = -1, bestScore = 0;
+    for (int i = 0; i < settings::kSlotCount; ++i)
+    {
+        const int score = settings::kSlotPriority[i] * (SlotActive(i) ? 1 : 0);
+        if (score > bestScore && SlotInside(s, i, p))
+        {
+            best = i;
+            bestScore = score;
+        }
+    }
+    return best;
+}
+// The pouch's centre (character frame): its slot box, else from the chest as the old pouch zone was.
+void PouchCentre(const IkShared& s, float out[3])
+{
+    const float* off = settings::kSlotOffCm[settings::kSlotPouch];
+    for (int k = 0; k < 3; ++k)
+        out[k] = s.slotValid ? s.slotCenter[settings::kSlotPouch][k]
+                             : s.chestPos[k] + s.bodyFwd[k] * (off[1] * 0.01f) + s.bodyUp[k] * (off[2] * 0.01f);
+}
+
+// Each frame (IkFrame): a grip pressed in a slot takes it (not the hand on the barrel, nor the pouch -- MANUAL RELOAD
+// takes that one); its SteamVR action is held on the virtual pad (hooks.cpp) while that grip stays held. Then the view.
+void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4])
+{
+    static bool was[2] = {};
+    unsigned short mask = 0;
+    for (int side = 0; side < 2; ++side)
+    {
+        const bool grip = vrinput::GripDown(side);
+        if (grip && !was[side])
+        {
+            const bool onBarrel = s.twoHanded && side == 1 - s.weaponSide;
+            int i = !onBarrel && s.target[side].valid ? SlotResolve(s, s.target[side].pos) : -1;
+            if (i == settings::kSlotPouch)
+                i = -1;
+            s.slotHeld[side] = i;
+            if (i >= 0)
+            {
+                static int logs = 0;
+                if (logs++ < 200)
+                    BPVR_LOG("body slots: %s hand took %s (%s)", side ? "right" : "left", settings::kSlotNames[i],
+                             settings::kSlotActionNames[std::clamp(settings::kSlotAction[i], 0, settings::kSlotActionCount - 1)]);
+            }
+        }
+        else if (!grip)
+            s.slotHeld[side] = -1;
+        was[side] = grip;
+        if (s.slotHeld[side] >= 0)
+            mask |= settings::kSlotActionMask[std::clamp(settings::kSlotAction[s.slotHeld[side]], 0, settings::kSlotActionCount - 1)];
+    }
+    g_slotPadMask.store(mask, std::memory_order_relaxed);
+    if (!settings::kShowBodySlots || !s.slotValid)
+        return;
+    // THE VIEW (slotview.cpp): each box into the world (player + character rotation), then tracking space.
+    static_assert(slotview::kBoxes == settings::kSlotCount + 2, "one view box per slot, then the weapon's two");
+    int hover[2] = {-1, -1};
+    for (int side = 0; side < 2; ++side)
+        if (s.target[side].valid)
+            hover[side] = SlotResolve(s, s.target[side].pos);
+    slotview::Box boxes[slotview::kBoxes];
+    float wq[4];
+    QuatMul(frameRot, s.slotQ, wq);
+    NormalizeQuat(wq);
+    for (int i = 0; i < settings::kSlotCount; ++i)
+    {
+        slotview::Box& b = boxes[i];
+        float r[3];
+        QuatRotate(frameRot, s.slotCenter[i], r);
+        const double world[3] = {player[0] + r[0], player[1] + r[1], player[2] + r[2]};
+        b.valid = stereo::WorldToTracking(world, wq, b.pos, b.rot);
+        for (int k = 0; k < 3; ++k)
+            b.size[k] = settings::kSlotSizeCm[i][k] * 0.01f;
+        const bool ready = settings::kSlotPriority[i] > 0 && SlotActive(i);
+        b.state = s.slotHeld[0] == i || s.slotHeld[1] == i ? slotview::kHeld
+                  : hover[0] == i || hover[1] == i         ? slotview::kHover
+                  : i == settings::kSlotEdit                ? slotview::kEdited
+                  : ready                                   ? slotview::kReady
+                                                            : slotview::kOff;
+    }
+    // WEAPON PROFILES: the magazine box and the secondary grip box, while fresh (the gun in the hands).
+    const unsigned long long nowTick = GetTickCount64();
+    for (int g = 0; g < 2; ++g)
+    {
+        slotview::Box& b = boxes[settings::kSlotCount + g];
+        if (!s.gunBoxTick[g] || nowTick - s.gunBoxTick[g] > 250)
+            continue;
+        float r[3], q[4];
+        QuatRotate(frameRot, s.gunBoxCenter[g], r);
+        QuatMul(frameRot, s.gunBoxQ[g], q);
+        NormalizeQuat(q);
+        const double world[3] = {player[0] + r[0], player[1] + r[1], player[2] + r[2]};
+        b.valid = stereo::WorldToTracking(world, q, b.pos, b.rot);
+        const float* size = g == 0 ? settings::kMagBoxSizeCm : settings::kGripBoxSizeCm;
+        for (int k = 0; k < 3; ++k)
+            b.size[k] = size[k] * 0.01f;
+        const int off = 1 - s.weaponSide;
+        const bool inside = s.target[off].valid && InGunBox(s.gunBoxCenter[g], s.gunBoxQ[g], size, s.target[off].pos);
+        b.state = g == 1 && s.twoHanded ? slotview::kHeld : inside ? slotview::kHover : slotview::kReady;
+    }
+    slotview::Publish(boxes);
+}
+
 bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed)
 {
     enum
@@ -4185,12 +4530,16 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     };
     char extra[64] = "";
     bool consumed = false;
+    // WEAPON PROFILES: the magazine box on the magazine's seated place, in the gun's frame (its grab, and the slots view).
+    GunBoxCentre(magHome.p, root.q, settings::kMagBoxOffCm, s.gunBoxCenter[0]);
+    memcpy(s.gunBoxQ[0], root.q, sizeof(s.gunBoxQ[0]));
+    s.gunBoxTick[0] = GetTickCount64();
     switch (r.st)
     {
     case kIdle:
     {
         const float d = Dist3(hand.p, magHome.p);
-        if (pressed && d <= settings::kMagGrabRadiusCm * 0.01f)
+        if (pressed && InGunBox(s.gunBoxCenter[0], s.gunBoxQ[0], settings::kMagBoxSizeCm, hand.p)) // (WEAPON PROFILES: the magazine box)
         {
             r.grabOff = XfMul(XfInv(hand), XfMul(root, r.restMove));
             r.haveGrab = true;
@@ -4207,7 +4556,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             BPVR_LOG("manual reload: magazine grabbed (hand %.1f cm from it)", d * 100.0f);
         }
         else if (pressed && d <= 0.30f)
-            BPVR_LOG("manual reload: grip %.1f cm from the magazine (grab radius %.0f cm)", d * 100.0f, settings::kMagGrabRadiusCm);
+            BPVR_LOG("manual reload: grip %.1f cm from the magazine, outside its box", d * 100.0f);
         break;
     }
     case kPulling:
@@ -4276,6 +4625,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     }
     case kEmpty:
     {
+        g_pouchWantTick.store(GetTickCount64(), std::memory_order_relaxed); // (BODY SLOTS: the pouch is active)
         // THE GAME DIDN'T RELOAD (live 10:36:05 / 10:36:12, user: a grab and release right after seating gave no reload
         // sound or HUD and the magazine never came back; the chest still gave one): with a full magazine the game ignores
         // the reload press, so there was no reload action and no drop. No action caught by 1.5 s after the pull (with the
@@ -4374,8 +4724,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         if (gunHook && !r.flying && !r.magInHand && s.chestValid)
         {
             float pouch[3];
-            for (int k = 0; k < 3; ++k)
-                pouch[k] = s.chestPos[k] + s.bodyFwd[k] * (settings::kPouchForwardCm * 0.01f) - s.bodyUp[k] * (settings::kPouchDownCm * 0.01f);
+            PouchCentre(s, pouch); // (BODY SLOTS: the pouch slot's box)
             // the body's axes (right, forward, up) as a rotation
             const float* f = s.bodyFwd;
             const float* u = s.bodyUp;
@@ -4438,8 +4787,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             if (now - logged > 5000)
             {
                 logged = now;
-                BPVR_LOG("pouch magazine: the gun's magazine piece rests on the pouch (%.0f cm ahead of / %.0f cm below the chest)",
-                         settings::kPouchForwardCm, settings::kPouchDownCm);
+                BPVR_LOG("pouch magazine: the gun's magazine piece rests on the pouch (%.0f cm ahead of / %.0f cm above the chest)",
+                         settings::kSlotOffCm[settings::kSlotPouch][1], settings::kSlotOffCm[settings::kSlotPouch][2]);
             }
         }
         if (r.magInHand)
@@ -4563,8 +4912,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             break;
         }
         float pouch[3];
-        for (int k = 0; k < 3; ++k)
-            pouch[k] = s.chestPos[k] + s.bodyFwd[k] * (settings::kPouchForwardCm * 0.01f) - s.bodyUp[k] * (settings::kPouchDownCm * 0.01f);
+        PouchCentre(s, pouch); // (BODY SLOTS: the pouch slot's box)
         const float d = Dist3(hand.p, pouch);
         // Where the hand was, in the body's axes (forward, down from Spine2), to tune the zone.
         float rel[3];
@@ -4572,7 +4920,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             rel[k] = hand.p[k] - s.chestPos[k];
         const float fwd = rel[0] * s.bodyFwd[0] + rel[1] * s.bodyFwd[1] + rel[2] * s.bodyFwd[2];
         const float down = -(rel[0] * s.bodyUp[0] + rel[1] * s.bodyUp[1] + rel[2] * s.bodyUp[2]);
-        if (d <= settings::kPouchRadiusCm * 0.01f)
+        if (SlotResolve(s, hand.p) == settings::kSlotPouch) // (BODY SLOTS: the pouch box, if no higher slot takes the hand)
         {
             if (gunHook && !r.gameDropSeen && !g_mdCancelDrop.exchange(true))
                 BPVR_LOG("early pouch grab: the game hasn't dropped the old magazine yet (%llu ms after the pull): its drop is cancelled", now - r.pullAt);
@@ -4645,9 +4993,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                      fwd * 100.0f, down * 100.0f, d * 100.0f);
         }
         else
-            BPVR_LOG("manual reload: grip outside the pouch zone (hand %.0f cm ahead of / %.0f cm below the chest, %.1f cm from the centre, "
-                     "radius %.0f)",
-                     fwd * 100.0f, down * 100.0f, d * 100.0f, settings::kPouchRadiusCm);
+            BPVR_LOG("manual reload: grip outside the pouch box (hand %.0f cm ahead of / %.0f cm below the chest, %.1f cm from its centre)",
+                     fwd * 100.0f, down * 100.0f, d * 100.0f);
         break;
     }
     case kHolding:
@@ -4762,9 +5109,12 @@ GunAim g_gunAim;
 std::atomic<long long> g_shotsSeen{0}, g_shotsAimed{0};
 std::atomic<long long> g_shotsTotal{0}; // never reset (FIRE GATES)
 std::atomic<bool> g_adsWanted{false};   // ADS FROM ALIGNMENT, read by the XInput hook
+// The nearest eye behind the gun (AdsAlignFrame): cm behind the muzzle along the barrel and off the sight line, -1 none
+// (OPTIC GLASS WATCH: each change is logged with them -- the glass clears at a distance).
+std::atomic<float> g_eyeBehindCm{-1.0f}, g_eyeOffCm{-1.0f};
+extern std::atomic<int> g_adsWant[4]; // (below: the game's ADS requests)
 std::atomic<bool> g_holdInHands{false};             // HOLD ADS STANCE: a gun in the hands (AdsAlignFrame)
 std::atomic<unsigned long long> g_holdInHandsTick{0};
-std::atomic<bool> g_realAim{false}, g_adsHeld{false}; // really aiming (LT / sights) and our hold on, from the XInput hook
 void TraceStage(int bit, const char* what, long long code); // FIRE TRACE, below
 std::atomic<unsigned long long> g_raiseUntil{0}; // SKIP RAISE (HookedPoint): extra graph steps until this tick
 std::mutex g_headPivotMutex;            // HEAD STICKS (stereo.cpp SetHeadPivot): this frame's head place, relative to the player
@@ -4772,16 +5122,12 @@ double g_headPivot[3] = {};
 std::mutex g_eyeTraceMutex;             // ADS POSITION TRACE (stereo.cpp SetEyeTrace): eyes' centre / game camera, rel. player
 double g_eyeTraceRel[3] = {}, g_camTraceRel[3] = {};
 unsigned long long g_eyeTraceTick = 0;
-std::atomic<long long> g_rootCamD{0};   // ROOT MODE 3: camera head points moved by D (head sticks mode 2) (log)
-std::atomic<long long> g_rootCamRaw{0}; // and reads whose neck part was the graph's, moved here (log)
 unsigned long long g_headPivotTick = 0;
-std::atomic<unsigned long long> g_bodyHoldUntil{0}; // HOLD ROOT IN SHOOTER STANCE: firing / aiming + 1.5 s
 std::mutex g_leanMutex;                 // UPPER BODY LEAN (stereo.cpp SetLean): the head offset in the world, m
 float g_leanWorld[3] = {};
 unsigned long long g_leanTick = 0;
 std::atomic<float> g_leanStickX{0.0f}, g_leanStickY{0.0f}; // past the input radius: the left stick (view frame)
 std::atomic<unsigned long long> g_leanStickTick{0};
-std::atomic<long long> g_raiseExtraCalls{0};
 // (2026-12-03) The ADS head hold's body shift (g_adsShiftWorld, stereo.cpp SetAdsBodyShift) is gone: ADS is to be
 // stopped at the game's own ADS functions instead (user: "ADS has never got to working").
 std::atomic<float> g_cameraYaw{0.0f};               // ROOT FACES THE CAMERA: the game camera's yaw (world, rad; stereo.cpp)
@@ -5488,12 +5834,12 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
                         BPVR_LOG("toggle watch: gun %p mesh piece %d: component [%u] %p, resource id %016llX, flags %08X", reinterpret_cast<void*>(e),
                                  piece, i, reinterpret_cast<void*>(c), static_cast<unsigned long long>(id), flags);
                     ++piece;
-                    objs.push_back({c, 0x60, name});
+                    objs.push_back({c, static_cast<uint32_t>(strcmp(who, "gun") ? 0x60 : 0x200), name}); // (the gun's whole: OPTIC GLASS WATCH)
                 }
                 else
                 {
                     snprintf(name, sizeof(name), "%s component [%u] (vtable GRB.exe+%llX)", who, i, static_cast<unsigned long long>(vt - Base()));
-                    objs.push_back({c, 0x100, name});
+                    objs.push_back({c, static_cast<uint32_t>(strcmp(who, "gun") ? 0x100 : 0x400), name});
                 }
             }
             BPVR_LOG("toggle watch: %s entity %p, %u components, %d mesh pieces", who, reinterpret_cast<void*>(e), count, piece);
@@ -5531,10 +5877,45 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
         };
         addDeep("player graph", graph);
         addDeep("player animation component", animComp);
+        // OPTIC GLASS WATCH (2026-12-06, user: "I don't want full ADS, as it hides parts of the optic as a performance cull,
+        // I just want to find the glass portion of ADS"). The gun's mesh pieces are read whole (0x200), its other
+        // components to 0x400, and the heap objects each piece's first 0x200 bytes point to (0x200 each, 12 per piece --
+        // their render objects / materials), all in the ADS event diff: what real ADS flips there, for the glass.
+        {
+            const size_t nObjs = objs.size();
+            int pieces = 0, deep = 0;
+            for (size_t j = 0; j < nObjs; ++j)
+            {
+                if (objs[j].label.compare(0, 14, "gun mesh piece") != 0)
+                    continue;
+                const uintptr_t c = objs[j].at;
+                const std::string lab = objs[j].label;
+                uint64_t q[0x40] = {};
+                if (!ReadBytes(c, q, sizeof(q)))
+                    continue;
+                ++pieces;
+                int added = 0;
+                for (int k = 1; k < 0x40 && added < 12; ++k)
+                {
+                    const uintptr_t p = static_cast<uintptr_t>(q[k]);
+                    if (p < 0x10000 || (p & 7) || (p >> 47) || (p >= Base() && p < Base() + 0x8000000) || have(p))
+                        continue;
+                    uint64_t probe[0x40];
+                    if (!ReadBytes(p, probe, sizeof(probe)))
+                        continue;
+                    char name[160];
+                    snprintf(name, sizeof(name), "%s +0x%03X -> %p", lab.c_str(), k * 8, reinterpret_cast<void*>(p));
+                    objs.push_back({p, 0x200, name});
+                    ++added;
+                    ++deep;
+                }
+            }
+            BPVR_LOG("optic glass watch: %d gun mesh pieces, %d objects they point to", pieces, deep);
+        }
         if (gunItem && !have(gunItem))
-            objs.push_back({gunItem, 0x800, "gun item"});
+            addDeep("gun item", gunItem); // (OPTIC GLASS WATCH: and the objects it points to)
         if (gunComp && !have(gunComp))
-            objs.push_back({gunComp, 0x800, "gun firing component"});
+            addDeep("gun firing component", gunComp);
         for (WatchObj& o : objs)
         {
             o.last.assign(o.size / 4, 0);
@@ -5551,6 +5932,16 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
         Read(entity + 0x148, &ads);
     vrinput::PadState pad;
     const bool havePad = vrinput::GetPad(&pad);
+    const bool gameAdsNow = g_adsWant[0].load(std::memory_order_relaxed) == 1; // (the game's ADS; +0x148 never tagged one)
+    const bool adsNow = ads || gameAdsNow || (havePad && pad.leftTrigger > 100) || AdsWanted();
+    {
+        static unsigned long long doneFor = 0;
+        if (!learning && doneFor != builtAt)
+        {
+            doneFor = builtAt;
+            BPVR_LOG("toggle watch: learning done (%.1f s after the build)", (now - builtAt) / 1000.0);
+        }
+    }
     std::vector<uint32_t> cur;
     for (WatchObj& o : objs)
     {
@@ -5562,18 +5953,25 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
             if (cur[k] == o.last[k])
                 continue;
             uint8_t& st = o.state[k];
+            // (OPTIC GLASS WATCH, live 20:20:58: an ADS inside the 5 s marked the glass's dwords noisy -- changes during an
+            // ADS / LT no longer count as noise; the gun's mesh objects log 40 changes per dword, not 4.)
+            const bool gunMesh = o.label.compare(0, 4, "gun ") == 0; // (all the gun's objects, 2026-12-06 21:5x)
             if (learning)
-                st = 0xFF;
-            else if (st != 0xFF && st < 4 && logged < 1500 && o.label.compare(0, 12, "player graph") != 0)
+            {
+                if (!adsNow)
+                    st = 0xFF;
+            }
+            else if (st != 0xFF && st < (gunMesh ? 40 : 4) && logged < 3000 && o.label.compare(0, 12, "player graph") != 0)
             {
                 ++st;
                 ++logged;
                 float a, b;
                 memcpy(&a, &o.last[k], 4);
                 memcpy(&b, &cur[k], 4);
-                BPVR_LOG("toggle watch +%.1f s: %s +0x%03zX: %08X -> %08X (%g -> %g)%s%s%s", (now - builtAt) / 1000.0, o.label.c_str(), k * 4, o.last[k],
-                         cur[k], a, b, ads ? " [game ADS]" : "", havePad && pad.rightTrigger > 100 ? " [trigger]" : "",
-                         havePad && pad.leftTrigger > 100 ? " [LT]" : "");
+                BPVR_LOG("toggle watch +%.1f s: %s +0x%03zX: %08X -> %08X (%g -> %g)%s%s%s eye %.1f cm behind the muzzle, %.1f off the line",
+                         (now - builtAt) / 1000.0, o.label.c_str(), k * 4, o.last[k],
+                         cur[k], a, b, gameAdsNow ? " [game ADS]" : "", havePad && pad.rightTrigger > 100 ? " [trigger]" : "",
+                         havePad && pad.leftTrigger > 100 ? " [LT]" : "", g_eyeBehindCm.load(), g_eyeOffCm.load());
             }
             o.last[k] = cur[k];
         }
@@ -5612,12 +6010,12 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
             adsScore.clear();
             ammoScore.clear();
         }
-        const bool lt = (havePad && pad.leftTrigger > 100) || AdsWanted();
+        const bool lt = (havePad && pad.leftTrigger > 100) || (AdsWanted() && !settings::kShooterStance); // (the game's real ADS: the Shooter Stance's lined-up sights aren't)
         const bool rt = havePad && pad.rightTrigger > 100;
         const bool ltEdge = lt && !ltWas, rtEdge = rt && !rtWas;
         ltWas = lt;
         rtWas = rt;
-        auto isMesh = [&](size_t i) { return objs[i].label.find("mesh piece") != std::string::npos; };
+        auto isMesh = [&](size_t i) { return objs[i].label.compare(0, 17, "player mesh piece") == 0; }; // (the gun's are in: OPTIC GLASS WATCH)
         auto value = [](const Snap& s, size_t i, size_t k) { return i < s.size() && k < s[i].size() ? s[i][k] : 0u; };
         if (!learning && !prev.empty())
         {
@@ -7213,7 +7611,7 @@ int GhIndex(uint32_t id)
 // The shooter stance applies now: a gun in the hands, the game in its hip or ADS stance, not sprinting.
 bool GhShooterActive()
 {
-    if (!settings::kShooterStance || !settings::FirstPersonFeatures())
+    if (!settings::kShooterStance) // (third person too: a per-profile setting since 2026-12-06)
         return false;
     if (!g_holdInHands.load(std::memory_order_relaxed) || GetTickCount64() - g_holdInHandsTick.load(std::memory_order_relaxed) > 250)
         return false;
@@ -7221,11 +7619,19 @@ bool GhShooterActive()
     return (stance == 1 || stance == 2) && g_ghGame[3].load(std::memory_order_relaxed) != 3;
 }
 
-// CUSTOM ADS STATE (settings::kCustomAdsState, test): the sights lined up (ADS from alignment, which no longer holds LT
+// The game's own ADS (LT) at the hip's speed: CUSTOM MOVE SPEEDS without the Shooter Stance, or the OPTIC ADS TEST's mode 4
+// (the Shooter Stance's lined-up sights hold LT -- the real ADS, for the optic -- and the speed is taken back out of it).
+bool RealAdsHipSpeed()
+{
+    return settings::kMoveSpeedCustom && g_adsWant[0].load(std::memory_order_relaxed) == 1 &&
+           (!settings::kShooterStance || settings::kOpticAdsTest == 4);
+}
+
+// CUSTOM ADS STATE (part of settings::kShooterStance since 2026-12-06): the sights lined up (ADS from alignment, which no longer holds LT
 // then) with a gun in the hands, the game at the hip (or in its own ADS from LT), not sprinting.
 bool CustomAdsActive()
 {
-    if (!settings::kCustomAdsState || !settings::kAdsFromAlignment || !settings::FirstPersonFeatures() || !g_adsWanted.load(std::memory_order_relaxed))
+    if (!settings::kShooterStance || !settings::kAdsFromAlignment || !g_adsWanted.load(std::memory_order_relaxed))
         return false;
     if (!g_holdInHands.load(std::memory_order_relaxed) || GetTickCount64() - g_holdInHandsTick.load(std::memory_order_relaxed) > 250)
         return false;
@@ -7243,7 +7649,7 @@ int GhForcedValue(int i)
     // the hip asks 2, run -- so "1 = the run speed" was the walk): the graph gets run while the game asks walk in ADS
     // with the stick past 0.7; the game's logic keeps reading its own walk. (Not with the custom ADS state: the game's
     // ADS is left as it is.)
-    if (i == 3 && settings::kMoveSpeedCustom && !settings::kCustomAdsState && g_adsWant[0].load(std::memory_order_relaxed) == 1 &&
+    if (i == 3 && RealAdsHipSpeed() &&
         g_ghGame[3].load(std::memory_order_relaxed) == 1 && MoveStickLength() >= 0.7f)
         return 2;
     return -1;
@@ -7314,9 +7720,6 @@ void GhApply(uintptr_t obj)
         if (graph != f)
             GhSetGraph(obj, i, f);
     }
-    // HOLD ROOT IN SHOOTER STANCE: the stance shifts / turns the root, as in the game's own ADS.
-    if (g_ghForced[0].load(std::memory_order_relaxed))
-        g_bodyHoldUntil.store(GetTickCount64() + 1500, std::memory_order_relaxed);
     GdFrame(obj); // (GRAPH INPUT DIFF)
 }
 
@@ -7414,11 +7817,16 @@ int GhSiteAnswer(int site)
         return -1;
     const int group = kGhSites[site].group;
     if (group == 1)
-        return settings::kMoveSpeedCustom && !settings::kCustomAdsState && g_adsWant[0].load(std::memory_order_relaxed) == 1 ? 1 : -1; // (the game in ADS)
-    const int test = settings::kAdsFacingTest;
-    if (group == 0 || !test || g_adsWant[0].load(std::memory_order_relaxed) == 1)
-        return -1;
-    return test == 1 || test == group ? 3 : -1;
+        return RealAdsHipSpeed() ? 1 : -1; // (the game in ADS)
+    if (group == 3 && settings::kShooterStance && settings::kOpticAdsTest == 4 && RealAdsHipSpeed())
+        return 1; // (OPTIC ADS TEST mode 4: the locomotion speed controller at the hip too)
+    // OPTIC ADS TEST (settings::kOpticAdsTest): with the Shooter Stance's lined-up sights, the 26 unidentified callers
+    // (group 4) -- and with 2 also GRB.exe+2A32780 (group 2) -- are told ADS, for whatever turns the optic see-through;
+    // the stance machinery, the speed factor and the locomotion controller stay at the hip (the speed with them).
+    const int opt = settings::kOpticAdsTest;
+    if ((opt == 1 || opt == 2) && (group == 4 || (opt == 2 && group == 2)) && CustomAdsActive())
+        return 3;
+    return -1; // (the ADS facing test, groups 2-4 told ADS at the hip, was removed 2026-12-06: no forward facing while moving)
 }
 
 // CUSTOM MOVE SPEEDS (settings::kMoveSpeedCustom and the six multipliers; 2026-12-05, user: "a speed setting for two
@@ -7496,14 +7904,14 @@ void MoveSpeedFrame()
         float m = 1.0f;
         // CUSTOM ADS STATE: the ADS multipliers are its, and the game's own ADS (LT) keeps its own speed.
         const bool gameAds = g_adsWant[0].load(std::memory_order_relaxed) == 1;
-        if (settings::kMoveSpeedCustom && g_ghGame[3].load(std::memory_order_relaxed) != 3 && !(settings::kCustomAdsState && gameAds))
+        if (settings::kMoveSpeedCustom && g_ghGame[3].load(std::memory_order_relaxed) != 3 && !(settings::kShooterStance && gameAds && settings::kOpticAdsTest != 4))
         {
             const float x = g_moveStickX.load(std::memory_order_relaxed), y = g_moveStickY.load(std::memory_order_relaxed);
             const float len = sqrtf(x * x + y * y);
             if (len > 0.15f)
             {
                 const float dx = x / len, dy = y / len;
-                const bool ads = settings::kCustomAdsState ? CustomAdsActive() : gameAds;
+                const bool ads = settings::kShooterStance ? CustomAdsActive() || (settings::kOpticAdsTest == 4 && gameAds) : gameAds;
                 const float f = ads ? settings::kAdsSpeedForward : settings::kMoveSpeedForward;
                 const float l = ads ? settings::kAdsSpeedLateral : settings::kMoveSpeedLateral;
                 const float b = ads ? settings::kAdsSpeedBackward : settings::kMoveSpeedBackward;
@@ -8029,8 +8437,9 @@ void SigRead(uintptr_t obj, uint32_t id, void* out, int kind)
     {
         const bool speed = t_speedPending;
         t_speedPending = false;
-        const bool need = (speed && settings::kMoveSpeedCustom && !settings::kCustomAdsState && g_adsWant[0].load(std::memory_order_relaxed) == 1) ||
-                          settings::kAdsFacingTest != 0;
+        const bool need = (speed && RealAdsHipSpeed()) ||
+                          ((settings::kOpticAdsTest == 1 || settings::kOpticAdsTest == 2) && CustomAdsActive()) || // (OPTIC ADS TEST)
+                          (settings::kShooterStance && settings::kOpticAdsTest == 4 && RealAdsHipSpeed());
         int site = -1;
         if (need)
         {
@@ -8391,22 +8800,23 @@ void ReloadTraceFrame(uintptr_t item, uintptr_t comp, uintptr_t gunEnt, uintptr_
         RtTrace(entity, "player entity");
 }
 
-// ADS DETAIL (settings::kForceAdsDetail, test, 2026-12-02). Live 12:11-12:12 (TOGGLE WATCH): on every ADS the player
-// entity's flags +0xB4 gain bit 0x200 (08400030 -> 08400230, with the +0x148 pointer, and back on release); ~0.3 s
-// before, the player's animation owner (vtable GRB.exe+4645E28) +0xB8 went 0xF6D -> 0x76D. The bit held on, to see
-// whether it is what raises the arms' / gun's detail. (Holding the +0x148 pointer did nothing, 2026-11-29.)
-// Live 13:38 (mode 1): the bit held (08400030 -> 08400230), no visible change (user). Mode 2 holds the animation
-// owner's +0xB8 bit 0x800 clear (what ADS does to it), mode 3 both.
-void AdsOwnerFrame(uintptr_t entity)
+// OPTIC ADS TEST mode 3 (settings::kOpticAdsTest, 2026-12-06; the ADS DETAIL test of 2026-12-02 brought back). On every
+// real ADS the player entity's flags +0xB4 gain bit 0x200 (08400030 -> 08400230, with the +0x148 pointer) and ~0.3 s
+// before the animation owner (vtable GRB.exe+4645E28) +0xB8 loses bit 0x800 (0xF6D -> 0x76D). Both held while the
+// Shooter Stance's sights line up (CustomAdsActive), released after (only when the game is not in its own ADS).
+bool CustomAdsActive();
+void OpticAdsFlagsFrame(uintptr_t entity)
 {
-    static uintptr_t setOn = 0, cachedEnt = 0, owner = 0;
+    static uintptr_t cachedEnt = 0, owner = 0, setEnt = 0, setOwner = 0;
+    if (!entity)
+        return;
     if (entity != cachedEnt)
     {
         cachedEnt = entity;
         owner = 0;
         uintptr_t comps = 0;
         unsigned short count = 0;
-        if (entity && Read(entity + 0x90, &comps) && comps && Read(entity + 0x9A, &count))
+        if (Read(entity + 0x90, &comps) && comps && Read(entity + 0x9A, &count))
             for (unsigned i = 0; i < count && i < 128 && !owner; ++i)
             {
                 uintptr_t c = 0, vt = 0;
@@ -8414,78 +8824,329 @@ void AdsOwnerFrame(uintptr_t entity)
                     owner = c;
             }
     }
-    if (!owner)
-        return;
+    const bool on = settings::kOpticAdsTest == 3 && CustomAdsActive();
+    uintptr_t ads = 0;
+    Read(entity + 0x148, &ads);
     uint32_t f = 0;
-    if (!Read(owner + 0xB8, &f))
-        return;
-    const bool on = (settings::kForceAdsDetail & 2) && settings::FirstPersonFeatures();
-    if (on)
+    if (Read(entity + 0xB4, &f))
     {
-        if (f & 0x800u)
+        if (on)
         {
-            Write(owner + 0xB8, f & ~0x800u);
-            if (setOn != owner)
-                BPVR_LOG("ads detail: holding animation owner %p +0xB8 bit 0x800 clear (%08X -> %08X)", reinterpret_cast<void*>(owner), f, f & ~0x800u);
+            if (!(f & 0x200u))
+                Write(entity + 0xB4, f | 0x200u);
+            if (setEnt != entity)
+                BPVR_LOG("optic ADS test: holding player entity %p +0xB4 bit 0x200 (%08X)", reinterpret_cast<void*>(entity), f);
+            setEnt = entity;
         }
-        setOn = owner;
+        else if (setEnt == entity)
+        {
+            if (!ads && (f & 0x200u))
+                Write(entity + 0xB4, f & ~0x200u);
+            setEnt = 0;
+            BPVR_LOG("optic ADS test: entity bit released");
+        }
     }
-    else if (setOn == owner)
+    uint32_t g = 0;
+    if (owner && Read(owner + 0xB8, &g))
     {
-        uintptr_t ads = 0;
-        Read(entity + 0x148, &ads);
-        if (!ads && !(f & 0x800u))
-            Write(owner + 0xB8, f | 0x800u);
-        setOn = 0;
-        BPVR_LOG("ads detail: animation owner bit released");
+        if (on)
+        {
+            if (g & 0x800u)
+                Write(owner + 0xB8, g & ~0x800u);
+            if (setOwner != owner)
+                BPVR_LOG("optic ADS test: holding animation owner %p +0xB8 bit 0x800 clear (%08X)", reinterpret_cast<void*>(owner), g);
+            setOwner = owner;
+        }
+        else if (setOwner == owner)
+        {
+            if (!ads && !(g & 0x800u))
+                Write(owner + 0xB8, g | 0x800u);
+            setOwner = 0;
+            BPVR_LOG("optic ADS test: animation owner bit released");
+        }
     }
 }
 
-void AdsDetailFrame(uintptr_t entity)
+// OPTIC GLASS TEST mode 5 (2026-12-07). Live 07:56-07:57 (the watch with the eye distance): the held object is the
+// OPTIC's own render node (piece 5 = 181B2D0D45E, its [+0x40] = piece 4's [+0xA0]); its bit clears ~2 frames after the
+// game's ADS request when the eye is within ~80 cm of the muzzle, flickering per frame between the eyes (per view, AER)
+// at the threshold -- the glass state, evaluated every frame. Holding it on the game thread (modes 1-4) did nothing:
+// the game rewrites it each frame. Mode 5: a thread rewrites it continuously, so the render side reads ours (or the
+// glass flickers -- either way it is read).
+// (08:12 launch: [piece+0x40] / [+0xA0] pointed elsewhere -- 0 objects. The nodes are now found by their pattern, below.)
+constexpr int kGlassSpinMax = 8;
+std::atomic<uintptr_t> g_glassSpinObj[kGlassSpinMax] = {};
+extern std::atomic<uintptr_t> g_lodEntity; // (OPTIC LOD mode 7, below)
+void GlassSpinThread()
 {
-    static uintptr_t setOn = 0;
-    if (!entity)
-        return;
-    AdsOwnerFrame(entity);
-    uint32_t f = 0;
-    if (!Read(entity + 0xB4, &f))
-        return;
-    if ((settings::kForceAdsDetail & 1) && settings::FirstPersonFeatures())
+    for (;;)
     {
-        if (!(f & 0x200u))
+        if (settings::kOpticGlassTest == 7)
         {
-            Write(entity + 0xB4, f | 0x200u);
-            if (setOn != entity)
-                BPVR_LOG("ads detail: holding player entity %p flags +0xB4 bit 0x200 (%08X -> %08X)", reinterpret_cast<void*>(entity), f, f | 0x200u);
-            setOn = entity;
+            // (OPTIC LOD mode 7: the gun entity's "always the nearest LOD" bit, continuously)
+            const uintptr_t e = g_lodEntity.load(std::memory_order_relaxed);
+            if (!e)
+            {
+                Sleep(50);
+                continue;
+            }
+            {
+                uint32_t f = 0;
+                if (Read(e + 0x134, &f) && !(f & 0x1000u))
+                    Write(e + 0x134, f | 0x1000u);
+            }
+            std::this_thread::yield();
+            continue;
+        }
+        if (settings::kOpticGlassTest != 5 || !g_glassSpinObj[0].load(std::memory_order_relaxed))
+        {
+            Sleep(50);
+            continue;
+        }
+        for (int j = 0; j < kGlassSpinMax; ++j)
+        {
+            const uintptr_t o = g_glassSpinObj[j].load(std::memory_order_relaxed);
+            if (!o)
+                break;
+            uint32_t a = 0, b = 0;
+            if (Read(o + 0x74, &a) && (a & 0xFFu) == 0x11u)
+                Write(o + 0x74, a & ~1u);
+            if (Read(o + 0x84, &b) && b == 0x80000001u)
+                Write(o + 0x84, 0x80000000u);
+        }
+        std::this_thread::yield();
+    }
+}
+
+// OPTIC GLASS TEST (settings::kOpticGlassTest, 2026-12-06). Live 20:29-20:30 (OPTIC GLASS WATCH): on each real ADS one
+// object of gun mesh piece 4 (resource 1579093E580; [piece+0xA0], the same object as [piece+0x40]+0xD0) clears bit 0 of
+// +0x74 (44524C11 -> 44524C10) and +0x84 (80000001 -> 80000000), set again after the release; at one hand distance it
+// flickered every frame (45.0 s). On each gun: every mesh piece's [+0x40] / [+0xA0] and those two dwords are logged;
+// the pieces whose [+0xA0] has the pattern (+0x74 low byte 0x10 / 0x11 -- its upper bytes differ per piece, live 21:41 --,
+// +0x84 8000000x) get the bit held clear (at the hip only piece 4's has it set, 21:41:51): 1 while the
+// Shooter Stance's sights line up, 2 always, 3 only +0x74 always, 4 only +0x84 always. Released (bit set back) after,
+// unless the game is in its own ADS then.
+void OpticGlassTestFrame(uintptr_t gunEnt)
+{
+    static uintptr_t cached = 0;
+    static std::vector<uintptr_t> objs;
+    static std::vector<uint8_t> cleared; // per object: 1 = we cleared +0x74's bit, 2 = +0x84's
+    static bool held = false;
+    auto release = [&]() {
+        if (!held)
+            return;
+        held = false;
+        const bool gameAds = g_adsWant[0].load(std::memory_order_relaxed) == 1; // (the game's ADS has it clear; its release sets it)
+        for (size_t j = 0; j < objs.size() && j < cleared.size(); ++j)
+        {
+            const uintptr_t o = objs[j];
+            uint32_t a = 0, b = 0;
+            if (!gameAds && (cleared[j] & 1) && Read(o + 0x74, &a) && (a & 0xFEu) == 0x10u && !(a & 1u))
+                Write(o + 0x74, a | 1u);
+            if (!gameAds && (cleared[j] & 2) && Read(o + 0x84, &b) && (b & ~1u) == 0x80000000u && !(b & 1u))
+                Write(o + 0x84, b | 1u);
+            cleared[j] = 0;
+        }
+        BPVR_LOG("optic glass test: released (%zu objects%s)", objs.size(), gameAds ? ", left to the game's ADS" : "");
+    };
+    static unsigned long long nextScan = 0;
+    const unsigned long long nowMs = GetTickCount64();
+    if (gunEnt != cached || (objs.empty() && gunEnt && nowMs >= nextScan))
+    {
+        for (auto& s : g_glassSpinObj) // (mode 5's thread off the old gun's nodes first)
+            s.store(0, std::memory_order_relaxed);
+        if (gunEnt != cached)
+            release();
+        cached = gunEnt;
+        objs.clear();
+        cleared.clear();
+        nextScan = nowMs + 2000;
+        // The node by its pattern (08:12: the piece fields that led to it differ per launch): in every gun mesh piece's
+        // first 0x200 bytes and in the heap objects those point to (0x200 each), a dword with low byte 0x11 (bit 0 set,
+        // the hip) and 0x80000001 16 bytes on: node = that dword - 0x74.
+        uintptr_t comps = 0;
+        unsigned short count = 0;
+        int pieces = 0;
+        if (gunEnt && Read(gunEnt + 0x90, &comps) && comps && Read(gunEnt + 0x9A, &count))
+            for (unsigned i = 0; i < count && i < 128; ++i)
+            {
+                uintptr_t c = 0, vt = 0;
+                if (!Read(comps + 8 * static_cast<uintptr_t>(i), &c) || !c || !ReadVt(c, &vt) || vt != Base() + 0x45E2BD0)
+                    continue;
+                const int piece = pieces++;
+                uint64_t q[0x40] = {};
+                if (!ReadBytes(c, q, sizeof(q)))
+                    continue;
+                for (int k = -1; k < 0x40; ++k)
+                {
+                    const uintptr_t p = k < 0 ? c : static_cast<uintptr_t>(q[k]);
+                    if (k >= 0 && (p < 0x10000 || (p & 7) || (p >> 47) || (p >= Base() && p < Base() + 0x8000000)))
+                        continue;
+                    uint32_t d[0x80] = {};
+                    if (!ReadBytes(p, d, sizeof(d)))
+                        continue;
+                    for (int w = 0; w + 4 < 0x80; ++w)
+                    {
+                        if ((d[w] & 0xFFu) != 0x11u || d[w + 4] != 0x80000001u || 4 * w < 0x74)
+                            continue;
+                        const uintptr_t node = p + 4 * static_cast<uintptr_t>(w) - 0x74;
+                        if (std::find(objs.begin(), objs.end(), node) != objs.end() || objs.size() >= kGlassSpinMax)
+                            continue;
+                        objs.push_back(node);
+                        cleared.push_back(0);
+                        BPVR_LOG("optic glass test: node %p (+0x74 %08X, +0x84 %08X) via gun piece %d (resource id %llX) %s+0x%03X", reinterpret_cast<void*>(node),
+                                 d[w], d[w + 4], piece, static_cast<unsigned long long>(MeshResourceId(c)), k < 0 ? "itself " : "", k < 0 ? 0 : k * 8);
+                        uint64_t nq[0x20] = {};
+                        if (ReadBytes(node, nq, sizeof(nq)))
+                            for (int r = 0; r < 0x20; r += 4)
+                            {
+                                char cell[4][40];
+                                for (int m = 0; m < 4; ++m)
+                                {
+                                    const uint64_t v = nq[r + m];
+                                    if (v >= Base() && v < Base() + 0x8000000)
+                                        snprintf(cell[m], sizeof(cell[m]), "GRB.exe+%llX", static_cast<unsigned long long>(v - Base()));
+                                    else
+                                        snprintf(cell[m], sizeof(cell[m]), "%016llX", static_cast<unsigned long long>(v));
+                                }
+                                BPVR_LOG("optic glass test: node %p +0x%02X: %s %s %s %s", reinterpret_cast<void*>(node), r * 8, cell[0], cell[1], cell[2], cell[3]);
+                            }
+                    }
+                }
+            }
+        static int emptyLogs = 0;
+        if (gunEnt && (!objs.empty() || emptyLogs++ < 5))
+            BPVR_LOG("optic glass test: %zu node%s with the bit set in %d gun pieces%s", objs.size(), objs.size() == 1 ? "" : "s", pieces,
+                     objs.empty() ? " (looking again in 2 s)" : "");
+        for (size_t j = 0; j < objs.size() && j < static_cast<size_t>(kGlassSpinMax); ++j)
+            g_glassSpinObj[j].store(objs[j], std::memory_order_relaxed);
+        static bool spinStarted = false;
+        if (!spinStarted)
+        {
+            spinStarted = true;
+            std::thread(GlassSpinThread).detach();
         }
     }
-    else if (setOn == entity)
+    const int mode = settings::kOpticGlassTest;
+    const bool on = (mode >= 2 && mode <= 5) || (mode == 1 && CustomAdsActive()); // (6 / 7: OpticLodFrame)
+    if (!on)
     {
-        uintptr_t ads = 0;
-        Read(entity + 0x148, &ads);
-        if (!ads && (f & 0x200u))
-            Write(entity + 0xB4, f & ~0x200u);
-        setOn = 0;
-        BPVR_LOG("ads detail: released");
+        release();
+        return;
     }
+    if (!held)
+        BPVR_LOG("optic glass test: holding bit 0 clear (mode %d, %zu objects)", mode, objs.size());
+    held = true;
+    for (size_t j = 0; j < objs.size() && j < cleared.size(); ++j)
+    {
+        const uintptr_t o = objs[j];
+        uint32_t a = 0, b = 0;
+        if (mode != 4 && Read(o + 0x74, &a) && (a & 0xFEu) == 0x10u && (a & 1u))
+        {
+            Write(o + 0x74, a & ~1u);
+            cleared[j] |= 1;
+        }
+        if (mode != 3 && Read(o + 0x84, &b) && (b & ~1u) == 0x80000000u && (b & 1u))
+        {
+            Write(o + 0x84, b & ~1u);
+            cleared[j] |= 2;
+        }
+    }
+}
+
+// OPTIC LOD (settings::kOpticGlassTest 6 / 7, 2026-12-07). Static (analysis/glass_bits.txt, glass_writers.txt,
+// lod_caller.txt): the node bit was the mesh's LOD -- the render node (class ctor GRB.exe+4A5650, vtable GRB.exe+25D0540)
+// keeps the current LOD in +0x74's low 3 bits and the LOD picked in +0x84's low 29 (bit 31: in range); its vtable slot
+// +0x110 = GRB.exe+4AD1C0 picks it from a distance metric = scene renderer +0x1480 (LOD scale) x entity +0x150, or 0
+// when the ENTITY's +0x134 bit 12 is set (always the nearest LOD). Its caller GRB.exe+4AE630 walks the entity's mesh
+// components (+0x1A8, count +0x130 & 0x3FF; component +0x40 = its node, +0x58 bit 1 = skipped) with the entity as that
+// second argument. So the optic's see-through glass in ADS is its LOD 0 model (opaque glass at LOD 1), reached in ADS
+// within ~80 cm. 6 = the gun entity's +0x134 bit 12 held on the game thread, 7 = the same from a thread; checked first
+// that the gun entity's +0x1A8 array holds its mesh pieces. Logged: +0x134 / +0x150 each second, with the game's ADS.
+std::atomic<uintptr_t> g_lodEntity{0};
+void OpticLodFrame(uintptr_t gunEnt)
+{
+    static uintptr_t cached = 0, setOn = 0;
+    static bool valid = false;
+    const int mode = settings::kOpticGlassTest;
+    auto releaseBit = [&]() {
+        if (!setOn)
+            return;
+        uint32_t f = 0;
+        if (Read(setOn + 0x134, &f) && (f & 0x1000u))
+            Write(setOn + 0x134, f & ~0x1000u);
+        BPVR_LOG("optic LOD: gun entity %p +0x134 bit 12 released", reinterpret_cast<void*>(setOn));
+        setOn = 0;
+    };
+    if (gunEnt != cached)
+    {
+        g_lodEntity.store(0, std::memory_order_relaxed);
+        releaseBit();
+        cached = gunEnt;
+        valid = false;
+        if (gunEnt)
+        {
+            // The mesh pieces (entity +0x90 components with the mesh vtable) against the +0x1A8 array.
+            std::vector<uintptr_t> pieces;
+            uintptr_t comps = 0;
+            unsigned short count = 0;
+            if (Read(gunEnt + 0x90, &comps) && comps && Read(gunEnt + 0x9A, &count))
+                for (unsigned i = 0; i < count && i < 128; ++i)
+                {
+                    uintptr_t c = 0, vt = 0;
+                    if (Read(comps + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == Base() + 0x45E2BD0)
+                        pieces.push_back(c);
+                }
+            uint32_t n = 0, f134 = 0;
+            float f150 = 0.0f;
+            Read(gunEnt + 0x130, &n);
+            Read(gunEnt + 0x134, &f134);
+            Read(gunEnt + 0x150, &f150);
+            n &= 0x3FF;
+            int found = 0;
+            for (uint32_t k = 0; k < n && k < 64; ++k)
+            {
+                uintptr_t c = 0;
+                if (Read(gunEnt + 0x1A8 + 8 * static_cast<uintptr_t>(k), &c) && std::find(pieces.begin(), pieces.end(), c) != pieces.end())
+                    ++found;
+            }
+            valid = n > 0 && found == static_cast<int>(n) && found == static_cast<int>(pieces.size());
+            BPVR_LOG("optic LOD: gun entity %p: +0x130 count %u, %d of them its %zu mesh pieces (%s); +0x134 %08X, +0x150 %g", reinterpret_cast<void*>(gunEnt),
+                     n, found, pieces.size(), valid ? "the LOD entity" : "NOT matching -- the test stays off", f134, f150);
+        }
+    }
+    if (!valid)
+        return;
+    {
+        static unsigned long long nextLog = 0;
+        const unsigned long long now = GetTickCount64();
+        if (mode != 0 && now >= nextLog)
+        {
+            nextLog = now + 1000;
+            uint32_t f = 0;
+            float d = 0.0f;
+            Read(gunEnt + 0x134, &f);
+            Read(gunEnt + 0x150, &d);
+            BPVR_LOG("optic LOD (1 s): gun entity +0x134 %08X (bit 12 %d), +0x150 %g, game ADS %d, eye %.1f cm behind the muzzle", f, (f >> 12) & 1, d,
+                     g_adsWant[0].load(std::memory_order_relaxed) == 1 ? 1 : 0, g_eyeBehindCm.load());
+        }
+    }
+    g_lodEntity.store(mode == 7 ? gunEnt : 0, std::memory_order_relaxed);
+    if (mode == 6 || mode == 7)
+    {
+        uint32_t f = 0;
+        if (Read(gunEnt + 0x134, &f) && !(f & 0x1000u))
+            Write(gunEnt + 0x134, f | 0x1000u);
+        if (setOn != gunEnt)
+            BPVR_LOG("optic LOD: holding gun entity %p +0x134 bit 12 (always the nearest LOD; mode %d)", reinterpret_cast<void*>(gunEnt), mode);
+        setOn = gunEnt;
+    }
+    else
+        releaseBit();
 }
 
 void FireGateFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
 {
-    {
-        // HOLD ROOT IN SHOOTER STANCE: the window -- the VR trigger or ADS (LT, ours or the controller's, or the game's
-        // ADS flag), and 1.5 s after. 2026-12-03 (v0.75, user: "the hip fire and ADS shooter stance are the exact same
-        // ... let's make that count for both ADS and hip fire"): ADS no longer ends it (it was hip fire only before).
-        vrinput::PadState hp;
-        const bool havePad = vrinput::GetPad(&hp);
-        uintptr_t ads = 0;
-        if (entity)
-            Read(entity + 0x148, &ads);
-        const bool aiming = (havePad && hp.leftTrigger > 100) || AdsWanted() || ads;
-        if (item && (aiming || (havePad && hp.rightTrigger > 100)))
-            g_bodyHoldUntil.store(GetTickCount64() + 1500, std::memory_order_relaxed);
-    }
     InstallFiringTrace(item);
     {
         // FIRE TRACE: a new pull starts a new trace.
@@ -8515,41 +9176,32 @@ void FireGateFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
     uintptr_t hd = 0;
     if (entity)
         Read(entity + 0x148, &hd);
-    // SKIP RAISE window (HookedPoint): a fire pull until its shot, an ADS press (LT, ours or the controller's) until
+    // RAISE WINDOW (AfterUsCheck; the SKIP RAISE setting that used it was removed 2026-12-06): a fire pull until its shot, an ADS press until
     // the game's ADS flag; 0.6 s at most.
     {
         static bool ltWas = false, firePending = false, adsPending = false;
         static unsigned long long fireAt = 0, adsAt = 0;
-        static long long fireShots = 0, callsAt = 0;
-        static int logs = 0;
+        static long long fireShots = 0;
         const bool lt = (havePad && pad.leftTrigger > 100) || AdsWanted();
         if (down && !wasDown && item)
         {
             firePending = true;
             fireAt = now;
             fireShots = g_shotsTotal.load();
-            callsAt = g_raiseExtraCalls.load();
         }
         if (lt && !ltWas && !hd)
         {
             adsPending = true;
             adsAt = now;
-            callsAt = g_raiseExtraCalls.load();
         }
         ltWas = lt;
         if (firePending && (g_shotsTotal.load() != fireShots || now - fireAt > 600))
         {
             firePending = false;
-            if (settings::kRaiseFastForward > 0 && logs++ < 60)
-                BPVR_LOG("skip raise: shot %s %llu ms after the pull (%lld extra animation updates)", g_shotsTotal.load() != fireShots ? "fired" : "NOT fired",
-                         now - fireAt, g_raiseExtraCalls.load() - callsAt);
         }
         if (adsPending && (hd || !lt || now - adsAt > 600))
         {
             adsPending = false;
-            if (settings::kRaiseFastForward > 0 && logs++ < 60)
-                BPVR_LOG("skip raise: ADS %s %llu ms after the press (%lld extra animation updates)", hd ? "on" : "not on", now - adsAt,
-                         g_raiseExtraCalls.load() - callsAt);
         }
         const unsigned long long from = firePending && adsPending ? std::min(fireAt, adsAt) : firePending ? fireAt : adsAt;
         g_raiseUntil.store(firePending || adsPending ? from + 600 : 0, std::memory_order_relaxed);
@@ -8603,7 +9255,7 @@ void AdsAlignFrame(bool inHands)
         a = g_gunAim;
     }
     const unsigned long long now = GetTickCount64();
-    float best = -1.0f;
+    float best = -1.0f, bestT = 0.0f;
     int bestEye = -1;
     if (kAdsFromAlignment && inHands && a.valid && now - a.tick <= 250 && g_eyeTick && now - g_eyeTick <= 250)
     {
@@ -8624,9 +9276,12 @@ void AdsAlignFrame(bool inHands)
             {
                 best = d;
                 bestEye = e;
+                bestT = t;
             }
         }
     }
+    g_eyeBehindCm.store(best >= 0.0f ? -bestT * 100.0f : -1.0f, std::memory_order_relaxed); // (OPTIC GLASS WATCH)
+    g_eyeOffCm.store(best >= 0.0f ? best * 100.0f : -1.0f, std::memory_order_relaxed);
     const bool was = g_adsWanted.load();
     const float tol = kAdsAlignCm * 0.01f;
     const bool want = best >= 0.0f && best <= (was ? tol * 1.5f : tol);
@@ -8635,7 +9290,7 @@ void AdsAlignFrame(bool inHands)
         g_adsWanted.store(want);
         static int logged = 0;
         if (logged++ < 60)
-            BPVR_LOG("ads from alignment: %s (the %s eye %.1f cm from the sight line)", want ? "aligned, holding LT" : "released",
+            BPVR_LOG("ads from alignment: %s (the %s eye %.1f cm from the sight line)", want ? (kShooterStance ? "aligned (Shooter Stance: no LT)" : "aligned, holding LT") : "released",
                      bestEye == 1 ? "right" : bestEye == 0 ? "left" : "-", best * 100.0f);
     }
     if (!kAdsFromAlignment)
@@ -8882,29 +9537,6 @@ void DumpGunSkeleton(uintptr_t gunEnt, uintptr_t item)
     }
     fclose(f);
     BPVR_LOG("gun bones: %u bones of gun %p appended to %s", n, reinterpret_cast<void*>(gunEnt), path.c_str());
-}
-
-// ROOT MODE 3: a bone's local `base` (pos xyz, pad, rot xyzw) under its parent's model transform `pm`, moved by D (model
-// space, character frame): local' = P^-1 * D * P * base. Returns how far the bone moved (m).
-float RootCompLocal(const float dq[4], const float dp[3], const float* pm, const float* base, float lp[3], float lq[4])
-{
-    float mq[4], mp[3], t[3];
-    QuatMul(pm + 4, base + 4, mq);
-    QuatRotate(pm + 4, base, t);
-    for (int k = 0; k < 3; ++k)
-        mp[k] = pm[k] + t[k];
-    float mq2[4], mp2[3];
-    QuatMul(dq, mq, mq2);
-    QuatRotate(dq, mp, t);
-    for (int k = 0; k < 3; ++k)
-        mp2[k] = dp[k] + t[k];
-    float pInv[4], rel[3];
-    QConj(pm + 4, pInv);
-    QuatMul(pInv, mq2, lq);
-    for (int k = 0; k < 3; ++k)
-        rel[k] = mp2[k] - pm[k];
-    QuatRotate(pInv, rel, lp);
-    return std::sqrt((mp2[0] - mp[0]) * (mp2[0] - mp[0]) + (mp2[1] - mp[1]) * (mp2[1] - mp[1]) + (mp2[2] - mp[2]) * (mp2[2] - mp[2]));
 }
 
 const char* NamedBone(const IkShared& s, int b, char* buf, size_t size); // (below)
@@ -9512,28 +10144,9 @@ void ApplyPoseEdits(int point)
             for (int b = 1; b < h.count; ++b)
                 if (!parts || !settings::kAnimKeep[s.part[b]])
                     memcpy(&raw[8 * static_cast<size_t>(b)], &ref[8 * static_cast<size_t>(b)], 8 * sizeof(float));
-            // HIPS HEIGHT ONLY (settings::kHipsHeightOnly, 2026-11-29; user: with Animation off "there is some other pose
-            // work that still affects the torso ... a slight amount of animation ... on movement"). The torso's hip
-            // bone (the root's child on the spine chain) is in the Root part, so with Root kept it carried its whole
-            // animation -- the walk sway, lean, the ADS dip -- and the reference torso rode on it. Kept, it now takes
-            // only its animated HEIGHT (crouch / prone); its rotation and the rest of its position are the reference's.
-            if (parts && settings::kHipsHeightOnly && s.hips > 0 && s.hips < h.count && settings::kAnimKeep[s.part[s.hips]])
-            {
-                float* hp = &raw[8 * static_cast<size_t>(s.hips)];
-                const float* rp = &ref[8 * static_cast<size_t>(s.hips)];
-                const float z = hp[2];
-                memcpy(hp, rp, 8 * sizeof(float));
-                hp[2] = z;
-            }
             ok = WriteBytes(h.bones + 0x20, raw.data() + 8, (raw.size() - 8) * sizeof(float));
-            // ROOT MODE (settings::kRootMode, 2026-12-02; settings.h). Held at position 0 (the old Root keep toggle), the
-            // hips dropped into the floor (user): the root's local z is the pelvis height (live 21:00-21:04). Now: 1 no
-            // x / y, its rotation the model's facing, its height the animation's; 2 the height smoothed; 3 animated, the
-            // neck part put back where mode 2's root would carry it (after the hold, below). The animation's range is
-            // logged (at the capture point, before our write).
-            const int rootMode = settings::FirstPersonFeatures() ? std::clamp(settings::kRootMode, 0, 3) : 0;
-            float heldRoot[8] = {};
-            float rootXY[3] = {}; // ROOT MODE 3: the x / y moved off the root onto the legs (model)
+            // THE ROOT (2026-12-06 settings refactor: root mode, root height smoothing, root off and hold root in shooter
+            // stance removed -- the root stays animated, only its rotation turned to the camera with ROOT FACES THE CAMERA).
             {
                 float* rq = raw.data();
                 // The animation's root: at the capture point (the frame's first edit point) as the graph left it; where it
@@ -9553,8 +10166,6 @@ void ApplyPoseEdits(int point)
                 s.rootFacing = kRootBaseFacing;
                 s.haveRootFacing = true;
                 const float bq[4] = {0.0f, 0.0f, std::sin(0.5f * kRootBaseFacing), std::cos(0.5f * kRootBaseFacing)};
-                float fq[4];
-                memcpy(fq, faceCam ? faceQ : bq, sizeof(fq));
                 if (capture)
                 {
                     for (int k = 0; k < 3; ++k)
@@ -9564,26 +10175,6 @@ void ApplyPoseEdits(int point)
                     }
                     const float d = std::fabs(x * bq[0] + y * bq[1] + z * bq[2] + w * bq[3]);
                     s.rootTurnMax = std::fmax(s.rootTurnMax, 2.0f * std::acos(std::fmin(1.0f, d)) * 57.29578f);
-                }
-                // ROOT POSITION TURNED WITH IT (2026-12-04, user: "that spine is still somehow getting the roots forward
-                // direction for movement"). The animated root's x / y (mode 3) is in the capsule's frame, which turns to the
-                // movement and keeps the last facing after a stop; only its rotation was replaced by the camera's, so the
-                // pelvis offset (live 20:09: up to 14 cm, the neck part held back up to 19.9 cm) pointed along the last
-                // movement and the chest leaned that way under the held neck. Now the x / y is turned by the same yaw the
-                // rotation was (the animation's root yaw -> the camera facing's), as if the animation had faced the camera.
-                if (faceCam && rootMode == 3)
-                {
-                    const float animYaw = std::atan2(2.0f * (w * z + x * y), 1.0f - 2.0f * (y * y + z * z));
-                    const float faceYawNow = std::atan2(2.0f * (faceQ[3] * faceQ[2] + faceQ[0] * faceQ[1]),
-                                                        1.0f - 2.0f * (faceQ[1] * faceQ[1] + faceQ[2] * faceQ[2]));
-                    const float dy = faceYawNow - animYaw;
-                    const float c = std::cos(dy), sn = std::sin(dy);
-                    const float px = rq[0], py = rq[1];
-                    rq[0] = c * px - sn * py;
-                    rq[1] = sn * px + c * py;
-                    WriteBytes(h.bones, rq, 2 * sizeof(float));
-                    ++s.rootPosTurned;
-                    s.rootPosTurnMax = std::fmax(s.rootPosTurnMax, std::fabs(std::remainder(dy, 6.2831853f)) * 57.29578f);
                 }
                 // ROOT FACES THE CAMERA: the root's rotation now, so a held hold / mode 3 start from it (mode 3's D then
                 // has no turn, only the position).
@@ -9596,188 +10187,6 @@ void ApplyPoseEdits(int point)
                     ++g_rootFaced;
                     ShooterLegsCounter(s, h.bones, raw, animQ, faceQ, h.count); // SHOOTER STANCE LEGS
                 }
-                // ROOT MODE 3: THE ROOT'S HORIZONTAL MOTION ON THE LEGS ONLY (2026-12-04, user: with every part off and
-                // mode 3, "the spine translating ... an upper spine bone actually moving rather than leaning"). The whole
-                // upper body (bone 73 Spine, the root's child on the chest chain) rode the animated root's x / y (the
-                // stride's pelvis offset, live 20:09 up to 14 cm) while the neck part was put back where the held root
-                // (no x / y) would carry it: the chest, shoulders and arms slid under a held neck (neck part put back up to
-                // 17.7 cm, live 20:26) and dragged the hands. Now the root keeps its height and rotation but no x / y; the
-                // x / y goes onto the root's other children (the leg rig under Hips 1, the bones under the root), so the
-                // torso and neck stay over the capsule, the legs keep the stride, and D (the neck put-back) is height only.
-                if (rootMode == 3 && s.hips > 0 && s.hips < h.count)
-                {
-                    const float off[3] = {rq[0], rq[1], 0.0f};
-                    rootXY[0] = off[0];
-                    rootXY[1] = off[1];
-                    rq[0] = rq[1] = 0.0f;
-                    WriteBytes(h.bones, rq, 2 * sizeof(float));
-                    s.rootShiftMax = std::fmax(s.rootShiftMax, std::sqrt(off[0] * off[0] + off[1] * off[1]) * 100.0f);
-                    if (!dry)
-                    {
-                        if (s.rootShiftOwner != s.owner || s.rootShiftCount != h.count)
-                        {
-                            s.rootShift.clear();
-                            s.rootShiftOwner = s.owner;
-                            s.rootShiftCount = h.count;
-                            for (int b = 1; b < h.count; ++b)
-                                if (s.parents[b] == 0 && b != s.hips)
-                                {
-                                    IkShared::RootShift c;
-                                    c.bone = b;
-                                    s.rootShift.push_back(c);
-                                }
-                        }
-                        float rInv[4], lo[3];
-                        QConj(rq + 4, rInv);
-                        QuatRotate(rInv, off, lo);
-                        for (IkShared::RootShift& c : s.rootShift)
-                        {
-                            float* cur = &raw[8 * static_cast<size_t>(c.bone)];
-                            float base[3];
-                            if (c.have && memcmp(cur, c.written, sizeof(base)) == 0)
-                                memcpy(base, c.base, sizeof(base)); // still our write: from the remembered local
-                            else
-                                memcpy(base, cur, sizeof(base));
-                            memcpy(c.base, base, sizeof(base));
-                            const float out[3] = {base[0] + lo[0], base[1] + lo[1], base[2] + lo[2]};
-                            WriteLocalPos(h.bones, raw, c.bone, out);
-                            memcpy(c.written, cur, sizeof(c.written));
-                            c.have = true;
-                        }
-                        ++s.rootShifted;
-                    }
-                }
-                // The smoothed height (time-based), stepped once per frame at the capture point.
-                if (capture)
-                {
-                    const auto now = std::chrono::steady_clock::now();
-                    const float dt = s.haveRootZ ? std::chrono::duration<float>(now - s.rootZAt).count() : 1.0f;
-                    const float tau = static_cast<float>(settings::kRootSmoothMs) / 1000.0f;
-                    if (!s.haveRootZ || dt > 0.5f || tau <= 0.0f)
-                        s.rootZ = rq[2];
-                    else
-                        s.rootZ += (rq[2] - s.rootZ) * (1.0f - std::exp(-dt / tau));
-                    s.rootZAt = now;
-                    s.haveRootZ = true;
-                }
-                heldRoot[2] = rootMode == 1 ? rq[2] : s.rootZ;
-                heldRoot[3] = rq[3];
-                memcpy(heldRoot + 4, fq, sizeof(fq));
-                if (rootMode == 1 || rootMode == 2)
-                {
-                    memcpy(rq, heldRoot, sizeof(heldRoot));
-                    WriteBytes(h.bones, rq, 8 * sizeof(float));
-                    ++s.rootOff;
-                }
-                // ROOT OFF (test, settings::kRootOff, 2026-12-03; user: "the whole thing still shifts up and left ... turn
-                // off the root so I can see if that's the cause"): bone 0 frozen whole -- its position (x / y 0, the height
-                // then) and its rotation (over the camera facing) as they were when switched on. No crouch / vault meanwhile.
-                if (settings::kRootOff && settings::FirstPersonFeatures())
-                {
-                    if (!s.haveRootFrozen)
-                    {
-                        memcpy(s.rootFrozen, rq, sizeof(s.rootFrozen));
-                        s.rootFrozen[0] = s.rootFrozen[1] = 0.0f;
-                        s.haveRootFrozen = true;
-                        BPVR_LOG("root off: bone 0 frozen at height %.1f cm, rotation %.3f %.3f %.3f %.3f", s.rootFrozen[2] * 100.0f, s.rootFrozen[4],
-                                 s.rootFrozen[5], s.rootFrozen[6], s.rootFrozen[7]);
-                    }
-                    memcpy(rq, s.rootFrozen, sizeof(s.rootFrozen));
-                    memcpy(heldRoot, s.rootFrozen, sizeof(heldRoot));
-                    WriteBytes(h.bones, rq, 8 * sizeof(float));
-                    ++s.rootOff;
-                }
-                else
-                    s.haveRootFrozen = false;
-            }
-            // HOLD ROOT IN SHOOTER STANCE (settings::kHoldRootWhileFiring, 2026-12-02; user: with the keeps off, hip fire still
-            // moves "the whole capsule back and slightly rotating right" -- the root bone, the one bone Animation off
-            // never replaces, and everything rides it). While firing / aiming and 1.5 s after (g_bodyHoldUntil), the
-            // root keeps its value from just before; otherwise its current value is remembered.
-            if (settings::kHoldRootWhileFiring && settings::FirstPersonFeatures())
-            {
-                if (GetTickCount64() >= g_bodyHoldUntil.load(std::memory_order_relaxed))
-                {
-                    memcpy(s.restRoot, raw.data(), sizeof(s.restRoot));
-                    s.haveRestRoot = true;
-                }
-                else if (s.haveRestRoot)
-                {
-                    // With ROOT FACES THE CAMERA only the position is held (the rotation stays the camera's).
-                    const size_t held = (faceCam ? 4 : 8) * sizeof(float);
-                    memcpy(raw.data(), s.restRoot, held);
-                    WriteBytes(h.bones, raw.data(), held);
-                    ++s.rootHeld;
-                }
-            }
-            // ROOT MODE 3 (settings::kRootMode): the root stays animated (the body climbs, vaults, sways with it), and
-            // each top bone of the neck part (its parent in another part: the neck, the neck's attachment bones) is put
-            // back where the held root (mode 2's: no x / y, the facing, the smoothed height) would carry it. With D =
-            // held * root^-1 (the root has no parent, its local is its model transform), the bone's model transform M =
-            // P * L becomes D * M, so its local P^-1 * D * P * L; the head below it, and the camera on the head, follow.
-            // A bone still holding our last write (not re-animated since) starts from the remembered local.
-            // Not in the dry run (EDIT AT THE LAST STAGE ONLY): its "still ours" check compares with the last write.
-            if (!dry && rootMode == 3 && static_cast<int>(s.part.size()) == h.count && static_cast<int>(s.parents.size()) == h.count)
-            {
-                const float* rq = raw.data();
-                float rInv[4], dq[4], rp[3];
-                QConj(rq + 4, rInv);
-                QuatMul(heldRoot + 4, rInv, dq);
-                QuatRotate(dq, rq, rp);
-                const float dp[3] = {heldRoot[0] - rp[0], heldRoot[1] - rp[1], heldRoot[2] - rp[2]};
-                WalkParents(s.parents, raw, &model);
-                if (s.rootComp.empty() || s.rootCompOwner != s.owner || s.rootCompCount != h.count)
-                {
-                    s.rootComp.clear();
-                    s.rootCompOwner = s.owner;
-                    s.rootCompCount = h.count;
-                    for (int b = 1; b < h.count; ++b)
-                    {
-                        const int p = s.parents[b];
-                        if (s.part[b] == 3 && p < h.count && s.part[p] != 3)
-                        {
-                            IkShared::RootComp c;
-                            c.bone = b;
-                            s.rootComp.push_back(c);
-                        }
-                    }
-                }
-                // Position and rotation each from the remembered base while they still hold our write: HEAD STICKS
-                // re-places the neck's position after us at every point, its rotation stays ours.
-                for (IkShared::RootComp& c : s.rootComp)
-                {
-                    const int b = c.bone, p = s.parents[b];
-                    float* cur = &raw[8 * static_cast<size_t>(b)];
-                    float base[8];
-                    memcpy(base, cur, sizeof(base));
-                    if (c.have && memcmp(cur, c.written, 3 * sizeof(float)) == 0)
-                        memcpy(base, c.base, 3 * sizeof(float));
-                    if (c.have && memcmp(cur + 4, c.written + 4, 4 * sizeof(float)) == 0)
-                        memcpy(base + 4, c.base + 4, 4 * sizeof(float));
-                    memcpy(c.base, base, sizeof(base));
-                    float lp[3], lq[4];
-                    const float moved = RootCompLocal(dq, dp, &model[8 * static_cast<size_t>(p)], base, lp, lq);
-                    s.rootHeadBackMax = std::fmax(s.rootHeadBackMax, moved * 100.0f);
-                    WriteLocalPos(h.bones, raw, b, lp);
-                    WriteLocalRot(h.bones, raw, b, lq);
-                    memcpy(c.written, cur, sizeof(c.written));
-                    c.have = true;
-                }
-                // For the camera (ExactHeadPoint): HEAD STICKS builds the view from the neck's PARENT (the chest, on the
-                // animated root) + the neck's rest offset and then moves the neck there, so without D the view had all
-                // the root's motion back (user 2026-12-02: third person -- no head sticks -- "the head looks like it's
-                // on a gyro stabilizer", first person "all the root bone motion, regardless of smoothing").
-                memcpy(s.rootDq, dq, sizeof(dq));
-                memcpy(s.rootDp, dp, sizeof(dp));
-                {
-                    // For a read whose root is still the graph's (x / y on it): D from that root, so it is taken off too.
-                    float t[3];
-                    QuatRotate(dq, rootXY, t);
-                    for (int k = 0; k < 3; ++k)
-                        s.rootDpAnim[k] = dp[k] - t[k];
-                }
-                s.rootDTick = GetTickCount64();
-                ++s.rootHeadBack;
             }
         }
         if (ok)
@@ -10005,8 +10414,9 @@ void ApplyPoseEdits(int point)
     // Live 19:5x (user): mode 2 = mode 1, Root, hips off changed nothing, and the helmet has always turned with the head:
     // the head look rotation is written at EVERY edit point, this was only at the last (point 6), so whatever places
     // the helmet from an earlier stage got our rotation but the head's position before this. Now at every edit point too.
-    if (settings::kHeadSticks > 0 && settings::FirstPersonFeatures() && animOff && s.head > 0 && s.neck > 0 &&
-        s.haveRefHeadLocal && static_cast<int>(s.part.size()) == h.count && !settings::kAnimKeep[s.part[s.head]])
+    // (VIEW ANCHOR: also with the head part kept -- its rotation is the headset's anyway, its place is pinned.)
+    if (settings::HeadSticksMode() > 0 && settings::FirstPersonFeatures() && animOff && s.head > 0 && s.neck > 0 && s.haveRefHeadLocal &&
+        static_cast<int>(s.part.size()) == h.count && (settings::ViewAnchorOn() || !settings::kAnimKeep[s.part[s.head]]))
     {
         double pivot[3];
         unsigned long long tick = 0;
@@ -10015,7 +10425,7 @@ void ApplyPoseEdits(int point)
             memcpy(pivot, g_headPivot, sizeof(pivot));
             tick = g_headPivotTick;
         }
-        const bool neckMode = settings::kHeadSticks == 2 && s.parents[s.neck] != 0xFFFF && s.parents[s.neck] < h.count;
+        const bool neckMode = settings::HeadSticksMode() == 2 && s.parents[s.neck] != 0xFFFF && s.parents[s.neck] < h.count;
         if (tick && GetTickCount64() - tick < 100)
         {
             WalkParents(s.parents, raw, &model);
@@ -10041,22 +10451,6 @@ void ApplyPoseEdits(int point)
                 d[k] = target[k] - pm[k];
             QConj(pm + 4, pInv);
             QuatRotate(pInv, d, lpos);
-            // ROOT MODE 3: the neck's rest place where the held root would carry it (ExactHeadPoint builds the view the
-            // same way), so the bound below is measured from there: the root's own motion (a vault: ~25 cm, 70 deg)
-            // must not count against it.
-            float restBuf[3];
-            if (neckMode && settings::kRootMode == 3 && settings::FirstPersonFeatures() && s.rootDTick && GetTickCount64() - s.rootDTick < 250)
-            {
-                float t[3], m[3], q[3];
-                QuatRotate(pm + 4, rest, t);
-                for (int k = 0; k < 3; ++k)
-                    m[k] = pm[k] + t[k];
-                QuatRotate(s.rootDq, m, t);
-                for (int k = 0; k < 3; ++k)
-                    q[k] = s.rootDp[k] + t[k] - pm[k];
-                QuatRotate(pInv, q, restBuf);
-                rest = restBuf;
-            }
             // A bound: no more than 40 cm from its rest place (the real crouch / stand-up goes this far).
             float dl[3] = {lpos[0] - rest[0], lpos[1] - rest[1], lpos[2] - rest[2]};
             const float len = std::sqrt(dl[0] * dl[0] + dl[1] * dl[1] + dl[2] * dl[2]);
@@ -10196,6 +10590,36 @@ void ApplyPoseEdits(int point)
                 s.chestValid = true;
             }
         }
+    }
+    // BODY SLOTS (settings.h): each slot box's centre in the character's frame, as this frame's pose leaves its bone,
+    // and the boxes' rotation = the body's facing (the root's yaw off its base facing, as the body offsets use).
+    if (point == 6 && static_cast<int>(s.parents.size()) == h.count)
+    {
+        WalkParents(s.parents, raw, &model);
+        const float* rr = &raw[4];
+        const float rootYaw = std::atan2(2.0f * (rr[3] * rr[2] + rr[0] * rr[1]), 1.0f - 2.0f * (rr[1] * rr[1] + rr[2] * rr[2]));
+        const float fy = std::remainder(rootYaw - kRootBaseFacing, 6.2831853f);
+        const float q[4] = {0.0f, 0.0f, std::sin(0.5f * fy), std::cos(0.5f * fy)};
+        const int hipBone = s.legs > 0 ? s.legs : s.hips;
+        const int anchor[settings::kSlotCount] = {s.spine, s.spine, s.chest, s.chest, hipBone, hipBone, s.shoulder[0], s.shoulder[1], s.chest};
+        bool ok = true;
+        for (int i = 0; i < settings::kSlotCount && ok; ++i)
+        {
+            const int b = anchor[i];
+            if (b <= 0 || b >= h.count)
+            {
+                ok = false;
+                break;
+            }
+            float off[3], r[3];
+            for (int k = 0; k < 3; ++k)
+                off[k] = settings::kSlotOffCm[i][k] * 0.01f;
+            QuatRotate(q, off, r);
+            for (int k = 0; k < 3; ++k)
+                s.slotCenter[i][k] = model[8 * static_cast<size_t>(b) + k] + r[k];
+        }
+        memcpy(s.slotQ, q, sizeof(q));
+        s.slotValid = ok;
     }
     if ((edited || (animOff && settings::kModelPoseWhole)) && kPointMirrorsModel[point])
     {
@@ -10894,7 +11318,7 @@ uintptr_t AimDescHook(void* object, uintptr_t owner, uintptr_t* descriptor, void
     }
     const bool ads = g_adsWant[0].load(std::memory_order_relaxed) == 1;
     const uintptr_t hip = g_aimDescHip.load(std::memory_order_relaxed);
-    const bool hold = settings::kCancelAdsCamera && settings::FirstPersonFeatures() && ads && hip && picked && picked != hip;
+    const bool hold = settings::kCancelAdsCamera && ads && hip && picked && picked != hip; // (third person too, 2026-12-06)
     if (!ads && picked)
         g_aimDescHip.store(picked, std::memory_order_relaxed);
     else if (ads && picked && hip && picked != hip)
@@ -11600,16 +12024,6 @@ EvalFn g_origPoint[kEditPoints] = {};
 // The order the points ran in during the last full frame (point 0 to the next point 0).
 int g_order[32] = {}, g_orderCount = 0, g_lastOrder[32] = {}, g_lastOrderCount = 0;
 
-// SKIP RAISE (settings::kRaiseFastForward, 2026-11-29, user: "why don't we just cancel the animation that plays for
-// them and immediately trigger their states?"). Hip fire from the relaxed stance waits ~320 ms and ADS ~350 ms for the
-// shouldering animation (every weapon gate open meanwhile; the ADS flag [player+0x148] sets at its end), so the game
-// logic waits on the animation graph's own progress. The graph advances in the animation component's main update
-// (slot +0x270 -> GRB.exe+AFBC30(comp, 0); the step = the WORLD clock's dt, [[comp+0x10]+0x18]+0xF50, shared by
-// everything, so not scaled). So while a raise is pending (from a fire pull / an ADS press until the shot or the ADS
-// flag, at most 0.6 s), that update runs kRaiseFastForward extra times per frame for the player only: the transition
-// plays out in a frame or two and the graph's own "raised" sends the game on. The nested points skip our edits.
-thread_local bool g_inRaiseStep = false;
-
 // GUN MAGAZINE IN THE HAND: the moved bone's local from the target (in the gun's model frame) over its parent as the
 // gun's animation left it at this stage, written in the local pose [owner+0x1F8] and, with its subtree, in the model
 // pose [owner+0x200] when that one is model space (the skinning's).
@@ -11699,8 +12113,6 @@ template <int P>
 uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
 {
     const uintptr_t r = g_origPoint[P](o, a, b, c);
-    if (g_inRaiseStep)
-        return r; // an extra step of SKIP RAISE: no edits in between
     if (kPointObject[P] == 1 && reinterpret_cast<uintptr_t>(o) == g_gunAnimComp.load(std::memory_order_relaxed))
     {
         GunMagApply(P, false); // GUN MAGAZINE IN THE HAND: the gun's own animation component (the player's vtable copy)
@@ -11709,20 +12121,6 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
     const VtableHook& hook = kPointObject[P] == 0 ? g_graphHook : kPointObject[P] == 1 ? g_compHook : g_clipHook;
     if (reinterpret_cast<uintptr_t>(o) == hook.object.load(std::memory_order_relaxed))
     {
-        if (P == 2)
-        {
-            const unsigned long long tnow = GetTickCount64();
-            const int raiseFf = tnow < g_raiseUntil.load(std::memory_order_relaxed) ? settings::kRaiseFastForward : 0;
-            const int ff = std::min(raiseFf, 12);
-            if (ff > 0)
-            {
-                g_inRaiseStep = true;
-                for (int k = 0; k < ff; ++k)
-                    g_origPoint[P](o, a, b, c);
-                g_inRaiseStep = false;
-                g_raiseExtraCalls.fetch_add(ff, std::memory_order_relaxed);
-            }
-        }
         {
             std::lock_guard<std::mutex> lock(g_ikMutex);
             if (P == 0)
@@ -11998,7 +12396,7 @@ void RestoreGunBone(IkShared& s)
 
 bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose& e, const PoseHeader& frame, const double player[3])
 {
-    const bool headOn = settings::kHeadFollowsHeadset, armsOn = settings::kArmIk, weaponOn = settings::kWeaponToController;
+    const bool headOn = settings::HeadFollowsHeadsetOn(), armsOn = settings::kArmIk, weaponOn = settings::kWeaponToController;
     const bool meshList = settings::ConsumeMeshListButton();
     if (!headOn && !armsOn && !weaponOn && !settings::kAnimationOff && !BodyEditsOn() && !meshList)
     {
@@ -12159,7 +12557,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                          snap * 57.29578f, diff * 57.29578f);
             }
         }
-        s.animShare = settings::kHeadRotationStrength; // with the head lock: how much animation stays on the head (user)
+        s.animShare = settings::ViewAnchorOn() ? 0.0f : settings::kHeadRotationStrength; // (VIEW ANCHOR: none) // with the head lock: how much animation stays on the head (user)
         if (g_headTargetTick && now - g_headTargetTick < 250)
         {
             float bInv[4], rel[4];
@@ -12169,40 +12567,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             if (rel[3] < 0.0f)
                 for (float& v : rel)
                     v = -v;
-            // The turn limit is measured from the BODY's facing: the capsule's, or with ROOT FACES THE CAMERA the root's
-            // (turned by faceYaw in the capsule's frame). Live 2026-12-03 (user): with Root faces camera on, the body
-            // faced the camera but the head turned to the capsule's forward -- the capsule swings to the movement
-            // direction outside ADS (bone motion log 09:48: left +94, right -83 deg from the camera), so the head's
-            // turn from the capsule passed the limit and was scaled back toward the capsule.
-            float faceYaw = 0.0f, fz[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-            const bool faced = RootFaceYaw(frame.rot, &faceYaw);
-            if (faced)
-            {
-                fz[2] = std::sin(0.5f * faceYaw);
-                fz[3] = std::cos(0.5f * faceYaw);
-                float fzInv[4], fromBody[4];
-                QConj(fz, fzInv);
-                QuatMul(fzInv, rel, fromBody);
-                memcpy(rel, fromBody, sizeof(rel));
-                NormalizeQuat(rel);
-                if (rel[3] < 0.0f)
-                    for (float& v : rel)
-                        v = -v;
-            }
-            const float angle = 2.0f * std::acos(std::min(1.0f, rel[3])) * 57.29578f;
-            if (angle > settings::kHeadLookMaxDeg)
-            {
-                QScale(rel, settings::kHeadLookMaxDeg / angle, rel);
-                ++s.headClamped;
-                s.headClampMaxDeg = std::fmax(s.headClampMaxDeg, angle);
-            }
-            if (faced)
-            {
-                float back[4];
-                QuatMul(fz, rel, back);
-                memcpy(rel, back, sizeof(rel));
-                NormalizeQuat(rel);
-            }
+            // (The head turn limit -- from the body's facing -- was removed 2026-12-06, user: "not needed in any mode".)
             memcpy(s.headRel, rel, sizeof(rel));
         }
     }
@@ -12360,28 +12725,43 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                 s.twoHanded = false;
                 BPVR_LOG("two-handed grip: off (the hand took the magazine)");
             }
+            // WEAPON PROFILES: the secondary grip box on wb-HandLeft (gun frame) as the gun is placed now, in the gun's
+            // frame (the grip, and the slots view); and the weapon's profile when the weapon changes.
+            if (s.gunHandLeftValid && s.gunRootValid)
+            {
+                const Xf root = XfOf(s.gunRoot, s.gunRoot + 3);
+                float base[3];
+                QuatRotate(root.q, s.gunHandLeft, base);
+                for (int k = 0; k < 3; ++k)
+                    base[k] += root.p[k];
+                GunBoxCentre(base, root.q, settings::kGripBoxOffCm, s.gunBoxCenter[1]);
+                memcpy(s.gunBoxQ[1], root.q, sizeof(s.gunBoxQ[1]));
+                s.gunBoxTick[1] = GetTickCount64();
+            }
+            {
+                static uintptr_t lastGun = 0;
+                static unsigned lastKey = 0;
+                if (gun.ent != lastGun || !lastKey)
+                {
+                    const unsigned key = GunSkeletonKey();
+                    if (key && key != lastKey)
+                    {
+                        lastKey = key;
+                        settings::SetActiveWeapon(key);
+                    }
+                    lastGun = key ? gun.ent : 0;
+                }
+            }
             if (grip && !gripWas && usable && !magBusy)
             {
-                // The barrel line from the grip point (wb-HandRight as driven), along the gun's +Y.
-                const Xf root = XfOf(s.gunRoot, s.gunRoot + 3);
-                float gp[3], fwd[3];
-                QuatRotate(root.q, s.gunGrip, gp);
-                for (int k = 0; k < 3; ++k)
-                    gp[k] += root.p[k];
-                const float y[3] = {0.0f, 1.0f, 0.0f};
-                QuatRotate(root.q, y, fwd);
+                // WEAPON PROFILES: the off hand inside the secondary grip box (it replaced the barrel line's radius / reach).
+                const bool onBarrel = InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].pos);
+                s.twoHanded = onBarrel;
                 float d[3];
                 for (int k = 0; k < 3; ++k)
-                    d[k] = s.target[off].pos[k] - gp[k];
-                const float along = d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2];
-                float perp2 = 0.0f;
-                for (int k = 0; k < 3; ++k)
-                    perp2 += (d[k] - along * fwd[k]) * (d[k] - along * fwd[k]);
-                const float perp = std::sqrt(perp2), r = settings::kTwoHandGrabRadiusCm * 0.01f, reach = settings::kTwoHandReachCm * 0.01f;
-                const bool onBarrel = along >= -0.05f && along <= reach && perp <= r;
-                s.twoHanded = onBarrel;
-                BPVR_LOG("two-handed grip: %s (%s hand %.2f m along the barrel, %.2f m off it; limits -0.05..%.2f, %.2f)",
-                         onBarrel ? "ON" : "not on the gun", off ? "right" : "left", along, perp, reach, r);
+                    d[k] = s.target[off].pos[k] - s.gunBoxCenter[1][k];
+                BPVR_LOG("two-handed grip: %s (%s hand %.1f cm from the grip box's centre)", onBarrel ? "ON" : "not in the grip box",
+                         off ? "right" : "left", std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f);
             }
             else if ((!grip || !usable) && s.twoHanded)
             {
@@ -12534,11 +12914,20 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             UpdateGunAim(gun.ent, gunWorldPos, gunWorldRot);
     }
     AdsAlignFrame(haveGun && haveGunFrame && GunInHand(s, gunNowBone));
+    BodySlotsFrame(s, player, frame.rot); // BODY SLOTS: grips in the slot boxes, their actions, the view
     FireGateFrame(haveGun ? gun.item : 0, entity, haveGun ? gun.comp : 0);
+    OpticAdsFlagsFrame(entity); // OPTIC ADS TEST mode 3
+    OpticGlassTestFrame(haveGun ? gun.ent : 0); // OPTIC GLASS TEST
+    OpticLodFrame(haveGun ? gun.ent : 0); // OPTIC LOD (the glass test's 6 / 7)
     ReloadTraceFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // RELOAD TRACE
     ReloadActionFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // RELOAD ACTION WATCH
     ToggleWatchFrame(entity, haveGun ? gun.ent : 0, haveGun ? gun.item : 0, haveGun ? gun.comp : 0, g_graphHook.object.load(), g_compHook.object.load()); // TOGGLE WATCH (magazine piece, ADS high-res)
-    AdsDetailFrame(entity);                          // ADS DETAIL (test)
+    {
+        unsigned opticSig = 0;
+        int kept = 0, opticBones = 0;
+        const unsigned wkey = haveGun && g_gunCachedGun == gun.ent ? GunSkeletonKey(&opticSig, &kept, &opticBones) : 0;
+        GunPartsFrame(haveGun ? gun.ent : 0, wkey, opticSig, opticBones, kept); // GUN PARTS / OPTICS
+    }
     AnimRequestFrame(); // ANIMATION REQUESTS (no game reload / ADS animation, request log)
     NoRecoilFrame(); // NO RECOIL: after the game's update ran the recoil
     AimBehaviorFrame(); // NO GAME ADS CAMERA: the aim behavior chooser through ours
@@ -12565,29 +12954,19 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             BPVR_LOG("pose edits: model-space pose [owner+0x200]: %d bones, flags %08X (%s); our edits mirrored into it %lld times", s.modelCount,
                      s.modelFlags, s.modelCount < 0 ? "not read" : (s.modelFlags & 0x4000000) ? "parent-relative" : "model space", s.mirrored);
             s.mirrored = 0;
-            if (s.headOn)
-                BPVR_LOG("head lock: the turn limit (%.0f deg from the %s) held the head back in %lld frames, the widest asked %.1f deg",
-                         settings::kHeadLookMaxDeg, settings::kRootFacesCamera ? "root facing the camera" : "capsule's facing", s.headClamped,
-                         s.headClampMaxDeg);
-            s.headClamped = 0;
-            s.headClampMaxDeg = 0.0f;
             if (settings::kBoneMotionLog)
                 BoneMotionLog(s); // BONE MOTION LOG (test)
             if (settings::kAnimationOff || s.animOffApplied || s.animOffFailed)
                 BPVR_LOG("animation off: the reference pose [owner+0x1F0] written at %lld edit points, not at %lld (missing, other size or "
                          "not parent-relative); the root held (firing / aiming) at %lld; head sticks (mode %d) placed it in %lld frames, "
                          "up to %.1f cm off its rest place",
-                         s.animOffApplied, s.animOffFailed, s.rootHeld, settings::kHeadSticks, s.headStuck, s.headOffMax * 100.0f);
+                         s.animOffApplied, s.animOffFailed, s.rootHeld, settings::HeadSticksMode(), s.headStuck, s.headOffMax * 100.0f);
             if (settings::kAnimationOff && s.rootMin[0] < 1e8f)
             {
-                static const char* const kRootModeNames[4] = {"animated", "held, its height animated", "held, its height smoothed",
-                                                              "animated, the neck part put back"};
-                const int rm = settings::FirstPersonFeatures() ? std::clamp(settings::kRootMode, 0, 3) : 0;
                 BPVR_LOG("root: the animation's root position %.1f..%.1f / %.1f..%.1f / %.1f..%.1f cm (x / y / z), turned up to %.1f deg off the "
-                         "facing (%.0f deg); mode %d %s (held at %lld edit points; neck part put back at %lld, up to %.1f cm; smoothed height %.1f cm; the camera: moved by D at %lld reads, the read's neck part moved at %lld; position turned to the camera facing at %lld, up to %.0f deg; x / y moved off the torso onto the legs at %lld, up to %.1f cm)",
+                         "facing (%.0f deg)",
                          s.rootMin[0] * 100.0f, s.rootMax[0] * 100.0f, s.rootMin[1] * 100.0f, s.rootMax[1] * 100.0f, s.rootMin[2] * 100.0f,
-                         s.rootMax[2] * 100.0f, s.rootTurnMax, s.rootFacing * 57.29578f, rm, kRootModeNames[rm], s.rootOff, s.rootHeadBack,
-                         s.rootHeadBackMax, s.rootZ * 100.0f, g_rootCamD.exchange(0), g_rootCamRaw.exchange(0), s.rootPosTurned, s.rootPosTurnMax, s.rootShifted, s.rootShiftMax);
+                         s.rootMax[2] * 100.0f, s.rootTurnMax, s.rootFacing * 57.29578f);
             }
             for (int k = 0; k < 3; ++k)
             {
@@ -12595,12 +12974,6 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                 s.rootMax[k] = -1e9f;
             }
             s.rootTurnMax = 0.0f;
-            s.rootOff = s.rootHeadBack = 0;
-            s.rootHeadBackMax = 0.0f;
-            s.rootPosTurned = 0;
-            s.rootPosTurnMax = 0.0f;
-            s.rootShifted = 0;
-            s.rootShiftMax = 0.0f;
             s.animOffApplied = s.animOffFailed = s.rootHeld = s.headStuck = 0;
             s.headOffMax = 0.0f;
             if (s.armsOn)
@@ -13036,46 +13409,6 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
         }
         else
         {
-            // ROOT MODE 3 (ApplyPoseEdits): D for the camera, and the neck part's top bones moved by it here too where
-            // this read has them un-moved (their rotation not our write: the graph's values).
-            float rdq[4] = {0, 0, 0, 1}, rdp[3] = {};
-            bool rootD = false;
-            static std::vector<std::pair<int, std::array<float, 4>>> rootTops;
-            rootTops.clear();
-            {
-                std::lock_guard<std::mutex> lock(g_ikMutex);
-                if (settings::kRootMode == 3 && g_ik.owner == owner && g_ik.rootDTick && GetTickCount64() - g_ik.rootDTick < 250)
-                {
-                    rootD = true;
-                    memcpy(rdq, g_ik.rootDq, sizeof(rdq));
-                    // The read's root still the graph's (not our last write: its x / y not yet moved onto the legs):
-                    // D from the animated root, so its x / y is taken off the neck part here too.
-                    const bool ourRoot = g_ik.haveRootLastOut && raw.size() >= 8 && memcmp(raw.data(), g_ik.rootLastOut, 3 * sizeof(float)) == 0;
-                    memcpy(rdp, ourRoot ? g_ik.rootDp : g_ik.rootDpAnim, sizeof(rdp));
-                    for (const auto& c : g_ik.rootComp)
-                        if (c.have)
-                            rootTops.push_back({c.bone, {c.written[4], c.written[5], c.written[6], c.written[7]}});
-                }
-            }
-            if (rootD && !rootTops.empty())
-            {
-                WalkParents(e.parents, raw, &model);
-                bool fixed = false;
-                for (const auto& [b, wq] : rootTops)
-                {
-                    if (b <= 0 || b >= lh.count || e.parents[b] >= lh.count)
-                        continue;
-                    float* cur = &raw[8 * static_cast<size_t>(b)];
-                    if (memcmp(cur + 4, wq.data(), 4 * sizeof(float)) == 0)
-                        continue;
-                    float base[8];
-                    memcpy(base, cur, sizeof(base));
-                    RootCompLocal(rdq, rdp, &model[8 * static_cast<size_t>(e.parents[b])], base, cur, cur + 4);
-                    fixed = true;
-                }
-                if (fixed)
-                    g_rootCamRaw.fetch_add(1, std::memory_order_relaxed);
-            }
             WalkParents(e.parents, raw, &model);
             ok = CentroidRaw(modelH, model, e.head.bones, e.head.count, single, out);
             bonesModel = &model;
@@ -13083,7 +13416,7 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
             // so the camera can't read it back (that would feed on itself): the head point here is the head's rest place
             // built from the bone below the moved one -- mode 1 the neck + the head's rest offset, mode 2 the neck's
             // parent + the neck's rest offset + the head's (rotated with the neck).
-            if (ok && settings::kHeadSticks > 0 && settings::FirstPersonFeatures())
+            if (ok && settings::HeadSticksMode() > 0 && settings::FirstPersonFeatures())
             {
                 std::lock_guard<std::mutex> lock(g_ikMutex);
                 const IkShared& s = g_ik;
@@ -13091,30 +13424,20 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
                 // Any camera bone under the moved one (Head bone set to a face bone: live 18:35-18:38 the user's sweep
                 // fed our own move back into the camera and the head ran to the 40 cm bound): the moved bone's rest place
                 // less where it is (we only move positions, so a translation for its whole subtree).
-                const int moved = settings::kHeadSticks == 2 ? s.neck : s.head;
+                const int moved = settings::HeadSticksMode() == 2 ? s.neck : s.head;
                 const bool under = moved >= 0 && moved < static_cast<int>(s.desc.size()) && single >= moved && single <= moved + static_cast<int>(s.desc[moved]);
                 if (s.owner == owner && s.haveRefHeadLocal && under && s.neck >= 0 && static_cast<int>(model.size()) > 8 * std::max(s.head, s.neck) + 7)
                 {
                     const float* nm = &model[8 * static_cast<size_t>(s.neck)];
                     const float* hm = &model[8 * static_cast<size_t>(s.head)];
                     float neckPos[3] = {nm[0], nm[1], nm[2]};
-                    if (settings::kHeadSticks == 2 && np != 0xFFFF && static_cast<int>(model.size()) > 8 * np + 7)
+                    if (settings::HeadSticksMode() == 2 && np != 0xFFFF && static_cast<int>(model.size()) > 8 * np + 7)
                     {
                         const float* pm = &model[8 * static_cast<size_t>(np)];
                         float o[3];
                         QuatRotate(pm + 4, s.refNeckLocal, o);
                         for (int k = 0; k < 3; ++k)
                             neckPos[k] = pm[k] + o[k];
-                        // ROOT MODE 3: the parent rides the animated root; the neck's rest place goes where the held
-                        // root would carry it.
-                        if (rootD)
-                        {
-                            float t[3];
-                            QuatRotate(rdq, neckPos, t);
-                            for (int k = 0; k < 3; ++k)
-                                neckPos[k] = rdp[k] + t[k];
-                            g_rootCamD.fetch_add(1, std::memory_order_relaxed);
-                        }
                     }
                     float off[3], d[3], w[3];
                     QuatRotate(nm + 4, s.refHeadLocal, off);
@@ -13137,6 +13460,37 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
                     for (int k = 0; k < 3; ++k)
                         out[k] -= w[k];
                 }
+            }
+            // VIEW ANCHOR (settings::kViewAnchor): the head place relative to the player smoothed over
+            // kViewAnchorSmoothMs (time-based, so a second call in the same frame changes nothing; restarted after a
+            // gap or a jump over 1 m, e.g. a teleport or a seat). 0 = as is. The head is pinned to the camera built from
+            // this (head sticks 2), so the head follows the smoothed place, not the walk bob.
+            {
+                static double sm[3] = {};
+                static std::chrono::steady_clock::time_point at;
+                static bool have = false;
+                if (ok && settings::ViewAnchorOn())
+                {
+                    const double rel[3] = {out[0] - player[0], out[1] - player[1], out[2] - player[2]};
+                    const auto now = std::chrono::steady_clock::now();
+                    const double dt = have ? std::chrono::duration<double>(now - at).count() : 1.0;
+                    const double jump = std::sqrt((rel[0] - sm[0]) * (rel[0] - sm[0]) + (rel[1] - sm[1]) * (rel[1] - sm[1]) + (rel[2] - sm[2]) * (rel[2] - sm[2]));
+                    const double tau = std::max(0, settings::kViewAnchorSmoothMs) / 1000.0;
+                    if (!have || dt > 0.5 || jump > 1.0 || tau <= 0.0)
+                        memcpy(sm, rel, sizeof(sm));
+                    else
+                    {
+                        const double a = 1.0 - std::exp(-dt / tau);
+                        for (int k = 0; k < 3; ++k)
+                            sm[k] += (rel[k] - sm[k]) * a;
+                    }
+                    at = now;
+                    have = true;
+                    for (int k = 0; k < 3; ++k)
+                        out[k] = player[k] + sm[k];
+                }
+                else
+                    have = false;
             }
         }
         snprintf(sourceLabel, sizeof(sourceLabel), "-1: graph output owner+0x1F8, flags %02X", lh.flags >> 24);
@@ -13283,58 +13637,7 @@ void SetEyeWorld(const double eyes[2][3])
 
 bool AdsWanted() { return settings::kAdsFromAlignment && g_adsWanted.load(std::memory_order_relaxed); }
 void SetMoveStick(float x, float y) { StoreMoveStick(x, y); } // CUSTOM MOVE SPEEDS (hooks.cpp AddVrPad: the stick the game gets)
-
-// HOLD ADS STANCE (settings::kHoldAdsStance; XInput hook, any thread): hold LT with a gun in the hands (AdsAlignFrame's
-// inHands, fresh within 250 ms) so the game stays in its ADS stance. Sprint: a left stick click (0x0040) lets go; the
-// click is held back 150 ms (the game leaves ADS first) and then sent for 150 ms; the hold comes back once the stick has
-// rested 400 ms, or LT / RT is pulled. Also records "really aiming" (LT pulled or sights lined up) for the speed curve.
-bool HoldAdsPad(unsigned short* buttons, unsigned char rawLeftTrigger, unsigned char rawRightTrigger, float moveX, float moveY)
-{
-    static bool sprint = false, wasClick = false;
-    static unsigned long long clickAt = 0, restSince = 0;
-    const unsigned long long now = GetTickCount64();
-    const bool realAim = rawLeftTrigger > 100 || AdsWanted();
-    g_realAim.store(realAim, std::memory_order_relaxed);
-    const bool inHands = g_holdInHands.load(std::memory_order_relaxed) && now - g_holdInHandsTick.load(std::memory_order_relaxed) <= 250;
-    const bool click = (*buttons & 0x0040) != 0;
-    const bool active = settings::kHoldAdsStance && inHands;
-    if (!active)
-    {
-        sprint = false;
-        wasClick = click;
-        g_adsHeld.store(false, std::memory_order_relaxed);
-        return false;
-    }
-    if (click && !wasClick && !sprint)
-    {
-        sprint = true;
-        clickAt = now;
-        restSince = 0;
-        BPVR_DETAIL("hold ADS stance: sprint click, letting go of ADS");
-    }
-    wasClick = click;
-    if (sprint)
-    {
-        // The delayed click: masked for 150 ms, then held for 150 ms.
-        const unsigned long long t = now - clickAt;
-        if (t < 150)
-            *buttons &= static_cast<unsigned short>(~0x0040);
-        else if (t < 300)
-            *buttons |= 0x0040;
-        const bool resting = moveX * moveX + moveY * moveY < 0.25f * 0.25f;
-        if (!resting)
-            restSince = 0;
-        else if (!restSince)
-            restSince = now;
-        if (t >= 300 && ((restSince && now - restSince >= 400) || realAim || rawRightTrigger > 100))
-        {
-            sprint = false;
-            BPVR_DETAIL("hold ADS stance: sprint over, holding ADS again");
-        }
-    }
-    g_adsHeld.store(!sprint, std::memory_order_relaxed);
-    return !sprint;
-}
+unsigned short SlotPadButtons() { return g_slotPadMask.load(std::memory_order_relaxed); } // BODY SLOTS (hooks.cpp AddVrPad)
 
 bool ManualReloadPad(bool* pressReload)
 {
@@ -13702,7 +14005,12 @@ void HudScaleFrame(bool stereo)
             lastWhy = why;
         }
         hudShown = why == 0;
-        hudeye::SetHudInGame(hudShown); // HUD PER EYE: only the in-game HUD is moved per eye
+        // HUD PER EYE: the in-game HUD, and a menu page that stays in stereo (2026-12-06, user: talking to a vendor "still
+        // isn't ipd offset" -- page 0x17, the NPC conversation, keeps the eyes (stereo.cpp) but its dialog was drawn
+        // unshifted, flat in both eyes): the conversation always, any page while Flat while a menu page is up is off.
+        // (The HUD scale stays off on pages.)
+        const bool stereoPage = why == 3 && (page == 0x17 || !settings::kFlatOnMenuPage);
+        hudeye::SetHudInGame(hudShown || stereoPage);
     }
     // SAFE ZONE (2026-12-04 19:20; writer watch 19:02 -> GRB.exe+B16880, the manager's per-frame update): every frame each
     // entry's rect (+0x7C) is set to the manager rect [mgr+0xDC..+0xE8] (x, y, w, h) -- or, for entries with +0x25 set (the
