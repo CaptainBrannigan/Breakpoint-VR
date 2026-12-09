@@ -18,3 +18,10 @@ settings back in `settings.h` / `settings.cpp`, and call it from `hooks.cpp` / `
   - While stereo ran, it pointed the game's occlusion culling compute shaders at their no-occlusion twins (a data
     pointer swap).
   - Live it didn't change the AER pop-in.
+- `optic_tests.cpp` (retired 2026-12-09, user: "strip out the other debug settings for testing this but save them"):
+  the optic glass / body culling investigation -- the Optic ADS test (GetStance callers, ADS flags, real ADS at hip
+  speed), the Optic glass test (LOD node bits, the LOD object's "nearest LOD" bit, the LOD object walk with its
+  dashboard candidate notes, the per-second LOD detail log), the Optic draw test (draw category / pass bits) and the
+  per-frame optic LOD / piece flag traces. The file is the removed code verbatim inside `#if 0`, with where each block
+  sat; its header lists the small edits mode 4 made elsewhere. What stayed: `ScopeGlassFrame` ("Scope glass clears
+  within").

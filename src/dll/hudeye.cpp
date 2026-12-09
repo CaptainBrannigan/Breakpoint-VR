@@ -4,6 +4,7 @@
 #include "settings.h"
 #include "stereo.h"
 #include "vr_runtime.h"
+#include "vr_input.h"
 
 #include "../../third_party/minhook/include/MinHook.h"
 
@@ -764,15 +765,41 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     static int state = 0; // 0 waiting, 1 recording
     static unsigned long long inGameSince = 0, nextTry = 0;
     static int passes = 0, files = 0;
+    // WORLD MARKERS (2026-12-09, user: the world markers aren't IPD-offset; they "appear when in ADS and pressing A a single
+    // time"): 0.6 s after an A press in game, one frame is recorded and written out too (3 at most) -- against the
+    // ordinary dumps, the marker's draws and the target they go to.
+    static bool aWas = false, markerFrame = false;
+    static unsigned long long markerAt = 0;
+    static int markerDumps = 0;
+    {
+        vrinput::PadState pad;
+        const bool a = vrinput::GetPad(&pad) && (pad.buttons & 0x1000) != 0; // XINPUT_GAMEPAD_A
+        if (a && !aWas && on && markerDumps < 3 && !markerAt)
+            markerAt = now + 600;
+        aWas = a;
+    }
     if (state == 1)
     {
         g_dumping.store(false, std::memory_order_relaxed);
         Sleep(1);
-        Analyse(g_recCount.load(), width, height, fx, fy, files < 3);
-        if (files < 3)
+        if (markerFrame)
+            BPVR_LOG("hud per eye: WORLD MARKER frame (0.6 s after an A press, %d of 3) -- in bpvr_hud_draws.txt", markerDumps);
+        Analyse(g_recCount.load(), width, height, fx, fy, files < 3 || markerFrame);
+        if (files < 3 && !markerFrame)
             ++files;
+        markerFrame = false;
         state = 0;
         nextTry = ~0ull; // (2026-12-06: no timed retry -- the next look is when the HUD shows again, below)
+    }
+    if (state == 0 && markerAt && now >= markerAt)
+    {
+        markerAt = 0;
+        ++markerDumps;
+        markerFrame = true;
+        g_recCount.store(0, std::memory_order_relaxed);
+        g_seq.store(0, std::memory_order_relaxed);
+        g_dumping.store(true, std::memory_order_relaxed);
+        state = 1;
     }
     if (on)
     {

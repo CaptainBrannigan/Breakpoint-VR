@@ -7,6 +7,7 @@
 
 #include "readback.h"
 #include "rendersize.h"
+#include "scopeview.h"
 #include "hudeye.h"
 #include "suntiles.h"
 
@@ -101,8 +102,7 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
         pad.bRightTrigger = vr.rightTrigger;
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
     // (Not with the SHOOTER STANCE: the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
-    // (OPTIC ADS TEST mode 4: with it too -- the real ADS for the optic, its speed taken back out, game.cpp RealAdsHipSpeed.)
-    if (game::AdsWanted() && (!settings::kShooterStance || settings::kOpticAdsTest == 4))
+    if (game::AdsWanted() && !settings::kShooterStance)
         pad.bLeftTrigger = 0xFF;
     // MANUAL RELOAD (game.cpp): no firing with the magazine out; the game's reload tapped when it's pulled.
     {
@@ -295,6 +295,7 @@ void OnPresent(IDXGISwapChain* swapChain)
     {
         ID3D11DeviceContext* context = nullptr;
         device->GetImmediateContext(&context);
+        scopeview::Draw(device, context, backBuffer, stamp); // SCOPE VIEW: the optic's window into the eye half / halves
         vr::PublishEyes(device, context, backBuffer, stamp); // pairs alternating-eye frames, else as is
         if (context)
             context->Release();

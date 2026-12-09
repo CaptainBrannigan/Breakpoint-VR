@@ -50,6 +50,11 @@ written there too, at connect.
 - **Weapon profiles** (right column, top): per weapon (keyed by its skeleton, optic and socket parts excluded) the gun
   offset and rotation, the sight height, a magazine box and a secondary-grip box on the weapon's bones; the optic in
   use is detected and shown.
+- **Optics** (Weapons column, "Optic profile"; per optic, auto-detected by its mesh piece): a window on the gun
+  (from wb-Scope, adjustable) drawn into each eye at Present, holographic (a red dot on the zero point, no parallax)
+  or magnified (the eye's own picture magnified about the zero point, with a crosshair and the scope tube's shadow off
+  axis). Zeroed on the shot line at 100 m by default, with elevation / windage. No second render: magnified optics
+  lose sharpness with the power (`scopeview.cpp`, `shaders/scope_view.hlsl`).
 - **Manual reload:** the magazine out with the off hand, into the pouch or dropped / thrown, a new one from the pouch
   and seated.
 - **Body slots:** 9 boxes (2 each on the stomach, chest, hips and shoulders, plus the magazine pouch), each with a
@@ -60,12 +65,11 @@ written there too, at connect.
 - **Dashboard:** every setting is in the SteamVR dashboard tab "Breakpoint VR"; there are no ini-only settings.
 
 ## Known issues (v0.85)
-- **Scopes stay opaque without the game's real ADS.** The see-through glass is the optic's full-detail model (LOD 0),
-  which the game only picks in its own ADS with the eye within ~80 cm of the muzzle (render node vtable slot
-  `GRB.exe+4AD1C0`). Lining the sights up with the Shooter Stance on doesn't enter the game's ADS, so the glass stays
-  opaque. Pressing LT (the real ADS) clears it but brings back the ADS walk speed. Forcing the gun's "nearest LOD" flag
-  (gun entity `+0x134` bit 12) didn't change it. Very close to the eye, the game's ADS also culls part of the optic.
-  The Weapons column's "Optic ADS test" and "Optic glass test" are the investigation's switches (default 0).
+- **The optic body vanishes with the eye right at the eyepiece** (as in the game's own ADS). The see-through glass is
+  the optic's full-detail model (LOD 0), which the game only picks in its ADS; "Scope glass clears within" (Weapons,
+  Aiming) writes the optic mesh's LOD 0 distance (`+0x180`) so it clears at the hip too. The body's near-eye cut is
+  separate from the LOD and from everything CPU-side (probably the body's material or the GPU culling) and is parked.
+  The investigation's test code is saved in `tools/diagnostics/optic_tests.cpp`.
 - **The Erewhon shop menu** (page 0x18) is shown flat and its UI is not IPD-offset per eye.
 - **Weapon profile key:** the gun's skeleton is read once per gun entity, so swapping an attachment on the same gun
   doesn't re-check the key. An attachment that adds bones outside the known sockets could give the gun a new key.

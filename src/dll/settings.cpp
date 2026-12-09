@@ -237,6 +237,18 @@ const Entry kEntries[] = {
     {"GripBoxWidth", "Weapon profile", "Grip box width", Column::Weapons, Kind::Float, &kGripBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
     {"GripBoxDepth", "Weapon profile", "Grip box depth", Column::Weapons, Kind::Float, &kGripBoxSizeCm[1], 2, 120, 0.5f, 1, "cm", "along the barrel"},
     {"GripBoxHeight", "Weapon profile", "Grip box height", Column::Weapons, Kind::Float, &kGripBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
+    {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},
+    {"OpticSight", "Optic profile", "Sight", Column::Weapons, Kind::Choice, &kOpticSight, 0, 2, 1, 0, "", nullptr, 0, 10, kOpticSightNames},
+    {"OpticMag", "Optic profile", "Magnification", Column::Weapons, Kind::Float, &kOpticMag, 1.0f, 12.0f, 0.5f, 1, "x", "magnified only"},
+    {"OpticLensRight", "Optic profile", "Window right", Column::Weapons, Kind::Float, &kOpticLensCm[0], -10, 10, 0.1f, 1, "cm", "from wb-Scope"},
+    {"OpticLensForward", "Optic profile", "Window forward", Column::Weapons, Kind::Float, &kOpticLensCm[1], -30, 30, 0.25f, 2, "cm", nullptr},
+    {"OpticLensUp", "Optic profile", "Window up", Column::Weapons, Kind::Float, &kOpticLensCm[2], -5, 15, 0.1f, 1, "cm", nullptr},
+    {"OpticLensRadius", "Optic profile", "Window radius", Column::Weapons, Kind::Float, &kOpticLensRadiusCm, 0.3f, 6.0f, 0.05f, 2, "cm", nullptr},
+    {"OpticZeroM", "Optic profile", "Zero", Column::Weapons, Kind::Float, &kOpticZeroM, 25.0f, 800.0f, 25.0f, 0, "m", "on the shot line"},
+    {"OpticElevCm", "Optic profile", "Elevation", Column::Weapons, Kind::Float, &kOpticElevCm, -300.0f, 300.0f, 1.0f, 0, "cm", "at the zero; + shots up"},
+    {"OpticWindCm", "Optic profile", "Windage", Column::Weapons, Kind::Float, &kOpticWindCm, -300.0f, 300.0f, 1.0f, 0, "cm", "+ shots right"},
+    {"OpticDotMoa", "Optic profile", "Dot size", Column::Weapons, Kind::Float, &kOpticDotMoa, 0.5f, 10.0f, 0.5f, 1, "MOA", "holographic"},
+    {"OpticTubeCm", "Optic profile", "Scope tube", Column::Weapons, Kind::Float, &kOpticTubeCm, 0.0f, 40.0f, 0.5f, 1, "cm", "magnified; 0 = none"},
     {"ManualReload", "Reload", "Manual reload (off hand)", Column::Weapons, Kind::Toggle, &kManualReload, 0, 1, 1, 0, "", gReloadNote},
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},
@@ -288,10 +300,8 @@ const Entry kEntries[] = {
     {"AdsFromAlignment", "Aiming", "ADS when the sights line up", Column::Weapons, Kind::Toggle, &kAdsFromAlignment, 0, 1, 1, 0, "", gAdsNote},
     {"AdsAlignCm", "Aiming", "Lined up within", Column::Weapons, Kind::Float, &kAdsAlignCm, 1.0f, 15.0f, 0.5f, 1, "cm", "eye to sight line"},
     {"CancelAdsCamera", "Aiming", "Cancel ADS camera", Column::Weapons, Kind::Toggle, &kCancelAdsCamera, 0, 1, 1, 0, "", "hip camera kept in ADS"},
-    {"OpticAdsTest", "Aiming", "Optic ADS test", Column::Weapons, Kind::Int, &kOpticAdsTest, 0, 4, 1, 0, "",
-     "0 off, 1-2 callers, 3 flags, 4 real ADS"},
-    {"OpticGlassTest", "Aiming", "Optic glass test", Column::Weapons, Kind::Int, &kOpticGlassTest, 0, 7, 1, 0, "",
-     "1-5 LOD bits, 6 gun LOD 0, 7 same, thread"},
+    {"ScopeGlassDist", "Aiming", "Scope glass clears within", Column::Weapons, Kind::Float, &kScopeGlassDist, -0.5f, 1.0f, 0.005f, 3, "",
+     "lower = closer; 0 = game"},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 
@@ -424,6 +434,71 @@ void WeaponNote()
                  g_weapons.count(g_weaponKey) ? "its own profile" : "the default");
 }
 
+// OPTIC PROFILES (settings.h): the "Optic profile" settings per optic, the same way as the weapons -- the active optic's
+// values live in the settings, an optic gets its own profile once its values differ from the default (the plain keys).
+bool PerOptic(const Entry& e) { return e.kind != Kind::Button && strcmp(e.group, "Optic profile") == 0; }
+std::vector<float> g_opticDefault;
+std::map<unsigned long long, std::vector<float>> g_optics;
+unsigned long long g_opticKey = 0; // 0 = none found: the default
+
+std::vector<float> OpticNow()
+{
+    std::vector<float> v(kEntryCount, 0.0f);
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerOptic(kEntries[i]))
+            v[i] = ValueOf(kEntries[i]);
+    return v;
+}
+
+bool SameOpticValues(const std::vector<float>& a, const std::vector<float>& b)
+{
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerOptic(kEntries[i]) && std::fabs(a[i] - b[i]) > 1e-5f)
+            return false;
+    return true;
+}
+
+void CaptureOptic()
+{
+    if (g_opticDefault.empty())
+        return;
+    const std::vector<float> now = OpticNow();
+    if (!g_opticKey)
+    {
+        g_opticDefault = now;
+        return;
+    }
+    const auto it = g_optics.find(g_opticKey);
+    if (it != g_optics.end())
+        it->second = now;
+    else if (!SameOpticValues(now, g_opticDefault))
+        g_optics[g_opticKey] = now;
+}
+
+void ApplyOptic(unsigned long long key)
+{
+    const auto it = g_optics.find(key);
+    const std::vector<float>& v = it != g_optics.end() ? it->second : g_opticDefault;
+    if (static_cast<int>(v.size()) != kEntryCount)
+        return;
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerOptic(kEntries[i]))
+            Set(kEntries[i], v[i]);
+    // (2026-12-09, user: "we need an off mode. Iron sights don't need optic renders" -- the irons' rear aperture has a
+    // glass-like LOD and is found as an optic) a newly found optic starts with its sight Off; turned on, it gets its own
+    // profile.
+    if (key && it == g_optics.end())
+        kOpticSight = 0;
+}
+
+void OpticNote()
+{
+    if (!g_opticKey)
+        snprintf(gOpticProfileNote, sizeof(gOpticProfileNote), "no optic found: the default");
+    else
+        snprintf(gOpticProfileNote, sizeof(gOpticProfileNote), "optic %llX: %s", g_opticKey, g_optics.count(g_opticKey) ? "its own profile" : "the default");
+}
+
 void WriteValue(FILE* f, const char* prefix, const Entry& e, float v)
 {
     if (e.kind == Kind::Float)
@@ -437,6 +512,7 @@ void Save()
     std::lock_guard<std::mutex> lock(g_saveMutex);
     CaptureProfile(kViewProfile);
     CaptureWeapon();
+    CaptureOptic();
     FILE* f = nullptr;
     if (fopen_s(&f, IniPath().c_str(), "w") != 0 || !f)
         return;
@@ -446,8 +522,23 @@ void Save()
         const Entry& e = kEntries[i];
         if (e.kind == Kind::Button || PerProfile(e))
             continue;
-        // (a weapon setting's plain key = the default weapon profile)
-        WriteValue(f, "", e, PerWeapon(e) && static_cast<int>(g_weaponDefault.size()) == kEntryCount ? g_weaponDefault[i] : ValueOf(e));
+        // (a weapon / optic setting's plain key = the default weapon / optic profile)
+        float v = ValueOf(e);
+        if (PerWeapon(e) && static_cast<int>(g_weaponDefault.size()) == kEntryCount)
+            v = g_weaponDefault[i];
+        else if (PerOptic(e) && static_cast<int>(g_opticDefault.size()) == kEntryCount)
+            v = g_opticDefault[i];
+        WriteValue(f, "", e, v);
+    }
+    // The optics with their own profile ("O<optic id>.<key>").
+    for (const auto& o : g_optics)
+    {
+        fprintf(f, "; optic %llX\n", o.first);
+        char prefix[24];
+        snprintf(prefix, sizeof(prefix), "O%016llX.", o.first);
+        for (int i = 0; i < kEntryCount; ++i)
+            if (PerOptic(kEntries[i]))
+                WriteValue(f, prefix, kEntries[i], o.second[i]);
     }
     // The weapons with their own profile ("W<weapon>.<key>").
     for (const auto& w : g_weapons)
@@ -548,6 +639,18 @@ void Adjust(int i, int steps)
             Save();
             return;
         }
+        if (strcmp(e.key, "OpticReset") == 0)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_saveMutex);
+                g_optics.erase(g_opticKey);
+                ApplyOptic(g_opticKey); // (the default)
+                OpticNote();
+            }
+            BPVR_LOG("dashboard: optic %llX back to the default profile", g_opticKey);
+            Save();
+            return;
+        }
         if (strcmp(e.key, "GameGraphicsBaseline") == 0)
             ApplyGraphicsBaseline();
         if (strcmp(e.key, "RecenterStanding") == 0)
@@ -590,6 +693,10 @@ void Load()
         CaptureProfile(p); // (the code defaults under any key a saved profile lacks)
     bool seen[kViewProfileCount] = {}, seenUser[kViewProfileCount] = {}, haveProfileKey = false, legacyCustomAds = false;
     std::vector<std::pair<unsigned, std::pair<int, float>>> weaponLines;
+    std::vector<std::pair<unsigned long long, std::pair<int, float>>> opticLines; // (OPTIC PROFILES)
+    g_opticDefault.clear();
+    g_optics.clear();
+    g_opticKey = 0;
     g_weaponDefault.clear();
     g_weapons.clear();
     g_weaponKey = 0;
@@ -617,6 +724,19 @@ void Load()
             // the active view profile's value is the setting's.
             else if (user && i >= 0 && !PerProfile(kEntries[i]) && kEntries[i].kind != Kind::Button && p == kViewProfile)
                 Set(kEntries[i], v);
+            return;
+        }
+        // "O<optic id>.<key>": an optic's own profile value (OPTIC PROFILES).
+        if (line[0] == 'O' && strlen(line) > 18 && line[17] == '.')
+        {
+            const unsigned long long key = strtoull(std::string(line + 1, 16).c_str(), nullptr, 16);
+            const int i = EntryIndex(line + 18);
+            if (key && i >= 0 && PerOptic(kEntries[i]))
+            {
+                const Entry& e = kEntries[i];
+                opticLines.push_back({key, {i, v < e.min ? e.min : (v > e.max ? e.max : v)}});
+                loaded += user;
+            }
             return;
         }
         // "W<weapon>.<key>": a weapon's own profile value (WEAPON PROFILES).
@@ -695,6 +815,16 @@ void Load()
         it->second[w.second.first] = w.second.second;
     }
     WeaponNote();
+    // OPTIC PROFILES: the same, per optic.
+    g_opticDefault = OpticNow();
+    for (const auto& o : opticLines)
+    {
+        auto it = g_optics.find(o.first);
+        if (it == g_optics.end())
+            it = g_optics.emplace(o.first, g_opticDefault).first;
+        it->second[o.second.first] = o.second.second;
+    }
+    OpticNote();
     gActiveRenderScale = kRenderScale; // latched: the hooks size the swap chain with it for the whole session
     BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the v0.85 defaults (render scale %.2f this session); view profile %d %s", loaded,
              gActiveRenderScale, kViewProfile, kViewProfileNames[kViewProfile]);
@@ -713,6 +843,19 @@ void SetActiveWeapon(unsigned key)
     ApplyWeapon(key);
     WeaponNote();
     BPVR_LOG("weapon profile: weapon %08X in the hands (%s)", key, g_weapons.count(key) ? "its own profile" : "the default");
+}
+
+// OPTIC PROFILES: the optic on the gun (game thread, on a change; 0 = none found -> the default).
+void SetActiveOptic(unsigned long long key)
+{
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    if (key == g_opticKey && !g_opticDefault.empty())
+        return;
+    CaptureOptic();
+    g_opticKey = key;
+    ApplyOptic(key);
+    OpticNote();
+    BPVR_LOG("optic profile: optic %llX (%s)", key, !key ? "none found: the default" : g_optics.count(key) ? "its own profile" : "the default");
 }
 
 // RECENTER + STANDING HEIGHT (2026-12-06, user: one button, at the top of the profile section; also on leaving a menu,

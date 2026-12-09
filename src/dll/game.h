@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace bpvr::vr {
+struct ScopeStamp;
+}
+
 namespace bpvr::game {
 
 // Offsets (RVA from GRB.exe's base).
@@ -164,6 +168,8 @@ void SetHandHeadOffsets(const bool valid[2], const double rel[2][3]);
 // ADS FROM ALIGNMENT (game.cpp): both eyes in the world this frame (stereo path, game thread), and whether an eye is
 // lined up with the gun's sights now (any thread: the XInput hook holds LT while it is).
 void SetEyeWorld(const double eyes[2][3]);
+// SCOPE VIEW (game.cpp OPTICS): the optic's window and zero for the frame being stamped (stereo.cpp, game thread).
+void ScopeForStamp(vr::ScopeStamp* out);
 bool AdsWanted();
 // CUSTOM MOVE SPEEDS (game.cpp): the left stick the game gets this poll (-1..1, relative to the view).
 void SetMoveStick(float x, float y);

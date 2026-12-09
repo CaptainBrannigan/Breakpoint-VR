@@ -40,6 +40,27 @@ struct EyeInfo
 };
 bool GetEyes(EyeInfo out[2]);
 
+// SCOPE VIEW (game.cpp ScopeForStamp -> scopeview.cpp, 2026-12-09): the optic's window and zero for one frame, in the
+// game world (the rig's Z-up axes). type 0 = none, 1 = holographic (a dot on the zero, no magnification), 2 = magnified
+// (the eye's own picture around the zero, magnified, with a crosshair). The window = a disc: centre lens, radius
+// lensRadius (m) in the plane of lensRight / lensUp. zero = the point the reticle sits on (the shot line at the zero
+// range, the windage / elevation applied).
+struct ScopeStamp
+{
+    int type = 0;
+    float mag = 1.0f;
+    double lens[3] = {};
+    float lensRight[3] = {}, lensUp[3] = {};
+    float lensRadius = 0.0f;
+    // SCOPE TUBE (magnified, 2026-12-09, user: "can we use parallax so the window doesn't appear to always be facing the
+    // camera"): the objective lens, tube m ahead of the window along lensFwd (0 = none), same radius: the picture shows
+    // only where both discs overlap as the eye sees them -- off the scope's axis its front ring cuts in (the scope shadow).
+    float lensFwd[3] = {};
+    float tube = 0.0f;
+    double zero[3] = {};
+    float dotMoa = 2.0f;
+};
+
 // What one frame is. stereo: the back buffer holds both eyes side by side, each rendered with its exact frustum;
 // otherwise a flat frame (menus, loading), shown on a screen in the headset. valid: head = the pose it was rendered
 // with (submitted with the frame so SteamVR reprojects from it).
@@ -59,6 +80,14 @@ struct FrameStamp
     uint64_t pairId = 0;
     // Which half of the back buffer holds that eye (-1: its own half; 0: the left half, where the main view renders).
     int sourceHalf = -1;
+    // SCOPE VIEW (scopeview.cpp, 2026-12-09): each eye's camera as its view got it this frame -- world position, rows
+    // right / forward / up -- and the frustum its half renders (hl, hr, vb, vt in tangents, up-positive); camValid only
+    // for the eye(s) rendered this frame. scope: the optic as the game thread had it for this frame.
+    bool camValid[2] = {};
+    double camPos[2][3] = {};
+    float camAxes[2][9] = {};
+    float camTan[2][4] = {};
+    ScopeStamp scope;
 };
 
 // Present thread. Copies the back buffer (both eyes side by side) into a hand-off slot with its stamp. Never waits.

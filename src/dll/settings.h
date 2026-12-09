@@ -221,6 +221,34 @@ void RescanGunParts();
 bool ConsumeGunPartsRescan();
 // The weapon in the hands now (game thread): its profile's values into the settings (the last one's kept). 0 = none.
 void SetActiveWeapon(unsigned key);
+// OPTIC PROFILES (2026-12-09, user: "Within the weapon profile should be an optics profile that auto detects the optic
+// and possibly if it can be zoomed. At the very least we will have a magnification setting for it"). The optic is known
+// by its mesh piece's resource id (game.cpp SCOPE GLASS: the gun piece whose glass is its LOD 0 model; 0 = none found:
+// the default profile); the "Optic profile" settings are kept per optic (settings.cpp: "O<id>.<setting>"), the plain
+// keys being the default. SCOPE VIEW (game.cpp OPTICS -> scopeview.cpp; user: "holographic and zoomed optic rendering
+// ... zero onto 100m out from the aim calculation, with optional windage and elevation adjustment. They should both
+// share the exact same window ... the first iteration the same as the MOHW one where we use the render we already have
+// and don't call a second render"): the window is a disc on the gun -- from wb-Scope, kOpticLensCm (right / forward /
+// up in the gun's frame), radius kOpticLensRadiusCm -- drawn into each eye's half at Present; inside it a holographic
+// sight shows a red dot where that eye sees the zero point (no parallax), a magnified one shows the eye's own picture
+// around that point magnified (the same pixels: it loses clarity with the power) with a crosshair on it. The zero = the
+// shot line (wb-Muzzle along the barrel) at kOpticZeroM, moved by the windage / elevation (cm at that range;
+// + moves the shots up / right, so the reticle down / left).
+inline const char* const kOpticSightNames[3] = {"Off", "Holographic", "Magnified"};
+inline int kOpticSight = 1;
+inline float kOpticMag = 4.0f;
+inline float kOpticLensCm[3] = {0.0f, 0.0f, 4.0f};
+inline float kOpticLensRadiusCm = 1.6f;
+inline float kOpticZeroM = 100.0f;
+inline float kOpticElevCm = 0.0f;
+inline float kOpticWindCm = 0.0f;
+inline float kOpticDotMoa = 2.0f;
+// SCOPE TUBE (magnified only): the objective lens this far ahead of the window, the same size -- the picture only where
+// both line up from the eye (the scope shadow off its axis). 0 = none.
+inline float kOpticTubeCm = 12.0f;
+inline char gOpticProfileNote[96] = "no optic yet";
+// The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.
+void SetActiveOptic(unsigned long long key);
 // VR AIM (2026-11-29; game.cpp VR AIM): the shots leave the gun's wb-Muzzle along its barrel (the player's shot
 // provider delegate wrapped), not from the muzzle toward the camera's crosshair.
 inline bool kAimFromGun = true;
@@ -277,19 +305,12 @@ inline float kAdsAlignCm = 4.0f;           // an eye this close to it = aligned 
 // behavior -- no camera switch (the ADS stance / animation still plays). (v0.75: the old "ADS
 // camera" 0-3 is this toggle = its mode 3; the camera-setup swaps 1 / 2 were removed.)
 inline bool kCancelAdsCamera = true;
-// OPTIC ADS TEST (2026-12-06, test): optics only turn see-through in the game's real ADS, which the Shooter Stance's
-// lined-up sights never enter (the speed would follow). While they line up (CustomAdsActive): 1 = the 26 unidentified
-// GetStance callers (group 4) answered ADS, 2 = those and GRB.exe+2A333E7 (group 2), 3 = the ADS flags held (player
-// entity +0xB4 bit 0x200, its animation owner +0xB8 bit 0x800 clear) -- live 20:04-20:05: 1/2 played the ADS sound, nothing
-// visible; 3 nothing. 4 = the real ADS (LT held as without the Shooter Stance) with its speed taken back out: the speed
-// factor and the locomotion controller told hip, the run level forced at full stick, the ADS multipliers. 0 = off.
-inline int kOpticAdsTest = 0;
-// OPTIC GLASS TEST (2026-12-06, test): live 20:29-20:30 (OPTIC GLASS WATCH) one object of gun mesh piece 4 ([piece+0xA0])
-// clears bit 0 of +0x74 (44524C11 -> 44524C10) and +0x84 (80000001 -> 80000000) on each real ADS. 1 = held clear on
-// every gun piece with that pattern while the Shooter Stance's sights line up, 2 = always, 3 = only +0x74 always,
-// 4 = only +0x84 always, 5 = rewritten continuously from a thread (the game rewrites it every frame). 6 / 7 = OPTIC LOD
-// (game.cpp): the gun entity's +0x134 bit 12, "always the nearest LOD", held on the game thread / from a thread. 0 = off.
-inline int kOpticGlassTest = 0;
+// SCOPE GLASS (2026-12-07): the optic's see-through glass is its LOD 0 model; the picker GRB.exe+4AD1C0 takes the first
+// level whose distance (mesh resource +0x180[i]) is above the metric, and the optic's LOD 0 distance is 0 at the hip
+// (never reached) -- the game's ADS writes 0.10 there (live 09:30). This value goes there instead while it is larger
+// (always, the game's ADS 0.10 too; negative allowed -- the picker adds a margin to the threshold, user: 0.01 still
+// cleared far out); 0 = the game's. Metric ~0.1 = the eye ~80 cm behind the muzzle.
+inline float kScopeGlassDist = 0.15f;
 // SHOOTER STANCE (2026-12-05; was the "graph at the hip" test, user: "setting one gives us the ADS stance movement
 // animations but does not affect speed, so go ahead and change that setting to permanent shooter stance"). With a gun
 // in the hands the animation graph gets the ADS stance each frame (variable 0x4898B86A = 1, flags 0x4BD7CFBA /

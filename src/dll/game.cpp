@@ -7619,12 +7619,12 @@ bool GhShooterActive()
     return (stance == 1 || stance == 2) && g_ghGame[3].load(std::memory_order_relaxed) != 3;
 }
 
-// The game's own ADS (LT) at the hip's speed: CUSTOM MOVE SPEEDS without the Shooter Stance, or the OPTIC ADS TEST's mode 4
-// (the Shooter Stance's lined-up sights hold LT -- the real ADS, for the optic -- and the speed is taken back out of it).
+// The game's own ADS (LT) at the hip's speed: CUSTOM MOVE SPEEDS without the Shooter Stance. (The OPTIC ADS TEST's mode 4
+// also used it with the Shooter Stance -- retired 2026-12-09, tools/diagnostics/optic_tests.cpp.)
 bool RealAdsHipSpeed()
 {
     return settings::kMoveSpeedCustom && g_adsWant[0].load(std::memory_order_relaxed) == 1 &&
-           (!settings::kShooterStance || settings::kOpticAdsTest == 4);
+           !settings::kShooterStance;
 }
 
 // CUSTOM ADS STATE (part of settings::kShooterStance since 2026-12-06): the sights lined up (ADS from alignment, which no longer holds LT
@@ -7818,14 +7818,6 @@ int GhSiteAnswer(int site)
     const int group = kGhSites[site].group;
     if (group == 1)
         return RealAdsHipSpeed() ? 1 : -1; // (the game in ADS)
-    if (group == 3 && settings::kShooterStance && settings::kOpticAdsTest == 4 && RealAdsHipSpeed())
-        return 1; // (OPTIC ADS TEST mode 4: the locomotion speed controller at the hip too)
-    // OPTIC ADS TEST (settings::kOpticAdsTest): with the Shooter Stance's lined-up sights, the 26 unidentified callers
-    // (group 4) -- and with 2 also GRB.exe+2A32780 (group 2) -- are told ADS, for whatever turns the optic see-through;
-    // the stance machinery, the speed factor and the locomotion controller stay at the hip (the speed with them).
-    const int opt = settings::kOpticAdsTest;
-    if ((opt == 1 || opt == 2) && (group == 4 || (opt == 2 && group == 2)) && CustomAdsActive())
-        return 3;
     return -1; // (the ADS facing test, groups 2-4 told ADS at the hip, was removed 2026-12-06: no forward facing while moving)
 }
 
@@ -7904,14 +7896,14 @@ void MoveSpeedFrame()
         float m = 1.0f;
         // CUSTOM ADS STATE: the ADS multipliers are its, and the game's own ADS (LT) keeps its own speed.
         const bool gameAds = g_adsWant[0].load(std::memory_order_relaxed) == 1;
-        if (settings::kMoveSpeedCustom && g_ghGame[3].load(std::memory_order_relaxed) != 3 && !(settings::kShooterStance && gameAds && settings::kOpticAdsTest != 4))
+        if (settings::kMoveSpeedCustom && g_ghGame[3].load(std::memory_order_relaxed) != 3 && !(settings::kShooterStance && gameAds))
         {
             const float x = g_moveStickX.load(std::memory_order_relaxed), y = g_moveStickY.load(std::memory_order_relaxed);
             const float len = sqrtf(x * x + y * y);
             if (len > 0.15f)
             {
                 const float dx = x / len, dy = y / len;
-                const bool ads = settings::kShooterStance ? CustomAdsActive() || (settings::kOpticAdsTest == 4 && gameAds) : gameAds;
+                const bool ads = settings::kShooterStance ? CustomAdsActive() : gameAds;
                 const float f = ads ? settings::kAdsSpeedForward : settings::kMoveSpeedForward;
                 const float l = ads ? settings::kAdsSpeedLateral : settings::kMoveSpeedLateral;
                 const float b = ads ? settings::kAdsSpeedBackward : settings::kMoveSpeedBackward;
@@ -8437,9 +8429,7 @@ void SigRead(uintptr_t obj, uint32_t id, void* out, int kind)
     {
         const bool speed = t_speedPending;
         t_speedPending = false;
-        const bool need = (speed && RealAdsHipSpeed()) ||
-                          ((settings::kOpticAdsTest == 1 || settings::kOpticAdsTest == 2) && CustomAdsActive()) || // (OPTIC ADS TEST)
-                          (settings::kShooterStance && settings::kOpticAdsTest == 4 && RealAdsHipSpeed());
+        const bool need = speed && RealAdsHipSpeed(); // (the OPTIC ADS TEST conditions, retired 2026-12-09: tools/diagnostics/optic_tests.cpp)
         int site = -1;
         if (need)
         {
@@ -8800,349 +8790,164 @@ void ReloadTraceFrame(uintptr_t item, uintptr_t comp, uintptr_t gunEnt, uintptr_
         RtTrace(entity, "player entity");
 }
 
-// OPTIC ADS TEST mode 3 (settings::kOpticAdsTest, 2026-12-06; the ADS DETAIL test of 2026-12-02 brought back). On every
-// real ADS the player entity's flags +0xB4 gain bit 0x200 (08400030 -> 08400230, with the +0x148 pointer) and ~0.3 s
-// before the animation owner (vtable GRB.exe+4645E28) +0xB8 loses bit 0x800 (0xF6D -> 0x76D). Both held while the
-// Shooter Stance's sights line up (CustomAdsActive), released after (only when the game is not in its own ADS).
-bool CustomAdsActive();
-void OpticAdsFlagsFrame(uintptr_t entity)
+// SCOPE GLASS (settings::kScopeGlassDist, 2026-12-07). Live 09:29-09:30 (optic LOD detail): between the hip and the
+// game's ADS only the optic mesh resource's LOD 0 distance changes -- [node+0x28] +0x180[0] 0 -> 0.10 (+0x180[1] = 20,
+// [2] = 250 ...). The LOD picker GRB.exe+4AD1C0 takes the first level whose distance is above the metric (object +0x150 x
+// renderer +0x1480), so at 0 the optic never reaches LOD 0, the model with the see-through glass; at 0.10 it does when
+// the eye is ~80 cm behind the muzzle. The optic = the gun piece whose node is above LOD 0 at the hip with that 0 (found
+// per gun); its LOD 0 distance gets the setting while the setting is larger. The optic body vanishing very close is a
+// separate cut (the bit-12 test reached it at metric 0, 09:20), so the body stays at normal distances.
+std::atomic<unsigned long long> g_opticResId{0}; // OPTIC PROFILES: the optic found on the gun in the hands (0 none yet)
+void ScopeGlassFrame(uintptr_t gunEnt)
 {
-    static uintptr_t cachedEnt = 0, owner = 0, setEnt = 0, setOwner = 0;
-    if (!entity)
-        return;
-    if (entity != cachedEnt)
-    {
-        cachedEnt = entity;
-        owner = 0;
-        uintptr_t comps = 0;
-        unsigned short count = 0;
-        if (Read(entity + 0x90, &comps) && comps && Read(entity + 0x9A, &count))
-            for (unsigned i = 0; i < count && i < 128 && !owner; ++i)
-            {
-                uintptr_t c = 0, vt = 0;
-                if (Read(comps + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == Base() + 0x4645E28)
-                    owner = c;
-            }
-    }
-    const bool on = settings::kOpticAdsTest == 3 && CustomAdsActive();
-    uintptr_t ads = 0;
-    Read(entity + 0x148, &ads);
-    uint32_t f = 0;
-    if (Read(entity + 0xB4, &f))
-    {
-        if (on)
-        {
-            if (!(f & 0x200u))
-                Write(entity + 0xB4, f | 0x200u);
-            if (setEnt != entity)
-                BPVR_LOG("optic ADS test: holding player entity %p +0xB4 bit 0x200 (%08X)", reinterpret_cast<void*>(entity), f);
-            setEnt = entity;
-        }
-        else if (setEnt == entity)
-        {
-            if (!ads && (f & 0x200u))
-                Write(entity + 0xB4, f & ~0x200u);
-            setEnt = 0;
-            BPVR_LOG("optic ADS test: entity bit released");
-        }
-    }
-    uint32_t g = 0;
-    if (owner && Read(owner + 0xB8, &g))
-    {
-        if (on)
-        {
-            if (g & 0x800u)
-                Write(owner + 0xB8, g & ~0x800u);
-            if (setOwner != owner)
-                BPVR_LOG("optic ADS test: holding animation owner %p +0xB8 bit 0x800 clear (%08X)", reinterpret_cast<void*>(owner), g);
-            setOwner = owner;
-        }
-        else if (setOwner == owner)
-        {
-            if (!ads && !(g & 0x800u))
-                Write(owner + 0xB8, g | 0x800u);
-            setOwner = 0;
-            BPVR_LOG("optic ADS test: animation owner bit released");
-        }
-    }
-}
-
-// OPTIC GLASS TEST mode 5 (2026-12-07). Live 07:56-07:57 (the watch with the eye distance): the held object is the
-// OPTIC's own render node (piece 5 = 181B2D0D45E, its [+0x40] = piece 4's [+0xA0]); its bit clears ~2 frames after the
-// game's ADS request when the eye is within ~80 cm of the muzzle, flickering per frame between the eyes (per view, AER)
-// at the threshold -- the glass state, evaluated every frame. Holding it on the game thread (modes 1-4) did nothing:
-// the game rewrites it each frame. Mode 5: a thread rewrites it continuously, so the render side reads ours (or the
-// glass flickers -- either way it is read).
-// (08:12 launch: [piece+0x40] / [+0xA0] pointed elsewhere -- 0 objects. The nodes are now found by their pattern, below.)
-constexpr int kGlassSpinMax = 8;
-std::atomic<uintptr_t> g_glassSpinObj[kGlassSpinMax] = {};
-extern std::atomic<uintptr_t> g_lodEntity; // (OPTIC LOD mode 7, below)
-void GlassSpinThread()
-{
-    for (;;)
-    {
-        if (settings::kOpticGlassTest == 7)
-        {
-            // (OPTIC LOD mode 7: the gun entity's "always the nearest LOD" bit, continuously)
-            const uintptr_t e = g_lodEntity.load(std::memory_order_relaxed);
-            if (!e)
-            {
-                Sleep(50);
-                continue;
-            }
-            {
-                uint32_t f = 0;
-                if (Read(e + 0x134, &f) && !(f & 0x1000u))
-                    Write(e + 0x134, f | 0x1000u);
-            }
-            std::this_thread::yield();
-            continue;
-        }
-        if (settings::kOpticGlassTest != 5 || !g_glassSpinObj[0].load(std::memory_order_relaxed))
-        {
-            Sleep(50);
-            continue;
-        }
-        for (int j = 0; j < kGlassSpinMax; ++j)
-        {
-            const uintptr_t o = g_glassSpinObj[j].load(std::memory_order_relaxed);
-            if (!o)
-                break;
-            uint32_t a = 0, b = 0;
-            if (Read(o + 0x74, &a) && (a & 0xFFu) == 0x11u)
-                Write(o + 0x74, a & ~1u);
-            if (Read(o + 0x84, &b) && b == 0x80000001u)
-                Write(o + 0x84, 0x80000000u);
-        }
-        std::this_thread::yield();
-    }
-}
-
-// OPTIC GLASS TEST (settings::kOpticGlassTest, 2026-12-06). Live 20:29-20:30 (OPTIC GLASS WATCH): on each real ADS one
-// object of gun mesh piece 4 (resource 1579093E580; [piece+0xA0], the same object as [piece+0x40]+0xD0) clears bit 0 of
-// +0x74 (44524C11 -> 44524C10) and +0x84 (80000001 -> 80000000), set again after the release; at one hand distance it
-// flickered every frame (45.0 s). On each gun: every mesh piece's [+0x40] / [+0xA0] and those two dwords are logged;
-// the pieces whose [+0xA0] has the pattern (+0x74 low byte 0x10 / 0x11 -- its upper bytes differ per piece, live 21:41 --,
-// +0x84 8000000x) get the bit held clear (at the hip only piece 4's has it set, 21:41:51): 1 while the
-// Shooter Stance's sights line up, 2 always, 3 only +0x74 always, 4 only +0x84 always. Released (bit set back) after,
-// unless the game is in its own ADS then.
-void OpticGlassTestFrame(uintptr_t gunEnt)
-{
-    static uintptr_t cached = 0;
-    static std::vector<uintptr_t> objs;
-    static std::vector<uint8_t> cleared; // per object: 1 = we cleared +0x74's bit, 2 = +0x84's
-    static bool held = false;
-    auto release = [&]() {
-        if (!held)
-            return;
-        held = false;
-        const bool gameAds = g_adsWant[0].load(std::memory_order_relaxed) == 1; // (the game's ADS has it clear; its release sets it)
-        for (size_t j = 0; j < objs.size() && j < cleared.size(); ++j)
-        {
-            const uintptr_t o = objs[j];
-            uint32_t a = 0, b = 0;
-            if (!gameAds && (cleared[j] & 1) && Read(o + 0x74, &a) && (a & 0xFEu) == 0x10u && !(a & 1u))
-                Write(o + 0x74, a | 1u);
-            if (!gameAds && (cleared[j] & 2) && Read(o + 0x84, &b) && (b & ~1u) == 0x80000000u && !(b & 1u))
-                Write(o + 0x84, b | 1u);
-            cleared[j] = 0;
-        }
-        BPVR_LOG("optic glass test: released (%zu objects%s)", objs.size(), gameAds ? ", left to the game's ADS" : "");
+    static uintptr_t cachedGun = 0, opticMesh = 0, wroteMesh = 0, opticNode = 0;
+    static float wrote = -1.0f;
+    static unsigned long long nextFind = 0;
+    const unsigned long long now = GetTickCount64();
+    const bool gameAds = g_adsWant[0].load(std::memory_order_relaxed) == 1;
+    auto restore = [&]() {
+        float cur = 0.0f;
+        if (wroteMesh && !gameAds && Read(wroteMesh + 0x180, &cur) && cur == wrote)
+            Write(wroteMesh + 0x180, 0.0f); // (the game's hip value)
+        wroteMesh = 0;
+        wrote = -1.0f;
     };
-    static unsigned long long nextScan = 0;
-    const unsigned long long nowMs = GetTickCount64();
-    if (gunEnt != cached || (objs.empty() && gunEnt && nowMs >= nextScan))
+    if (gunEnt != cachedGun)
     {
-        for (auto& s : g_glassSpinObj) // (mode 5's thread off the old gun's nodes first)
-            s.store(0, std::memory_order_relaxed);
-        if (gunEnt != cached)
-            release();
-        cached = gunEnt;
-        objs.clear();
-        cleared.clear();
-        nextScan = nowMs + 2000;
-        // The node by its pattern (08:12: the piece fields that led to it differ per launch): in every gun mesh piece's
-        // first 0x200 bytes and in the heap objects those point to (0x200 each), a dword with low byte 0x11 (bit 0 set,
-        // the hip) and 0x80000001 16 bytes on: node = that dword - 0x74.
+        restore();
+        cachedGun = gunEnt;
+        opticMesh = 0;
+        opticNode = 0;
+        g_opticResId.store(0, std::memory_order_relaxed);
+        nextFind = 0;
+    }
+    if (!gunEnt)
+        return;
+    if (!opticMesh && !gameAds && now >= nextFind)
+    {
+        nextFind = now + 500;
         uintptr_t comps = 0;
         unsigned short count = 0;
-        int pieces = 0;
-        if (gunEnt && Read(gunEnt + 0x90, &comps) && comps && Read(gunEnt + 0x9A, &count))
-            for (unsigned i = 0; i < count && i < 128; ++i)
+        if (Read(gunEnt + 0x90, &comps) && comps && Read(gunEnt + 0x9A, &count))
+            for (unsigned i = 0; i < count && i < 128 && !opticMesh; ++i)
             {
-                uintptr_t c = 0, vt = 0;
+                uintptr_t c = 0, vt = 0, node = 0, mesh = 0;
+                uint16_t lod = 0;
+                float d[2] = {};
                 if (!Read(comps + 8 * static_cast<uintptr_t>(i), &c) || !c || !ReadVt(c, &vt) || vt != Base() + 0x45E2BD0)
                     continue;
-                const int piece = pieces++;
-                uint64_t q[0x40] = {};
-                if (!ReadBytes(c, q, sizeof(q)))
+                if (!Read(c + 0x40, &node) || !node || !Read(node + 0x74, &lod) || !Read(node + 0x28, &mesh) || !mesh || !ReadBytes(mesh + 0x180, d, sizeof(d)))
                     continue;
-                for (int k = -1; k < 0x40; ++k)
+                if ((lod & 7) != 0 && (d[0] == 0.0f || d[0] == settings::kScopeGlassDist) && d[1] > 0.0f && d[1] < 10000.0f)
                 {
-                    const uintptr_t p = k < 0 ? c : static_cast<uintptr_t>(q[k]);
-                    if (k >= 0 && (p < 0x10000 || (p & 7) || (p >> 47) || (p >= Base() && p < Base() + 0x8000000)))
-                        continue;
-                    uint32_t d[0x80] = {};
-                    if (!ReadBytes(p, d, sizeof(d)))
-                        continue;
-                    for (int w = 0; w + 4 < 0x80; ++w)
-                    {
-                        if ((d[w] & 0xFFu) != 0x11u || d[w + 4] != 0x80000001u || 4 * w < 0x74)
-                            continue;
-                        const uintptr_t node = p + 4 * static_cast<uintptr_t>(w) - 0x74;
-                        if (std::find(objs.begin(), objs.end(), node) != objs.end() || objs.size() >= kGlassSpinMax)
-                            continue;
-                        objs.push_back(node);
-                        cleared.push_back(0);
-                        BPVR_LOG("optic glass test: node %p (+0x74 %08X, +0x84 %08X) via gun piece %d (resource id %llX) %s+0x%03X", reinterpret_cast<void*>(node),
-                                 d[w], d[w + 4], piece, static_cast<unsigned long long>(MeshResourceId(c)), k < 0 ? "itself " : "", k < 0 ? 0 : k * 8);
-                        uint64_t nq[0x20] = {};
-                        if (ReadBytes(node, nq, sizeof(nq)))
-                            for (int r = 0; r < 0x20; r += 4)
-                            {
-                                char cell[4][40];
-                                for (int m = 0; m < 4; ++m)
-                                {
-                                    const uint64_t v = nq[r + m];
-                                    if (v >= Base() && v < Base() + 0x8000000)
-                                        snprintf(cell[m], sizeof(cell[m]), "GRB.exe+%llX", static_cast<unsigned long long>(v - Base()));
-                                    else
-                                        snprintf(cell[m], sizeof(cell[m]), "%016llX", static_cast<unsigned long long>(v));
-                                }
-                                BPVR_LOG("optic glass test: node %p +0x%02X: %s %s %s %s", reinterpret_cast<void*>(node), r * 8, cell[0], cell[1], cell[2], cell[3]);
-                            }
-                    }
+                    opticMesh = mesh;
+                    g_opticResId.store(MeshResourceId(c), std::memory_order_relaxed); // (OPTIC PROFILES: the optic's id)
+                    opticNode = node;
+                    BPVR_LOG("scope glass: the optic is gun piece resource id %llX (node %p, mesh %p, LOD %d at the hip, LOD distances %g / %g)",
+                             static_cast<unsigned long long>(MeshResourceId(c)), reinterpret_cast<void*>(node), reinterpret_cast<void*>(mesh), lod & 7, d[0], d[1]);
                 }
             }
-        static int emptyLogs = 0;
-        if (gunEnt && (!objs.empty() || emptyLogs++ < 5))
-            BPVR_LOG("optic glass test: %zu node%s with the bit set in %d gun pieces%s", objs.size(), objs.size() == 1 ? "" : "s", pieces,
-                     objs.empty() ? " (looking again in 2 s)" : "");
-        for (size_t j = 0; j < objs.size() && j < static_cast<size_t>(kGlassSpinMax); ++j)
-            g_glassSpinObj[j].store(objs[j], std::memory_order_relaxed);
-        static bool spinStarted = false;
-        if (!spinStarted)
-        {
-            spinStarted = true;
-            std::thread(GlassSpinThread).detach();
-        }
     }
-    const int mode = settings::kOpticGlassTest;
-    const bool on = (mode >= 2 && mode <= 5) || (mode == 1 && CustomAdsActive()); // (6 / 7: OpticLodFrame)
-    if (!on)
-    {
-        release();
+    if (!opticMesh)
         return;
-    }
-    if (!held)
-        BPVR_LOG("optic glass test: holding bit 0 clear (mode %d, %zu objects)", mode, objs.size());
-    held = true;
-    for (size_t j = 0; j < objs.size() && j < cleared.size(); ++j)
+    const float want = settings::kScopeGlassDist;
+    float cur = 0.0f;
+    if (!Read(opticMesh + 0x180, &cur))
+        return;
+    if (want != 0.0f) // (2026-12-07: below the game's too, and negative -- the picker adds a margin to the threshold, so 0.01 still cleared far out)
     {
-        const uintptr_t o = objs[j];
-        uint32_t a = 0, b = 0;
-        if (mode != 4 && Read(o + 0x74, &a) && (a & 0xFEu) == 0x10u && (a & 1u))
+        if (cur != want)
         {
-            Write(o + 0x74, a & ~1u);
-            cleared[j] |= 1;
-        }
-        if (mode != 3 && Read(o + 0x84, &b) && (b & ~1u) == 0x80000000u && (b & 1u))
-        {
-            Write(o + 0x84, b & ~1u);
-            cleared[j] |= 2;
+            Write(opticMesh + 0x180, want);
+            if (wroteMesh != opticMesh || wrote != want)
+                BPVR_LOG("scope glass: optic LOD 0 distance %g -> %g (the glass clears inside it)", cur, want);
+            wroteMesh = opticMesh;
+            wrote = want;
         }
     }
+    else if (wroteMesh)
+        restore();
 }
 
-// OPTIC LOD (settings::kOpticGlassTest 6 / 7, 2026-12-07). Static (analysis/glass_bits.txt, glass_writers.txt,
-// lod_caller.txt): the node bit was the mesh's LOD -- the render node (class ctor GRB.exe+4A5650, vtable GRB.exe+25D0540)
-// keeps the current LOD in +0x74's low 3 bits and the LOD picked in +0x84's low 29 (bit 31: in range); its vtable slot
-// +0x110 = GRB.exe+4AD1C0 picks it from a distance metric = scene renderer +0x1480 (LOD scale) x entity +0x150, or 0
-// when the ENTITY's +0x134 bit 12 is set (always the nearest LOD). Its caller GRB.exe+4AE630 walks the entity's mesh
-// components (+0x1A8, count +0x130 & 0x3FF; component +0x40 = its node, +0x58 bit 1 = skipped) with the entity as that
-// second argument. So the optic's see-through glass in ADS is its LOD 0 model (opaque glass at LOD 1), reached in ADS
-// within ~80 cm. 6 = the gun entity's +0x134 bit 12 held on the game thread, 7 = the same from a thread; checked first
-// that the gun entity's +0x1A8 array holds its mesh pieces. Logged: +0x134 / +0x150 each second, with the game's ADS.
-std::atomic<uintptr_t> g_lodEntity{0};
-void OpticLodFrame(uintptr_t gunEnt)
+// OPTICS (settings.h OPTIC PROFILES / SCOPE VIEW, 2026-12-09). Game thread, each frame after the gun is placed
+// (UpdateGunAim): the optic profile follows the optic found on the gun (SCOPE GLASS; none within 3 s of a new gun = the
+// default profile), and the window / zero for the frames stamped next (ScopeForStamp -> scopeview.cpp at Present):
+//   window centre = wb-Scope + kOpticLensCm (right / forward / up in the gun's frame), radius kOpticLensRadiusCm, in the
+//   gun's right / up plane;
+//   zero = the shot line (wb-Muzzle along the barrel, as the shots go: VR AIM) at kOpticZeroM, moved down / left by the
+//   elevation / windage (the shots then land that much up / right of the reticle).
+constexpr uint32_t kHashScope = 0x63E0810E; // wb-Scope
+std::mutex g_scopeMutex;
+vr::ScopeStamp g_scope;
+void OpticsFrame(uintptr_t gunEnt, bool inHands, const double gunPos[3], const float gunRot[4])
 {
-    static uintptr_t cached = 0, setOn = 0;
-    static bool valid = false;
-    const int mode = settings::kOpticGlassTest;
-    auto releaseBit = [&]() {
-        if (!setOn)
-            return;
-        uint32_t f = 0;
-        if (Read(setOn + 0x134, &f) && (f & 0x1000u))
-            Write(setOn + 0x134, f & ~0x1000u);
-        BPVR_LOG("optic LOD: gun entity %p +0x134 bit 12 released", reinterpret_cast<void*>(setOn));
-        setOn = 0;
-    };
-    if (gunEnt != cached)
     {
-        g_lodEntity.store(0, std::memory_order_relaxed);
-        releaseBit();
-        cached = gunEnt;
-        valid = false;
-        if (gunEnt)
-        {
-            // The mesh pieces (entity +0x90 components with the mesh vtable) against the +0x1A8 array.
-            std::vector<uintptr_t> pieces;
-            uintptr_t comps = 0;
-            unsigned short count = 0;
-            if (Read(gunEnt + 0x90, &comps) && comps && Read(gunEnt + 0x9A, &count))
-                for (unsigned i = 0; i < count && i < 128; ++i)
-                {
-                    uintptr_t c = 0, vt = 0;
-                    if (Read(comps + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == Base() + 0x45E2BD0)
-                        pieces.push_back(c);
-                }
-            uint32_t n = 0, f134 = 0;
-            float f150 = 0.0f;
-            Read(gunEnt + 0x130, &n);
-            Read(gunEnt + 0x134, &f134);
-            Read(gunEnt + 0x150, &f150);
-            n &= 0x3FF;
-            int found = 0;
-            for (uint32_t k = 0; k < n && k < 64; ++k)
-            {
-                uintptr_t c = 0;
-                if (Read(gunEnt + 0x1A8 + 8 * static_cast<uintptr_t>(k), &c) && std::find(pieces.begin(), pieces.end(), c) != pieces.end())
-                    ++found;
-            }
-            valid = n > 0 && found == static_cast<int>(n) && found == static_cast<int>(pieces.size());
-            BPVR_LOG("optic LOD: gun entity %p: +0x130 count %u, %d of them its %zu mesh pieces (%s); +0x134 %08X, +0x150 %g", reinterpret_cast<void*>(gunEnt),
-                     n, found, pieces.size(), valid ? "the LOD entity" : "NOT matching -- the test stays off", f134, f150);
-        }
-    }
-    if (!valid)
-        return;
-    {
-        static unsigned long long nextLog = 0;
+        static uintptr_t lastGun = 0;
+        static unsigned long long since = 0, applied = ~0ull;
         const unsigned long long now = GetTickCount64();
-        if (mode != 0 && now >= nextLog)
+        if (gunEnt != lastGun)
         {
-            nextLog = now + 1000;
-            uint32_t f = 0;
-            float d = 0.0f;
-            Read(gunEnt + 0x134, &f);
-            Read(gunEnt + 0x150, &d);
-            BPVR_LOG("optic LOD (1 s): gun entity +0x134 %08X (bit 12 %d), +0x150 %g, game ADS %d, eye %.1f cm behind the muzzle", f, (f >> 12) & 1, d,
-                     g_adsWant[0].load(std::memory_order_relaxed) == 1 ? 1 : 0, g_eyeBehindCm.load());
+            lastGun = gunEnt;
+            since = now;
+            applied = ~0ull;
+        }
+        const unsigned long long id = g_opticResId.load(std::memory_order_relaxed);
+        const unsigned long long want = id ? id : (gunEnt && now - since > 3000 ? 0ull : ~0ull);
+        if (want != ~0ull && want != applied)
+        {
+            applied = want;
+            settings::SetActiveOptic(want);
         }
     }
-    g_lodEntity.store(mode == 7 ? gunEnt : 0, std::memory_order_relaxed);
-    if (mode == 6 || mode == 7)
+    vr::ScopeStamp s;
+    GunAim a;
     {
-        uint32_t f = 0;
-        if (Read(gunEnt + 0x134, &f) && !(f & 0x1000u))
-            Write(gunEnt + 0x134, f | 0x1000u);
-        if (setOn != gunEnt)
-            BPVR_LOG("optic LOD: holding gun entity %p +0x134 bit 12 (always the nearest LOD; mode %d)", reinterpret_cast<void*>(gunEnt), mode);
-        setOn = gunEnt;
+        std::lock_guard<std::mutex> lock(g_aimMutex);
+        a = g_gunAim;
     }
-    else
-        releaseBit();
+    Xf scope;
+    if (gunEnt && inHands && settings::kOpticSight > 0 && a.valid && GetTickCount64() - a.tick < 250 &&
+        GunBoneInGunFrame(gunEnt, kHashScope, &scope, nullptr))
+    {
+        float sw[3], right[3];
+        QuatRotate(gunRot, scope.p, sw);
+        // The gun's right = forward x up (x right, y forward, z up).
+        right[0] = a.dir[1] * a.up[2] - a.dir[2] * a.up[1];
+        right[1] = a.dir[2] * a.up[0] - a.dir[0] * a.up[2];
+        right[2] = a.dir[0] * a.up[1] - a.dir[1] * a.up[0];
+        const float* off = settings::kOpticLensCm;
+        for (int k = 0; k < 3; ++k)
+        {
+            s.lens[k] = gunPos[k] + sw[k] + (right[k] * off[0] + a.dir[k] * off[1] + a.up[k] * off[2]) * 0.01;
+            s.lensRight[k] = right[k];
+            s.lensUp[k] = a.up[k];
+            s.lensFwd[k] = a.dir[k];
+            s.zero[k] = static_cast<double>(a.origin[k]) + static_cast<double>(a.dir[k]) * settings::kOpticZeroM -
+                        (static_cast<double>(a.up[k]) * settings::kOpticElevCm + static_cast<double>(right[k]) * settings::kOpticWindCm) * 0.01;
+        }
+        s.type = settings::kOpticSight;
+        s.mag = settings::kOpticSight == 2 ? std::max(1.0f, settings::kOpticMag) : 1.0f;
+        s.lensRadius = settings::kOpticLensRadiusCm * 0.01f;
+        s.dotMoa = settings::kOpticDotMoa;
+        s.tube = settings::kOpticSight == 2 ? settings::kOpticTubeCm * 0.01f : 0.0f;
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            BPVR_LOG("optics: window at wb-Scope (%.1f %.1f %.1f cm in the gun's frame) + (%.1f %.1f %.1f) cm, radius %.2f cm; zero %.0f m on the shot line",
+                     scope.p[0] * 100.0f, scope.p[1] * 100.0f, scope.p[2] * 100.0f, off[0], off[1], off[2], settings::kOpticLensRadiusCm, settings::kOpticZeroM);
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_scopeMutex);
+    g_scope = s;
+}
+
+void ScopeForStampImpl(vr::ScopeStamp* out)
+{
+    if (!out)
+        return;
+    std::lock_guard<std::mutex> lock(g_scopeMutex);
+    *out = g_scope;
 }
 
 void FireGateFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
@@ -12914,11 +12719,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             UpdateGunAim(gun.ent, gunWorldPos, gunWorldRot);
     }
     AdsAlignFrame(haveGun && haveGunFrame && GunInHand(s, gunNowBone));
+    OpticsFrame(haveGun ? gun.ent : 0, haveGun && haveGunFrame && GunInHand(s, gunNowBone), gunWorldPos, gunWorldRot); // OPTICS: profile + window / zero
     BodySlotsFrame(s, player, frame.rot); // BODY SLOTS: grips in the slot boxes, their actions, the view
     FireGateFrame(haveGun ? gun.item : 0, entity, haveGun ? gun.comp : 0);
-    OpticAdsFlagsFrame(entity); // OPTIC ADS TEST mode 3
-    OpticGlassTestFrame(haveGun ? gun.ent : 0); // OPTIC GLASS TEST
-    OpticLodFrame(haveGun ? gun.ent : 0); // OPTIC LOD (the glass test's 6 / 7)
+    ScopeGlassFrame(haveGun ? gun.ent : 0); // SCOPE GLASS
     ReloadTraceFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // RELOAD TRACE
     ReloadActionFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // RELOAD ACTION WATCH
     ToggleWatchFrame(entity, haveGun ? gun.ent : 0, haveGun ? gun.item : 0, haveGun ? gun.comp : 0, g_graphHook.object.load(), g_compHook.object.load()); // TOGGLE WATCH (magazine piece, ADS high-res)
@@ -13628,6 +13432,8 @@ void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot
     }
     g_handTick = GetTickCount64();
 }
+
+void ScopeForStamp(vr::ScopeStamp* out) { ScopeForStampImpl(out); } // (OPTICS)
 
 void SetEyeWorld(const double eyes[2][3])
 {

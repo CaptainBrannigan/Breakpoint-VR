@@ -3528,3 +3528,17 @@ logging the nearest GRB.exe pointer before each one, which is the owner's vtable
   (SetHandHeadOffsets); PlayerHeadPoint -> RebaseHandTargets(out, player) rebuilds s.target from that frame's head
   point + player + frame rotation. Removes the one-frame movement error (speed x frame) and a frame of head bob between
   the eyes and the hands. Log "hand rebase: ... moved up to X cm".
+
+### 2026-12-09 — World markers (in progress)
+
+- Live (marker dumps, bpvr_hud_draws.txt 10:35:41/48/50): a tag (ADS + A) adds ~35 indexed draws into the HUD's UI
+  target (3168x3564 fmt 24; same Phoenix shaders vs ...D76438 / ps ...FC5AB8 as the HUD) plus three 440x106 fmt 28
+  label textures. They get the HUD per-eye shift (fixed 0.5 m convergence) and "follow the camera" (user): their screen
+  position comes from the game camera, not the eye views.
+- `HUDMarkersList` strings: registration only (GRB.exe+2567D10, +30049B0); NotifyMarkerDiscovered GRB.exe+2B520D0 is
+  map-discovery logic, not the projection.
+- Gameplay camera snapshot GRB.exe+5B5D8A0..+5B5D8DF (pos / right / forward / up), written by GRB.exe+25F28B0 and
+  GRB.exe+4E6xx (?); getter GRB.exe+256CEC0 (&pos), GRB.exe+256CEB0 (right row). Getter callers (projection candidates):
+  GRB.exe+21166D0, +2618F70, +276B610, +2AC29E0, +2B92180, +33F9E90, +33FB5B0, +344AF80; right-row: +354E770.
+  Next: decompile those, find the world -> screen projection the marker draws use, then feed it each eye's camera
+  (or reproject the marker draws) and keep them out of the HUD shift.

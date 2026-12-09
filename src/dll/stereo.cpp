@@ -1063,6 +1063,13 @@ void UpdateEyesLocked()
         WriteViewPose(target, pos, right, forward, up);
         if (target == g_main)
             memcpy(lastWrittenLeft, pos, sizeof(lastWrittenLeft)); // what the main view holds (staleness check)
+        // SCOPE VIEW (scopeview.cpp): this eye's camera and frustum, with the frame's stamp.
+        stamp.camValid[e] = true;
+        memcpy(stamp.camPos[e], pos, sizeof(pos));
+        const float axes[9] = {right.x, right.y, right.z, forward.x, forward.y, forward.z, up.x, up.y, up.z};
+        memcpy(stamp.camAxes[e], axes, sizeof(axes));
+        const float tan4[4] = {hl, hr, vb, vt};
+        memcpy(stamp.camTan[e], tan4, sizeof(tan4));
     }
     // ADS FROM ALIGNMENT (game.cpp): both eyes in the world this frame, the same way as the views get them (with AER
     // too, where only one is rendered).
@@ -1174,6 +1181,7 @@ void UpdateEyesLocked()
     // Per axis: a centred axis is cropped by the worker, an exact one is submitted whole.
     stamp.tanHalfH = settings::ProjectionMode() >= 2 ? 0.0f : halfH;
     stamp.tanHalfV = settings::ProjectionMode() >= 1 ? 0.0f : halfV;
+    game::ScopeForStamp(&stamp.scope); // SCOPE VIEW: the optic for this frame
     PushStamp(stamp);
 
     static unsigned long long nextLog = 0;

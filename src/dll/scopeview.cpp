@@ -1,0 +1,374 @@
+#include "scopeview.h"
+
+#include "log.h"
+#include "settings.h"
+
+#include <d3d11.h>
+
+#include "shaders/scope_view_ps.h" // g_scopeViewPs (fxc /Fh, see shaders/build_scope_view.cmd; after the Windows types)
+#include "shaders/scope_view_vs.h" // g_scopeViewVs
+
+#include <cmath>
+#include <cstring>
+
+namespace bpvr::scopeview {
+namespace {
+
+// Device objects, made once per device; the back buffer's copy / views, per back buffer.
+struct Resources
+{
+    ID3D11Device* device = nullptr;
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11Buffer* constants = nullptr;
+    ID3D11SamplerState* sampler = nullptr;
+    ID3D11BlendState* blend = nullptr; // alpha blending: the red dot's soft edge (the picture writes alpha 1)
+    bool failed = false;
+    ID3D11Texture2D* copy = nullptr; // the back buffer as it was (the magnified picture's source)
+    ID3D11ShaderResourceView* copyView = nullptr;
+    UINT copyW = 0, copyH = 0;
+    DXGI_FORMAT copyFormat = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D* rtvFor[3] = {};
+    ID3D11RenderTargetView* rtv[3] = {};
+};
+Resources g_res;
+
+template <typename T>
+void SafeRelease(T*& p)
+{
+    if (p)
+        p->Release();
+    p = nullptr;
+}
+
+bool EnsureDevice(ID3D11Device* device)
+{
+    if (g_res.device == device)
+        return !g_res.failed;
+    SafeRelease(g_res.vs);
+    SafeRelease(g_res.ps);
+    SafeRelease(g_res.constants);
+    SafeRelease(g_res.sampler);
+    SafeRelease(g_res.blend);
+    SafeRelease(g_res.copyView);
+    SafeRelease(g_res.copy);
+    for (int i = 0; i < 3; ++i)
+    {
+        SafeRelease(g_res.rtv[i]);
+        g_res.rtvFor[i] = nullptr;
+    }
+    g_res.device = device;
+    D3D11_BUFFER_DESC cb{};
+    cb.ByteWidth = 112; // Map, Centre, Inverse, Reticle, Params, Centre2, Inverse2 (shaders/scope_view.hlsl)
+    cb.Usage = D3D11_USAGE_DEFAULT;
+    cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SAMPLER_DESC sd{};
+    sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sd.MaxLOD = D3D11_FLOAT32_MAX;
+    D3D11_BLEND_DESC bd{};
+    bd.RenderTarget[0].BlendEnable = TRUE;
+    bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE; // (the back buffer's alpha left as it was)
+    bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    const bool ok = SUCCEEDED(device->CreateVertexShader(g_scopeViewVs, sizeof(g_scopeViewVs), nullptr, &g_res.vs)) &&
+                    SUCCEEDED(device->CreatePixelShader(g_scopeViewPs, sizeof(g_scopeViewPs), nullptr, &g_res.ps)) &&
+                    SUCCEEDED(device->CreateBuffer(&cb, nullptr, &g_res.constants)) && SUCCEEDED(device->CreateSamplerState(&sd, &g_res.sampler)) &&
+                    SUCCEEDED(device->CreateBlendState(&bd, &g_res.blend));
+    g_res.failed = !ok;
+    BPVR_LOG("scope view: shaders and states %s", ok ? "made" : "FAILED -- no optic window");
+    return ok;
+}
+
+bool EnsureCopy(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& bb)
+{
+    if (g_res.copy && g_res.copyW == bb.Width && g_res.copyH == bb.Height && g_res.copyFormat == bb.Format)
+        return g_res.copyView != nullptr;
+    SafeRelease(g_res.copyView);
+    SafeRelease(g_res.copy);
+    D3D11_TEXTURE2D_DESC d = bb;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.SampleDesc.Count = 1;
+    d.SampleDesc.Quality = 0;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    d.CPUAccessFlags = 0;
+    d.MiscFlags = 0;
+    g_res.copyW = bb.Width;
+    g_res.copyH = bb.Height;
+    g_res.copyFormat = bb.Format;
+    const bool ok = SUCCEEDED(device->CreateTexture2D(&d, nullptr, &g_res.copy)) &&
+                    SUCCEEDED(device->CreateShaderResourceView(g_res.copy, nullptr, &g_res.copyView));
+    BPVR_LOG("scope view: back buffer copy %ux%u format %d %s", bb.Width, bb.Height, bb.Format, ok ? "made" : "FAILED");
+    return ok;
+}
+
+ID3D11RenderTargetView* BackBufferRtv(ID3D11Device* device, ID3D11Texture2D* bb)
+{
+    for (int i = 0; i < 3; ++i)
+        if (g_res.rtvFor[i] == bb && g_res.rtv[i])
+            return g_res.rtv[i];
+    static int next = 0;
+    const int i = next;
+    next = (next + 1) % 3;
+    SafeRelease(g_res.rtv[i]);
+    g_res.rtvFor[i] = bb;
+    if (FAILED(device->CreateRenderTargetView(bb, nullptr, &g_res.rtv[i])))
+    {
+        g_res.rtvFor[i] = nullptr;
+        return nullptr;
+    }
+    return g_res.rtv[i];
+}
+
+// The immediate context's state the draws touch, taken and given back (as the MOHW mod's lens picture).
+struct SavedPipeline
+{
+    D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11InputLayout* layout = nullptr;
+    ID3D11VertexShader* vs = nullptr;
+    ID3D11GeometryShader* gs = nullptr;
+    ID3D11HullShader* hs = nullptr;
+    ID3D11DomainShader* ds = nullptr;
+    ID3D11PixelShader* ps = nullptr;
+    ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11SamplerState* sampler = nullptr;
+    ID3D11Buffer* cb = nullptr;
+    ID3D11RasterizerState* rs = nullptr;
+    D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+    UINT viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+    ID3D11RenderTargetView* rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    ID3D11BlendState* blend = nullptr;
+    float blendFactor[4] = {};
+    UINT sampleMask = 0;
+    ID3D11DepthStencilState* depth = nullptr;
+    UINT stencilRef = 0;
+
+    void Take(ID3D11DeviceContext* c)
+    {
+        c->IAGetPrimitiveTopology(&topology);
+        c->IAGetInputLayout(&layout);
+        c->VSGetShader(&vs, nullptr, nullptr);
+        c->GSGetShader(&gs, nullptr, nullptr);
+        c->HSGetShader(&hs, nullptr, nullptr);
+        c->DSGetShader(&ds, nullptr, nullptr);
+        c->PSGetShader(&ps, nullptr, nullptr);
+        c->PSGetShaderResources(0, 1, &srv);
+        c->PSGetSamplers(0, 1, &sampler);
+        c->PSGetConstantBuffers(0, 1, &cb);
+        c->RSGetState(&rs);
+        c->RSGetViewports(&viewportCount, viewports);
+        c->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
+        c->OMGetBlendState(&blend, blendFactor, &sampleMask);
+        c->OMGetDepthStencilState(&depth, &stencilRef);
+    }
+
+    void GiveBack(ID3D11DeviceContext* c)
+    {
+        c->IASetPrimitiveTopology(topology);
+        c->IASetInputLayout(layout);
+        c->VSSetShader(vs, nullptr, 0);
+        c->GSSetShader(gs, nullptr, 0);
+        c->HSSetShader(hs, nullptr, 0);
+        c->DSSetShader(ds, nullptr, 0);
+        c->PSSetShader(ps, nullptr, 0);
+        c->PSSetShaderResources(0, 1, &srv);
+        c->PSSetSamplers(0, 1, &sampler);
+        c->PSSetConstantBuffers(0, 1, &cb);
+        c->RSSetState(rs);
+        c->RSSetViewports(viewportCount, viewports);
+        c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
+        c->OMSetBlendState(blend, blendFactor, sampleMask);
+        c->OMSetDepthStencilState(depth, stencilRef);
+        IUnknown* refs[] = {layout, vs, gs, hs, ds, ps, srv, sampler, cb, rs, dsv, blend, depth};
+        for (IUnknown* r : refs)
+            if (r)
+                r->Release();
+        for (ID3D11RenderTargetView* r : rtvs)
+            if (r)
+                r->Release();
+    }
+};
+
+// A world point into eye e's half (0..1 uv, v down) by that eye's camera and frustum from the stamp. False behind it.
+bool Project(const vr::FrameStamp& st, int e, const double p[3], float uv[2])
+{
+    const double* c = st.camPos[e];
+    const float* ax = st.camAxes[e]; // right, forward, up
+    const float* t = st.camTan[e];   // hl, hr, vb, vt
+    const double d[3] = {p[0] - c[0], p[1] - c[1], p[2] - c[2]};
+    const double x = d[0] * ax[0] + d[1] * ax[1] + d[2] * ax[2];
+    const double z = d[0] * ax[3] + d[1] * ax[4] + d[2] * ax[5];
+    const double y = d[0] * ax[6] + d[1] * ax[7] + d[2] * ax[8];
+    if (z < 0.005 || t[1] - t[0] < 1e-4f || t[3] - t[2] < 1e-4f)
+        return false;
+    const float tx = static_cast<float>(x / z), ty = static_cast<float>(y / z);
+    uv[0] = (tx - t[0]) / (t[1] - t[0]);
+    uv[1] = (t[3] - ty) / (t[3] - t[2]);
+    return true;
+}
+
+// One eye's constants (shaders/scope_view.hlsl): false when the window isn't in front of that eye.
+bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, float halfPxH, float out[28], bool* magnified)
+{
+    const vr::ScopeStamp& s = st.scope;
+    double right[3], up[3];
+    for (int k = 0; k < 3; ++k)
+    {
+        right[k] = s.lens[k] + s.lensRight[k] * s.lensRadius;
+        up[k] = s.lens[k] + s.lensUp[k] * s.lensRadius;
+    }
+    float c[2], r[2], u[2], z[2];
+    if (!Project(st, e, s.lens, c) || !Project(st, e, right, r) || !Project(st, e, up, u) || !Project(st, e, s.zero, z))
+        return false;
+    const float ax = r[0] - c[0], ay = r[1] - c[1], bx = u[0] - c[0], by = u[1] - c[1];
+    const float det = ax * by - bx * ay;
+    if (std::fabs(det) < 1e-9f)
+        return false; // seen edge-on
+    const float mag = s.type == 2 ? std::fmax(1.0f, s.mag) : 1.0f;
+    const float k = 1.0f - 1.0f / mag;
+    // Map: the half's uv -> the back buffer copy's uv, magnified about the zero point.
+    out[0] = 0.5f / mag;
+    out[1] = 1.0f / mag;
+    out[2] = 0.5f * static_cast<float>(half) + 0.5f * z[0] * k;
+    out[3] = z[1] * k;
+    // Centre, Inverse.
+    out[4] = c[0];
+    out[5] = c[1];
+    out[6] = out[7] = 0.0f;
+    out[8] = by / det;
+    out[9] = -bx / det;
+    out[10] = -ay / det;
+    out[11] = ax / det;
+    // Reticle: the zero point, the dot's radius (its angular size across the half's horizontal tangents).
+    const float* t = st.camTan[e];
+    const float dotRadius = std::tan(s.dotMoa / 60.0f * 0.5f * 0.01745329f) / (t[1] - t[0]);
+    out[12] = z[0];
+    out[13] = z[1];
+    out[14] = dotRadius;
+    out[15] = s.type == 2 ? 2.0f : 1.0f;
+    // Params: uv y per uv x for a round mark; y = the objective below is on.
+    out[16] = halfPxH > 0.0f ? halfPxW / halfPxH : 1.0f;
+    out[17] = out[18] = out[19] = 0.0f;
+    for (int i = 20; i < 28; ++i)
+        out[i] = 0.0f;
+    // SCOPE TUBE (magnified): the objective lens, tube ahead along the barrel, the same size -- its disc as this eye sees
+    // it (Centre2, Inverse2); skipped when it can't be projected (the eyepiece's window still shows).
+    if (s.type == 2 && s.tube > 0.001f)
+    {
+        double oc[3], orr[3], ou[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            oc[k] = s.lens[k] + s.lensFwd[k] * s.tube;
+            orr[k] = oc[k] + s.lensRight[k] * s.lensRadius;
+            ou[k] = oc[k] + s.lensUp[k] * s.lensRadius;
+        }
+        float c2[2], r2[2], u2[2];
+        if (Project(st, e, oc, c2) && Project(st, e, orr, r2) && Project(st, e, ou, u2))
+        {
+            const float ax2 = r2[0] - c2[0], ay2 = r2[1] - c2[1], bx2 = u2[0] - c2[0], by2 = u2[1] - c2[1];
+            const float det2 = ax2 * by2 - bx2 * ay2;
+            if (std::fabs(det2) > 1e-9f)
+            {
+                out[17] = 1.0f;
+                out[20] = c2[0];
+                out[21] = c2[1];
+                out[24] = by2 / det2;
+                out[25] = -bx2 / det2;
+                out[26] = -ay2 / det2;
+                out[27] = ax2 / det2;
+            }
+        }
+    }
+    *magnified = s.type == 2;
+    return true;
+}
+
+} // namespace
+
+void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const vr::FrameStamp& stamp)
+{
+    if (!device || !context || !backBuffer || !stamp.valid || !stamp.stereo || stamp.scope.type <= 0)
+        return;
+    // Which eye is in which half: alternating eye = this frame's eye in sourceHalf (the main view's); else both.
+    int eyes[2], halves[2], n = 0;
+    if (stamp.eye >= 0)
+    {
+        eyes[n] = stamp.eye;
+        halves[n++] = stamp.sourceHalf >= 0 ? stamp.sourceHalf : stamp.eye;
+    }
+    else
+        for (int e = 0; e < 2; ++e)
+        {
+            eyes[n] = e;
+            halves[n++] = e;
+        }
+    D3D11_TEXTURE2D_DESC bb{};
+    backBuffer->GetDesc(&bb);
+    const float halfW = bb.Width * 0.5f, halfH = static_cast<float>(bb.Height);
+    float constants[2][28];
+    bool any = false, anyMagnified = false, draw[2] = {};
+    for (int i = 0; i < n; ++i)
+    {
+        bool magnified = false;
+        if (stamp.camValid[eyes[i]] && EyeConstants(stamp, eyes[i], halves[i], halfW, halfH, constants[i], &magnified))
+        {
+            draw[i] = true;
+            any = true;
+            anyMagnified |= magnified;
+        }
+    }
+    if (!any || !EnsureDevice(device))
+        return;
+    if (anyMagnified && !EnsureCopy(device, bb))
+        return;
+    ID3D11RenderTargetView* rtv = BackBufferRtv(device, backBuffer);
+    if (!rtv)
+        return;
+    if (anyMagnified)
+        context->CopyResource(g_res.copy, backBuffer); // (the picture's source: the frame as the game drew it)
+    SavedPipeline saved;
+    saved.Take(context);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->IASetInputLayout(nullptr);
+    context->VSSetShader(g_res.vs, nullptr, 0);
+    context->GSSetShader(nullptr, nullptr, 0);
+    context->HSSetShader(nullptr, nullptr, 0);
+    context->DSSetShader(nullptr, nullptr, 0);
+    context->PSSetShader(g_res.ps, nullptr, 0);
+    context->PSSetSamplers(0, 1, &g_res.sampler);
+    context->PSSetConstantBuffers(0, 1, &g_res.constants);
+    ID3D11ShaderResourceView* source = anyMagnified ? g_res.copyView : nullptr;
+    context->PSSetShaderResources(0, 1, &source);
+    context->RSSetState(nullptr);
+    context->OMSetBlendState(g_res.blend, nullptr, 0xFFFFFFFFu);
+    context->OMSetDepthStencilState(nullptr, 0);
+    context->OMSetRenderTargets(1, &rtv, nullptr);
+    for (int i = 0; i < n; ++i)
+    {
+        if (!draw[i])
+            continue;
+        const D3D11_VIEWPORT viewport{halfW * halves[i], 0.0f, halfW, halfH, 0.0f, 1.0f};
+        context->UpdateSubresource(g_res.constants, 0, nullptr, constants[i], 0, 0);
+        context->RSSetViewports(1, &viewport);
+        context->Draw(3, 0);
+    }
+    ID3D11ShaderResourceView* none = nullptr;
+    context->PSSetShaderResources(0, 1, &none);
+    saved.GiveBack(context);
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        BPVR_LOG("scope view: first draw (%s, %d eye half / halves, back buffer %ux%u)", stamp.scope.type == 2 ? "magnified" : "holographic", n, bb.Width,
+                 bb.Height);
+    }
+}
+
+} // namespace bpvr::scopeview
