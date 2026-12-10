@@ -44,7 +44,7 @@ sharpening or any graphics setting.** Raise it before anything else (left column
   Blur, and window mode 1 (see below); resolution, VSync, frame limits, FOV, HDR and the monitor are left alone. The
   first press keeps the old file as `GRB.ini.bpvr_backup`. The game seems to save its own settings over GRB.ini on
   exit, so the next launch writes the baseline once more before the game reads the file.
-- **Window mode 1 (a windowed swap chain) is needed for render scale.** The mod renders larger than the window by
+- **Window Borderless(a windowed swap chain) is needed for render scale.** The mod renders larger than the window by
   enlarging a windowed swap chain; in exclusive fullscreen the buffer stays at the real size and render scale does
   nothing. The log's first `Present:` line says `windowed` or `fullscreen`.
 - **HDR off (untested):** the mod hands the back buffer to SteamVR in the format the game uses (8-bit RGBA without HDR);
