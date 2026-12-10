@@ -12,6 +12,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -28,6 +29,8 @@ std::mutex g_w2tMutex;
 Quat g_w2tPlace{};
 Vec3 g_w2tHmd{};
 double g_w2tOrigin[3] = {};
+double g_w2tPlayer[3] = {}; // (the player's place read with it: WorldToTrackingRel)
+bool g_w2tHavePlayer = false;
 unsigned long long g_w2tTick = 0;
 std::atomic<bool> g_buildOk{false}; // VR only starts on the build the offsets come from
 std::atomic<unsigned long long> g_lastCallbackMs{0};
@@ -244,12 +247,38 @@ void FlatViewRect(bool flat)
     }
 }
 
-
 // Under g_stateMutex.
+// CAMERA STEER (settings::kCameraFollowsHead; 2026-12-10). The view turns with our own yaw W (the controller's turn
+// stick at kTurnSpeedDeg, plus any jump of the game camera over 45 deg in a frame: respawn, scene cut); the game camera
+// is steered by the virtual right stick (hooks.cpp asks CameraSteer) toward the head's yaw / pitch:
+//   stick = sign * (dead zone 0.25 + 0.75 * min(1, |error| / 25 deg)), engaged past 1.5 deg, released under 0.5 deg.
+// The stick's direction per axis is checked live: over 0.4 s windows of steady steering, a camera that moved the wrong
+// way flips that axis; one that didn't move in 3 windows in a row means the game holds the camera -- the view then
+// follows the game camera as before (W = its yaw) for 3 s, and steering is tried again.
+struct CamSteer
+{
+    bool active = false;
+    float W = 0.0f;
+    float prevCamYaw = 0.0f;
+    bool havePrev = false;
+    float flip[2] = {1.0f, 1.0f};     // yaw, pitch: the stick's direction (found live)
+    bool engaged[2] = {};
+    float winStartErr[2] = {}, winCam[2] = {}, winStartCam[2] = {};
+    float winTime[2] = {};
+    int still[2] = {};
+    unsigned long long holdUntil = 0; // the game holds the camera until then
+    float out[2] = {};
+};
+CamSteer g_steer;
+std::atomic<float> g_steerX{0.0f}, g_steerY{0.0f};
+std::atomic<unsigned long long> g_steerTick{0};
+
 void TeardownLocked(const char* why)
 {
     if (!g_setup)
         return;
+    g_steer = CamSteer{}; // (CAMERA STEER: the right stick back to the player)
+    g_steerTick.store(0);
     if (g_jitterForced)
     {
         Write<unsigned char>(g_main + 0x97, g_savedMainJitter); // flat again: the main view's TAA jitter is the game's
@@ -558,6 +587,67 @@ void UpdateEyesLocked()
                  settings::kStandingHeightCm > 0.0f ? "the height counts from the standing eye height" : "the height counts from here");
         ResetHeadNeutral(); // the head's animation neutral too (HEAD ROTATION FROM ANIMATION)
     }
+    // AUTO STANDING HEIGHT + RECENTRE CREEP (settings.h, 2026-12-10). dt from this frame to the last.
+    {
+        static LARGE_INTEGER lastQpc{}, qpcFreq{};
+        LARGE_INTEGER nowQpc;
+        QueryPerformanceCounter(&nowQpc);
+        if (!qpcFreq.QuadPart)
+            QueryPerformanceFrequency(&qpcFreq);
+        const float dt = lastQpc.QuadPart ? static_cast<float>(std::fmin(0.1, static_cast<double>(nowQpc.QuadPart - lastQpc.QuadPart) / qpcFreq.QuadPart)) : 0.0f;
+        lastQpc = nowQpc;
+        const Vec3 hf = ForwardOf(hmd.rotation);
+        // Standing height: the top end of the headset's height while looking within 15 deg of level.
+        static float est = 0.0f;
+        static unsigned long long lastSave = 0;
+        static float lastLogged = 0.0f;
+        if (settings::kAutoStandingHeight && dt > 0.0f && std::fabs(hf.z) < 0.26f && hmd.position.z > 0.3f)
+        {
+            const float z = hmd.position.z;
+            if (est <= 0.0f)
+                est = z;
+            else if (z > est)
+                est += (z - est) * (1.0f - std::exp(-dt / 2.0f));
+            else if (est - z < 0.15f)
+                est += (z - est) * (1.0f - std::exp(-dt / 60.0f));
+            const float cm = std::round(est * 200.0f) * 0.5f;
+            if (std::fabs(cm - settings::kStandingHeightCm) >= 1.0f)
+            {
+                settings::kStandingHeightCm = cm;
+                if (std::fabs(cm - lastLogged) >= 2.0f)
+                {
+                    lastLogged = cm;
+                    BPVR_LOG("auto standing height: %.1f cm", cm);
+                }
+                if (GetTickCount64() - lastSave > 30000)
+                {
+                    lastSave = GetTickCount64();
+                    settings::SaveNow();
+                }
+            }
+        }
+        // Recentre creep: the head point's horizontal offset from the recentre spot (as the lean measures it); inside the
+        // dead zone, the spot follows it over kRecentreCreepS seconds.
+        if (settings::kRecentreCreepS > 0.0f && dt > 0.0f && g_haveRef)
+        {
+            const float ef = settings::kEyeForwardCm * 0.01f, eu = settings::kEyeUpCm * 0.01f;
+            const Vec3 eyeNow = ForwardOf(hmd.rotation) * ef + UpOf(hmd.rotation) * eu;
+            const Quat undoRef = FromAxisAngle(V3(0, 0, 1), -g_refYaw);
+            Vec3 d = Rotate(undoRef, hmd.position - eyeNow - g_refPos);
+            d.y += ef;
+            // (capped at 15 cm: a real lean or peek goes past it and is kept)
+            const float sideZone = std::fmin(0.15f, settings::kLeanSideStartCm * 0.01f), fwdZone = std::fmin(0.15f, settings::kLeanFwdStartCm * 0.01f);
+            const bool inside = settings::LeanOn() ? (std::fabs(d.x) < sideZone && std::fabs(d.y) < fwdZone)
+                                                   : (d.x * d.x + d.y * d.y < 0.08f * 0.08f);
+            if (inside)
+            {
+                const float a = 1.0f - std::exp(-dt / settings::kRecentreCreepS);
+                const Vec3 move = Rotate(FromAxisAngle(V3(0, 0, 1), g_refYaw), V3(d.x * a, d.y * a, 0.0f));
+                g_refPos.x += move.x;
+                g_refPos.y += move.y;
+            }
+        }
+    }
     Vec3 refPos = g_refPos;
     if (settings::kStandingHeightCm > 0.0f)
         refPos.z = settings::kStandingHeightCm * 0.01f;
@@ -571,7 +661,9 @@ void UpdateEyesLocked()
     // what everything here turns with -- the eyes, the head lock's target, the controllers' placement, the positional
     // head offset -- so the hands don't swing against the view. tau 0 = off. A jump over 45 deg (respawn, cutscene)
     // snaps.
-    float gameYaw = YawOf(cam.forward);
+    const float camYawRaw = YawOf(cam.forward);
+    game::SetRawCameraYaw(camYawRaw); // (MOVEMENT FOLLOWS THE HEAD: the game moves relative to this)
+    float gameYaw = camYawRaw;
     {
         static bool have = false;
         static float smooth = 0.0f;
@@ -601,6 +693,46 @@ void UpdateEyesLocked()
         have = true;
         gameYaw = smooth;
     }
+    // CAMERA STEER: the view's yaw is ours (W) while the game camera follows the head.
+    float steerDt = 0.0f;
+    {
+        static LARGE_INTEGER lastQpc{}, qpcFreq{};
+        LARGE_INTEGER nowQpc;
+        QueryPerformanceCounter(&nowQpc);
+        if (!qpcFreq.QuadPart)
+            QueryPerformanceFrequency(&qpcFreq);
+        steerDt = lastQpc.QuadPart ? static_cast<float>(std::fmin(0.1, static_cast<double>(nowQpc.QuadPart - lastQpc.QuadPart) / qpcFreq.QuadPart)) : 0.0f;
+        lastQpc = nowQpc;
+    }
+    const bool steerHeld = GetTickCount64() < g_steer.holdUntil;
+    const bool steering = settings::kCameraFollowsHead && !steerHeld;
+    if (!steering)
+    {
+        g_steer.active = false; // the view follows the game camera (as before)
+        g_steer.W = gameYaw;
+    }
+    else
+    {
+        if (!g_steer.active)
+        {
+            g_steer.active = true;
+            g_steer.W = gameYaw;
+        }
+        // The game moved its camera by itself (respawn, a scene cut): the view goes with it.
+        if (g_steer.havePrev)
+        {
+            const float jump = std::remainder(camYawRaw - g_steer.prevCamYaw, 6.2831853f);
+            if (std::fabs(jump) > 0.785f)
+                g_steer.W = std::remainder(g_steer.W + jump, 6.2831853f);
+        }
+        // The player's turn stick turns the view (right = clockwise = yaw down).
+        vrinput::PadState tp;
+        if (vrinput::GetPad(&tp) && std::fabs(tp.turnX) > 0.15f)
+            g_steer.W = std::remainder(g_steer.W - tp.turnX * settings::kTurnSpeedDeg * 0.0174533f * steerDt, 6.2831853f);
+        gameYaw = g_steer.W;
+    }
+    g_steer.prevCamYaw = camYawRaw;
+    g_steer.havePrev = true;
     const Quat game = FromAxisAngle(zAxis, gameYaw);
     SetCameraYaw(gameYaw); // ROOT FACES THE CAMERA (test, game.cpp)
     Quat headRot = NormalizeQ(Mul(game, Mul(undo, hmd.rotation)));
@@ -608,6 +740,108 @@ void UpdateEyesLocked()
     {
         const float q[4] = {headRot.x, headRot.y, headRot.z, headRot.w};
         SetHeadLookTarget(q);
+    }
+    // CAMERA STEER: the right stick that turns the game camera toward the head (yaw, pitch), and the live checks.
+    if (steering)
+    {
+        const Vec3 hf = Rotate(headRot, V3(0, 1, 0));
+        const float camPitch = std::asin(std::fmax(-1.0f, std::fmin(1.0f, cam.forward.z)));
+        const float wantPitch = std::fmax(-1.05f, std::fmin(1.05f, std::asin(std::fmax(-1.0f, std::fmin(1.0f, hf.z)))));
+        const float err[2] = {std::remainder(YawOf(hf) - camYawRaw, 6.2831853f), wantPitch - camPitch};
+        const float camNow[2] = {camYawRaw, camPitch};
+        for (int a = 0; a < 2; ++a)
+        {
+            const float ae = std::fabs(err[a]);
+            if (ae > 0.026f)
+                g_steer.engaged[a] = true;
+            else if (ae < 0.009f)
+                g_steer.engaged[a] = false;
+            float u = 0.0f;
+            if (g_steer.engaged[a])
+            {
+                const float s = 0.25f + 0.75f * std::fmin(1.0f, ae / std::fmax(0.035f, settings::kCameraFollowFullDeg * 0.0174533f));
+                // Yaw: a + error needs the camera turned left = the stick left (-x). Pitch: + = up = stick up (+y).
+                u = (a == 0 ? (err[a] > 0.0f ? -s : s) : (err[a] > 0.0f ? s : -s)) * g_steer.flip[a];
+            }
+            g_steer.out[a] = u;
+            // Live check over 0.4 s windows of steady, strong steering: did the camera move the way we asked?
+            if (std::fabs(u) >= 0.5f && ae > 0.17f)
+            {
+                if (g_steer.winTime[a] <= 0.0f)
+                {
+                    g_steer.winStartErr[a] = err[a];
+                    g_steer.winStartCam[a] = camNow[a];
+                }
+                g_steer.winTime[a] += steerDt;
+                if ((err[a] > 0.0f) != (g_steer.winStartErr[a] > 0.0f))
+                    g_steer.winTime[a] = 0.0f; // the error changed side: start again
+                else if (g_steer.winTime[a] >= 0.4f)
+                {
+                    const float moved = a == 0 ? std::remainder(camNow[a] - g_steer.winStartCam[a], 6.2831853f) : camNow[a] - g_steer.winStartCam[a];
+                    const bool rightWay = (moved > 0.0f) == (g_steer.winStartErr[a] > 0.0f);
+                    if (std::fabs(moved) < 0.017f)
+                    {
+                        if (++g_steer.still[a] >= 3)
+                        {
+                            g_steer.still[0] = g_steer.still[1] = 0;
+                            g_steer.holdUntil = GetTickCount64() + 3000;
+                            BPVR_LOG("camera steer: the game camera didn't move with the %s stick for 1.2 s: the game holds it -- the view follows it, "
+                                     "trying again in 3 s", a ? "vertical" : "horizontal");
+                        }
+                    }
+                    else if (!rightWay && std::fabs(moved) > 0.035f)
+                    {
+                        g_steer.flip[a] = -g_steer.flip[a];
+                        g_steer.still[a] = 0;
+                        BPVR_LOG("camera steer: the camera turned the wrong way for the %s stick: its direction flipped (now %+.0f)", a ? "vertical" : "horizontal",
+                                 g_steer.flip[a]);
+                    }
+                    else
+                        g_steer.still[a] = 0;
+                    g_steer.winTime[a] = 0.0f;
+                }
+            }
+            else
+                g_steer.winTime[a] = 0.0f;
+        }
+        g_steerX.store(g_steer.out[0], std::memory_order_relaxed);
+        g_steerY.store(g_steer.out[1], std::memory_order_relaxed);
+        g_steerTick.store(GetTickCount64(), std::memory_order_relaxed);
+        snprintf(settings::gCameraFollowNote, sizeof(settings::gCameraFollowNote), "following: %.0f / %.0f deg off", err[0] * 57.2958f, err[1] * 57.2958f);
+    }
+    else
+    {
+        g_steerTick.store(0, std::memory_order_relaxed);
+        snprintf(settings::gCameraFollowNote, sizeof(settings::gCameraFollowNote), "%s", settings::kCameraFollowsHead ? "the game holds the camera" : "off");
+    }
+    // GAME CAMERA CHECK (2026-12-10, world markers; user: the markers "are drawn from the gun's forward, or my controller,
+    // not the headlook"): every 2 s, how far the game camera's forward (the main view as the engine wrote it, before our
+    // eyes) is from the head's and from the gun's. Says what the game's own camera follows, for every system that uses it.
+    {
+        static unsigned long long nextCheck = 0;
+        const unsigned long long nowMs = GetTickCount64();
+        if (nowMs >= nextCheck)
+        {
+            nextCheck = nowMs + 2000;
+            auto angle = [](const Vec3& a, const Vec3& b) {
+                const float d = std::fmax(-1.0f, std::fmin(1.0f, a.x * b.x + a.y * b.y + a.z * b.z));
+                return std::acos(d) * 57.2958f;
+            };
+            auto pitchOf = [](const Vec3& f) { return std::asin(std::fmax(-1.0f, std::fmin(1.0f, f.z))) * 57.2958f; };
+            const Vec3 headFwd = Rotate(headRot, V3(0, 1, 0));
+            float g[3] = {};
+            const bool haveGun = GunAimDir(g);
+            const Vec3 gunFwd = V3(g[0], g[1], g[2]);
+            float vfov = 0.0f;
+            Read(g_main + kViewNearFarFov + 0x14, &vfov); // (+0x44 = the vertical FOV)
+            static int lines = 0;
+            if (lines++ < 300)
+                BPVR_LOG("game camera check: camera yaw %.1f pitch %.1f | head yaw %.1f pitch %.1f (%.1f deg from the camera) | gun %syaw %.1f "
+                         "pitch %.1f (%.1f deg from the camera) | view vfov %.1f deg",
+                         YawOf(cam.forward) * 57.2958f, pitchOf(cam.forward), YawOf(headFwd) * 57.2958f, pitchOf(headFwd), angle(cam.forward, headFwd),
+                         haveGun ? "" : "(none) ", haveGun ? YawOf(gunFwd) * 57.2958f : 0.0f, haveGun ? pitchOf(gunFwd) : 0.0f,
+                         haveGun ? angle(cam.forward, gunFwd) : 0.0f, vfov * 57.2958f);
+        }
     }
 
     // FIRST PERSON: the eyes at the player's head bone (game camera when it can't be found). Read before the AER pair
@@ -783,13 +1017,79 @@ void UpdateEyesLocked()
             }
             return v < 0.0f ? -t : t;
         };
-        const float stickX = axisInput(d.x, settings::kLeanSideStartCm, settings::kLeanSideMaxCm, settings::kLeanSideCurve);
-        const float stickY = axisInput(d.y, settings::kLeanFwdStartCm, settings::kLeanFwdMaxCm, settings::kLeanFwdCurve);
+        float stickX = 0.0f, stickY = 0.0f;
+        static bool following = false;
+        const int moveMode = settings::kPositionalMove;
+        if (moveMode == 1)
+        {
+            stickX = axisInput(d.x, settings::kLeanSideStartCm, settings::kLeanSideMaxCm, settings::kLeanSideCurve);
+            stickY = axisInput(d.y, settings::kLeanFwdStartCm, settings::kLeanFwdMaxCm, settings::kLeanFwdCurve);
+        }
+        // POSITIONAL MOVEMENT 2 (settings.h): past the lean radius the body walks toward you until it is within the stop
+        // distance (hysteresis: starts at the radius, stops at the stop distance, so it never hunts for the centre).
+        const float radius = settings::kLeanCameraCm * 0.01f, stop = std::fmin(settings::kFollowStopCm * 0.01f, 0.8f * radius);
+        if (moveMode == 2)
+        {
+            if (!following && r > radius)
+                following = true;
+            else if (following && r < stop)
+                following = false;
+            if (following && r > 0.001f)
+            {
+                const float ramp = std::fmax(0.01f, settings::kFollowRampCm * 0.01f);
+                const float m = settings::kFollowMinInput + (1.0f - settings::kFollowMinInput) * std::fmin(1.0f, std::fmax(0.0f, (r - radius) / ramp));
+                stickX = d.x / r * m;
+                stickY = d.y / r * m;
+            }
+        }
+        else
+            following = false;
+        // The lean's directions are the view's frame (our yaw); the game moves the player in its camera's frame (steered
+        // to the head): turned by the difference.
+        {
+            const float dlt = std::remainder(gameYaw - camYawRaw, 6.2831853f);
+            const float c = std::cos(dlt), sn = std::sin(dlt);
+            const float sx = stickX * c - stickY * sn, sy = stickX * sn + stickY * c;
+            stickX = sx;
+            stickY = sy;
+        }
+        // While the body follows you (and you aren't using the stick), the recentre spot moves with the body's own movement,
+        // so the distance shrinks as it walks and the world stays put around you.
+        {
+            static double lastPlayer[3] = {};
+            static bool haveLastPlayer = false;
+            const GateInputs pg = ReadGate();
+            double pp[3];
+            if (pg.localPlayer && ReadBytes(pg.localPlayer + 0x20, pp, sizeof(pp)))
+            {
+                vrinput::PadState up;
+                const bool userStick = vrinput::GetPad(&up) && (std::fabs(up.moveX) > 0.1f || std::fabs(up.moveY) > 0.1f);
+                if (haveLastPlayer && following && !userStick)
+                {
+                    const double dx = pp[0] - lastPlayer[0], dy = pp[1] - lastPlayer[1];
+                    if (dx * dx + dy * dy < 0.25) // (not a teleport)
+                    {
+                        const Vec3 tr = Rotate(Mul(Conjugate(undo), Conjugate(game)), V3(static_cast<float>(dx), static_cast<float>(dy), 0.0f));
+                        g_refPos.x += tr.x;
+                        g_refPos.y += tr.y;
+                    }
+                }
+                memcpy(lastPlayer, pp, sizeof(lastPlayer));
+                haveLastPlayer = true;
+            }
+        }
         const float w[3] = {lean.x, lean.y, 0.0f};
         SetLean(w, stickX, stickY);
         headOffset.x = headOffset.y = 0.0f; // the body carries the horizontal head movement now
         snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "fwd %+.0f cm (%.0f%%), side %+.0f cm (%.0f%%)", d.y * 100.0f,
                  std::fabs(stickY) * 100.0f, d.x * 100.0f, std::fabs(stickX) * 100.0f);
+    }
+    // CROUCH IK (game.cpp): the body follows the headset's height change down; the camera takes the body's head drop off
+    // its own height change (the head point it rides already carries it), so the head isn't lowered twice.
+    if (settings::kCrouchIk && settings::kFirstPerson && settings::PositionalHeadOn())
+    {
+        game::SetCrouchTarget(headOffset.z);
+        headOffset.z += game::CrouchDrop();
     }
     // WORLD TO TRACKING (2026-12-06, BODY SLOTS' view): the inverse of the controllers' placement below -- tracking =
     // headset + conj(game * undo) * (world - (head point + the head offset)), this frame's.
@@ -802,6 +1102,10 @@ void UpdateEyesLocked()
         g_w2tHmd = hmd.position;
         for (int k = 0; k < 3; ++k)
             g_w2tOrigin[k] = headPoint[k] + (k == 0 ? base.x : k == 1 ? base.y : base.z);
+        {
+            const GateInputs wg = ReadGate();
+            g_w2tHavePlayer = wg.localPlayer && ReadBytes(wg.localPlayer + 0x20, g_w2tPlayer, sizeof(g_w2tPlayer));
+        }
         g_w2tTick = GetTickCount64();
     }
     // ARM IK (game.cpp POSE EDITS): the controllers in the world, placed off the head point the way the headset is
@@ -1501,6 +1805,18 @@ bool ViewFrustum(int view, float out[4], bool* alternating)
     return true;
 }
 
+// CAMERA STEER (above): the right stick the XInput hook sends instead of the player's turn stick. False = not steering
+// (the player's own turn stick goes to the game, as before).
+bool CameraSteer(float* x, float* y)
+{
+    const unsigned long long t = g_steerTick.load(std::memory_order_relaxed);
+    if (!t || GetTickCount64() - t > 150)
+        return false;
+    *x = g_steerX.load(std::memory_order_relaxed);
+    *y = g_steerY.load(std::memory_order_relaxed);
+    return true;
+}
+
 bool StampForPresent(vr::FrameStamp* out)
 {
     {
@@ -1537,6 +1853,23 @@ bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3
     rot[2] = r.z;
     rot[3] = r.w;
     return true;
+}
+
+// (2026-12-10, user: the slots "shift with the movement") The same, for a point given RELATIVE TO THE PLAYER (world axes):
+// measured against the player's place read with this frame's head point, not the one the caller read at another time
+// -- while moving, the two differ by the movement between them (and, with the view anchor, the head point is smoothed
+// against the player read with it).
+bool WorldToTrackingRel(const double rel[3], const float worldRot[4], float pos[3], float rot[4])
+{
+    double world[3];
+    {
+        std::lock_guard<std::mutex> lock(g_w2tMutex);
+        if (!g_w2tHavePlayer)
+            return false;
+        for (int k = 0; k < 3; ++k)
+            world[k] = g_w2tPlayer[k] + rel[k];
+    }
+    return WorldToTracking(world, worldRot, pos, rot);
 }
 
 } // namespace bpvr::stereo

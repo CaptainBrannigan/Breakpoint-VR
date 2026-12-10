@@ -31,6 +31,8 @@ struct HeadSample
 bool LatestHead(HeadSample* out);
 // Both controllers (left, right) from the same sample, device pose, SteamVR tracking space. True if either is valid.
 bool LatestHands(HeadSample out[2]);
+// CONTROLLER TIP: the render model's "tip" in the controller's own frame (OpenVR axes: x right, y up, z back; m).
+bool ControllerTip(int side, float out[3]);
 
 // Each eye's projection tangents (left/right/top/bottom, top < 0) and eye-to-head transform.
 struct EyeInfo

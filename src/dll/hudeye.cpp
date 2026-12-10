@@ -352,7 +352,7 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
             {
                 r.srvRes[k] = nullptr;
                 r.srvW[k] = r.srvH[k] = r.srvFmt[k] = 0;
-                if (r.onBack && s.srv[k])
+                if ((r.onBack || onUi) && s.srv[k]) // (2026-12-10: and the UI-target draws: which textures the world markers use)
                 {
                     ID3D11Resource* res = nullptr;
                     s.srv[k]->GetResource(&res);
@@ -618,7 +618,7 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
         fprintf(f, "%5u ctx %2d %c %6u %6u %4u | vp %6.0f %5.0f %6.0f x %5.0f | vs %p ps %p | rt %p %ux%u fmt %u%s | sc %d | eye %d\n", r.seq, r.slot,
                 r.kind, r.a0, r.a1, r.a2, r.x, r.y, r.w, r.h, r.vs, r.ps, static_cast<void*>(r.rtRes), r.rtW, r.rtH, r.rtFmt, r.onBack ? " BACK" : "",
                 r.nsc, r.shifted);
-        if (r.onBack)
+        if (r.onBack || r.srvRes[0] || r.srvRes[1])
             for (int k = 0; k < kSrvs; ++k)
                 if (r.srvRes[k])
                     fprintf(f, "        t%d = %p %ux%u fmt %u\n", k, static_cast<void*>(r.srvRes[k]), r.srvW[k], r.srvH[k], r.srvFmt[k]);
@@ -763,6 +763,10 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     // ANALYSIS: one frame recorded (Present to Present) 3 s into each in-game stretch (the UI target looked for again;
     // up to 20), the first 3 also written out; while no UI target is known, again every 10 s.
     static int state = 0; // 0 waiting, 1 recording
+    // (2026-12-10, user: "AER hud is not offsetting per eye" -- live 11:40: shifting worked, then the game moved its HUD to
+    // another texture and only full-screen draws reached the known one, 0 shifted from then on) A 5 s window with the HUD on
+    // and nothing shifted looks for the UI target again at once.
+    static bool lostTarget = false;
     static unsigned long long inGameSince = 0, nextTry = 0;
     static int passes = 0, files = 0;
     // WORLD MARKERS (2026-12-09, user: the world markers aren't IPD-offset; they "appear when in ADS and pressing A a single
@@ -813,6 +817,15 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         inGameSince = 0;
     // (2026-12-06, user: seek when a menu closes or the HUD is shown again, if not found yet): a look 3 s after each time the
     // in-game HUD comes back (a menu closed, the HUD shown) while no target is known; once found, 20 looks in all.
+    if (lostTarget && state == 0 && on)
+    {
+        lostTarget = false;
+        nextTry = now;
+        passes = std::min(passes, 19);
+        static int relooks = 0;
+        if (relooks++ < 30)
+            BPVR_LOG("hud per eye: nothing shifted for 5 s with the HUD on: looking for the UI target again");
+    }
     if (state == 0 && on && (passes < 20 || !g_uiTarget.load()) && now >= nextTry)
     {
         g_recCount.store(0, std::memory_order_relaxed);
@@ -826,6 +839,8 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     {
         nextLog = now + 5000;
         const long long sh = g_shifted.exchange(0), full = g_skippedFull.exchange(0), ud = g_uiDraws.exchange(0), ne = g_uiNoEye.exchange(0);
+        if (on && sh == 0)
+            lostTarget = true;
         static int lines = 0;
         if (on && lines++ < 40)
             BPVR_LOG("hud per eye: %lld draws into the UI target, %lld shifted, %lld without an eye (viewport not a half / whole), %lld full-screen left "

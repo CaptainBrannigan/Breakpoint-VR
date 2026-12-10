@@ -17,7 +17,7 @@ $mh = "$root\third_party\minhook\src"
 $src = @(
     "$here\dllmain.cpp", "$here\log.cpp", "$here\game.cpp", "$here\hooks.cpp", "$here\stereo.cpp",
     "$here\vr_runtime.cpp", "$here\vr_input.cpp", "$here\crashlog.cpp", "$here\settings.cpp", "$here\dashboard.cpp",
-    "$here\taa.cpp", "$here\postfx.cpp", "$here\readback.cpp", "$here\rendersize.cpp", "$here\hudeye.cpp", "$here\suntiles.cpp", "$here\skelview.cpp", "$here\slotview.cpp", "$here\scopeview.cpp",
+    "$here\taa.cpp", "$here\postfx.cpp", "$here\readback.cpp", "$here\rendersize.cpp", "$here\hudeye.cpp", "$here\suntiles.cpp", "$here\skelview.cpp", "$here\slotview.cpp", "$here\scopeview.cpp", "$here\sharpen.cpp",
     "$mh\buffer.c", "$mh\hook.c", "$mh\trampoline.c", "$mh\hde\hde64.c"
 )
 & "$bin\cl.exe" /nologo /std:c++17 /EHsc /O2 /MT /W3 /DNOMINMAX /DWIN32_LEAN_AND_MEAN /LD "/Fo$out\\" "/Fe$out\dxgi.dll" $src `

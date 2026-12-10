@@ -56,6 +56,8 @@ const Entry kEntries[] = {
     {"SunTileFix", "Alternating eye (AER)", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
      "", "fixes light leak"},
     {"AntiAliasing", "Game effects", "Anti-aliasing", Column::Technical, Kind::Toggle, &kAntiAliasing, 0, 1, 1, 0, "", "off: + jitter"},
+    {"VrSharpen", "Game effects", "VR sharpening", Column::Technical, Kind::Float, &kVrSharpen, 0.0f, 1.0f, 0.05f, 2, "", "0 off; after the game's AA"},
+    {"VrSharpenLimit", "Game effects", "VR sharpening limit", Column::Technical, Kind::Float, &kVrSharpenLimit, 0.0f, 0.5f, 0.01f, 2, "", "lower = less shimmer; 0 none"},
     {"Reflections", "Game effects", "Screen-space reflections", Column::Technical, Kind::Toggle, &kReflections, 0, 1, 1, 0, "",
      "menu can't"},
     {"LensFlare", "Game effects", "Lens flare", Column::Technical, Kind::Toggle, &kLensFlare, 0, 1, 1, 0, "", "not in the menu"},
@@ -96,6 +98,10 @@ const Entry kEntries[] = {
      "lean, peek"},
     {"StandingHeightCm", "", "Standing eye height", Column::Body, Kind::Float, &kStandingHeightCm, 0.0f, 230.0f, 0.5f, 1, "cm",
      gStandingNote},
+    {"AutoStandingHeight", "", "Measure standing height automatically", Column::Body, Kind::Toggle, &kAutoStandingHeight, 0, 1, 1, 0, "",
+     "top of the headset height, looking level"},
+    {"RecentreCreepS", "", "Recentre drift over", Column::Body, Kind::Float, &kRecentreCreepS, 0.0f, 60.0f, 1.0f, 0, "s",
+     "within the lean dead zone; 0 = off"},
     {"ViewAnchor", "", "View anchor (head pinned)", Column::Body, Kind::Toggle, &kViewAnchor, 0, 1, 1, 0, "",
      "no bob; overrides lean"},
     {"ViewAnchorSmoothMs", "", "View anchor smoothing", Column::Body, Kind::Int, &kViewAnchorSmoothMs, 0, 2000, 50, 0, "ms",
@@ -105,8 +111,14 @@ const Entry kEntries[] = {
     // takes the reference pose; edits are written once per frame at the last stage (game.cpp EDIT AT THE LAST STAGE).
     {"ShooterStance", "Skeleton", "Shooter Stance", Column::Body, Kind::Toggle, &kShooterStance, 0, 1, 1, 0, "",
      "ADS pose at the hip; sights = ADS speeds"},
-    {"RootFacesCamera", "Skeleton", "Lock root to camera forward", Column::Body, Kind::Int, &kRootFacesCamera, 0, 2, 1, 0, "",
-     "0 off, 1 game camera, 2 headset"},
+    {"RootFacesCamera", "Skeleton", "Body faces", Column::Body, Kind::Int, &kRootFacesCamera, 0, 5, 1, 0, "",
+     "0 game 1 cam 2 head 3 move 4 hands 5 split"},
+    {"LegsFaceLimitDeg", "Skeleton", "Legs face movement within", Column::Body, Kind::Float, &kLegsFaceLimitDeg, 30.0f, 180.0f, 5.0f, 0, "deg", "of the head; past it: backward"},
+    {"BodyTurnSeconds", "Skeleton", "Body turn time", Column::Body, Kind::Float, &kBodyTurnSeconds, 0.0f, 10.0f, 0.25f, 2, "s", "body faces 3 / 4"},
+    {"BodyTurnCurve", "Skeleton", "Body turn curve", Column::Body, Kind::Int, &kBodyTurnCurve, 0, 4, 1, 0, "", "0 lin 1-2 late 3-4 early (legs + chest)"},
+    {"BodySplitHips", "Skeleton", "Split: hips share of the chest turn", Column::Body, Kind::Float, &kBodySplitHips, 0.0f, 1.0f, 0.05f, 2, "", "body faces 5"},
+    {"ChestTurnSeconds", "Skeleton", "Split: chest follow time", Column::Body, Kind::Float, &kChestTurnSeconds, 0.0f, 5.0f, 0.05f, 2, "s", "body faces 5"},
+    {"ChestTurnLimitDeg", "Skeleton", "Split: chest turns at most", Column::Body, Kind::Float, &kChestTurnLimitDeg, 10.0f, 150.0f, 5.0f, 0, "deg", "either side (4: from the head)"},
     {"PoseSource", "Skeleton", "Pose source", Column::Body, Kind::Int, &kPoseSource, -1, 63, 1, 0, "", gPoseSourceNote},
     // A grid, 4 wide: each part's name is its button (lit = keeps its animation).
     {"AnimKeepRoot", "Preserve Animation For:", "Hips", Column::Body, Kind::Toggle, &kAnimKeep[0], 0, 1, 1, 0, "", nullptr, 4},
@@ -139,19 +151,8 @@ const Entry kEntries[] = {
     {"RightShoulderOut", "Body", "Right shoulder outward", Column::Body, Kind::Float, &kShoulderOutCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"RightShoulderUp", "Body", "Right shoulder up", Column::Body, Kind::Float, &kShoulderUpCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"RightShoulderForward", "Body", "Right shoulder forward", Column::Body, Kind::Float, &kShoulderForwardCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
-    {"Lean", "Lean", "Upper body lean", Column::Body, Kind::Toggle, &kLean, 0, 1, 1, 0, "", gLeanNote},
-    {"LeanCameraCm", "Lean", "Head moves the camera up to", Column::Body, Kind::Float, &kLeanCameraCm, 0.0f, 60.0f, 1.0f, 0, "cm", "lean bound"},
-    {"LeanFwdStartCm", "Lean", "Forward / back input begins at", Column::Body, Kind::Float, &kLeanFwdStartCm, 5.0f, 80.0f, 1.0f, 0, "cm",
-     "walks you"},
-    {"LeanFwdMaxCm", "Lean", "Forward / back input full at", Column::Body, Kind::Float, &kLeanFwdMaxCm, 10.0f, 100.0f, 1.0f, 0, "cm",
-     "full stick"},
-    {"LeanFwdCurve", "Lean", "Forward / back curve", Column::Body, Kind::Int, &kLeanFwdCurve, 0, 4, 1, 0, "", "0 lin 1-2 relaxed 3-4 steep"},
-    {"LeanSideStartCm", "Lean", "Lateral input begins at", Column::Body, Kind::Float, &kLeanSideStartCm, 5.0f, 80.0f, 1.0f, 0, "cm",
-     "strafes you"},
-    {"LeanSideMaxCm", "Lean", "Lateral input full at", Column::Body, Kind::Float, &kLeanSideMaxCm, 10.0f, 100.0f, 1.0f, 0, "cm",
-     "full stick"},
-    {"LeanSideCurve", "Lean", "Lateral curve", Column::Body, Kind::Int, &kLeanSideCurve, 0, 4, 1, 0, "", "0 lin 1-2 relaxed 3-4 steep"},
     {"ArmIk", "Arm IK", "Arms follow the controllers", Column::Body, Kind::Toggle, &kArmIk, 0, 1, 1, 0, "", "our own two-bone IK"},
+    {"HandsOnGun", "Arm IK", "Hands hold the gun as animated", Column::Body, Kind::Toggle, &kHandsOnGun, 0, 1, 1, 0, "", "MOHW-style grip sockets"},
     {"IkLeftHandBone", "Arm IK", "Left hand bone", Column::Body, Kind::Int, &kIkHandBone[0], -1, 2000, 1, 0, "", gIkHandNote[0]},
     {"IkRightHandBone", "Arm IK", "Right hand bone", Column::Body, Kind::Int, &kIkHandBone[1], -1, 2000, 1, 0, "", gIkHandNote[1]},
     {"LeftHandForward", "Arm IK", "Left hand forward", Column::Body, Kind::Float, &kHandForwardCm[0], -30, 30, 0.5f, 1, "cm", "along the controller"},
@@ -160,6 +161,8 @@ const Entry kEntries[] = {
     {"RightHandForward", "Arm IK", "Right hand forward", Column::Body, Kind::Float, &kHandForwardCm[1], -30, 30, 0.5f, 1, "cm", "along the controller"},
     {"RightHandUp", "Arm IK", "Right hand up", Column::Body, Kind::Float, &kHandUpCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"RightHandOut", "Arm IK", "Right hand outward", Column::Body, Kind::Float, &kHandOutCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
+    {"GrabForwardCm", "Arm IK", "Grab point adjust forward", Column::Body, Kind::Float, &kGrabForwardCm, -15, 15, 0.5f, 1, "cm", "from halfway wrist - tip"},
+    {"GrabUpCm", "Arm IK", "Grab point adjust up", Column::Body, Kind::Float, &kGrabUpCm, -10, 10, 0.5f, 1, "cm", "both hands"},
     // Hand rotation: from a base that lines the hand up with the controller (fingers along it, back of the hand
     // outward); steps of 1 and 5 degrees.
     {"LeftHandPitch", "Arm IK", "Left hand pitch", Column::Body, Kind::Float, &kHandPitchDeg[0], -180, 180, 1, 0, "deg", "+ fingers up", 0, 5},
@@ -168,27 +171,7 @@ const Entry kEntries[] = {
     {"RightHandPitch", "Arm IK", "Right hand pitch", Column::Body, Kind::Float, &kHandPitchDeg[1], -180, 180, 1, 0, "deg", "+ fingers up", 0, 5},
     {"RightHandYaw", "Arm IK", "Right hand yaw", Column::Body, Kind::Float, &kHandYawDeg[1], -180, 180, 1, 0, "deg", "+ fingers left", 0, 5},
     {"RightHandRoll", "Arm IK", "Right hand roll", Column::Body, Kind::Float, &kHandRollDeg[1], -180, 180, 1, 0, "deg", "about the fingers", 0, 5},
-    {"WeaponToController", "Gun", "Gun follows the controller", Column::Body, Kind::Toggle, &kWeaponToController, 0, 1, 1, 0, "",
-     gWeaponNote},
-    {"GunUseGrip", "Gun", "Hold the gun by its grip", Column::Body, Kind::Toggle, &kGunUseGrip, 0, 1, 1, 0, "", "wb-HandRight on the hand"},
-    {"TwoHandedGrip", "Gun", "Two-handed grip (off-hand grip)", Column::Body, Kind::Toggle, &kTwoHandedGrip, 0, 1, 1, 0, "", "wb-HandLeft"},
     {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", "RT on the left"},
-    // BODY SLOTS (settings.h): the view, the slot selector, and that slot's rows (only the selected slot's are shown).
-    {"ShowBodySlots", "Body slots", "Show body slots", Column::Body, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "boxes in the world"},
-    {"SlotEdit", "Body slots", "Slot", Column::Body, Kind::Choice, &kSlotEdit, 0, kSlotCount - 1, 1, 0, "", nullptr, 0, 10, kSlotNames},
-#define BPVR_SLOT_ROWS(i)                                                                                                                         \
-    {"Slot" #i "Right", "Body slots", "Box right", Column::Body, Kind::Float, &kSlotOffCm[i][0], -60.0f, 60.0f, 0.5f, 1, "cm", "from its bone"},  \
-    {"Slot" #i "Forward", "Body slots", "Box forward", Column::Body, Kind::Float, &kSlotOffCm[i][1], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},      \
-    {"Slot" #i "Up", "Body slots", "Box up", Column::Body, Kind::Float, &kSlotOffCm[i][2], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},                \
-    {"Slot" #i "Width", "Body slots", "Box width", Column::Body, Kind::Float, &kSlotSizeCm[i][0], 2.0f, 80.0f, 0.5f, 1, "cm", "left-right"},      \
-    {"Slot" #i "Depth", "Body slots", "Box depth", Column::Body, Kind::Float, &kSlotSizeCm[i][1], 2.0f, 80.0f, 0.5f, 1, "cm", "front-back"},      \
-    {"Slot" #i "Height", "Body slots", "Box height", Column::Body, Kind::Float, &kSlotSizeCm[i][2], 2.0f, 80.0f, 0.5f, 1, "cm", nullptr},         \
-    {"Slot" #i "Priority", "Body slots", "Priority", Column::Body, Kind::Int, &kSlotPriority[i], 0, 10, 1, 0, "", "0 off; higher wins"},          \
-    {"Slot" #i "Action", "Body slots", "Action", Column::Body, Kind::Choice, &kSlotAction[i], 0, kSlotActionCount - 1, 1, 0, "", nullptr, 0, 10,  \
-     kSlotActionNames},
-    BPVR_SLOT_ROWS(0) BPVR_SLOT_ROWS(1) BPVR_SLOT_ROWS(2) BPVR_SLOT_ROWS(3) BPVR_SLOT_ROWS(4) BPVR_SLOT_ROWS(5) BPVR_SLOT_ROWS(6)
-    BPVR_SLOT_ROWS(7) BPVR_SLOT_ROWS(8)
-#undef BPVR_SLOT_ROWS
     // Body mesh hide (game.cpp MESH HIDE): all at once (as in ADS), or each piece.
     {"HideBodyAll", "Hide body meshes", "Hide the whole body (as in ADS)", Column::Body, Kind::Toggle, &kHideBodyAll, 0, 1, 1, 0, "", gMeshNote},
     // 8 rows of 4: each piece's name is its button (lit = shown). Names from the user's tests (2026-11-29); the pieces are found by
@@ -216,6 +199,10 @@ const Entry kEntries[] = {
      nullptr},
     // RIGHT: weapons and in-game
     // WEAPON PROFILES (settings.h): per weapon; the reset button's note says which weapon is held and whether it has its own.
+    {"WeaponToController", "Gun", "Gun follows the controller", Column::Weapons, Kind::Toggle, &kWeaponToController, 0, 1, 1, 0, "",
+     gWeaponNote},
+    {"GunUseGrip", "Gun", "Hold the gun by its grip", Column::Weapons, Kind::Toggle, &kGunUseGrip, 0, 1, 1, 0, "", "wb-HandRight on the hand"},
+    {"TwoHandedGrip", "Gun", "Two-handed grip (off-hand grip)", Column::Weapons, Kind::Toggle, &kTwoHandedGrip, 0, 1, 1, 0, "", "wb-HandLeft"},
     {"WeaponReset", "Weapon profile", "Reset this weapon to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gWeaponProfileNote},
     {"OpticRescan", "Weapon profile", "Optic (press: list the gun's parts)", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticNote},
     {"GunOffsetY", "Weapon profile", "Gun offset forward", Column::Weapons, Kind::Float, &kGunOffsetCm[1], -50, 50, 0.5f, 1, "cm", nullptr},
@@ -285,6 +272,10 @@ const Entry kEntries[] = {
     {"TurnSmoothingMs", "Controls", "Turn smoothing", Column::Weapons, Kind::Float, &kTurnSmoothingMs, 0.0f, 200.0f, 1.0f, 0, "ms", "0 off; MOHW 34"},
     {"StickFullDeflection", "Controls", "Stick full deflection", Column::Weapons, Kind::Float, &kStickFullDeflection, 0.5f, 1.0f,
      0.01f, 2, "", "VR sticks fall short"},
+    {"MoveFollowsHead", "Movement", "Stick forward = where you look", Column::Weapons, Kind::Toggle, &kMoveFollowsHead, 0, 1, 1, 0, "", nullptr},
+    {"CameraFollowsHead", "Movement", "Game camera follows the head", Column::Weapons, Kind::Toggle, &kCameraFollowsHead, 0, 1, 1, 0, "", gCameraFollowNote},
+    {"TurnSpeedDeg", "Movement", "Turn speed", Column::Weapons, Kind::Float, &kTurnSpeedDeg, 30.0f, 360.0f, 10.0f, 0, "deg/s", "with the camera following"},
+    {"CameraFollowFullDeg", "Movement", "Camera follow: full stick at", Column::Weapons, Kind::Float, &kCameraFollowFullDeg, 2.0f, 40.0f, 1.0f, 0, "deg", "off the head; lower = faster"},
     {"MoveSpeedCustom", "Movement", "Custom move speeds", Column::Weapons, Kind::Toggle, &kMoveSpeedCustom, 0, 1, 1, 0, "", "1 = the game's run"},
     {"MoveSpeedForward", "Movement", "Default forward", Column::Weapons, Kind::Float, &kMoveSpeedForward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
     {"MoveSpeedLateral", "Movement", "Default lateral", Column::Weapons, Kind::Float, &kMoveSpeedLateral, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
@@ -292,6 +283,40 @@ const Entry kEntries[] = {
     {"AdsSpeedForward", "Movement", "ADS forward", Column::Weapons, Kind::Float, &kAdsSpeedForward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
     {"AdsSpeedLateral", "Movement", "ADS lateral", Column::Weapons, Kind::Float, &kAdsSpeedLateral, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
     {"AdsSpeedBackward", "Movement", "ADS backward", Column::Weapons, Kind::Float, &kAdsSpeedBackward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
+    {"Lean", "Lean", "Upper body lean", Column::Weapons, Kind::Toggle, &kLean, 0, 1, 1, 0, "", gLeanNote},
+    {"LeanCameraCm", "Lean", "Head moves the camera up to", Column::Weapons, Kind::Float, &kLeanCameraCm, 0.0f, 60.0f, 1.0f, 0, "cm", "lean bound"},
+    {"PositionalMove", "Lean", "Positional movement", Column::Weapons, Kind::Choice, &kPositionalMove, 0, 2, 1, 0, "", nullptr, 0, 10, kPositionalMoveNames},
+    {"FollowStopCm", "Lean", "Follow: stop within", Column::Weapons, Kind::Float, &kFollowStopCm, 2.0f, 40.0f, 1.0f, 0, "cm", "of you"},
+    {"FollowRampCm", "Lean", "Follow: full input past the radius by", Column::Weapons, Kind::Float, &kFollowRampCm, 5.0f, 100.0f, 5.0f, 0, "cm", nullptr},
+    {"FollowMinInput", "Lean", "Follow: least input", Column::Weapons, Kind::Float, &kFollowMinInput, 0.1f, 1.0f, 0.05f, 2, "", "the game's dead zone"},
+    {"CrouchIk", "Lean", "Crouch IK (hips follow the head down)", Column::Weapons, Kind::Toggle, &kCrouchIk, 0, 1, 1, 0, "", nullptr},
+    {"CrouchMaxCm", "Lean", "Crouch IK: hips drop at most", Column::Weapons, Kind::Float, &kCrouchMaxCm, 0.0f, 100.0f, 1.0f, 0, "cm", nullptr},
+    {"LeanFwdStartCm", "Lean", "Forward / back input begins at", Column::Weapons, Kind::Float, &kLeanFwdStartCm, 5.0f, 80.0f, 1.0f, 0, "cm",
+     "walks you"},
+    {"LeanFwdMaxCm", "Lean", "Forward / back input full at", Column::Weapons, Kind::Float, &kLeanFwdMaxCm, 10.0f, 100.0f, 1.0f, 0, "cm",
+     "full stick"},
+    {"LeanFwdCurve", "Lean", "Forward / back curve", Column::Weapons, Kind::Int, &kLeanFwdCurve, 0, 4, 1, 0, "", "0 lin 1-2 relaxed 3-4 steep"},
+    {"LeanSideStartCm", "Lean", "Lateral input begins at", Column::Weapons, Kind::Float, &kLeanSideStartCm, 5.0f, 80.0f, 1.0f, 0, "cm",
+     "strafes you"},
+    {"LeanSideMaxCm", "Lean", "Lateral input full at", Column::Weapons, Kind::Float, &kLeanSideMaxCm, 10.0f, 100.0f, 1.0f, 0, "cm",
+     "full stick"},
+    {"LeanSideCurve", "Lean", "Lateral curve", Column::Weapons, Kind::Int, &kLeanSideCurve, 0, 4, 1, 0, "", "0 lin 1-2 relaxed 3-4 steep"},
+    // BODY SLOTS (settings.h): the view, the slot selector, and that slot's rows (only the selected slot's are shown).
+    {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "boxes in the world"},
+    {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotCount - 1, 1, 0, "", nullptr, 0, 10, kSlotNames},
+#define BPVR_SLOT_ROWS(i)                                                                                                                         \
+    {"Slot" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kSlotOffCm[i][0], -60.0f, 60.0f, 0.5f, 1, "cm", "from its bone"},  \
+    {"Slot" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kSlotOffCm[i][1], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},      \
+    {"Slot" #i "Up", "Grip Slots", "Box up", Column::Weapons, Kind::Float, &kSlotOffCm[i][2], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},                \
+    {"Slot" #i "Width", "Grip Slots", "Box width", Column::Weapons, Kind::Float, &kSlotSizeCm[i][0], 2.0f, 80.0f, 0.5f, 1, "cm", "left-right"},      \
+    {"Slot" #i "Depth", "Grip Slots", "Box depth", Column::Weapons, Kind::Float, &kSlotSizeCm[i][1], 2.0f, 80.0f, 0.5f, 1, "cm", "front-back"},      \
+    {"Slot" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kSlotSizeCm[i][2], 2.0f, 80.0f, 0.5f, 1, "cm", nullptr},         \
+    {"Slot" #i "Priority", "Grip Slots", "Priority", Column::Weapons, Kind::Int, &kSlotPriority[i], 0, 10, 1, 0, "", "0 off; higher wins"},          \
+    {"Slot" #i "Action", "Grip Slots", "Action", Column::Weapons, Kind::Choice, &kSlotAction[i], 0, kSlotActionCount - 1, 1, 0, "", nullptr, 0, 10,  \
+     kSlotActionNames},
+    BPVR_SLOT_ROWS(0) BPVR_SLOT_ROWS(1) BPVR_SLOT_ROWS(2) BPVR_SLOT_ROWS(3) BPVR_SLOT_ROWS(4) BPVR_SLOT_ROWS(5) BPVR_SLOT_ROWS(6)
+    BPVR_SLOT_ROWS(7) BPVR_SLOT_ROWS(8)
+#undef BPVR_SLOT_ROWS
     {"AimFromGun", "Aiming", "Shots follow the gun", Column::Weapons, Kind::Toggle, &kAimFromGun, 0, 1, 1, 0, "", gAimNote},
     {"NoSpread", "Aiming", "No weapon spread", Column::Weapons, Kind::Toggle, &kNoSpread, 0, 1, 1, 0, "", "the gun aims"},
     {"NoRecoil", "Aiming", "No recoil", Column::Weapons, Kind::Toggle, &kNoRecoil, 0, 1, 1, 0, "", "your hands do"},
@@ -585,14 +610,24 @@ bool EntryVisible(int i)
     if (i < 0 || i >= kEntryCount)
         return false;
     const Entry& e = kEntries[i];
-    if (e.column != Column::Body)
+    // LEAN (Weapons column since 2026-12-10, every view profile): the lean-to-move input rows only in Lean to move, the
+    // follow rows only in Body Follows (user: "Hide the leaning input settings when in body follows mode").
+    if (strcmp(e.group, "Lean") == 0)
+    {
+        if (strncmp(e.key, "LeanFwd", 7) == 0 || strncmp(e.key, "LeanSide", 8) == 0)
+            return kPositionalMove == 1;
+        if (strncmp(e.key, "Follow", 6) == 0)
+            return kPositionalMove == 2;
         return true;
+    }
     // BODY SLOTS: only the selected slot's rows ("Slot<n>..."); the pouch's action is the magazine, not a pad action.
     if (strncmp(e.key, "Slot", 4) == 0 && e.key[4] >= '0' && e.key[4] <= '9')
     {
         const int slot = e.key[4] - '0';
         return slot == kSlotEdit && !(slot == kSlotPouch && strstr(e.key, "Action"));
     }
+    if (e.column != Column::Body)
+        return true;
     const int p = kViewProfile;
     auto is = [&](const char* k) { return strcmp(e.key, k) == 0; };
     if (is("FirstPerson"))
@@ -605,7 +640,7 @@ bool EntryVisible(int i)
     if (p == 1 && (is("ViewAnchor") || is("ViewAnchorSmoothMs")))
         return false;
     // First Person Smoothed: what the view anchor overrides (settings.h VIEW ANCHOR), while it is on.
-    if (p == 2 && kViewAnchor && (is("PositionalHead") || is("HeadRotationStrength") || strcmp(e.group, "Lean") == 0))
+    if (p == 2 && kViewAnchor && (is("PositionalHead") || is("HeadRotationStrength")))
         return false;
     return true;
 }
@@ -787,7 +822,7 @@ void Load()
     FILE* f = nullptr;
     const bool haveFile = fopen_s(&f, IniPath().c_str(), "r") == 0 && f;
     if (!haveFile)
-        BPVR_LOG("settings: no bpvr_settings.ini yet, using the v0.85 defaults");
+        BPVR_LOG("settings: no bpvr_settings.ini yet, using the built-in defaults (2026-12-10)");
     else
     {
         char line[256];
@@ -826,7 +861,7 @@ void Load()
     }
     OpticNote();
     gActiveRenderScale = kRenderScale; // latched: the hooks size the swap chain with it for the whole session
-    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the v0.85 defaults (render scale %.2f this session); view profile %d %s", loaded,
+    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-10) (render scale %.2f this session); view profile %d %s", loaded,
              gActiveRenderScale, kViewProfile, kViewProfileNames[kViewProfile]);
 }
 
@@ -949,28 +984,29 @@ struct GfxValue
     const wchar_t* key;
     const wchar_t* value;
 };
+// (Values from configs/defaults-2026-12-10/GRB.ini: the user's graphics of 2026-12-10.)
 constexpr GfxValue kGfxBaseline[] = {
     {L"Display Settings", L"WindowMode", L"1"}, // (windowed swap chain: render scale needs it, user 2026-12-07)
     {L"Display Settings", L"TemporalInjection", L"0"},
     {L"Display Settings", L"FogBlur", L"0"},
     {L"Quality And Performance", L"EnableAntiAliasing", L"1"},
-    {L"Quality And Performance", L"UseSharpening", L"1"},
+    {L"Quality And Performance", L"UseSharpening", L"0"},
     {L"Quality And Performance", L"SharpenLevel", L"1.00000"},
     {L"Quality And Performance", L"Supersampling", L"1.00000"},
     {L"Quality And Performance", L"TextureQuality", L"2"},
-    {L"Quality And Performance", L"AmbientOcclusion", L"3"},
-    {L"Quality And Performance", L"LevelOfDetail", L"2"},
+    {L"Quality And Performance", L"AmbientOcclusion", L"1"},
+    {L"Quality And Performance", L"LevelOfDetail", L"4"},
     {L"Quality And Performance", L"Anisotropy", L"4"},
-    {L"Quality And Performance", L"TerrainQuality", L"5"},
-    {L"Quality And Performance", L"GrassQuality", L"2"},
+    {L"Quality And Performance", L"TerrainQuality", L"2"},
+    {L"Quality And Performance", L"GrassQuality", L"3"},
     {L"Quality And Performance", L"ScreenSpaceReflections", L"2"},
     {L"Quality And Performance", L"ShadowQuality", L"3"},
     {L"Quality And Performance", L"ScreenSpaceShadows", L"0"},
     {L"Quality And Performance", L"MotionBlur", L"0"},
     {L"Quality And Performance", L"Bloom", L"1"},
-    {L"Quality And Performance", L"VolumetricFog", L"3"},
+    {L"Quality And Performance", L"VolumetricFog", L"2"},
     {L"Quality And Performance", L"SubSurfaceScattering", L"1"},
-    {L"Quality And Performance", L"LongRangeShadows", L"2"},
+    {L"Quality And Performance", L"LongRangeShadows", L"1"},
     {L"Quality And Performance", L"ClothSimulation", L"0"},
 };
 

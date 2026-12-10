@@ -1908,6 +1908,7 @@ struct IkHand
 {
     bool valid = false, rotValid = false;
     float pos[3] = {};
+    float grab[3] = {}; // GRAB POINT: where grabs test from (character frame)
     float rot[4] = {0, 0, 0, 1};
 };
 // The game's in-hand weapon bone's name hash (the drawn gun's link +0x20; bone 460 with 588 bones, 468 with NVGs).
@@ -1939,7 +1940,7 @@ struct IkShared
     float writtenFore[2][4] = {};
     bool haveWrittenFore[2] = {};
     // WEAPON SOCKET: Prop_RightHand (the gun's attach bone) at the weapon hand's controller.
-    int prop = -1;
+    int prop = -1, propLeft = -1; // Prop_RightHand, Prop_LeftHand (the palm points)
     int propHand[2] = {-1, -1};          // Prop_LeftHand / Prop_RightHand (MAGAZINE DROP HOLD: the dropped magazine's bone)
     // BONE MOTION LOG (settings::kBoneMotionLog, test, 2026-12-03): the player's movement (IkFrame: speed m/s, sector
     // 0 still, 1 forward, 2 left, 3 right, 4 back, -1 between) and, per bone of the head's parent chain (head first),
@@ -2004,7 +2005,7 @@ struct IkShared
         bool have = false;
         float written[7] = {}, base[7] = {}; // pos xyz, rot xyzw
     };
-    RelEdit relRoot, relSpine, relShoulder[2], relHead;
+    RelEdit relRoot, relSpine, relShoulder[2], relHead, relHips; // (relHips: CROUCH IK's drop)
     float bodyOffApplied[3] = {}; // the root offset in the pose now (character frame), taken off the head point
     unsigned long long bodyOffTick = 0;
     uintptr_t ownerHandle = 0;    // the handle object attachments to the owner point at (the gun link's +0x18)
@@ -2024,6 +2025,10 @@ struct IkShared
     // gun's model transform as last driven (for the grab test); the weapon side.
     bool gunHandLeftValid = false;
     float gunHandLeft[7] = {0, 0, 0, 0, 0, 0, 1};
+    // HANDS ON THE GUN (2026-12-10, user: "tie the hand mesh to their original socketed positions on the weapons like we do
+    // in MOHW"): each hand in the gun's frame as the game's own animation holds it (pos xyz, rot xyzw), low-passed.
+    float animHandRel[2][7] = {{0, 0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 1}};
+    bool animHandRelValid[2] = {};
     bool twoHanded = false, gunRootValid = false;
     float gunRoot[7] = {0, 0, 0, 0, 0, 0, 1};
     int weaponSide = 1;
@@ -2040,12 +2045,15 @@ struct IkShared
     // MANUAL RELOAD (2026-12-02): body bones for the chest pouches; at point 6, the chest (Spine2) and the body's
     // forward / up in the character's frame (forward from the feet to the toes, up from the hips to the neck).
     int spine2 = -1, holsterChest = -1, foot[2] = {-1, -1}, toe[2] = {-1, -1};
+    int upLeg[2] = {-1, -1}, leg[2] = {-1, -1}; // CROUCH IK: thigh, calf (by name)
+    float crouchDrop = 0.0f;                    // CROUCH IK: the head drop the body made this frame (m)
+    float leanShift[3] = {};                    // LEAN + CROUCH IK: how far they moved the head this frame (character frame, m)
     bool chestValid = false;
     float chestPos[3] = {}, bodyFwd[3] = {0, 1, 0}, bodyUp[3] = {0, 0, 1}, holsterChestPos[3] = {};
     // BODY SLOTS (settings.h): each box's centre in the character's frame and the boxes' rotation (the body's facing), from the
     // last stage; the slot each hand holds (-1 none).
     float slotCenter[settings::kSlotCount][3] = {};
-    float slotQ[4] = {0, 0, 0, 1};
+    float slotQ[settings::kSlotCount][4] = {}; // each box's rotation (character frame): the chest's or the hips' (2026-12-10)
     bool slotValid = false;
     int slotHeld[2] = {-1, -1};
     // WEAPON PROFILES: the magazine box [0] and the secondary grip box [1] (character frame; the gun's rotation), when last set.
@@ -2669,6 +2677,14 @@ int MeshSlot(uintptr_t comp, int position)
     return position;
 }
 
+bool IsKnownMeshId(uint64_t id)
+{
+    for (const MeshSlotId& m : kMeshSlotIds)
+        if (m.id == id)
+            return true;
+    return false;
+}
+
 void MeshHideFrame(uintptr_t entity)
 {
     using namespace settings;
@@ -2685,6 +2701,11 @@ void MeshHideFrame(uintptr_t entity)
     }
     const uintptr_t meshVt = Base() + 0x45E2BD0;
     int piece = 0;
+    // (2026-12-10, user: another player didn't have the same face parts hidden) Each piece's id, slot (by id = named, else
+    // its position) and state, logged whenever the player's set of pieces changes.
+    char listing[2048];
+    int at = 0;
+    uint64_t signature = 1469598103934665603ull;
     for (unsigned i = 0; i < count && i < 256 && piece < kMeshPieces; ++i)
     {
         uintptr_t c = 0, vt = 0;
@@ -2695,6 +2716,16 @@ void MeshHideFrame(uintptr_t entity)
         {
             const int slot = MeshSlot(c, piece); // MESH IDS
             const bool want = kHideBodyAll || (slot >= 0 && slot < kMeshPieces && !kMeshShown[slot]);
+            {
+                uintptr_t res = 0;
+                uint64_t id = 0;
+                if (Read(c + 0x38, &res) && res)
+                    Read(res + 0x10, &id);
+                signature = (signature ^ id ^ (static_cast<uint64_t>(want) << 63)) * 1099511628211ull;
+                if (at < static_cast<int>(sizeof(listing)) - 96)
+                    at += snprintf(listing + at, sizeof(listing) - at, "\n    piece %2d: id %llX -> slot %2d (%s)%s", piece, static_cast<unsigned long long>(id), slot,
+                                   slot != piece || IsKnownMeshId(id) ? "by id" : "by position: id not known", want ? " HIDDEN" : "");
+            }
             if (want)
             {
                 if (!(flags & 4u))
@@ -2713,6 +2744,13 @@ void MeshHideFrame(uintptr_t entity)
         ++piece;
     }
     snprintf(gMeshNote, sizeof(gMeshNote), "%d pieces on the player", piece);
+    static uint64_t lastSignature = 0;
+    if (piece && signature != lastSignature)
+    {
+        lastSignature = signature;
+        listing[at] = 0;
+        BPVR_LOG("mesh hide: %d body pieces on the player:%s", piece, listing);
+    }
 }
 
 // Degrees about +X (pitch), +Z (yaw), +Y (roll) -- right, up, forward in the character's / a controller's frame --
@@ -3689,7 +3727,7 @@ bool SlotInside(const IkShared& s, int i, const float p[3])
     float d[3], inv[4], l[3];
     for (int k = 0; k < 3; ++k)
         d[k] = p[k] - s.slotCenter[i][k];
-    QConj(s.slotQ, inv);
+    QConj(s.slotQ[i], inv);
     QuatRotate(inv, d, l);
     for (int k = 0; k < 3; ++k)
         if (std::fabs(l[k]) > 0.005f * settings::kSlotSizeCm[i][k])
@@ -3839,7 +3877,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         if (grip && !was[side])
         {
             const bool onBarrel = s.twoHanded && side == 1 - s.weaponSide;
-            int i = !onBarrel && s.target[side].valid ? SlotResolve(s, s.target[side].pos) : -1;
+            int i = !onBarrel && s.target[side].valid ? SlotResolve(s, s.target[side].grab) : -1;
             if (i == settings::kSlotPouch)
                 i = -1;
             s.slotHeld[side] = i;
@@ -3865,18 +3903,18 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     int hover[2] = {-1, -1};
     for (int side = 0; side < 2; ++side)
         if (s.target[side].valid)
-            hover[side] = SlotResolve(s, s.target[side].pos);
+            hover[side] = SlotResolve(s, s.target[side].grab);
     slotview::Box boxes[slotview::kBoxes];
-    float wq[4];
-    QuatMul(frameRot, s.slotQ, wq);
-    NormalizeQuat(wq);
+    float wq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     for (int i = 0; i < settings::kSlotCount; ++i)
     {
         slotview::Box& b = boxes[i];
         float r[3];
         QuatRotate(frameRot, s.slotCenter[i], r);
-        const double world[3] = {player[0] + r[0], player[1] + r[1], player[2] + r[2]};
-        b.valid = stereo::WorldToTracking(world, wq, b.pos, b.rot);
+        const double world[3] = {r[0], r[1], r[2]}; // (relative to the player: WorldToTrackingRel)
+        QuatMul(frameRot, s.slotQ[i], wq);
+        NormalizeQuat(wq);
+        b.valid = stereo::WorldToTrackingRel(world, wq, b.pos, b.rot);
         for (int k = 0; k < 3; ++k)
             b.size[k] = settings::kSlotSizeCm[i][k] * 0.01f;
         const bool ready = settings::kSlotPriority[i] > 0 && SlotActive(i);
@@ -3897,13 +3935,13 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         QuatRotate(frameRot, s.gunBoxCenter[g], r);
         QuatMul(frameRot, s.gunBoxQ[g], q);
         NormalizeQuat(q);
-        const double world[3] = {player[0] + r[0], player[1] + r[1], player[2] + r[2]};
-        b.valid = stereo::WorldToTracking(world, q, b.pos, b.rot);
+        const double world[3] = {r[0], r[1], r[2]}; // (relative to the player: WorldToTrackingRel)
+        b.valid = stereo::WorldToTrackingRel(world, q, b.pos, b.rot);
         const float* size = g == 0 ? settings::kMagBoxSizeCm : settings::kGripBoxSizeCm;
         for (int k = 0; k < 3; ++k)
             b.size[k] = size[k] * 0.01f;
         const int off = 1 - s.weaponSide;
-        const bool inside = s.target[off].valid && InGunBox(s.gunBoxCenter[g], s.gunBoxQ[g], size, s.target[off].pos);
+        const bool inside = s.target[off].valid && InGunBox(s.gunBoxCenter[g], s.gunBoxQ[g], size, s.target[off].grab);
         b.state = g == 1 && s.twoHanded ? slotview::kHeld : inside ? slotview::kHover : slotview::kReady;
     }
     slotview::Publish(boxes);
@@ -4329,6 +4367,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     }
     const Xf root = XfOf(s.gunRoot, s.gunRoot + 3);
     const Xf hand = XfOf(s.target[off].pos, s.target[off].rot);
+    const float* grabP = s.target[off].grab; // GRAB POINT: the grabs test from it (the hand itself stays the wrist target)
     const Xf magHome = XfMul(root, r.restMag); // the magazine's place, character frame
     auto moveToHand = [&](float* pulledOut) {
         const Xf moveModel = XfMul(hand, r.grabOff);
@@ -4538,8 +4577,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     {
     case kIdle:
     {
-        const float d = Dist3(hand.p, magHome.p);
-        if (pressed && InGunBox(s.gunBoxCenter[0], s.gunBoxQ[0], settings::kMagBoxSizeCm, hand.p)) // (WEAPON PROFILES: the magazine box)
+        const float d = Dist3(grabP, magHome.p);
+        if (pressed && InGunBox(s.gunBoxCenter[0], s.gunBoxQ[0], settings::kMagBoxSizeCm, grabP)) // (WEAPON PROFILES: the magazine box)
         {
             r.grabOff = XfMul(XfInv(hand), XfMul(root, r.restMove));
             r.haveGrab = true;
@@ -4913,14 +4952,14 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         }
         float pouch[3];
         PouchCentre(s, pouch); // (BODY SLOTS: the pouch slot's box)
-        const float d = Dist3(hand.p, pouch);
+        const float d = Dist3(grabP, pouch);
         // Where the hand was, in the body's axes (forward, down from Spine2), to tune the zone.
         float rel[3];
         for (int k = 0; k < 3; ++k)
-            rel[k] = hand.p[k] - s.chestPos[k];
+            rel[k] = grabP[k] - s.chestPos[k];
         const float fwd = rel[0] * s.bodyFwd[0] + rel[1] * s.bodyFwd[1] + rel[2] * s.bodyFwd[2];
         const float down = -(rel[0] * s.bodyUp[0] + rel[1] * s.bodyUp[1] + rel[2] * s.bodyUp[2]);
-        if (SlotResolve(s, hand.p) == settings::kSlotPouch) // (BODY SLOTS: the pouch box, if no higher slot takes the hand)
+        if (SlotResolve(s, grabP) == settings::kSlotPouch) // (BODY SLOTS: the pouch box, if no higher slot takes the hand)
         {
             if (gunHook && !r.gameDropSeen && !g_mdCancelDrop.exchange(true))
                 BPVR_LOG("early pouch grab: the game hasn't dropped the old magazine yet (%llu ms after the pull): its drop is cancelled", now - r.pullAt);
@@ -5125,6 +5164,9 @@ unsigned long long g_eyeTraceTick = 0;
 unsigned long long g_headPivotTick = 0;
 std::mutex g_leanMutex;                 // UPPER BODY LEAN (stereo.cpp SetLean): the head offset in the world, m
 float g_leanWorld[3] = {};
+std::atomic<float> g_crouchDz{0.0f};             // CROUCH IK: the headset's height change (world m, stereo.cpp)
+std::atomic<unsigned long long> g_crouchTick{0};
+std::atomic<float> g_crouchDropOut{0.0f};        // CROUCH IK: the head drop the body made (m), for the camera
 unsigned long long g_leanTick = 0;
 std::atomic<float> g_leanStickX{0.0f}, g_leanStickY{0.0f}; // past the input radius: the left stick (view frame)
 std::atomic<unsigned long long> g_leanStickTick{0};
@@ -5255,6 +5297,17 @@ bool FreshGunAim(void* iface, GunAim* aim)
     return aim->valid && GetTickCount64() - aim->tick <= 250;
 }
 
+// (2026-12-10, world markers) The gun's aim direction now, for the game-camera check in stereo.cpp. False when stale.
+bool GunAimDirection(float out[3])
+{
+    std::lock_guard<std::mutex> lock(g_aimMutex);
+    if (!g_gunAim.valid || GetTickCount64() - g_gunAim.tick > 250)
+        return false;
+    for (int k = 0; k < 3; ++k)
+        out[k] = g_gunAim.dir[k];
+    return true;
+}
+
 double* AimOriginHook(void* iface, void* a, void* b, void* c)
 {
     double* r = g_origAimOrigin(iface, a, b, c);
@@ -5360,6 +5413,9 @@ void NoRecoilFrame()
     Write(iface + 0x170, static_cast<uint8_t>(1));
     ++g_recoilDropped;
 }
+// (2026-12-10: turning the game camera with these angles -- source 0 -- was tried for "the camera follows the head":
+// live, NO effect on the game camera at all (yaw and pitch, median 0.000 camera rad per unit over 15-frame runs). The
+// game camera only turns with the right stick.)
 
 float* AimPointHook(void* iface, float* out, void* a, void* b)
 {
@@ -9549,12 +9605,92 @@ void ShooterLegsCounter(const IkShared& s, uintptr_t bones, std::vector<float>& 
     g_legsCounterDeg.store(ang * 57.29578f, std::memory_order_relaxed);
 }
 
+
+// MOVEMENT FOLLOWS THE HEAD + BODY FACES MOVEMENT (2026-12-10; settings::kMoveFollowsHead, kRootFacesCamera 3). The game
+// moves the player relative to its camera's yaw (stereo.cpp SetRawCameraYaw); the XInput hook (hooks.cpp) turns the
+// left stick by head yaw - camera yaw, so forward = where the head looks, and notes the way the player is moving (world
+// yaw) for the root to face; it is kept when the stick is let go.
+std::atomic<float> g_rawCamYaw{0.0f};
+std::atomic<unsigned long long> g_rawCamYawTick{0};
+std::atomic<float> g_moveFaceYaw{0.0f};
+std::atomic<bool> g_haveMoveFace{false};
+
+bool HeadYawNow(float* yaw)
+{
+    if (!g_headTargetTick || GetTickCount64() - g_headTargetTick > 250)
+        return false;
+    float q[4], f[3];
+    memcpy(q, g_headTarget, sizeof(q));
+    const float fwd[3] = {0.0f, 1.0f, 0.0f};
+    QuatRotate(q, fwd, f);
+    if (f[0] * f[0] + f[1] * f[1] < 1e-4f)
+        return false;
+    *yaw = std::atan2(-f[0], f[1]);
+    return true;
+}
+bool HandsCenterYaw(float* yaw); // BODY FACES THE HANDS (kRootFacesCamera 4), below the world hands
+extern float g_hipsModel[3]; // (BODY FACES THE HANDS: the hips as posed, below)
+extern bool g_haveHips;
+// TIMED BODY TURN (2026-12-10, user: "a wide curve over 5 seconds would have most of the body movement near the end of
+// that 5 seconds rather than linear"; later: the chest's follow time too). A new facing (over 15 deg from the one being
+// turned to) starts a turn from where it is now, over `seconds` along kBodyTurnCurve (t^2 / t^3: slow start, most of it
+// at the end); smaller changes move the end of the turn under way. The result never moves faster than maxRate (rad/s,
+// at least the curve's own top speed), so a moved end or a restart can't jump (a jump read as a stutter).
+struct TimedYaw
+{
+    float from = 0.0f, to = 0.0f, out = 0.0f;
+    bool have = false;
+    std::chrono::steady_clock::time_point start, last;
+
+    float Update(float target, float seconds, float maxRate)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const float turnS = std::fmax(0.0f, seconds);
+        if (!have)
+        {
+            from = to = out = target;
+            start = now - std::chrono::seconds(60);
+            last = now;
+            have = true;
+            return out;
+        }
+        const float dt = static_cast<float>(std::fmin(0.1, std::chrono::duration<double>(now - last).count()));
+        last = now;
+        if (std::fabs(std::remainder(target - to, 6.2831853f)) > 0.26f)
+        {
+            from = out;
+            to = target;
+            start = now;
+        }
+        else
+            to = target;
+        float t = turnS > 0.0f ? static_cast<float>(std::chrono::duration<double>(now - start).count() / turnS) : 1.0f;
+        t = std::fmin(1.0f, std::fmax(0.0f, t));
+        switch (settings::kBodyTurnCurve)
+        {
+        case 1: t = t * t; break;                                       // relaxed: most of it late
+        case 2: t = t * t * t; break;                                   // more relaxed
+        case 3: t = 1.0f - (1.0f - t) * (1.0f - t); break;              // steep: most of it early
+        case 4: t = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); break; // more steep
+        default: break;                                                 // linear
+        }
+        const float want = std::remainder(from + std::remainder(to - from, 6.2831853f) * t, 6.2831853f);
+        const float span = std::fabs(std::remainder(to - from, 6.2831853f));
+        const float rate = turnS > 0.0f ? std::fmax(maxRate, 3.0f * span / turnS * 1.2f) : 1000.0f;
+        const float step = std::remainder(want - out, 6.2831853f);
+        const float maxStep = rate * std::fmax(dt, 0.001f);
+        out = std::remainder(out + std::fmax(-maxStep, std::fmin(maxStep, step)), 6.2831853f);
+        return out;
+    }
+};
+TimedYaw g_legsTurn, g_chestTurn;
+
 // ROOT FACES THE CAMERA (settings::kRootFacesCamera): the camera's yaw in the character's (capsule's) frame, radians,
 // +left (1 the game camera, 2 the headset). False when off or the source is stale. The root's rotation is then the
 // base facing turned by it; the head lock's turn limit is measured from it (the body's facing is no longer the capsule's).
 static bool RootFaceYaw(const float frameRot[4], float* yaw)
 {
-    const int faceMode = std::clamp(settings::kRootFacesCamera, 0, 2);
+    const int faceMode = std::clamp(settings::kRootFacesCamera, 0, 5);
     if (!faceMode)
         return false;
     const unsigned long long tnow = GetTickCount64();
@@ -9567,6 +9703,65 @@ static bool RootFaceYaw(const float frameRot[4], float* yaw)
     }
     else if (faceMode == 2 && g_headTargetTick && tnow - g_headTargetTick < 250)
         memcpy(wq, g_headTarget, sizeof(wq));
+    else if (faceMode >= 3)
+    {
+        // The way the player moves (kept when stopping) / between the hands; before any, the head. Turned to as timed below.
+        static float smooth = 0.0f;
+        static bool have = false;
+        static std::chrono::steady_clock::time_point last;
+        const auto now = std::chrono::steady_clock::now();
+        float target = 0.0f;
+        static float held = 0.0f;
+        static bool haveHeld = false;
+        if (faceMode == 4 && HandsCenterYaw(&target))
+        {
+            // (CHEST TURN LIMIT: at most kChestTurnLimitDeg either side of the head, staying on its side past it.)
+            float head4 = 0.0f;
+            if (HeadYawNow(&head4))
+            {
+                static float lastRel = 0.0f;
+                const float lim = settings::kChestTurnLimitDeg * 0.0174533f;
+                const float rel = std::remainder(target - head4, 6.2831853f);
+                float c = std::fmax(-lim, std::fmin(lim, rel));
+                if (std::fabs(rel) > lim && (c > 0.0f) != (lastRel > 0.0f) && std::fabs(lastRel) > 0.5f * lim)
+                    c = lastRel > 0.0f ? lim : -lim;
+                lastRel = c;
+                target = std::remainder(head4 + c, 6.2831853f);
+            }
+            held = target; // (4: between the hands; held while they're down)
+            haveHeld = true;
+        }
+        else if (faceMode == 4 && haveHeld)
+            target = held;
+        else if ((faceMode == 3 || faceMode == 5) && g_haveMoveFace.load(std::memory_order_relaxed)) // (5: the legs)
+        {
+            target = g_moveFaceYaw.load(std::memory_order_relaxed);
+            // (2026-12-10, user: "feet facing need a limit. Start with 90 to either side of forward, once reached, they need
+            // to rotate in inverse so they don't spin around the body") Past kLegsFaceLimitDeg from the head's facing (10 deg
+            // either way of it to switch back and forth), the legs face the opposite way: moving backward, not turning round.
+            static bool backward = false;
+            float head = 0.0f;
+            if (settings::kLegsFaceLimitDeg < 179.0f && HeadYawNow(&head))
+            {
+                const float rel = std::fabs(std::remainder(target - head, 6.2831853f)) * 57.29578f;
+                if (!backward && rel > settings::kLegsFaceLimitDeg + 10.0f)
+                    backward = true;
+                else if (backward && rel < settings::kLegsFaceLimitDeg - 10.0f)
+                    backward = false;
+            }
+            else
+                backward = false;
+            if (backward)
+                target = std::remainder(target + 3.14159265f, 6.2831853f);
+        }
+        else if (!HeadYawNow(&target))
+            return false;
+        smooth = g_legsTurn.Update(target, settings::kBodyTurnSeconds, 3.1416f); // TIMED BODY TURN (above)
+        have = true;
+        last = now;
+        wq[2] = std::sin(0.5f * smooth);
+        wq[3] = std::cos(0.5f * smooth);
+    }
     else
         return false;
     float inv[4], rel[4], f[3];
@@ -9867,8 +10062,21 @@ void ApplyPoseEdits(int point)
         const float a = faceYaw + kRootBaseFacing;
         faceQ[2] = std::sin(0.5f * a);
         faceQ[3] = std::cos(0.5f * a);
+        // (2026-12-10, user: "a hard stutter when turning and moving at times, kind of like how the root anim used to flash
+        // when it passed 180 degrees") The angle wraps at +-180 deg from the capsule (walking backward with Body faces 3 / 5),
+        // which flips the quaternion's sign: the same rotation, but blended against last frame's it passes through nothing.
+        // Kept on the same side as the last one written.
+        static float lastFaceQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (faceQ[2] * lastFaceQ[2] + faceQ[3] * lastFaceQ[3] < 0.0f)
+        {
+            faceQ[2] = -faceQ[2];
+            faceQ[3] = -faceQ[3];
+        }
+        if (!dry)
+            memcpy(lastFaceQ, faceQ, sizeof(lastFaceQ));
     }
-    const bool bodyEdits = BodyEditsOn() || s.relRoot.have || s.relSpine.have || s.relShoulder[0].have || s.relShoulder[1].have || s.relHead.have;
+    const bool bodyEdits = BodyEditsOn() || s.relRoot.have || s.relSpine.have || s.relShoulder[0].have || s.relShoulder[1].have || s.relHead.have ||
+                           s.relHips.have || settings::kCrouchIk;
     if (!capture && !(s.headOn || s.armsOn || s.weaponOn || animOff || bodyEdits || faceCam))
         return;
     uintptr_t pose = 0;
@@ -9879,6 +10087,44 @@ void ApplyPoseEdits(int point)
     raw.resize(static_cast<size_t>(h.count) * 8);
     if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
         return;
+    // HANDS ON THE GUN: at the LAST stage before any edit -- the game's own final pose, its hand IK onto the gun included
+    // (2026-12-10, user: the off hand "doesn't seem to be the exact grip the game has": the capture stage was before that
+    // IK) -- each hand in the gun's
+    // frame (the gun = its drive bone's place), low-passed over ~0.15 s so the walk's sway doesn't shake the grip.
+    if (!dry && point == kLastEditPoint && settings::kHandsOnGun && s.gunGripValid && s.gunDriveBone >= 0 && s.gunDriveBone < h.count)
+    {
+        static std::vector<float> animModel;
+        WalkParents(s.parents, raw, &animModel);
+        const int gb = s.gunDriveBone;
+        const Xf gun = XfOf(&animModel[8 * static_cast<size_t>(gb)], &animModel[8 * static_cast<size_t>(gb) + 4]);
+        const Xf gunInv = XfInv(gun);
+        for (int side = 0; side < 2; ++side)
+        {
+            const int hb = s.hand[side];
+            if (hb < 0 || hb >= h.count)
+                continue;
+            const Xf rel = XfMul(gunInv, XfOf(&animModel[8 * static_cast<size_t>(hb)], &animModel[8 * static_cast<size_t>(hb) + 4]));
+            float* r = s.animHandRel[side];
+            if (!s.animHandRelValid[side])
+            {
+                memcpy(r, rel.p, sizeof(rel.p));
+                memcpy(r + 3, rel.q, sizeof(rel.q));
+                s.animHandRelValid[side] = true;
+                continue;
+            }
+            const float a = 0.25f;
+            float q[4];
+            memcpy(q, rel.q, sizeof(q));
+            if (q[0] * r[3] + q[1] * r[4] + q[2] * r[5] + q[3] * r[6] < 0.0f)
+                for (float& c : q)
+                    c = -c;
+            for (int k = 0; k < 3; ++k)
+                r[k] += (rel.p[k] - r[k]) * a;
+            for (int k = 0; k < 4; ++k)
+                r[3 + k] += (q[k] - r[3 + k]) * a;
+            NormalizeQuat(r + 3);
+        }
+    }
     if (capture && settings::kBoneMotionLog)
         BoneMotionCapture(s, raw, h.count); // BONE MOTION LOG (test): the animation's own pose, before our edits
     if (dry)
@@ -10008,7 +10254,77 @@ void ApplyPoseEdits(int point)
         ++g_rootFaced;
         ShooterLegsCounter(s, h.bones, raw, animQ, faceQ, h.count); // SHOOTER STANCE LEGS
     }
+    // SPLIT BODY FACING (Body faces 5, 2026-12-10, user: "legs follow movement direction, chest follows hands, and hips
+    // blend between the two"): the root faces the way the player moves (as mode 3, timed); the chest is turned on to the
+    // hands' facing (mode 4's, held while the hands are down; timed: kChestTurnSeconds on the same curve, at most 90 deg):
+    // the hips take kBodySplitHips of that turn (their legs turned back, so the legs keep the movement facing), the rest is
+    // spread evenly up the spine to the chest (user: "the stomach shows blending back to the hips").
+    // Each turn is about the model's up axis: local' = conj(parent) * Rz * parent * local.
+    if (faceCam && settings::kRootFacesCamera == 5 && s.hips > 0 && s.spine > 0 && s.parents[s.spine] == s.hips)
+    {
+        static float held = 0.0f;
+        static bool haveHeld = false;
+        float handsWorld = 0.0f;
+        if (HandsCenterYaw(&handsWorld))
+        {
+            held = handsWorld;
+            haveHeld = true;
+        }
+        if (haveHeld)
+        {
+            float f[3];
+            const float fwd[3] = {0.0f, 1.0f, 0.0f};
+            QuatRotate(s.frameRot, fwd, f);
+            const float capsuleYaw = std::atan2(-f[0], f[1]);
+            const float chestWorld = g_chestTurn.Update(held, settings::kChestTurnSeconds, 6.2832f);
+            float want = std::remainder(chestWorld - capsuleYaw - faceYaw, 6.2831853f);
+            // Past 90 deg either way it stays on the side it was on (at +-180 the sign would flip from one frame to the next).
+            static float lastDelta = 0.0f;
+            const float lim = settings::kChestTurnLimitDeg * 0.0174533f;
+            float delta = std::fmax(-lim, std::fmin(lim, want));
+            if (std::fabs(want) > lim && (delta > 0.0f) != (lastDelta > 0.0f) && std::fabs(lastDelta) > 0.5f * lim)
+                delta = lastDelta > 0.0f ? lim : -lim;
+            lastDelta = delta;
+            static std::vector<float> split;
+            WalkParents(s.parents, raw, &split);
+            const float hipShare = std::fmax(0.0f, std::fmin(1.0f, settings::kBodySplitHips));
+            auto turn = [&](int b, float th) {
+                const int p = s.parents[b];
+                if (p < 0 || p >= h.count)
+                    return;
+                const float* pq = &split[8 * static_cast<size_t>(p) + 4];
+                const float rz[4] = {0.0f, 0.0f, std::sin(0.5f * th), std::cos(0.5f * th)};
+                float pc[4], t1[4], d[4], nl[4];
+                QConj(pq, pc);
+                QuatMul(rz, pq, t1);
+                QuatMul(pc, t1, d);
+                QuatMul(d, &raw[8 * static_cast<size_t>(b) + 4], nl);
+                WriteLocalRot(h.bones, raw, b, nl);
+            };
+            turn(s.hips, hipShare * delta);
+            // The spine from the hips' child up to the chest: the rest of the turn, spread evenly.
+            int chain[16];
+            int nChain = 0;
+            for (int b = s.chest; b >= 0 && b < h.count && b != s.hips && nChain < 16; b = s.parents[b] == 0xFFFF ? -1 : s.parents[b])
+                chain[nChain++] = b;
+            if (nChain == 0 || s.parents[chain[nChain - 1]] != s.hips)
+            {
+                chain[0] = s.spine; // (the chest isn't above the spine: the spine alone, as before)
+                nChain = 1;
+            }
+            for (int i = 0; i < nChain; ++i)
+                turn(chain[i], (1.0f - hipShare) * delta / static_cast<float>(nChain));
+            for (int c = 0; c < h.count; ++c)
+                if (s.parents[c] == s.hips && c != s.spine)
+                    turn(c, -hipShare * delta); // the legs under the hips: back to the movement facing
+        }
+    }
     WalkParents(s.parents, raw, &model);
+    if (s.hips >= 0 && s.hips < h.count)
+    {
+        memcpy(g_hipsModel, &model[8 * static_cast<size_t>(s.hips)], sizeof(g_hipsModel)); // (BODY FACES THE HANDS: the origin)
+        g_haveHips = true;
+    }
     if (capture)
     {
         if (s.head >= 0)
@@ -10128,6 +10444,111 @@ void ApplyPoseEdits(int point)
                 }
             }
         }
+        // CROUCH IK (settings.h). The head's target = its place now + the lean's horizontal offset + the headset's height
+        // change (character frame). The spine pivot keeps its distance L to the head: it drops (never rises; at most
+        // kCrouchMaxCm, and only with the legs found) to T.z - sqrt(L^2 - horizontal^2), and the torso is turned rigidly at
+        // it toward T (this replaces the lean's tip). The feet's places are kept for the legs, below.
+        auto fromTo = [](const float* u, const float* v, float* q) {
+            const float lu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]), lv = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            q[0] = q[1] = q[2] = 0.0f;
+            q[3] = 1.0f;
+            if (lu < 1e-6f || lv < 1e-6f)
+                return;
+            q[0] = u[1] * v[2] - u[2] * v[1];
+            q[1] = u[2] * v[0] - u[0] * v[2];
+            q[2] = u[0] * v[1] - u[1] * v[0];
+            q[3] = lu * lv + (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]);
+            if (q[3] < 1e-6f * lu * lv)
+                q[0] = q[1] = q[2] = 0.0f, q[3] = 1.0f; // (opposite: not reached here)
+            NormalizeQuat(q);
+        };
+        // (LEAN + CROUCH SHIFT, for the view anchor: the head before the lean / crouch edits.)
+        WalkParents(s.parents, raw, &model);
+        float headBefore[3] = {};
+        if (s.head >= 0)
+            memcpy(headBefore, &model[8 * static_cast<size_t>(s.head)], sizeof(headBefore));
+        bool crouchOn = false, legsOk = false;
+        float crouchDrop = 0.0f, crouchHeadZ = 0.0f;
+        float footPos[2][3] = {}, footRot[2][4] = {};
+        if (settings::kCrouchIk && settings::kFirstPerson && settings::PositionalHeadOn() && s.spine >= 0 && s.hips >= 0 && s.head >= 0 &&
+            GetTickCount64() - g_crouchTick.load(std::memory_order_relaxed) < 250)
+        {
+            WalkParents(s.parents, raw, &model);
+            legsOk = true;
+            for (int side = 0; side < 2 && legsOk; ++side)
+            {
+                const int up = s.upLeg[side], kn = s.leg[side], ft = s.foot[side];
+                if (up < 0 || kn < 0 || ft < 0 || up >= h.count || kn >= h.count || ft >= h.count || s.parents[kn] != up || s.parents[ft] != kn)
+                    legsOk = false;
+                else
+                {
+                    memcpy(footPos[side], &model[8 * static_cast<size_t>(ft)], sizeof(footPos[side]));
+                    memcpy(footRot[side], &model[8 * static_cast<size_t>(ft) + 4], sizeof(footRot[side]));
+                }
+            }
+            float lw[3] = {0.0f, 0.0f, g_crouchDz.load(std::memory_order_relaxed)};
+            {
+                std::lock_guard<std::mutex> lock(g_leanMutex);
+                if (g_leanTick && GetTickCount64() - g_leanTick < 250)
+                {
+                    lw[0] = g_leanWorld[0];
+                    lw[1] = g_leanWorld[1];
+                }
+            }
+            float inv[4], off[3];
+            QConj(s.frameRot, inv);
+            QuatRotate(inv, lw, off);
+            const float* S = &model[8 * static_cast<size_t>(s.spine)];
+            const float* H = &model[8 * static_cast<size_t>(s.head)];
+            float T[3] = {H[0] + off[0], H[1] + off[1], H[2] + off[2]};
+            const float u[3] = {H[0] - S[0], H[1] - S[1], H[2] - S[2]};
+            const float L = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+            crouchHeadZ = H[2];
+            if (L > 0.2f)
+            {
+                float dx = T[0] - S[0], dy = T[1] - S[1];
+                float dxy = std::sqrt(dx * dx + dy * dy);
+                const float maxXY = 0.9f * L;
+                if (dxy > maxXY)
+                {
+                    T[0] = S[0] + dx * maxXY / dxy;
+                    T[1] = S[1] + dy * maxXY / dxy;
+                    dxy = maxXY;
+                }
+                const float pivotZ = T[2] - std::sqrt(L * L - dxy * dxy);
+                crouchDrop = legsOk ? std::fmax(0.0f, std::fmin(settings::kCrouchMaxCm * 0.01f, S[2] - pivotZ)) : 0.0f;
+                const float v[3] = {T[0] - S[0], T[1] - S[1], T[2] - (S[2] - crouchDrop)};
+                // (2026-12-10, user: looking down and left, "the left shoulder comes forward and right shoulder goes backward")
+                // The shortest turn from u to v twists about the vertical when u leans (u x v has an up part): built instead
+                // as two tilts from straight up -- up -> v after the inverse of up -> u -- which never turns the shoulders.
+                {
+                    const float zUp[3] = {0.0f, 0.0f, 1.0f};
+                    float qu[4], qv[4], qui[4];
+                    fromTo(zUp, u, qu);
+                    fromTo(zUp, v, qv);
+                    QConj(qu, qui);
+                    QuatMul(qv, qui, leanQ);
+                    NormalizeQuat(leanQ);
+                }
+                leaning = true;
+                crouchOn = true;
+            }
+        }
+        // The hips' drop: down the model's up axis, in the hips' parent's frame.
+        moved |= applyRel(s.relHips, s.hips, crouchOn && crouchDrop > 0.0005f, [&](const float* base, float* out) {
+            const uint16_t p = s.parents[s.hips];
+            const float d[3] = {0.0f, 0.0f, -crouchDrop};
+            float l[3] = {d[0], d[1], d[2]};
+            if (p != 0xFFFF && p < h.count)
+            {
+                float pi[4];
+                QConj(&model[8 * static_cast<size_t>(p) + 4], pi);
+                QuatRotate(pi, d, l);
+            }
+            for (int k = 0; k < 3; ++k)
+                out[k] = base[k] + l[k];
+            memcpy(out + 3, base + 3, 4 * sizeof(float));
+        });
         if (s.spine >= 0 && s.hips >= 0)
             moved |= applyRel(s.relSpine, s.spine, turn != 0.0f || leaning, [&](const float* base, float* out) {
                 const float qt[4] = {0.0f, 0.0f, std::sin(0.5f * turn), std::cos(0.5f * turn)};
@@ -10143,6 +10564,86 @@ void ApplyPoseEdits(int point)
             });
         if (moved)
             WalkParents(s.parents, raw, &model);
+        // CROUCH IK, the legs: each thigh / calf turned (two-bone IK, the knee bending the way it bent) so the foot is back
+        // where it was before the hips dropped, with its rotation kept.
+        if (crouchOn && legsOk && crouchDrop > 0.0005f)
+        {
+            for (int side = 0; side < 2; ++side)
+            {
+                const int up = s.upLeg[side], kn = s.leg[side], ft = s.foot[side];
+                const float* A = &model[8 * static_cast<size_t>(up)];
+                const float* B = &model[8 * static_cast<size_t>(kn)];
+                const float* C = &model[8 * static_cast<size_t>(ft)];
+                const float* F = footPos[side];
+                const float AB[3] = {B[0] - A[0], B[1] - A[1], B[2] - A[2]}, BC[3] = {C[0] - B[0], C[1] - B[1], C[2] - B[2]};
+                const float a = std::sqrt(AB[0] * AB[0] + AB[1] * AB[1] + AB[2] * AB[2]), b = std::sqrt(BC[0] * BC[0] + BC[1] * BC[1] + BC[2] * BC[2]);
+                float AF[3] = {F[0] - A[0], F[1] - A[1], F[2] - A[2]};
+                float d = std::sqrt(AF[0] * AF[0] + AF[1] * AF[1] + AF[2] * AF[2]);
+                if (a < 0.05f || b < 0.05f || d < 1e-4f)
+                    continue;
+                const float dir[3] = {AF[0] / d, AF[1] / d, AF[2] / d};
+                d = std::fmax(std::fabs(a - b) + 0.001f, std::fmin(a + b - 0.001f, d));
+                const float cosA = std::fmax(-1.0f, std::fmin(1.0f, (a * a + d * d - b * b) / (2.0f * a * d)));
+                const float sinA = std::sqrt(std::fmax(0.0f, 1.0f - cosA * cosA));
+                const float along = AB[0] * dir[0] + AB[1] * dir[1] + AB[2] * dir[2];
+                float pole[3] = {AB[0] - dir[0] * along, AB[1] - dir[1] * along, AB[2] - dir[2] * along};
+                float pl = std::sqrt(pole[0] * pole[0] + pole[1] * pole[1] + pole[2] * pole[2]);
+                if (pl < 1e-4f)
+                {
+                    // A straight leg: the knee goes the body's forward.
+                    const float fw[3] = {0.0f, 1.0f, 0.0f};
+                    QuatRotate(bodyQ, fw, pole);
+                    const float al = pole[0] * dir[0] + pole[1] * dir[1] + pole[2] * dir[2];
+                    for (int k = 0; k < 3; ++k)
+                        pole[k] -= dir[k] * al;
+                    pl = std::sqrt(pole[0] * pole[0] + pole[1] * pole[1] + pole[2] * pole[2]);
+                    if (pl < 1e-4f)
+                        continue;
+                }
+                float knee[3], kneeRel[3];
+                for (int k = 0; k < 3; ++k)
+                {
+                    knee[k] = A[k] + dir[k] * a * cosA + pole[k] / pl * a * sinA;
+                    kneeRel[k] = knee[k] - A[k];
+                }
+                float q1[4], thighRot[4], parentInv[4], local[4];
+                fromTo(AB, kneeRel, q1);
+                QuatMul(q1, &model[8 * static_cast<size_t>(up) + 4], thighRot);
+                QConj(&model[8 * static_cast<size_t>(s.parents[up]) + 4], parentInv);
+                QuatMul(parentInv, thighRot, local);
+                WriteLocalRot(h.bones, raw, up, local);
+                float calfRot1[4], cRel[3], kf[3], q2[4], calfRot2[4], thighInv[4];
+                QuatMul(q1, &model[8 * static_cast<size_t>(kn) + 4], calfRot1);
+                QuatRotate(q1, BC, cRel);
+                for (int k = 0; k < 3; ++k)
+                    kf[k] = F[k] - knee[k];
+                fromTo(cRel, kf, q2);
+                QuatMul(q2, calfRot1, calfRot2);
+                QConj(thighRot, thighInv);
+                QuatMul(thighInv, calfRot2, local);
+                WriteLocalRot(h.bones, raw, kn, local);
+                float calfInv[4];
+                QConj(calfRot2, calfInv);
+                QuatMul(calfInv, footRot[side], local);
+                WriteLocalRot(h.bones, raw, ft, local);
+            }
+            WalkParents(s.parents, raw, &model);
+        }
+        // The camera's share (stereo.cpp): how far the body has lowered the head.
+        {
+            const float drop = crouchOn && s.head >= 0 ? std::fmax(0.0f, crouchHeadZ - model[8 * static_cast<size_t>(s.head) + 2]) : 0.0f;
+            s.crouchDrop = drop;
+            g_crouchDropOut.store(drop, std::memory_order_relaxed);
+            for (int k = 0; k < 3; ++k)
+                s.leanShift[k] = s.head >= 0 ? model[8 * static_cast<size_t>(s.head) + k] - headBefore[k] : 0.0f;
+            static unsigned long long nextLog = 0;
+            if (crouchOn && crouchDrop > 0.02f && GetTickCount64() >= nextLog)
+            {
+                nextLog = GetTickCount64() + 2000;
+                BPVR_LOG("crouch ik: headset %+.0f cm -> hips down %.0f cm, head down %.0f cm (legs %s)", g_crouchDz.load() * 100.0f, crouchDrop * 100.0f,
+                         drop * 100.0f, legsOk ? "bent" : "NOT FOUND");
+            }
+        }
         // Shoulders: outward (away from the body), up, forward in the body's frame (above).
         bool shouldersMoved = false;
         for (int side = 0; side < 2; ++side)
@@ -10346,9 +10847,52 @@ void ApplyPoseEdits(int point)
         memcpy(s.gunWritten, &raw[8 * static_cast<size_t>(gb)], sizeof(s.gunWritten));
         ++s.gunDrives;
         edited |= gunDriven;
+        // HANDS ON THE GUN (settings::kHandsOnGun): the weapon hand -- and the off hand while it holds the gun -- go where
+        // the game's animation holds the gun (learnt at the capture stage), rotation too; the gun stays where the
+        // controller put it (re-written under its possibly moved parent).
+        const bool socketHands = settings::kHandsOnGun && s.armsOn;
+        if (socketHands)
+        {
+            bool handMoved = false;
+            for (int side = 0; side < 2; ++side)
+            {
+                if (!s.animHandRelValid[side] || !s.target[side].valid || (side != s.weaponSide && !twoHand))
+                    continue;
+                Xf hand = XfMul(root, XfOf(s.animHandRel[side], s.animHandRel[side] + 3));
+                // (2026-12-10, user: "the left places the hand on the weapon at the wrist") The off hand: the animation's
+                // rotation, but placed so its PALM (Prop_LeftHand / Prop_RightHand) sits on the gun's wb-HandLeft, not its
+                // wrist bone.
+                const int palm = side ? s.prop : s.propLeft;
+                if (side != s.weaponSide && s.gunHandLeftValid && palm >= 0 && palm < h.count && s.parents[palm] == s.hand[side])
+                {
+                    float sock[3], palmOff[3];
+                    QuatRotate(root.q, s.gunHandLeft, sock);
+                    QuatRotate(hand.q, &raw[8 * static_cast<size_t>(palm)], palmOff);
+                    for (int k = 0; k < 3; ++k)
+                        hand.p[k] = root.p[k] + sock[k] - palmOff[k];
+                }
+                const IkHand saved = s.target[side];
+                memcpy(s.target[side].pos, hand.p, sizeof(hand.p));
+                memcpy(s.target[side].rot, hand.q, sizeof(hand.q));
+                s.target[side].rotValid = true;
+                WalkParents(s.parents, raw, &model);
+                handMoved |= ArmIk(s, side, model, raw, h.bones);
+                s.target[side] = saved;
+            }
+            if (handMoved)
+            {
+                WalkParents(s.parents, raw, &model);
+                const Xf parent2 = XfOf(&model[8 * static_cast<size_t>(s.parents[gb])], &model[8 * static_cast<size_t>(s.parents[gb]) + 4]);
+                const Xf local2 = XfMul(XfInv(parent2), root);
+                WriteLocalPos(h.bones, raw, gb, local2.p);
+                WriteLocalRot(h.bones, raw, gb, local2.q);
+                memcpy(s.gunWritten, &raw[8 * static_cast<size_t>(gb)], sizeof(s.gunWritten));
+                edited = true;
+            }
+        }
         // The off hand onto the gun's wb-HandLeft: its arm IK solved again with that target (the hand keeps the
         // controller's rotation), then the real target back for the next frame's grab test.
-        if (twoHand && s.armsOn)
+        if (twoHand && s.armsOn && !(socketHands && s.animHandRelValid[off]))
         {
             const IkHand saved = s.target[off];
             float hp[3];
@@ -10405,6 +10949,59 @@ void ApplyPoseEdits(int point)
         const float rootYaw = std::atan2(2.0f * (rr[3] * rr[2] + rr[0] * rr[1]), 1.0f - 2.0f * (rr[1] * rr[1] + rr[2] * rr[2]));
         const float fy = std::remainder(rootYaw - kRootBaseFacing, 6.2831853f);
         const float q[4] = {0.0f, 0.0f, std::sin(0.5f * fy), std::cos(0.5f * fy)};
+        // (2026-12-10, user: "Grip slots for the body need to follow the chest exactly") The upper body's slots (spine,
+        // chest, shoulders) turn with the CHEST: its frame from the shoulders (right) and the spine to the neck (up), so
+        // they follow its turn and lean; the hip slots with the hips (right from thigh to thigh, up = the model's).
+        float chestQ[4], hipsQ[4];
+        memcpy(chestQ, q, sizeof(chestQ));
+        memcpy(hipsQ, q, sizeof(hipsQ));
+        auto basis = [&](const float* rightIn, const float* upIn, float* out) {
+            float rt[3] = {rightIn[0], rightIn[1], rightIn[2]}, up[3] = {upIn[0], upIn[1], upIn[2]};
+            auto norm = [](float* v) {
+                const float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                if (l < 1e-5f)
+                    return false;
+                for (int k = 0; k < 3; ++k)
+                    v[k] /= l;
+                return true;
+            };
+            if (!norm(rt) || !norm(up))
+                return false;
+            float fw[3] = {up[1] * rt[2] - up[2] * rt[1], up[2] * rt[0] - up[0] * rt[2], up[0] * rt[1] - up[1] * rt[0]}; // up x right
+            if (!norm(fw))
+                return false;
+            const float rt2[3] = {fw[1] * up[2] - fw[2] * up[1], fw[2] * up[0] - fw[0] * up[2], fw[0] * up[1] - fw[1] * up[0]}; // fwd x up
+            const float ey[3] = {0.0f, 1.0f, 0.0f}, ex[3] = {1.0f, 0.0f, 0.0f};
+            float q1[4], x1[3], q2[4];
+            QFromTo(ey, fw, q1);
+            QuatRotate(q1, ex, x1);
+            QFromTo(x1, rt2, q2);
+            QuatMul(q2, q1, out);
+            NormalizeQuat(out);
+            return true;
+        };
+        auto at = [&](int b) { return &model[8 * static_cast<size_t>(b)]; };
+        if (s.shoulder[0] > 0 && s.shoulder[1] > 0 && s.neck > 0 && s.spine > 0 && s.shoulder[0] < h.count && s.shoulder[1] < h.count &&
+            s.neck < h.count && s.spine < h.count)
+        {
+            float rt[3], up[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                rt[k] = at(s.shoulder[1])[k] - at(s.shoulder[0])[k];
+                up[k] = at(s.neck)[k] - at(s.spine)[k];
+            }
+            if (!basis(rt, up, chestQ))
+                memcpy(chestQ, q, sizeof(chestQ));
+        }
+        if (s.upLeg[0] > 0 && s.upLeg[1] > 0 && s.upLeg[0] < h.count && s.upLeg[1] < h.count)
+        {
+            float rt[3];
+            const float up[3] = {0.0f, 0.0f, 1.0f};
+            for (int k = 0; k < 3; ++k)
+                rt[k] = at(s.upLeg[1])[k] - at(s.upLeg[0])[k];
+            if (!basis(rt, up, hipsQ))
+                memcpy(hipsQ, q, sizeof(hipsQ));
+        }
         const int hipBone = s.legs > 0 ? s.legs : s.hips;
         const int anchor[settings::kSlotCount] = {s.spine, s.spine, s.chest, s.chest, hipBone, hipBone, s.shoulder[0], s.shoulder[1], s.chest};
         bool ok = true;
@@ -10419,11 +11016,12 @@ void ApplyPoseEdits(int point)
             float off[3], r[3];
             for (int k = 0; k < 3; ++k)
                 off[k] = settings::kSlotOffCm[i][k] * 0.01f;
-            QuatRotate(q, off, r);
+            const float* sq = (i == 4 || i == 5) ? hipsQ : chestQ;
+            QuatRotate(sq, off, r);
+            memcpy(s.slotQ[i], sq, sizeof(s.slotQ[i]));
             for (int k = 0; k < 3; ++k)
                 s.slotCenter[i][k] = model[8 * static_cast<size_t>(b) + k] + r[k];
         }
-        memcpy(s.slotQ, q, sizeof(q));
         s.slotValid = ok;
     }
     if ((edited || (animOff && settings::kModelPoseWhole)) && kPointMirrorsModel[point])
@@ -12173,6 +12771,52 @@ WorldHand g_worldHand[2];
 unsigned long long g_handTick = 0;
 float g_viewHand[2][3] = {};
 bool g_viewHandValid[2] = {};
+double g_playerWorld[3] = {}; // (BODY FACES THE HANDS: the capsule's place, set by IkFrame)
+float g_frameRotWorld[4] = {0, 0, 0, 1}; // (and the character frame's rotation)
+float g_hipsModel[3] = {};               // (the hips in the character frame as last posed)
+bool g_haveHips = false;
+unsigned long long g_playerWorldTick = 0;
+
+// BODY FACES THE HANDS (kRootFacesCamera 4, experimental; 2026-12-10, user: "an experimental body facing where the body
+// adjusts to the center point between the hands"): the world yaw from the head (between the eyes) to the point between
+// the two controllers, flat. False when the hands or the eyes are stale or that point is within 8 cm of the head
+// (horizontally: hands down at the sides) -- the facing is then held.
+bool HandsCenterYaw(float* yaw)
+{
+    // (2026-12-10) From the BODY, not the eyes (user: looking down "the shoulders still seemed to yaw in the opposite
+    // direction of the head" -- the eyes moving left put the hands to their right). The origin = the capsule's place,
+    // flat. And (user: hands at the sides of the hips flipped it) the point between the hands is pushed forward along
+    // the last facing by how far it is below the eyes past 30 cm (1:1, at most 60 cm), so low hands can't read as behind.
+    static float lastYaw = 0.0f;
+    static bool haveLast = false;
+    const unsigned long long now = GetTickCount64();
+    if (!g_worldHand[0].valid || !g_worldHand[1].valid || now - g_handTick > 250 || now - g_eyeTick > 250 || now - g_playerWorldTick > 250)
+        return false;
+    float fwdYaw = lastYaw;
+    if (!haveLast && !HeadYawNow(&fwdYaw))
+        fwdYaw = 0.0f;
+    const double eyeZ = (g_eyeWorld[0][2] + g_eyeWorld[1][2]) * 0.5;
+    const double mid[3] = {(g_worldHand[0].pos[0] + g_worldHand[1].pos[0]) * 0.5, (g_worldHand[0].pos[1] + g_worldHand[1].pos[1]) * 0.5,
+                           (g_worldHand[0].pos[2] + g_worldHand[1].pos[2]) * 0.5};
+    const double bias = std::fmin(0.6, std::fmax(0.0, (eyeZ - mid[2]) - 0.3));
+    // The origin: the hips (as last posed, in the world), else the capsule.
+    double origin[2] = {g_playerWorld[0], g_playerWorld[1]};
+    if (g_haveHips)
+    {
+        float hw[3];
+        QuatRotate(g_frameRotWorld, g_hipsModel, hw);
+        origin[0] += hw[0];
+        origin[1] += hw[1];
+    }
+    const double vx = mid[0] - std::sin(fwdYaw) * bias - origin[0];
+    const double vy = mid[1] + std::cos(fwdYaw) * bias - origin[1];
+    if (vx * vx + vy * vy < 0.12 * 0.12)
+        return false;
+    *yaw = static_cast<float>(std::atan2(-vx, vy));
+    lastYaw = *yaw;
+    haveLast = true;
+    return true;
+}
 
 // Each frame on the game thread (from ExactHeadPoint): bones, hook, targets. True when the head lock is on (the
 // pose read at the callback then holds our head; the neutral learns from the hook's clean copy).
@@ -12201,6 +12845,9 @@ void RestoreGunBone(IkShared& s)
 
 bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose& e, const PoseHeader& frame, const double player[3])
 {
+    memcpy(g_playerWorld, player, sizeof(g_playerWorld));
+    memcpy(g_frameRotWorld, frame.rot, sizeof(g_frameRotWorld));
+    g_playerWorldTick = GetTickCount64();
     const bool headOn = settings::HeadFollowsHeadsetOn(), armsOn = settings::kArmIk, weaponOn = settings::kWeaponToController;
     const bool meshList = settings::ConsumeMeshListButton();
     if (!headOn && !armsOn && !weaponOn && !settings::kAnimationOff && !BodyEditsOn() && !meshList)
@@ -12249,6 +12896,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             s.head = BoneByName("Head", n);
             s.neck = s.head >= 0 && s.head < n && e.parents[s.head] != 0xFFFF ? e.parents[s.head] : -1;
             s.prop = BoneByName("Prop_RightHand", n);
+            s.propLeft = BoneByName("Prop_LeftHand", n);
             const char* names[2][3] = {{"LeftArm", "LeftForeArm", "LeftHand"}, {"RightArm", "RightForeArm", "RightHand"}};
             for (int side = 0; side < 2; ++side)
             {
@@ -12263,6 +12911,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             s.foot[1] = BoneByName("RightFoot", n);
             s.toe[0] = BoneByName("LeftToeBase", n);
             s.toe[1] = BoneByName("RightToeBase", n);
+            s.upLeg[0] = BoneByName("LeftUpLeg", n);
+            s.upLeg[1] = BoneByName("RightUpLeg", n);
+            s.leg[0] = BoneByName("LeftLeg", n);
+            s.leg[1] = BoneByName("RightLeg", n);
             BPVR_LOG("manual reload: Spine2 %d, Holster_Chest %d, feet %d / %d, toes %d / %d", s.spine2, s.holsterChest, s.foot[0],
                      s.foot[1], s.toe[0], s.toe[1]);
             BPVR_LOG("pose edits: owner %p, %d bones, Head %d (neck %d); left arm %d / %d / %d, right arm %d / %d / %d; Prop_RightHand %d, the "
@@ -12397,6 +13049,29 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         // pitch / yaw / roll settings about the controller's own axes, the same every launch (MOHW / AvP). It replaced
         // Calibrate hands (conj(controller) * the animated hand at the press: different at every press and launch).
         memcpy(t.pos, cpos, sizeof(t.pos));
+        {
+            // GRAB POINT (user: "a vector from the wrist target to the controller tip ... a point halfway along that vector
+            // segment"): halfway from the wrist target to the controller's tip (render model "tip", vr::ControllerTip;
+            // OpenVR x right / y up / z back -> ours x right / y forward / z up), plus the adjustment, in the controller's
+            // axes. Before the tip is known: 7 cm back from the tracking origin.
+            const float sgn = side ? 1.0f : -1.0f;
+            const float wrist[3] = {sgn * settings::kHandOutCm[side] * 0.01f, settings::kHandForwardCm[side] * 0.01f, settings::kHandUpCm[side] * 0.01f};
+            float tipVr[3], tip[3] = {0.0f, -0.07f, 0.0f};
+            float half = 1.0f; // (the fallback point itself)
+            if (vr::ControllerTip(side, tipVr))
+            {
+                tip[0] = tipVr[0];
+                tip[1] = -tipVr[2];
+                tip[2] = tipVr[1];
+                half = 0.5f;
+            }
+            const float local[3] = {(tip[0] - wrist[0]) * half, (tip[1] - wrist[1]) * half + settings::kGrabForwardCm * 0.01f,
+                                    (tip[2] - wrist[2]) * half + settings::kGrabUpCm * 0.01f};
+            float d[3];
+            QuatRotate(crot, local, d);
+            for (int k = 0; k < 3; ++k)
+                t.grab[k] = cpos[k] + d[k];
+        }
         t.rotValid = true;
         float hr[4];
         QEuler(settings::kHandPitchDeg[side], settings::kHandYawDeg[side], settings::kHandRollDeg[side], hr);
@@ -12560,11 +13235,11 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             if (grip && !gripWas && usable && !magBusy)
             {
                 // WEAPON PROFILES: the off hand inside the secondary grip box (it replaced the barrel line's radius / reach).
-                const bool onBarrel = InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].pos);
+                const bool onBarrel = InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].grab);
                 s.twoHanded = onBarrel;
                 float d[3];
                 for (int k = 0; k < 3; ++k)
-                    d[k] = s.target[off].pos[k] - s.gunBoxCenter[1][k];
+                    d[k] = s.target[off].grab[k] - s.gunBoxCenter[1][k];
                 BPVR_LOG("two-handed grip: %s (%s hand %.1f cm from the grip box's centre)", onBarrel ? "ON" : "not in the grip box",
                          off ? "right" : "left", std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f);
             }
@@ -13275,7 +13950,11 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
                 static bool have = false;
                 if (ok && settings::ViewAnchorOn())
                 {
-                    const double rel[3] = {out[0] - player[0], out[1] - player[1], out[2] - player[2]};
+                    // (2026-12-10) The lean / crouch IK's own head shift is kept out of the smoothing and added back as is: the
+                    // view follows the lean at once (the anchor only smooths the animation).
+                    float shiftW[3] = {};
+                    QuatRotate(modelH.rot, g_ik.leanShift, shiftW);
+                    const double rel[3] = {out[0] - shiftW[0] - player[0], out[1] - shiftW[1] - player[1], out[2] - shiftW[2] - player[2]};
                     const auto now = std::chrono::steady_clock::now();
                     const double dt = have ? std::chrono::duration<double>(now - at).count() : 1.0;
                     const double jump = std::sqrt((rel[0] - sm[0]) * (rel[0] - sm[0]) + (rel[1] - sm[1]) * (rel[1] - sm[1]) + (rel[2] - sm[2]) * (rel[2] - sm[2]));
@@ -13291,7 +13970,7 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
                     at = now;
                     have = true;
                     for (int k = 0; k < 3; ++k)
-                        out[k] = player[k] + sm[k];
+                        out[k] = player[k] + sm[k] + shiftW[k];
                 }
                 else
                     have = false;
@@ -13433,7 +14112,33 @@ void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot
     g_handTick = GetTickCount64();
 }
 
+// MOVEMENT FOLLOWS THE HEAD (above RootFaceYaw): stereo.cpp's game camera yaw; the XInput hook's stick turned to the
+// head and the way the player moves noted for the body (kRootFacesCamera 3).
+void SetRawCameraYaw(float yaw)
+{
+    g_rawCamYaw.store(yaw, std::memory_order_relaxed);
+    g_rawCamYawTick.store(GetTickCount64(), std::memory_order_relaxed);
+}
+void MoveStick(float* x, float* y)
+{
+    float head = 0.0f;
+    if (!settings::kMoveFollowsHead || !x || !y || !HeadYawNow(&head) || GetTickCount64() - g_rawCamYawTick.load(std::memory_order_relaxed) > 250)
+        return;
+    const float d = std::remainder(head - g_rawCamYaw.load(std::memory_order_relaxed), 6.2831853f);
+    const float c = std::cos(d), s = std::sin(d);
+    const float nx = *x * c - *y * s, ny = *x * s + *y * c;
+    *x = nx;
+    *y = ny;
+}
+void NoteMoveInput(float x, float y)
+{
+    if (x * x + y * y < 0.09f || GetTickCount64() - g_rawCamYawTick.load(std::memory_order_relaxed) > 250)
+        return;
+    g_moveFaceYaw.store(std::remainder(g_rawCamYaw.load(std::memory_order_relaxed) + std::atan2(-x, y), 6.2831853f), std::memory_order_relaxed);
+    g_haveMoveFace.store(true, std::memory_order_relaxed);
+}
 void ScopeForStamp(vr::ScopeStamp* out) { ScopeForStampImpl(out); } // (OPTICS)
+bool GunAimDir(float out[3]) { return GunAimDirection(out); } // (world markers: game-camera check)
 
 void SetEyeWorld(const double eyes[2][3])
 {
@@ -14763,6 +15468,14 @@ void SetLean(const float world[3], float stickX, float stickY)
     g_leanStickY.store(stickY, std::memory_order_relaxed);
     g_leanStickTick.store(GetTickCount64(), std::memory_order_relaxed);
 }
+
+// CROUCH IK (stereo.cpp): the headset's height change in, the body's head drop out.
+void SetCrouchTarget(float dz)
+{
+    g_crouchDz.store(dz, std::memory_order_relaxed);
+    g_crouchTick.store(GetTickCount64(), std::memory_order_relaxed);
+}
+float CrouchDrop() { return settings::kCrouchIk ? g_crouchDropOut.load(std::memory_order_relaxed) : 0.0f; }
 
 bool LeanStick(float* x, float* y)
 {

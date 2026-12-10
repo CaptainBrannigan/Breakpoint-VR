@@ -35,6 +35,11 @@ inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbac
 inline bool kTaaPerEyeHistory = true;      // each eye its own TAA history, previous camera and ping-pong in the game's one
                                            // TAA object (taa.cpp); off: the eyes share it as the game does (ghosting)
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
+// VR SHARPENING (2026-12-10, user: in stereo the AA "blurs a bit too much"; sharpen.cpp): a contrast-adaptive sharpen
+// (AMD CAS's) on each eye's half at Present, before SteamVR gets it. 0 = off.
+inline float kVrSharpen = 0.0f;
+// (2026-12-10, user: it "does add shimmer to grass") The most sharpening may change a pixel (0..1 of full brightness); 0 = no limit.
+inline float kVrSharpenLimit = 0.05f;
 inline bool kAntiAliasing = true;          // off: the AA flag, Temporal Injection and the TAA jitter, all off
 inline bool kReflections = false;           // screen-space reflections (the menu's lowest quality still has them on)
 inline bool kLensFlare = false;            // lens flare (not in the menu)
@@ -69,11 +74,38 @@ inline bool kPositionalHead = true;        // head movement moves the camera (re
 // headset's height at the recenter; recenter then only takes the facing and the spot on the floor. 0 = the recenter's.
 inline float kStandingHeightCm = 141.5f;
 inline char gStandingNote[72] = "set it standing straight";
+// AUTO STANDING HEIGHT (2026-12-10, user: "a solution for keeping the body and head centered on the player without having
+// to constantly recenter"; stereo.cpp): SteamVR only gives the floor and the headset's live height, not the player's, so
+// it is measured -- the top end of the headset's height while looking about level: it rises to a higher one in ~2 s and
+// sinks to a lower one (within 15 cm: not a crouch) over ~60 s. Written into the standing eye height.
+inline bool kAutoStandingHeight = true;
+// RECENTRE CREEP (same request): while the head is within the lean's dead zone (below both lean starts, at most 15 cm; without lean,
+// 8 cm), the recentre spot follows it over this many seconds, so drift never becomes a lean or a walk. 0 = off.
+inline float kRecentreCreepS = 10.0f;
+// CROUCH IK (2026-12-10, user: "a crouch ik so that the head stays lined up to the camera when leaning down. It should
+// prioritize keeping the hips the exact distance from the head, so we can lean laterally and forward / backwards, but no
+// longer squishes the chest downwards"; game.cpp): the head's target = where the headset puts it (the lean's horizontal
+// offset + the headset's height change); the spine pivot keeps its distance to the head, dropping (never rising) to
+// reach it -- the hips go down with it, at most kCrouchMaxCm, the legs bend (two-bone IK) to keep the feet where they
+// were -- and the torso turns rigidly at the spine to point at it. The camera then takes the body's drop off its own
+// height change (stereo.cpp), so it isn't lowered twice. First person, positional head on.
+inline bool kCrouchIk = true;
+inline float kCrouchMaxCm = 60.0f;
 // UPPER BODY LEAN (2026-12-02; stereo.cpp / game.cpp): the head's horizontal movement leans the upper body (the camera
 // rides the head), up to the camera radius; past the input radius the lean walks you (left stick), up to full at the max
 // radius, shaped by the curve (0 linear, 1 relaxed, 2 more relaxed, 3 steep, 4 more steep). First person only.
 inline bool kLean = true;
 inline float kLeanCameraCm = 25.0f;
+// POSITIONAL MOVEMENT (2026-12-10, user: "a positional movement mode rather than lean to move by default"; stereo.cpp):
+// 0 off (the lean only leans), 1 lean to move (past the lean starts the lean walks you, the settings below), 2 follow:
+// past the lean radius (kLeanCameraCm) the body walks toward where you are -- input from kFollowMinInput at the radius up
+// to full kFollowRampCm past it -- until it is within kFollowStopCm of you (never to exact centre: AvP's close radius
+// made it hunt), and the recentre spot moves with the body, so the world stays put around you.
+inline const char* const kPositionalMoveNames[3] = {"Off", "Lean to move", "Body Follows"};
+inline int kPositionalMove = 2;
+inline float kFollowStopCm = 10.0f;
+inline float kFollowRampCm = 30.0f;
+inline float kFollowMinInput = 0.35f;
 inline float kLeanFwdStartCm = 65.0f, kLeanFwdMaxCm = 65.0f;   // forward / back: input begins, full
 inline float kLeanSideStartCm = 65.0f, kLeanSideMaxCm = 65.0f; // lateral: input begins, full
 inline int kLeanFwdCurve = 0, kLeanSideCurve = 0;              // 0 linear, 1 relaxed, 2 more relaxed, 3 steep, 4 more steep
@@ -96,6 +128,10 @@ inline bool kArmIk = true;                // arms follow the controllers (the gu
 inline int kIkHandBone[2] = {-1, -1};      // the IK's end bone per side (left, right): -1 = LeftHand / RightHand by name;
                                            // the chain is it, its parent and its grandparent
 inline char gIkHandNote[2][72] = {"-1 = LeftHand", "-1 = RightHand"}; // live notes (game thread)
+// HANDS ON THE GUN (2026-12-10; game.cpp): while the gun is held, the weapon hand -- and the off hand while it holds the
+// gun -- are put where the game's own animation holds the gun (the hand in the gun's frame, learnt from the animation
+// each frame), not at the controller; the gun itself still follows the controller.
+inline bool kHandsOnGun = true;
 inline bool kWeaponToController = true;   // the gun follows Prop_RightHand (game.cpp GUN ATTACHMENT); without the arm IK
                                            // Prop_RightHand also goes to the weapon hand's controller (game.cpp WEAPON SOCKET)
 inline bool kGunUseGrip = true;            // (2026-11-29) the gun held by its grip bone wb-HandRight on the IK'd hand bone (the
@@ -274,7 +310,7 @@ inline bool FirstPersonFeatures() { return !kThirdPersonMode; }
 //   2 First Person Smoothed: as 1, with the view anchor settings shown (on by default) and, while it is on, the settings
 //     it overrides hidden (head movement moves the view, animation strength, the lean section).
 constexpr int kViewProfileCount = 3;
-inline int kViewProfile = 1;
+inline int kViewProfile = 2; // (2026-12-10, user: First Person Smoothed is the default for now; Immersive stays selectable)
 inline bool kRecenterOnMenuExit = false; // (per profile) recenter + standing height when a menu closes (stereo.cpp)
 inline const char* const kViewProfileNames[kViewProfileCount] = {"Third Person", "First Person Immersive", "First Person Smoothed"};
 // VIEW ANCHOR (2026-12-06, user: "I want to always ensure the head is lined up exactly with the camera every single
@@ -284,14 +320,15 @@ inline const char* const kViewProfileNames[kViewProfileCount] = {"Third Person",
 // (0 = unsmoothed: whatever animation the keep settings let through), the headset's full positional offset on top; the
 // head is pinned to the camera at the last stage, position (the neck moved, head sticks 2) and rotation (exactly the
 // headset's). While on, these are masked like FirstPersonFeatures() masks (never written): head sticks -> 2, head
-// follows headset on, head look max off, head rotation from animation off, positional head on, upper body lean off.
+// follows headset on, head look max off, head rotation from animation off, positional head on. (The lean works with it since
+// 2026-12-10: its head shift is kept out of the smoothing, game.cpp.)
 inline bool kViewAnchor = false;
 inline int kViewAnchorSmoothMs = 400;
 inline bool ViewAnchorOn() { return kViewAnchor && kFirstPerson && FirstPersonFeatures(); }
 inline int HeadSticksMode() { return ViewAnchorOn() ? 2 : 0; } // (the "Head sticks to the view" setting was removed 2026-12-06)
 inline bool HeadFollowsHeadsetOn() { return kHeadFollowsHeadset || ViewAnchorOn(); }
 inline bool PositionalHeadOn() { return kPositionalHead || ViewAnchorOn(); }
-inline bool LeanOn() { return kLean && kFirstPerson && FirstPersonFeatures() && !ViewAnchorOn(); }
+inline bool LeanOn() { return kLean; } // (2026-12-10, user: "The leaning mechanics should be available to all view modes")
 // WHOLE BODY INTO THE MODEL POSE (2026-11-29; game.cpp): at the last stage our whole pose goes into the model-space
 // pose [owner+0x200], where the game blends its raise / ADS transitions; off = only the head / arm / gun subtrees.
 inline bool kModelPoseWhole = true;
@@ -333,6 +370,12 @@ inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
 inline float kHandForwardCm[2] = {-15.0f, -15.0f};
 inline float kHandUpCm[2] = {4.5f, 4.5f};
 inline float kHandOutCm[2] = {3.5f, 3.5f};
+// GRAB POINT (2026-12-10, user: "make it so the grip interaction is centered between the base of the controller and tip,
+// should just need a 1 time offset calibration"): where grabs test from (body slots, magazine, pouch, secondary grip),
+// halfway from the wrist target (above) to the controller's tip (its render model's "tip"), plus this adjustment along the
+// controller's own axes, one for both hands.
+inline float kGrabForwardCm = 0.0f; // (adjustment from halfway between the wrist target and the controller's tip)
+inline float kGrabUpCm = 0.0f;
 // Hand rotation (2026-11-29, fixed mapping as in MOHW / AvP; Calibrate hands removed): the controller -> hand bone
 // rotation, about the controller's own axes, degrees: pitch (right axis), yaw (up axis), roll (forward axis). Saved.
 inline float kHandPitchDeg[2] = {-49.0f, -49.0f};
@@ -377,7 +420,39 @@ inline bool kAnimKeep[kBodyParts] = {true, true, true, false, false, false, fals
 // base facing turned to 1 the game camera's yaw, 2 the headset's yaw (in the character's frame); its position stays.
 // Works with Animation off on or off. Dashboard "Lock root to camera forward" in Skeleton (2026-12-03, user: it fixed the
 // body facing; the head turn limit is measured from it, game.cpp RootFaceYaw).
-inline int kRootFacesCamera = 2;
+// (2026-12-10, user: "we always want the body facing movement direction") 3 = the way the player moves (the stick's
+// direction, held when stopping); 4 (experimental, user: "the body adjusts to the center point between the hands") = from
+// the head toward the point between the controllers, held while the hands are down. game.cpp RootFaceYaw.
+inline int kRootFacesCamera = 3;
+// TIMED BODY TURN (modes 3 / 4; game.cpp RootFaceYaw): a new facing is turned to over this long, along the curve (0 linear,
+// 1-2 relaxed: slow start, most of the turn at the end; 3-4 steep: most of it at the start).
+// Body faces 3 / 5: the legs face the way the player moves up to this far either side of the head's facing, then the
+// opposite way (moving backward instead of turning round). 180 = no limit.
+inline float kLegsFaceLimitDeg = 90.0f;
+inline float kBodyTurnSeconds = 5.0f;
+inline int kBodyTurnCurve = 2;
+// SPLIT BODY FACING (Body faces 5; game.cpp): the share of the chest's turn toward the hands the hips take (the spine the rest).
+inline float kBodySplitHips = 0.5f;
+// (Body faces 5) The chest's follow of the hands, timed like the body turn (same curve), seconds.
+inline float kChestTurnSeconds = 0.3f;
+// (2026-12-10, user: "the chest can point behind the player ... a limit, current default to 80 degrees, to how far to the
+// sides the chest can go. That way if both hands go behind the body the chest won't follow") Body faces 5: the chest's turn
+// from the legs; 4: the body's from the head. Past it, it stays at the limit on the side it was on.
+inline float kChestTurnLimitDeg = 80.0f;
+// MOVEMENT FOLLOWS THE HEAD (2026-12-10, user: "forward movement never followed the head"; hooks.cpp): the left stick turned
+// from the game camera's yaw (which moves the player) to the head's, so forward = where the head looks.
+inline bool kMoveFollowsHead = true;
+// CAMERA FOLLOWS HEAD (2026-12-10, user: "It is important we solve for this so that multiplayer allows the other player to
+// see facing direction"; stereo.cpp CAMERA STEER). The game camera only turns with the right stick, so the virtual pad's
+// right stick steers it (closed loop) to where the head looks, yaw and pitch; the view no longer turns with the game
+// camera but with our own turn (the controller's turn stick, kTurnSpeedDeg). When the game holds its camera (the stick
+// doesn't move it: vehicles, scenes) the view goes back to following it, and steering is tried again every 3 s.
+inline bool kCameraFollowsHead = true;
+inline float kTurnSpeedDeg = 120.0f;
+// (2026-12-10, user: the world markers "are a bit slow to place themselves, fast head movement takes them away") How hard
+// the right stick chases the head: full stick at this far off (it was 25 deg).
+inline float kCameraFollowFullDeg = 8.0f;
+inline char gCameraFollowNote[96] = "";
 // BONE MOTION LOG (test, 2026-12-03; game.cpp): every 5 s, the head's parent chain from the head down to the furthest
 // bone that moved -- each one's own yaw per movement direction and how much it turns / shifts, still vs moving.
 inline bool kBoneMotionLog = false;

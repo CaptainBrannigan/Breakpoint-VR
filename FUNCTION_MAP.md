@@ -3542,3 +3542,22 @@ logging the nearest GRB.exe pointer before each one, which is the owner's vtable
   GRB.exe+21166D0, +2618F70, +276B610, +2AC29E0, +2B92180, +33F9E90, +33FB5B0, +344AF80; right-row: +354E770.
   Next: decompile those, find the world -> screen projection the marker draws use, then feed it each eye's camera
   (or reproject the marker draws) and keep them out of the HUD shift.
+- **IMPORTANT (user, 2026-12-10):** the markers are placed from the GUN / controller direction, not the head: the game
+  camera follows the VR aim. Every game system that uses its camera's look direction is in the gun's frame, not the
+  head's (compass, prompts, look-at checks, ...). Keep in mind when anything look-related lands off.
+- 2026-12-10 trace results:
+  - The camera snapshot readers (GRB.exe+256CEC0 callers) are all distance checks, none projects to screen.
+  - GRB.exe+2574860 -> GRB.exe+626970 -> GRB.exe+6BECB0 is a projection through GetActiveCamera's view, BUT it is the
+    MAP's (2D: z dropped, rotated by heading; GRB.exe+25900C0 = map-rect bounds test). Caller GRB.exe+345FFE0 = compass
+    / map markers. Not the 3D world markers.
+  - GetActiveCamera (GRB.exe+10C27F0) has 109 callers; the 3D marker projection is among them but not found yet.
+  - stereo.cpp UpdateEyesLocked reads the main view's pose as the engine's camera update wrote it (the game camera)
+    and builds the eyes from its YAW only (smoothed) x the headset; the game camera's pitch is not used for the eyes.
+    The player's aim interface returns the gun (game.cpp VR AIM: AimPoint / AimOrigin / AimDir overrides), so the
+    tag (A in ADS) lands where the gun points.
+  - Live check added: "game camera check" log line every 2 s (camera vs head vs gun yaw / pitch, view vFOV).
+- **CORRECTION (live 2026-12-10 08:19-08:20, "game camera check"):** the game camera follows NEITHER the gun NOR the
+  head. Its yaw stayed 158.8 while the gun swung 50-66 deg away and the head 50 deg away; pitch always 0.0; view vFOV
+  50.0 deg. It only turns with the stick. So the world markers are projected with a level, stick-yawed, 50 deg camera:
+  fixed in the game's screen, which our HUD layer carries with the head. (The tags themselves land where the gun aims:
+  the aim-interface override.)

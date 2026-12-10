@@ -1,4 +1,4 @@
-# Breakpoint VR DLL (v0.85, 2026-12-07)
+# Breakpoint VR DLL (v0.85 + work to 2026-12-10)
 
 A `dxgi.dll` proxy for `GRB.exe` (DX11). Nothing in it patches game code (Denuvo): the only hooks are on system DLLs
 (Present in `dxgi.dll`, the game's own `xinput1_3.dll`). Game objects are changed only by data writes, by game
@@ -14,73 +14,137 @@ are only `d3d11.dll`, `USER32.dll`, `GDI32.dll` and `KERNEL32.dll`; `openvr_api.
 The log is `bpvr.log` in the game folder. The SteamVR action manifest and the default bindings (`bpvr_*.json`) are
 written there too, at connect.
 
+## Visual quality: resolution first
+
+**Render scale is by far the biggest thing for how the game looks in the headset — far more than anti-aliasing,
+sharpening or any graphics setting.** Raise it before anything else (left column, Rendering, "Render scale", up to
+2.0×; it applies after a game restart and needs window mode 1, see Setup). The defaults use 1.85×.
+
+- **Anti-aliasing can't make up for resolution.** The game's TAA blends each frame with the previous ones. At low
+  resolution that only trades jagged edges for blur and a smeared, shimmering image; at high resolution there is
+  little left for it to fix and it stays sharp.
+- **TAA shimmers when you turn your head.** Turning moves the whole image several pixels a frame, so the TAA throws
+  away more of its history and fine detail (grass, wires, fences) flickers; moving sideways barely shifts distant
+  things, so it holds there. More pixels per degree is what reduces this.
+- **Two views vs alternating eye.** With both eyes rendered every frame the TAA is strong (slightly too soft); with
+  alternating eye each eye only gets every other frame, so its AA is weaker. "VR sharpening" (Technical, Game effects)
+  takes the softness off, and "VR sharpening limit" keeps it from making grass shimmer.
+- Sharpening and AA are fine-tuning. If the image looks soft or crawls, check the render scale first.
+
 ## Setup
 - **The game's ADS view option must be first person** (not over the shoulder). The ADS features were built and tested
   with first-person ADS only.
-- **Defaults** (v0.85) are the author's tested settings, built in (`default_settings.h`, generated from
-  `configs/v0.85-2026-12-07/bpvr_settings.ini`): every key, the three view profiles and the M4's weapon profile.
-  `bpvr_settings.ini` in the game folder is read over them, so a key it lacks keeps the built-in value.
+- **Defaults** are the author's tested settings, built in (`default_settings.h`, generated from
+  `configs/defaults-2026-12-10/bpvr_settings.ini`): every key, the three view profiles, the weapon profiles and the
+  optic profiles. `bpvr_settings.ini` in the game folder is read over them, so a key it lacks keeps the built-in value.
+  The default view profile is First Person Smoothed.
 - **Game graphics baseline** (left column, Rendering, "Apply the game graphics baseline"): writes the author's game
-  graphics settings into `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`, then restart the game. Graphics only:
-  the whole `[Quality And Performance]` section plus Temporal Injection and Fog Blur, and window mode 1 (see below);
-  resolution, VSync, frame limits, FOV, HDR and the monitor are left alone. The first press keeps the old file as
-  `GRB.ini.bpvr_backup`. The game seems to save its own settings over GRB.ini on exit, so the next launch writes the
-  baseline once more before the game reads the file.
+  graphics settings (`configs/defaults-2026-12-10/GRB.ini`) into `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`,
+  then restart the game. Graphics only: the whole `[Quality And Performance]` section plus Temporal Injection and Fog
+  Blur, and window mode 1 (see below); resolution, VSync, frame limits, FOV, HDR and the monitor are left alone. The
+  first press keeps the old file as `GRB.ini.bpvr_backup`. The game seems to save its own settings over GRB.ini on
+  exit, so the next launch writes the baseline once more before the game reads the file.
 - **Window mode 1 (a windowed swap chain) is needed for render scale.** The mod renders larger than the window by
   enlarging a windowed swap chain; in exclusive fullscreen the buffer stays at the real size and render scale does
   nothing. The log's first `Present:` line says `windowed` or `fullscreen`.
 - **HDR off (untested):** the mod hands the back buffer to SteamVR in the format the game uses (8-bit RGBA without HDR);
   an HDR buffer would most likely show wrong colours in the headset.
 - **No frame limit** is best: a game FPS limit caps the headset's frame rate too.
+- **The game's look sensitivity high and look acceleration off** help the world markers keep up (see Head and camera).
 
-## Features (v0.85)
-- **Stereo:** the engine's own two views side by side with an exact per-eye frustum, alternating-eye rendering (one
-  eye per frame, the pair submitted together), render scale, TAA history per eye, sun tile fix, game-effect switches
-  (AA, sharpening, reflections, lens flare, depth of field, GI, volumetric fog, screen-space shadows).
-- **HUD per eye:** the in-game HUD and conversations are IPD-offset per eye, with HUD scale and distance. The search
-  for the HUD target runs when a menu closes or the HUD is shown.
-- **View profiles** (centre column, top): Third Person, First Person Immersive, First Person Smoothed (the head pinned
-  to a smoothed anchor). Each keeps its own values for the whole Body column. One button recenters and sets the
-  standing height; an option does it on leaving a menu.
-- **Body:** first-person head on the animated skeleton, positional head, lean, the **Shooter Stance** (with a gun in
-  the hands the body faces the aim with the ADS pose; the root is held and the legs turned back), arm IK to the
-  controllers, two-handed grip, body offsets in the body's facing frame.
+## Features
+- **Stereo:** the engine's own two views side by side with an exact per-eye frustum, or alternating-eye rendering (one
+  eye per frame, the pair submitted together); render scale; TAA history per eye (in alternating eye too); sun tile
+  fix; game-effect switches (AA, sharpening, reflections, lens flare, depth of field, GI, volumetric fog, screen-space
+  shadows); **VR sharpening** (AMD CAS on each eye at Present, with a per-pixel limit against shimmer).
+- **HUD per eye:** the in-game HUD and conversations are IPD-offset per eye, with HUD scale and distance. The HUD's
+  texture is looked for again when a menu closes, the HUD is shown, or 5 s pass with nothing offset (the game moves it
+  to another texture, seen in alternating eye).
+- **World markers** (tags, objectives) are placed by the game with its own camera, which the mod steers to your head
+  (below), so they sit on their targets in the view.
+- **View profiles** (centre column, top): Third Person, First Person Immersive, First Person Smoothed (the default; the
+  head pinned to a smoothed anchor; Immersive is kept but not maintained for now). Each keeps its own values for the
+  whole Body column. One button recenters and sets the standing height; an option does it on leaving a menu.
+- **Head and camera:**
+  - **Game camera follows the head** (Movement): the game camera only turns with the right stick, so the mod steers it
+    with the virtual right stick to where your head looks (yaw and pitch), and your view turns with its own turn
+    instead ("Turn speed"). Other players see where you look, and the game's look-based systems (world markers,
+    prompts) follow your head. "Camera follow: full stick at" sets how hard it chases. When the game holds its camera
+    (vehicles, scenes), the view follows the game camera and steering is retried every 3 s.
+  - **Stick forward = where you look:** the left stick is turned from the game camera's facing to your head's.
+  - **Auto standing height:** measured from the top of the headset's height while you look about level.
+  - **Recentre drift:** inside a small dead zone the recentre spot follows your head over "Recentre drift over"
+    (10 s), so slow drift never becomes a lean or a walk.
+- **Body:**
+  - first-person head on the animated skeleton, positional head, arm IK to the controllers, body offsets in the body's
+    facing frame, the **Shooter Stance** (with a gun in the hands the body faces the aim with the ADS pose);
+  - **Body faces** (Skeleton): 0 game, 1 camera, 2 head, 3 movement (legs face the way you move, up to "Legs face
+    movement within" 90° of the head, then backward instead of turning round), 4 hands, 5 split (legs to movement,
+    chest toward the point between the hands — from the hips, pushed forward when the hands are low — the hips taking
+    a share and the stomach blending up to the chest). Turns are timed on a curve ("Body turn time" / "Body turn
+    curve", "Split: chest follow time"), the chest at most "Split: chest turns at most" (80°) to either side, and none
+    can jump in a frame;
+  - **Crouch IK** (Lean): the hips keep their distance to the head and drop to follow it down, the torso tilts rigidly
+    (no twist), the legs bend with the feet planted; the camera isn't lowered twice.
+- **Lean and positional movement** (right column, Lean; every view profile): the upper body leans with your head up to
+  the lean radius. "Positional movement": Off, Lean to move (past the lean starts the lean walks you), or **Body
+  Follows** (the default: past the lean radius the body walks to you, ramping up with the distance, and stops within
+  "Follow: stop within" of you, never hunting for the exact centre; the recentre spot moves with it so the world stays
+  put).
+- **Hands:**
+  - **Hands hold the gun as animated** (Arm IK): while a gun is held the weapon hand, and the off hand on the
+    secondary grip, take the grip the game's own final pose has (learnt every frame); the off hand's palm sits on the
+    gun's secondary-grip socket. The gun still follows the controller.
+  - **Grab point:** grabs test from halfway between the wrist target and the controller's tip (SteamVR's "tip" from
+    the controller's render model), with "Grab point adjust forward / up".
 - **Aiming:** shots follow the gun, optional no spread / no recoil, ADS from lining the sights up with an eye, the
   game's ADS camera cancelled.
-- **Weapon profiles** (right column, top): per weapon (keyed by its skeleton, optic and socket parts excluded) the gun
-  offset and rotation, the sight height, a magazine box and a secondary-grip box on the weapon's bones; the optic in
-  use is detected and shown.
-- **Optics** (Weapons column, "Optic profile"; per optic, auto-detected by its mesh piece): a window on the gun
-  (from wb-Scope, adjustable) drawn into each eye at Present, holographic (a red dot on the zero point, no parallax)
-  or magnified (the eye's own picture magnified about the zero point, with a crosshair and the scope tube's shadow off
-  axis). Zeroed on the shot line at 100 m by default, with elevation / windage. No second render: magnified optics
-  lose sharpness with the power (`scopeview.cpp`, `shaders/scope_view.hlsl`).
+- **Weapon profiles** (right column): per weapon (keyed by its skeleton) the gun offset and rotation, the sight
+  height, a magazine box and a secondary-grip box on the weapon's bones.
+- **Optics** (right column, "Optic profile"; per optic, auto-detected by its mesh piece; a newly found optic starts
+  Off — iron sights are detected too): a window on the gun (from wb-Scope, adjustable) drawn into each eye at Present,
+  holographic (a red dot on the zero point, no parallax) or magnified (the eye's own picture magnified about the zero
+  point, with a crosshair and the scope tube's shadow off axis). Zeroed on the shot line at 100 m by default, with
+  elevation / windage. No second render: magnified optics lose sharpness with the power (`scopeview.cpp`,
+  `shaders/scope_view.hlsl`). "Scope glass clears within" makes the optic's glass see-through at the hip.
 - **Manual reload:** the magazine out with the off hand, into the pouch or dropped / thrown, a new one from the pouch
   and seated.
-- **Body slots:** 9 boxes (2 each on the stomach, chest, hips and shoulders, plus the magazine pouch), each with a
-  priority, an "in use" multiplier and a SteamVR action to send while a hand holds a grip in it. A visualizer shows
-  the boxes in the headset (off / ready / edited / hover / held).
+- **Grip Slots** (right column): 9 boxes (2 each on the stomach, chest, hips and shoulders, plus the magazine pouch),
+  each with a priority, an "in use" multiplier and a SteamVR action to send while a hand holds a grip in it. The upper
+  body's slots turn with the chest, the hip slots with the hips; they and the gun's two boxes are placed against the
+  same moment as the camera, so they don't slide while moving. A visualizer shows them in the headset (off / ready /
+  edited / hover / held).
 - **Custom move speeds:** forward, lateral and backward multipliers for the hip and for the Shooter Stance's ADS.
 - **Controls:** SteamVR actions to a virtual XInput pad (see Controls below); default bindings for most controllers.
-- **Dashboard:** every setting is in the SteamVR dashboard tab "Breakpoint VR"; there are no ini-only settings.
+- **Dashboard:** every setting is in the SteamVR dashboard tab "Breakpoint VR"; there are no ini-only settings. Right
+  column order: Gun, Weapon profile, Optic profile, Reload, Controls, Movement, Lean, Grip Slots, Aiming.
+- **Diagnostics in the log:** "game camera check" (camera vs head vs gun, every 2 s), "TAA (5 s)" (TAA runs and
+  history resets per eye), "mesh hide" (each body piece's id, slot and state), "controller tip", world-marker frame
+  dumps after an A press (`bpvr_hud_draws.txt`).
 
-## Known issues (v0.85)
+## Known issues
+- **Render scale and AA:** see "Visual quality" above — at low render scale the TAA blurs and shimmers, most of all on
+  head rotation. The near-object motion the TAA uses probably comes from the game camera rather than the eyes;
+  feeding it each eye's rotation is not done.
+- **World markers lag fast head turns:** the game camera can only turn as fast as the game's right-stick look allows.
 - **The optic body vanishes with the eye right at the eyepiece** (as in the game's own ADS). The see-through glass is
-  the optic's full-detail model (LOD 0), which the game only picks in its ADS; "Scope glass clears within" (Weapons,
-  Aiming) writes the optic mesh's LOD 0 distance (`+0x180`) so it clears at the hip too. The body's near-eye cut is
-  separate from the LOD and from everything CPU-side (probably the body's material or the GPU culling) and is parked.
-  The investigation's test code is saved in `tools/diagnostics/optic_tests.cpp`.
+  the optic's full-detail model (LOD 0); "Scope glass clears within" writes the optic mesh's LOD 0 distance so it
+  clears at the hip too. The body's near-eye cut is separate (probably its material or GPU culling) and is parked;
+  the test code is in `tools/diagnostics/optic_tests.cpp`.
+- **Body mesh hiding** matches the author's character's piece ids; other characters' face, hair or headwear fall back
+  to the piece's position and can hide the wrong part (the "mesh hide" log line lists them).
 - **The Erewhon shop menu** (page 0x18) is shown flat and its UI is not IPD-offset per eye.
 - **Weapon profile key:** the gun's skeleton is read once per gun entity, so swapping an attachment on the same gun
-  doesn't re-check the key. An attachment that adds bones outside the known sockets could give the gun a new key.
-- **First Person Smoothed** pins the head, so the head loses the movement animation (by design; the Immersive profile
-  keeps it).
-- **HUD elements** can't be placed one by one yet (next: centre each element with its own offset and scale).
-- **Co-op is untested:** whether the shots from the gun are authoritative for other players is unknown. A fallback
-  would aim with the head on the game's reticle.
-- **Once, at load,** the game went into its own ADS by itself until the trigger was pulled (2026-12-06, not seen again).
+  doesn't re-check the key.
+- **First Person Immersive** isn't maintained for now; First Person Smoothed pins the head, so the head loses the
+  movement animation (by design).
+- **HUD elements** can't be placed one by one yet.
+- **Co-op is untested:** whether the shots from the gun are authoritative for other players is unknown.
 - **Render scale and the graphics baseline** apply after a game restart. The baseline looks for GRB.ini under
   `%USERPROFILE%\Documents`, so a redirected Documents folder isn't found.
+
+## v0.85 (2026-12-07)
+- View profiles, body slots, weapon profiles, HUD per eye fixes, built-in defaults, the game graphics baseline.
 
 ## v0.8 (2026-12-06)
 - Custom move speeds (posture stat hook), the Shooter Stance (graph mask 7: the shooter pose facing the camera, the

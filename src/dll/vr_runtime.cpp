@@ -118,6 +118,63 @@ bool LoadOpenVr()
     return true;
 }
 
+// CONTROLLER TIP (2026-12-10, user: "get a vector from the wrist target to the controller tip ... place the offset from the
+// wrist to a point halfway along that vector segment"): the controller render model's "tip" component (the point
+// SteamVR's /pose/tip uses) in the controller's own frame (OpenVR axes), per hand, looked up every 2 s until found and
+// again when the device or its model changes.
+std::mutex g_tipMutex;
+bool g_tipValid[2] = {};
+float g_tipLocal[2][3] = {};
+
+void RefreshTips(::vr::IVRSystem* system)
+{
+    static ::vr::IVRRenderModels* models = nullptr;
+    static ::vr::IVRInput* input = nullptr;
+    static unsigned long long next = 0;
+    static ::vr::TrackedDeviceIndex_t lastDevice[2] = {::vr::k_unTrackedDeviceIndexInvalid, ::vr::k_unTrackedDeviceIndexInvalid};
+    static std::string lastModel[2];
+    const unsigned long long now = GetTickCount64();
+    if (now < next || !system || !g_getInterface)
+        return;
+    next = now + 2000;
+    ::vr::EVRInitError err = ::vr::VRInitError_None;
+    if (!models)
+        models = static_cast<::vr::IVRRenderModels*>(g_getInterface(::vr::IVRRenderModels_Version, &err));
+    if (!input)
+        input = static_cast<::vr::IVRInput*>(g_getInterface(::vr::IVRInput_Version, &err));
+    if (!models || !input)
+        return;
+    for (int side = 0; side < 2; ++side)
+    {
+        const ::vr::TrackedDeviceIndex_t d = system->GetTrackedDeviceIndexForControllerRole(side ? ::vr::TrackedControllerRole_RightHand : ::vr::TrackedControllerRole_LeftHand);
+        if (d >= ::vr::k_unMaxTrackedDeviceCount)
+            continue;
+        char name[256] = {};
+        system->GetStringTrackedDeviceProperty(d, ::vr::Prop_RenderModelName_String, name, sizeof(name));
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lock(g_tipMutex);
+            have = g_tipValid[side];
+        }
+        if (have && d == lastDevice[side] && lastModel[side] == name)
+            continue;
+        ::vr::VRInputValueHandle_t source = ::vr::k_ulInvalidInputValueHandle;
+        input->GetInputSourceHandle(side ? "/user/hand/right" : "/user/hand/left", &source);
+        ::vr::RenderModel_ControllerMode_State_t mode{};
+        ::vr::RenderModel_ComponentState_t state{};
+        const bool ok = name[0] && models->GetComponentStateForDevicePath(name, "tip", source, &mode, &state);
+        lastDevice[side] = d;
+        lastModel[side] = name;
+        std::lock_guard<std::mutex> lock(g_tipMutex);
+        g_tipValid[side] = ok;
+        if (ok)
+            for (int k = 0; k < 3; ++k)
+                g_tipLocal[side][k] = state.mTrackingToComponentLocal.m[k][3];
+        BPVR_LOG("controller tip: %s hand (%s): %s%.1f %.1f %.1f cm from the tracking origin", side ? "right" : "left", name[0] ? name : "no model",
+                 ok ? "" : "NOT FOUND -- ", g_tipLocal[side][0] * 100.0f, g_tipLocal[side][1] * 100.0f, g_tipLocal[side][2] * 100.0f);
+    }
+}
+
 void RefreshEyes(::vr::IVRSystem* system)
 {
     EyeInfo eyes[2];
@@ -510,6 +567,7 @@ void RunSession()
                 g_hands[side].sequence = sequence;
             }
         }
+        RefreshTips(system); // CONTROLLER TIP
         vrinput::Update();
         const bool have = TakeNewest(own);
         if (have && own.heldStamp.stereo)
@@ -648,6 +706,16 @@ bool LatestHead(HeadSample* out)
     std::lock_guard<std::mutex> lock(g_headMutex);
     *out = g_head;
     return g_head.valid;
+}
+
+// CONTROLLER TIP (above): the tip in the controller's own frame (OpenVR axes, m); false until found.
+bool ControllerTip(int side, float out[3])
+{
+    std::lock_guard<std::mutex> lock(g_tipMutex);
+    if (side < 0 || side > 1 || !g_tipValid[side])
+        return false;
+    memcpy(out, g_tipLocal[side], sizeof(g_tipLocal[side]));
+    return true;
 }
 
 bool LatestHands(HeadSample out[2])

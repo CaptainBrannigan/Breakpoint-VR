@@ -8,6 +8,7 @@
 #include "readback.h"
 #include "rendersize.h"
 #include "scopeview.h"
+#include "sharpen.h"
 #include "hudeye.h"
 #include "suntiles.h"
 
@@ -81,6 +82,7 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     };
     // UPPER BODY LEAN (game.cpp / stereo.cpp): leaning past the input radius adds to the left stick in that direction.
     float moveX = vr.moveX, moveY = vr.moveY, leanX = 0.0f, leanY = 0.0f;
+    game::MoveStick(&moveX, &moveY); // MOVEMENT FOLLOWS THE HEAD: forward = where the head looks (the lean is already)
     if (game::LeanStick(&leanX, &leanY))
     {
         moveX += leanX;
@@ -93,7 +95,16 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
         }
     }
     apply(moveX, moveY, &pad.sThumbLX, &pad.sThumbLY);
-    apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
+    game::NoteMoveInput(moveX, moveY); // BODY FACES MOVEMENT (Body faces 3): the way the player moves
+    // CAMERA STEER (stereo.cpp): the game camera turned to the head by the right stick; else the player's turn stick.
+    float steerX = 0.0f, steerY = 0.0f;
+    if (stereo::CameraSteer(&steerX, &steerY))
+    {
+        pad.sThumbRX = ToThumb(steerX);
+        pad.sThumbRY = ToThumb(steerY);
+    }
+    else
+        apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
     pad.wButtons |= vr.buttons;
     pad.wButtons |= game::SlotPadButtons(); // BODY SLOTS: a held slot's action
     if (vr.leftTrigger > pad.bLeftTrigger)
@@ -295,6 +306,7 @@ void OnPresent(IDXGISwapChain* swapChain)
     {
         ID3D11DeviceContext* context = nullptr;
         device->GetImmediateContext(&context);
+        sharpen::Draw(device, context, backBuffer, stamp); // VR SHARPENING: before the optic's window
         scopeview::Draw(device, context, backBuffer, stamp); // SCOPE VIEW: the optic's window into the eye half / halves
         vr::PublishEyes(device, context, backBuffer, stamp); // pairs alternating-eye frames, else as is
         if (context)

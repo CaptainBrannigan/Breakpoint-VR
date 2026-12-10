@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -244,7 +245,7 @@ void SwapTo(uintptr_t object, uintptr_t view)
 struct ViewDiag
 {
     uintptr_t view = 0;
-    std::atomic<long long> enabled{0}, disabled{0}, runs{0};
+    std::atomic<long long> enabled{0}, disabled{0}, runs{0}, resets{0}; // (resets: the history-invalid flag set as the run starts)
 };
 ViewDiag g_diag[4];
 std::mutex g_diagMutex;
@@ -286,6 +287,33 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
         t->runs.fetch_add(1, std::memory_order_relaxed);
     if (ViewDiag* d = DiagFor(view))
         d->runs.fetch_add(1, std::memory_order_relaxed);
+    // (2026-12-10, user: "AA is not working in AER, only in stereo") Whether this run starts with its history thrown away
+    // (the reset flag, after the swap to this view's own state), and every 5 s the counts per view / eye key.
+    {
+        unsigned char reset = 0;
+        if (Read(self + kResetFlag, &reset) && reset)
+            if (ViewDiag* d = DiagFor(view))
+                d->resets.fetch_add(1, std::memory_order_relaxed);
+        static unsigned long long nextLog = 0;
+        static int lines = 0;
+        const unsigned long long now = GetTickCount64();
+        if (now >= nextLog && lines < 60)
+        {
+            nextLog = now + 5000;
+            ++lines;
+            char buf[512];
+            int at = 0;
+            std::lock_guard<std::mutex> lock(g_diagMutex);
+            for (ViewDiag& d : g_diag)
+                if (d.view && at < 400)
+                    at += snprintf(buf + at, sizeof(buf) - at, " | key %p%s: %lld runs, %lld history resets, enabled %lld / off %lld",
+                                   reinterpret_cast<void*>(d.view), (d.view & 1) ? " (right eye of the alternating view)" : "", d.runs.exchange(0),
+                                   d.resets.exchange(0), d.enabled.exchange(0), d.disabled.exchange(0));
+            buf[at] = 0;
+            BPVR_LOG("TAA (5 s)%s | alternating: %lld runs, eye agreed %lld, own previous frame %lld, none yet %lld, overlap %lld", buf,
+                     g_aerRuns.exchange(0), g_aerEyeAgrees.exchange(0), g_aerPatched.exchange(0), g_aerNoPrev.exchange(0), g_aerOverlap.exchange(0));
+        }
+    }
     Patch patches[3];
     if (raw && raw == g_altView.load(std::memory_order_relaxed))
     {

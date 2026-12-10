@@ -187,6 +187,9 @@ void SetHeadPivot(const double rel[3]);
 // player's position, world axes (m).
 void SetEyeTrace(const double eyeRel[3], const double camRel[3]);
 bool LeanStick(float* x, float* y);
+// CROUCH IK (game.cpp): the headset's height change (world m) each frame; the head drop the body made for it (m).
+void SetCrouchTarget(float dz);
+float CrouchDrop();
 // MANUAL RELOAD (game.cpp): true while firing is blocked (magazine out); *pressReload while the game's reload button
 // (X) is to be held for its tap.
 bool ManualReloadPad(bool* pressReload);
@@ -196,6 +199,13 @@ void ResetHeadNeutral(); // Recenter: the next frame's head orientation becomes 
 // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): the view's world rotation (x, y, z, w; +Y forward, +Z up) the head bone
 // is turned to, set by the stereo path before the head point each frame. Game thread.
 void SetHeadLookTarget(const float q[4]);
+// (2026-12-10) The gun's aim direction (world, unit), false when there is none fresh.
+bool GunAimDir(float out[3]);
+// MOVEMENT FOLLOWS THE HEAD (game.cpp): the game camera's yaw (stereo.cpp, each frame); the left stick turned from it to
+// the head (XInput hook); the stick as sent (camera frame), for the body to face the way the player moves.
+void SetRawCameraYaw(float yaw);
+void MoveStick(float* x, float* y);
+void NoteMoveInput(float x, float y);
 // IK GROUNDWORK (2026-11-25). The game has a full-body IK: anim-graph inputs Ik_<slot>_<channel> made by
 // GRB.exe+30D310 for 22 slots (Ik_Hips, Ik_Spine0, Ik_Spine2, Ik_Head, Ik_Left/Right Hip, Knee, Ankle, Toe, Shoulder,
 // Elbow, Wrist, Hand, HandMiddle; names at GRB.exe+50BE710) and channels _Rot, _Pos, _ReachRot, _ReachPos, _Pull,

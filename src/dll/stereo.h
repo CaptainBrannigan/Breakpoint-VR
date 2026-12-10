@@ -19,6 +19,9 @@ bool InstallFrameCallback(); // once, after the build check
 void OnPresent();
 // Present thread: the stamp for the frame being presented now. False while stereo isn't running (or loading).
 bool StampForPresent(vr::FrameStamp* out);
+// CAMERA STEER (settings::kCameraFollowsHead): the virtual right stick that turns the game camera to the head; false =
+// the player's turn stick as before.
+bool CameraSteer(float* x, float* y);
 // Present thread: the swap chain's buffer size, which the main output is kept at (kRenderScale).
 void NoteBackBuffer(unsigned width, unsigned height);
 // Any thread: the frustum a view renders this frame (view 0 main, 1 second): hl, hr, vb, vt in tangents, up-positive,
@@ -28,4 +31,6 @@ bool ViewFrustum(int view, float out[4], bool* alternating);
 // WORLD TO TRACKING (BODY SLOTS' view, any thread): a game-world point and rotation into SteamVR's tracking space, by this
 // frame's controller placement inverted (the hands land where the controllers are). False before stereo has run.
 bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3], float rot[4]);
+// The same for a point relative to the player (world axes), against the player read with this frame's head point.
+bool WorldToTrackingRel(const double rel[3], const float worldRot[4], float pos[3], float rot[4]);
 } // namespace bpvr::stereo
