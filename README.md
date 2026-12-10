@@ -143,6 +143,11 @@ sharpening or any graphics setting.** Raise it before anything else (left column
 - **Render scale and the graphics baseline** apply after a game restart. The baseline looks for GRB.ini under
   `%USERPROFILE%\Documents`, so a redirected Documents folder isn't found.
 
+# Installation:
+Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([your drive letter here]:\Steam\steamapps\common\SteamVR\bin\win64) to the game directory.
+
+# Versions
+
 ## v0.85 (2026-12-07)
 - View profiles, body slots, weapon profiles, HUD per eye fixes, built-in defaults, the game graphics baseline.
 
