@@ -752,7 +752,9 @@ void UpdateEyesLocked()
         const float wantPitch = std::fmax(-1.05f, std::fmin(1.05f, std::asin(std::fmax(-1.0f, std::fmin(1.0f, hf.z)))));
         // (FIRST PERSON HEAD BONE, 2026-12-12: the camera goes to our yaw -- the right stick's -- not to the head: the view follows
         // the body there, and a camera chasing the view would turn the body after the head without end.)
-        const float wantYaw = settings::kHeadBoneView ? gameYaw : YawOf(hf);
+        // (HEAD DIRECTION, 2026-12-12: to the chest's yaw -- where the hands point -- while the body is decoupled from the view.)
+        float hbBodyYaw = 0.0f;
+        const float wantYaw = settings::kHeadBoneView ? (HeadBoneBodyYaw(&hbBodyYaw) ? hbBodyYaw : gameYaw) : YawOf(hf);
         const float err[2] = {std::remainder(wantYaw - camYawRaw, 6.2831853f), wantPitch - camPitch};
         const float camNow[2] = {camYawRaw, camPitch};
         for (int a = 0; a < 2; ++a)
@@ -1275,19 +1277,41 @@ void UpdateEyesLocked()
         const Quat headsetTurn = NormalizeQ(Mul(undo, hmd.rotation));
         Quat place = NormalizeQ(Mul(game, undo));
         Quat localTurn = Q(0.0f, 0.0f, 0.0f, 1.0f);
-        float aq[4];
-        if (have && settings::kHeadBoneIk && HeadBoneAnimRotation(aq))
+        float aq[4], hbBody = 0.0f;
+        bool hbDec = false;
+        if (have && settings::kHeadBoneIk && HeadBoneAnimRotation(aq, &hbBody, &hbDec))
         {
-            const Quat a = NormalizeQ(Q(aq[0], aq[1], aq[2], aq[3]));
+            // HEAD DIRECTION (2026-12-12): while the body is decoupled (on foot, "Body follows hands and movement"), the
+            // animated head is taken at our yaw W instead of the body's -- a = Rz(W - chest yaw) * A -- so the view is W +
+            // the headset + only the animation's own head motion (relative to the chest); the body turning under it never
+            // turns the view (the solver counter-twists the head on the neck by the same W - chest yaw). In a vehicle the
+            // view stays on the animated head (the seat turning turns the view). On a switch between the two the view is
+            // kept: W takes the old view frame's yaw and K is taken again.
+            const Quat a0 = NormalizeQ(Q(aq[0], aq[1], aq[2], aq[3]));
+            auto aFor = [&](bool dec, float w) { return dec ? NormalizeQ(Mul(FromAxisAngle(zAxis, w - hbBody), a0)) : a0; };
             static Quat k = Q(0.0f, 0.0f, 0.0f, 1.0f);
-            static bool haveK = false;
-            if (!haveK || g_hbViewReset)
+            static bool haveK = false, lastDec = false;
+            float W = gameYaw;
+            if (haveK && hbDec != lastDec && !g_hbViewReset)
             {
-                k = NormalizeQ(Mul(Conjugate(a), game));
+                const Quat oldFrame = NormalizeQ(Mul(aFor(lastDec, W), k));
+                const float wc = YawOf(Rotate(oldFrame, V3(0.0f, 1.0f, 0.0f)));
+                if (hbDec && g_steer.active)
+                    g_steer.W = wc;
+                W = wc;
+                k = NormalizeQ(Mul(Conjugate(aFor(hbDec, W)), FromAxisAngle(zAxis, W)));
+                BPVR_LOG("head direction: the body is %s the view now (view kept at %.0f deg)", hbDec ? "decoupled from" : "the source of",
+                         wc * 57.2958f);
+            }
+            else if (!haveK || g_hbViewReset)
+            {
+                k = NormalizeQ(Mul(Conjugate(aFor(hbDec, W)), FromAxisAngle(zAxis, W)));
                 haveK = true;
                 g_hbViewReset = false;
-                BPVR_LOG("first person head bone: the view's neutral against the animated head taken");
+                BPVR_LOG("first person head bone: the view's neutral against the animated head taken (%s)", hbDec ? "body decoupled" : "body = view");
             }
+            lastDec = hbDec;
+            const Quat a = aFor(hbDec, W);
             const Quat ak = NormalizeQ(Mul(a, k));
             headRot = NormalizeQ(Mul(ak, headsetTurn));
             localTurn = NormalizeQ(Mul(Mul(k, headsetTurn), Conjugate(k)));

@@ -4162,3 +4162,19 @@ Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
   four had). The full-animation boost now keys only on actionwatch::kSpecialClasses (empty until the action watch log
   names the climb / vault / vehicle classes; the stance / root guess caught most idles). Per-part Rotation / Position
   Smoothing (kHbAnimSmooth, s, 0 = off): a low-pass on each bone's adjusted local, fading out with the boost.
+- **HEAD DIRECTION (2026-12-12, profile 3, kHbBodyFacesCamera "Body follows hands and movement"):** three yaws. W = ours
+  (right stick, g_steer.W = g_cameraYaw). Chest C = HandsCenterYaw (hands placed from W + headset only -> no loop),
+  within kChestTurnLimitDeg of the head yaw, held when hands are down, timed kChestTurnSeconds. Legs Lg = g_moveFaceYaw
+  while the stick moved the player in the last 150 ms (backward past kLegsFaceLimitDeg from the head), standing held
+  until C is past the chest limit from them -> they turn to C (stand-in for turn in place), timed kBodyTurnSeconds.
+  Root turned to Lg against capsule + the root's OWN animated yaw (twist 2*atan2(z,w) - kRootBaseFacing: no double turn
+  with the game's turn in place); SplitBodyTurn(C - Lg) (helper shared with Body faces 5). Published chest yaw
+  g_hbAnimBodyYaw + g_hbDecoupled with the animated head. View: a = Rz(W - chest) * A (stereo), K retaken on a
+  decoupled/coupled switch with W set to the old view frame's yaw (no snap). Solver head = Rz_model(W - chest) * headRot0
+  * L (neck counter-twist). Camera steered to the chest (HeadBoneBodyYaw). MoveStick re-enabled in profile 3. Vehicles:
+  coupled, HbAdjustAnimation and body IK translation skipped (arms only). Log "head direction: ..." every 2 s.
+- **Action classes (log 2026-12-12 10:52-11:10, matched to pad buttons):** 49B6DE0 NVG flip (~1.0 s, d-pad right);
+  4A39938 crouch / stand (1.2 s, B); 4A32F18 jump / vault (0.3-1.8 s, 15-150 ms after A; some without A = drops?);
+  4A1D278 0.24 s unknown (before some jumps); 4A39150 1-7 s constantly (user: turning); 4845940 the base on-foot action
+  (runs all session); 484B350 -> 484B208 + 484B490 1-2 s with the base action stopped (user: going prone). Special
+  (full animation): 4A32F18, 484B350, 484B208, 484B490.

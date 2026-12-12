@@ -153,8 +153,8 @@ const Entry kEntries[] = {
     {"HeadBoneIk", "Head bone IK", "Real head movement moves the body", Column::Body, Kind::Toggle, &kHeadBoneIk, 0, 1, 1, 0, "",
      "spine, then hips + legs"},
     {"HbHeadTurns", "Head bone IK", "Head turns with the headset", Column::Body, Kind::Toggle, &kHbHeadTurns, 0, 1, 1, 0, "", nullptr},
-    {"HbBodyFacesCamera", "Head bone IK", "Body turns with the right stick", Column::Body, Kind::Toggle, &kHbBodyFacesCamera, 0, 1, 1, 0, "",
-     "standing too; the camera follows it"},
+    {"HbBodyFacesCamera", "Head bone IK", "Body follows hands and movement", Column::Body, Kind::Toggle, &kHbBodyFacesCamera, 0, 1, 1, 0, "",
+     "chest: hands; legs: movement; view: you"},
     {"HbMaxLeanDeg", "Head bone IK", "Spine lean at most", Column::Body, Kind::Float, &kHbMaxLeanDeg, 0.0f, 80.0f, 1.0f, 0, "deg", "then the hips move"},
     {"HbMaxHipShiftCm", "Head bone IK", "Hips shift at most", Column::Body, Kind::Float, &kHbMaxHipShiftCm, 0.0f, 80.0f, 1.0f, 0, "cm",
      "sideways / forward"},
@@ -957,7 +957,10 @@ bool EntryVisible(int i)
         return true;
     // (2026-12-12: the arm IK, hands, shoulder offsets and the Shooter Stance too)
     return strcmp(e.group, "Hide body meshes") == 0 || strcmp(e.group, "Skeleton tools") == 0 || strcmp(e.group, "Arm IK") == 0 ||
-           strcmp(e.group, "Hands") == 0 || strstr(e.key, "Shoulder") != nullptr || is("ShooterStance");
+           strcmp(e.group, "Hands") == 0 || strstr(e.key, "Shoulder") != nullptr || is("ShooterStance") ||
+           // (HEAD DIRECTION: the chest / legs / hips facing settings it uses)
+           is("LegsFaceLimitDeg") || is("BodyTurnSeconds") || is("BodyTurnCurve") || is("BodySplitHips") || is("ChestTurnSeconds") ||
+           is("ChestTurnLimitDeg");
 }
 
 void Adjust(int i, int steps)

@@ -444,8 +444,10 @@ inline float kHeadBoneEyeCm[3] = {0.0f, 9.25f, 6.15f};
 // leans, then the hips shift / drop with the legs bent (feet planted); the head turns with the headset.
 inline bool kHeadBoneIk = true;
 inline bool kHbHeadTurns = true;
-// (2026-12-12) The body turns to the game camera's yaw while standing too (game.cpp HeadBoneIk step 0); the camera is steered to
-// that yaw (the right stick's), not to the head, in this mode (stereo.cpp CAMERA STEER).
+// (2026-12-12) HEAD DIRECTION "Body follows hands and movement" (game.cpp HeadBoneIk step 0): chest toward the hands, legs the
+// way you move, the view from the right stick + the headset only; the camera is steered to the chest. (First: the body
+// turned to the game camera's yaw while standing too; the camera was steered to
+// that yaw (the right stick's), not to the head.)
 inline bool kHbBodyFacesCamera = true;
 inline float kHbMaxLeanDeg = 35.0f;
 inline float kHbMaxHipShiftCm = 30.0f;

@@ -3077,7 +3077,10 @@ std::vector<uintptr_t> g_vts; // running classes now (game thread)
 // SPECIAL MOVES (2026-12-12, user: the stance / root guess "was capturing pretty much every idle animation"): the action
 // classes (GRB.exe offsets of their vtables) that count as special moves -- filled in from the action watch log of a
 // climb, a vault, a vehicle entry. Empty: no boost yet.
-const uintptr_t kSpecialClasses[] = {0};
+// (2026-12-12, from the 10:52-11:10 log + user) 4A32F18 = jump / vault (starts on A; also drops), 484B350 -> 484B208 + 484B490 =
+// going prone (user's guess; the base on-foot action GRB.exe+4845940 is swapped out while it runs). Not special: 49B6DE0 NVG
+// flip, 4A39938 crouch / stand, 4A39150 (user: turning), 4A1D278 (0.24 s, unknown).
+const uintptr_t kSpecialClasses[] = {0x4A32F18, 0x484B350, 0x484B208, 0x484B490};
 std::atomic<bool> g_special{false};
 
 uintptr_t FindManager(uintptr_t comps, unsigned count)
@@ -11253,6 +11256,7 @@ std::atomic<float> g_rawCamYaw{0.0f};
 std::atomic<unsigned long long> g_rawCamYawTick{0};
 std::atomic<float> g_moveFaceYaw{0.0f};
 std::atomic<bool> g_haveMoveFace{false};
+std::atomic<unsigned long long> g_moveFaceTick{0}; // (HEAD DIRECTION: when the stick last moved the player)
 
 bool HeadYawNow(float* yaw)
 {
@@ -11323,6 +11327,7 @@ struct TimedYaw
     }
 };
 TimedYaw g_legsTurn, g_chestTurn;
+TimedYaw g_hbLegsTurn, g_hbChestTurn; // (HEAD DIRECTION, game.cpp HeadBoneIk)
 
 // ROOT FACES THE CAMERA (settings::kRootFacesCamera): the camera's yaw in the character's (capsule's) frame, radians,
 // +left (1 the game camera, 2 the headset). False when off or the source is stale. The root's rotation is then the
@@ -11728,6 +11733,11 @@ unsigned long long g_hbIkTick = 0;
 bool g_hbIkReset = true;
 float g_hbAnimHead[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // (the animated Head's world rotation, before our turn: the view's base)
 unsigned long long g_hbAnimTick = 0;
+// HEAD DIRECTION (2026-12-12): the chest's world yaw as posed (the head's parent body facing) with the head above, and
+// whether the body is decoupled from the view (on foot with "Body follows hands and movement"): the view is then built
+// from our yaw W + the headset, and the head counter-twists on the neck by W - this yaw.
+float g_hbAnimBodyYaw = 0.0f;
+bool g_hbDecoupled = false;
 } // namespace
 
 } // namespace (HEAD BONE BODY IK: these two are called from stereo.cpp)
@@ -11741,12 +11751,25 @@ void SetHeadBoneIkTarget(const float deltaWorld[3], const float headRotWorld[4])
 
 // HEAD BONE VIEW (2026-12-12, user: "The camera should be following the head bone exactly"): the animated Head's world
 // rotation from the last solve (before the headset's turn); false when older than 0.25 s.
-bool HeadBoneAnimRotation(float q[4])
+bool HeadBoneAnimRotation(float q[4], float* bodyYaw, bool* decoupled)
 {
     std::lock_guard<std::mutex> lock(g_hbIkMutex);
     if (!g_hbAnimTick || GetTickCount64() - g_hbAnimTick > 250)
         return false;
     memcpy(q, g_hbAnimHead, sizeof(g_hbAnimHead));
+    if (bodyYaw)
+        *bodyYaw = g_hbAnimBodyYaw;
+    if (decoupled)
+        *decoupled = g_hbDecoupled;
+    return true;
+}
+
+bool HeadBoneBodyYaw(float* yaw)
+{
+    std::lock_guard<std::mutex> lock(g_hbIkMutex);
+    if (!g_hbDecoupled || !g_hbAnimTick || GetTickCount64() - g_hbAnimTick > 250)
+        return false;
+    *yaw = g_hbAnimBodyYaw;
     return true;
 }
 
@@ -11859,6 +11882,8 @@ void HbAdjustAnimation(IkShared& s)
     // the grip, from the animation as it is
     if (settings::kHandsOnGun && s.gunGripValid && s.gunDriveBone >= 0 && s.gunDriveBone < n)
         LearnAnimHands(s, raw, n);
+    if (vehicle::CurrentPhase() != vehicle::Phase::None)
+        return; // (vehicles: the game's whole animation, arms only -- user: vehicles are exempt)
     int root = -1;
     for (int b = 0; b < n && root < 0; ++b)
         if (s.parents[b] == 0xFFFF)
@@ -11998,6 +12023,46 @@ void HbAdjustAnimation(IkShared& s)
 }
 
 
+// SPLIT BODY TURN (Body faces 5 and HEAD DIRECTION): the chest turned by delta (radians, about the model's up) from where
+// the legs face -- the hips take kBodySplitHips of it, the rest spread evenly up the spine to the chest; the legs under the
+// hips turned back so they keep their facing. Each turn about the model's up axis: local' = conj(parent) * Rz * parent * local.
+void SplitBodyTurn(IkShared& s, uintptr_t bones, std::vector<float>& raw, int count, float delta)
+{
+    if (!(s.hips > 0 && s.spine > 0 && s.hips < count && s.spine < count && s.parents[s.spine] == s.hips))
+        return;
+    static std::vector<float> split;
+    WalkParents(s.parents, raw, &split);
+    const float hipShare = std::fmax(0.0f, std::fmin(1.0f, settings::kBodySplitHips));
+    auto turn = [&](int b, float th) {
+        const int p = s.parents[b];
+        if (p < 0 || p >= count)
+            return;
+        const float* pq = &split[8 * static_cast<size_t>(p) + 4];
+        const float rz[4] = {0.0f, 0.0f, std::sin(0.5f * th), std::cos(0.5f * th)};
+        float pc[4], t1[4], d[4], nl[4];
+        QConj(pq, pc);
+        QuatMul(rz, pq, t1);
+        QuatMul(pc, t1, d);
+        QuatMul(d, &raw[8 * static_cast<size_t>(b) + 4], nl);
+        WriteLocalRot(bones, raw, b, nl);
+    };
+    turn(s.hips, hipShare * delta);
+    int chain[16];
+    int nChain = 0;
+    for (int b = s.chest; b >= 0 && b < count && b != s.hips && nChain < 16; b = s.parents[b] == 0xFFFF ? -1 : s.parents[b])
+        chain[nChain++] = b;
+    if (nChain == 0 || s.parents[chain[nChain - 1]] != s.hips)
+    {
+        chain[0] = s.spine; // (the chest isn't above the spine: the spine alone, as before)
+        nChain = 1;
+    }
+    for (int i = 0; i < nChain; ++i)
+        turn(chain[i], (1.0f - hipShare) * delta / static_cast<float>(nChain));
+    for (int c = 0; c < count; ++c)
+        if (s.parents[c] == s.hips && c != s.spine)
+            turn(c, -hipShare * delta); // the legs under the hips: back to their facing
+}
+
 void HeadBoneIk(IkShared& s)
 {
     float delta[3], hq[4];
@@ -12022,13 +12087,22 @@ void HeadBoneIk(IkShared& s)
     raw.resize(static_cast<size_t>(n) * 8);
     if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
         return;
-    // 0) BODY FACES THE CAMERA (settings::kHbBodyFacesCamera, 2026-12-12; user: the right stick should turn the body while
-    // standing -- the game turns it to the camera only when moving). The root (the model's own root bone) turned about up
-    // by the game camera's yaw (g_cameraYaw: ours while the camera is steered) less the capsule's, on top of its animated
-    // rotation: the whole body, head and view turn with the stick; once moving, the game turns the capsule there itself and
-    // the extra turn goes to nothing. Not in a vehicle (its seat holds the body).
-    if (settings::kHbBodyFacesCamera && vehicle::CurrentPhase() == vehicle::Phase::None &&
-        GetTickCount64() - g_cameraYawTick.load(std::memory_order_relaxed) < 250)
+    // 0) HEAD DIRECTION (settings::kHbBodyFacesCamera "Body follows hands and movement", 2026-12-12; user: "how can we get
+    // head based direction working? I really liked our chest following the hands system and feet always forward"; design
+    // agreed: our turn W from the right stick only, the body's facing from the room, the view never from the body's yaw):
+    //   chest C = toward the point between the hands (HandsCenterYaw: world, from the hips; the hands are placed from W and
+    //     the headset only, so turning the body can't move them -- no loop), at most kChestTurnLimitDeg either side of the
+    //     head's yaw, held while the hands are down, timed (kChestTurnSeconds);
+    //   legs Lg = the way the player moves (the stick, turned to the head by MoveStick) -- past kLegsFaceLimitDeg from the
+    //     head: backward; standing: held, until the chest is twisted past its limit from them, then they turn to the chest
+    //     (the stand-in for the game's turn in place); timed (kBodyTurnSeconds, kBodyTurnCurve);
+    //   the root turned to Lg against the capsule AND the root's own animated yaw (no double turn when the game's turn in
+    //   place plays), the chest turned on by C - Lg (SplitBodyTurn: hips share, spine rest, legs back).
+    // The game camera is steered to the chest's yaw (stereo.cpp CAMERA STEER, HeadBoneBodyYaw), so the capsule and the
+    // shooter stance face where the hands point. Not in a vehicle (arms only there; user: vehicles are exempt).
+    const bool onFoot = vehicle::CurrentPhase() == vehicle::Phase::None;
+    bool decoupled = false;
+    float bodyYaw = 0.0f;
     {
         int root = -1;
         for (int b = 0; b < n && root < 0; ++b)
@@ -12037,20 +12111,87 @@ void HeadBoneIk(IkShared& s)
         float fwd[3];
         const float y[3] = {0.0f, 1.0f, 0.0f};
         QuatRotate(s.frameRot, y, fwd);
-        if (root >= 0 && fwd[0] * fwd[0] + fwd[1] * fwd[1] > 1e-4f)
+        const float capsuleYaw = std::atan2(-fwd[0], fwd[1]);
+        float animYaw = 0.0f; // the root's own animated turn about up, from its base facing
+        if (root >= 0)
         {
-            const float capsuleYaw = std::atan2(-fwd[0], fwd[1]);
-            const float d = std::remainder(g_cameraYaw.load(std::memory_order_relaxed) - capsuleYaw, 6.2831853f);
-            const float qz[4] = {0.0f, 0.0f, std::sin(0.5f * d), std::cos(0.5f * d)};
+            const float* rq = &raw[8 * static_cast<size_t>(root) + 4];
+            animYaw = std::remainder(2.0f * std::atan2(rq[2], rq[3]) - kRootBaseFacing, 6.2831853f);
+        }
+        bodyYaw = std::remainder(capsuleYaw + animYaw, 6.2831853f);
+        float head = 0.0f;
+        const bool haveHead = HeadYawNow(&head);
+        if (settings::kHbBodyFacesCamera && onFoot && root >= 0 && haveHead && fwd[0] * fwd[0] + fwd[1] * fwd[1] > 1e-4f)
+        {
+            const unsigned long long nowMs = GetTickCount64();
+            const float lim = settings::kChestTurnLimitDeg * 0.0174533f;
+            // the chest's target
+            static float chestHeld = 0.0f, lastRel = 0.0f;
+            static bool haveChest = false;
+            float hands = 0.0f;
+            if (HandsCenterYaw(&hands))
+            {
+                const float rel = std::remainder(hands - head, 6.2831853f);
+                float c = std::fmax(-lim, std::fmin(lim, rel));
+                if (std::fabs(rel) > lim && (c > 0.0f) != (lastRel > 0.0f) && std::fabs(lastRel) > 0.5f * lim)
+                    c = lastRel > 0.0f ? lim : -lim; // past the limit it stays on the side it was on
+                lastRel = c;
+                chestHeld = std::remainder(head + c, 6.2831853f);
+                haveChest = true;
+            }
+            else if (!haveChest)
+            {
+                chestHeld = head;
+                haveChest = true;
+            }
+            const float C = g_hbChestTurn.Update(chestHeld, settings::kChestTurnSeconds, 6.2832f);
+            // the legs' target
+            static float legsHeld = 0.0f;
+            static bool haveLegs = false, backward = false;
+            const bool moving = g_haveMoveFace.load(std::memory_order_relaxed) && nowMs - g_moveFaceTick.load(std::memory_order_relaxed) < 150;
+            if (moving)
+            {
+                float t = g_moveFaceYaw.load(std::memory_order_relaxed);
+                if (settings::kLegsFaceLimitDeg < 179.0f)
+                {
+                    const float relDeg = std::fabs(std::remainder(t - head, 6.2831853f)) * 57.29578f;
+                    if (!backward && relDeg > settings::kLegsFaceLimitDeg + 10.0f)
+                        backward = true;
+                    else if (backward && relDeg < settings::kLegsFaceLimitDeg - 10.0f)
+                        backward = false;
+                }
+                else
+                    backward = false;
+                legsHeld = backward ? std::remainder(t + 3.14159265f, 6.2831853f) : t;
+                haveLegs = true;
+            }
+            else if (!haveLegs || std::fabs(std::remainder(C - legsHeld, 6.2831853f)) > lim)
+            {
+                legsHeld = C; // standing, twisted past the chest's limit: the feet turn to the chest
+                haveLegs = true;
+            }
+            const float Lg = g_hbLegsTurn.Update(legsHeld, settings::kBodyTurnSeconds, 3.1416f);
+            const float dRoot = std::remainder(Lg - capsuleYaw - animYaw, 6.2831853f);
+            const float qz[4] = {0.0f, 0.0f, std::sin(0.5f * dRoot), std::cos(0.5f * dRoot)};
             float q[4];
             QuatMul(qz, &raw[8 * static_cast<size_t>(root) + 4], q);
             WriteLocalRot(h.bones, raw, root, q);
+            static float lastDelta = 0.0f;
+            const float want = std::remainder(C - Lg, 6.2831853f);
+            float delta = std::fmax(-lim, std::fmin(lim, want));
+            if (std::fabs(want) > lim && (delta > 0.0f) != (lastDelta > 0.0f) && std::fabs(lastDelta) > 0.5f * lim)
+                delta = lastDelta > 0.0f ? lim : -lim;
+            lastDelta = delta;
+            SplitBodyTurn(s, h.bones, raw, n, delta);
+            bodyYaw = std::remainder(Lg + delta, 6.2831853f);
+            decoupled = true;
             static unsigned long long nextLog = 0;
-            if (std::fabs(d) > 0.17f && GetTickCount64() >= nextLog)
+            if (nowMs >= nextLog)
             {
-                nextLog = GetTickCount64() + 2000;
-                BPVR_LOG("head bone ik: body turned %.0f deg to the camera (capsule %.0f, camera %.0f)", d * 57.2958f, capsuleYaw * 57.2958f,
-                         g_cameraYaw.load() * 57.2958f);
+                nextLog = nowMs + 2000;
+                BPVR_LOG("head direction: head %.0f, chest %.0f (target %.0f), legs %.0f (target %.0f, %s%s), capsule %.0f, root anim %+.0f deg",
+                         head * 57.2958f, C * 57.2958f, chestHeld * 57.2958f, Lg * 57.2958f, legsHeld * 57.2958f, moving ? "moving" : "standing",
+                         backward && moving ? ", backward" : "", capsuleYaw * 57.2958f, animYaw * 57.2958f);
             }
         }
     }
@@ -12061,6 +12202,13 @@ void HeadBoneIk(IkShared& s)
     QConj(s.frameRot, inv);
     QuatRotate(inv, delta, d);
     QuatMul(inv, hq, hm);
+    if (!onFoot)
+        d[0] = d[1] = d[2] = 0.0f; // (vehicles: arms only -- no body IK in a seat)
+    if (valid(s.hips))
+    {
+        memcpy(g_hipsModel, M(s.hips), sizeof(g_hipsModel)); // (HandsCenterYaw's origin)
+        g_haveHips = true;
+    }
     // the animation's own: head (place, rotation), spine pivot, feet
     float H0[3], S0[3], headRot0[4];
     memcpy(H0, M(s.head), sizeof(H0));
@@ -12071,6 +12219,8 @@ void HeadBoneIk(IkShared& s)
         NormalizeQuat(aw);
         std::lock_guard<std::mutex> lock(g_hbIkMutex);
         memcpy(g_hbAnimHead, aw, sizeof(aw));
+        g_hbAnimBodyYaw = bodyYaw;
+        g_hbDecoupled = decoupled;
         g_hbAnimTick = GetTickCount64();
     }
     memcpy(S0, M(s.spine), sizeof(S0));
@@ -12235,7 +12385,15 @@ void HeadBoneIk(IkShared& s)
         // game camera's frame) The headset's turn arrives in the head bone's own axes (stereo.cpp: K * R * conj(K)): the
         // animated head's model rotation * it, so it always turns about the head's own axes.
         float want[4], pi[4], local[4];
-        QuatMul(headRot0, hq, want);
+        // (HEAD DIRECTION) the head counter-twists on the neck by W - the chest's yaw, so the body turning under it never turns
+        // the head (or the view): model up = world up.
+        float yawOff = 0.0f;
+        if (decoupled && GetTickCount64() - g_cameraYawTick.load(std::memory_order_relaxed) < 250)
+            yawOff = std::remainder(g_cameraYaw.load(std::memory_order_relaxed) - bodyYaw, 6.2831853f);
+        const float qo[4] = {0.0f, 0.0f, std::sin(0.5f * yawOff), std::cos(0.5f * yawOff)};
+        float hr[4];
+        QuatMul(qo, headRot0, hr);
+        QuatMul(hr, hq, want);
         QConj(M(s.parents[s.head]) + 4, pi);
         QuatMul(pi, want, local);
         WriteLocalRot(h.bones, raw, s.head, local);
@@ -12504,38 +12662,7 @@ void ApplyPoseEdits(int point)
             if (std::fabs(want) > lim && (delta > 0.0f) != (lastDelta > 0.0f) && std::fabs(lastDelta) > 0.5f * lim)
                 delta = lastDelta > 0.0f ? lim : -lim;
             lastDelta = delta;
-            static std::vector<float> split;
-            WalkParents(s.parents, raw, &split);
-            const float hipShare = std::fmax(0.0f, std::fmin(1.0f, settings::kBodySplitHips));
-            auto turn = [&](int b, float th) {
-                const int p = s.parents[b];
-                if (p < 0 || p >= h.count)
-                    return;
-                const float* pq = &split[8 * static_cast<size_t>(p) + 4];
-                const float rz[4] = {0.0f, 0.0f, std::sin(0.5f * th), std::cos(0.5f * th)};
-                float pc[4], t1[4], d[4], nl[4];
-                QConj(pq, pc);
-                QuatMul(rz, pq, t1);
-                QuatMul(pc, t1, d);
-                QuatMul(d, &raw[8 * static_cast<size_t>(b) + 4], nl);
-                WriteLocalRot(h.bones, raw, b, nl);
-            };
-            turn(s.hips, hipShare * delta);
-            // The spine from the hips' child up to the chest: the rest of the turn, spread evenly.
-            int chain[16];
-            int nChain = 0;
-            for (int b = s.chest; b >= 0 && b < h.count && b != s.hips && nChain < 16; b = s.parents[b] == 0xFFFF ? -1 : s.parents[b])
-                chain[nChain++] = b;
-            if (nChain == 0 || s.parents[chain[nChain - 1]] != s.hips)
-            {
-                chain[0] = s.spine; // (the chest isn't above the spine: the spine alone, as before)
-                nChain = 1;
-            }
-            for (int i = 0; i < nChain; ++i)
-                turn(chain[i], (1.0f - hipShare) * delta / static_cast<float>(nChain));
-            for (int c = 0; c < h.count; ++c)
-                if (s.parents[c] == s.hips && c != s.spine)
-                    turn(c, -hipShare * delta); // the legs under the hips: back to the movement facing
+            SplitBodyTurn(s, h.bones, raw, h.count, delta);
         }
     }
     WalkParents(s.parents, raw, &model);
@@ -16537,8 +16664,8 @@ void SetRawCameraYaw(float yaw)
 void MoveStick(float* x, float* y)
 {
     float head = 0.0f;
-    if (!settings::kMoveFollowsHead || settings::kHeadBoneView || !x || !y || !HeadYawNow(&head) ||
-        GetTickCount64() - g_rawCamYawTick.load(std::memory_order_relaxed) > 250) // (head bone mode: forward = the body's, the camera's)
+    if (!settings::kMoveFollowsHead || !x || !y || !HeadYawNow(&head) ||
+        GetTickCount64() - g_rawCamYawTick.load(std::memory_order_relaxed) > 250) // (head bone mode too since HEAD DIRECTION)
         return;
     const float d = std::remainder(head - g_rawCamYaw.load(std::memory_order_relaxed), 6.2831853f);
     const float c = std::cos(d), s = std::sin(d);
@@ -16552,6 +16679,7 @@ void NoteMoveInput(float x, float y)
         return;
     g_moveFaceYaw.store(std::remainder(g_rawCamYaw.load(std::memory_order_relaxed) + std::atan2(-x, y), 6.2831853f), std::memory_order_relaxed);
     g_haveMoveFace.store(true, std::memory_order_relaxed);
+    g_moveFaceTick.store(GetTickCount64(), std::memory_order_relaxed);
 }
 void ScopeForStamp(vr::ScopeStamp* out) { ScopeForStampImpl(out); } // (OPTICS)
 bool GunAimDir(float out[3]) { return GunAimDirection(out); } // (world markers: game-camera check)
