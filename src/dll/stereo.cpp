@@ -67,6 +67,7 @@ int g_savedMainMode = 0, g_savedSceneMode = 0;
 // The main view's projection fields, restored when stereo stops (GRB.exe+60BAE0, the projection builder).
 float g_savedAspectScale = 1.0f, g_savedOffCenter[2] = {0, 0}, g_savedMinAspect = 1.7778f;
 bool g_haveRef = false;
+bool g_hbViewReset = false; // (HEAD BONE VIEW: the view's neutral against the animated head taken again -- the recenter)
 float g_refYaw = 0.0f;
 Vec3 g_refPos;
 
@@ -587,6 +588,7 @@ void UpdateEyesLocked()
                  settings::kStandingHeightCm > 0.0f ? "the height counts from the standing eye height" : "the height counts from here");
         ResetHeadNeutral(); // the head's animation neutral too (HEAD ROTATION FROM ANIMATION)
         ResetHeadBoneIkNeutral(); // (HEAD BONE BODY IK: the head's neutral against the headset)
+        g_hbViewReset = true;     // (HEAD BONE VIEW)
     }
     // AUTO STANDING HEIGHT + RECENTRE CREEP (settings.h, 2026-12-10). dt from this frame to the last.
     {
@@ -748,7 +750,10 @@ void UpdateEyesLocked()
         const Vec3 hf = Rotate(headRot, V3(0, 1, 0));
         const float camPitch = std::asin(std::fmax(-1.0f, std::fmin(1.0f, cam.forward.z)));
         const float wantPitch = std::fmax(-1.05f, std::fmin(1.05f, std::asin(std::fmax(-1.0f, std::fmin(1.0f, hf.z)))));
-        const float err[2] = {std::remainder(YawOf(hf) - camYawRaw, 6.2831853f), wantPitch - camPitch};
+        // (FIRST PERSON HEAD BONE, 2026-12-12: the camera goes to our yaw -- the right stick's -- not to the head: the view follows
+        // the body there, and a camera chasing the view would turn the body after the head without end.)
+        const float wantYaw = settings::kHeadBoneView ? gameYaw : YawOf(hf);
+        const float err[2] = {std::remainder(wantYaw - camYawRaw, 6.2831853f), wantPitch - camPitch};
         const float camNow[2] = {camYawRaw, camPitch};
         for (int a = 0; a < 2; ++a)
         {
@@ -1251,30 +1256,97 @@ void UpdateEyesLocked()
         const GateInputs gate = ReadGate();
         double eye[3], headPos[3];
         const bool have = gate.localPlayer && HeadBoneEye(gate.localPlayer, eye, headPos);
-        if (have && settings::kHeadBoneIk && settings::kHbHeadTurns)
+        // The eyes' centre: the Head bone + the eye offset turned with its real rotation (HeadBoneEye). (2026-12-12, user:
+        // "any camera translation from our hmd should only go to the head bone ... rather than to the camera": the
+        // headset's movement reaches the view only through the head bone -- HEAD BONE BODY IK below.)
+        if (have)
+            memcpy(anchor, eye, sizeof(anchor));
+        else
+            memcpy(anchor, cam.pos, sizeof(anchor));
+        headOffset = Vec3{};
+        // HEAD BONE VIEW (2026-12-12, user: "The camera should be following the head bone exactly"; then: turning with the
+        // right stick turned the head and hands too, and with the camera behind the body the head's rotation inverted -- the
+        // headset's turn was applied about the GAME CAMERA's axes). Now everything is in the head's own frame:
+        //   A = the animated head (world), K = conj(A) * game camera yaw at the first frame / each recenter (so the view is
+        //   the headset's there), R = the headset's rotation from the recenter's straight-ahead (undo * headset);
+        //   view = A * K * R -- R in the head's frame, the game camera's yaw nowhere;
+        //   the head bone = A * (K * R * conj(K)) -- the local turn L = K * R * conj(K) sent to the solver;
+        //   room -> world = A * K * undo: the hands and the head's movement go through the head's frame too.
+        const Quat headsetTurn = NormalizeQ(Mul(undo, hmd.rotation));
+        Quat place = NormalizeQ(Mul(game, undo));
+        Quat localTurn = Q(0.0f, 0.0f, 0.0f, 1.0f);
+        float aq[4];
+        if (have && settings::kHeadBoneIk && HeadBoneAnimRotation(aq))
         {
-            // (HEAD BONE BODY IK: the head turns with the headset, so the eye offset does too -- exactly)
+            const Quat a = NormalizeQ(Q(aq[0], aq[1], aq[2], aq[3]));
+            static Quat k = Q(0.0f, 0.0f, 0.0f, 1.0f);
+            static bool haveK = false;
+            if (!haveK || g_hbViewReset)
+            {
+                k = NormalizeQ(Mul(Conjugate(a), game));
+                haveK = true;
+                g_hbViewReset = false;
+                BPVR_LOG("first person head bone: the view's neutral against the animated head taken");
+            }
+            const Quat ak = NormalizeQ(Mul(a, k));
+            headRot = NormalizeQ(Mul(ak, headsetTurn));
+            localTurn = NormalizeQ(Mul(Mul(k, headsetTurn), Conjugate(k)));
+            place = NormalizeQ(Mul(ak, undo));
+            // (2026-12-12, user: "Recenter had issues" -- log: each recenter's head neutral differed by tens of degrees,
+            // because the Head bone read back already carried last frame's headset turn. The view = Head bone * K, so the eye
+            // offset in the view's axes is rigid on the Head bone and needs no neutral of its own.)
             const Vec3 o = Rotate(headRot, V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f));
             anchor[0] = headPos[0] + o.x;
             anchor[1] = headPos[1] + o.y;
             anchor[2] = headPos[2] + o.z;
         }
-        else if (have)
-            memcpy(anchor, eye, sizeof(anchor));
-        else
-            memcpy(anchor, cam.pos, sizeof(anchor));
-        headOffset = Vec3{};
+        // ARM IK in this mode (2026-12-12, user: "add arm IK"): the controllers placed off the eyes' centre through the
+        // head's frame -- world = eyes + place * (controller - headset), place = A * K * undo -- so the hands sit where the
+        // controllers are in the view; rebased (game.cpp HAND REBASE) on the Head bone the game thread reads next.
+        if (have && (settings::kArmIk || settings::kWeaponToController))
+        {
+            vr::HeadSample hands[2];
+            if (vr::LatestHands(hands))
+            {
+                bool valid[2] = {};
+                double pos[2][3] = {}, rel[2][3] = {};
+                float rot[2][4] = {};
+                for (int side = 0; side < 2; ++side)
+                {
+                    valid[side] = hands[side].valid;
+                    if (!valid[side])
+                        continue;
+                    const Pose c = PoseFromOpenVR(hands[side].m);
+                    const Vec3 grip = c.position + ForwardOf(c.rotation) * (settings::kHandForwardCm[side] * 0.01f) +
+                                      UpOf(c.rotation) * (settings::kHandUpCm[side] * 0.01f) +
+                                      RightOf(c.rotation) * ((side ? 1.0f : -1.0f) * settings::kHandOutCm[side] * 0.01f);
+                    const Vec3 off = Rotate(place, grip - hmd.position);
+                    pos[side][0] = anchor[0] + off.x;
+                    pos[side][1] = anchor[1] + off.y;
+                    pos[side][2] = anchor[2] + off.z;
+                    for (int kk = 0; kk < 3; ++kk)
+                        rel[side][kk] = pos[side][kk] - headPos[kk];
+                    const Quat r = NormalizeQ(Mul(place, c.rotation));
+                    rot[side][0] = r.x;
+                    rot[side][1] = r.y;
+                    rot[side][2] = r.z;
+                    rot[side][3] = r.w;
+                }
+                SetHandTargets(valid, pos, rot);
+                SetHandHeadOffsets(valid, rel);
+            }
+        }
         // HEAD BONE BODY IK (game.cpp HeadBoneIk): the headset's pivot -- its position less the eye offset turned with
         // it -- against the reference (the recenter's place at the standing eye height, the same offset turned only by
-        // the headset's current yaw), so nodding / turning the head doesn't move the body; into the world like the
-        // headset's position everywhere else. And the headset's rotation for the head bone.
+        // the headset's current yaw), so nodding / turning the head doesn't move the body; into the world through the
+        // head's frame (place). And the headset's turn L in the head bone's own axes.
         {
             const Vec3 eyeLocal = V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f);
             const Vec3 pivotNow = hmd.position - Rotate(hmd.rotation, eyeLocal);
             const Vec3 pivotRef = refPos - Rotate(FromAxisAngle(zAxis, hmdYaw), eyeLocal);
-            const Vec3 dW = Rotate(game, Rotate(undo, pivotNow - pivotRef));
+            const Vec3 dW = Rotate(place, pivotNow - pivotRef);
             const float dArr[3] = {dW.x, dW.y, dW.z};
-            const float qArr[4] = {headRot.x, headRot.y, headRot.z, headRot.w};
+            const float qArr[4] = {localTurn.x, localTurn.y, localTurn.z, localTurn.w};
             SetHeadBoneIkTarget(dArr, qArr);
         }
         if (static_cast<int>(have) != lastHave)

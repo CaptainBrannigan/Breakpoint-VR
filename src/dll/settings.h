@@ -444,9 +444,35 @@ inline float kHeadBoneEyeCm[3] = {0.0f, 9.25f, 6.15f};
 // leans, then the hips shift / drop with the legs bent (feet planted); the head turns with the headset.
 inline bool kHeadBoneIk = true;
 inline bool kHbHeadTurns = true;
+// (2026-12-12) The body turns to the game camera's yaw while standing too (game.cpp HeadBoneIk step 0); the camera is steered to
+// that yaw (the right stick's), not to the head, in this mode (stereo.cpp CAMERA STEER).
+inline bool kHbBodyFacesCamera = true;
 inline float kHbMaxLeanDeg = 35.0f;
 inline float kHbMaxHipShiftCm = 30.0f;
 inline float kHbMaxCrouchCm = 80.0f;
+// ADJUST ANIMATION FOR (game.cpp HbAdjustAnimation, view profile 3; 2026-12-12, user: "turn the cancel animation for section
+// into an 'adjust animation for' and then have a number of settings to adjust how that animation affects us ... for the
+// root maybe we want some rotation from xy but not z, and from position xyz we want 1.0 full effect"; "dynamic, like when
+// specific animations play on top of the regular animation (like for climbing), I'd prefer a fuller effect"). Per part
+// (0 the root, 1..10 the body parts as Preserve Animation For:), how much of the animation's own motion away from the
+// reference pose gets through: rotation about X / Y / Z, position X / Y / Z (in the bone's parent's axes -- the model's for
+// the root: Z = up), 0 = the reference pose (the root: its base facing at the origin), 1 = the animation as it is. All 1 by
+// default (nothing changed). kHbAnimBoost: while a special animation plays (a first guess at spotting one, game.cpp,
+// logged), every
+// strength goes toward 1 over kHbAnimBoostSeconds.
+constexpr int kHbAnimParts = 11;
+inline const char* const kHbAnimPartNames[kHbAnimParts] = {"Root",     "Hips",      "Legs",          "Torso",        "Neck, head",   "Face",
+                                                           "Left arm", "Right arm", "Gear, weapon", "Left fingers", "Right fingers"};
+inline int kHbAnimEdit = 0; // the dashboard's part selector
+inline float kHbAnim[kHbAnimParts][6] = {{1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1},
+                                         {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}};
+// (2026-12-12, user: "that Smoothing time setting that can smooth out jittery animation ... one for both Rotation and
+// Position") Per part, a low-pass on each bone's adjusted local rotation / position (time constant, s; 0 = off): slow,
+// large motion passes, fast jitter is filtered. Goes to 0 with the full-animation boost.
+inline float kHbAnimSmooth[kHbAnimParts][2] = {};
+inline bool kHbAnimBoost = true;
+inline float kHbAnimBoostSeconds = 0.3f;
+inline char gHbAnimNote[96] = "";
 inline bool FirstPersonFeatures() { return !kThirdPersonMode && !kHeadBoneView; }
 // VIEW PROFILES (2026-12-06, user: "For the center column I want it to be profiles like we had for weapons in MOHW that
 // you can select through"). Every value in the Body column is kept per profile (settings.cpp: "P<n>.<key>" in the

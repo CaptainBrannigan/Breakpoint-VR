@@ -131,6 +131,7 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
 bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3] = nullptr); // FIRST PERSON HEAD BONE: the eyes' centre at the Head bone + its offset (headPos: the bone itself)
 void SetHeadBoneIkTarget(const float deltaWorld[3], const float headRotWorld[4]); // HEAD BONE BODY IK: the headset pivot's movement, its rotation
 void ResetHeadBoneIkNeutral();                                                    // (the recenter)
+bool HeadBoneAnimRotation(float q[4]); // HEAD BONE VIEW: the animated Head's world rotation (before the headset's turn)
 // SKELETON TOOLS (2026-11-27): what the skeleton viewer (skelview.cpp) draws, published by the game thread each frame
 // while the viewer is on. Bones in the character's frame (model space: y forward, z up), from the pose the eyes
 // follow (settings::kPoseSource).

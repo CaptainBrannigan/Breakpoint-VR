@@ -4100,3 +4100,65 @@ Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
   rotation = headset (model) * a constant taken at the neutral (first frame / recenter); whole model pose mirrored into
   [owner+0x200]. Camera = the Head bone read back + headRot * eye offset. Log: "head bone ik:" every 2 s (pivot, hips,
   drop, lean, head's miss).
+- **Head bone IK head rotation, 2026-12-12 (user: head ~30 deg right of the view even after recenter; didn't roll; "accept
+  all head bone motion, including rotation, and just layer our rotation on top"):** the neutral-matched head (hm * conv)
+  is gone. Stereo sends W = headRot * conj(game yaw) -- the headset's turn from the game camera's level yaw, in the world;
+  HeadBoneIk sets the head's model rotation to conj(frameRot) * W * frameRot * the animated head's own (before our
+  lean). The camera's eye offset turns with the head bone's real rotation (HeadBoneEye), not the headset's.
+- **Head bone mode + arms (2026-12-12, user: "add arm IK and our anti ADS stuff"):** ApplyPoseEdits, profile 3, last
+  stage: HeadBoneIk, then the ordinary pipeline continues for the arm IK and the gun drive (s.armsOn / s.weaponOn) with
+  the hand-off forced to at least level 1 (no facing / lean / crouch / body offset / torso turn / Animation off). IkFrame
+  no longer returns early in this mode (the solver needs the bones). Stereo places the hand targets off the eyes'
+  centre (anchor + place * (controller - headset)), rebased on the Head bone. Profile 3 shows Arm IK, Hands, shoulder
+  offsets and the Shooter Stance; the user's P3 ArmIk / HandsOnGun / ShooterStance set to 1 (ini backup in the
+  scratchpad). Two-handed grip allowed in this mode. Cancel ADS camera / ADS from alignment are global (never masked).
+- **Why the view doesn't turn with the left stick:** the view's yaw is the game camera's (right stick / our steering) +
+  the headset; the left stick turns the character (and its head, and a vehicle) but not the game camera.
+- **HEAD BONE VIEW (2026-12-12, user: "The camera should be following the head bone exactly, and any camera translation
+  from our hmd should only go to the head bone"):** HeadBoneIk publishes the animated Head's world rotation A (frameRot *
+  model rotation, before our turn). Stereo: W = headset * conj(game yaw) (sent to the solver, layered on A); view =
+  W * A * K, K = conj(A) * game yaw at the first frame / each recenter (view = headset at the recenter); T = A * K *
+  conj(game) = the animation's head turn since. The eyes' centre = the Head bone + offset (HeadBoneEye), no headset
+  position; hands placed with view * conj(headset rotation); the head's pivot movement mapped through T * game * undo.
+- **Recenter in the head bone mode (2026-12-12 09:05-09:06 log):** six recenters took head neutrals tens of degrees apart
+  (model rotation 0.538 0.446 0.206 -0.685 vs 0.111 0.696 -0.205 -0.679): HeadBoneEye's neutral read the Head bone back
+  with last frame's headset turn already on it. Now, with the head bone view on, the eye offset is in the view's axes
+  (view = Head bone * K: rigid on the bone, no neutral of its own).
+- **CANCEL ANIMATION PER PART (game.cpp HbCancelParts, profile 3):** before the IK, a cancelled part's bones take the
+  reference pose [owner+0x1F0] (parts = BuildBodyParts', as Preserve Animation For:); the root (parent 0xFFFF) its own
+  toggle -- base facing (kRootBaseFacing about up) at the origin, its animated local logged once. All off by default.
+- **Head bone view fix (2026-12-12, user: right stick turned the head and hands; with the camera behind the body the
+  head's rotation inverted):** the headset turn had been W = game * R * conj(game) -- about the game camera's axes. Now
+  in the head's own frame: view = A * K * R (R = undo * headset), head bone = A * L with L = K * R * conj(K) sent to the
+  solver (model: headRot0 * L), room -> world = A * K * undo for the hands and the head's pivot movement. The game
+  camera's yaw appears only in K (taken at the recenter). Standing still, the right stick turns only the (invisible)
+  game camera -- the game turns the body to it only when moving.
+- **Right stick turns the body in the head bone mode (2026-12-12):** a camera steered to the VIEW would loop (view = body +
+  head turn; the body follows the camera when moving -> it chases the head turn forever). Instead: our yaw D (g_steer.W,
+  the turn stick) is the target -- the camera is steered to D (stereo CAMERA STEER, wantYaw = gameYaw in this mode);
+  HeadBoneIk step 0 turns the root about up by D - the capsule's yaw (on its animated rotation; not in a vehicle), so the
+  body, head and view turn with the stick standing still; moving, the game turns the capsule to D and the extra goes to 0.
+  Movement-follows-head off in this mode (forward = the camera = the body). Setting kHbBodyFacesCamera.
+- **ADJUST ANIMATION FOR (game.cpp HbAdjustAnimation, profile 3, 2026-12-12; replaces the cancel toggles):** per part (0
+  root, 1..10 BuildBodyParts' parts) and axis, how much of each bone's local motion from the reference pose
+  [owner+0x1F0] (root: base facing at the origin) passes: position per component, rotation as the rotation vector of
+  anim * conj(ref) (parent's axes; the root's = the model's, Z up) per component. All 1 by default. The hands' grip on
+  the gun (LearnAnimHands, now a function) is learnt first from the untouched animation -- the right hand landed below
+  the grip because it was learnt from the cancelled pose. SPECIAL MOVES (kHbAnimBoost, first guess): stance input not
+  hip / ADS with a gun in hands, or the root > 25 cm from the origin -> all strengths toward 1 over kHbAnimBoostSeconds;
+  each change logged "adjust animation: special move ..." with stance / gun / root offset.
+- **"Play animation" search (2026-12-12, static):** no standalone play-animation call found for gameplay moves. Gameplay
+  ACTIONS (~235 classes: vtables whose slot +0x80 is the shared finish GRB.exe+2A13FE0, DATA refs around GRB.exe+4845438..
+  4850720 and others) run on an ACTION MANAGER (vtable GRB.exe+48CE330, 0x100-byte heap object, ctor GRB.exe+299C6F0, made
+  in 12 places): update GRB.exe+2A3C260 walks +0x20 (u16 +0x2A) and lists +0x78/+0x88/+0x98 (ptr, u16 +0xA), runs actions
+  with state +0x26 == 1 (vt+0xC0), ends +0x56 == 1 ones (GRB.exe+2A251A0); called from GRB.exe+2A335F0 and the manager's
+  vt+0x58 GRB.exe+2A33730(phase 2 / 6). Action +0x38 = its manager. Actions drive the animation graph through
+  [animComp+0x110] (variables / flags by hash) -- e.g. the reload's float 0x760BE06; the graph has its own climb IK
+  (strings ClimbIkNode, ClimbIKEffectorData, ::ANM_CG_Nav_Climb). Scripted / cinematic animation is separate: Kino
+  (Anim::UpdateKino, KinoAfterSkeletonWithInteractions) and Theater clips (ActorBodyAnimationClip, GameplayAnimation).
+- **ACTION WATCH (game.cpp actionwatch::, head bone mode):** finds the player's manager through the player's components
+  (2 levels) and logs "action watch: + class GRB.exe+X" / "- class ... (ran N ms)" -- to name the special moves.
+- **2026-12-12 settings:** Near clip plane moved to Technical > Rendering (one value for every profile, 0.01 m as all
+  four had). The full-animation boost now keys only on actionwatch::kSpecialClasses (empty until the action watch log
+  names the climb / vault / vehicle classes; the stance / root guess caught most idles). Per-part Rotation / Position
+  Smoothing (kHbAnimSmooth, s, 0 = off): a low-pass on each bone's adjusted local, fading out with the boost.

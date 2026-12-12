@@ -3053,6 +3053,137 @@ void NvgPartSearch(uintptr_t comps, unsigned count, uintptr_t meshVt, const std:
     NvgPartMemScan(std::move(list), std::move(paths)); // (v6: the whole memory, on its own thread)
 }
 
+// ACTION WATCH (2026-12-12; user: "search ghidra around the animation component and see if you can find a 'play
+// animation' feature"). Static: gameplay actions (reload, and ~235 classes sharing the finish GRB.exe+2A13FE0) run on an
+// ACTION MANAGER (vtable GRB.exe+48CE330, a 0x100-byte heap object made in 12 places): its update GRB.exe+2A3C260 walks
+// +0x20 (u16 count +0x2A) and three lists at +0x78 / +0x88 / +0x98 (pointer, u16 count +0xA) and runs each action whose
+// state +0x26 == 1 (vt+0xC0 update; +0x56 done -> end GRB.exe+2A251A0); an action's +0x38 is its manager. Actions ask
+// for their animation through the animation input [animComp+0x110] (graph variables / flags by hash). Live: the
+// player's manager is found through the player's components (a pointer to an object with that vtable, two levels deep),
+// and every action that starts / ends running is logged with its class (vtable) and how long it ran -- the climbs,
+// vaults and vehicle entries to treat as special moves.
+namespace actionwatch {
+uintptr_t g_mgr = 0;
+uintptr_t g_entity = 0;
+unsigned long long g_nextFind = 0;
+struct Running
+{
+    uintptr_t vt;
+    unsigned long long since;
+};
+std::map<uintptr_t, Running> g_running; // action -> class, start
+std::atomic<int> g_count{0};
+std::vector<uintptr_t> g_vts; // running classes now (game thread)
+// SPECIAL MOVES (2026-12-12, user: the stance / root guess "was capturing pretty much every idle animation"): the action
+// classes (GRB.exe offsets of their vtables) that count as special moves -- filled in from the action watch log of a
+// climb, a vault, a vehicle entry. Empty: no boost yet.
+const uintptr_t kSpecialClasses[] = {0};
+std::atomic<bool> g_special{false};
+
+uintptr_t FindManager(uintptr_t comps, unsigned count)
+{
+    const uintptr_t want = Base() + 0x48CE330;
+    for (unsigned i = 0; i < count && i < 256; ++i)
+    {
+        uintptr_t c = 0;
+        if (!Read(comps + 8 * static_cast<uintptr_t>(i), &c) || !c)
+            continue;
+        uintptr_t block[0x80];
+        if (!ReadBytes(c, block, sizeof(block)))
+            continue;
+        for (uintptr_t q : block)
+        {
+            if (q < 0x10000 || q > 0x7FFFFFFFFFFFull || (q & 7))
+                continue;
+            uintptr_t vt = 0;
+            if (ReadVt(q, &vt) && vt == want)
+                return q;
+            uintptr_t inner[0x40];
+            if (!ReadBytes(q, inner, sizeof(inner)))
+                continue;
+            for (uintptr_t r : inner)
+                if (r >= 0x10000 && r <= 0x7FFFFFFFFFFFull && !(r & 7) && ReadVt(r, &vt) && vt == want)
+                    return r;
+        }
+    }
+    return 0;
+}
+
+void Frame(uintptr_t entity, uintptr_t comps, unsigned count)
+{
+    const unsigned long long now = GetTickCount64();
+    if (entity != g_entity)
+    {
+        g_entity = entity;
+        g_mgr = 0;
+        g_running.clear();
+        g_nextFind = 0;
+    }
+    if (!g_mgr)
+    {
+        if (now < g_nextFind)
+            return;
+        g_nextFind = now + 3000;
+        g_mgr = FindManager(comps, count);
+        BPVR_LOG("action watch: the player's action manager %s%p", g_mgr ? "found: " : "NOT found yet (again in 3 s) ", reinterpret_cast<void*>(g_mgr));
+        if (!g_mgr)
+            return;
+    }
+    uintptr_t vt = 0;
+    if (!ReadVt(g_mgr, &vt) || vt != Base() + 0x48CE330)
+    {
+        g_mgr = 0;
+        g_running.clear();
+        return;
+    }
+    std::map<uintptr_t, uintptr_t> now_running; // action -> vtable
+    auto scan = [&](uintptr_t list, unsigned short n) {
+        for (unsigned i = 0; i < n && i < 64; ++i)
+        {
+            uintptr_t a = 0, avt = 0;
+            unsigned char state = 0;
+            if (Read(list + 8 * static_cast<uintptr_t>(i), &a) && a && Read(a + 0x26, &state) && state == 1 && ReadVt(a, &avt))
+                now_running[a] = avt;
+        }
+    };
+    {
+        uintptr_t list = 0;
+        unsigned short n = 0;
+        if (Read(g_mgr + 0x20, &list) && list && Read(g_mgr + 0x2A, &n))
+            scan(list, n);
+        for (int k = 0; k < 3; ++k)
+            if (Read(g_mgr + 0x78 + 0x10 * k, &list) && list && Read(g_mgr + 0x78 + 0x10 * k + 0xA, &n))
+                scan(list, n);
+    }
+    static int logs = 0;
+    for (const auto& kv : now_running)
+        if (!g_running.count(kv.first))
+        {
+            g_running[kv.first] = {kv.second, now};
+            if (logs++ < 400)
+                BPVR_LOG("action watch: + class GRB.exe+%llX (action %p)", static_cast<unsigned long long>(kv.second - Base()), reinterpret_cast<void*>(kv.first));
+        }
+    for (auto it = g_running.begin(); it != g_running.end();)
+        if (!now_running.count(it->first))
+        {
+            if (logs++ < 400)
+                BPVR_LOG("action watch: - class GRB.exe+%llX (ran %llu ms)", static_cast<unsigned long long>(it->second.vt - Base()), now - it->second.since);
+            it = g_running.erase(it);
+        }
+        else
+            ++it;
+    g_vts.clear();
+    for (const auto& kv : g_running)
+        g_vts.push_back(kv.second.vt);
+    g_count.store(static_cast<int>(g_running.size()), std::memory_order_relaxed);
+    bool special = false;
+    for (uintptr_t v : g_vts)
+        for (uintptr_t c : kSpecialClasses)
+            special = special || (c && v - Base() == c);
+    g_special.store(special, std::memory_order_relaxed);
+}
+} // namespace actionwatch
+
 // HEAT HUNT (settings::ConsumeHeatHuntButton; 2026-12-11, user: no thermal glow on their own body, NVG and helmet). The
 // heat-map shaders never run (20:44 log): each material shades itself as heat, so somewhere a value says how warm a mesh
 // is. Candidates: the float-looking dwords (0.01..10000, not inside a pointer) of the player's mesh pieces' components
@@ -3474,6 +3605,8 @@ void MeshHideFrame(uintptr_t entity)
     }
     heathunt::Frame(entity, comps, count, meshVt); // (HEAT HUNT)
     heathunt::TryFrame(comps, count, meshVt);      // (HEAT TEST)
+    if (settings::kHeadBoneView)
+        actionwatch::Frame(entity, comps, count);   // (ACTION WATCH: which gameplay actions run -- special moves)
     int piece = 0;
     // (2026-12-10, user: another player didn't have the same face parts hidden) Each piece's id, slot (by id = named, else
     // its position) and state, logged whenever the player's set of pieces changes.
@@ -11593,6 +11726,8 @@ float g_hbIkDelta[3] = {};
 float g_hbIkRot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 unsigned long long g_hbIkTick = 0;
 bool g_hbIkReset = true;
+float g_hbAnimHead[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // (the animated Head's world rotation, before our turn: the view's base)
+unsigned long long g_hbAnimTick = 0;
 } // namespace
 
 } // namespace (HEAD BONE BODY IK: these two are called from stereo.cpp)
@@ -11602,6 +11737,17 @@ void SetHeadBoneIkTarget(const float deltaWorld[3], const float headRotWorld[4])
     memcpy(g_hbIkDelta, deltaWorld, sizeof(g_hbIkDelta));
     memcpy(g_hbIkRot, headRotWorld, sizeof(g_hbIkRot));
     g_hbIkTick = GetTickCount64();
+}
+
+// HEAD BONE VIEW (2026-12-12, user: "The camera should be following the head bone exactly"): the animated Head's world
+// rotation from the last solve (before the headset's turn); false when older than 0.25 s.
+bool HeadBoneAnimRotation(float q[4])
+{
+    std::lock_guard<std::mutex> lock(g_hbIkMutex);
+    if (!g_hbAnimTick || GetTickCount64() - g_hbAnimTick > 250)
+        return false;
+    memcpy(q, g_hbAnimHead, sizeof(g_hbAnimHead));
+    return true;
 }
 
 void ResetHeadBoneIkNeutral()
@@ -11628,6 +11774,230 @@ void HbFromTo(const float* u, const float* v, float* q)
     NormalizeQuat(q);
 }
 
+// HANDS ON THE GUN (see ApplyPoseEdits): each hand in the gun's frame on the pose in raw, low-passed. (2026-12-12: a function, so
+// the head bone mode can learn it from the animation BEFORE a cancelled / adjusted arm -- user: cancelling the right arm put
+// the right hand "way below the actual grip": it was learnt from the cancelled pose.)
+void LearnAnimHands(IkShared& s, const std::vector<float>& raw, int count)
+{
+        static std::vector<float> animModel;
+        WalkParents(s.parents, raw, &animModel);
+        const int gb = s.gunDriveBone;
+        const Xf gun = XfOf(&animModel[8 * static_cast<size_t>(gb)], &animModel[8 * static_cast<size_t>(gb) + 4]);
+        const Xf gunInv = XfInv(gun);
+        for (int side = 0; side < 2; ++side)
+        {
+            const int hb = s.hand[side];
+            if (hb < 0 || hb >= count)
+                continue;
+            const Xf rel = XfMul(gunInv, XfOf(&animModel[8 * static_cast<size_t>(hb)], &animModel[8 * static_cast<size_t>(hb) + 4]));
+            float* r = s.animHandRel[side];
+            if (!s.animHandRelValid[side])
+            {
+                memcpy(r, rel.p, sizeof(rel.p));
+                memcpy(r + 3, rel.q, sizeof(rel.q));
+                s.animHandRelValid[side] = true;
+                continue;
+            }
+            const float a = 0.25f;
+            float q[4];
+            memcpy(q, rel.q, sizeof(q));
+            if (q[0] * r[3] + q[1] * r[4] + q[2] * r[5] + q[3] * r[6] < 0.0f)
+                for (float& c : q)
+                    c = -c;
+            for (int k = 0; k < 3; ++k)
+                r[k] += (rel.p[k] - r[k]) * a;
+            for (int k = 0; k < 4; ++k)
+                r[3 + k] += (q[k] - r[3 + k]) * a;
+            NormalizeQuat(r + 3);
+        }
+}
+
+// ADJUST ANIMATION FOR (settings::kHbAnim, view profile 3; 2026-12-12). Before the head bone IK, on the game's animated pose:
+// each bone's local motion away from the static reference pose [owner+0x1F0] (the root: its base facing at the origin) is
+// scaled per part and per axis -- position component by component, rotation as a rotation vector (log of anim *
+// conj(ref), in the parent's axes) component by component -- 1 = as animated, 0 = the reference. The hands' grip on the
+// gun is learnt first, from the animation as it is (user: an adjusted right arm put the hand "way below the actual grip").
+// SPECIAL MOVES (kHbAnimBoost): an action of a class listed in actionwatch::kSpecialClasses running (2026-12-12: the first
+// guess -- stance / root offset -- caught most idles) -- every strength goes toward 1 over kHbAnimBoostSeconds, and the
+// smoothing (kHbAnimSmooth, per part: a low-pass on each bone's adjusted local rotation / position) toward off.
+namespace {
+void QLog(const float q[4], float v[3])
+{
+    float w = std::clamp(q[3], -1.0f, 1.0f);
+    const float s = std::sqrt(std::fmax(0.0f, 1.0f - w * w));
+    const float a = 2.0f * std::atan2(s, w);
+    const float k = s > 1e-6f ? a / s : 2.0f;
+    v[0] = q[0] * k;
+    v[1] = q[1] * k;
+    v[2] = q[2] * k;
+}
+void QExp(const float v[3], float q[4])
+{
+    const float a = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    const float s = a > 1e-6f ? std::sin(0.5f * a) / a : 0.5f;
+    q[0] = v[0] * s;
+    q[1] = v[1] * s;
+    q[2] = v[2] * s;
+    q[3] = std::cos(0.5f * a);
+}
+float g_hbBoost = 0.0f;
+} // namespace
+
+void HbAdjustAnimation(IkShared& s)
+{
+    const int n = static_cast<int>(s.parents.size());
+    if (!n || static_cast<int>(s.part.size()) != n)
+        return;
+    uintptr_t pose = 0, rp = 0;
+    PoseHeader h, rh;
+    if (!Read(s.owner + 0x1F8, &pose) || !ReadExactPose(pose, &h) || h.count != n || !h.Global())
+        return;
+    static std::vector<float> raw, ref;
+    raw.resize(static_cast<size_t>(n) * 8);
+    if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
+        return;
+    // the grip, from the animation as it is
+    if (settings::kHandsOnGun && s.gunGripValid && s.gunDriveBone >= 0 && s.gunDriveBone < n)
+        LearnAnimHands(s, raw, n);
+    int root = -1;
+    for (int b = 0; b < n && root < 0; ++b)
+        if (s.parents[b] == 0xFFFF)
+            root = b;
+    static unsigned long long lastMs = 0;
+    const unsigned long long nowMs = GetTickCount64();
+    const float dt = lastMs ? std::fmin(0.1f, (nowMs - lastMs) * 0.001f) : 0.0f;
+    lastMs = nowMs;
+    // SPECIAL MOVES: an action of a special class running (ACTION WATCH; the stance / root guess is gone -- 2026-12-12, user:
+    // it "was capturing pretty much every idle animation")
+    {
+        const bool special = settings::kHbAnimBoost && vehicle::CurrentPhase() == vehicle::Phase::None && actionwatch::g_special.load(std::memory_order_relaxed);
+        const float tau = std::fmax(0.01f, settings::kHbAnimBoostSeconds);
+        g_hbBoost += ((special ? 1.0f : 0.0f) - g_hbBoost) * std::fmin(1.0f, dt / tau);
+        static int lastSpecial = -1;
+        if (static_cast<int>(special) != lastSpecial)
+        {
+            lastSpecial = special;
+            BPVR_LOG("adjust animation: special move %s", special ? "ON: fuller" : "off");
+        }
+        snprintf(settings::gHbAnimNote, sizeof(settings::gHbAnimNote), "special move %.0f%%", g_hbBoost * 100.0f);
+    }
+    const float boost = g_hbBoost;
+    bool any = false;
+    for (int p = 0; p < settings::kHbAnimParts; ++p)
+    {
+        for (float w : settings::kHbAnim[p])
+            any = any || w < 0.999f;
+        any = any || settings::kHbAnimSmooth[p][0] > 0.0f || settings::kHbAnimSmooth[p][1] > 0.0f;
+    }
+    // SMOOTHING state, per bone (reset with the skeleton)
+    static std::vector<float> sm;
+    static std::vector<uint8_t> smHave;
+    static uintptr_t smOwner = 0;
+    if (smOwner != s.owner || static_cast<int>(smHave.size()) != n || !any)
+    {
+        sm.assign(static_cast<size_t>(n) * 8, 0.0f);
+        smHave.assign(static_cast<size_t>(n), 0);
+        smOwner = s.owner;
+    }
+    if (!any)
+        return;
+    const bool haveRef = Read(s.owner + 0x1F0, &rp) && rp && rp != pose && ReadExactPose(rp, &rh) && rh.count == n && rh.Global();
+    if (haveRef)
+    {
+        ref.resize(raw.size());
+        if (!ReadBytes(rh.bones, ref.data(), ref.size() * sizeof(float)))
+            return;
+    }
+    for (int b = 0; b < n; ++b)
+    {
+        const int part = b == root ? 0 : 1 + std::clamp(static_cast<int>(s.part[b]), 0, 9);
+        float w[6];
+        bool all = true;
+        for (int k = 0; k < 6; ++k)
+        {
+            w[k] = std::clamp(settings::kHbAnim[part][k], 0.0f, 1.0f);
+            w[k] += (1.0f - w[k]) * boost;
+            all = all && w[k] >= 0.999f;
+        }
+        const float tauR = settings::kHbAnimSmooth[part][0] * (1.0f - boost), tauP = settings::kHbAnimSmooth[part][1] * (1.0f - boost);
+        const bool smooth = tauR > 0.001f || tauP > 0.001f;
+        if (all && !smooth)
+        {
+            smHave[b] = 0;
+            continue;
+        }
+        const float* a = &raw[8 * static_cast<size_t>(b)];
+        float np[3] = {a[0], a[1], a[2]}, nq[4] = {a[4], a[5], a[6], a[7]};
+        if (!all)
+        {
+            float rp3[3], rq[4];
+            bool ok = true;
+            if (b == root)
+            {
+                rp3[0] = rp3[1] = rp3[2] = 0.0f;
+                rq[0] = rq[1] = 0.0f;
+                rq[2] = std::sin(0.5f * kRootBaseFacing);
+                rq[3] = std::cos(0.5f * kRootBaseFacing);
+            }
+            else if (haveRef)
+            {
+                memcpy(rp3, &ref[8 * static_cast<size_t>(b)], sizeof(rp3));
+                memcpy(rq, &ref[8 * static_cast<size_t>(b) + 4], sizeof(rq));
+            }
+            else
+                ok = false;
+            if (ok)
+            {
+                for (int k = 0; k < 3; ++k)
+                    np[k] = rp3[k] + (a[k] - rp3[k]) * w[3 + k];
+                float rqi[4], d[4], v[3], e[4];
+                QConj(rq, rqi);
+                QuatMul(a + 4, rqi, d); // the animation's turn from the reference, in the parent's axes
+                if (d[3] < 0.0f)
+                    for (float& c : d)
+                        c = -c;
+                QLog(d, v);
+                for (int k = 0; k < 3; ++k)
+                    v[k] *= w[k];
+                QExp(v, e);
+                QuatMul(e, rq, nq);
+            }
+        }
+        if (smooth)
+        {
+            float* sp = &sm[8 * static_cast<size_t>(b)];
+            if (!smHave[b] || dt <= 0.0f)
+            {
+                memcpy(sp, np, sizeof(np));
+                memcpy(sp + 4, nq, sizeof(nq));
+                smHave[b] = 1;
+            }
+            else
+            {
+                const float ap = tauP > 0.001f ? 1.0f - std::exp(-dt / tauP) : 1.0f;
+                const float ar = tauR > 0.001f ? 1.0f - std::exp(-dt / tauR) : 1.0f;
+                for (int k = 0; k < 3; ++k)
+                    sp[k] += (np[k] - sp[k]) * ap;
+                float q[4];
+                memcpy(q, nq, sizeof(q));
+                if (q[0] * sp[4] + q[1] * sp[5] + q[2] * sp[6] + q[3] * sp[7] < 0.0f)
+                    for (float& c : q)
+                        c = -c;
+                for (int k = 0; k < 4; ++k)
+                    sp[4 + k] += (q[k] - sp[4 + k]) * ar;
+                NormalizeQuat(sp + 4);
+            }
+            memcpy(np, sp, sizeof(np));
+            memcpy(nq, sp + 4, sizeof(nq));
+        }
+        else
+            smHave[b] = 0;
+        WriteLocalPos(h.bones, raw, b, np);
+        WriteLocalRot(h.bones, raw, b, nq);
+    }
+}
+
+
 void HeadBoneIk(IkShared& s)
 {
     float delta[3], hq[4];
@@ -11652,6 +12022,38 @@ void HeadBoneIk(IkShared& s)
     raw.resize(static_cast<size_t>(n) * 8);
     if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
         return;
+    // 0) BODY FACES THE CAMERA (settings::kHbBodyFacesCamera, 2026-12-12; user: the right stick should turn the body while
+    // standing -- the game turns it to the camera only when moving). The root (the model's own root bone) turned about up
+    // by the game camera's yaw (g_cameraYaw: ours while the camera is steered) less the capsule's, on top of its animated
+    // rotation: the whole body, head and view turn with the stick; once moving, the game turns the capsule there itself and
+    // the extra turn goes to nothing. Not in a vehicle (its seat holds the body).
+    if (settings::kHbBodyFacesCamera && vehicle::CurrentPhase() == vehicle::Phase::None &&
+        GetTickCount64() - g_cameraYawTick.load(std::memory_order_relaxed) < 250)
+    {
+        int root = -1;
+        for (int b = 0; b < n && root < 0; ++b)
+            if (s.parents[b] == 0xFFFF)
+                root = b;
+        float fwd[3];
+        const float y[3] = {0.0f, 1.0f, 0.0f};
+        QuatRotate(s.frameRot, y, fwd);
+        if (root >= 0 && fwd[0] * fwd[0] + fwd[1] * fwd[1] > 1e-4f)
+        {
+            const float capsuleYaw = std::atan2(-fwd[0], fwd[1]);
+            const float d = std::remainder(g_cameraYaw.load(std::memory_order_relaxed) - capsuleYaw, 6.2831853f);
+            const float qz[4] = {0.0f, 0.0f, std::sin(0.5f * d), std::cos(0.5f * d)};
+            float q[4];
+            QuatMul(qz, &raw[8 * static_cast<size_t>(root) + 4], q);
+            WriteLocalRot(h.bones, raw, root, q);
+            static unsigned long long nextLog = 0;
+            if (std::fabs(d) > 0.17f && GetTickCount64() >= nextLog)
+            {
+                nextLog = GetTickCount64() + 2000;
+                BPVR_LOG("head bone ik: body turned %.0f deg to the camera (capsule %.0f, camera %.0f)", d * 57.2958f, capsuleYaw * 57.2958f,
+                         g_cameraYaw.load() * 57.2958f);
+            }
+        }
+    }
     WalkParents(s.parents, raw, &model);
     auto M = [&](int b) { return &model[8 * static_cast<size_t>(b)]; };
     // inputs in the model's frame
@@ -11663,6 +12065,14 @@ void HeadBoneIk(IkShared& s)
     float H0[3], S0[3], headRot0[4];
     memcpy(H0, M(s.head), sizeof(H0));
     memcpy(headRot0, M(s.head) + 4, sizeof(headRot0));
+    {
+        float aw[4];
+        QuatMul(s.frameRot, headRot0, aw);
+        NormalizeQuat(aw);
+        std::lock_guard<std::mutex> lock(g_hbIkMutex);
+        memcpy(g_hbAnimHead, aw, sizeof(aw));
+        g_hbAnimTick = GetTickCount64();
+    }
     memcpy(S0, M(s.spine), sizeof(S0));
     bool legsOk = true;
     float footPos[2][3] = {}, footRot[2][4] = {};
@@ -11811,28 +12221,21 @@ void HeadBoneIk(IkShared& s)
         }
         WalkParents(s.parents, raw, &model);
     }
-    // 4) the head turns with the headset: hm * c, c = conj(hm) * the animation's head rotation at the neutral
-    static float conv[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    static bool haveConv = false;
-    static uintptr_t convOwner = 0;
-    if (reset || !haveConv || convOwner != s.owner)
+    // 4) the head (2026-12-12, user: "accept all head bone motion, including rotation, and just layer our rotation on
+    // top" -- the old neutral-matched head sat ~30 deg right of the view and didn't roll): the animation's own head
+    // rotation (before our lean), with the headset's turn layered on top in the head's own frame (below).
+    if (reset)
     {
-        float hmi[4];
-        QConj(hm, hmi);
-        QuatMul(hmi, headRot0, conv);
-        NormalizeQuat(conv);
-        haveConv = true;
-        convOwner = s.owner;
-        {
-            std::lock_guard<std::mutex> lock(g_hbIkMutex);
-            g_hbIkReset = false;
-        }
-        BPVR_LOG("head bone ik: the head's neutral taken (%s)", reset ? "recenter" : "a new skeleton");
+        std::lock_guard<std::mutex> lock(g_hbIkMutex);
+        g_hbIkReset = false;
     }
     if (settings::kHbHeadTurns)
     {
+        // (2026-12-12, user: with the camera turned behind the body the head's rotation went inverse -- the turn was in the
+        // game camera's frame) The headset's turn arrives in the head bone's own axes (stereo.cpp: K * R * conj(K)): the
+        // animated head's model rotation * it, so it always turns about the head's own axes.
         float want[4], pi[4], local[4];
-        QuatMul(hm, conv, want);
+        QuatMul(headRot0, hq, want);
         QConj(M(s.parents[s.head]) + 4, pi);
         QuatMul(pi, want, local);
         WriteLocalRot(h.bones, raw, s.head, local);
@@ -11882,17 +12285,23 @@ void ApplyPoseEdits(int point)
     // runs the steps before the capture DRY -- into a scratch copy, nothing written to the game -- so the clean head /
     // hands / root it keeps are what they were (with Animation off: the reference head). Other stages: nothing.
     const bool dry = point != kLastEditPoint;
-    // FIRST PERSON HEAD BONE (view profile 3, 2026-12-11): none of the other edits -- the game's animation as it is, with only
-    // the head bone body IK at the last stage.
+    // FIRST PERSON HEAD BONE (view profile 3, 2026-12-11): the head bone body IK at the last stage, then (2026-12-12, user: "add
+    // arm IK") only the arms and the gun below -- run with the hand-off at least at level 1, which keeps every body edit off
+    // (facing, lean, crouch, body offset, torso turn, Animation off); nothing at the other stages.
     if (settings::kHeadBoneView)
     {
-        if (!dry && settings::kHeadBoneIk)
+        if (dry)
+            return;
+        HbAdjustAnimation(s); // (ADJUST ANIMATION FOR: first, so the IK works on what is left)
+        if (settings::kHeadBoneIk)
             HeadBoneIk(s);
-        return;
+        if (!s.armsOn && !s.weaponOn)
+            return;
     }
     if (dry && !capture)
         return;
-    const int handoff = BodyHandoffLevel(); // HAND-OFF: 1 below the shoulders, 2 everything back to the game
+    const int handoff = settings::kHeadBoneView ? std::max(BodyHandoffLevel(), 1) : BodyHandoffLevel(); // HAND-OFF: 1 below the shoulders, 2 everything
+                                                                                                    // back to the game (head bone mode: at least 1)
     const bool animOff = settings::kAnimationOff && handoff == 0;
     // ROOT FACES THE CAMERA (settings::kRootFacesCamera, test, 2026-12-03): the root's rotation = the base facing turned
     // by the camera's yaw in the character's frame (1 the game camera, 2 the headset); its position is left alone.
@@ -11933,40 +12342,8 @@ void ApplyPoseEdits(int point)
     // (2026-12-10, user: the off hand "doesn't seem to be the exact grip the game has": the capture stage was before that
     // IK) -- each hand in the gun's
     // frame (the gun = its drive bone's place), low-passed over ~0.15 s so the walk's sway doesn't shake the grip.
-    if (!dry && point == kLastEditPoint && settings::kHandsOnGun && s.gunGripValid && s.gunDriveBone >= 0 && s.gunDriveBone < h.count)
-    {
-        static std::vector<float> animModel;
-        WalkParents(s.parents, raw, &animModel);
-        const int gb = s.gunDriveBone;
-        const Xf gun = XfOf(&animModel[8 * static_cast<size_t>(gb)], &animModel[8 * static_cast<size_t>(gb) + 4]);
-        const Xf gunInv = XfInv(gun);
-        for (int side = 0; side < 2; ++side)
-        {
-            const int hb = s.hand[side];
-            if (hb < 0 || hb >= h.count)
-                continue;
-            const Xf rel = XfMul(gunInv, XfOf(&animModel[8 * static_cast<size_t>(hb)], &animModel[8 * static_cast<size_t>(hb) + 4]));
-            float* r = s.animHandRel[side];
-            if (!s.animHandRelValid[side])
-            {
-                memcpy(r, rel.p, sizeof(rel.p));
-                memcpy(r + 3, rel.q, sizeof(rel.q));
-                s.animHandRelValid[side] = true;
-                continue;
-            }
-            const float a = 0.25f;
-            float q[4];
-            memcpy(q, rel.q, sizeof(q));
-            if (q[0] * r[3] + q[1] * r[4] + q[2] * r[5] + q[3] * r[6] < 0.0f)
-                for (float& c : q)
-                    c = -c;
-            for (int k = 0; k < 3; ++k)
-                r[k] += (rel.p[k] - r[k]) * a;
-            for (int k = 0; k < 4; ++k)
-                r[3 + k] += (q[k] - r[3 + k]) * a;
-            NormalizeQuat(r + 3);
-        }
-    }
+    if (!dry && point == kLastEditPoint && !settings::kHeadBoneView && settings::kHandsOnGun && s.gunGripValid && s.gunDriveBone >= 0 && s.gunDriveBone < h.count)
+        LearnAnimHands(s, raw, h.count);
     if (capture && settings::kBoneMotionLog)
         BoneMotionCapture(s, raw, h.count); // BONE MOTION LOG (test): the animation's own pose, before our edits
     if (dry)
@@ -14706,7 +15083,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
     g_playerWorldTick = GetTickCount64();
     const bool headOn = settings::HeadFollowsHeadsetOn(), armsOn = settings::kArmIk, weaponOn = settings::kWeaponToController;
     const bool meshList = settings::ConsumeMeshListButton();
-    if (!headOn && !armsOn && !weaponOn && !settings::kAnimationOff && !BodyEditsOn() && !meshList)
+    if (!headOn && !armsOn && !weaponOn && !settings::kAnimationOff && !BodyEditsOn() && !meshList && !settings::kHeadBoneView) // (HEAD BONE BODY IK needs the bones)
     {
         std::lock_guard<std::mutex> lock(g_ikMutex);
         g_ik.headOn = g_ik.armsOn = g_ik.weaponOn = false; // the hook still puts the gun's own socket back
@@ -15188,7 +15565,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             const int off = 1 - wside;
             static bool gripWas = false;
             const bool grip = vrinput::GripDown(off);
-            const bool usable = settings::kTwoHandedGrip && settings::FirstPersonFeatures() && s.gunHandLeftValid && s.gunRootValid &&
+            const bool usable = settings::kTwoHandedGrip && (settings::FirstPersonFeatures() || settings::kHeadBoneView) && s.gunHandLeftValid && s.gunRootValid &&
                                 s.target[off].valid && s.target[wside].valid && s.gunDriveBone >= 0;
             // MANUAL RELOAD: the magazine first; while it has the off hand the two-handed grip doesn't take the press.
             const bool magBusy = ManualReloadFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, off, grip, grip && !gripWas);
@@ -16160,7 +16537,8 @@ void SetRawCameraYaw(float yaw)
 void MoveStick(float* x, float* y)
 {
     float head = 0.0f;
-    if (!settings::kMoveFollowsHead || !x || !y || !HeadYawNow(&head) || GetTickCount64() - g_rawCamYawTick.load(std::memory_order_relaxed) > 250)
+    if (!settings::kMoveFollowsHead || settings::kHeadBoneView || !x || !y || !HeadYawNow(&head) ||
+        GetTickCount64() - g_rawCamYawTick.load(std::memory_order_relaxed) > 250) // (head bone mode: forward = the body's, the camera's)
         return;
     const float d = std::remainder(head - g_rawCamYaw.load(std::memory_order_relaxed), 6.2831853f);
     const float c = std::cos(d), s = std::sin(d);

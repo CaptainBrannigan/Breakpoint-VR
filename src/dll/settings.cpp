@@ -47,6 +47,8 @@ const Entry kEntries[] = {
      "steadier image"},
     {"RenderPoseLagFrames", "Rendering", "Render pose lag", Column::Technical, Kind::Int, &kRenderPoseLagFrames, 0, 3, 1, 0, "frames",
      "pose to frame"},
+    {"NearClip", "Rendering", "Near clip plane", Column::Technical, Kind::Float, &kNearClip, 0.0f, 0.3f, 0.005f, 3, "m",
+     "0 = game's; hat, glasses (all profiles)"},
     {"HudScale", "HUD", "HUD size (centred)", Column::Technical, Kind::Float, &kHudScale, 0.3f, 1.0f, 0.05f, 2, "", gHudNote},
     {"HudOffsetX", "HUD", "HUD offset right", Column::Technical, Kind::Float, &kHudOffsetX, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = left"},
     {"HudOffsetY", "HUD", "HUD offset down", Column::Technical, Kind::Float, &kHudOffsetY, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = up"},
@@ -151,12 +153,33 @@ const Entry kEntries[] = {
     {"HeadBoneIk", "Head bone IK", "Real head movement moves the body", Column::Body, Kind::Toggle, &kHeadBoneIk, 0, 1, 1, 0, "",
      "spine, then hips + legs"},
     {"HbHeadTurns", "Head bone IK", "Head turns with the headset", Column::Body, Kind::Toggle, &kHbHeadTurns, 0, 1, 1, 0, "", nullptr},
+    {"HbBodyFacesCamera", "Head bone IK", "Body turns with the right stick", Column::Body, Kind::Toggle, &kHbBodyFacesCamera, 0, 1, 1, 0, "",
+     "standing too; the camera follows it"},
     {"HbMaxLeanDeg", "Head bone IK", "Spine lean at most", Column::Body, Kind::Float, &kHbMaxLeanDeg, 0.0f, 80.0f, 1.0f, 0, "deg", "then the hips move"},
     {"HbMaxHipShiftCm", "Head bone IK", "Hips shift at most", Column::Body, Kind::Float, &kHbMaxHipShiftCm, 0.0f, 80.0f, 1.0f, 0, "cm",
      "sideways / forward"},
     {"HbMaxCrouchCm", "Head bone IK", "Hips drop at most", Column::Body, Kind::Float, &kHbMaxCrouchCm, 0.0f, 120.0f, 1.0f, 0, "cm", "crouching"},
-    {"NearClip", "", "Near clip plane", Column::Body, Kind::Float, &kNearClip, 0.0f, 0.3f, 0.005f, 3, "m",
-     "0 = game's; hat, glasses"},
+    {"HbAnimEdit", "Adjust animation for:", "Part", Column::Body, Kind::Choice, &kHbAnimEdit, 0, kHbAnimParts - 1, 1, 0, "", gHbAnimNote, 0, 10,
+     kHbAnimPartNames},
+#define BPVR_HBA_ROWS(p)                                                                                                                  \
+    {"HbAnim" #p "RotX", "Adjust animation for:", "Rotation about X", Column::Body, Kind::Float, &kHbAnim[p][0], 0.0f, 1.0f, 0.05f, 2, "", nullptr}, \
+    {"HbAnim" #p "RotY", "Adjust animation for:", "Rotation about Y", Column::Body, Kind::Float, &kHbAnim[p][1], 0.0f, 1.0f, 0.05f, 2, "", nullptr}, \
+    {"HbAnim" #p "RotZ", "Adjust animation for:", "Rotation about Z", Column::Body, Kind::Float, &kHbAnim[p][2], 0.0f, 1.0f, 0.05f, 2, "",           \
+     p == 0 ? "Z = up (turning)" : nullptr},                                                                                                    \
+    {"HbAnim" #p "RotSmooth", "Adjust animation for:", "Rotation Smoothing", Column::Body, Kind::Float, &kHbAnimSmooth[p][0], 0.0f, 1.0f, 0.01f, 2, "s",   \
+     "0 = off; filters jitter"},                                                                                                                  \
+    {"HbAnim" #p "PosX", "Adjust animation for:", "Position X", Column::Body, Kind::Float, &kHbAnim[p][3], 0.0f, 1.0f, 0.05f, 2, "", nullptr},      \
+    {"HbAnim" #p "PosY", "Adjust animation for:", "Position Y", Column::Body, Kind::Float, &kHbAnim[p][4], 0.0f, 1.0f, 0.05f, 2, "", nullptr},      \
+    {"HbAnim" #p "PosZ", "Adjust animation for:", "Position Z", Column::Body, Kind::Float, &kHbAnim[p][5], 0.0f, 1.0f, 0.05f, 2, "",                \
+     p == 0 ? "Z = up" : nullptr},                                                                                                              \
+    {"HbAnim" #p "PosSmooth", "Adjust animation for:", "Position Smoothing", Column::Body, Kind::Float, &kHbAnimSmooth[p][1], 0.0f, 1.0f, 0.01f, 2, "s",   \
+     "0 = off; filters jitter"},
+    BPVR_HBA_ROWS(0) BPVR_HBA_ROWS(1) BPVR_HBA_ROWS(2) BPVR_HBA_ROWS(3) BPVR_HBA_ROWS(4) BPVR_HBA_ROWS(5) BPVR_HBA_ROWS(6) BPVR_HBA_ROWS(7)
+    BPVR_HBA_ROWS(8) BPVR_HBA_ROWS(9) BPVR_HBA_ROWS(10)
+#undef BPVR_HBA_ROWS
+    {"HbAnimBoost", "Adjust animation for:", "Full animation in special moves", Column::Body, Kind::Toggle, &kHbAnimBoost, 0, 1, 1, 0, "",
+     "climbing, vaulting... (first guess)"},
+    {"HbAnimBoostSeconds", "Adjust animation for:", "Blend Time To Full Animation", Column::Body, Kind::Float, &kHbAnimBoostSeconds, 0.0f, 2.0f, 0.05f, 2, "s", nullptr},
     {"PositionalHead", "", "Head movement moves the view", Column::Body, Kind::Toggle, &kPositionalHead, 0, 1, 1, 0, "",
      "lean, peek"},
     {"StandingHeightCm", "", "Standing eye height", Column::Body, Kind::Float, &kStandingHeightCm, 0.0f, 230.0f, 0.5f, 1, "cm",
@@ -477,10 +500,12 @@ void SeedProfile(int p)
         g_profileValues[p][fp] = p == 1 || p == 2 ? 1.0f : 0.0f;
     if (va >= 0)
         g_profileValues[p][va] = p == 2 ? 1.0f : 0.0f;
-    // FIRST PERSON HEAD BONE starts with the body features in its column off (the game's animation untouched); the mesh
+    // FIRST PERSON HEAD BONE starts with the body features in its column off (the game's animation untouched) -- the arm IK, the
+    // hands on the gun and the Shooter Stance as the profile it was seeded from (2026-12-12, user: "add arm IK and our anti ADS
+    // stuff"); the mesh
     // hiding and the near clip as the profile it was seeded from.
     if (p == 3)
-        for (const char* k : {"ShooterStance", "RootFacesCamera", "ArmIk", "HandsOnGun", "PositionalHead", "HeadRotationStrength", "HeadFollowsHeadset",
+        for (const char* k : {"RootFacesCamera", "PositionalHead", "HeadRotationStrength", "HeadFollowsHeadset",
                               "ViewAnchor"})
             if (const int i = EntryIndex(k); i >= 0)
                 g_profileValues[p][i] = 0.0f;
@@ -898,6 +923,9 @@ bool EntryVisible(int i)
             return kPositionalMove == 2;
         return true;
     }
+    // ADJUST ANIMATION FOR: only the selected part's rows ("HbAnim<part>..."), in the head bone profile.
+    if (strncmp(e.key, "HbAnim", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9')
+        return kViewProfile == 3 && atoi(e.key + 6) == kHbAnimEdit;
     // BODY SLOTS: only the selected slot's rows ("Slot<n>..."); the pouch's action is the magazine, not a pad action.
     if (strncmp(e.key, "Slot", 4) == 0 && e.key[4] >= '0' && e.key[4] <= '9')
     {
@@ -922,12 +950,14 @@ bool EntryVisible(int i)
         return false;
     // FIRST PERSON HEAD BONE: its own eye offsets (only here), the mesh hiding, the near clip, recenter and the skeleton
     // tools; everything it masks is hidden.
-    const bool headBoneRow = strncmp(e.key, "HeadBoneEye", 11) == 0 || strcmp(e.group, "Head bone IK") == 0;
+    const bool headBoneRow = strncmp(e.key, "HeadBoneEye", 11) == 0 || strcmp(e.group, "Head bone IK") == 0 || strcmp(e.group, "Adjust animation for:") == 0;
     if (p != 3)
         return !headBoneRow;
-    if (headBoneRow || is("ViewProfile") || is("RecenterStanding") || is("RecenterOnMenuExit") || is("NearClip"))
+    if (headBoneRow || is("ViewProfile") || is("RecenterStanding") || is("RecenterOnMenuExit"))
         return true;
-    return strcmp(e.group, "Hide body meshes") == 0 || strcmp(e.group, "Skeleton tools") == 0;
+    // (2026-12-12: the arm IK, hands, shoulder offsets and the Shooter Stance too)
+    return strcmp(e.group, "Hide body meshes") == 0 || strcmp(e.group, "Skeleton tools") == 0 || strcmp(e.group, "Arm IK") == 0 ||
+           strcmp(e.group, "Hands") == 0 || strstr(e.key, "Shoulder") != nullptr || is("ShooterStance");
 }
 
 void Adjust(int i, int steps)
