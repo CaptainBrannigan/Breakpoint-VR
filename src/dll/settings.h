@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <vector>
 // Settings: live values, edited in the SteamVR dashboard tab ("Breakpoint VR") and saved to bpvr_settings.ini next to
 // the DLL on every change (the ini only stores what the tab sets -- no ini-only settings). Laid out by column:
 //   LEFT   - technical (rendering, alternating eye, game effects, gates, log)
@@ -28,7 +30,82 @@ inline bool kAlternatingEye = true;       // alternating-eye rendering: one eye 
 // OFF-CENTRE PROJECTION (no longer a setting, 2026-12-06, user: AER on -> 2, AER off -> 0):
 // 0 centred + crop; 1 off-centre up/down only (unused); 2 off-centre both axes (two-view mode 2 once had the right eye's outer
 // edge occlusion-culled, live 2026-11-25).
-inline int ProjectionMode() { return kAlternatingEye ? 2 : 0; }
+// ALTERNATING EYE IN VEHICLES (2026-12-10, user: boarding a helicopter crashes in two-view, "it actually doesn't crash
+// in AER"; GRB.exe+6E8360, FUNCTION_MAP): alternating eye while the player entity is attached to a vehicle (game.cpp
+// sets gInVehicle from its attachment link).
+inline bool kAerInVehicles = true;
+// NVG BUTTON TRACE (nvg.cpp, diagnostics 2026-12-10): d-pad right held back 0.5 s, the pixel shaders new after it logged
+// with the game code that binds them.
+inline const char* const kTraceButtonNames[3] = {"Off", "D-pad right (NVG)", "RB (shoulder swap)"};
+inline int kTraceButton = 0; // (2026-12-11: off -- NVG (main view +0x98 / +0x9C) and the shoulder side (+0x18DC) are found)
+// SHOULDER SIDE WATCH (game.cpp SideFlagFrame): the controller state's desired side (+0x18DC) guard-watched for its writers.
+inline bool kWatchShoulderSide = true;
+// BLOCK AUTOMATIC SHOULDER SWAPS (game.cpp sidewatch, 2026-12-11; user: "We do stop the automatic switches"): the game's
+// "set side" setter GRB.exe+35FBD00 (cover's swaps) is turned into a no-op in first person; RB's toggle is untouched.
+inline bool kBlockAutoShoulder = true;
+inline long long gAutoShoulderBlocked = 0;
+inline volatile bool gInVehicle = false; // the player entity attached to a parent (game.cpp)
+// STEREO HEADLIGHT NULL SKIP (dashboard Bug fixes; stereo.cpp, 2026-12-10 night): the two-view crash at GRB.exe+0x2597C2 (projected lights: car lights,
+// searchlights) is the game comparing its ProjectorAtlas's format through a null pointer; an exception handler gives it a
+// placeholder and the pass carries on.
+inline bool kProjectorCrashFix = true;
+inline char gProjectorFixNote[96] = "nothing caught yet";
+// THERMAL IN BOTH EYES (stereo.cpp, 2026-12-11): the NVG's heat mode sets the main view's +0x98 (1) and +0x9C (0x100)
+// only; our second view never gets them, so heat showed in the left eye alone. Copied to the second view every frame.
+inline bool kThermalBothEyes = true;
+// NVG PIECES (game.cpp MeshHideFrame, 2026-12-11): the goggles are three mesh pieces on the player entity, present only
+// with the NVG on (mesh lists 10:21 off / 10:22 on). Test: hide one (or all) to see which is the glass.
+inline const char* const kNvgHideNames[8] = {"Off", "Added piece 1", "Added piece 2", "Added piece 3", "Added piece 4", "Added piece 5", "Added piece 6", "All added pieces"};
+inline char gNvgPiecesNote[96] = "put the NVG on to see its pieces";
+// GLASS HUNT (hudeye.cpp, 2026-12-11): halving search over the pixel shaders (then the draws) that draw geometry.
+inline char gGlassHuntNote[128] = "look at the glass, then start";
+// HEAT HUNT (game.cpp, 2026-12-11; user: no thermal glow on the player's own body / NVG / helmet): the value that makes a mesh
+// warm in thermal, by halves over the float values of the player's mesh pieces and their render nodes.
+inline char gHeatHuntNote[128] = "thermal on, look at your body / NVG, then start";
+// HEAT TEST (game.cpp heathunt::TryFrame, 21:06 compare: body vs gun): 1 = clear the component flag bit 0x40 (+0x58: set on
+// all 27 body pieces, on none of the 11 gun pieces), 2 = the render node's +0x80 set to the gun's value (0.347; body 0.101),
+// 3 = both -- on the player's own mesh pieces, put back when off.
+inline int kHeatTest = 0;
+inline const char* const kHeatTestNames[4] = {"Off", "Clear flag 0x40", "Node +0x80 = gun's", "Both"};
+// NVG DRAW FINDER (hudeye.cpp, 2026-12-11): hides the added pieces (MeshHideFrame) for a few frames at a time.
+inline volatile bool gNvgForceHide = false;
+inline volatile int gNvgAddedCount = 0; // (game.cpp MeshHideFrame) how many pieces the last gear change added
+inline char gCullTraceNote[128] = "NVG on and down, then press";
+// (culltrace.cpp -> game.cpp, 2026-12-11) The goggles' mesh parts the trace found (indexCount, startIndex), and a request
+// to search the goggles' CPU mesh objects for where each part's start index is stored.
+inline volatile int gNvgPartCount = 0;
+inline uint32_t gNvgParts[32][3] = {}; // indexCount, startIndex, part-table entry (0xFFFFFFFF: not found)
+inline volatile bool gNvgPartSearch = false;
+// NVG PART LEARNING (culltrace.cpp, 2026-12-11; user: discover with the d-pad NVG toggle, only as needed): the goggles
+// are hidden for a few frames after a d-pad right press when the current NVG model's parts aren't known this session.
+inline volatile unsigned long long gNvgModelKey = 0; // (game.cpp MeshHideFrame) a hash of the added pieces' ids, 0 = none
+inline bool kNvgLearn = true;
+inline char gNvgLearnNote[128] = "lower the NVG (d-pad right) to learn its parts";
+// NVG LENS CUT (nvgcut.cpp, 2026-12-11; user: real holes at the lenses, "Make the stencil adjustable and toggleable per
+// eye, some NVGs are mono"). The goggles' learnt parts are moved out of the game's indirect draws on the GPU and drawn
+// again with a stencil test that keeps them out of a circle per eye (radius % of the view height, offsets % of the view).
+inline bool kNvgLensCut = true;
+// NV ONLY THROUGH THE LENSES (nvgcut.cpp LensSplitDraw, 2026-12-11): with the NVG's lens holes on, the game's NV / thermal
+// lighting pass is drawn only inside the lens circles; the normal lighting outside them.
+inline bool kNvgLensView = true;
+// THERMAL COLOUR FILL (stereo.cpp / hudeye.cpp, 2026-12-11; user: "we can try this"): with thermal on, the views' thermal flag
+// is cleared so the scene renders normally, and the thermal palette (the HDRLighting_THERMAL pass) is drawn only inside the
+// lens circles -- normal vision around them, but fake heat (the palette follows visible brightness, not heat).
+inline bool kThermalFill = false;
+inline volatile bool gThermalWanted = false; // (the game has thermal on: its flag seen set in the last 10 frames)
+inline bool kNvgLensLeft = true, kNvgLensRight = true;
+inline float kNvgLensRadiusL = 18.0f, kNvgLensRadiusR = 18.0f;
+inline float kNvgLensXL = 0.0f, kNvgLensYL = 0.0f, kNvgLensXR = 0.0f, kNvgLensYR = 0.0f;
+inline bool kNvgLensSwapEyes = false; // two views: which stencil target is the left eye (first drawn = left unless swapped)
+inline int kNvgStencilBit = 7;        // the stencil bit the circles use (one the game leaves alone)
+inline char gNvgCutNote[128] = "learn the NVG's parts first";
+inline volatile bool gNvgLearning = false; // (culltrace.cpp) a learning or trace run is reading the game's args: the cut stands aside
+inline char gNvgDrawsNote[128] = "NVG on and down, then press";
+// (hudeye.cpp NoteArgsBuffer) the indirect args buffers' descriptions logged while on; switching on logs them again.
+inline bool kLogArgsBuffers = false;
+inline int kNvgHide = 0;
+inline bool AerOn() { return kAlternatingEye || (kAerInVehicles && gInVehicle); }
+inline int ProjectionMode() { return AerOn() ? 2 : 0; }
 inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbacks (Map READ on the immediate context) wait
                                            // for the GPU instead of coming back "still drawing" and being skipped. Fixes
                                            // the AER pop-in (live 2026-11-26, no fps cost seen; readback.cpp)
@@ -37,6 +114,8 @@ inline bool kTaaPerEyeHistory = true;      // each eye its own TAA history, prev
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
 // VR SHARPENING (2026-12-10, user: in stereo the AA "blurs a bit too much"; sharpen.cpp): a contrast-adaptive sharpen
 // (AMD CAS's) on each eye's half at Present, before SteamVR gets it. 0 = off.
+// SMAA (2026-12-10; smaa.cpp): SMAA 1x on each eye at Present, before the sharpening. Meant with "Anti-aliasing" off.
+inline bool kSmaa = false;
 inline float kVrSharpen = 0.0f;
 // (2026-12-10, user: it "does add shimmer to grass") The most sharpening may change a pixel (0..1 of full brightness); 0 = no limit.
 inline float kVrSharpenLimit = 0.05f;
@@ -45,6 +124,11 @@ inline bool kReflections = false;           // screen-space reflections (the men
 inline bool kLensFlare = false;            // lens flare (not in the menu)
 inline bool kDepthOfField = false;         // depth of field (not in the menu; blurs the arms / gun at the hip; postfx.cpp)
 inline char gDofNote[32] = "";
+// DEPTH RANGE BLUR (2026-12-10, user: a conversation "created a blur field that I think is meant to blur out everything
+// except the character and player ... doesn't work correctly with our mod"; postfx.cpp): the game's PFX_DepthRangeBlur
+// (class vtable GRB.exe+4A580B0), a separate effect from the depth of field. Off = its pass is never added.
+inline bool kDepthRangeBlur = false;
+inline char gDrbNote[32] = "";
 inline bool kGlobalIllumination = true;    // global illumination (not in the menu; off = 0, logged presets show its scale)
 inline bool kVolumetricFog = true;         // volumetric fog (the menu's lowest still has it): off = 0
 inline bool kScreenSpaceShadows = false;    // screen-space shadows (live: the right eye got them wrong, dark patches)
@@ -63,7 +147,8 @@ inline int kLogLevel = 1;                  // log.h LOG LEVEL: 0 errors, 1 event
 
 // ---- CENTRE: body ----
 inline bool kFirstPerson = true;           // eyes at the player's head (game camera until the skeleton is found)
-inline int kHeadBone = 160;                 // -1: the auto head point (centroid of the head cluster, logged); else this bone
+// (kHeadBone, a fixed bone index for the eyes -- 160 -- REMOVED 2026-12-11: the eyes follow the bone NAMED Head, found in
+// each skeleton's records; an index shifts when gear changes the skeleton.)
 inline float kEyeForwardCm = 9.25f;         // cm from the head point toward where the view faces (horizontal; 2026-11-29: was m)
 inline float kEyeUpCm = 6.15f;              // cm up from the head point
 inline float kNearClip = 0.01f;             // m, the eyes' near clip plane (0 = the game camera's): close enough to show
@@ -285,6 +370,52 @@ inline float kOpticTubeCm = 12.0f;
 inline char gOpticProfileNote[96] = "no optic yet";
 // The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.
 void SetActiveOptic(unsigned long long key);
+// VEHICLE PROFILES (vehicle.h; 2026-12-10): the "Vehicle profile" settings per vehicle (settings.cpp: "V<key>.<setting>",
+// key = the vehicle body's first mesh piece id), the plain keys = the default. Type 0 = Auto (from the game's input action
+// set; car, bike and boat share one set, so pick it once per vehicle). Controls 0 = Auto (car / boat steering wheel, bike
+// handlebars, helicopter / airplane / drone flight stick, passenger none).
+inline const char* const kVehicleTypeNames[6] = {"Auto", "Car", "Bike", "Boat", "Helicopter", "Airplane"};
+inline int kVehicleType = 0;
+inline const char* const kVehicleControlNames[5] = {"Auto", "Off", "Steering wheel", "Handlebars", "Flight stick"};
+inline int kVehicleControls = 0;
+inline float kWheelLockDeg = 135.0f;   // steering wheel: turned this far = full lock (each way)
+inline float kBarLockDeg = 35.0f;      // handlebars: turned this far = full lock
+inline float kStickThrowCm = 8.0f;     // flight stick: the hand moved this far from the grab = full stick
+inline float kStickTwistDeg = 35.0f;   // flight stick: twisted this far = full right stick x (0 = off)
+inline float kCollectiveCm = 12.0f;    // flight stick, left hand: up / down this far = full RT / LT (0 = off)
+inline float kVehicleDeadzone = 0.06f; // of full input
+inline char gVehicleProfileNote[96] = "not in a vehicle";
+inline char gVehicleNote[96] = "not in a vehicle";
+// The vehicle the player sits in (game thread): its profile into the settings. 0 = none / unknown.
+void SetActiveVehicle(unsigned long long key);
+// NVG PROFILES (2026-12-11, user: "Next we just need to setup profiles"): the "NVG profile" settings (the lens holes per
+// eye) per NVG model (settings.cpp: "N<key>.<setting>", the key = game.cpp's hash of the pieces the NVG adds to the
+// player; 0 = no NVG: the default).
+inline char gNvgProfileNote[96] = "no NVG";
+// (pieces: the ones identified as the NVG now; editing the profile links it to them, replacing its old link)
+void SetActiveNvg(unsigned long long key, const std::vector<unsigned long long>& pieces);
+// (2026-12-11, user: "we'll have to find a workaround" for a piece added after the NVG becoming its key) Each NVG key keeps
+// the pieces it stands for ("NP<key>=<id>,<id>..." in the ini, with its profile); the active NVG is then the known one --
+// its own profile, or parts learnt this session -- whose pieces are all on the player, whatever was added after it.
+void NoteNvgPieces(unsigned long long key, const std::vector<unsigned long long>& pieces);
+void NoteNvgLearnt(unsigned long long key);
+unsigned long long FindNvg(const std::vector<unsigned long long>& onPlayer, std::vector<unsigned long long>* pieces);
+// HAND-OFF (game.cpp BodyHandoffLevel; 2026-12-10, user: "find instances where, like in MOHW, we want to grant full
+// animation control (including head) such as entering vehicles ... disable our overrides for animation from the shoulders
+// down, so our arms still work"): what the game's animation gets back. 0 nothing, 1 below the shoulders (body facing,
+// lean, crouch IK, body offset off; head and arms still ours), 2 everything (head, arms and gun too).
+inline const char* const kHandoffNames[3] = {"Nothing", "Below the shoulders", "Everything"};
+inline int kHandoffSeated = 1;
+inline int kHandoffBoarding = 2;
+inline float kBoardingSeconds = 2.5f;
+inline char gHandoffNote[96] = "";
+// RECORD ANIMATION INPUTS (game.cpp SigOpenWindow): the button logs every animation graph input that changes for 10 s.
+bool ConsumeRecordInputsButton();
+int ConsumeGlassHuntButton(); // GLASS HUNT (hudeye.cpp): 1 start, 2 glass gone, 3 still there, 4 stop
+int ConsumeHeatHuntButton();  // HEAT HUNT (game.cpp): 1 start, 2 glow gone, 3 still there, 4 stop
+bool ConsumeNvgDrawsButton(); // NVG DRAW FINDER (hudeye.cpp)
+bool ConsumeCullTraceButton(); // CULLING TRACE (culltrace.cpp)
+bool ConsumeNvgLearnButton(); // NVG PART LEARNING (culltrace.cpp)
 // VR AIM (2026-11-29; game.cpp VR AIM): the shots leave the gun's wb-Muzzle along its barrel (the player's shot
 // provider delegate wrapped), not from the muzzle toward the camera's crosshair.
 inline bool kAimFromGun = true;
@@ -299,7 +430,24 @@ inline bool kNoRecoil = true;             // the recoil's kick (GRB.exe+36E0620,
 // Each first-person feature tests `setting && FirstPersonFeatures()` where it runs, so 3rd person only masks them;
 // turning it off again gives back exactly the user's own choices (nothing saved, nothing restored, nothing to drift).
 inline bool kThirdPersonMode = false;
-inline bool FirstPersonFeatures() { return !kThirdPersonMode; }
+// FIRST PERSON HEAD BONE (view profile 3, 2026-12-11; user: "a new first person view mode ... starting from scratch. For now
+// the only thing I want the view mode to do is assign the camera to the head bone with an offset and hide the same meshes as
+// the other first persons"): set by the profile, never by hand. It masks every first-person feature the way Third Person
+// does (FirstPersonFeatures() false, no pose edits at all -- game.cpp ApplyPoseEdits), the lean too; only the mesh hiding
+// and its own eye placement (stereo.cpp) run. The eyes: the bone named Head + kHeadBoneEyeCm (right / forward / up, in the
+// character's frame at the head's neutral -- taken at the first reading and at each recenter -- turned with the head bone's
+// animated rotation from there); the view's rotation is the headset's.
+inline bool kHeadBoneView = false;
+inline volatile bool gHeadBoneNeutralReset = false; // (the recenter button: the head's neutral taken again)
+inline float kHeadBoneEyeCm[3] = {0.0f, 9.25f, 6.15f};
+// HEAD BONE BODY IK (game.cpp HeadBoneIk, 2026-12-11): real head movement moves the head bone through the body -- the spine
+// leans, then the hips shift / drop with the legs bent (feet planted); the head turns with the headset.
+inline bool kHeadBoneIk = true;
+inline bool kHbHeadTurns = true;
+inline float kHbMaxLeanDeg = 35.0f;
+inline float kHbMaxHipShiftCm = 30.0f;
+inline float kHbMaxCrouchCm = 80.0f;
+inline bool FirstPersonFeatures() { return !kThirdPersonMode && !kHeadBoneView; }
 // VIEW PROFILES (2026-12-06, user: "For the center column I want it to be profiles like we had for weapons in MOHW that
 // you can select through"). Every value in the Body column is kept per profile (settings.cpp: "P<n>.<key>" in the
 // ini); the profile row at the top of the column steps through them. Each profile also fixes and hides some settings:
@@ -309,10 +457,11 @@ inline bool FirstPersonFeatures() { return !kThirdPersonMode; }
 //     hidden.
 //   2 First Person Smoothed: as 1, with the view anchor settings shown (on by default) and, while it is on, the settings
 //     it overrides hidden (head movement moves the view, animation strength, the lean section).
-constexpr int kViewProfileCount = 3;
+constexpr int kViewProfileCount = 4;
 inline int kViewProfile = 2; // (2026-12-10, user: First Person Smoothed is the default for now; Immersive stays selectable)
 inline bool kRecenterOnMenuExit = false; // (per profile) recenter + standing height when a menu closes (stereo.cpp)
-inline const char* const kViewProfileNames[kViewProfileCount] = {"Third Person", "First Person Immersive", "First Person Smoothed"};
+inline const char* const kViewProfileNames[kViewProfileCount] = {"Third Person", "First Person Immersive", "First Person Smoothed",
+                                                                 "First Person Head Bone"};
 // VIEW ANCHOR (2026-12-06, user: "I want to always ensure the head is lined up exactly with the camera every single
 // time, that it doesn't bounce around the camera with animation, and that the body can be moved out from under the
 // camera"; "a separate setting that doesn't turn off our settings in the ini but functionally turns them off so they
@@ -328,7 +477,7 @@ inline bool ViewAnchorOn() { return kViewAnchor && kFirstPerson && FirstPersonFe
 inline int HeadSticksMode() { return ViewAnchorOn() ? 2 : 0; } // (the "Head sticks to the view" setting was removed 2026-12-06)
 inline bool HeadFollowsHeadsetOn() { return kHeadFollowsHeadset || ViewAnchorOn(); }
 inline bool PositionalHeadOn() { return kPositionalHead || ViewAnchorOn(); }
-inline bool LeanOn() { return kLean; } // (2026-12-10, user: "The leaning mechanics should be available to all view modes")
+inline bool LeanOn() { return kLean && !kHeadBoneView; } // (2026-12-10, user: "The leaning mechanics should be available to all view modes")
 // WHOLE BODY INTO THE MODEL POSE (2026-11-29; game.cpp): at the last stage our whole pose goes into the model-space
 // pose [owner+0x200], where the game blends its raise / ADS transitions; off = only the head / arm / gun subtrees.
 inline bool kModelPoseWhole = true;
@@ -342,6 +491,10 @@ inline float kAdsAlignCm = 4.0f;           // an eye this close to it = aligned 
 // behavior -- no camera switch (the ADS stance / animation still plays). (v0.75: the old "ADS
 // camera" 0-3 is this toggle = its mode 3; the camera-setup swaps 1 / 2 were removed.)
 inline bool kCancelAdsCamera = true;
+// SHOULDER SWAP CAMERA (game.cpp AimDescHook, 2026-12-11; user: "shoulder swap will allow us to do left hand primary grip for
+// free, we just need to stop the camera from moving"): a swap makes the aim-behavior chooser answer the other shoulder's
+// behavior (its own camera setup); the answer is kept at the right-shoulder one so only the hands swap. Experimental.
+inline bool kHoldShoulderCamera = false; // (REMOVED from the dashboard 2026-12-11: the chooser answers many hip behaviors -- cover, crouch -- not two)
 // SCOPE GLASS (2026-12-07): the optic's see-through glass is its LOD 0 model; the picker GRB.exe+4AD1C0 takes the first
 // level whose distance (mesh resource +0x180[i]) is above the metric, and the optic's LOD 0 distance is 0 at the hip
 // (never reached) -- the game's ADS writes 0.10 there (live 09:30). This value goes there instead while it is larger

@@ -1,5 +1,7 @@
 #include "suntiles.h"
 
+#include "culltrace.h"
+
 #include "log.h"
 #include "settings.h"
 #include "stereo.h"
@@ -140,6 +142,7 @@ UpdateFn g_update[2] = {};
 
 template <int K> void STDMETHODCALLTYPE UnmapDetour(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub)
 {
+    culltrace::BeforeUnmap(res); // (CULLING TRACE: the discard map's data, while a trace runs)
     if (res && res == t_mapped && t_data)
         Process(t_data, false);
     if (res == t_mapped)
@@ -154,6 +157,7 @@ template <int K>
 void STDMETHODCALLTYPE UpdateDetour(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT sub, const D3D11_BOX* box, const void* src,
                                     UINT rowPitch, UINT depthPitch)
 {
+    culltrace::BeforeUpdate(dst, box, src); // (CULLING TRACE)
     if (dst && src && !box && IsCandidate(dst))
     {
         alignas(16) unsigned char copy[kConstantsSize];
@@ -187,6 +191,7 @@ bool Hook(void* target, void* detour, void** original, const char* what)
 
 void AfterMap(ID3D11Resource* res, D3D11_MAP type, HRESULT hr, const D3D11_MAPPED_SUBRESOURCE* out)
 {
+    culltrace::AfterMap(res, type, hr, out); // (CULLING TRACE)
     if (type != D3D11_MAP_WRITE_DISCARD || FAILED(hr) || !res || !out || !out->pData || !IsCandidate(res))
         return;
     t_mapped = res;

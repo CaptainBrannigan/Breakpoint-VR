@@ -15,7 +15,7 @@ namespace {
 HANDLE g_file = INVALID_HANDLE_VALUE;
 std::atomic<int> g_entries{0};
 std::atomic<long> g_busy{0};
-char g_note[128] = "";
+char g_note[256] = "";
 constexpr int kMaxEntries = 40;
 
 // Recent fault locations, so a fault that repeats (or is handled and comes back) is written once.

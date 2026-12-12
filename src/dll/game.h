@@ -70,6 +70,10 @@ struct GateInputs
 GateInputs ReadGate();
 // Gameplay camera: camera mode 3, a local player, the main view on the main output.
 bool IsPlayerCameraActive(const GateInputs& g);
+// PLAYER IDENTITY (game.cpp, 2026-12-10): every frame from the gate; logs each change of the local player (load, death /
+// respawn, co-op) with a generation count, checks its class, and has the skeleton found again for a new one.
+void PlayerIdentityFrame(const GateInputs& g);
+unsigned PlayerGeneration();
 
 // Engine calls. Game thread only (the frame callback).
 uintptr_t CreateView();
@@ -124,6 +128,9 @@ bool PlayerSkeletonFor(uintptr_t entity, PlayerSkeleton* out, bool verbose = fal
 // Game thread, every frame: the head point in world space -- the centroid of the head cluster of the instance's
 // global pose (GetGlobalPose), or bone `bone` alone when bone >= 0. *source describes where it came from (log).
 bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** source);
+bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3] = nullptr); // FIRST PERSON HEAD BONE: the eyes' centre at the Head bone + its offset (headPos: the bone itself)
+void SetHeadBoneIkTarget(const float deltaWorld[3], const float headRotWorld[4]); // HEAD BONE BODY IK: the headset pivot's movement, its rotation
+void ResetHeadBoneIkNeutral();                                                    // (the recenter)
 // SKELETON TOOLS (2026-11-27): what the skeleton viewer (skelview.cpp) draws, published by the game thread each frame
 // while the viewer is on. Bones in the character's frame (model space: y forward, z up), from the pose the eyes
 // follow (settings::kPoseSource).
@@ -138,7 +145,7 @@ struct SkeletonView
     int source = -1, sources = 0;  // the pose source and how many were found
     char sourceLabel[96] = "";
     char boneLabel[160] = "";      // the head bone: chain and children
-    int bone = -1;                 // settings::kHeadBone (-1 auto)
+    int bone = -1;                 // (the old fixed head bone setting; -1 now: the named Head bone)
     int headTop = -1, headCount = 0;
     float eye[3] = {};             // the eye point (head point) in model space
     float point[3] = {};           // the traced point: the chosen bone, or the eye point when auto
@@ -171,6 +178,7 @@ void SetEyeWorld(const double eyes[2][3]);
 // SCOPE VIEW (game.cpp OPTICS): the optic's window and zero for the frame being stamped (stereo.cpp, game thread).
 void ScopeForStamp(vr::ScopeStamp* out);
 bool AdsWanted();
+void RbPressed(); // SHOULDER SIDE: an RB press on the pad (hooks.cpp)
 // CUSTOM MOVE SPEEDS (game.cpp): the left stick the game gets this poll (-1..1, relative to the view).
 void SetMoveStick(float x, float y);
 // BODY SLOTS (game.cpp): the pad buttons the held slots press (their SteamVR actions), for the virtual pad.

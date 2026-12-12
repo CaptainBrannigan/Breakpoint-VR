@@ -3,6 +3,7 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <mutex>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,12 @@ namespace {
 std::atomic<bool> g_recenterButton{false};
 std::atomic<bool> g_standingButton{false};
 std::atomic<bool> g_boneListButton{false};
+std::atomic<bool> g_recordInputsButton{false}; // (RECORD ANIMATION INPUTS)
+std::atomic<int> g_glassHuntButton{0}; // (GLASS HUNT, hudeye.cpp: 1 start, 2 gone, 3 still there, 4 stop)
+std::atomic<int> g_heatHuntButton{0};  // (HEAT HUNT, game.cpp: 1 start, 2 glow gone, 3 still there, 4 stop)
+std::atomic<bool> g_nvgDrawsButton{false}; // (NVG DRAW FINDER, hudeye.cpp)
+std::atomic<bool> g_cullTraceButton{false}; // (CULLING TRACE, culltrace.cpp)
+std::atomic<bool> g_nvgLearnButton{false}; // (NVG PART LEARNING, culltrace.cpp)
 std::atomic<bool> g_meshListButton{false};
 std::atomic<bool> g_uiListButton{false};
 std::atomic<bool> g_uiScanButton{false};
@@ -46,9 +54,49 @@ const Entry kEntries[] = {
     {"HudDistanceM", "HUD", "HUD distance", Column::Technical, Kind::Float, &kHudDistanceM, 0.5f, 10.0f, 0.1f, 1, "m", "how far it looks"},
     {"WriteUiList", "HUD", "Write UI list (bpvr_ui.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "every UI entry"},
     {"FindUiPlayers", "HUD", "Find UI players (memory scan)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gUiScanNote},
+    {"RecordInputs", "Diagnostics", "Record animation inputs (10 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "then do the action (cover, NVG, ...)"},
+    {"GlassHuntStart", "Glass hunt", "Glass hunt: start", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gGlassHuntNote},
+    {"GlassHuntGone", "Glass hunt", "Glass is GONE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the half being skipped has it"},
+    {"GlassHuntThere", "Glass hunt", "Glass still THERE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the other half has it"},
+    {"GlassHuntStop", "Glass hunt", "Glass hunt: stop", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "draws everything again"},
+    {"HeatHuntStart", "Heat hunt", "Heat hunt: start (thermal on)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gHeatHuntNote},
+    {"HeatHuntGone", "Heat hunt", "My glow is GONE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the values being zeroed have it"},
+    {"HeatHuntThere", "Heat hunt", "My glow still THERE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the other values have it"},
+    {"HeatHuntStop", "Heat hunt", "Heat hunt: stop", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "puts every value back"},
+    {"HeatHuntCompare", "Heat hunt", "Compare body vs gun", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "gun drawn; differences to the log"},
+    {"HeatTest", "Heat hunt", "Heat test on my pieces", Column::Technical, Kind::Choice, &kHeatTest, 0, 3, 1, 0, "", "thermal on: does my glow go?", 0, 10,
+     kHeatTestNames},
+    {"FindNvgDraws", "Glass hunt", "Find the NVG's draws", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gNvgDrawsNote},
+    {"LogArgsBuffers", "Glass hunt", "Log indirect args buffers", Column::Technical, Kind::Toggle, &kLogArgsBuffers, 0, 1, 1, 0, "", "CPU- or GPU-written? (log)"},
+    {"CullTrace", "Glass hunt", "Trace the culling inputs", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gCullTraceNote},
+    {"NvgLearn", "Glass hunt", "Learn the NVG's parts on the d-pad", Column::Technical, Kind::Toggle, &kNvgLearn, 0, 1, 1, 0, "", gNvgLearnNote},
+    {"NvgLearnNow", "Glass hunt", "Learn the NVG's parts now", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the goggles blink once"},
+    {"NvgLensCut", "Night vision", "Lens holes in the goggles", Column::Technical, Kind::Toggle, &kNvgLensCut, 0, 1, 1, 0, "", gNvgCutNote},
+    {"NvgLensView", "Night vision", "Night vision only through the lenses", Column::Technical, Kind::Toggle, &kNvgLensView, 0, 1, 1, 0, "",
+     "normal vision around the lenses"},
+    {"ThermalFill", "Night vision", "Lens Only Thermal(Faked)", Column::Technical, Kind::Toggle, &kThermalFill, 0, 1, 1, 0, "",
+     "normal scene; thermal palette in the lenses"},
+    {"NvgLensSwapEyes", "Night vision", "Swap the lens eyes", Column::Technical, Kind::Toggle, &kNvgLensSwapEyes, 0, 1, 1, 0, "", "if each hole shows in the wrong eye"},
+    {"NvgStencilBit", "Night vision", "Lens stencil bit", Column::Technical, Kind::Int, &kNvgStencilBit, 0, 7, 1, 0, "", "change if lighting breaks in the holes", 0, 1},
+    {"NvgReset", "NVG profile", "Reset this NVG to the default", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gNvgProfileNote},
+    {"NvgLensLeft", "NVG profile", "Left lens", Column::Technical, Kind::Toggle, &kNvgLensLeft, 0, 1, 1, 0, "", "off for a mono NVG on the right"},
+    {"NvgLensRadiusL", "NVG profile", "Left lens radius", Column::Technical, Kind::Float, &kNvgLensRadiusL, 2.0f, 60.0f, 0.5f, 1, "% of view"},
+    {"NvgLensXL", "NVG profile", "Left lens across", Column::Technical, Kind::Float, &kNvgLensXL, -50.0f, 50.0f, 0.5f, 1, "% (+ right)"},
+    {"NvgLensYL", "NVG profile", "Left lens up", Column::Technical, Kind::Float, &kNvgLensYL, -50.0f, 50.0f, 0.5f, 1, "% (+ up)"},
+    {"NvgLensRight", "NVG profile", "Right lens", Column::Technical, Kind::Toggle, &kNvgLensRight, 0, 1, 1, 0, "", "off for a mono NVG on the left"},
+    {"NvgLensRadiusR", "NVG profile", "Right lens radius", Column::Technical, Kind::Float, &kNvgLensRadiusR, 2.0f, 60.0f, 0.5f, 1, "% of view"},
+    {"NvgLensXR", "NVG profile", "Right lens across", Column::Technical, Kind::Float, &kNvgLensXR, -50.0f, 50.0f, 0.5f, 1, "% (+ right)"},
+    {"NvgLensYR", "NVG profile", "Right lens up", Column::Technical, Kind::Float, &kNvgLensYR, -50.0f, 50.0f, 0.5f, 1, "% (+ up)"},
+    {"TraceButton", "Diagnostics", "Trace a button", Column::Technical, Kind::Choice, &kTraceButton, 0, 2, 1, 0, "", "holds it 0.5 s; finds what it changes", 0, 10, kTraceButtonNames},
+    {"WatchShoulderSide", "Diagnostics", "Watch shoulder side writes", Column::Technical, Kind::Toggle, &kWatchShoulderSide, 0, 1, 1, 0, "", "logs the code that swaps it"},
+    // Fixes for the game's own bugs that two-view runs into.
+    {"ProjectorCrashFix", "Bug fixes", "Stereo Headlight Null Skip", Column::Technical, Kind::Toggle, &kProjectorCrashFix, 0, 1, 1, 0, "", gProjectorFixNote},
+    {"ThermalBothEyes", "Bug fixes", "Thermal vision in both eyes", Column::Technical, Kind::Toggle, &kThermalBothEyes, 0, 1, 1, 0, "",
+     "copies the main view's vision flags"},
     // Alternating-eye rendering and only what it depends on.
     {"AlternatingEye", "Alternating eye (AER)", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1,
      0, "", "one eye a frame"},
+    {"AerInVehicles", "Alternating eye (AER)", "Alternating eye in vehicles", Column::Technical, Kind::Toggle, &kAerInVehicles, 0, 1, 1, 0, "", "two-view crashes in vehicles"},
     {"WaitForGpuReadbacks", "Alternating eye (AER)", "Wait for GPU readbacks", Column::Technical, Kind::Toggle, &kWaitForGpuReadbacks,
      0, 1, 1, 0, "", "fixes mesh pop-in"},
     {"TaaPerEyeHistory", "Alternating eye (AER)", "TAA history per eye", Column::Technical, Kind::Toggle, &kTaaPerEyeHistory, 0, 1, 1,
@@ -56,12 +104,14 @@ const Entry kEntries[] = {
     {"SunTileFix", "Alternating eye (AER)", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
      "", "fixes light leak"},
     {"AntiAliasing", "Game effects", "Anti-aliasing", Column::Technical, Kind::Toggle, &kAntiAliasing, 0, 1, 1, 0, "", "off: + jitter"},
+    {"Smaa", "Game effects", "SMAA (use with AA off)", Column::Technical, Kind::Toggle, &kSmaa, 0, 1, 1, 0, "", "post-process, per eye"},
     {"VrSharpen", "Game effects", "VR sharpening", Column::Technical, Kind::Float, &kVrSharpen, 0.0f, 1.0f, 0.05f, 2, "", "0 off; after the game's AA"},
     {"VrSharpenLimit", "Game effects", "VR sharpening limit", Column::Technical, Kind::Float, &kVrSharpenLimit, 0.0f, 0.5f, 0.01f, 2, "", "lower = less shimmer; 0 none"},
     {"Reflections", "Game effects", "Screen-space reflections", Column::Technical, Kind::Toggle, &kReflections, 0, 1, 1, 0, "",
      "menu can't"},
     {"LensFlare", "Game effects", "Lens flare", Column::Technical, Kind::Toggle, &kLensFlare, 0, 1, 1, 0, "", "not in the menu"},
     {"DepthOfField", "Game effects", "Depth of field", Column::Technical, Kind::Toggle, &kDepthOfField, 0, 1, 1, 0, "", gDofNote},
+    {"DepthRangeBlur", "Game effects", "Conversation blur (depth range)", Column::Technical, Kind::Toggle, &kDepthRangeBlur, 0, 1, 1, 0, "", gDrbNote},
     {"GlobalIllumination", "Game effects", "Global illumination", Column::Technical, Kind::Toggle, &kGlobalIllumination, 0, 1, 1, 0, "",
      "not in the menu"},
     {"VolumetricFog", "Game effects", "Volumetric fog", Column::Technical, Kind::Toggle, &kVolumetricFog, 0, 1, 1, 0, "", "menu can't"},
@@ -92,6 +142,19 @@ const Entry kEntries[] = {
     {"EyeForwardCm", "", "Eyes forward of the head", Column::Body, Kind::Float, &kEyeForwardCm, -30.0f, 50.0f, 0.05f, 2, "cm",
      "out of the skull"},
     {"EyeUpCm", "", "Eyes above the head", Column::Body, Kind::Float, &kEyeUpCm, -30.0f, 30.0f, 0.05f, 2, "cm", "eye height"},
+    {"HeadBoneEyeRightCm", "", "Eyes right of the head bone", Column::Body, Kind::Float, &kHeadBoneEyeCm[0], -30.0f, 30.0f, 0.05f, 2, "cm",
+     "turns with the head"},
+    {"HeadBoneEyeForwardCm", "", "Eyes forward of the head bone", Column::Body, Kind::Float, &kHeadBoneEyeCm[1], -30.0f, 50.0f, 0.05f, 2, "cm",
+     "turns with the head"},
+    {"HeadBoneEyeUpCm", "", "Eyes above the head bone", Column::Body, Kind::Float, &kHeadBoneEyeCm[2], -30.0f, 30.0f, 0.05f, 2, "cm",
+     "turns with the head"},
+    {"HeadBoneIk", "Head bone IK", "Real head movement moves the body", Column::Body, Kind::Toggle, &kHeadBoneIk, 0, 1, 1, 0, "",
+     "spine, then hips + legs"},
+    {"HbHeadTurns", "Head bone IK", "Head turns with the headset", Column::Body, Kind::Toggle, &kHbHeadTurns, 0, 1, 1, 0, "", nullptr},
+    {"HbMaxLeanDeg", "Head bone IK", "Spine lean at most", Column::Body, Kind::Float, &kHbMaxLeanDeg, 0.0f, 80.0f, 1.0f, 0, "deg", "then the hips move"},
+    {"HbMaxHipShiftCm", "Head bone IK", "Hips shift at most", Column::Body, Kind::Float, &kHbMaxHipShiftCm, 0.0f, 80.0f, 1.0f, 0, "cm",
+     "sideways / forward"},
+    {"HbMaxCrouchCm", "Head bone IK", "Hips drop at most", Column::Body, Kind::Float, &kHbMaxCrouchCm, 0.0f, 120.0f, 1.0f, 0, "cm", "crouching"},
     {"NearClip", "", "Near clip plane", Column::Body, Kind::Float, &kNearClip, 0.0f, 0.3f, 0.005f, 3, "m",
      "0 = game's; hat, glasses"},
     {"PositionalHead", "", "Head movement moves the view", Column::Body, Kind::Toggle, &kPositionalHead, 0, 1, 1, 0, "",
@@ -106,7 +169,6 @@ const Entry kEntries[] = {
      "no bob; overrides lean"},
     {"ViewAnchorSmoothMs", "", "View anchor smoothing", Column::Body, Kind::Int, &kViewAnchorSmoothMs, 0, 2000, 50, 0, "ms",
      "0 = the animation as kept"},
-    {"HeadBone", "", "Head bone", Column::Body, Kind::Int, &kHeadBone, -1, 2000, 1, 0, "", gHeadBoneNote},
     // SKELETON (2026-12-03 layout, user): the body's animation. Every part not ticked under "Preserve Animation For:"
     // takes the reference pose; edits are written once per frame at the last stage (game.cpp EDIT AT THE LAST STAGE).
     {"ShooterStance", "Skeleton", "Shooter Stance", Column::Body, Kind::Toggle, &kShooterStance, 0, 1, 1, 0, "",
@@ -193,6 +255,7 @@ const Entry kEntries[] = {
      "head chain, per move direction"},
     {"WriteMeshList", "Skeleton tools", "Write mesh list (bpvr_meshes.txt)", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "",
      "what hangs on the body"},
+    {"NvgHide", "Skeleton tools", "NVG piece hide (find the glass)", Column::Body, Kind::Choice, &kNvgHide, 0, 7, 1, 0, "", gNvgPiecesNote, 0, 10, kNvgHideNames},
     {"SkeletonViewer", "Skeleton tools", "Skeleton viewer (left hand)", Column::Body, Kind::Toggle, &kSkeletonViewer, 0, 1, 1, 0, "",
      "watch the pose live"},
     {"WriteBoneList", "Skeleton tools", "Write bone list (bpvr_bones.txt)", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "",
@@ -325,8 +388,24 @@ const Entry kEntries[] = {
     {"AdsFromAlignment", "Aiming", "ADS when the sights line up", Column::Weapons, Kind::Toggle, &kAdsFromAlignment, 0, 1, 1, 0, "", gAdsNote},
     {"AdsAlignCm", "Aiming", "Lined up within", Column::Weapons, Kind::Float, &kAdsAlignCm, 1.0f, 15.0f, 0.5f, 1, "cm", "eye to sight line"},
     {"CancelAdsCamera", "Aiming", "Cancel ADS camera", Column::Weapons, Kind::Toggle, &kCancelAdsCamera, 0, 1, 1, 0, "", "hip camera kept in ADS"},
+    {"BlockAutoShoulder", "Aiming", "Block automatic shoulder swaps", Column::Weapons, Kind::Toggle, &kBlockAutoShoulder, 0, 1, 1, 0, "",
+     "first person; RB still swaps"},
     {"ScopeGlassDist", "Aiming", "Scope glass clears within", Column::Weapons, Kind::Float, &kScopeGlassDist, -0.5f, 1.0f, 0.005f, 3, "",
      "lower = closer; 0 = game"},
+    // HAND-OFF (settings.h): what the game's animation gets back in vehicles and ragdoll.
+    {"HandoffSeated", "Hand-off to the game", "In a vehicle seat", Column::Weapons, Kind::Choice, &kHandoffSeated, 0, 2, 1, 0, "", gHandoffNote, 0, 10, kHandoffNames},
+    {"HandoffBoarding", "Hand-off to the game", "Boarding / leaving", Column::Weapons, Kind::Choice, &kHandoffBoarding, 0, 2, 1, 0, "", nullptr, 0, 10, kHandoffNames},
+    {"BoardingSeconds", "Hand-off to the game", "Boarding lasts", Column::Weapons, Kind::Float, &kBoardingSeconds, 0.0f, 8.0f, 0.25f, 2, "s", "after the seat attach"},
+    // VEHICLE PROFILES (settings.h): per vehicle; the reset button's note says which vehicle and whether it has its own.
+    {"VehicleReset", "Vehicle profile", "Reset this vehicle to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gVehicleProfileNote},
+    {"VehicleType", "Vehicle profile", "Type", Column::Weapons, Kind::Choice, &kVehicleType, 0, 5, 1, 0, "", gVehicleNote, 0, 10, kVehicleTypeNames},
+    {"VehicleControls", "Vehicle profile", "Controls", Column::Weapons, Kind::Choice, &kVehicleControls, 0, 4, 1, 0, "", "hold the grips", 0, 10, kVehicleControlNames},
+    {"WheelLockDeg", "Vehicle profile", "Steering wheel: full lock at", Column::Weapons, Kind::Float, &kWheelLockDeg, 30.0f, 540.0f, 5.0f, 0, "deg", "each way"},
+    {"BarLockDeg", "Vehicle profile", "Handlebars: full lock at", Column::Weapons, Kind::Float, &kBarLockDeg, 10.0f, 90.0f, 1.0f, 0, "deg", nullptr},
+    {"StickThrowCm", "Vehicle profile", "Flight stick: full at", Column::Weapons, Kind::Float, &kStickThrowCm, 2.0f, 25.0f, 0.5f, 1, "cm", "from the grab"},
+    {"StickTwistDeg", "Vehicle profile", "Flight stick: twist full at", Column::Weapons, Kind::Float, &kStickTwistDeg, 0.0f, 90.0f, 1.0f, 0, "deg", "0 = off"},
+    {"CollectiveCm", "Vehicle profile", "Left hand up / down full at", Column::Weapons, Kind::Float, &kCollectiveCm, 0.0f, 40.0f, 0.5f, 1, "cm", "RT / LT; 0 = off"},
+    {"VehicleDeadzone", "Vehicle profile", "Dead zone", Column::Weapons, Kind::Float, &kVehicleDeadzone, 0.0f, 0.4f, 0.01f, 2, "", nullptr},
 };
 constexpr int kEntryCount = static_cast<int>(sizeof(kEntries) / sizeof(kEntries[0]));
 
@@ -363,11 +442,14 @@ int EntryIndex(const char* key)
 void ForceProfile(int p)
 {
     kThirdPersonMode = p == 0;
-    kFirstPerson = p != 0;
-    if (p >= 1)
+    kHeadBoneView = p == 3; // (FIRST PERSON HEAD BONE: its own eye placement, nothing else)
+    kFirstPerson = p == 1 || p == 2;
+    if (p == 1 || p == 2)
         kHeadFollowsHeadset = true;
-    if (p == 1)
+    if (p == 1 || p == 3)
         kViewAnchor = false;
+    if (p == 3)
+        kHeadFollowsHeadset = false;
 }
 
 void CaptureProfile(int p)
@@ -392,9 +474,16 @@ void SeedProfile(int p)
     CaptureProfile(p);
     const int fp = EntryIndex("FirstPerson"), va = EntryIndex("ViewAnchor");
     if (fp >= 0)
-        g_profileValues[p][fp] = p == 0 ? 0.0f : 1.0f;
+        g_profileValues[p][fp] = p == 1 || p == 2 ? 1.0f : 0.0f;
     if (va >= 0)
         g_profileValues[p][va] = p == 2 ? 1.0f : 0.0f;
+    // FIRST PERSON HEAD BONE starts with the body features in its column off (the game's animation untouched); the mesh
+    // hiding and the near clip as the profile it was seeded from.
+    if (p == 3)
+        for (const char* k : {"ShooterStance", "RootFacesCamera", "ArmIk", "HandsOnGun", "PositionalHead", "HeadRotationStrength", "HeadFollowsHeadset",
+                              "ViewAnchor"})
+            if (const int i = EntryIndex(k); i >= 0)
+                g_profileValues[p][i] = 0.0f;
 }
 
 // WEAPON PROFILES (settings.h): the "Weapon profile" settings per weapon. The active weapon's values live in the settings
@@ -524,6 +613,161 @@ void OpticNote()
         snprintf(gOpticProfileNote, sizeof(gOpticProfileNote), "optic %llX: %s", g_opticKey, g_optics.count(g_opticKey) ? "its own profile" : "the default");
 }
 
+// VEHICLE PROFILES (settings.h): the "Vehicle profile" settings per vehicle, the same way as the optics.
+bool PerVehicle(const Entry& e) { return e.kind != Kind::Button && strcmp(e.group, "Vehicle profile") == 0; }
+std::vector<float> g_vehicleDefault;
+std::map<unsigned long long, std::vector<float>> g_vehicles;
+unsigned long long g_vehicleKey = 0; // 0 = none / unknown: the default
+
+std::vector<float> VehicleNow()
+{
+    std::vector<float> v(kEntryCount, 0.0f);
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerVehicle(kEntries[i]))
+            v[i] = ValueOf(kEntries[i]);
+    return v;
+}
+
+void CaptureVehicle()
+{
+    if (g_vehicleDefault.empty())
+        return;
+    const std::vector<float> now = VehicleNow();
+    if (!g_vehicleKey)
+    {
+        g_vehicleDefault = now;
+        return;
+    }
+    const auto it = g_vehicles.find(g_vehicleKey);
+    bool same = true;
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerVehicle(kEntries[i]) && std::fabs(now[i] - g_vehicleDefault[i]) > 1e-5f)
+            same = false;
+    if (it != g_vehicles.end())
+        it->second = now;
+    else if (!same)
+        g_vehicles[g_vehicleKey] = now;
+}
+
+void ApplyVehicle(unsigned long long key)
+{
+    const auto it = g_vehicles.find(key);
+    const std::vector<float>& v = it != g_vehicles.end() ? it->second : g_vehicleDefault;
+    if (static_cast<int>(v.size()) != kEntryCount)
+        return;
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerVehicle(kEntries[i]))
+            Set(kEntries[i], v[i]);
+}
+
+void VehicleProfileNote()
+{
+    if (!g_vehicleKey)
+        snprintf(gVehicleProfileNote, sizeof(gVehicleProfileNote), "no vehicle: the default");
+    else
+        snprintf(gVehicleProfileNote, sizeof(gVehicleProfileNote), "vehicle %llX: %s", g_vehicleKey,
+                 g_vehicles.count(g_vehicleKey) ? "its own profile" : "the default");
+}
+
+// NVG PROFILES (settings.h): the "NVG profile" settings per NVG model, the same way as the vehicles.
+bool PerNvg(const Entry& e) { return e.kind != Kind::Button && strcmp(e.group, "NVG profile") == 0; }
+std::vector<float> g_nvgDefault;
+std::map<unsigned long long, std::vector<float>> g_nvgs;
+unsigned long long g_nvgKey = 0; // 0 = no NVG: the default
+
+// NVG PROFILES: the pieces each NVG key stands for (under g_saveMutex), and the keys learnt this session.
+std::map<unsigned long long, std::vector<unsigned long long>> g_nvgPieces;
+std::set<unsigned long long> g_nvgLearnt;
+// (2026-12-11, user: "whenever an NVG profile is edited it links to the current ID NVG, replacing the old link") the
+// pieces the game thread identifies as the NVG on the player right now (SetActiveNvg); an edit links the profile to them.
+std::vector<unsigned long long> g_nvgCurPieces;
+void NvgProfileNote();
+
+std::vector<float> NvgNow()
+{
+    std::vector<float> v(kEntryCount, 0.0f);
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerNvg(kEntries[i]))
+            v[i] = ValueOf(kEntries[i]);
+    return v;
+}
+
+void CaptureNvg()
+{
+    if (g_nvgDefault.empty())
+        return;
+    const std::vector<float> now = NvgNow();
+    if (!g_nvgKey)
+    {
+        g_nvgDefault = now;
+        return;
+    }
+    const auto it = g_nvgs.find(g_nvgKey);
+    bool same = true;
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerNvg(kEntries[i]) && std::fabs(now[i] - g_nvgDefault[i]) > 1e-5f)
+            same = false;
+    bool edited = false;
+    if (it != g_nvgs.end())
+    {
+        for (int i = 0; i < kEntryCount; ++i)
+            if (PerNvg(kEntries[i]) && std::fabs(now[i] - it->second[i]) > 1e-5f)
+                edited = true;
+        it->second = now;
+    }
+    else if (!same)
+    {
+        g_nvgs[g_nvgKey] = now;
+        edited = true;
+    }
+    // (an edit: this profile now stands for the pieces identified as the NVG right now, replacing its old link; another
+    // profile linked to exactly these pieces loses its link, so one NVG = one profile)
+    if (edited && !g_nvgCurPieces.empty())
+    {
+        auto& link = g_nvgPieces[g_nvgKey];
+        if (link != g_nvgCurPieces)
+        {
+            for (auto& kv : g_nvgPieces)
+                if (kv.first != g_nvgKey && kv.second == g_nvgCurPieces)
+                {
+                    BPVR_LOG("nvg profile: NVG %llX's link to these pieces moved to NVG %llX", kv.first, g_nvgKey);
+                    kv.second.clear();
+                }
+            link = g_nvgCurPieces;
+            char list[160] = "";
+            int at = 0;
+            for (size_t k = 0; k < link.size() && at < 140; ++k)
+                at += snprintf(list + at, sizeof(list) - at, "%s%llX", k ? "," : "", link[k]);
+            BPVR_LOG("nvg profile: NVG %llX edited: linked to the pieces on the player now: %s", g_nvgKey, list);
+        }
+    }
+    if (edited)
+        NvgProfileNote();
+}
+
+void ApplyNvg(unsigned long long key)
+{
+    const auto it = g_nvgs.find(key);
+    const std::vector<float>& v = it != g_nvgs.end() ? it->second : g_nvgDefault;
+    if (static_cast<int>(v.size()) != kEntryCount)
+        return;
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerNvg(kEntries[i]))
+            Set(kEntries[i], v[i]);
+}
+
+void NvgProfileNote()
+{
+    if (!g_nvgKey)
+        snprintf(gNvgProfileNote, sizeof(gNvgProfileNote), "no NVG on: the default");
+    else
+    {
+        const auto p = g_nvgPieces.find(g_nvgKey);
+        snprintf(gNvgProfileNote, sizeof(gNvgProfileNote), "NVG %llX: %s, %zu piece(s) linked", g_nvgKey,
+                 g_nvgs.count(g_nvgKey) ? "its own profile" : "the default", p != g_nvgPieces.end() ? p->second.size() : size_t{0});
+    }
+}
+
 void WriteValue(FILE* f, const char* prefix, const Entry& e, float v)
 {
     if (e.kind == Kind::Float)
@@ -538,6 +782,8 @@ void Save()
     CaptureProfile(kViewProfile);
     CaptureWeapon();
     CaptureOptic();
+    CaptureVehicle();
+    CaptureNvg();
     FILE* f = nullptr;
     if (fopen_s(&f, IniPath().c_str(), "w") != 0 || !f)
         return;
@@ -551,9 +797,41 @@ void Save()
         float v = ValueOf(e);
         if (PerWeapon(e) && static_cast<int>(g_weaponDefault.size()) == kEntryCount)
             v = g_weaponDefault[i];
+        else if (PerNvg(e) && static_cast<int>(g_nvgDefault.size()) == kEntryCount)
+            v = g_nvgDefault[i];
+        else if (PerVehicle(e) && static_cast<int>(g_vehicleDefault.size()) == kEntryCount)
+            v = g_vehicleDefault[i];
         else if (PerOptic(e) && static_cast<int>(g_opticDefault.size()) == kEntryCount)
             v = g_opticDefault[i];
         WriteValue(f, "", e, v);
+    }
+    // The NVGs with their own profile ("N<NVG key>.<key>").
+    for (const auto& o : g_nvgs)
+    {
+        fprintf(f, "; NVG %llX\n", o.first);
+        char prefix[24];
+        snprintf(prefix, sizeof(prefix), "N%016llX.", o.first);
+        for (int i = 0; i < kEntryCount; ++i)
+            if (PerNvg(kEntries[i]))
+                WriteValue(f, prefix, kEntries[i], o.second[i]);
+        const auto pieces = g_nvgPieces.find(o.first);
+        if (pieces != g_nvgPieces.end() && !pieces->second.empty())
+        {
+            fprintf(f, "NP%016llX=", o.first);
+            for (size_t k = 0; k < pieces->second.size(); ++k)
+                fprintf(f, "%s%llX", k ? "," : "", pieces->second[k]);
+            fprintf(f, "\n");
+        }
+    }
+    // The vehicles with their own profile ("V<vehicle id>.<key>").
+    for (const auto& o : g_vehicles)
+    {
+        fprintf(f, "; vehicle %llX\n", o.first);
+        char prefix[24];
+        snprintf(prefix, sizeof(prefix), "V%016llX.", o.first);
+        for (int i = 0; i < kEntryCount; ++i)
+            if (PerVehicle(kEntries[i]))
+                WriteValue(f, prefix, kEntries[i], o.second[i]);
     }
     // The optics with their own profile ("O<optic id>.<key>").
     for (const auto& o : g_optics)
@@ -642,7 +920,14 @@ bool EntryVisible(int i)
     // First Person Smoothed: what the view anchor overrides (settings.h VIEW ANCHOR), while it is on.
     if (p == 2 && kViewAnchor && (is("PositionalHead") || is("HeadRotationStrength")))
         return false;
-    return true;
+    // FIRST PERSON HEAD BONE: its own eye offsets (only here), the mesh hiding, the near clip, recenter and the skeleton
+    // tools; everything it masks is hidden.
+    const bool headBoneRow = strncmp(e.key, "HeadBoneEye", 11) == 0 || strcmp(e.group, "Head bone IK") == 0;
+    if (p != 3)
+        return !headBoneRow;
+    if (headBoneRow || is("ViewProfile") || is("RecenterStanding") || is("RecenterOnMenuExit") || is("NearClip"))
+        return true;
+    return strcmp(e.group, "Hide body meshes") == 0 || strcmp(e.group, "Skeleton tools") == 0;
 }
 
 void Adjust(int i, int steps)
@@ -658,6 +943,56 @@ void Adjust(int i, int steps)
             g_uiScanButton.store(true);
         if (strcmp(e.key, "WriteUiList") == 0)
             g_uiListButton.store(true);
+        if (strcmp(e.key, "RecordInputs") == 0)
+            g_recordInputsButton.store(true);
+        if (strcmp(e.key, "GlassHuntStart") == 0)
+            g_glassHuntButton.store(1);
+        if (strcmp(e.key, "GlassHuntGone") == 0)
+            g_glassHuntButton.store(2);
+        if (strcmp(e.key, "GlassHuntThere") == 0)
+            g_glassHuntButton.store(3);
+        if (strcmp(e.key, "HeatHuntStart") == 0)
+            g_heatHuntButton.store(1);
+        if (strcmp(e.key, "HeatHuntGone") == 0)
+            g_heatHuntButton.store(2);
+        if (strcmp(e.key, "HeatHuntThere") == 0)
+            g_heatHuntButton.store(3);
+        if (strcmp(e.key, "HeatHuntCompare") == 0)
+            g_heatHuntButton.store(5);
+        if (strcmp(e.key, "HeatHuntStop") == 0)
+            g_heatHuntButton.store(4);
+        if (strcmp(e.key, "GlassHuntStop") == 0)
+            g_glassHuntButton.store(4);
+        if (strcmp(e.key, "FindNvgDraws") == 0)
+            g_nvgDrawsButton.store(true);
+        if (strcmp(e.key, "CullTrace") == 0)
+            g_cullTraceButton.store(true);
+        if (strcmp(e.key, "NvgLearnNow") == 0)
+            g_nvgLearnButton.store(true);
+        if (strcmp(e.key, "NvgReset") == 0)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_saveMutex);
+                g_nvgs.erase(g_nvgKey);
+                ApplyNvg(g_nvgKey); // (the default)
+                NvgProfileNote();
+            }
+            BPVR_LOG("dashboard: NVG %llX back to the default profile", g_nvgKey);
+            Save();
+            return;
+        }
+        if (strcmp(e.key, "VehicleReset") == 0)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_saveMutex);
+                g_vehicles.erase(g_vehicleKey);
+                ApplyVehicle(g_vehicleKey); // (the default)
+                VehicleProfileNote();
+            }
+            BPVR_LOG("dashboard: vehicle %llX back to the default profile", g_vehicleKey);
+            Save();
+            return;
+        }
         if (strcmp(e.key, "WriteBoneList") == 0)
             g_boneListButton.store(true);
         if (strcmp(e.key, "OpticRescan") == 0)
@@ -729,6 +1064,8 @@ void Load()
     bool seen[kViewProfileCount] = {}, seenUser[kViewProfileCount] = {}, haveProfileKey = false, legacyCustomAds = false;
     std::vector<std::pair<unsigned, std::pair<int, float>>> weaponLines;
     std::vector<std::pair<unsigned long long, std::pair<int, float>>> opticLines; // (OPTIC PROFILES)
+    std::vector<std::pair<unsigned long long, std::pair<int, float>>> vehicleLines; // (VEHICLE PROFILES)
+    std::vector<std::pair<unsigned long long, std::pair<int, float>>> nvgLines; // (NVG PROFILES)
     g_opticDefault.clear();
     g_optics.clear();
     g_opticKey = 0;
@@ -759,6 +1096,53 @@ void Load()
             // the active view profile's value is the setting's.
             else if (user && i >= 0 && !PerProfile(kEntries[i]) && kEntries[i].kind != Kind::Button && p == kViewProfile)
                 Set(kEntries[i], v);
+            return;
+        }
+        // "NP<NVG key>=<id>,<id>...": the pieces an NVG profile stands for (NVG PROFILES).
+        if (line[0] == 'N' && line[1] == 'P' && strlen(line) == 18)
+        {
+            const unsigned long long key = strtoull(line + 2, nullptr, 16);
+            std::vector<unsigned long long> ids;
+            for (char* p = eq + 1; *p;)
+            {
+                char* end = nullptr;
+                const unsigned long long id = strtoull(p, &end, 16);
+                if (end == p)
+                    break;
+                if (id)
+                    ids.push_back(id);
+                p = *end == ',' ? end + 1 : end;
+                if (*p == '\r' || *p == '\n')
+                    break;
+            }
+            if (key && !ids.empty())
+                g_nvgPieces[key] = ids;
+            return;
+        }
+        // "N<NVG key>.<key>": an NVG's own profile value (NVG PROFILES).
+        if (line[0] == 'N' && strlen(line) > 18 && line[17] == '.')
+        {
+            const unsigned long long key = strtoull(std::string(line + 1, 16).c_str(), nullptr, 16);
+            const int i = EntryIndex(line + 18);
+            if (key && i >= 0 && PerNvg(kEntries[i]))
+            {
+                const Entry& e = kEntries[i];
+                nvgLines.push_back({key, {i, v < e.min ? e.min : (v > e.max ? e.max : v)}});
+                loaded += user;
+            }
+            return;
+        }
+        // "V<vehicle id>.<key>": a vehicle's own profile value (VEHICLE PROFILES).
+        if (line[0] == 'V' && strlen(line) > 18 && line[17] == '.')
+        {
+            const unsigned long long key = strtoull(std::string(line + 1, 16).c_str(), nullptr, 16);
+            const int i = EntryIndex(line + 18);
+            if (key && i >= 0 && PerVehicle(kEntries[i]))
+            {
+                const Entry& e = kEntries[i];
+                vehicleLines.push_back({key, {i, v < e.min ? e.min : (v > e.max ? e.max : v)}});
+                loaded += user;
+            }
             return;
         }
         // "O<optic id>.<key>": an optic's own profile value (OPTIC PROFILES).
@@ -860,6 +1244,26 @@ void Load()
         it->second[o.second.first] = o.second.second;
     }
     OpticNote();
+    // VEHICLE PROFILES: the same, per vehicle.
+    g_vehicleDefault = VehicleNow();
+    for (const auto& o : vehicleLines)
+    {
+        auto it = g_vehicles.find(o.first);
+        if (it == g_vehicles.end())
+            it = g_vehicles.emplace(o.first, g_vehicleDefault).first;
+        it->second[o.second.first] = o.second.second;
+    }
+    VehicleProfileNote();
+    // NVG PROFILES: the same, per NVG.
+    g_nvgDefault = NvgNow();
+    for (const auto& o : nvgLines)
+    {
+        auto it = g_nvgs.find(o.first);
+        if (it == g_nvgs.end())
+            it = g_nvgs.emplace(o.first, g_nvgDefault).first;
+        it->second[o.second.first] = o.second.second;
+    }
+    NvgProfileNote();
     gActiveRenderScale = kRenderScale; // latched: the hooks size the swap chain with it for the whole session
     BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-10) (render scale %.2f this session); view profile %d %s", loaded,
              gActiveRenderScale, kViewProfile, kViewProfileNames[kViewProfile]);
@@ -893,11 +1297,92 @@ void SetActiveOptic(unsigned long long key)
     BPVR_LOG("optic profile: optic %llX (%s)", key, !key ? "none found: the default" : g_optics.count(key) ? "its own profile" : "the default");
 }
 
+// VEHICLE PROFILES: the vehicle the player sits in (game thread, on a change; 0 = none / unknown -> the default).
+void SetActiveVehicle(unsigned long long key)
+{
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    if (key == g_vehicleKey && !g_vehicleDefault.empty())
+        return;
+    CaptureVehicle();
+    g_vehicleKey = key;
+    ApplyVehicle(key);
+    VehicleProfileNote();
+    BPVR_LOG("vehicle profile: vehicle %llX (%s)", key, !key ? "none: the default" : g_vehicles.count(key) ? "its own profile" : "the default");
+}
+
+// NVG PROFILES: the NVG on the player (game thread, on a change; 0 = none -> the default).
+void SetActiveNvg(unsigned long long key, const std::vector<unsigned long long>& pieces)
+{
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    std::vector<unsigned long long> sorted = pieces;
+    std::sort(sorted.begin(), sorted.end());
+    if (key == g_nvgKey && !g_nvgDefault.empty())
+    {
+        g_nvgCurPieces = sorted;
+        return;
+    }
+    CaptureNvg(); // (the old NVG's values, with the old NVG's pieces still current)
+    g_nvgCurPieces = sorted;
+    g_nvgKey = key;
+    ApplyNvg(key);
+    NvgProfileNote();
+    BPVR_LOG("nvg profile: NVG %llX (%s)", key, !key ? "none: the default" : g_nvgs.count(key) ? "its own profile" : "the default");
+}
+
+// NVG PROFILES: the pieces an NVG key stands for (game thread, when pieces are added).
+void NoteNvgPieces(unsigned long long key, const std::vector<unsigned long long>& pieces)
+{
+    if (!key || pieces.empty())
+        return;
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    auto& p = g_nvgPieces[key];
+    if (p.empty())
+        p = pieces;
+}
+
+// NVG PROFILES: parts learnt for this key this session (culltrace.cpp) -- it counts as a known NVG.
+void NoteNvgLearnt(unsigned long long key)
+{
+    if (!key)
+        return;
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    g_nvgLearnt.insert(key);
+}
+
+// NVG PROFILES: the known NVG (own profile or learnt) whose pieces are all on the player -- the one with the most pieces;
+// 0 = none.
+unsigned long long FindNvg(const std::vector<unsigned long long>& onPlayer, std::vector<unsigned long long>* pieces)
+{
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    unsigned long long best = 0;
+    size_t bestCount = 0;
+    for (const auto& kv : g_nvgPieces)
+    {
+        if (kv.second.empty() || kv.second.size() <= bestCount || (!g_nvgs.count(kv.first) && !g_nvgLearnt.count(kv.first)))
+            continue;
+        bool all = true;
+        for (unsigned long long id : kv.second)
+            all = all && std::find(onPlayer.begin(), onPlayer.end(), id) != onPlayer.end();
+        if (all)
+            best = kv.first, bestCount = kv.second.size();
+    }
+    if (best && pieces)
+        *pieces = g_nvgPieces[best];
+    return best;
+}
+bool ConsumeRecordInputsButton() { return g_recordInputsButton.exchange(false); }
+int ConsumeGlassHuntButton() { return g_glassHuntButton.exchange(0); }
+int ConsumeHeatHuntButton() { return g_heatHuntButton.exchange(0); }
+bool ConsumeNvgDrawsButton() { return g_nvgDrawsButton.exchange(false); }
+bool ConsumeCullTraceButton() { return g_cullTraceButton.exchange(false); }
+bool ConsumeNvgLearnButton() { return g_nvgLearnButton.exchange(false); }
+
 // RECENTER + STANDING HEIGHT (2026-12-06, user: one button, at the top of the profile section; also on leaving a menu,
 // kRecenterOnMenuExit): the recenter, and the standing eye height taken now -- not in Third Person (no eye height there).
 void PressRecenterStanding()
 {
     g_recenterButton.store(true);
+    gHeadBoneNeutralReset = true; // (FIRST PERSON HEAD BONE: the head's neutral taken again)
     if (kViewProfile != 0)
         g_standingButton.store(true);
 }

@@ -56,7 +56,9 @@ sharpening or any graphics setting.** Raise it before anything else (left column
 - **Stereo:** the engine's own two views side by side with an exact per-eye frustum, or alternating-eye rendering (one
   eye per frame, the pair submitted together); render scale; TAA history per eye (in alternating eye too); sun tile
   fix; game-effect switches (AA, sharpening, reflections, lens flare, depth of field, GI, volumetric fog, screen-space
-  shadows); **VR sharpening** (AMD CAS on each eye at Present, with a per-pixel limit against shimmer).
+  shadows, the conversation blur "depth range blur"); **SMAA** (SMAA 1x per eye at Present, for use with the game's AA
+  off; `src/dll/third_party/smaa`, MIT); **VR sharpening** (AMD CAS on each eye at Present, with a per-pixel limit
+  against shimmer).
 - **HUD per eye:** the in-game HUD and conversations are IPD-offset per eye, with HUD scale and distance. The HUD's
   texture is looked for again when a menu closes, the HUD is shown, or 5 s pass with nothing offset (the game moves it
   to another texture, seen in alternating eye).

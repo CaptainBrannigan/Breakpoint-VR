@@ -112,6 +112,128 @@ int ScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t found[kMaxObjects], un
     return count;
 }
 
+
+// DEPTH RANGE BLUR (settings::kDepthRangeBlur; 2026-12-10, user: the conversation's blur field). PFX_DepthRangeBlur's
+// pass type is GRB.exe+57E7930 (the PFX type table entry next to the DoF's); the only code adding it is
+// GRB.exe+3716C80, slot 8 of the effect class at vtable GRB.exe+4A580B0 (data ref GRB.exe+4A580F0). Like the DoF's,
+// that slot asks slot 2 ("enabled", vt+0x10) and only then adds the pass (GRB.exe+706B20). So the same treatment: a
+// vtable copy whose slot 2 answers false unless the setting is on. Objects found by their vtable alone (no known helpers).
+constexpr uintptr_t kDrbVtable = 0x4A580B0;
+EnabledFn g_origDrbEnabled = nullptr;
+uintptr_t g_drbShadow[kDofSlots + 1] = {};
+std::atomic<uintptr_t> g_drbObjects[kMaxObjects] = {};
+std::atomic<bool> g_drbScanning{false};
+unsigned long long g_drbLastScan = 0;
+std::atomic<long long> g_drbBlocked{0}, g_drbAsked{0};
+
+uintptr_t DrbEnabled(uintptr_t self, uintptr_t ctx)
+{
+    const uintptr_t game = g_origDrbEnabled(self, ctx);
+    ++g_drbAsked;
+    if ((game & 0xFF) && !settings::kDepthRangeBlur)
+    {
+        ++g_drbBlocked;
+        return 0;
+    }
+    return game;
+}
+
+bool DrbShadowReady()
+{
+    if (g_drbShadow[1])
+        return true;
+    uintptr_t copy[kDofSlots + 1];
+    if (!ReadBytes(Base() + kDrbVtable - sizeof(uintptr_t), copy, sizeof(copy)) || !copy[1 + 2] || copy[1 + 2] < Base() ||
+        copy[1 + 8] != Base() + 0x3716C80) // (slot 8 must be the pass adder found statically)
+        return false;
+    g_origDrbEnabled = reinterpret_cast<EnabledFn>(copy[1 + 2]);
+    copy[1 + 2] = reinterpret_cast<uintptr_t>(&DrbEnabled);
+    memcpy(g_drbShadow, copy, sizeof(copy));
+    return true;
+}
+
+// Background thread: objects whose first qword is the class vtable (or our copy).
+void DrbScan()
+{
+    const unsigned long long t0 = GetTickCount64();
+    const uintptr_t vt = Base() + kDrbVtable, shadow = reinterpret_cast<uintptr_t>(&g_drbShadow[1]);
+    uintptr_t found[kMaxObjects] = {};
+    int count = 0;
+    unsigned long long scanned = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    for (uintptr_t a = 0x10000; a < 0x7FFFFFFF0000ull && count < kMaxObjects;)
+    {
+        if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)))
+            break;
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress), size = mbi.RegionSize;
+        const DWORD prot = mbi.Protect & 0xFF;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) &&
+            (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE))
+        {
+            scanned += size;
+            __try
+            {
+                const uintptr_t* q = reinterpret_cast<const uintptr_t*>(base);
+                const size_t n = size / sizeof(uintptr_t);
+                for (size_t i = 0; i < n && count < kMaxObjects; ++i)
+                    if (q[i] == vt || q[i] == shadow)
+                        found[count++] = base + i * 8;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+        }
+        a = base + size;
+    }
+    int hooked = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        g_drbObjects[i].store(found[i]);
+        uintptr_t v = 0;
+        if (Read(found[i], &v) && v == vt && Write(found[i], shadow))
+            ++hooked;
+    }
+    for (int i = count; i < kMaxObjects; ++i)
+        g_drbObjects[i].store(0);
+    BPVR_LOG("depth range blur: %d effect object(s) found, %d hooked (%.1f GB scanned in %llu ms)", count, hooked, scanned / 1073741824.0,
+             GetTickCount64() - t0);
+    g_drbScanning.store(false);
+}
+
+void DrbFrame()
+{
+    if (!DrbShadowReady())
+    {
+        snprintf(settings::gDrbNote, sizeof(settings::gDrbNote), "not found in this build");
+        return;
+    }
+    const uintptr_t shadow = reinterpret_cast<uintptr_t>(&g_drbShadow[1]);
+    bool hooked = false;
+    for (auto& o : g_drbObjects)
+    {
+        uintptr_t v = 0;
+        const uintptr_t p = o.load();
+        if (p && Read(p, &v) && v == shadow)
+            hooked = true;
+    }
+    const unsigned long long now = GetTickCount64();
+    if (!hooked && !settings::kDepthRangeBlur && !g_drbScanning.load() && (!g_drbLastScan || now - g_drbLastScan > 30000))
+    {
+        g_drbLastScan = now;
+        g_drbScanning.store(true);
+        std::thread(DrbScan).detach();
+    }
+    snprintf(settings::gDrbNote, sizeof(settings::gDrbNote), "%s",
+             settings::kDepthRangeBlur ? "game's blur" : hooked ? "off (pass dropped)" : "looking for it");
+    static unsigned long long nextLog = 0;
+    if (hooked && now >= nextLog)
+    {
+        nextLog = now + 30000;
+        const long long asked = g_drbAsked.exchange(0), blocked = g_drbBlocked.exchange(0);
+        if (blocked)
+            BPVR_LOG("depth range blur: asked %lld times in 30 s, %lld dropped", asked, blocked);
+    }
+}
 // Background thread.
 void Scan()
 {
@@ -139,6 +261,7 @@ void Scan()
 
 void Frame()
 {
+    DrbFrame(); // DEPTH RANGE BLUR (the conversation blur)
     // The game's own DoF and nothing hooked yet: nothing to do (no scan).
     if (!ShadowReady())
         return;

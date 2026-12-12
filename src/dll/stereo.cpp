@@ -267,6 +267,7 @@ struct CamSteer
     float winTime[2] = {};
     int still[2] = {};
     unsigned long long holdUntil = 0; // the game holds the camera until then
+    unsigned long long lastFlip[2] = {}; // when the stick direction last flipped (a flip back soon after = momentum)
     float out[2] = {};
 };
 CamSteer g_steer;
@@ -426,7 +427,7 @@ void PushStamp(const vr::FrameStamp& s)
 }
 
 // The eye point: the head point (game::PlayerHeadPoint: the head cluster's centroid in the animation instance's global
-// pose, or bone kHeadBone alone), then kEyeForward ahead (horizontally, where the view faces) and kEyeUp up.
+// pose: the bone named Head), then kEyeForward ahead (horizontally, where the view faces) and kEyeUp up.
 // Guards, all relative to the player's position so walking never trips them:
 //  - a jump of more than 0.3 m from the last frame is held off for up to 3 frames (a torn read while the animation
 //    job writes the pose);
@@ -439,7 +440,6 @@ double g_headRawWorld[3] = {};
 bool HeadAnchor(const Vec3& viewForward, double out[3])
 {
     static bool loggedMissing = false;
-    static int loggedBone = -2;
     static double lastRel[3] = {};
     static unsigned long long lastGood = 0;
     static int heldFrames = 0;
@@ -450,14 +450,14 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
     // The head point: the instance's global pose (animated) when there is one, else the found pose (game.cpp).
     double head[3] = {};
     const char* source = "";
-    const bool used = PlayerHeadPoint(gate.localPlayer, settings::kHeadBone, head, &source);
+    const bool used = PlayerHeadPoint(gate.localPlayer, -1, head, &source); // (the bone named Head: game.cpp)
     static const char* loggedSource = nullptr;
     static unsigned long long nextHeightLog = 0;
     const unsigned long long now = GetTickCount64();
-    if (used && (source != loggedSource || settings::kHeadBone != loggedBone))
+    if (used && source != loggedSource)
     {
         loggedSource = source;
-        loggedBone = settings::kHeadBone;
+
         BPVR_LOG("first person: eyes at %s, %.2f m above the player's position", source, head[2] - player[2]);
     }
     // Every 5 s: the head's height above the player's position, so the log shows it following crouch / prone.
@@ -586,6 +586,7 @@ void UpdateEyesLocked()
         BPVR_LOG("recentred: headset yaw %.1f deg, %.1f cm above the floor (%s)", hmdYaw * 57.2958f, hmd.position.z * 100.0f,
                  settings::kStandingHeightCm > 0.0f ? "the height counts from the standing eye height" : "the height counts from here");
         ResetHeadNeutral(); // the head's animation neutral too (HEAD ROTATION FROM ANIMATION)
+        ResetHeadBoneIkNeutral(); // (HEAD BONE BODY IK: the head's neutral against the headset)
     }
     // AUTO STANDING HEIGHT + RECENTRE CREEP (settings.h, 2026-12-10). dt from this frame to the last.
     {
@@ -791,10 +792,29 @@ void UpdateEyesLocked()
                     }
                     else if (!rightWay && std::fabs(moved) > 0.035f)
                     {
-                        g_steer.flip[a] = -g_steer.flip[a];
-                        g_steer.still[a] = 0;
-                        BPVR_LOG("camera steer: the camera turned the wrong way for the %s stick: its direction flipped (now %+.0f)", a ? "vertical" : "horizontal",
-                                 g_steer.flip[a]);
+                        // (2026-12-10, user: in a helicopter the view "was near constantly spinning itself around my view in
+                        // spurts"; log: the direction flipped back and forth every 0.4 s.) A camera with momentum (the
+                        // helicopter turns with the camera, slowly) answers late, so a flip soon after the last one isn't a
+                        // wrong direction (the first flip was the mistake): put the direction back and let the game hold its
+                        // camera for 15 s.
+                        const unsigned long long nowMs = GetTickCount64();
+                        if (g_steer.lastFlip[a] && nowMs - g_steer.lastFlip[a] < 3000)
+                        {
+                            g_steer.lastFlip[a] = 0;
+                            g_steer.flip[a] = -g_steer.flip[a]; // (undo the first flip)
+                            g_steer.still[0] = g_steer.still[1] = 0;
+                            g_steer.holdUntil = nowMs + 15000;
+                            BPVR_LOG("camera steer: the %s direction would flip back within 3 s (a camera with momentum: a vehicle?): "
+                                     "its first flip undone (now %+.0f); the game holds it -- the view follows it, trying again in 15 s", a ? "vertical" : "horizontal", g_steer.flip[a]);
+                        }
+                        else
+                        {
+                            g_steer.lastFlip[a] = nowMs;
+                            g_steer.flip[a] = -g_steer.flip[a];
+                            g_steer.still[a] = 0;
+                            BPVR_LOG("camera steer: the camera turned the wrong way for the %s stick: its direction flipped (now %+.0f)", a ? "vertical" : "horizontal",
+                                     g_steer.flip[a]);
+                        }
                     }
                     else
                         g_steer.still[a] = 0;
@@ -891,7 +911,7 @@ void UpdateEyesLocked()
         const GateInputs gate = ReadGate();
         const char* source = "";
         if (gate.localPlayer)
-            haveHeadPoint = PlayerHeadPoint(gate.localPlayer, settings::kHeadBone, headPoint, &source);
+            haveHeadPoint = PlayerHeadPoint(gate.localPlayer, -1, headPoint, &source);
     }
     // UPDATE RATES (2026-11-29, user: was the AER cross-eye the turning being limited to a frame rate, as in MOHW VR,
     // where the game turned the camera at its 30 Hz simulation rate under ~80 fps rendering?). Every 2 s while turning
@@ -947,7 +967,7 @@ void UpdateEyesLocked()
                 BPVR_LOG("update rates (%.1f s, AER %s): %.0f fps; the game's yaw changed in %d of %d frames (%.0f per s; steps avg %.2f, max %.2f "
                          "deg; up to %d frames in a row kept the same yaw between changes); the eye position changed in %d frames (%.0f per s, "
                          "avg %.1f cm)",
-                         secs, settings::kAlternatingEye ? "on" : "off", frames / secs, yawChanges, frames, yawChanges / secs,
+                         secs, settings::AerOn() ? (settings::kAlternatingEye ? "on" : "on, vehicle") : "off", frames / secs, yawChanges, frames, yawChanges / secs,
                          yawChanges ? yawSum / yawChanges * 57.29578 : 0.0, yawMax * 57.29578, maxRun, posChanges, posChanges / secs,
                          posChanges ? posSum / posChanges * 100.0 : 0.0);
             windowStart = now;
@@ -1172,7 +1192,7 @@ void UpdateEyesLocked()
     //    and the right frame reuses it; the position anchor stays current. Present (vr::PublishEyes) copies each
     //    frame's eye from the main view's half into its own half of a pair texture and publishes the pair when its
     //    right eye arrives.
-    const bool aer = settings::kAlternatingEye;
+    const bool aer = settings::AerOn(); // (ALTERNATING EYE IN VEHICLES)
     static int aerEye = 1; // the eye rendered last frame (1 so that the first alternating frame is the left)
     static uint64_t aerPair = 0;
     static Quat pairRot;
@@ -1220,6 +1240,48 @@ void UpdateEyesLocked()
         anchor[0] += turned.x - offset.x;
         anchor[1] += turned.y - offset.y;
         anchor[2] += turned.z - offset.z;
+    }
+    // FIRST PERSON HEAD BONE (settings::kHeadBoneView, view profile 3; 2026-12-11, user: "starting from scratch ... assign
+    // the camera to the head bone with an offset"): the eyes' centre is the Head bone + its offset (game.cpp HeadBoneEye),
+    // nothing else -- no headset position, lean or eye-height terms; the view turns with the headset. Until the player's
+    // pose is read, the game camera's position.
+    if (settings::kHeadBoneView)
+    {
+        static int lastHave = -1;
+        const GateInputs gate = ReadGate();
+        double eye[3], headPos[3];
+        const bool have = gate.localPlayer && HeadBoneEye(gate.localPlayer, eye, headPos);
+        if (have && settings::kHeadBoneIk && settings::kHbHeadTurns)
+        {
+            // (HEAD BONE BODY IK: the head turns with the headset, so the eye offset does too -- exactly)
+            const Vec3 o = Rotate(headRot, V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f));
+            anchor[0] = headPos[0] + o.x;
+            anchor[1] = headPos[1] + o.y;
+            anchor[2] = headPos[2] + o.z;
+        }
+        else if (have)
+            memcpy(anchor, eye, sizeof(anchor));
+        else
+            memcpy(anchor, cam.pos, sizeof(anchor));
+        headOffset = Vec3{};
+        // HEAD BONE BODY IK (game.cpp HeadBoneIk): the headset's pivot -- its position less the eye offset turned with
+        // it -- against the reference (the recenter's place at the standing eye height, the same offset turned only by
+        // the headset's current yaw), so nodding / turning the head doesn't move the body; into the world like the
+        // headset's position everywhere else. And the headset's rotation for the head bone.
+        {
+            const Vec3 eyeLocal = V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f);
+            const Vec3 pivotNow = hmd.position - Rotate(hmd.rotation, eyeLocal);
+            const Vec3 pivotRef = refPos - Rotate(FromAxisAngle(zAxis, hmdYaw), eyeLocal);
+            const Vec3 dW = Rotate(game, Rotate(undo, pivotNow - pivotRef));
+            const float dArr[3] = {dW.x, dW.y, dW.z};
+            const float qArr[4] = {headRot.x, headRot.y, headRot.z, headRot.w};
+            SetHeadBoneIkTarget(dArr, qArr);
+        }
+        if (static_cast<int>(have) != lastHave)
+        {
+            lastHave = have;
+            BPVR_LOG("first person head bone: %s", have ? "eyes at the Head bone" : "no player pose yet: eyes at the game camera");
+        }
     }
     const Vec3 right = RightOf(headRot), forward = ForwardOf(headRot), up = UpOf(headRot);
     // ADS POSITION TRACE (game.cpp AdsPosTrace): the eyes' centre and the game camera, relative to the player.
@@ -1559,6 +1621,44 @@ void SyncOutputSize()
         BPVR_ERROR("output SetRect faulted");
 }
 
+// SPOTLIGHT CRASH FIX (2026-12-10 night). In two-view, projected lights (car lights, the helicopter's searchlight) crash
+// in the job GRB.exe+6F5180 -> +65D920 -> GRB.exe+6E8360: `MOV RCX,[R14+0x930]` (the render path's ProjectorAtlas, null
+// for the view being drawn), +8, GRB.exe+A5470 (+0x10), then GRB.exe+2597C0 `MOV EAX,[RDX]; CMP [RCX],EAX` faults reading
+// 0x18. The compare only picks a render-state flag for that light's shadow pass (GRB.exe+6E0C70: +0x19BB0 and a depth
+// scale); nothing else in the job touches the atlas. The handler -- an exception handler, no game code changed --
+// points RCX at a placeholder that never matches (false: the atlas isn't that format) and the instruction runs again.
+// It records R14 (the render path) for the diagnostics in FrameUpdate.
+std::atomic<unsigned long long> g_projFaults{0};
+std::atomic<uintptr_t> g_projPath{0};
+uint32_t g_projPlaceholder = 0xFFFFFFFFu;
+
+LONG CALLBACK ProjectorFaultHandler(EXCEPTION_POINTERS* info)
+{
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !settings::kProjectorCrashFix)
+        return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT* c = info->ContextRecord;
+    if (c->Rip != Base() + 0x2597C2 || c->Rcx >= 0x10000 || info->ExceptionRecord->NumberParameters < 2 ||
+        info->ExceptionRecord->ExceptionInformation[0] != 0)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t ret = 0;
+    if (!ReadBytes(c->Rsp, &ret, sizeof(ret)) || ret != Base() + 0x6E84CB)
+        return EXCEPTION_CONTINUE_SEARCH;
+    c->Rcx = reinterpret_cast<uintptr_t>(&g_projPlaceholder);
+    g_projPath.store(c->R14);
+    g_projFaults.fetch_add(1);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void ProjectorFixInstall()
+{
+    static bool done = false;
+    if (done)
+        return;
+    done = true;
+    AddVectoredExceptionHandler(1, ProjectorFaultHandler); // (first in line: before the crash logger)
+    BPVR_LOG("headlight null skip: exception handler on (GRB.exe+0x2597C2 from GRB.exe+0x6E84CB with a null atlas)");
+}
+
 void FrameUpdate()
 {
     std::lock_guard<std::mutex> lock(g_stateMutex);
@@ -1598,6 +1698,100 @@ void FrameUpdate()
         ApplyGameEffects(settings::kAntiAliasing, settings::kReflections, settings::kLensFlare, allowGi, settings::kVolumetricFog,
                          settings::kScreenSpaceShadows);
         postfx::Frame(); // DEPTH OF FIELD (postfx.cpp): the game's, or the pass dropped
+    }
+    // SPOTLIGHT CRASH FIX (settings::kProjectorCrashFix; the handler is ProjectorFaultHandler above). Each render path
+    // the handler caught is logged for a few seconds after (its +0x690 flags, +0x930 atlas, +0xB58 frame data), so the
+    // log shows whether the atlas is missing for good on that path or only some frames.
+    ProjectorFixInstall();
+    {
+        static unsigned long long lastFaults = 0, watchUntil = 0, nextLog = 0;
+        const unsigned long long faults = g_projFaults.load();
+        const uintptr_t r = g_projPath.load();
+        const unsigned long long nowMs = GetTickCount64();
+        if (faults != lastFaults)
+        {
+            if (!lastFaults)
+                BPVR_LOG("headlight null skip: caught the null ProjectorAtlas (render path %p, main view %p, second view %p); carrying on",
+                         reinterpret_cast<void*>(r), reinterpret_cast<void*>(g_main), reinterpret_cast<void*>(g_view2));
+            lastFaults = faults;
+            watchUntil = nowMs + 3000;
+            snprintf(settings::gProjectorFixNote, sizeof(settings::gProjectorFixNote), "caught %llu time(s)", faults);
+        }
+        if (r && nowMs < watchUntil && nowMs >= nextLog)
+        {
+            nextLog = nowMs + 250;
+            unsigned char f690 = 0;
+            uintptr_t atlas = 0, data = 0, a16b = 0, a169 = 0, a16a = 0;
+            Read(r + 0x690, &f690);
+            Read(r + 0x930, &atlas);
+            Read(r + 0xB58, &data);
+            Read(r + 0x16B * 8, &a16b);
+            Read(r + 0x169 * 8, &a169);
+            Read(r + 0x16A * 8, &a16a);
+            BPVR_LOG("headlight null skip: %llu caught; path %p flags %02X atlas %p data %p, entry args %p %p %p", faults, reinterpret_cast<void*>(r),
+                     f690, reinterpret_cast<void*>(atlas), reinterpret_cast<void*>(data), reinterpret_cast<void*>(a16b), reinterpret_cast<void*>(a169),
+                     reinterpret_cast<void*>(a16a));
+        }
+    }
+    // THERMAL COLOUR FILL (settings::kThermalFill, 2026-12-11): the game's thermal flag on its view is read and cleared every
+    // frame (the scene renders normally); hudeye.cpp then draws the thermal palette inside the lens circles only. Whether
+    // the game sets the flag again every frame or only when toggled is logged -- if only when toggled, turning thermal off
+    // can't be seen and the mode ends 10 frames after the clear.
+    {
+        static unsigned frameNo = 0, lastSet = 0, sets = 0, resets = 0;
+        static bool clearedLast = false;
+        ++frameNo;
+        bool wanted = false;
+        if (g_setup && g_main && settings::kThermalFill && settings::kNvgLensView && settings::kNvgLensCut)
+        {
+            uint32_t f98 = 0;
+            ReadBytes(g_main + 0x98, &f98, 4);
+            if (f98)
+            {
+                if (clearedLast)
+                    ++resets;
+                ++sets;
+                lastSet = frameNo;
+                Write(g_main + 0x98, 0u);
+                Write(g_main + 0x9C, 0u);
+                if (g_view2)
+                {
+                    Write(g_view2 + 0x98, 0u);
+                    Write(g_view2 + 0x9C, 0u);
+                }
+                if (sets == 1 || sets == 60)
+                    BPVR_LOG("thermal colour fill: the game's thermal flag cleared (%u time(s); set again right after a clear %u time(s)%s)", sets, resets,
+                             sets == 60 ? (resets >= 55 ? ": it sets it every frame" : ": it does NOT set it every frame") : "");
+            }
+            clearedLast = f98 != 0;
+            wanted = lastSet && frameNo - lastSet <= 10;
+        }
+        else
+            clearedLast = false;
+        if (wanted != settings::gThermalWanted)
+            BPVR_LOG("thermal colour fill: %s", wanted ? "thermal on: the palette inside the lenses" : "off");
+        settings::gThermalWanted = wanted;
+    }
+    // THERMAL IN BOTH EYES (settings::kThermalBothEyes; live 10:04, NVG presses 7 / 10 / 13 = heat on): the main view's
+    // +0x98 went 0 -> 1 and +0x9C 0 -> 0x100 while the second view's stayed 0 -- the game flags its own view only. Both
+    // dwords are copied to the second view every frame (off again when the game clears them).
+    if (g_setup && g_main && g_view2 && settings::kThermalBothEyes)
+    {
+        uint32_t flags[2] = {};
+        if (ReadBytes(g_main + 0x98, &flags[0], 4) && ReadBytes(g_main + 0x9C, &flags[1], 4))
+        {
+            uint32_t mine[2] = {};
+            ReadBytes(g_view2 + 0x98, &mine[0], 4);
+            ReadBytes(g_view2 + 0x9C, &mine[1], 4);
+            if (mine[0] != flags[0] || mine[1] != flags[1])
+            {
+                Write(g_view2 + 0x98, flags[0]);
+                Write(g_view2 + 0x9C, flags[1]);
+                static int logs = 0;
+                if (logs++ < 20)
+                    BPVR_LOG("thermal in both eyes: second view +0x98 / +0x9C %08X %08X -> the main view's %08X %08X", mine[0], mine[1], flags[0], flags[1]);
+            }
+        }
     }
     const bool otherOutputs = OtherOutputsRendering();
     // A closing menu's effects outlast its state by a few frames (live: re-adding the second view 19 ms after the
@@ -1644,6 +1838,24 @@ void FrameUpdate()
     {
         TeardownLocked("no player camera");
         return;
+    }
+    // ALTERNATING EYE SWITCHED (2026-12-10, user: AER only renders correctly after a menu restarts stereo): when it
+    // turns on or off (the dashboard, or ALTERNATING EYE IN VEHICLES) stereo is torn down and set up again next frame,
+    // as leaving a menu does.
+    {
+        static bool lastAer = settings::AerOn();
+        const bool aerNow = settings::AerOn();
+        if (aerNow != lastAer)
+        {
+            lastAer = aerNow;
+            if (g_setup)
+            {
+                BPVR_LOG("stereo: alternating eye turned %s%s: setting stereo up again", aerNow ? "on" : "off",
+                         settings::kAerInVehicles && settings::gInVehicle && !settings::kAlternatingEye ? " (vehicle)" : "");
+                TeardownLocked("alternating eye switched");
+                return;
+            }
+        }
     }
     if (g_setup && (gate.mainView != g_main || gate.mainOutput != g_output))
     {
@@ -1711,6 +1923,7 @@ void OnPresent()
     static unsigned long long changedSince = 0;
     static bool raw = false;
     GateInputs gate = ReadGate();
+    PlayerIdentityFrame(gate); // PLAYER IDENTITY: the local player's changes logged
     bool active = IsPlayerCameraActive(gate);
     if (active != raw)
     {
@@ -1872,4 +2085,13 @@ bool WorldToTrackingRel(const double rel[3], const float worldRot[4], float pos[
     return WorldToTracking(world, worldRot, pos, rot);
 }
 
+} // namespace bpvr::stereo
+
+namespace bpvr::stereo {
+bool Views(uintptr_t* main, uintptr_t* second)
+{
+    *main = g_setup ? g_main : 0;
+    *second = g_setup ? g_view2 : 0;
+    return *main && *second;
+}
 } // namespace bpvr::stereo

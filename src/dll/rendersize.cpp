@@ -2,6 +2,7 @@
 
 #include "game.h"
 #include "hudeye.h"
+#include "nvgcut.h"
 #include "log.h"
 #include "settings.h"
 
@@ -63,6 +64,7 @@ void STDMETHODCALLTYPE ImmediateDetour(ID3D11DeviceContext* c, UINT count, ID3D1
 {
     Note(count, views);
     hudeye::OnSetTargets(c, 0, count, views);
+    nvgcut::OnSetTargets(c, depth); // (NVG LENS CUT: a new depth target ends the circle's scope)
     g_immediateOriginal(c, count, views, depth);
 }
 
@@ -71,6 +73,7 @@ void STDMETHODCALLTYPE DeferredDetour(ID3D11DeviceContext* c, UINT count, ID3D11
 {
     Note(count, views);
     hudeye::OnSetTargets(c, 1, count, views);
+    nvgcut::OnSetTargets(c, depth); // (NVG LENS CUT)
     g_deferredOriginal(c, count, views, depth);
 }
 

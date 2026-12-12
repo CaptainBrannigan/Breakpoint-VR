@@ -3561,3 +3561,542 @@ logging the nearest GRB.exe pointer before each one, which is the owner's vtable
   50.0 deg. It only turns with the stick. So the world markers are projected with a level, stick-yawed, 50 deg camera:
   fixed in the game's screen, which our HUD layer carries with the head. (The tags themselves land where the gun aims:
   the aim-interface override.)
+
+### 2026-12-10 — Conversation blur = PFX_DepthRangeBlur
+- User: a conversation blurred everything but the speakers. DoF was already dropped (postfx.cpp), so it's a separate
+  effect: PFX_DepthRangeBlur (type table entry GRB.exe+57E7918; pass type GRB.exe+57E7930, written by GRB.exe+45207C0).
+  Only GRB.exe+3716C80 adds that pass (GRB.exe+706B20(graph, GRB.exe+57E7930, 2), else writes frame +0x1CD0 = 0) after
+  asking vt+0x10 (slot 2, enabled); it is slot 8 of the vtable at GRB.exe+4A580B0 (data ref GRB.exe+4A580F0).
+  Settings strings: "Depth Range Blur Settings.Enabled / Close / Far Depth Start / Range / Blur Power / Radius / Fog
+  Blur Intensity" (GRB.ini FogBlur is its fog part). Shaders DepthRangeBlur_* (incl. Lidar / Thermal variants).
+- postfx.cpp: "Conversation blur (depth range)" (Game effects, default off): vtable copy with slot 2 = false, objects
+  found by a scan for the vtable (no helper check).
+
+### 2026-12-10 13:28 — Crash entering a helicopter (two-view stereo)
+- bpvr_crash.log: AV reading 0x18 at GRB.exe+2597C2 (FUN +2597C0: `*a == *b` int compare) from GRB.exe+6E84C6 in
+  GRB.exe+6E8360 (per-view draw setup job: ctx [RDX], frame data ctx[5] + viewIndex*0x340 + 0x27C0 / 0x27D0; called by
+  GRB.exe+65D920 <- job GRB.exe+6F5180, job descriptor around GRB.exe+45EBE40). It does
+  `cmp([[R14+0x930] + 8 + 0x10], [GRB.exe+50AF498])` with no null check; R14 (= R, a large frame-render object,
+  0x195CCF9CD90 live, ctx inside it at +0x3FD40) had +0x930 = 0.
+- The only other reader, GRB.exe+6E7DB0, sets R+0x928 via GRB.exe+7076A0 and DOES null-check +0x930. So +0x930 can be
+  empty and this job assumes it isn't. Not one of our views (main 0x196F1E15EF0, second 0x198CA2E09F0).
+- Unresolved: whether the second view (or vehicle entry timing) causes it. Next: does it reproduce; if so, consider
+  flat-in-vehicles.
+- Vehicle signal (2026-12-10): the "HumanInVehicle" / "VehiclePassenger" / "Is In Vehicle" strings are a state-name
+  string set by the boarding code (GRB.exe+2A58C0 etc.) and a stats property table, not a readable flag. Used instead:
+  the player entity's attachment link [entity+0x10] (+0x08 type 1 / 2, parent handle +0x10 / +0x18) -- boarding should
+  attach the player to the vehicle. game.cpp logs "vehicle check: player link ... type, parent" on every change
+  (UNVERIFIED live: the on-foot type and the in-vehicle parent). Two-view crash in helicopters -> settings::AerOn().
+- **Live 14:08-14:09 (attachment check):** helicopter, dirt bike and Humvee all gave link type 1 with a parent of vtable
+  GRB.exe+46A1368 (the seat?) within ~0.1 s of boarding; no parent on foot. Same class for all three.
+- **Steam Input action sets = the vehicle kind:** input object `[GRB.exe+59651C8]` (made GRB.exe+1CA590, init
+  GRB.exe+1D4A90); current set at `+0x9F0`, written by SetActionSet GRB.exe+1E28A0 (ISteamInput vt+0x30 per device;
+  devices at +0x9E0, 0x10B0 each, count GRB.exe+5965144). Set names (+0xEB8 + 8n, GRB.exe+1D4F60): 0 Empty, 1 OnFoot,
+  2 FastTuning, 3 Binoculars, 4 VehiclePassenger, 5 Vehicle, 6 Helicopter, 7 Airplane, 8 Drone, 9 SquadTactics,
+  10 (initial), 11 PopUp. Glyph lookups GRB.exe+1D1150 / +1D1BF0. AER in vehicles now = attached && set != 5 && set != 4 (user: passenger in a helicopter didn't crash), or the drone set 8 (user: to be safe).
+
+## 2026-12-10 (evening): vehicles, hand-off, night vision, player identity, auto cover
+
+- **Player identity:** the player is the game's LOCAL player, player manager `[GRB.exe+5B5F4E8]` `+0x298` (handle: object
+  at +0, valid while the int at +0xC < 0; GetLocalPlayer `GRB.exe+282F9A0`), read fresh every frame (ReadGate). Co-op
+  partners live in the manager's list (+0x288) and are never this handle; after a death it points at the new body. The
+  camera is the main view (camera system +0x68), which only shows the local player. New `PlayerIdentityFrame` logs every
+  change ("player identity #N") with the class vtable (player = GRB.exe+46A1368) and the list words at +0x288. Untested
+  live in co-op / respawn.
+- **Vehicle key:** seat = the player's attachment parent; its own link [+0x10] chain is walked up, each entity's mesh
+  pieces counted (+0x90 list / +0x9A count, mesh vtable GRB.exe+45E2BD0); key = first piece id of the entity with the
+  most (the body). Logged "vehicle key: ... from the seat's chain". Unverified live.
+- **vehicle.cpp:** phases boarding (kBoardingSeconds after the attach) / seated / leaving (still attached, action set back
+  to a non-vehicle one after a vehicle one); type from the per-vehicle profile ("V<key>.<setting>" in the ini) or the
+  action set; controls in tracking space from the grab (wheel: both grips, hands' angle about the centre in the right x up
+  plane; handlebars: the hands' line turned about up; flight stick: right hand offset -> left stick, twist -> right stick
+  x, left hand up / down -> RT / LT). In a seat the left stick is no longer turned to the head and gets no lean / Body
+  Follows; ADS-from-alignment's LT and the manual reload's RT block are off.
+- **Hand-off (game.cpp BodyHandoffLevel):** level 1 = no body facing / split / lean / crouch IK / body offset / torso
+  turn / Animation off; level 2 also head, arms, shoulders / neck offsets and the gun drive. Defaults: seated 1, boarding
+  / leaving 2, ragdoll 2.
+- **Ragdoll check: REMOVED the same evening** (user: "disable this until we can find a concrete ragdoll state"). It was: the game's hips (last stage, before our edits) > kRagdollHipsOffCm (55) sideways from the
+  character origin for 0.3 s. "ragdoll watch" lines while > 25 cm. Threshold is a guess: prone / cover / vehicles may
+  cross it -- check the log. Graph names exist (RagdollBoneControllerNode, LiteRagdollComponent), no runtime flag found.
+- **Night vision:** a variant of the HDR lighting pass. Shader registration GRB.exe+79CE70 (FUN_7ff617c5ce70) loads every
+  engine shader from `shadercontainer_engine_win64_f.dll` (LoadLibrary at GRB.exe+708AF0) by export name:
+  `sg_HDRLighting_NV_ps` / `g_HDRLighting_NV_ps_size` (table slot 0x1CC), THERMAL 0x1CE, engine shader object made by
+  GRB.exe+75D7A0. nvg.cpp hooks ID3D11Device::CreatePixelShader (vtable 15) from the first swap chain, keeps the shader
+  made from that bytecode, and hudeye's PSSetShader hook stamps its use. An anti-tamper data block names
+  `hdrLightingSettings.SetNightVision(true)` -- don't touch that path. Unverified: whether the shaders are made after our
+  hook (the log line says whether the container DLL was already loaded).
+- **Auto cover:** no player-side names. "Cover" strings are navmesh generation (Build Cover Data, Peeking Config at
+  GRB.exe+EDE890, CoverId) and a weapon part type ("Cover" in GRB.exe+4FA2A0's part list). Next: the dashboard's
+  Diagnostics "Record animation inputs (10 s)" while going into cover; a graph input that switches can be dropped at its
+  push (the reload drop's way, SigHit returning nonzero).
+- **Later the same evening (user feedback):** NVG darkening removed (only the detection and the d-pad log stay). A hand
+  holding the vehicle's wheel / bars / stick has its arm IK skipped (vehicle::HandOnControls), so the game's driving
+  animation holds the control -- the "purely animation driven" option. Vehicle sockets (a wheel bone to put our hand on)
+  not searched yet: the vehicle's skeleton would need a bone list like the gun's.
+- **NVG glass, open:** a 1x window per eye can't see through the glass: the window's picture is the rendered frame, glass
+  included. The glass has to be hidden (the optic glass's way: its mesh's LOD 0 distance, +0x180), which needs its mesh
+  piece id (mesh list with the NVG down). Hidden, no window is needed.
+- **Live 17:15-17:23 (2026-12-10):** the action set read gave -1 every time: `[GRB.exe+59651C8]` is the 0x338-byte input
+  object; the Steam Input manager (vtable GRB.exe+456E7A0, 0xA00 bytes) is at its **+0x2E0** (made in GRB.exe+1D4A90,
+  +0x9F0 = 10 at birth); SetActionSet's wrapper GRB.exe+1E2880 takes the 0x338 object and writes `[+0x2E0]+0x9F0`. Fixed
+  to `[[GRB.exe+59651C8]+0x2E0]+0x9F0`. Until now every vehicle got alternating eye (the "-1 = attached, not 4/5" rule).
+- Vehicle keys seen: 167DF62B03F (2 pieces), 3D0293486A (9), 7B1DE3455B (11) -- the seat entity itself, no parent above.
+- NVG toggle = **d-pad right**. The NV shader was never caught although `shadercontainer_engine_win64_f.dll` exports
+  `sg_HDRLighting_NV_ps` (pointer to plain DXBC, 15944 bytes, RVA 0x846960) and the hook went in before the DLL loaded.
+  Next run logs every shader of that size / from that memory and the total made.
+
+### 2026-12-10 (night) — the two-view crash GRB.exe+2597C2 is the ProjectorAtlas
+- User: the 19:34 crash was riding the dirt bike in two-view, no NVG (NVG toggles were 2 min earlier). Same address and
+  stack as the helicopter (GRB.exe+6E84CB, +65D964) and as the old pause-menu 3D preview crash (stereo.cpp note).
+- The pass: job GRB.exe+6F5180 (FUN_7ff617bb5180: job slot +0x18 = index, +0x20/+0x24 into a 13-wide grid of 0x58 entries
+  at `[[R+0xB58]+0x41E8]`) -> GRB.exe+65D920 -> GRB.exe+6E8360 (per entry `ctx[5] + i*0x340 + 0x27C0/0x27D0`), which reads
+  `[[R+0x930]+0x18]` and compares it with `[GRB.exe+50AF498]` with no null check.
+- R+0x928 is a render-target slot named **"ProjectorAtlas"** (constructor GRB.exe+698BC0 = FUN_7ff617b58bc0, slot type 7;
+  neighbours: +0xA68 "FinalOutputRenderSet", ShadowMap, Refraction, BinkVideo). R+0x930 = the atlas texture, acquired by
+  GRB.exe+6E7DB0 (FUN_7ff617ba7db0) through GRB.exe+7076A0 as an R32_FLOAT square of `ctx[5]+0x45F8` px, and only when
+  the projector list (`ctx[5]+0x4610`) is non-empty; GRB.exe+6E7DB0 runs from GRB.exe+6C8DE0 only when **R+0x690 bit 4**
+  is set, called once per renderer per frame from GRB.exe+723320 (FUN_7ff617be3320, the renderer's frame function).
+  The constructor clears +0x690 bits 0-2... (bit 4 is written by whole-byte copies; its source not found statically).
+- Projected lights = headlights / searchlights: why vehicles trigger it (the helicopter at once, the bike when a
+  projector came into play).
+- Working theory: the second view's renderer (view +0xA40) runs the projector jobs without its own atlas. stereo.cpp
+  "PROJECTOR ATLAS WATCH" logs both renderers' +0x690 / +0x930 on every change ("projector atlas: ...") and keeps them in
+  the crash log's note, so the next crash names the renderer (R14) and its state.
+- Meanwhile every vehicle (and the drone set) gets alternating eye again (`aerVehicle = attached || set 8`); the dashboard
+  toggle "Alternating eye in vehicles" turns it off to reproduce.
+- Also: the view anchor's smoothing is off in a vehicle (user: driving let the head fall way behind the mesh).
+- NV detection: `shadercontainer_engine_win64_f.dll` was never loaded in the 19:31 run (4789 pixel shaders made, no export
+  found): the game's shaders don't come from that DLL at runtime, so matching its bytecode can't work.
+- **NVG toggle code search (deployed, untested):** nvg.cpp holds d-pad right back 0.5 s (dashboard Diagnostics "Trace the
+  NVG button", on); game.cpp NVG STATE SEARCH diffs the player entity / components / what they point to across the
+  press ("nvg state search:" lines, "FLIPS BACK" = toggled by consecutive presses), then guard-watches the best dword on
+  the next press ("nvg write watch:" = the writing instruction GRB.exe+X, the value written, GRB.exe values on its stack).
+  The 19:32 log's existing toggle watch only showed the gun item's `+0x088 -> +0x0B0` going C -> D for ~1 s per press
+  (the hand gesture, not the state).
+- **Live 20:06-20:08:** crash again at GRB.exe+2597C2, on foot walking up to a car (user: "it's because of spotlights",
+  same as the time before). Crash note: the views' scene renderers (view+0xA40) are NOT R (+0x690 = 00, +0x930 not a
+  pointer); R14 = 0x1B637E7D420 matched neither. R = the render path: vtable GRB.exe+45EE930 (base class GRB.exe+45EA430,
+  ctor GRB.exe+69BF00 -> +698BC0), 0x2160 bytes, made by the factory GRB.exe+714B10 (stored at factory+0x10); entry
+  GRB.exe+714530 (R[0x16B..0x169] = args, ctx = R[0x426][R[0x16C]]) -> GRB.exe+726A10 -> GRB.exe+723320. [R+0xB58] =
+  frame data (+0x4610 projector list, +0x41E8 the job grid). stereo.cpp now finds R per view by its vtable.
+- **NVG state found (20:06, 8 presses cycling both modes):** player component vtable **GRB.exe+4967E20** (component
+  [70] here), dwords **+0x110 and +0x130**: 0x00040008 / 0x00050008 / 0x00060008 -- upper word **4 off, 5 NV, 6 thermal**
+  (a 3-state cycle, so "FLIPS BACK" never matched it). Same values in component [68] +0xB0 -> +0x130/+0x150 and
+  component [70] +0x1E0 -> +0x28 (0x0004/5/6 8008). The component's type descriptor (slot 5 -> GRB.exe+5738AA8) has
+  hashes, no name. Next run guard-watches +0x110..+0x133 on every press ("nvg write watch:" with the writer's stack).
+- **Live 20:28-20:30:** the vtable scan found no render path under either view or scene renderer. The helicopter crash
+  came 12 ms after the second view was added back (AER in vehicles switched off while seated): the first two-view frame.
+  Fault site detail: GRB.exe+6E84A2 `MOV RCX,[R14+0x930]`, +8, GRB.exe+A5470 (+0x10) -> GRB.exe+2597C0 `MOV EAX,[RDX];
+  CMP [RCX],EAX; SETZ AL` (RCX = 0x18). The result only feeds GRB.exe+6E0C70 (render state +0x19BB0 and a depth scale);
+  GRB.exe+6D53B0 (the pass after) doesn't touch the atlas. **Fix:** stereo.cpp ProjectorFaultHandler (VEH, first in line):
+  AV at GRB.exe+2597C2, RCX < 0x10000, return address GRB.exe+6E84CB -> RCX = a placeholder 0xFFFFFFFF (compare false),
+  continue; records R14 and logs its +0x690 / +0x930 / +0xB58 / entry args (R[0x16B], R[0x169], R[0x16A]) for 3 s.
+  Dashboard: Technical > Alternating eye (AER) > "Spotlight crash fix (two-view)", on.
+- NVG: in this run the "vision component" +0x110 read 0x00050008 at all 7 presses; the writers GRB.exe+23C386E / +23C3882 /
+  +23C3885 (+0x114 / +0x11C / +0x118) are routine job-thread updates. Not the NVG state (or the NVGs didn't toggle).
+- NVG cycle (user): on -> heat -> IR -> off, repeat (4 states). The 20:28 run's player-object candidates hold no 4-value
+  chain (only the hand gesture's animation pointers and timers). The search now also diffs GRB.exe's writable globals
+  (.arch RVA 0x5083000-0x5D09000, .sbss 0x6151000-0x6192000) and logs "CHAIN over N presses" for a dword whose before
+  value equals the previous press's after value, 3+ presses in a row, <= 4 values; the best chain (a global first) is
+  guard-watched on the next press. The anti-tamper block naming hdrLightingSettings.SetNightVision has no code refs.
+- **Live 20:45:36: the spotlight fix held** -- 7 catches in two-view, no crash. The caught render path 0x1CCCB68D9E0 had
+  flags (+0x690) 07 (bit 4 set) and +0x930 = 0 at frame-callback time for 3 s after; its entry args R[0x16B] = its own
+  frame data (+0xB58), R[0x16A] = output + 0x7F8 -> one render path per output, shared by both views. Working account:
+  the atlas is a transient target acquired by GRB.exe+6E7DB0 in the path's frame function (once per path per frame) and
+  released after; the second view's projector jobs run without it.
+- Popup after a respawn ("AI teammates", user: couldn't close it, preexisting): input action set went to 10 (start/menus)
+  at 20:48:04 with no menu page detected (stereo stayed on, the camera held); an A press at 20:48:40 didn't close it.
+
+### 2026-12-11 — NVG search round 3, RB shoulder swap
+- 08:51-08:53 log: 11 presses (some in Erewhon, a safe area where NVG does nothing); globals diff gave only counter /
+  pointer "chains" (GRB.exe+596B62C, +50A73A0 ...): noise. User: the first NVG mode (NV) shows in the left eye only, IR
+  in both. Search now also snapshots both eye views (0x3000) and their scene renderers (view+0xA40, 0x8000) and logs
+  "MAIN ONLY" (the main's dword changed by the press, equal to the second's before and not after); after-press
+  snapshots moved to +2.5 / +3.0 s (stage 2 now 3.5 s) to clear the goggles' hand animation.
+- RB = the game's third-person shoulder swap (user). (A pad-level RB drop was REMOVED the same day -- user: "we need to find
+  the shoulder swap method it calls, and while in first person block that call"; was: hooks.cpp dropping RB on foot in first person outside menus and
+  vehicles (settings::kBlockShoulderSwap, Controls "Block RB shoulder swap (first person)", on).
+- Auto cover: the user found a spot that triggers it but no recording was taken (Diagnostics "Record animation inputs").
+- Correction (user): the NV mode missing from the second eye is the FIRST in the cycle, **heat (thermal)**; IR shows in
+  both. The shoulder swap's input action is the Steam Input action "swapShoulderView" (string GRB.exe+456F8D0, next to
+  "cycleVisionMode"; handles stored by GRB.exe+1D4F60's list). The press trace now takes any button (Diagnostics "Trace
+  a button": Off / D-pad right (NVG) / RB (shoulder swap), default RB); log lines "button trace:" / "button search:" /
+  "button write watch:". A 2-value flip shows as a CHAIN over 3+ presses and is guard-watched for its writer + stack.
+- **Live 09:07-09:13 (cover + RB):** entering auto cover (crouched against a rock) pushes graph int variables
+  **0x36DB491C = 2**, **0x6C7B0D3C = 2** and (sometimes, with an angle -22 / -37 in xmm2) **0x89268B31 = 2** (all from
+  the int stub GRB.exe+AF649B). 0x6C7B0D3C comes from the character animation driver's +0x654, set by
+  GRB.exe+2A1E0C0 (`if [+0x6D4] != 1: [+0x654] = v`), 22 callers (list in analysis\cover_set.txt). User: facing left of
+  the rock, cover also swaps the shoulder; facing right, plain cover. No player-side cover strings (all navmesh).
+  Next run: the Diagnostics Record button also guard-watches driver+0x654 for 10 s; hits are now distinct per
+  (instruction, return address) so each setter caller is logged with its value and stack ("button write watch:").
+- RB trace presses 1-3 (4-7 ran in cover, where the search frame doesn't run): no chain; global **GRB.exe+5A306E8**
+  went 1 -> 2 (press 2) and 2 -> 1 (press 3) -- shoulder side candidate, watched on RB presses when no chain shows.
+- **Live 09:26-09:33 (RB + slide):** user: the shoulder swap gives left-hand primary grip for free -- keep RB's swap,
+  stop the camera moving; stop the AUTOMATIC swaps (cover). Each RB press: the aim-behavior chooser (AimDescHook,
+  slot +0xC8) answered the other hip behavior (16143085AA0 <-> 16142FCCE00) and the animation root went x -12 -> +12 cm
+  (the body ~25 cm sideways under the head-anchored view). Clean flips over presses 8-10: the object behind player
+  component [66] +0x58, **+0x80 = 0 / 0x10000** (byte +0x82; the side flag?), and player component [49] (vtable
+  GRB.exe+46C7978) +0x270/+0x274 and +0x280/+0x284 (world x/y, ~25 cm apart: the shoulder camera's position).
+  GRB.exe+5A306E8 is rewritten every frame by GRB.exe+6BA600 / +6BA943 (not the side).
+- Built: settings::kHoldShoulderCamera (Aiming "Shoulder swap keeps the camera", test, on): AimDescHook answers the
+  first hip behavior seen (the right shoulder's) when the game asks for another hip one. SideFlagFrame logs the side
+  flag ("shoulder side:") and its changes; RB traces and the Record button guard-watch it for its writers (manual vs the
+  cover's automatic swap). The 09:29 Record was the slide (user: the right hand escaped the most there).
+- **Live 09:42-09:47:** user: the "camera move" was the body going left-dominant -- expected, keep it. The shoulder
+  camera hold was wrong (the chooser answers many hip behaviors: cover, crouch, ...), REMOVED (kHoldShoulderCamera off,
+  off the dashboard). RB press 2's side-flag write: GRB.exe+36EAAEE (a fragment) from **GRB.exe+35405D0**, the per-frame
+  sync: reads the controller state's **+0x18DC** (1 = left) and sets / clears the side component's flag 2 (vtable +0x6B0 /
+  +0x790; that component is found by IsA 0xDF715532; +0x978 = flag test). State = [[player handler +0x8] (IsA
+  0xB8682FDB) +0xC0]. Writers of +0x18DC: **A GRB.exe+35F3480** (= stored +0x18E0; callers GRB.exe+34E9AE0, +34FB640,
+  +351AE70, +351B810, +3541140), **B GRB.exe+35FBD00** (= value; callers GRB.exe+34E1A40, +34E7310, +34E9AE0, +350E490), **C
+  GRB.exe+3603EE0** (toggle; callers GRB.exe+34E9AE0, +353B560); each then notifies GRB.exe+2A3BC60(state, 1 / 2,
+  state+0x1904, 1). One copy at GRB.exe+C2A5F0 (state copy). NVG presses this run weren't traced (trace button was RB).
+- Built: SideFlagFrame tracks +0x18DC ("shoulder side: a -> b ... after an RB press / AUTOMATIC"), and with
+  Diagnostics "Watch shoulder side writes" (on) guard-watches it continuously with its own handler (sidewatch), logging
+  each new (instruction, return address) writer with the value and stack. Plan: block cover's setter call by an
+  exception at its write instruction that resumes at the setter's own epilogue (the headlight skip's technique).
+  Trace button default back to D-pad right (NVG).
+- (Correction: the setter / sync addresses above were first written without their leading 3 -- GRB.exe+35F3480,
+  +35FBD00, +3603EE0, sync +35405D0 are right.)
+- **Live 10:01-10:05 (RB x6, cover L/R/L/R, NVG x3 cycles):** RB swaps = setter **C** (write GRB.exe+3603F07) called
+  from **GRB.exe+353B560** (return +353BC35). Cover swaps (all 4) = setter **B** (write GRB.exe+35FBD11) called from
+  **GRB.exe+34E9AE0** (return +34E9CED) -- the cover's side logic, which calls A, B and C. Also once at load:
+  GRB.exe+35F79F9 (wrote 0, returns to GRB.exe+3551378).
+- **Built: block automatic shoulder swaps** (settings::kBlockAutoShoulder, Aiming "Block automatic shoulder swaps", on,
+  first person): sidewatch's guard on +0x18DC catches B's write at GRB.exe+35FBD11 and resumes at B's own epilogue
+  GRB.exe+35FBD4C (ADD RSP,0x20 / POP RDI / RET -- B's "already that side" path, same stack): no write, no notify. RB's
+  toggle C is untouched. Logged "shoulder side: automatic swap blocked (N so far)".
+- **NVG heat (thermal) = main view +0x98 = 1 and +0x9C = 0x100** (MAIN ONLY at presses 7 / 10 / 13, the cycle's first
+  mode); the second view's stay 0 -> heat in the left eye only. Built: settings::kThermalBothEyes (Bug fixes "Thermal
+  vision in both eyes", on): stereo.cpp copies both dwords main -> second view every frame. Button trace default Off.
+- **Live 10:10-10:12:** the cover block held on entry (B is asked EVERY FRAME in cover: ~35 blocks a second), but
+  leaving cover swapped: the cover logic GRB.exe+34E9AE0 undoes its side on exit with the toggle C (call
+  GRB.exe+34E9E8B, returns +34E9E90) or the restore A (call +34E9E92, returns +34E9E97). Built: both blocked from that
+  caller only (return address at [RSP+0x28] at the write): C's write GRB.exe+3603F07 -> RDI = [RSP+0x20], RSP += 0x30,
+  RIP = the return (C's own exit is a tail JMP); A's write GRB.exe+35F34A6 -> its epilogue GRB.exe+35F34D2. RB's C
+  (from GRB.exe+353B560, return +353BC35) is untouched. Block log once a second. Heat in both eyes: confirmed (user).
+- NVG glass: still needs mesh lists; "Write mesh list" now keeps the previous file as bpvr_meshes_prev.txt.
+
+### COVER — everything found so far (2026-12-11; user: "in the future we may wish to block the mechanic itself")
+Live evidence: 09:11-09:12 recordings (crouch-walking into a rock), 10:01-10:05 and 10:10-10:12 side-watch logs.
+Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
+- **Cover states (callers of the cover side logic):**
+  - **GRB.exe+34CEAC0** -- runs every frame while in cover; calls the side logic at +34CECEE (return +34CECF3 seen on
+    every in-cover side write).
+  - **GRB.exe+34BAED0** -- runs on leaving cover; calls the side logic at +34BAFD4 (return +34BAFD9 seen on the
+    leave-cover toggle). Upper frames of that stack: GRB.exe+20F7443 <- +20F2125 <- +2105198.
+  - Both are the natural places to block cover itself (they're reached through vtables / a state machine; the side
+    logic also has a data reference at the unwind/vtable area 0x7ff63734ff24).
+- **Cover side logic GRB.exe+34E9AE0** (state, owner): state+8 = controller (IsA 0xB8682FDB), controller+0xC0 = the
+  controller state (+0x18DC side, +0x18E0 stored side), controller+0x90 -> +0x68 flag gate; early-outs on
+  GRB.exe+29EDAE0(state, 1). Calls: setter B (side = value) at +34E9CE8 every frame in cover; on exit the toggle C at
+  +34E9E8B or the restore A at +34E9E92. (BLOCKED in first person: see "Block automatic shoulder swaps".)
+- **Side setters (controller state +0x18DC):** A GRB.exe+35F3480 (= +0x18E0; callers +34E9AE0, +34FB640, +351AE70,
+  +351B810, +3541140), B GRB.exe+35FBD00 (= value; callers +34E1A40 [<- +34B5A50, +34B9EF0], +34E7310 [<- +34E8E80],
+  +34E9AE0, +350E490 [virtual only]), C GRB.exe+3603EE0 (toggle; callers +34E9AE0 = cover, +353B560 = RB's swap).
+  Each notifies GRB.exe+2A3BC60(state, 1 / 2, state+0x1904, 1). Per-frame sync to the side component's flag 2:
+  GRB.exe+35405D0 (component IsA 0xDF715532, vtable +0x6B0 set / +0x790 clear / +0x978 test).
+- **Animation graph on cover entry** (int stub GRB.exe+AF649B): **0x36DB491C = 2**, **0x6C7B0D3C = 2**, and with an
+  angle (xmm2 -22 / -37) **0x89268B31 = 2**. 0x6C7B0D3C is the character animation driver's +0x654, set by
+  GRB.exe+2A1E0C0 (`if [+0x6D4] != 1: [+0x654] = v`; 22 callers, analysis\cover_set.txt; the ones passing a literal 2:
+  GRB.exe+232D6B0 at +232D900, GRB.exe+3536870 at +3536E30) and pushed / reset to 6 by GRB.exe+2A3B120 (write +2A3B344).
+  The cover caller of GRB.exe+2A1E0C0 was not caught (the 09:29 watch hit its 8-writer limit on the push's resets).
+- **Cover data (world side, not the player):** navmesh cover generation -- "Build Cover Data", "Validate Cover Data",
+  "Post Process Cover Vaults", CoverConfig / Cover Height Config (coverHeight, covers* tuning, contourConfig.*),
+  Peeking Config GRB.exe+EDE890, coverValidPeekingMaterial, CoverId. No player-side "cover" names in the exe.
+- Ideas for blocking cover itself: vtable-copy the cover state objects (once their vtables are read live) and refuse
+  their enter, or drop graph inputs 0x6C7B0D3C / 0x36DB491C / 0x89268B31 = 2 at the int stub (animation only -- the
+  gameplay state would remain), or the exception technique on GRB.exe+34CEAC0's side-effects.
+- **CRITICAL fixed (2026-12-11): gear changes lost first person.** Taking the NVG off / putting it on in the back menu
+  gave the same animation owner a new skeleton (596 -> 593 -> 596 bones, a new pose buffer [owner+0x1F8]); the exact
+  path's body test then failed every 2 s ("through the parents -0.59..1.27 m -> none is a body standing on the
+  player's position": the lowest bone must be within 0.3 m of the ground) until a full-body animation (entering /
+  leaving cover) moved that bone (-0.19..1.39 m). Fixed: an owner that already passed is trusted -- lowest bone down to
+  1 m under the ground ("the same character with a new skeleton (gear change?)" logged). The slow skeleton search
+  (fallback) never finds it in that state either.
+- **NVG mesh pieces** (mesh lists 10:21 NVG off / 10:22 on, diff by resource id [[comp+0x38]+0x10]): three pieces on the
+  player entity only with the NVG on: **1C16F92FE54** (component [33]), **1C621E370F3** ([20]), **1C621E403C3** ([32]).
+  Test: Body > Skeleton tools "NVG piece hide (find the glass)" hides one or all (flags +0x58 bit 4, MeshHideFrame).
+- **Exact path simplified (2026-12-11; user: "If we know the player why are we polling nearby skeletons?" / "If we are
+  searching for a named head bone we shouldn't be picking a bone based on height").** ExactHeadPoint no longer runs the
+  "body standing on the player's position" test (three readings scored, lowest bone within 0.3 m of the ground) nor the
+  height-picked head cluster (ChooseHead): on each new owner / skeleton it reads the parents, finds the bone named
+  **Head** in this skeleton's records ([[local+0x240]+0x70], 8 words per bone, words 6-7 = CRC32 of the name) and uses
+  it, read through the parents (mode 2). Rejected (retry every 2 s) only without a parent table, a Head record or with
+  non-finite bones. The gear-change "trusted owner" tweak of the same day is gone with the test. The **old skeleton
+  search** (pose-shaped memory near the player, the fallback) is no longer reached: PlayerHeadPoint is the exact path
+  only. The "Head bone" index setting (kHeadBone = 160) is removed -- 160 was Head in the 588 / 593 / 596-bone
+  skeletons, so the eyes stay where they were.
+- **NVG models (2026-12-11, user):** model 1's "piece 1" (1C16F92FE54) hid its glass; on the other models the fixed ids
+  did little (model 2: the attachment arm only). Mesh lists 10:59 / 11:00 (models 2 / 3, NVG on): model 2 adds
+  1BE2EF9223D + 1C621E370F3, model 3 adds 182EEE1326D + 1C0B8C2DAA2 (26 player pieces each; model 1 added 3 -> 28).
+  The piece "resource" (comp +0x38) is an ARRAY: +0x8 = 0x80000003 | count (4 / 0x11 / 0xA), then {id, 0, n} entries --
+  shared across models (model 3's 1C0B8C2DAA2 lists 1C16F92FE54, 1B02DAED4C0, 1C78CF96909; model 2's 1BE2EF9223D lists
+  1C621E370F4, 1C0B8C2DAA2, 1C16F92FE54): the first id is not a model identity. The mesh list now also prints each
+  piece's render node LOD (+0x40 -> +0x74, +0x84), mesh LOD distance table ([node+0x28]+0x180) and flags, and keeps two
+  older lists (bpvr_meshes_prev.txt, _prev2.txt). Idea for generic NVG detection: the pieces that appear together with
+  the head's extra bones (588 -> 596 when the NVG goes on).
+- **11:11 mesh lists (models 1 / 2 / 3, NVG down):** every player piece -- NVG ones included -- at LOD 0 with the
+  standard table (7 15 25 50 320 320 640; a few 5 / 6 / 15 starts): no LOD signal for the NVG glass. Model 1 pieces
+  [14] 1C621E370F3, [15] 1C621E403C3, [31] 1C16F92FE54; model 2 [26] 1BE2EF9223D, [30] 1C621E370F3; model 3 [9]
+  1C0B8C2DAA2, [33] 182EEE1326D. Built: MeshHideFrame remembers the mesh ids ADDED to the player when the piece set
+  changes (gear on) -- "mesh hide: N piece(s) added" + the dashboard note -- and "NVG piece hide" now hides added piece
+  1 / 2 / 3 / all: generic over models. Goal later (user): NVG vision limited to the glass areas (render targets, like
+  the optics); first just hide the glass.
+- **NVG glass (user, 2026-12-11):** the goggles add 2-3 pieces: the main body, the attachment arm (and on model 1 a
+  wire) -- the glass is part of the main body's mesh, no piece or LOD of its own; it is "the same as the optic glass"
+  (opaque). Built: **GLASS HUNT** (hudeye.cpp, Technical > Glass hunt): a halving search over the pixel shaders of the
+  indexed draws (one frame's set, sorted; the full-screen Draw passes are never skipped), then over that shader's draws
+  (kind, count, start, base / instances): the first half of what's left is skipped, the user answers "Glass is GONE" /
+  "Glass still THERE". Result: "glass hunt: FOUND -- pixel shader P, draw I count N start S ..." (kept skipped until
+  Stop). Skipping is per draw call, so a shader can be dropped for one mesh's part only.
+- Glass hunt, first runs (11:28-11:31): only ~50 pixel shaders on the hooked DrawIndexed / DrawIndexedInstanced, and
+  skipping half of them never removed the terrain or the arms -> the world is drawn elsewhere, most likely GPU-driven
+  indirect draws. Added: optional hooks on ID3D11DeviceContext slots **39 DrawIndexedInstancedIndirect** and **40
+  DrawInstancedIndirect** (immediate + deferred, outside the HUD's "every hook in place"), collected / skipped by the
+  hunt (signature = args buffer + offset), and per-kind draw counts in the hunt's "N pixel shaders" line.
+- **Glass hunt with the indirect hooks (11:39-11:43):** a frame = ~1,900 DrawIndexed, ~3,200 DrawIndexedInstanced,
+  ~3,100 indexed indirect, 16 indirect; ~113-120 geometry pixel shaders. User: the NVG is a solid mesh (no hole like the
+  optics) -- wants the REAL goggles with real holes at the lenses, not an overlay. Plan: a stencil cut -- lens circles
+  (from the NVG's lens bones, per eye) written to the stencil, and a depth-stencil state rejecting them bound around
+  the goggles' own draws; later the NV pass limited to the circles. Step 1 built: **NVG DRAW FINDER** (hudeye.cpp,
+  Technical > Glass hunt "Find the NVG's draws"): 3 cycles of one frame recorded with the goggles shown and one with the
+  added pieces hidden (settings::gNvgForceHide -> MeshHideFrame); the goggles' draws = in every shown frame, in no hidden
+  one; logged "nvg draws:" with kind, count / start / base (indirect: args buffer + offset), VS, PS, target and how
+  many a frame; plus how many signatures were unstable across frames.
+- **NVG draw finder, 12:07 (two runs):** 10 / 13 draws vanished with the goggles, all **indexed indirect** from ONE args
+  buffer (0x1B93F9E1960), target 3840x4320 fmt 29 (an eye's G-buffer colour), shaders VS ..B238 / PS ..B578, VS ..81F8 /
+  PS ..A2B8, VS ..A378 / PS ..A2B8 (general geometry shaders). The args OFFSETS differed between the runs (600-640,
+  3540-3580, 6980-7820 vs 620-1140) and ~1,000 signatures per run were unstable: the indirect draw list is rebuilt per
+  frame, the slot is no identity. The slot's CONTENT (index count, start index, base vertex) would be. Built (not yet
+  deployed, game running): the args buffer's description logged once ("indirect args buffer ...": CPU-written ->
+  shadow it at Unmap; UAV -> compute culling, needs another identifier).
+- **Indirect args buffers (12:20, NVG down):** all GPU-written. Two shared ones -- 500,000 bytes and 60,000 bytes,
+  usage default, no CPU access, bind 0x88 (shader resource + UAV), misc 0x10 (DRAWINDIRECT_ARGS) -- plus ~30 single-draw
+  20-byte ones (misc 0x30 = also raw views). So the engine culls on the GPU (compute) and writes the draw arguments
+  there every frame: the slot changes per frame and its content can't be read without a GPU stall (a delayed staging
+  copy would describe an older frame's slots). The NVG draws can't be told apart at the draw call by CPU-side data.
+  Next lead: the CPU-side instance / draw-record list the culling pass reads (CPU-written: Map / Unmap or
+  UpdateSubresource), where each record is still tied to its object -- reachable generically from the "added pieces"
+  (all NVG models) through their render nodes.
+- **CULLING TRACE built (culltrace.cpp, Technical > Glass hunt "Trace the culling inputs"):** hooks Dispatch (41),
+  DispatchIndirect (42), CopySubresourceRegion (46), CopyResource (47), CSSetShaderResources (67), CSSetUnorderedAccessViews
+  (68), CSSetShader (69), CSSetConstantBuffers (71), immediate + deferred; Map / Unmap / UpdateSubresource reach it through
+  suntiles.cpp's detours (suntiles::AfterMap, UnmapDetour, UpdateDetour). Frames S1, S2 (goggles shown), H1-H4 (hidden:
+  gNvgForceHide), R1-R4: every WRITE_DISCARD map / UpdateSubresource hashed in 64-byte blocks per (resource, nth upload);
+  H blocks differing from S2 (where S1 == S2) logged with old / new dwords, "reverted" when back to S2 in R. S1 also
+  lists the dispatches writing an args buffer (CS, UAVs, SRVs, CBs = the culling inputs) and the buffer copies. Output
+  bpvr_culltrace.txt. Needs the NVG's added pieces known (gNvgAddedCount, set when the NVG goes on in the session).
+- **Culling trace v1 (12:34):** the culling CSs writing the main args buffer (500,000 B, misc 0x10) read SRV [0] a
+  **CPU-written list of 24-byte records** (dynamic, 144,000 B = 6,000 records; others 72,000 B), [1] a 4-byte list
+  (100,000 B, dynamic), [3] a 2 MB stride-36 table (default; likely mesh parts), [19] a 98.5 MB raw buffer (SRV + UAV,
+  default) updated ~150x a frame by UpdateSubresource boxes -- the scene data (H frames: ~9 of its uploads missing,
+  changes with rows of 1.0 / 16.0 and world-position-like floats). The record lists are mapped NO_OVERWRITE: v1 didn't
+  read them; the nth-upload keying was noisy (upload counts per frame vary a lot). **v2 built:** dynamic SRV buffers
+  <= 1 MB snapshotted at every Unmap; records (by value) that vanish in H2-H4 and return in R listed with their S2
+  index; the same frame's DrawIndexedInstancedIndirect slots (hudeye -> culltrace::OnIndirectDraw) printed as ranges --
+  to test "args slot = record index x 20"; UpdateSubresource uploads keyed by (buffer, offset).
+- **Culling trace v2 (12:43):** the main args buffer's S2 draws were offsets **0-6440 contiguous** (323 slots): the
+  culling COMPACTS the visible draws on the GPU, so a slot is not a record's index and the CPU can't predict it. The
+  24-byte record lists (144,000 B) were still not snapshotted: they're mapped on one thread and unmapped on another
+  (v2 tracked maps per thread). No scene-buffer offsets vanished cleanly. **v3 built:** open maps tracked by resource
+  (any thread); at the end of S2 the most-drawn args buffer and the culling's 36-byte-stride table (2 MB SRV, likely the
+  mesh parts) are copied to staging buffers (game device from the buffer's GetDevice: the hooks sit on a dummy device)
+  and read at the end: every S2 slot's 5 dwords, and the vanishing records matched against the slots' startIndex /
+  baseVertex / startInstance and read as part-table indices. Goal: a GPU-side route for the stencil cut -- a compute
+  pass after the culling that moves the NVG's slots into our own args buffer (zeroing them in the game's), and a second
+  indirect draw per game draw from ours with the stencil-reject state -- so the CPU never needs to know which slot.
+- **Culling trace v3 (12:55):** record lists now snapshotted (all 24-byte lists, 3000 / 6000 / 12500 records) but no
+  record "vanished" (stale entries stay in the buffers; records may change per frame). **Args readback (S2, main args
+  buffer, 381 draws):** slots are NOT visibility-compacted -- a culled candidate keeps its slot with indexCount 0; each
+  slot = {indexCount, instanceCount 1, startIndex (into the shared index buffer, e.g. 5655858), baseVertex 0,
+  startInstance (small per-list ids, often in runs of three identical parts: 27,28,29)}. A mesh part's
+  (indexCount, startIndex) is a stable identity. **v4 built:** the same args buffer also read at the end of H3 and R3;
+  parts drawn in S2 and R3 but not H3 = the goggles' parts, and where their startIndex appears in the record lists.
+  If that holds, the GPU-side route can recognise NVG slots by startIndex (a small list the CPU learns per NVG model).
+- **Culling trace v4 (13:04): the goggles' mesh parts found.** Main args buffer, 728 draws in S2; 18 parts drawn in S2
+  and R3 and missing in H3 (only 1 part was new in H3: low noise), by (indexCount, startIndex): 60/2693649,
+  66/2693583, 189/2735607, 360/2735796, 360/2744478, 402/2744076, 420/2720712, 462/2721132, 498/2736156,
+  588/2692143, 804/2693835, 852/2692731, 978/2694639, 1842/2742234 (one model: index range ~2.69M-2.74M), plus
+  720/15387096 and 288/15387816 (same counts as 12:55's 720/15320208 and 288/15320928 -> the startIndex of a part
+  CHANGES between sessions: geometry is streamed into the shared index buffer), and 26298/12561048, 28263/15358833.
+  The startIndex values don't appear in the 24-byte record lists (they hold a part index, likely into the 36-byte table).
+  So: the NVG's parts are identifiable per frame on the GPU by (indexCount, startIndex), but the values must be learnt
+  per session / per NVG model -- by a brief hide + args readback, or from the mesh's CPU data (node+0x28) if it holds
+  the index offset.
+- **NVG PART SEARCH built (game.cpp NvgPartSearch, from MeshHideFrame):** after a culling trace finds the goggles' parts
+  (culltrace -> settings::gNvgParts / gNvgPartCount / gNvgPartSearch), the added pieces' component, resource (+0x38),
+  render node (+0x40) and mesh (node+0x28), plus everything they point to two levels deep (0x400 bytes each, <= 4000
+  objects), are scanned for each part's start index (x1 / x2 / x4); hits logged "nvg part search:" with the pointer path
+  and whether the part's index count sits next to it. User note: a freshly equipped NVG starts raised on the helmet;
+  one model didn't come down the first time (had to remove / re-add it in the menu).
+- **Part search, first run (13:57, NVG model 3 = pieces 1C0B8C2DAA2 + 182EEE1326D):** 13 parts found by the trace
+  (54/1970031, 54/1991685, 303/1989540, 318 x5 (1956519, 1985520, 1986207, 1989843, 1997403), 642/1974408,
+  738/1978455, 21900/12672246, and again 720 / 288 (15318246 / 15318966) -- the 720 / 288 pair shows up for every NVG
+  model). 3,185 CPU objects scanned from the goggles' pieces, **0 hits** for any start index (x1 / x2 / x4). **v5:** the
+  trace now finds each part's entries in the GPU part table (36-byte entries, read back) -- logged under the part in
+  bpvr_culltrace.txt -- and the CPU search also looks for those entry numbers (and x36).
+- **v5 run (14:02, model 3 again):** 21 parts; **no part-table entry holds any start index** (the 36-byte table isn't
+  index ranges), and 0 CPU hits again. **v6 built (game.cpp NvgPartMemScan):** after the walk, a one-off scan of all
+  private RW memory (own thread) for a part's start index with its index count within 16 bytes (also x2 / x4); each
+  hit logged "nvg part scan:" with its containing object (nearest vtable pointer below, <= 0x1000) and 64 bytes around,
+  then which walked object (piece path) points at a hit's object.
+- **v6 run (14:08, NVG model 3, goggles down and in view per user):** the trace found only the 3 "always" parts
+  (720/15679236, 288/15679956, 33/7533210) -- the main parts missing, likely drawn from the second args buffer (the
+  trace only read the most drawn one). The memory scan (11.5 GB, 5.4 s) found CPU part lists for those 3: a block
+  {count, start} x3 (33/7533210, 288/15679956, 720/15679236) after a header 65707974 00000000 and followed by
+  hashes (no vtable), an object vtable GRB.exe+463F700 +0x580 with 32-byte entries {ptr, 0, start, count}, and many
+  copies of CPU-side DrawIndexedInstanced args arrays {count, 1, start, 0, startInstance}. 0 links from the goggles'
+  walked objects. **v7 built:** the second most drawn args buffer is read back too (S2 / H3 / R3, parts merged), and
+  the memory scan follows back-references two levels from each part list, marking any that lands in a walked
+  (goggles') object.
+- **v7 run (14:14, model 3):** with both args buffers read, the H3 readback held only 264 parts vs S2 494 / R3 445, so
+  220 "vanishing" parts are mostly noise (one hidden frame isn't enough -- frames differ a lot). Part search: 0 hits
+  in 2,416 goggles' objects (4th run). Memory scan: 211 part-list hits; every back-reference (L1 60, L2 80) came from
+  memory with no vtable -- thread stacks (0xF9BD4F....) and copies -- **0 links to the goggles' objects.** Conclusion:
+  the mesh-data route doesn't reach the parts' index ranges from the goggles' pieces (they're held by a geometry /
+  streaming manager we can't tie back). Recommended: learn per NVG model by a brief hide -- several shown and several
+  hidden frames, both args buffers; parts = drawn in every shown frame and in no hidden frame.
+- **NVG PART LEARNING built (culltrace.cpp LearnFrame / LearnAnalyse; Technical > Glass hunt "Learn the NVG's parts on
+  the d-pad" + "Learn the NVG's parts now"):** 1.5 s after a d-pad right press (nvg.cpp OnDpad -> RequestLearn), if the
+  current NVG model (settings::gNvgModelKey = hash of the added pieces' ids, game.cpp) has no parts learnt this
+  session: frames 0-2 shown, 3-6 hidden (gNvgForceHide), 7-9 shown; the two most-drawn args buffers copied each frame,
+  read 3 frames later; parts = in every frame 0-2, in 8 or 9, in none of 4-6. Kept per model for the session, published
+  to settings::gNvgParts / gNvgPartCount; logged "nvg learn:". Failure (0 or > 48 parts) -> note asks to retry.
+- **TODO -- REFACTOR (user, 2026-12-11): revisit the NVG part learning once the goggles can be identified more
+  positively.** The brief hide is a stopgap: it needs the goggles in view, blinks them once per model per session, and
+  depends on frame-to-frame draw stability. Leads: the goggles' CPU mesh data (no route found yet: 4 part searches, 2
+  memory scans), the CPU part lists {count, start} found by the scan (who owns them), the 24-byte culling records.
+- **NVG LENS CUT built (nvgcut.cpp, shaders/nvg_cut.hlsl, Technical > Night vision):** active when "Lens holes in the
+  goggles" is on, the current NVG model's parts are learnt, and no learning / trace run is reading the args
+  (settings::gNvgLearning). (1) **Slot pass** (SlotsCS, typed R32_UINT UAVs on the game's args buffer and our copy):
+  run on a context's first cut draw each frame and after any Dispatch on it (culltrace's Dispatch hooks ->
+  nvgcut::OnDispatch); goggles' slots copied to ours and their instance count zeroed in the game's; idempotent.
+  (2) **Lens circle**: once a frame per stencil depth target (D24S8 / D32S8X24), a full-viewport triangle with a
+  circle-clip PS writes stencil bit kNvgStencilBit (default 7), colour writes off, the game's state saved / restored.
+  Eye: alternating eye = the frame's eye; two views = order of first cut draw per frame (first = left unless
+  kNvgLensSwapEyes). Per eye: toggle, radius (% view height), offsets (% view). (3) **Our draw**: after each game
+  DrawIndexedInstancedIndirect from a cut buffer (hudeye.cpp), the same offset from our args with the game's
+  depth-stencil state + our test (stencil off -> EQUAL on our bit; ALWAYS -> EQUAL on our bit, write mask minus it;
+  EQUAL -> our bit added; anything else -> not combinable, no cut); a lens that's off -> the game's state unchanged.
+  Logs: "nvg lens cut:" (states made, each game DSS seen and how it's combined, 5 s stats). Known risks: the game may
+  use stencil bit 7 (lighting artefacts in the circle -> change the bit), two-view eye order, learnt-part noise, and
+  anyone else wearing the same NVG model gets the cut too.
+- **Lens cut, first test (14:33-14:37):** the circle showed in the LEFT eye only, as a faint tint (not a hole), only
+  on some surfaces (gone looking up). Log: learning kept only 2 parts (288/15468402, 720/15467682 -- the pair seen
+  with every model, not the visible goggles; per-frame part counts 311/211/259 shown, 213/442/264 hidden: too noisy);
+  game depth-stencil states in the cut draws: stencil read/write 04, FF, 08, all ALWAYS + REPLACE (pass op 3) ->
+  the FF writers wiped our bit 7 wherever world geometry landed before the goggles; the tint = the game's lighting
+  reading our bit. **Fixes built:** learning v2 (19 frames: 0-4 shown, 7-12 hidden, 15-18 shown; a frame's parts =
+  every slot up to the highest drawn; voted: >= 4/5 shown, >= 3/4 after, <= 1/6 hidden); the game's own cut draws run
+  with a copy of their state minus our bit (read and write); ClearDepthStencilView hooked (culltrace, slot 53): the
+  circle is written again after each eye-target clear, and the n-th clear of a frame = eye n (shared depth target per
+  view -> the right eye's circle); any other draw whose stencil test reads our bit on a target holding a circle
+  clears the circle first (hudeye's draw hooks -> nvgcut::BeforeOtherDraw), re-written at the next cut draw.
+- **Lens cut test 2 (15:49):** the hole showed only against the sky, about every other frame, and the settings didn't move
+  it. Learning v2 still found 4 parts (24, 288, 720, 28263) -- its end-of-frame args copies held whatever culling pass ran
+  last. Causes found: (1) the game records into deferred contexts on several threads at once, so the global per-target
+  "circle written" flag and the n-th-clear eye rule followed record order, not GPU order; (2) every non-cut draw with a
+  write-all stencil state (FF, REPLACE) wiped bit 7 wherever world geometry landed before the goggles -- the sky draws
+  last, so the hole survived only there.
+- **v3 (deployed 16:0x):** learning copies each indexed-indirect draw's 20-byte slot (CopySubresourceRegion on its own
+  context, right before it draws, eye-sized colour targets only) -> exact parts drawn into the eye images per frame; cut
+  buffers = the buffers those parts came from. The cut: per-context SCOPE (circle written at the context's first cut draw,
+  cleared before OMSetRenderTargets* to another depth target, ClearDepthStencilView of it, FinishCommandList,
+  ExecuteCommandList, ClearState); inside a scope every other draw whose stencil state touches the bit runs with it
+  masked out (hudeye Before/AfterOtherDraw); the eye is picked on the GPU (TickCS after each eye-target depth clear,
+  ResetCS at Present, CircleVS: eye = (n-1)*2/K, K = most common clears a frame); slot pass at the first cut draw of every
+  command list. Log: "nvg lens cut (5 s): ... eye-target clears a frame a..b (K ..), N distinct eye targets".
+- **16:51 hang (fixed):** learning v3 made its slot buffers on culltrace::Install's device -- hooks.cpp installs every hook
+  from a DUMMY device / swap chain that it releases right after, so that pointer dangles. Creating buffers on it froze the
+  game at learning start (no crash log, no Windows event). Never keep Install's device: take the game's from a live
+  object (context->GetDevice / resource->GetDevice). nvgcut already did (args->GetDevice).
+- **Lens cut works (17:03, user: "Works very well"; second NVG model learnt and cut correctly).** The eyes looked swapped
+  only because NvgLensSwapEyes=1 was left on from the v2 test (not changed in that session): the GPU count rule was right.
+  The user's ini was switched to swap 0 with the L / R values exchanged (same holes). Log then: 14..18 eye-target clears a
+  frame over 2-3 targets -> v3.1 counts per target (8 GPU slots, TickCS gets the slot in b0; K per target).
+- **NVG PROFILES (settings.cpp "N<key>.<setting>", group "NVG profile"):** the lens rows per NVG model, key = game.cpp's
+  hash of the added pieces (settings::SetActiveNvg from MeshHideFrame on a change). Caveat: the key is the LAST gear change's
+  added pieces -- another piece added after the NVG (a hat) would become the key.
+- **Next asked (user): NV / thermal only through the lenses.** Known: NV / thermal are variants of the HDR lighting pass
+  (container exports sg_HDRLighting_NV_ps, thermal slot 0x1CE), never caught live. Plan: find the lighting draw whose PS
+  changes with the NVG mode, then run it twice -- the NV shader inside the lens circle, the normal one outside -- with our
+  own stencil target holding the circles (the scene's circle is gone by then).
+- **Why the NV shader was never caught (static, 2026-12-11):** GRB.exe+79CE70 stores each shader in the engine table
+  (`*(mgr+0x14) + index*8`: HDRLighting 0x1C7, GammaOnly 0x1C8, LUT 0x1CB, **NV 0x1CC**, NV_ANSEL 0x1CD, **THERMAL 0x1CE**,
+  VIG 0x1CF, VIG_LUT 0x1D0; HDRDisplay_ variants too) via GRB.exe+75D7A0 -> GRB.exe+2AE550, which calls the device's
+  CreatePixelShader (vtable +0x78) with a NULL output -- validation only -- and keeps the bytecode pointer + size
+  (object +0x10 / +0x18, vtable GRB.exe+4580690). GRB.exe+708AF0 then FreeLibrary's the container, so the real D3D
+  shaders are made later from another copy; nvg.cpp only looked on calls with an output, by the export's memory.
+  Built: every CreatePixelShader call (validation included) copies each lighting variant's size + DXBC checksum while
+  the DLL is loaded; later shaders match by them ("night vision: lighting shader <name> made"). hudeye's Draw /
+  DrawIndexed / DrawInstanced hooks log the lighting pass per frame ("lighting pass this frame: ...") and once per
+  variant per 10 s its state (RT0 / RT1 / depth, viewport, PS SRV and CB slots) -- what drawing it twice needs (NV
+  inside the lens circles, the normal variant outside).
+- **NVG identity by its pieces:** each NVG key stores its pieces (ini "NP<key>=<id>,<id>", saved with its profile); on a
+  gear change the known NVG (own profile, or parts learnt this session) whose pieces are all on the player wins over
+  the last change's pieces -- a hat after the NVG no longer takes its place, an NVG worn since loading is found. Unknown
+  NVGs still start from the last change's added pieces.
+- **Lighting shader fingerprints (2026-12-11 evening):** the 19:07 run took none -- the game loads, uses and frees
+  `shadercontainer_engine_win64_f.dll` before our CreatePixelShader hook goes in (the "isn't loaded yet" log line really
+  meant "already gone"). Now read from the file at hook time (LoadLibraryEx as image resource + datafile: no code, own
+  mapping; the export table searched by name; sg_<name>_ps = the bytecode's address at the DLL's preferred base,
+  g_<name>_ps_size its size). A near miss (a lighting variant's size, other checksum) is logged, in case the game's copy
+  differs from the file's.
+- **Stale NVG parts (same evening):** the cut stopped matching after gear changes in the menu (the goggles' mesh streamed
+  back in elsewhere in the shared index buffer). The slot pass now counts the slots it moves (counter element 8, read
+  back every 8th frame); none for 1.5 s while the cut is on -> a copy of 4 views' args slots right after their slot pass,
+  and culltrace.cpp Relocate() finds the shift that puts the learnt parts on slots with their index counts (per group);
+  all placed = relocated, else the next d-pad press learns again.
+- **19:52 run:** the 15 lighting fingerprints were read from the file, but no lighting shader was made after the hook
+  (installed at the game's swap chain) -- the engine shaders are made before it. The CreatePixelShader hook now goes in
+  at our own startup (hooks.cpp, the dummy device's vtable, before the game's device exists).
+- **NVG vanishing in first person (same run):** NVG 0BD8A068B12555DA's piece 1BE2EF9223D (id not in the mesh id table)
+  took face slot 5 by its position in the piece list and was hidden with the face; its learning then found 0 parts.
+  The NVG's own pieces now never take a slot by position (game.cpp MeshHideFrame).
+- **Lighting shaders caught (20:09 run, hook at our startup):** all 15 variants made at load (#376-389). The pass: one
+  full-screen Draw(6) per eye image (3840x4320 fmt 24 in two-view), no depth target, PS SRVs 0-8 + 12, CBs 1,2,4,5;
+  normal = HDRLighting / HDRLighting_VIG, NVG modes = HDRLighting_NV / HDRLighting_THERMAL, x2 a frame in two-view.
+- **NV only through the lenses (nvgcut.cpp LensSplitDraw, hudeye DrawDetour):** the NV / thermal lighting draw is split --
+  the lens circles into our own D24S8 target (eye from the GPU view counter of the slot circles were last written for, or
+  the alternating eye), the last normal variant drawn where stencil bit 0 is clear, the game's NV shader where it's set;
+  both from the untouched inputs. Setting "Night vision only through the lenses" (Night vision).
+- **Thermal (2026-12-11):** splitting the thermal lighting pass changed nothing -- a view's thermal flag (+0x98 / +0x9C)
+  makes the whole scene render as heat before the lighting pass, so only NV is split. Two follow-ups built:
+  - THERMAL HEAT SHADERS (nvg.cpp): the engine's Heatmap_AddHeatSource / Heatmap_UpdateHeatmap / ComputeHistogramThermal
+    (cs) and Heatmap_RenderHeatmap / PhysicSnow_Draw_ThermalVision (ps) fingerprinted from the container file,
+    CreateComputeShader hooked (device vtable 18), binds counted per frame and logged when the set changes -- do bodies'
+    heat come from heat sources (then the player's own could be left out: user wants no glow on their body / NVG / helmet)?
+  - THERMAL COLOUR FILL (settings kThermalFill, off by default): the flag cleared every frame (stereo.cpp), the
+    HDRLighting_THERMAL palette drawn inside the lens circles over the normal scene (fake heat). Logged: whether the
+    game sets the flag again every frame.
+- **20:44 run:** the heat map shaders (Heatmap_AddHeatSource / UpdateHeatmap / RenderHeatmap) never ran, thermal on or
+  off; only ComputeHistogramThermal ran, x2 a frame (per eye) with thermal on. So bodies' heat isn't a heat-source layer:
+  each material shades itself as heat when the view's thermal flag is on. The game sets that flag every frame (59 of 59
+  re-sets after our clear), so the faked lens-only thermal ("Lens Only Thermal(Faked)") holds while thermal is on.
+- **HEAT HUNT (game.cpp heathunt::, dashboard Technical > Heat hunt):** by halves over the float-looking dwords of the
+  player's mesh components and render nodes (comp+0x40), 0x300 bytes each: step 0 zeroes them all, then the user answers
+  glow GONE / still THERE. Zeroed values are rewritten every frame; Stop puts every value back. Looks for the per-mesh
+  warmth value thermal shading uses (to cool the player's own body / NVG / helmet).
+- **Heat hunt step 0 (21:00): no glow change** with all 1429 float-looking values of the player's mesh comps / nodes
+  zeroed. **Body vs gun compare (21:06, 27 body / 11 gun pieces):** only two consistent differences -- mesh component
+  +0x58 flags bit 0x40 (body 0xE1, gun 0xA1) and render node +0x80 float (body 0.1014 all, gun 0.3471 all; zeroing it in
+  the hunt did nothing). HEAT TEST setting (Heat hunt) clears the bit and / or sets the node value to the gun's on the
+  player's own pieces.
+- **Heat test (21:09-21:10): no change** with comp+0x58 bit 0x40 cleared and / or node+0x80 = the gun's on the player's
+  pieces. Thermal warmth: parked (not a per-mesh value on the component / node; maybe material or entity level).
+- **FIRST PERSON HEAD BONE (view profile 3, 2026-12-11):** a from-scratch mode. settings kHeadBoneView (set by the
+  profile) masks FirstPersonFeatures() and LeanOn(); ApplyPoseEdits returns before the last-stage writes (no pose edits);
+  stereo.cpp puts the eyes' centre at game.cpp HeadBoneEye(): the bone named Head's world position (ExactHeadPoint now
+  stores it with its model rotation and the character frame) + kHeadBoneEyeCm (right / forward / up, model frame +X / +Y
+  / +Z) turned by the head's model-space rotation since its neutral (taken per skeleton and at each recenter). No headset
+  position; the view's rotation = the headset's. Mesh hiding (MeshHideFrame, inside ExactHeadPoint) runs as before.
+- **HEAD BONE BODY IK (game.cpp HeadBoneIk, profile 3, 2026-12-11; user: real head movement moves the neck and down the
+  body, camera attached; head turns with the headset; past reach the hips move and the legs bend).** At the last edit
+  stage on the untouched animation: target = animated Head + the headset PIVOT's movement (stereo: headset position less
+  R*eyeOffset, against refPos less Ryaw*eyeOffset -> nods / turns don't move the body), in the model frame via
+  conj(frameRot). Spine (s.spine) leans by two tilts from up (no twist) up to kHbMaxLeanDeg of horizontal reach; then
+  hips shift (kHbMaxHipShiftCm) and drop (kHbMaxCrouchCm, never rise); legs two-bone IK back to the animated feet; head
+  rotation = headset (model) * a constant taken at the neutral (first frame / recenter); whole model pose mirrored into
+  [owner+0x200]. Camera = the Head bone read back + headRot * eye offset. Log: "head bone ik:" every 2 s (pivot, hips,
+  drop, lean, head's miss).

@@ -9,8 +9,13 @@
 #include "rendersize.h"
 #include "scopeview.h"
 #include "sharpen.h"
+#include "smaa.h"
 #include "hudeye.h"
+#include "nvg.h"
+#include "vehicle.h"
 #include "suntiles.h"
+#include "culltrace.h"
+#include "nvgcut.h"
 
 #include "log.h"
 #include "settings.h"
@@ -82,8 +87,12 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     };
     // UPPER BODY LEAN (game.cpp / stereo.cpp): leaning past the input radius adds to the left stick in that direction.
     float moveX = vr.moveX, moveY = vr.moveY, leanX = 0.0f, leanY = 0.0f;
-    game::MoveStick(&moveX, &moveY); // MOVEMENT FOLLOWS THE HEAD: forward = where the head looks (the lean is already)
-    if (game::LeanStick(&leanX, &leanY))
+    // (VEHICLES, 2026-12-10: in a seat, or flying the drone, the left stick is the vehicle's -- not turned to the head,
+    // and no lean / Body Follows walking added to it.)
+    const bool inVehicle = vehicle::Seated() || vehicle::CurrentType() == vehicle::Type::Drone;
+    if (!inVehicle)
+        game::MoveStick(&moveX, &moveY); // MOVEMENT FOLLOWS THE HEAD: forward = where the head looks (the lean is already)
+    if (!inVehicle && game::LeanStick(&leanX, &leanY))
     {
         moveX += leanX;
         moveY += leanY;
@@ -113,15 +122,45 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
         pad.bRightTrigger = vr.rightTrigger;
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
     // (Not with the SHOOTER STANCE: the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
-    if (game::AdsWanted() && !settings::kShooterStance)
+    // (Not in a vehicle: LT / RT are the brake / throttle there.)
+    if (!inVehicle && game::AdsWanted() && !settings::kShooterStance)
         pad.bLeftTrigger = 0xFF;
     // MANUAL RELOAD (game.cpp): no firing with the magazine out; the game's reload tapped when it's pulled.
+    if (!inVehicle)
     {
         bool reloadPress = false;
         if (game::ManualReloadPad(&reloadPress))
             pad.bRightTrigger = 0;
         if (reloadPress)
             pad.wButtons |= XINPUT_GAMEPAD_X;
+    }
+    // VEHICLES (vehicle.cpp): a held steering wheel / handlebars / flight stick sets the sticks (and the collective the
+    // triggers) over the above.
+    vehicle::ApplyPad(&pad);
+    // SHOULDER SIDE (game.cpp): each RB press is noted, so a side change without one shows as automatic.
+    {
+        static bool lastRb = false;
+        const bool rb = (pad.wButtons & XINPUT_GAMEPAD_RIGHT_SHOULDER) != 0;
+        if (rb && !lastRb)
+            game::RbPressed();
+        lastRb = rb;
+    }
+    // BUTTON TRACE (nvg.cpp + game.cpp, diagnostics): the traced button (d-pad right = NVG, RB = shoulder swap) held back
+    // 0.5 s per press while memory is snapshotted around it.
+    if (const unsigned short traced = nvg::TracedButton())
+    {
+        if (nvg::TracedButtonOut((pad.wButtons & traced) != 0))
+            pad.wButtons |= traced;
+        else
+            pad.wButtons &= static_cast<unsigned short>(~traced);
+    }
+    // NIGHT VISION (nvg.cpp): a d-pad press is logged with what it did to the game's night vision (the NVG toggle).
+    {
+        static unsigned short lastDpad = 0;
+        const unsigned short dpad = pad.wButtons & 0x000F;
+        if (const unsigned short pressed = dpad & ~lastDpad)
+            nvg::OnDpad(static_cast<unsigned short>(pressed & (0u - pressed))); // (the lowest one)
+        lastDpad = dpad;
     }
     // Consumers skip a packet number they've seen: bump it whenever what we report changes.
     static XINPUT_GAMEPAD last{};
@@ -293,7 +332,10 @@ void OnPresent(IDXGISwapChain* swapChain)
 {
     readback::OnPresent();
     suntiles::OnPresent();
+    culltrace::Frame(); // CULLING TRACE: the button and the frame steps
+    nvgcut::Frame();    // NVG LENS CUT: the frame counter, the 5 s log
     stereo::OnPresent();
+    nvg::Frame(); // NIGHT VISION: the d-pad log
     LogXInputUse();
     vr::FrameStamp stamp; // flat unless stereo is running
     if (!vr::IsConnected())
@@ -306,7 +348,9 @@ void OnPresent(IDXGISwapChain* swapChain)
     {
         ID3D11DeviceContext* context = nullptr;
         device->GetImmediateContext(&context);
+        smaa::Draw(device, context, backBuffer, stamp); // SMAA: before the sharpening
         sharpen::Draw(device, context, backBuffer, stamp); // VR SHARPENING: before the optic's window
+
         scopeview::Draw(device, context, backBuffer, stamp); // SCOPE VIEW: the optic's window into the eye half / halves
         vr::PublishEyes(device, context, backBuffer, stamp); // pairs alternating-eye frames, else as is
         if (context)
@@ -386,6 +430,7 @@ bool ScaleToWindow(HWND hwnd, UINT* w, UINT* h, const char* what)
 HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(IDXGIFactory* factory, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc,
                                                 IDXGISwapChain** out)
 {
+    nvg::WatchDevice(device); // NIGHT VISION: the game's shaders as they're made
     if (desc && desc->Windowed && desc->OutputWindow)
     {
         DXGI_SWAP_CHAIN_DESC copy = *desc;
@@ -400,6 +445,7 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(IDXGIFactory2* factory, I
                                                        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen,
                                                        IDXGIOutput* output, IDXGISwapChain1** out)
 {
+    nvg::WatchDevice(device); // NIGHT VISION
     if (desc && (!fullscreen || fullscreen->Windowed))
     {
         DXGI_SWAP_CHAIN_DESC1 copy = *desc;
@@ -548,6 +594,9 @@ bool InstallPresent()
         rendersize::Install(dev, ctx); // OMSetRenderTargets: the scene's real render size, logged when it changes
         hudeye::Install(dev, ctx);     // HUD PER EYE: viewport / scissor / draw calls (the HUD moved per eye in stereo)
         suntiles::Install(dev, ctx);   // Unmap / UpdateSubresource: the sun tile classification constants (mode 2 fix)
+        culltrace::Install(dev, ctx);  // CULLING TRACE: CS bindings, Dispatch, buffer copies (only work while a trace runs)
+        nvg::WatchDevice(dev);         // NIGHT VISION: CreatePixelShader hooked now, before the game makes its device and engine shaders
+                                       // (2026-12-11: at the swap chain was too late -- the lighting shaders were already made)
     if (ctx)
         ctx->Release();
     if (sc)
