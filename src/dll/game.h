@@ -128,7 +128,9 @@ bool PlayerSkeletonFor(uintptr_t entity, PlayerSkeleton* out, bool verbose = fal
 // Game thread, every frame: the head point in world space -- the centroid of the head cluster of the instance's
 // global pose (GetGlobalPose), or bone `bone` alone when bone >= 0. *source describes where it came from (log).
 bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** source);
-bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3] = nullptr); // FIRST PERSON HEAD BONE: the eyes' centre at the Head bone + its offset (headPos: the bone itself)
+// FIRST PERSON HEAD BONE: the eyes' centre at the Head bone + its offset (headPos: the bone itself). readPose: read the
+// player's pose for it (PlayerHeadPoint) -- false when this frame already did: a second read runs the frame callback twice.
+bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3] = nullptr, bool readPose = true);
 void SetHeadBoneIkTarget(const float deltaWorld[3], const float headRotWorld[4]); // HEAD BONE BODY IK: the headset pivot's movement, its rotation
 void ResetHeadBoneIkNeutral();                                                    // (the recenter)
 // HEAD BONE VIEW: the animated Head's world rotation (before the headset's turn); the chest's world yaw under it and
@@ -172,6 +174,8 @@ bool GetSkeletonView(SkeletonView* out); // any thread; false while nothing has 
 bool HeadAnimationRotation(float q[4], float model[4] = nullptr); // model: the same turn in model space
 // ARM IK (game.cpp POSE EDITS): both controllers in the world (x, y, z; rotation x, y, z, w with +Y forward, +Z up),
 // set by the stereo path each frame. Game thread.
+// WRIST AT THE CONTROLLER'S BASE: the wrist target in the controller's frame from its tracking origin (x right, y forward, z up; m).
+void WristInController(int side, float out[3]);
 void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot[2][4]);
 // HAND REBASE (2026-12-04): each hand as an offset from the raw head point stereo placed it from (world vector), so
 // the game side rebuilds the targets from the head point of the frame it is computing (no frame of movement lag).

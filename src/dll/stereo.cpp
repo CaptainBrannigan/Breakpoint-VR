@@ -1156,9 +1156,9 @@ void UpdateEyesLocked()
                 // HAND OFFSET (settings kHand*Cm): SteamVR's raw device pose is the controller's tracking origin (near
                 // the tip / ring on most controllers, live 2026-11-28), not the palm: the wrist target is moved from
                 // it in the controller's own frame (forward along it, up, outward = away from the body).
-                const Vec3 grip = c.position + ForwardOf(c.rotation) * (settings::kHandForwardCm[side] * 0.01f) +
-                                  UpOf(c.rotation) * (settings::kHandUpCm[side] * 0.01f) +
-                                  RightOf(c.rotation) * ((side ? 1.0f : -1.0f) * settings::kHandOutCm[side] * 0.01f);
+                float wl[3];
+                WristInController(side, wl); // (WRIST AT THE CONTROLLER'S BASE: its base point, else the hand offsets)
+                const Vec3 grip = c.position + RightOf(c.rotation) * wl[0] + ForwardOf(c.rotation) * wl[1] + UpOf(c.rotation) * wl[2];
                 const Vec3 off = Rotate(place, grip - hmd.position);
                 const Vec3 base = settings::kFirstPerson ? headOffset : Vec3{};
                 pos[side][0] = headPoint[0] + base.x + off.x;
@@ -1257,7 +1257,7 @@ void UpdateEyesLocked()
         static int lastHave = -1;
         const GateInputs gate = ReadGate();
         double eye[3], headPos[3];
-        const bool have = gate.localPlayer && HeadBoneEye(gate.localPlayer, eye, headPos);
+        const bool have = gate.localPlayer && HeadBoneEye(gate.localPlayer, eye, headPos, !haveHeadPoint); // (the pose read once a frame)
         // The eyes' centre: the Head bone + the eye offset turned with its real rotation (HeadBoneEye). (2026-12-12, user:
         // "any camera translation from our hmd should only go to the head bone ... rather than to the camera": the
         // headset's movement reaches the view only through the head bone -- HEAD BONE BODY IK below.)
@@ -1315,7 +1315,11 @@ void UpdateEyesLocked()
             const Quat ak = NormalizeQ(Mul(a, k));
             headRot = NormalizeQ(Mul(ak, headsetTurn));
             localTurn = NormalizeQ(Mul(Mul(k, headsetTurn), Conjugate(k)));
-            place = NormalizeQ(Mul(ak, undo));
+            // (2026-12-12: decoupled, room -> world is a pure turn -- our yaw W, as in the other profiles -- not through the
+            // animated head: its turn since the recenter (the shooter stance turns it a lot) swung the hands and the gun
+            // round the eyes; user: the gun aim "90 degrees left", the hands' offset "doesn't make any sense". In a
+            // vehicle the head's frame, so the seat turning turns them.)
+            place = hbDec ? NormalizeQ(Mul(FromAxisAngle(zAxis, W), undo)) : NormalizeQ(Mul(ak, undo));
             // (2026-12-12, user: "Recenter had issues" -- log: each recenter's head neutral differed by tens of degrees,
             // because the Head bone read back already carried last frame's headset turn. The view = Head bone * K, so the eye
             // offset in the view's axes is rigid on the Head bone and needs no neutral of its own.)
@@ -1341,9 +1345,9 @@ void UpdateEyesLocked()
                     if (!valid[side])
                         continue;
                     const Pose c = PoseFromOpenVR(hands[side].m);
-                    const Vec3 grip = c.position + ForwardOf(c.rotation) * (settings::kHandForwardCm[side] * 0.01f) +
-                                      UpOf(c.rotation) * (settings::kHandUpCm[side] * 0.01f) +
-                                      RightOf(c.rotation) * ((side ? 1.0f : -1.0f) * settings::kHandOutCm[side] * 0.01f);
+                    float wl[3];
+                    WristInController(side, wl); // (WRIST AT THE CONTROLLER'S BASE: its base point, else the hand offsets)
+                    const Vec3 grip = c.position + RightOf(c.rotation) * wl[0] + ForwardOf(c.rotation) * wl[1] + UpOf(c.rotation) * wl[2];
                     const Vec3 off = Rotate(place, grip - hmd.position);
                     pos[side][0] = anchor[0] + off.x;
                     pos[side][1] = anchor[1] + off.y;
@@ -1359,6 +1363,21 @@ void UpdateEyesLocked()
                 SetHandTargets(valid, pos, rot);
                 SetHandHeadOffsets(valid, rel);
             }
+        }
+        // WORLD TO TRACKING in this mode (2026-12-13, user: "none of the grip slots picked up my controller's presence";
+        // the weapon's boxes moved with the body / controllers): the slots view drew the boxes through the other profiles'
+        // mapping (the old head point, the game camera's yaw), while the hands -- and the grab point tested against the
+        // boxes -- are placed from the eyes at the Head bone with our yaw. The view's mapping is now the hands' own: its
+        // inverse, tracking = headset + conj(place) * (world - eyes).
+        if (have)
+        {
+            std::lock_guard<std::mutex> lock(g_w2tMutex);
+            g_w2tPlace = place;
+            g_w2tHmd = hmd.position;
+            for (int k = 0; k < 3; ++k)
+                g_w2tOrigin[k] = anchor[k];
+            g_w2tHavePlayer = ReadBytes(gate.localPlayer + 0x20, g_w2tPlayer, sizeof(g_w2tPlayer));
+            g_w2tTick = GetTickCount64();
         }
         // HEAD BONE BODY IK (game.cpp HeadBoneIk): the headset's pivot -- its position less the eye offset turned with
         // it -- against the reference (the recenter's place at the standing eye height, the same offset turned only by

@@ -173,7 +173,9 @@ const Entry kEntries[] = {
     {"HbAnim" #p "PosZ", "Adjust animation for:", "Position Z", Column::Body, Kind::Float, &kHbAnim[p][5], 0.0f, 1.0f, 0.05f, 2, "",                \
      p == 0 ? "Z = up" : nullptr},                                                                                                              \
     {"HbAnim" #p "PosSmooth", "Adjust animation for:", "Position Smoothing", Column::Body, Kind::Float, &kHbAnimSmooth[p][1], 0.0f, 1.0f, 0.01f, 2, "s",   \
-     "0 = off; filters jitter"},
+     "0 = off; filters jitter"},                                                                                                                  \
+    {"HbAnim" #p "Full", "Adjust animation for:", "Full Animation Amount", Column::Body, Kind::Float, &kHbAnimFull[p], 0.0f, 1.0f, 0.05f, 2, "",     \
+     "in special moves (0 = none)"},
     BPVR_HBA_ROWS(0) BPVR_HBA_ROWS(1) BPVR_HBA_ROWS(2) BPVR_HBA_ROWS(3) BPVR_HBA_ROWS(4) BPVR_HBA_ROWS(5) BPVR_HBA_ROWS(6) BPVR_HBA_ROWS(7)
     BPVR_HBA_ROWS(8) BPVR_HBA_ROWS(9) BPVR_HBA_ROWS(10)
 #undef BPVR_HBA_ROWS
@@ -240,13 +242,13 @@ const Entry kEntries[] = {
     {"HandsOnGun", "Arm IK", "Hands hold the gun as animated", Column::Body, Kind::Toggle, &kHandsOnGun, 0, 1, 1, 0, "", "MOHW-style grip sockets"},
     {"IkLeftHandBone", "Arm IK", "Left hand bone", Column::Body, Kind::Int, &kIkHandBone[0], -1, 2000, 1, 0, "", gIkHandNote[0]},
     {"IkRightHandBone", "Arm IK", "Right hand bone", Column::Body, Kind::Int, &kIkHandBone[1], -1, 2000, 1, 0, "", gIkHandNote[1]},
-    {"LeftHandForward", "Arm IK", "Left hand forward", Column::Body, Kind::Float, &kHandForwardCm[0], -30, 30, 0.5f, 1, "cm", "along the controller"},
+    {"LeftHandForward", "Arm IK", "Left hand forward", Column::Body, Kind::Float, &kHandForwardCm[0], -30, 30, 0.5f, 1, "cm", "from the controller's base"},
     {"LeftHandUp", "Arm IK", "Left hand up", Column::Body, Kind::Float, &kHandUpCm[0], -30, 30, 0.5f, 1, "cm", nullptr},
     {"LeftHandOut", "Arm IK", "Left hand outward", Column::Body, Kind::Float, &kHandOutCm[0], -30, 30, 0.5f, 1, "cm", nullptr},
-    {"RightHandForward", "Arm IK", "Right hand forward", Column::Body, Kind::Float, &kHandForwardCm[1], -30, 30, 0.5f, 1, "cm", "along the controller"},
+    {"RightHandForward", "Arm IK", "Right hand forward", Column::Body, Kind::Float, &kHandForwardCm[1], -30, 30, 0.5f, 1, "cm", "from the controller's base"},
     {"RightHandUp", "Arm IK", "Right hand up", Column::Body, Kind::Float, &kHandUpCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"RightHandOut", "Arm IK", "Right hand outward", Column::Body, Kind::Float, &kHandOutCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
-    {"GrabForwardCm", "Arm IK", "Grab point adjust forward", Column::Body, Kind::Float, &kGrabForwardCm, -15, 15, 0.5f, 1, "cm", "from halfway wrist - tip"},
+    {"GrabForwardCm", "Arm IK", "Grab point adjust forward", Column::Body, Kind::Float, &kGrabForwardCm, -15, 15, 0.5f, 1, "cm", "from the controller's middle"},
     {"GrabUpCm", "Arm IK", "Grab point adjust up", Column::Body, Kind::Float, &kGrabUpCm, -10, 10, 0.5f, 1, "cm", "both hands"},
     // Hand rotation: from a base that lines the hand up with the controller (fingers along it, back of the hand
     // outward); steps of 1 and 5 degrees.

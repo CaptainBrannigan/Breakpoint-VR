@@ -7632,7 +7632,7 @@ LONG CALLBACK Veh(EXCEPTION_POINTERS* info)
     // side is already the one asked for, same stack: no write, no notifications. Live 10:03: cover's four swaps were all
     // B from GRB.exe+34E9CE8; RB's were the toggle C (GRB.exe+3603F07, from GRB.exe+353B560).
     if (info->ExceptionRecord->ExceptionInformation[0] == 1 && at == addr && c->Rip == Base() + 0x35FBD11 && settings::kBlockAutoShoulder &&
-        settings::kFirstPerson && settings::FirstPersonFeatures())
+        (settings::kFirstPerson || settings::kHeadBoneView) && settings::FirstPersonFeatures())
     {
         c->Rip = Base() + 0x35FBD4C;
         ++settings::gAutoShoulderBlocked;
@@ -7643,7 +7643,7 @@ LONG CALLBACK Veh(EXCEPTION_POINTERS* info)
     // (Live 10:11: with B blocked, LEAVING cover swapped -- the cover logic GRB.exe+34E9AE0 undoes its side on exit with
     // the toggle C (GRB.exe+34E9E8B -> returns +34E9E90) or the restore A (GRB.exe+34E9E92 -> returns +34E9E97). Both are
     // blocked when called from there; RB's C comes from GRB.exe+353B560 and is left alone.)
-    if (info->ExceptionRecord->ExceptionInformation[0] == 1 && at == addr && settings::kBlockAutoShoulder && settings::kFirstPerson &&
+    if (info->ExceptionRecord->ExceptionInformation[0] == 1 && at == addr && settings::kBlockAutoShoulder && (settings::kFirstPerson || settings::kHeadBoneView) &&
         settings::FirstPersonFeatures())
     {
         uintptr_t ret = 0;
@@ -11328,6 +11328,16 @@ struct TimedYaw
 };
 TimedYaw g_legsTurn, g_chestTurn;
 TimedYaw g_hbLegsTurn, g_hbChestTurn; // (HEAD DIRECTION, game.cpp HeadBoneIk)
+// (HEAD DIRECTION) A turn of the whole facing at once (the right stick turning our yaw W): from, to and out all move by d.
+float g_hbLegsHeldShift = 0.0f; // (HEAD DIRECTION: the right stick's turn for the held legs facing, applied where it lives)
+void ShiftTimedYaw(TimedYaw& t, float d)
+{
+    if (!t.have)
+        return;
+    t.from = std::remainder(t.from + d, 6.2831853f);
+    t.to = std::remainder(t.to + d, 6.2831853f);
+    t.out = std::remainder(t.out + d, 6.2831853f);
+}
 
 // ROOT FACES THE CAMERA (settings::kRootFacesCamera): the camera's yaw in the character's (capsule's) frame, radians,
 // +left (1 the game camera, 2 the headset). False when off or the source is stale. The root's rotation is then the
@@ -11936,15 +11946,16 @@ void HbAdjustAnimation(IkShared& s)
     for (int b = 0; b < n; ++b)
     {
         const int part = b == root ? 0 : 1 + std::clamp(static_cast<int>(s.part[b]), 0, 9);
+        const float pb = boost * std::clamp(settings::kHbAnimFull[part], 0.0f, 1.0f); // (this part's share of the full animation)
         float w[6];
         bool all = true;
         for (int k = 0; k < 6; ++k)
         {
             w[k] = std::clamp(settings::kHbAnim[part][k], 0.0f, 1.0f);
-            w[k] += (1.0f - w[k]) * boost;
+            w[k] += (1.0f - w[k]) * pb;
             all = all && w[k] >= 0.999f;
         }
-        const float tauR = settings::kHbAnimSmooth[part][0] * (1.0f - boost), tauP = settings::kHbAnimSmooth[part][1] * (1.0f - boost);
+        const float tauR = settings::kHbAnimSmooth[part][0] * (1.0f - pb), tauP = settings::kHbAnimSmooth[part][1] * (1.0f - pb);
         const bool smooth = tauR > 0.001f || tauP > 0.001f;
         if (all && !smooth)
         {
@@ -12144,10 +12155,33 @@ void HeadBoneIk(IkShared& s)
                 chestHeld = head;
                 haveChest = true;
             }
+            // (2026-12-12, user: "Turning the camera via right stick no longer moves anything except movement direction")
+            // The right stick turns our yaw W; the body turns with it at once -- the held chest and legs facings and their
+            // timed turns all move by W's change (the hands follow W by themselves).
+            static float lastW = 0.0f;
+            static bool haveW = false;
+            float dW = 0.0f;
+            if (nowMs - g_cameraYawTick.load(std::memory_order_relaxed) < 250)
+            {
+                const float wNow = g_cameraYaw.load(std::memory_order_relaxed);
+                if (haveW)
+                    dW = std::remainder(wNow - lastW, 6.2831853f);
+                lastW = wNow;
+                haveW = true;
+            }
+            if (std::fabs(dW) > 1e-5f && std::fabs(dW) < 0.6f)
+            {
+                chestHeld = std::remainder(chestHeld + dW, 6.2831853f);
+                ShiftTimedYaw(g_hbChestTurn, dW);
+                ShiftTimedYaw(g_hbLegsTurn, dW);
+                g_hbLegsHeldShift += dW;
+            }
             const float C = g_hbChestTurn.Update(chestHeld, settings::kChestTurnSeconds, 6.2832f);
             // the legs' target
             static float legsHeld = 0.0f;
             static bool haveLegs = false, backward = false;
+            legsHeld = std::remainder(legsHeld + g_hbLegsHeldShift, 6.2831853f); // (the right stick's turn, above)
+            g_hbLegsHeldShift = 0.0f;
             const bool moving = g_haveMoveFace.load(std::memory_order_relaxed) && nowMs - g_moveFaceTick.load(std::memory_order_relaxed) < 150;
             if (moving)
             {
@@ -12189,7 +12223,8 @@ void HeadBoneIk(IkShared& s)
             if (nowMs >= nextLog)
             {
                 nextLog = nowMs + 2000;
-                BPVR_LOG("head direction: head %.0f, chest %.0f (target %.0f), legs %.0f (target %.0f, %s%s), capsule %.0f, root anim %+.0f deg",
+                BPVR_LOG("head direction: W %.0f, head %.0f, chest %.0f (target %.0f), legs %.0f (target %.0f, %s%s), capsule %.0f, root anim %+.0f deg",
+                         g_cameraYaw.load(std::memory_order_relaxed) * 57.2958f,
                          head * 57.2958f, C * 57.2958f, chestHeld * 57.2958f, Lg * 57.2958f, legsHeld * 57.2958f, moving ? "moving" : "standing",
                          backward && moving ? ", backward" : "", capsuleYaw * 57.2958f, animYaw * 57.2958f);
             }
@@ -13067,7 +13102,7 @@ void ApplyPoseEdits(int point)
     // the head look rotation is written at EVERY edit point, this was only at the last (point 6), so whatever places
     // the helmet from an earlier stage got our rotation but the head's position before this. Now at every edit point too.
     // (VIEW ANCHOR: also with the head part kept -- its rotation is the headset's anyway, its place is pinned.)
-    if (settings::HeadSticksMode() > 0 && settings::FirstPersonFeatures() && animOff && s.head > 0 && s.neck > 0 && s.haveRefHeadLocal &&
+    if (settings::HeadSticksMode() > 0 && settings::FirstPersonFeatures() && !settings::kHeadBoneView && animOff && s.head > 0 && s.neck > 0 && s.haveRefHeadLocal &&
         static_cast<int>(s.part.size()) == h.count && (settings::ViewAnchorOn() || !settings::kAnimKeep[s.part[s.head]]))
     {
         double pivot[3];
@@ -15410,23 +15445,36 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         // Calibrate hands (conj(controller) * the animated hand at the press: different at every press and launch).
         memcpy(t.pos, cpos, sizeof(t.pos));
         {
-            // GRAB POINT (user: "a vector from the wrist target to the controller tip ... a point halfway along that vector
-            // segment"): halfway from the wrist target to the controller's tip (render model "tip", vr::ControllerTip;
-            // OpenVR x right / y up / z back -> ours x right / y forward / z up), plus the adjustment, in the controller's
-            // axes. Before the tip is known: 7 cm back from the tracking origin.
+            // GRAB POINT (2026-12-12, user: grips "only use the position of the controller, not the ik itself"; then: "the
+            // wrist of the controller, not the mesh, so the halfway is always halfway the length of the controller"): the
+            // midpoint of the controller itself -- halfway from its render model's "base" (its bottom end) to its "tip"
+            // (vr::ControllerBase / ControllerTip; OpenVR x right / y up / z back -> ours x right / y forward / z up) --
+            // plus the adjustment, in the controller's axes. The hand offsets (the wrist target, only where the hand is
+            // drawn) don't move it. A model without a "base": halfway from the wrist target to the tip, as before; without
+            // a tip either: 7 cm back from the tracking origin.
             const float sgn = side ? 1.0f : -1.0f;
-            const float wrist[3] = {sgn * settings::kHandOutCm[side] * 0.01f, settings::kHandForwardCm[side] * 0.01f, settings::kHandUpCm[side] * 0.01f};
-            float tipVr[3], tip[3] = {0.0f, -0.07f, 0.0f};
-            float half = 1.0f; // (the fallback point itself)
+            float wrist[3];
+            WristInController(side, wrist); // (the wrist target stereo placed: the controller's base, or the hand offsets)
+            (void)sgn;
+            auto toOurs = [](const float v[3], float o[3]) {
+                o[0] = v[0];
+                o[1] = -v[2];
+                o[2] = v[1];
+            };
+            float tipVr[3], baseVr[3], mid[3] = {0.0f, -0.07f, 0.0f}; // (the controller's frame, from its origin)
             if (vr::ControllerTip(side, tipVr))
             {
-                tip[0] = tipVr[0];
-                tip[1] = -tipVr[2];
-                tip[2] = tipVr[1];
-                half = 0.5f;
+                float tip[3], base[3];
+                toOurs(tipVr, tip);
+                if (vr::ControllerBase(side, baseVr))
+                    toOurs(baseVr, base);
+                else
+                    memcpy(base, wrist, sizeof(base));
+                for (int k = 0; k < 3; ++k)
+                    mid[k] = 0.5f * (tip[k] + base[k]);
             }
-            const float local[3] = {(tip[0] - wrist[0]) * half, (tip[1] - wrist[1]) * half + settings::kGrabForwardCm * 0.01f,
-                                    (tip[2] - wrist[2]) * half + settings::kGrabUpCm * 0.01f};
+            // cpos is the wrist target = the controller's origin + wrist (controller axes): back to the origin, then out.
+            const float local[3] = {mid[0] - wrist[0], mid[1] - wrist[1] + settings::kGrabForwardCm * 0.01f, mid[2] - wrist[2] + settings::kGrabUpCm * 0.01f};
             float d[3];
             QuatRotate(crot, local, d);
             for (int k = 0; k < 3; ++k)
@@ -16436,7 +16484,7 @@ bool ExactHeadPoint(uintptr_t entity, int bone, const double player[3], double o
             // so the camera can't read it back (that would feed on itself): the head point here is the head's rest place
             // built from the bone below the moved one -- mode 1 the neck + the head's rest offset, mode 2 the neck's
             // parent + the neck's rest offset + the head's (rotated with the neck).
-            if (ok && settings::HeadSticksMode() > 0 && settings::FirstPersonFeatures())
+            if (ok && settings::HeadSticksMode() > 0 && settings::FirstPersonFeatures() && !settings::kHeadBoneView)
             {
                 std::lock_guard<std::mutex> lock(g_ikMutex);
                 const IkShared& s = g_ik;
@@ -16624,6 +16672,8 @@ void RebaseHandTargets(const double head[3], const double player[3])
             const float d = std::sqrt((pos[0] - t.pos[0]) * (pos[0] - t.pos[0]) + (pos[1] - t.pos[1]) * (pos[1] - t.pos[1]) +
                                       (pos[2] - t.pos[2]) * (pos[2] - t.pos[2]));
             maxShift[side] = std::fmax(maxShift[side], d);
+            for (int k = 0; k < 3; ++k)
+                t.grab[k] += pos[k] - t.pos[k]; // (GRAB POINT: the same controller, re-anchored with it)
             memcpy(t.pos, pos, sizeof(pos));
             memcpy(g_viewHand[side], pos, sizeof(pos));
         }
@@ -16639,6 +16689,25 @@ void RebaseHandTargets(const double head[3], const double player[3])
         maxShift[0] = maxShift[1] = 0.0f;
         nextLog = now + 5000;
     }
+}
+
+// WRIST AT THE CONTROLLER'S BASE (always since 2026-12-13; the toggle is gone): the wrist target in the controller's own
+// frame from its tracking origin (ours: x right, y forward, z up; m) -- the render model's "base" + the hand offsets
+// (outward mirrored per hand); a model without "base": the offsets from the origin. stereo.cpp places the hand targets; the grab point
+// undoes it.
+void WristInController(int side, float out[3])
+{
+    const float sgn = side ? 1.0f : -1.0f;
+    float base[3] = {0.0f, 0.0f, 0.0f}, baseVr[3];
+    if (vr::ControllerBase(side, baseVr))
+    {
+        base[0] = baseVr[0];
+        base[1] = -baseVr[2];
+        base[2] = baseVr[1];
+    }
+    out[0] = base[0] + sgn * settings::kHandOutCm[side] * 0.01f;
+    out[1] = base[1] + settings::kHandForwardCm[side] * 0.01f;
+    out[2] = base[2] + settings::kHandUpCm[side] * 0.01f;
 }
 
 void SetHandTargets(const bool valid[2], const double pos[2][3], const float rot[2][4])
@@ -18063,7 +18132,11 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
     double player[3];
     if (entity && ReadBytes(entity + 0x20, player, sizeof(player)) && ExactHeadPoint(entity, bone, player, out, source))
     {
-        RebaseHandTargets(out, player); // HAND REBASE: the hands onto this head point
+        // (2026-12-12, FIRST PERSON HEAD BONE: stereo gives the hands as offsets from the Head bone -- HeadBoneEye's headPos --
+        // so they go back onto the Head bone, not this head point: the gap between the two was a fixed world offset on
+        // both hands and the grab point; user: "the offset from the controllers doesn't make any sense", the grip box missed.)
+        const bool hbAnchor = settings::kHeadBoneView && g_headBoneAt && GetTickCount64() - g_headBoneAt < 250;
+        RebaseHandTargets(hbAnchor ? g_headBonePos : out, player); // HAND REBASE: the hands onto this head point
         return true;
     }
     return false;
@@ -18073,11 +18146,14 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
 // forward / up in the model's frame: +X right, +Y forward, +Z up) turned by the head's rotation since its neutral (model
 // space; the neutral taken at the first reading of this skeleton and at each recenter), placed with the character's frame.
 // False (the eyes stay on the game camera) until the player's pose has been read in the last 0.2 s.
-bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3])
+bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3], bool readPose)
 {
     double hp[3];
     const char* source = "";
-    if (!entity || !PlayerHeadPoint(entity, -1, hp, &source))
+    // (2026-12-12) Only one pose read per frame: the read runs the frame callback (IkFrame), and a second run measured the
+    // gun bone after the first had put the game's own back -- the shots followed the game's held gun, not ours (user: only
+    // the chest's direction changed where shots landed), and the hand rebase / gun drive ran twice.
+    if (!entity || (readPose && !PlayerHeadPoint(entity, -1, hp, &source)))
         return false;
     const unsigned long long now = GetTickCount64();
     if (!g_headBoneAt || now - g_headBoneAt > 200)

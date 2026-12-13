@@ -472,10 +472,16 @@ inline float kHbAnim[kHbAnimParts][6] = {{1, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1},
 // Position") Per part, a low-pass on each bone's adjusted local rotation / position (time constant, s; 0 = off): slow,
 // large motion passes, fast jitter is filtered. Goes to 0 with the full-animation boost.
 inline float kHbAnimSmooth[kHbAnimParts][2] = {};
+// (2026-12-12, user: "a per bone group full animation blend amount") How far each part goes toward the full animation in
+// a special move (0 = its own strengths stay, 1 = all the way); the smoothing fades by the same share.
+inline float kHbAnimFull[kHbAnimParts] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 inline bool kHbAnimBoost = true;
 inline float kHbAnimBoostSeconds = 0.3f;
 inline char gHbAnimNote[96] = "";
-inline bool FirstPersonFeatures() { return !kThirdPersonMode && !kHeadBoneView; }
+// (2026-12-12, user: in First Person Head Bone "ADS isn't cancelled out in any way and reticle appears": the head bone mode is
+// first person -- the ADS / reload animation blocks, fire ready, manual reload and the shoulder-swap block apply there too;
+// only the head sticks (Animation off) stay out of it, checked where they run.)
+inline bool FirstPersonFeatures() { return !kThirdPersonMode; }
 // VIEW PROFILES (2026-12-06, user: "For the center column I want it to be profiles like we had for weapons in MOHW that
 // you can select through"). Every value in the Body column is kept per profile (settings.cpp: "P<n>.<key>" in the
 // ini); the profile row at the top of the column steps through them. Each profile also fixes and hides some settings:
@@ -486,7 +492,7 @@ inline bool FirstPersonFeatures() { return !kThirdPersonMode && !kHeadBoneView; 
 //   2 First Person Smoothed: as 1, with the view anchor settings shown (on by default) and, while it is on, the settings
 //     it overrides hidden (head movement moves the view, animation strength, the lean section).
 constexpr int kViewProfileCount = 4;
-inline int kViewProfile = 2; // (2026-12-10, user: First Person Smoothed is the default for now; Immersive stays selectable)
+inline int kViewProfile = 3; // (2026-12-13 alpha 3, user: First Person Head Bone is the default; earlier First Person Smoothed)
 inline bool kRecenterOnMenuExit = false; // (per profile) recenter + standing height when a menu closes (stereo.cpp)
 inline const char* const kViewProfileNames[kViewProfileCount] = {"Third Person", "First Person Immersive", "First Person Smoothed",
                                                                  "First Person Head Bone"};
@@ -548,9 +554,13 @@ inline char gWeaponNote[72] = "Prop_RightHand"; // live note (game thread)
 // Hand offsets (2026-11-28, user: the hands sat at the controller's tip, not the palm): the wrist target moved from the
 // controller's tracking origin (SteamVR's raw device pose) in the controller's own frame, cm, per hand (left, right):
 // forward (along the controller), up, outward (away from the body: left -x, right +x). stereo.cpp ARM IK.
-inline float kHandForwardCm[2] = {-15.0f, -15.0f};
-inline float kHandUpCm[2] = {4.5f, 4.5f};
-inline float kHandOutCm[2] = {3.5f, 3.5f};
+// (2026-12-13, user: "make the offsets now work from the wrist attachment and make the wrist attachment our default for
+// arm IK ... get rid of that setting and 0 out my hand offsets") The wrist target = the controller's render model "base"
+// (its bottom end) + these offsets, in the controller's axes; without a "base", from its tracking origin. game.cpp
+// WristInController.
+inline float kHandForwardCm[2] = {0.0f, 0.0f};
+inline float kHandUpCm[2] = {0.0f, 0.0f};
+inline float kHandOutCm[2] = {0.0f, 0.0f};
 // GRAB POINT (2026-12-10, user: "make it so the grip interaction is centered between the base of the controller and tip,
 // should just need a 1 time offset calibration"): where grabs test from (body slots, magazine, pouch, secondary grip),
 // halfway from the wrist target (above) to the controller's tip (its render model's "tip"), plus this adjustment along the

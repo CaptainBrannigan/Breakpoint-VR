@@ -1,4 +1,4 @@
-# Breakpoint VR DLL (v0.85 + work to 2026-12-10)
+# Breakpoint VR DLL (alpha 3, 2026-12-13)
 
 A `dxgi.dll` proxy for `GRB.exe` (DX11). Nothing in it patches game code (Denuvo): the only hooks are on system DLLs
 (Present in `dxgi.dll`, the game's own `xinput1_3.dll`). Game objects are changed only by data writes, by game
@@ -35,9 +35,9 @@ sharpening or any graphics setting.** Raise it before anything else (left column
 - **The game's ADS view option must be first person** (not over the shoulder). The ADS features were built and tested
   with first-person ADS only.
 - **Defaults** are the author's tested settings, built in (`default_settings.h`, generated from
-  `configs/defaults-2026-12-10/bpvr_settings.ini`): every key, the three view profiles, the weapon profiles and the
-  optic profiles. `bpvr_settings.ini` in the game folder is read over them, so a key it lacks keeps the built-in value.
-  The default view profile is First Person Smoothed.
+  `configs/alpha3-2026-12-13/bpvr_settings.ini`): every key, the four view profiles, the weapon, optic and NVG
+  profiles. `bpvr_settings.ini` in the game folder is read over them, so a key it lacks keeps the built-in value.
+  The default view profile is **First Person Head Bone**.
 - **Game graphics baseline** (left column, Rendering, "Apply the game graphics baseline"): writes the author's game
   graphics settings (`configs/defaults-2026-12-10/GRB.ini`) into `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`,
   then restart the game. Graphics only: the whole `[Quality And Performance]` section plus Temporal Injection and Fog
@@ -64,9 +64,30 @@ sharpening or any graphics setting.** Raise it before anything else (left column
   to another texture, seen in alternating eye).
 - **World markers** (tags, objectives) are placed by the game with its own camera, which the mod steers to your head
   (below), so they sit on their targets in the view.
-- **View profiles** (centre column, top): Third Person, First Person Immersive, First Person Smoothed (the default; the
-  head pinned to a smoothed anchor; Immersive is kept but not maintained for now). Each keeps its own values for the
-  whole Body column. One button recenters and sets the standing height; an option does it on leaving a menu.
+- **View profiles** (centre column, top): Third Person, First Person Immersive, First Person Smoothed, and **First
+  Person Head Bone** (the default; Immersive is kept but not maintained). Each keeps its own values for the whole Body
+  column. One button recenters and sets the standing height; an option does it on leaving a menu.
+- **First Person Head Bone** (the default view profile):
+  - **The camera rides the Head bone** (with an eye offset), and the head follows the camera: your headset's
+    rotation is layered on top of the animated head, and your real head movement goes into the body through full-body
+    IK (the spine leans first, then the hips shift and drop with the legs bending, the feet planted) instead of
+    moving the camera away from the head.
+  - **Head direction** ("Body follows hands and movement"): the view comes only from your turn (right stick) and the
+    headset, so the body turning never turns your view. The chest faces the point between your hands (within "Split:
+    chest turns at most" of where you look, held while the hands are down), the legs face the way you move (walking
+    backward past "Legs face movement within"), and while standing the feet turn to the chest once it's twisted past
+    its limit. The left stick moves you where you look; the game camera is steered to the chest, so other players see
+    where you aim. In vehicles the game keeps its whole animation (arms only).
+  - **Adjust animation for:** per body part (root, hips, legs, torso, neck/head, face, each arm, gear/weapon, each
+    hand's fingers), how much of the game's animation gets through: rotation about X / Y / Z and position X / Y / Z,
+    each 0 (held at the reference pose) to 1 (as animated); "Rotation Smoothing" / "Position Smoothing" (a time in
+    seconds) filter fast jitter; "Full Animation Amount" sets how far the part goes back to full animation during
+    special moves (jump / vault, going prone), blended over "Blend Time To Full Animation".
+  - **Motion sickness:** the animation that reaches your eyes is what makes this mode uncomfortable. **Reduce, or set
+    to 0, the rotation of the head (neck/head), torso, hips and root first, and to a lesser extent their position.**
+    The defaults already hold most of it. **Be careful raising the smoothing:** smoothed motion keeps moving after you
+    stop — the view drifts on for a moment when movement input stops — which is worse for motion sickness than the
+    jitter it removes. Keep it short (0.05–0.2 s) and only on the parts that shake.
 - **Head and camera:**
   - **Game camera follows the head** (Movement): the game camera only turns with the right stick, so the mod steers it
     with the virtual right stick to where your head looks (yaw and pitch), and your view turns with its own turn
@@ -97,8 +118,11 @@ sharpening or any graphics setting.** Raise it before anything else (left column
   - **Hands hold the gun as animated** (Arm IK): while a gun is held the weapon hand, and the off hand on the
     secondary grip, take the grip the game's own final pose has (learnt every frame); the off hand's palm sits on the
     gun's secondary-grip socket. The gun still follows the controller.
-  - **Grab point:** grabs test from halfway between the wrist target and the controller's tip (SteamVR's "tip" from
-    the controller's render model), with "Grab point adjust forward / up".
+  - **Wrist at the controller's base:** the wrist bone (the end of the forearm) sits on the bottom end of the
+    controller (SteamVR's "base" from the controller's render model), and only the hand turns with the controller. The
+    hand forward / up / outward offsets move it from there (0 by default).
+  - **Grab point:** grabs test from the controller itself, the midpoint of its length (between its "base" and "tip"),
+    not from where the hand is drawn; "Grab point adjust forward / up" nudge it.
 - **Aiming:** shots follow the gun, optional no spread / no recoil, ADS from lining the sights up with an eye, the
   game's ADS camera cancelled.
 - **Weapon profiles** (right column): per weapon (keyed by its skeleton) the gun offset and rotation, the sight
@@ -109,6 +133,13 @@ sharpening or any graphics setting.** Raise it before anything else (left column
   point, with a crosshair and the scope tube's shadow off axis). Zeroed on the shot line at 100 m by default, with
   elevation / windage. No second render: magnified optics lose sharpness with the power (`scopeview.cpp`,
   `shaders/scope_view.hlsl`). "Scope glass clears within" makes the optic's glass see-through at the hip.
+- **Night vision goggles** (Technical, Night vision / NVG profile): real holes cut through the goggles at the lenses
+  (a stencil cut on the goggles' own draws, so the housing stays lit and shadowed by the game), and **night vision
+  only through the lenses** with normal vision around them. Per NVG model: each lens on / off (mono NVGs), radius and
+  offset; a profile links to the NVG on you whenever it's edited. A new NVG model's parts are learnt with a brief
+  blink the first time it's lowered (d-pad right). "Thermal in both eyes" fixes heat vision showing in one eye;
+  "Lens Only Thermal (Faked)" keeps normal vision and draws the thermal palette inside the lenses (it follows
+  brightness, not heat).
 - **Manual reload:** the magazine out with the off hand, into the pouch or dropped / thrown, a new one from the pouch
   and seated.
 - **Grip Slots** (right column): 9 boxes (2 each on the stomach, chest, hips and shoulders, plus the magazine pouch),
@@ -140,6 +171,13 @@ sharpening or any graphics setting.** Raise it before anything else (left column
   doesn't re-check the key.
 - **First Person Immersive** isn't maintained for now; First Person Smoothed pins the head, so the head loses the
   movement animation (by design).
+- **First Person Head Bone:** standing still, the body's turn toward the chest / right stick is only in our pose;
+  other players see your real facing once you move (the game's own turn in place isn't used yet). Special moves are
+  recognised by the game's action classes found so far (jump / vault, going prone); climbing and vehicle entry aren't
+  identified yet.
+- **NVG parts** are learnt with a brief hide per session and model (the goggles can't yet be identified from their
+  mesh data directly).
+- **Conversations:** the forced background blur still shows.
 - **HUD elements** can't be placed one by one yet.
 - **Co-op is untested:** whether the shots from the gun are authoritative for other players is unknown.
 - **Render scale and the graphics baseline** apply after a game restart. The baseline looks for GRB.ini under
@@ -149,6 +187,16 @@ sharpening or any graphics setting.** Raise it before anything else (left column
 Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([your drive letter here]:\Steam\steamapps\common\SteamVR\bin\win64) to the game directory.
 
 # Versions
+
+## alpha 3 (2026-12-13)
+- **First Person Head Bone** becomes the default view profile: camera on the Head bone, the headset driving the head
+  and the body through full-body IK, head direction (view from your turn + headset, chest to the hands, legs to the
+  movement), per-part animation strengths, smoothing and full animation in special moves (from the game's action
+  manager).
+- Hands: the wrist at the controller's base, the grab point at the controller's middle; the grip slots and the
+  weapon's boxes drawn where they're tested; shots follow the gun in this mode (the pose is read once a frame).
+- NVG lens holes, night vision through the lenses, per-NVG profiles; thermal in both eyes, faked lens-only thermal.
+- Built-in defaults regenerated from `configs/alpha3-2026-12-13/bpvr_settings.ini`.
 
 ## v0.85 (2026-12-07)
 - View profiles, body slots, weapon profiles, HUD per eye fixes, built-in defaults, the game graphics baseline.

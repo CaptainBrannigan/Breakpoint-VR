@@ -33,6 +33,8 @@ bool LatestHead(HeadSample* out);
 bool LatestHands(HeadSample out[2]);
 // CONTROLLER TIP: the render model's "tip" in the controller's own frame (OpenVR axes: x right, y up, z back; m).
 bool ControllerTip(int side, float out[3]);
+// CONTROLLER BASE: the render model's "base" (its bottom end), same frame. False when the model has none.
+bool ControllerBase(int side, float out[3]);
 
 // Each eye's projection tangents (left/right/top/bottom, top < 0) and eye-to-head transform.
 struct EyeInfo

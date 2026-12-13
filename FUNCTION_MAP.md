@@ -4178,3 +4178,34 @@ Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
   4A1D278 0.24 s unknown (before some jumps); 4A39150 1-7 s constantly (user: turning); 4845940 the base on-foot action
   (runs all session); 484B350 -> 484B208 + 484B490 1-2 s with the base action stopped (user: going prone). Special
   (full animation): 4A32F18, 484B350, 484B208, 484B490.
+- **Head bone fixes (2026-12-12):** (1) HAND REBASE put the hands back onto the old head point (CentroidRaw) while stereo
+  measured them from the Head bone (g_headBonePos) -- a fixed world offset on both hands and the grab point (two-hand grip
+  missed by 14-17 cm while the box lit); now g_headBonePos in profile 3. (2) Decoupled, room -> world = Rz(W) * undo, not
+  through the animated head (its turn since recenter swung hands / gun). (3) FirstPersonFeatures() = !kThirdPersonMode
+  (head bone mode gets the ADS / reload anim blocks, fire ready, manual reload, shoulder-swap block); head sticks
+  excluded there by !kHeadBoneView. (4) Right stick: W's change shifts the held chest / legs facings and their
+  TimedYaws at once. (5) Per-part "Full Animation Amount" kHbAnimFull (boost * amount). Open: at the callback the gun's
+  node sat 7-20 cm from its driven bone 468 in profile 3 (0.000 m in the other profiles); the entity matrix's +Y = the
+  bone's (0 deg), the shots follow the bone.
+- **GRAB POINT from the controller only (2026-12-12, user: "the ik should only be an attach point, not an execution
+  point"):** t.grab = the controller's tracking origin + half its render-model tip (+ Grab point adjust), in the
+  controller's axes -- no longer the wrist target (hand offsets) based; RebaseHandTargets shifts it with t.pos so it
+  stays in the pose's frame. Slots, two-handed grip, magazines all test from it; the IK hand is only drawn there.
+  (Same day, user: "the wrist of the controller, not the mesh, so the halfway is always halfway the length of the
+  controller") -> t.grab = the midpoint of the render model's "base" and "tip" components (vr::ControllerBase, looked up
+  with the tip; "controller base:" log line); a model without "base" falls back to halfway wrist target -> tip.
+- **SHOTS FOLLOWED THE CHEST (2026-12-12, profile 3):** the pose was read twice per frame (stereo's PlayerHeadPoint, then
+  HeadBoneEye's), so IkFrame ran twice: the first run restored the game's gun bone 468 (RestoreGunBone), the second
+  measured it -> g_gunAim = the game's held gun (yaw ~ camera + 40, i.e. the chest), and "the gun's node 0.15-0.2 m from
+  that bone". HeadBoneEye(..., readPose) now skips the read when stereo already did it this frame.
+- **WRIST AT THE CONTROLLER'S BASE (kWristAtControllerBase, default on; user: wrist bone at "the exact base of the
+  controller ... Only the hand should follow the direction"):** game::WristInController = render model "base" (Quest+:
+  (+-0.3, -0.3, 14.9) cm, OpenVR axes) + Wrist adjust forward / up / outward; stereo places both hand targets with it,
+  the grab point undoes it. The per-hand Forward / Up / Out offsets are only used (and shown) when it's off.
+- **2026-12-13:** the wrist at the controller's base is always on (toggle + Wrist adjust removed); the per-hand
+  Forward / Up / Out offsets are now measured from the base (all profiles zeroed in the user's ini and
+  default_settings.h; backup in the session scratchpad). SLOTS VIEW in profile 3: g_w2t (world -> tracking for the
+  drawn boxes) was the other profiles' (old head point + game camera yaw) while hands / grab point use the Head bone
+  eyes + Rz(W) * undo -> drawn boxes sat away from where the grab is tested; the head bone block now sets g_w2t from its
+  own anchor / place. The weapon boxes were already on the gun's sockets (wb-HandLeft, the magazine home, the gun's
+  root rotation).

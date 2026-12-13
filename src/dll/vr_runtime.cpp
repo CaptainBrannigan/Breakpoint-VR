@@ -125,6 +125,10 @@ bool LoadOpenVr()
 std::mutex g_tipMutex;
 bool g_tipValid[2] = {};
 float g_tipLocal[2][3] = {};
+// CONTROLLER BASE (2026-12-12, user: the grab point "halfway the length of the controller" -- from the controller's own
+// bottom end, not the hand's wrist): the render model's "base" component, looked up with the tip.
+bool g_baseValid[2] = {};
+float g_baseLocal[2][3] = {};
 
 void RefreshTips(::vr::IVRSystem* system)
 {
@@ -163,10 +167,18 @@ void RefreshTips(::vr::IVRSystem* system)
         ::vr::RenderModel_ControllerMode_State_t mode{};
         ::vr::RenderModel_ComponentState_t state{};
         const bool ok = name[0] && models->GetComponentStateForDevicePath(name, "tip", source, &mode, &state);
+        ::vr::RenderModel_ComponentState_t baseState{};
+        const bool okBase = name[0] && models->GetComponentStateForDevicePath(name, "base", source, &mode, &baseState);
         lastDevice[side] = d;
         lastModel[side] = name;
         std::lock_guard<std::mutex> lock(g_tipMutex);
         g_tipValid[side] = ok;
+        g_baseValid[side] = okBase;
+        if (okBase)
+            for (int k = 0; k < 3; ++k)
+                g_baseLocal[side][k] = baseState.mTrackingToComponentLocal.m[k][3];
+        BPVR_LOG("controller base: %s hand: %s%.1f %.1f %.1f cm from the tracking origin", side ? "right" : "left", okBase ? "" : "NOT FOUND -- ",
+                 g_baseLocal[side][0] * 100.0f, g_baseLocal[side][1] * 100.0f, g_baseLocal[side][2] * 100.0f);
         if (ok)
             for (int k = 0; k < 3; ++k)
                 g_tipLocal[side][k] = state.mTrackingToComponentLocal.m[k][3];
@@ -717,6 +729,15 @@ bool ControllerTip(int side, float out[3])
     memcpy(out, g_tipLocal[side], sizeof(g_tipLocal[side]));
     return true;
 }
+bool ControllerBase(int side, float out[3])
+{
+    std::lock_guard<std::mutex> lock(g_tipMutex);
+    if (side < 0 || side > 1 || !g_baseValid[side])
+        return false;
+    memcpy(out, g_baseLocal[side], sizeof(g_baseLocal[side]));
+    return true;
+}
+
 
 bool LatestHands(HeadSample out[2])
 {
