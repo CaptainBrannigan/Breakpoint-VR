@@ -130,7 +130,7 @@ uintptr_t DrbEnabled(uintptr_t self, uintptr_t ctx)
 {
     const uintptr_t game = g_origDrbEnabled(self, ctx);
     ++g_drbAsked;
-    if ((game & 0xFF) && !settings::kDepthRangeBlur)
+    if ((game & 0xFF) && !settings::kDepthRangeBlur && (settings::FirstPersonFeatures() || bpvr::game::CutsceneOn())) // (first person, and cutscenes whatever the profile)
     {
         ++g_drbBlocked;
         return 0;
@@ -232,6 +232,14 @@ void DrbFrame()
         const long long asked = g_drbAsked.exchange(0), blocked = g_drbBlocked.exchange(0);
         if (blocked)
             BPVR_LOG("depth range blur: asked %lld times in 30 s, %lld dropped", asked, blocked);
+        // (2026-12-13: 3 objects found, 1 hooked and never asked -- not the one in use. Not asked in 30 s: look again, hooking
+        // every object with the class's vtable.)
+        if (!asked && !settings::kDepthRangeBlur && !g_drbScanning.load() && now - g_drbLastScan > 120000) // (a 4 s scan: every 2 min at most)
+        {
+            g_drbLastScan = now;
+            g_drbScanning.store(true);
+            std::thread(DrbScan).detach();
+        }
     }
 }
 // Background thread.

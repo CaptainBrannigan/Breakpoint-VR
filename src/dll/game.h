@@ -131,12 +131,15 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
 // FIRST PERSON HEAD BONE: the eyes' centre at the Head bone + its offset (headPos: the bone itself). readPose: read the
 // player's pose for it (PlayerHeadPoint) -- false when this frame already did: a second read runs the frame callback twice.
 bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3] = nullptr, bool readPose = true);
+bool HeadBoneWorldView(double pos[3], float rot[4]); // CUTSCENE HEAD VIEW: the Head bone, world, in view axes
 void SetHeadBoneIkTarget(const float deltaWorld[3], const float headRotWorld[4]); // HEAD BONE BODY IK: the headset pivot's movement, its rotation
 void ResetHeadBoneIkNeutral();                                                    // (the recenter)
 // HEAD BONE VIEW: the animated Head's world rotation (before the headset's turn); the chest's world yaw under it and
 // whether the body is decoupled from the view (HEAD DIRECTION).
-bool HeadBoneAnimRotation(float q[4], float* bodyYaw = nullptr, bool* decoupled = nullptr);
+bool HeadBoneAnimRotation(float q[4], float* bodyYaw = nullptr, bool* decoupled = nullptr, int* baseKind = nullptr, float seatView[4] = nullptr); // (baseKind: 0 animated head, 1 on foot decoupled, 2 the seat frame)
 bool HeadBoneBodyYaw(float* yaw); // HEAD DIRECTION: the chest's world yaw, when decoupled -- the game camera is steered there
+bool HeadBoneIkReach(float* metres); // BODY FOLLOWS (head bone): the head's horizontal reach in the body IK
+void SetFollowStick(float stickX, float stickY); // BODY FOLLOWS (head bone): the walking input (game camera frame)
 // SKELETON TOOLS (2026-11-27): what the skeleton viewer (skelview.cpp) draws, published by the game thread each frame
 // while the viewer is on. Bones in the character's frame (model space: y forward, z up), from the pose the eyes
 // follow (settings::kPoseSource).
@@ -277,6 +280,16 @@ bool BackMenuOpen(); // either back menu is active (false until the manager is f
 // The manager itself: [GRB.exe+5B54A38] = manager + 0x30 (set by its constructor GRB.exe+20FAC10).
 constexpr uintptr_t kStateManagerGlobal = 0x5B54A38;
 int MenuPageId();                  // the page on screen: 0 = none (gameplay), -1 = the manager isn't known yet
+// CUTSCENES (game.cpp cutscene): the cinematic manager / input action set say a cutscene has the camera. CutsceneUpdate once a
+// frame (stereo.cpp FrameUpdate: reads and logs changes); CutsceneOn = its last answer, any thread.
+bool CutsceneUpdate(bool worldUp); // worldUp = the player camera is active (the start menu holds the same input set)
+bool PlayingInWorld();             // in the world, no cutscene, no menu page (the backdrop learner's gameplay time)
+bool CutsceneOn();
+void ReticleReaderFrame(uintptr_t gunEnt, int sight, int scopeMode); // RETICLE READER: the gun's reticle pieces, every 0.5 s
+void ReticleDrawn(uintptr_t view);   // RETICLE READER: the game drew this reticle view (from hudeye)
+uintptr_t CurrentReticleView();     // RETICLE READER: the reticle view for the optic + mode now (0 = none)
+void ReticleViewCreated(void* resource, void* view); // RETICLE REGISTRY: a shader view the game just made (ID3D11Resource*, ID3D11ShaderResourceView*)
+void ReticleCreatedFrame();                           // RETICLE REGISTRY: hash / keep / let go, every Present
 const char* MenuPageName(int id);  // for the log
 
 } // namespace bpvr::game

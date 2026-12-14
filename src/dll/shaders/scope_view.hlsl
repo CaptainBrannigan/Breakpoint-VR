@@ -18,9 +18,11 @@ cbuffer Scope : register(b0)
     float4 Params;  // x = uv y per uv x for a round mark (half width / half height in pixels); y = 1: the objective below
     float4 Centre2;  // SCOPE TUBE: the objective lens's disc as this eye sees it (magnified; Params.y = 1)
     float4 Inverse2;
+    float4 Extra;    // GAME RETICLE: x = brightness (Params.z = 1: the game's reticle in t1, Params.w = its half width in uv x)
 };
 
 Texture2D Source : register(t0);
+Texture2D ReticleTex : register(t1); // GAME RETICLE: the game's own reticle (additive glow on black)
 SamplerState Linear : register(s0);
 
 struct VSOut
@@ -39,6 +41,17 @@ VSOut VSMain(uint id : SV_VertexID)
     return o;
 }
 
+
+// GAME RETICLE (2026-12-13): the game's reticle texture centred on the zero point, Params.w = its half width in uv x;
+// rgb = the glow (the game draws it additive), gamma-encoded for the back buffer. 0 outside it.
+float3 GameReticle(float2 uv)
+{
+    float2 q = (uv - Reticle.xy) / float2(Params.w, Params.w * Params.x);
+    if (abs(q.x) > 1.0 || abs(q.y) > 1.0)
+        return float3(0.0, 0.0, 0.0);
+    float3 t = ReticleTex.SampleLevel(Linear, q * 0.5 + 0.5, 0).rgb * Extra.x;
+    return pow(saturate(t), 1.0 / 2.2);
+}
 float4 PSMain(VSOut i) : SV_Target
 {
     float2 d = i.uv - Centre.xy;
@@ -47,6 +60,14 @@ float4 PSMain(VSOut i) : SV_Target
     clip(1.0 - r2);
     if (Reticle.w < 1.5)
     {
+        if (Params.z > 0.5)
+        {
+            // GAME RETICLE, holographic: its glow over the scene (alpha = its brightest channel: rgb + scene * (1 - a))
+            float3 g = GameReticle(i.uv);
+            float ga = max(g.r, max(g.g, g.b));
+            clip(ga - 0.004);
+            return float4(g / max(ga, 1e-3), ga);
+        }
         // HOLOGRAPHIC: a glowing red dot on the zero point, blended over the scene, only inside the window.
         float2 q = (i.uv - Reticle.xy) / float2(Reticle.z, Reticle.z * Params.x);
         float r = length(q);
@@ -77,6 +98,8 @@ float4 PSMain(VSOut i) : SV_Target
     float2 a = abs(p);
     bool hair = a.x < fine || a.y < fine;
     bool post = (a.y < heavy && a.x > 0.4) || (a.x < heavy && a.y > 0.4);
+    if (Params.z > 0.5)
+        return float4(saturate(c + GameReticle(i.uv)), 1.0); // GAME RETICLE, magnified: added to the picture
     if (hair || post)
         c = float3(0.0, 0.0, 0.0);
     return float4(c, 1.0);

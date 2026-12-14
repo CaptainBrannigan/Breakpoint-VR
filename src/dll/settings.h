@@ -38,11 +38,20 @@ inline bool kAerInVehicles = true;
 // with the game code that binds them.
 inline const char* const kTraceButtonNames[3] = {"Off", "D-pad right (NVG)", "RB (shoulder swap)"};
 inline int kTraceButton = 0; // (2026-12-11: off -- NVG (main view +0x98 / +0x9C) and the shoulder side (+0x18DC) are found)
-// SHOULDER SIDE WATCH (game.cpp SideFlagFrame): the controller state's desired side (+0x18DC) guard-watched for its writers.
-inline bool kWatchShoulderSide = true;
+// FRAME TIMING (perf.h, 2026-12-14): every 5 s while stereo runs, the frame pacing and the mod's own time per frame.
+inline bool kLogFrameTiming = true;
+inline char gFrameTimingNote[96] = "-";
+// WEAPON SELECT WATCH (game.cpp weaponwatch, diagnostic): 3 s after a key 1 / 2 / 3 or pad Y, the writes into the player's
+// weapon component are logged with their writers.
+inline bool kWatchWeaponSelect = true;
 // BLOCK AUTOMATIC SHOULDER SWAPS (game.cpp sidewatch, 2026-12-11; user: "We do stop the automatic switches"): the game's
 // "set side" setter GRB.exe+35FBD00 (cover's swaps) is turned into a no-op in first person; RB's toggle is untouched.
 inline bool kBlockAutoShoulder = true;
+// NO AUTO COVER (game.cpp coverblock; 2026-12-13, user: "We need to totally disable auto cover, it grabs the player, breaks
+// hand holds on rifles, and caused me to lose first person briefly"): the player's cover state never passes its entry test
+// (the game's cover detection doesn't even run). First person only; off = the game's own.
+inline bool kNoAutoCover = true;
+inline char gNoCoverNote[48] = "";
 inline long long gAutoShoulderBlocked = 0;
 inline volatile bool gInVehicle = false; // the player entity attached to a parent (game.cpp)
 // STEREO HEADLIGHT NULL SKIP (dashboard Bug fixes; stereo.cpp, 2026-12-10 night): the two-view crash at GRB.exe+0x2597C2 (projected lights: car lights,
@@ -53,21 +62,7 @@ inline char gProjectorFixNote[96] = "nothing caught yet";
 // THERMAL IN BOTH EYES (stereo.cpp, 2026-12-11): the NVG's heat mode sets the main view's +0x98 (1) and +0x9C (0x100)
 // only; our second view never gets them, so heat showed in the left eye alone. Copied to the second view every frame.
 inline bool kThermalBothEyes = true;
-// NVG PIECES (game.cpp MeshHideFrame, 2026-12-11): the goggles are three mesh pieces on the player entity, present only
-// with the NVG on (mesh lists 10:21 off / 10:22 on). Test: hide one (or all) to see which is the glass.
-inline const char* const kNvgHideNames[8] = {"Off", "Added piece 1", "Added piece 2", "Added piece 3", "Added piece 4", "Added piece 5", "Added piece 6", "All added pieces"};
-inline char gNvgPiecesNote[96] = "put the NVG on to see its pieces";
-// GLASS HUNT (hudeye.cpp, 2026-12-11): halving search over the pixel shaders (then the draws) that draw geometry.
-inline char gGlassHuntNote[128] = "look at the glass, then start";
-// HEAT HUNT (game.cpp, 2026-12-11; user: no thermal glow on the player's own body / NVG / helmet): the value that makes a mesh
-// warm in thermal, by halves over the float values of the player's mesh pieces and their render nodes.
-inline char gHeatHuntNote[128] = "thermal on, look at your body / NVG, then start";
-// HEAT TEST (game.cpp heathunt::TryFrame, 21:06 compare: body vs gun): 1 = clear the component flag bit 0x40 (+0x58: set on
-// all 27 body pieces, on none of the 11 gun pieces), 2 = the render node's +0x80 set to the gun's value (0.347; body 0.101),
-// 3 = both -- on the player's own mesh pieces, put back when off.
-inline int kHeatTest = 0;
-inline const char* const kHeatTestNames[4] = {"Off", "Clear flag 0x40", "Node +0x80 = gun's", "Both"};
-// NVG DRAW FINDER (hudeye.cpp, 2026-12-11): hides the added pieces (MeshHideFrame) for a few frames at a time.
+// NVG PART LEARNING / CULLING TRACE (culltrace.cpp): the added NVG pieces hidden (MeshHideFrame) for a few frames at a time.
 inline volatile bool gNvgForceHide = false;
 inline volatile int gNvgAddedCount = 0; // (game.cpp MeshHideFrame) how many pieces the last gear change added
 inline char gCullTraceNote[128] = "NVG on and down, then press";
@@ -93,6 +88,16 @@ inline bool kNvgLensView = true;
 // lens circles -- normal vision around them, but fake heat (the palette follows visible brightness, not heat).
 inline bool kThermalFill = false;
 inline volatile bool gThermalWanted = false; // (the game has thermal on: its flag seen set in the last 10 frames)
+// THERMAL MODES (nvg.cpp, 2026-12-13; user: "add alternate heat modes, white hot and black hot"): the game's own grey
+// thermal looks, which its goggles never switch on -- the thermal pass's shader swapped for a patched copy of itself.
+// 0 = the game's colour palette, 1 = white hot (hot = brighter), 2 = black hot (the same, inverted). Not with the faked
+// lens-only thermal (that one never runs the game's thermal pass).
+inline int kThermalMode = 0;
+inline const char* const kThermalModeNames[3] = {"Game's palette", "White hot", "Black hot"};
+// THERMAL SHADERS (nvg.cpp, diagnostic toward cooling the player's own body in thermal): the game's pixel shaders that have a
+// thermal branch are saved to bpvr_thermal\\ as the game makes them (once each, at most 600), to be read offline.
+inline bool kSaveThermalShaders = true;
+inline char gThermalSaveNote[64] = "on from game start; saves as shaders load";
 inline bool kNvgLensLeft = true, kNvgLensRight = true;
 inline float kNvgLensRadiusL = 18.0f, kNvgLensRadiusR = 18.0f;
 inline float kNvgLensXL = 0.0f, kNvgLensYL = 0.0f, kNvgLensXR = 0.0f, kNvgLensYR = 0.0f;
@@ -100,15 +105,13 @@ inline bool kNvgLensSwapEyes = false; // two views: which stencil target is the 
 inline int kNvgStencilBit = 7;        // the stencil bit the circles use (one the game leaves alone)
 inline char gNvgCutNote[128] = "learn the NVG's parts first";
 inline volatile bool gNvgLearning = false; // (culltrace.cpp) a learning or trace run is reading the game's args: the cut stands aside
-inline char gNvgDrawsNote[128] = "NVG on and down, then press";
-// (hudeye.cpp NoteArgsBuffer) the indirect args buffers' descriptions logged while on; switching on logs them again.
-inline bool kLogArgsBuffers = false;
-inline int kNvgHide = 0;
 inline bool AerOn() { return kAlternatingEye || (kAerInVehicles && gInVehicle); }
 inline int ProjectionMode() { return AerOn() ? 2 : 0; }
 inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbacks (Map READ on the immediate context) wait
                                            // for the GPU instead of coming back "still drawing" and being skipped. Fixes
                                            // the AER pop-in (live 2026-11-26, no fps cost seen; readback.cpp)
+// (2026-12-14: in AER only, and each read waits at most this long -- in normal stereo the waits took 32-40 s a minute.)
+inline float kReadbackWaitMaxMs = 3.0f;
 inline bool kTaaPerEyeHistory = true;      // each eye its own TAA history, previous camera and ping-pong in the game's one
                                            // TAA object (taa.cpp); off: the eyes share it as the game does (ghosting)
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
@@ -128,6 +131,51 @@ inline char gDofNote[32] = "";
 // except the character and player ... doesn't work correctly with our mod"; postfx.cpp): the game's PFX_DepthRangeBlur
 // (class vtable GRB.exe+4A580B0), a separate effect from the depth of field. Off = its pass is never added.
 inline bool kDepthRangeBlur = false;
+// CONVERSATION BACKDROP (hudeye.cpp, 2026-12-13): the NPC conversation's blurred backdrop (a full-screen pass into the final
+// image that only draws during a conversation); off = skipped.
+inline bool kConversationBackdrop = false;
+// CONVERSATIONS IN THIRD PERSON (2026-12-13, user: "enable third person for those conversations we disabled that blur on for
+// now, and allow the camera director to do its thing"): while an NPC conversation (menu page 0x17) is up, the Third Person
+// view profile is put in force over the user's own -- so the game's dialogue camera, depth blur and backdrop all run as
+// the game means them (the three "1st person: conversation ..." settings are first-person-only and drop out by
+// themselves) -- and the user's profile comes back when it closes. Never saved as the user's profile.
+inline bool kConversationThirdPerson = true;
+void SetTemporaryViewProfile(int p); // p = a view profile to put in force for now, -1 = back to the user's own
+inline volatile bool gTemporaryProfile = false; // a view profile is in force for now (a conversation): the game runs the scene whole
+// CUTSCENES (game.cpp cutscene, stereo.cpp SCENE VIEW; 2026-12-14). User: "In the very first cutscene of the game it seems
+// the camera is flipped around 180 degrees" (the first-person view stayed on: the eyes on the head bone with our own yaw);
+// then: "If we can be in 3d, that's fine, but the cinematic manager needs to have authoritative positioning on ... camera
+// transform specifically", "to include rotation". While the game's cinematic manager runs a cinematic:
+//   0 Off: nothing changes (your view profile stays).
+//   1 Stereo, the game's camera: the Third Person profile is put in force (as for conversations) and the eyes take the
+//     game camera's whole transform -- position and full rotation (pitch and roll too), not only its yaw.
+//   2 Flat screen: the game's own picture on the flat screen, as for menus.
+inline int kCutsceneView = 1;
+inline const char* const kCutsceneViewNames[3] = {"Off (your view)", "Stereo, the game's camera", "Flat screen"};
+// SCENE HEAD LOOK: in a scene that has the camera (a cutscene, or a conversation in third person), the headset's turn and
+// movement since the scene began go on top of the scene camera (on), or the eyes are the scene camera exactly (off).
+inline bool kSceneHeadLook = true;
+// A scene has the camera now (set by stereo.cpp FrameUpdate): the eyes are the game camera's transform (SCENE VIEW), and
+// the camera steering and the third-person head follow are off.
+inline volatile bool gSceneView = false;
+inline char gCutsceneNote[96] = "";
+// CUTSCENE HEAD VIEW (stereo.cpp SCENE VIEW, game.cpp HeadBoneWorldView; 2026-12-14, user: "if the player skeleton is
+// present, and within x meters, keep the camera on the head. With that option, an option to accept head animation or not.
+// Outside of that distance restore the camera to the cinematic control."). In a cutscene shown in stereo, while the
+// scene camera is within kSceneHeadMeters of the player's Head bone (0.5 m more to leave, so it doesn't flip at the
+// edge), the eyes are on the Head bone (+ the user's own eye offset) instead of the scene camera, and the body pieces
+// the user's own first-person profile hides are hidden. kSceneHeadAnim: the animated head's rotation is the view's base
+// (the headset's turn on top), or only its position -- the base is then the head's level facing when the head view began.
+// Only when the user's own view profile is a first-person one.
+inline bool kSceneHeadView = true;
+inline float kSceneHeadMeters = 3.0f;
+inline bool kSceneHeadAnim = true;
+inline volatile bool gSceneHeadView = false; // the eyes are on the head in a cutscene now
+inline char gSceneHeadNote[64] = "";
+inline float gUserEyeCm[3] = {0.0f, 9.25f, 6.15f}; // the user's own profile's eye offset from the Head bone (right / forward / up)
+int UserViewProfile(); // the user's own view profile (also while a temporary one is in force)
+// CONVERSATION CAMERA (game.cpp dlgcam): the game's dialogue camera (its shots, position, FOV); off = its update skipped.
+inline bool kConversationCamera = false;
 inline char gDrbNote[32] = "";
 inline bool kGlobalIllumination = true;    // global illumination (not in the menu; off = 0, logged presets show its scale)
 inline bool kVolumetricFog = true;         // volumetric fog (the menu's lowest still has it): off = 0
@@ -243,12 +291,15 @@ inline float kMagRangeCm = 8.0f;
 inline float kMagLockRangeCm = 6.0f;
 inline float kMagSeatRangeCm = 2.0f;
 inline float kMagGripBreakCm = 25.0f; // the hand this far from the magazine on the line lets go of it
-// THE POUCH GRAB (MOHW's MagazinePouchGrab): 0 kept where it sat relative to the hand; 1 snapped into the hand at the hold
-// but slid along the magazine's own vertical (the magwell line) to where the hand gripped it; 2 snapped at the hold. The
-// hold: the magazine turned as the hand last held one pulled from the gun (else as grabbed), then by kMagHoldDeg (pitch,
-// yaw, roll about the gun's right / up / forward at the magazine), moved kMagHoldCm (right, forward, up) from the hand.
-// Snaps glide in over 160 ms.
-inline int kPouchGrab = 0;
+// THE POUCH SNAP (MOHW's MagazinePouchGrab; 2026-12-13, user: "magazines from the ammo pouch need to snap to the hand"):
+// 0 snapped into the hand at the hold (the default); 1 snapped at the hold but slid along the magazine's own vertical (the
+// magwell line) to where the hand gripped it; 2 off -- kept where it sat relative to the hand. The hold: the magazine
+// turned as the hand last held one pulled from the gun (else as grabbed), then by kMagHoldDeg (pitch, yaw, roll about the
+// gun's right / up / forward at the magazine), moved kMagHoldCm (right, forward, up) from the hand. Snaps glide in over
+// 160 ms. (A new key: the old "PouchGrab" was 0 = as grabbed by default, which left the magazine floating off the hand.)
+inline bool kPouchMagShown = true; // (2026-12-14) the magazine resting on the pouch while the gun is empty: shown (all guns)
+inline int kPouchSnap = 0;
+inline const char* const kPouchSnapNames[3] = {"At the hold", "At the grip's height", "Off (as grabbed)"};
 inline float kMagHoldCm[3] = {5.0f, 8.5f, 15.0f};
 inline float kMagHoldDeg[3] = {25.0f, 0.0f, 15.0f};
 // BODY SLOTS (2026-12-06, user: "implement our MOHW and AVP body slots, except as boxes rather than a circular radius. 2
@@ -265,6 +316,29 @@ constexpr int kSlotPouch = 8;
 inline const char* const kSlotNames[kSlotCount] = {"Left stomach",  "Right stomach", "Left chest",     "Right chest",   "Left hip",
                                                    "Right hip",     "Left shoulder", "Right shoulder", "Magazine pouch"};
 inline int kSlotEdit = 0;            // the dashboard's slot selector (which slot the rows below it edit)
+// (2026-12-14, user: move the gun grip settings "(per gun still) into the grip slot section") The selector also picks the
+// gun's two boxes (kSlotCount = magazine box, kSlotCount + 1 = grip box); their rows stay per weapon (settings.cpp PerWeapon).
+inline const char* const kSlotEditNames[kSlotCount + 2] = {"Left stomach", "Right stomach", "Left chest", "Right chest", "Left hip",
+                                                       "Right hip", "Left shoulder", "Right shoulder", "Magazine pouch",
+                                                       "Gun: magazine box (this gun)", "Gun: grip box (this gun)"};
+// MOVABLE ATTACHMENTS (2026-12-14, v0.1; game.cpp ATTACHMENTS; user: "if a player grabs the grip box of an attachment
+// wherever they move that socket to becomes that rifle's new attachment point. On rails only allows forward/backward
+// movement from the current position, free allows any position"). With kAttachMove on, each attachment socket the gun
+// has gets a grab box; the off hand's grip in one drags it, and its offset (cm, the gun's frame: right / forward along the
+// barrel / up) is saved per weapon (settings.cpp PerWeapon: keys "Attach<n>...").
+constexpr int kAttachCount = 5;
+inline const char* const kAttachNames[kAttachCount] = {"Scope", "Side rail", "Underbarrel / foregrip", "Muzzle device", "Stock"};
+// (2026-12-14, user: "Instead of two modes make it a single on/off mode, and give each axis an inline lock toggle and reset
+// button"; "Include a rotation offset".) Locks are per attachment type (not per weapon): position x / y / z, then
+// rotation pitch (about x) / yaw (about z) / roll (about y, the barrel). Rotations start locked.
+inline bool kAttachMove = false;
+inline int kAttachEdit = 0;
+inline float kAttachOffCm[kAttachCount][3] = {};
+inline float kAttachRotDeg[kAttachCount][3] = {}; // per weapon: pitch / yaw / roll about the socket, the gun's axes
+inline bool kAttachLock[kAttachCount][6] = {{false, false, false, true, true, true}, {false, false, false, true, true, true},
+                                            {false, false, false, true, true, true}, {false, false, false, true, true, true},
+                                            {false, false, false, true, true, true}};
+inline char gAttachNote[96] = "-";
 inline bool kShowBodySlots = false;  // the slot view: every box drawn where it is (slotview.cpp)
 inline float kSlotOffCm[kSlotCount][3] = {{-12, 14, 0}, {12, 14, 0},  {-12, 14, 0}, {12, 14, 0}, {-22, 0, -8},
                                           {22, 0, -8},  {0, -14, 12}, {0, -14, 12}, {0, 30, 5}};
@@ -364,9 +438,45 @@ inline float kOpticZeroM = 100.0f;
 inline float kOpticElevCm = 0.0f;
 inline float kOpticWindCm = 0.0f;
 inline float kOpticDotMoa = 2.0f;
+// GAME RETICLE (2026-12-13, user: put the reticles found in our optic): the game's own reticle texture for this optic +
+// mode (game::CurrentReticleView) in place of the dot / crosshair: its full width as seen, in degrees (0 = the placeholder),
+// and a brightness.
+// RETICLE CHOICE (2026-12-13, user: "an option on which reticle to use, either our custom, or ... any of the already
+// discovered reticles"), per optic profile (and its Alternate: copy): 0 = the game's (learnt for this optic + mode), 1 =
+// ours (the dot / crosshair), 2.. = discovered reticle n (numbered in bpvr_reticles.txt, kept across sessions). The names
+// are filled in by the reader (game.cpp RefreshReticleNames), "(not loaded)" when that reticle isn't on hand this session.
+constexpr int kReticleChoices = 18;
+inline char gReticleNames[kReticleChoices][48] = {"Game's (learnt)", "Ours (dot / crosshair)"};
+inline const char* kReticleChoiceNames[kReticleChoices] = {
+    gReticleNames[0],  gReticleNames[1],  gReticleNames[2],  gReticleNames[3],  gReticleNames[4],  gReticleNames[5],
+    gReticleNames[6],  gReticleNames[7],  gReticleNames[8],  gReticleNames[9],  gReticleNames[10], gReticleNames[11],
+    gReticleNames[12], gReticleNames[13], gReticleNames[14], gReticleNames[15], gReticleNames[16], gReticleNames[17]};
+inline int kOpticReticle = 0;
+inline int kOpticAltReticle = 0;
+inline float kOpticReticleDeg = 2.5f;
+inline float kOpticReticleGain = 1.0f;
 // SCOPE TUBE (magnified only): the objective lens this far ahead of the window, the same size -- the picture only where
 // both line up from the eye (the scope shadow off its axis). 0 = none.
 inline float kOpticTubeCm = 12.0f;
+// OPTIC ALTERNATE (2026-12-13; user: a scope with a magnifier "triggers from ADS+Right dpad"; then: "call the setting
+// 'Optic Alternate' with the same settings as the base optic, so we can select between holo and magnified as well as
+// change the offsets"). Live 10:51-10:52: each ADS + d-pad right flips the gun item's +0x9C between 2 and 1 (the game's
+// sight in use; with it a byte at [item+0x2D0]+0xC2 and the flip angles on gun component vtable GRB.exe+4A3D528
+// +0x3D0 / +0x3D4). Then (user: "if you have the exact value to look for optic mode, go ahead and get rid of that manual
+// setting"): the scope attachment's own mode -- [[gun item +0xD8]] +0x88 + 4 * 4, the scope slot -- 0 = the base set, else
+// the alternate set below (live: mode 0 with sight 2, mode 1 with sight 1, flipping together).
+inline char gOpticAlternateNote[64] = "";
+inline int kOpticAltSight = 2;
+inline float kOpticAltMag = 4.0f;
+inline float kOpticAltLensCm[3] = {0.0f, 0.0f, 4.0f};
+inline float kOpticAltLensRadiusCm = 1.6f;
+inline float kOpticAltZeroM = 100.0f;
+inline float kOpticAltElevCm = 0.0f;
+inline float kOpticAltWindCm = 0.0f;
+inline float kOpticAltDotMoa = 2.0f;
+inline float kOpticAltReticleDeg = 2.5f;
+inline float kOpticAltReticleGain = 1.0f;
+inline float kOpticAltTubeCm = 12.0f;
 inline char gOpticProfileNote[96] = "no optic yet";
 // The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.
 void SetActiveOptic(unsigned long long key);
@@ -407,13 +517,15 @@ unsigned long long FindNvg(const std::vector<unsigned long long>& onPlayer, std:
 inline const char* const kHandoffNames[3] = {"Nothing", "Below the shoulders", "Everything"};
 inline int kHandoffSeated = 1;
 inline int kHandoffBoarding = 2;
+// SEAT HEAD (game.cpp, First Person Head Bone; 2026-12-13, user: driving with the hand-off at "Below the shoulders" / "Nothing"
+// "was allowing head animation through"): in a seat with the hand-off below Everything the head is ours -- the view turns
+// with the vehicle and the headset only (game.cpp SeatHeadRotation), and the head's place in the vehicle is low-passed over
+// this many seconds (0 = as animated): the torso's sway and bob don't reach the eyes.
+inline float kSeatHeadSmoothSeconds = 0.5f;
 inline float kBoardingSeconds = 2.5f;
 inline char gHandoffNote[96] = "";
 // RECORD ANIMATION INPUTS (game.cpp SigOpenWindow): the button logs every animation graph input that changes for 10 s.
 bool ConsumeRecordInputsButton();
-int ConsumeGlassHuntButton(); // GLASS HUNT (hudeye.cpp): 1 start, 2 glass gone, 3 still there, 4 stop
-int ConsumeHeatHuntButton();  // HEAT HUNT (game.cpp): 1 start, 2 glow gone, 3 still there, 4 stop
-bool ConsumeNvgDrawsButton(); // NVG DRAW FINDER (hudeye.cpp)
 bool ConsumeCullTraceButton(); // CULLING TRACE (culltrace.cpp)
 bool ConsumeNvgLearnButton(); // NVG PART LEARNING (culltrace.cpp)
 // VR AIM (2026-11-29; game.cpp VR AIM): the shots leave the gun's wb-Muzzle along its barrel (the player's shot
@@ -545,6 +657,31 @@ inline float kScopeGlassDist = 0.15f;
 // (ADS from alignment) no longer hold LT: the ADS speed multipliers apply instead, and LT stays the game's own ADS at
 // its own speed. (The root hold and the strafe-hold test went in the same refactor.)
 inline bool kShooterStance = false;
+// THIRD PERSON, REMADE (2026-12-13, user: "remake the third person profile, basing it off our newest first person, with
+// everything 100 percent game animation except the head and neck. In third person we restore reticle aim and use head look
+// to aim(inputs still allowed)"). In Third Person:
+//   - the game's whole animation plays untouched: no pose edit runs but the head and neck below (game.cpp ApplyPoseEdits),
+//     and arm IK, the gun on the controller, shots from the gun, ADS from alignment, the old head lock and the shooter
+//     stance are masked where they run (the helpers below: the settings themselves are never written);
+//   - the game's own aim: its ADS, its reticle, its shots from the camera through the reticle;
+//   - the game camera is steered to where the headset looks (stereo.cpp CAMERA STEER, always in this profile); the turn
+//     stick still turns the view;
+//   - HEAD AND NECK (game.cpp ThirdPersonHead, kTpHeadLook): the head bone turned to where the headset looks -- at most
+//     kTpHeadYawDeg either side of the chest's facing and kTpHeadPitchDeg up / down; a look further round than that (back
+//     past the shoulder) eases the head back to the animation's own over the next 60 deg; the neck takes kTpNeckShare of
+//     the turn; smoothed over kTpHeadSeconds. Fades out in special moves (ACTION WATCH), when the chest isn't upright
+//     (prone, climbing) and with the hand-off at Everything.
+inline bool kTpHeadLook = true;
+inline float kTpHeadYawDeg = 80.0f, kTpHeadPitchDeg = 50.0f;
+inline float kTpNeckShare = 0.35f;
+inline float kTpHeadSeconds = 0.12f;
+inline char gTpHeadNote[64] = "";
+inline bool ThirdPersonHeadOn() { return kThirdPersonMode && kTpHeadLook; }
+inline bool ArmIkOn() { return kArmIk && FirstPersonFeatures(); }
+inline bool WeaponToControllerOn() { return kWeaponToController && FirstPersonFeatures(); }
+inline bool AimFromGunOn() { return kAimFromGun && FirstPersonFeatures(); }
+inline bool AdsFromAlignmentOn() { return kAdsFromAlignment && FirstPersonFeatures(); }
+inline bool ShooterStanceOn() { return kShooterStance && FirstPersonFeatures(); }
 // (SHOOTER STANCE INPUTS test, 22:1x, user, shooter stance on: stance variable alone or aiming flag alone = the normal
 // stance facing the movement; the stance flag (with or without one other) = the shooter pose facing the movement; the
 // stance variable + the aiming flag (5, or all 7) = the shooter pose facing the camera. No input gives the normal stance
@@ -593,6 +730,9 @@ inline bool kHideBodyAll = false;
 inline bool kMeshShown[kMeshPieces] = {true, true, false, false, true, false, false, true, false, true, true, true, true, true, true, true,
                                        true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 inline char gMeshNote[48] = "";            // live: how many pieces the player has
+// (CUTSCENE HEAD VIEW: the user's own profile's pieces, kept while a temporary profile is in force)
+inline bool gUserMeshShown[kMeshPieces] = {};
+inline bool gUserHideBodyAll = false;
 // ANIMATION OFF (2026-11-28, user: "0 all bone animation so we can peel back the layers"): every bone but the root of a
 // part not preserved = the skeleton's static reference pose [owner+0x1F0], under our edits (game.cpp ANIMATION OFF).
 // ALWAYS ON since 2026-12-03 (user: "each body part already has an animation off toggle, remove the universal
@@ -630,6 +770,10 @@ inline float kChestTurnSeconds = 0.3f;
 // sides the chest can go. That way if both hands go behind the body the chest won't follow") Body faces 5: the chest's turn
 // from the legs; 4: the body's from the head. Past it, it stays at the limit on the side it was on.
 inline float kChestTurnLimitDeg = 80.0f;
+// CHEST DAMPING (2026-12-14, user: a hand reaching for the magazine shouldn't turn the chest; game.cpp HandsCenterYaw): a hand
+// (not the gun hand) within kChestDampNearCm of the torso holds the chest's facing; free again past kChestDampFarCm. 0 = off.
+inline float kChestDampNearCm = 18.0f;
+inline float kChestDampFarCm = 30.0f;
 // MOVEMENT FOLLOWS THE HEAD (2026-12-10, user: "forward movement never followed the head"; hooks.cpp): the left stick turned
 // from the game camera's yaw (which moves the player) to the head's, so forward = where the head looks.
 inline bool kMoveFollowsHead = true;
@@ -707,7 +851,14 @@ struct Entry
                        // consecutive grid toggles fill the rows
     int bigStep = 10;  // Int / Float: the outer buttons step by this many steps (the inner by one)
     const char* const* choices = nullptr; // Choice: the name of each value min..max
+    // (2026-12-14, MOVABLE ATTACHMENTS) Int / Float rows: an inline LOCK toggle and / or an inline RESET button, drawn left
+    // of the step buttons. The lock is a plain bool of the caller's (saved through a hidden row of its own).
+    bool* lock = nullptr;
+    bool reset = false;
+    float resetTo = 0.0f;
 };
+// settings::Adjust step codes for the inline controls (dashboard.cpp)
+constexpr int kStepLock = 1 << 29, kStepReset = (1 << 29) + 1;
 int EntryCount();
 const Entry& EntryAt(int i);
 float ValueOf(const Entry& e);

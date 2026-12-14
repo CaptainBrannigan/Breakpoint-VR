@@ -1,5 +1,6 @@
 #include "nvg.h"
 #include "culltrace.h"
+#include "game.h"
 
 #include "log.h"
 #include "settings.h"
@@ -122,6 +123,48 @@ Fingerprint g_heatPrints[kHeat];
 std::atomic<void*> g_heatShader[kHeat] = {};
 std::atomic<int> g_heatUses[kHeat] = {};
 
+// CONVERSATION BLUR SHADERS (2026-12-13, user: the conversation's forced blur "is still the same as before" -- the vtable
+// copy on the PFX_DepthRangeBlur effect found 3 objects, hooked 1, and never dropped a pass). The effect's own pixel
+// shaders (the downsample, the horizontal and vertical blurs, plain / edge-aware / fog), recognised as they're made; their
+// draws are skipped while "Conversation blur (depth range)" is off, and each one's target / blend state is logged (is the
+// vertical pass a blend over the scene, or a target that replaces it?).
+constexpr int kBlur = 14;
+constexpr const char* kBlurNames[kBlur] = {"DepthRangeBlur_GenHalfTarget",          "DepthRangeBlur_GenHalfTarget_Fog",
+                                           "DepthRangeBlur_Horizontal_11x11",       "DepthRangeBlur_Horizontal_11x11_Edge",
+                                           "DepthRangeBlur_Horizontal_11x11_Edge_Fog", "DepthRangeBlur_Horizontal_7x7",
+                                           "DepthRangeBlur_Horizontal_7x7_Edge",    "DepthRangeBlur_Horizontal_7x7_Edge_Fog",
+                                           "DepthRangeBlur_Vertical_11x11",         "DepthRangeBlur_Vertical_11x11_Edge",
+                                           "DepthRangeBlur_Vertical_11x11_Edge_Fog", "DepthRangeBlur_Vertical_7x7",
+                                           "DepthRangeBlur_Vertical_7x7_Edge",      "DepthRangeBlur_Vertical_7x7_Edge_Fog"};
+constexpr const char* kBlurKinds[kBlur] = {"ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps"};
+Fingerprint g_blurPrints[kBlur];
+std::atomic<void*> g_blurShader[kBlur] = {};
+std::atomic<int> g_blurDraws[kBlur] = {};
+unsigned long long g_blurLogged[kBlur] = {};
+
+// THERMAL MODES (2026-12-13, user: "add alternate heat modes, white hot and black hot"). Static (the container's shaders
+// disassembled, analysis/shaders; tools/shaders/Extract-ContainerShader.ps1): thermal's last pass, DepthRangeBlur_
+// ThermalVertical_* (8 variants: 7x7 / 11x11, Ansel, HDR), holds the game's own grey modes --
+//   if_nz cb1[92].y                  (cb_g_Frame m_WhiteHotThermal, offset 1476)
+//     z = 0.5 + 0.75 * min(1, 2 * sat(heat - 0.3));  rgb = luma * z,  or 1 - luma * z when cb5[2].y (g_BlendingConsts) != 0
+//   else                             the palette: t2 t_g_ThermalLUT by heat, with noise
+// (t1 = the blurred scene: x heat, y the lit luminance, written by the lighting shaders' own `if_nz cb1[82].z` thermal
+// branch.) The goggles never set that flag. So each variant gets two patched copies of its own bytecode, made when the
+// game makes it: the test flipped (if_nz -> if_z: the grey branch while the flag is 0), the white / black select read from
+// the same flag -- `ne r1.w, 0, cb1[92].y` (false: white hot) or `eq` (true: black hot) -- and the container's checksum
+// (a modified MD5 over the bytes after it) recomputed. The checksum code is checked against the game's own bytecode
+// first; a variant that isn't as expected gets no copies (logged). hudeye.cpp's PSSetShader hook binds the copy for
+// settings::kThermalMode in place of the game's.
+constexpr int kThermalV = 8;
+constexpr const char* kThermalVNames[kThermalV] = {"DepthRangeBlur_ThermalVertical_7x7",         "DepthRangeBlur_ThermalVertical_7x7_HDR",
+                                                   "DepthRangeBlur_ThermalVertical_7x7_Ansel",   "DepthRangeBlur_ThermalVertical_7x7_Ansel_HDR",
+                                                   "DepthRangeBlur_ThermalVertical_11x11",       "DepthRangeBlur_ThermalVertical_11x11_HDR",
+                                                   "DepthRangeBlur_ThermalVertical_11x11_Ansel", "DepthRangeBlur_ThermalVertical_11x11_Ansel_HDR"};
+Fingerprint g_thermalVPrints[kThermalV];
+std::atomic<ID3D11PixelShader*> g_thermalVPs[kThermalV] = {};
+std::atomic<ID3D11PixelShader*> g_thermalVCopy[kThermalV][2] = {}; // [0] white hot, [1] black hot
+std::atomic<int> g_thermalVUses{0};                                // (the game's own thermal pass bound, per frame)
+
 bool IsNv(int i) { return strstr(kLightingNames[i], "_NV") != nullptr; }
 bool IsThermal(int i) { return strstr(kLightingNames[i], "_THERMAL") != nullptr; }
 
@@ -243,6 +286,8 @@ void TakePrintsFromFile()
     const auto* base = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(h) & ~static_cast<uintptr_t>(3));
     const int have = ReadPrintsFrom(base, kLightingNames, nullptr, kLighting, g_prints);
     const int heat = ReadPrintsFrom(base, kHeatNames, kHeatKinds, kHeat, g_heatPrints);
+    const int blur = ReadPrintsFrom(base, kBlurNames, kBlurKinds, kBlur, g_blurPrints); // (CONVERSATION BLUR SHADERS)
+    const int thermalV = ReadPrintsFrom(base, kThermalVNames, nullptr, kThermalV, g_thermalVPrints); // (THERMAL MODES)
     FreeLibrary(h);
     if (have < 0)
     {
@@ -256,6 +301,8 @@ void TakePrintsFromFile()
             sizes += std::string(" ") + kLightingNames[i] + "=" + std::to_string(g_prints[i].size);
     BPVR_LOG("night vision: %d of %d HDR lighting shader fingerprints read from the container file:%s", have, kLighting, sizes.c_str());
     BPVR_LOG("thermal: %d of %d heat shader fingerprints read (heat map / thermal histogram)", heat, kHeat);
+    BPVR_LOG("conversation blur: %d of %d depth range blur shader fingerprints read", blur, kBlur);
+    BPVR_LOG("thermal modes: %d of %d thermal pass shader fingerprints read", thermalV, kThermalV);
 }
 
 // A made shader: which lighting variant (by its DXBC size and checksum), -1 = none.
@@ -298,6 +345,24 @@ int MatchHeat(const void* code, SIZE_T n, const char* kind)
     return -1;
 }
 
+int MatchBlur(const void* code, SIZE_T n)
+{
+    if (!code || n < 20)
+        return -1;
+    __try
+    {
+        if (memcmp(code, "DXBC", 4) != 0)
+            return -1;
+        for (int i = 0; i < kBlur; ++i)
+            if (g_blurPrints[i].have && g_blurPrints[i].size == n && memcmp(static_cast<const char*>(code) + 4, g_blurPrints[i].sum, 16) == 0)
+                return i;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return -1;
+}
+
 void NoteHeatShader(int i, void* shader, long long made)
 {
     if (i < 0 || g_heatShader[i].load())
@@ -310,6 +375,262 @@ using CreateComputeShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const v
 CreateComputeShaderFn g_createCs = nullptr;
 std::atomic<long long> g_createdCs{0};
 
+// RETICLE REGISTRY (game.cpp, 2026-12-13): every shader view the game makes is offered to the reticle finder -- the
+// reticle textures are caught as they are created (ID3D11Device::CreateShaderResourceView, vtable slot 7).
+using CreateSrvFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*, ID3D11ShaderResourceView**);
+CreateSrvFn g_createSrv = nullptr;
+HRESULT STDMETHODCALLTYPE HookedCreateSrv(ID3D11Device* d, ID3D11Resource* res, const D3D11_SHADER_RESOURCE_VIEW_DESC* desc, ID3D11ShaderResourceView** out)
+{
+    const HRESULT hr = g_createSrv(d, res, desc, out);
+    if (SUCCEEDED(hr) && res && out && *out)
+        bpvr::game::ReticleViewCreated(res, *out);
+    return hr;
+}
+
+// THERMAL MODES: MD5's block step (RFC 1321) and the DXBC container's checksum over the bytes after it (offset 20 on) --
+// every full 64-byte block, then the last block with the bit count FIRST, the rest of the bytes, 0x80, and
+// (bits >> 2) | 1 as its last dword (56 or more bytes left: they get their own padded block, then one with only the two
+// counts); the MD5 state itself is the checksum (no MD5 finish).
+void Md5Block(uint32_t st[4], const uint8_t* p)
+{
+    static const int kS[64] = {7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20, 5, 9,  14, 20,
+                               4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21};
+    static uint32_t kK[64];
+    static std::once_flag once;
+    std::call_once(once, [] {
+        for (int i = 0; i < 64; ++i)
+            kK[i] = static_cast<uint32_t>(static_cast<long long>(std::floor(std::fabs(std::sin(static_cast<double>(i + 1))) * 4294967296.0)));
+    });
+    uint32_t m[16];
+    memcpy(m, p, sizeof(m));
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    for (int i = 0; i < 64; ++i)
+    {
+        uint32_t f;
+        int g;
+        if (i < 16)
+        {
+            f = (b & c) | (~b & d);
+            g = i;
+        }
+        else if (i < 32)
+        {
+            f = (d & b) | (~d & c);
+            g = (5 * i + 1) % 16;
+        }
+        else if (i < 48)
+        {
+            f = b ^ c ^ d;
+            g = (3 * i + 5) % 16;
+        }
+        else
+        {
+            f = c ^ (b | ~d);
+            g = (7 * i) % 16;
+        }
+        const uint32_t t = d, x = a + f + kK[i] + m[g];
+        d = c;
+        c = b;
+        b = b + ((x << kS[i]) | (x >> (32 - kS[i])));
+        a = t;
+    }
+    st[0] += a;
+    st[1] += b;
+    st[2] += c;
+    st[3] += d;
+}
+
+void DxbcChecksum(const uint8_t* data, size_t n, uint8_t out[16])
+{
+    uint32_t st[4] = {0x67452301u, 0xefcdab89u, 0x98badcfeu, 0x10325476u};
+    const uint8_t* p = data + 20;
+    const size_t size = n - 20, full = size & ~static_cast<size_t>(63), last = size - full;
+    const uint32_t bits = static_cast<uint32_t>(size * 8), tail = (bits >> 2) | 1u;
+    for (size_t o = 0; o < full; o += 64)
+        Md5Block(st, p + o);
+    uint8_t blk[64] = {};
+    if (last >= 56)
+    {
+        memcpy(blk, p + full, last);
+        blk[last] = 0x80;
+        Md5Block(st, blk);
+        memset(blk, 0, sizeof(blk));
+        memcpy(blk, &bits, 4);
+    }
+    else
+    {
+        memcpy(blk, &bits, 4);
+        memcpy(blk + 4, p + full, last);
+        blk[4 + last] = 0x80;
+    }
+    memcpy(blk + 60, &tail, 4);
+    Md5Block(st, blk);
+    memcpy(out, st, 16);
+}
+
+int FindTokens(const std::vector<uint8_t>& d, const uint32_t* seq, int count, size_t from)
+{
+    const size_t bytes = 4 * static_cast<size_t>(count);
+    for (size_t o = from; o + bytes <= d.size(); o += 4)
+        if (memcmp(d.data() + o, seq, bytes) == 0)
+            return static_cast<int>(o);
+    return -1;
+}
+
+// THERMAL MODES: one variant's bytecode patched into its white hot (black = false) or black hot copy; false = the two
+// instructions aren't where / what they should be.
+bool PatchThermalV(std::vector<uint8_t>& d, bool black)
+{
+    static const uint32_t kIf[4] = {0x0404001Fu, 0x0020801Au, 1u, 92u};                                               // if_nz cb1[92].y
+    static const uint32_t kNe[11] = {0x0B000039u, 0x00100082u, 1u, 0x00004002u, 0u, 0u, 0u, 0u, 0x0020801Au, 5u, 2u}; // ne r1.w, l(0,0,0,0), cb5[2].y
+    const int a = FindTokens(d, kIf, 4, 0);
+    const int b = a < 0 ? -1 : FindTokens(d, kNe, 11, static_cast<size_t>(a));
+    if (a < 0 || b < 0)
+        return false;
+    const uint32_t ifz = 0x0400001Fu, op = black ? 0x0B000018u : 0x0B000039u, cb = 1u, el = 92u; // if_z; eq / ne; cb1[92]
+    memcpy(d.data() + a, &ifz, 4);
+    memcpy(d.data() + b, &op, 4);
+    memcpy(d.data() + b + 36, &cb, 4);
+    memcpy(d.data() + b + 40, &el, 4);
+    DxbcChecksum(d.data(), d.size(), d.data() + 4);
+    return true;
+}
+
+int MatchThermalV(const void* code, SIZE_T n)
+{
+    if (!code || n < 20)
+        return -1;
+    __try
+    {
+        if (memcmp(code, "DXBC", 4) != 0)
+            return -1;
+        for (int i = 0; i < kThermalV; ++i)
+            if (g_thermalVPrints[i].have && g_thermalVPrints[i].size == n && memcmp(static_cast<const char*>(code) + 4, g_thermalVPrints[i].sum, 16) == 0)
+                return i;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return -1;
+}
+
+// THERMAL MODES: the game made one of the thermal pass's variants -- its two copies are made (once per variant).
+void NoteThermalV(ID3D11Device* d, int i, const void* code, SIZE_T n, ID3D11PixelShader* made)
+{
+    if (i < 0 || i >= kThermalV)
+        return;
+    g_thermalVPs[i].store(made);
+    if (g_thermalVCopy[i][0].load() || g_thermalVCopy[i][1].load())
+        return;
+    std::vector<uint8_t> own(static_cast<const uint8_t*>(code), static_cast<const uint8_t*>(code) + n);
+    uint8_t sum[16];
+    DxbcChecksum(own.data(), own.size(), sum);
+    if (memcmp(sum, own.data() + 4, 16) != 0)
+    {
+        BPVR_LOG("thermal modes: %s made (%p), but our checksum of its bytecode isn't the game's -- no white / black hot copies", kThermalVNames[i],
+                 static_cast<void*>(made));
+        return;
+    }
+    int ok = 0;
+    HRESULT hrs[2] = {E_FAIL, E_FAIL};
+    for (int m = 0; m < 2; ++m)
+    {
+        std::vector<uint8_t> copy = own;
+        if (!PatchThermalV(copy, m == 1))
+            continue;
+        ID3D11PixelShader* ps = nullptr;
+        hrs[m] = g_createPs(d, copy.data(), copy.size(), nullptr, &ps);
+        if (SUCCEEDED(hrs[m]) && ps)
+        {
+            g_thermalVCopy[i][m].store(ps);
+            ++ok;
+        }
+    }
+    BPVR_LOG("thermal modes: %s made (%p, %zu bytes): %d of 2 copies made (white hot %08lX, black hot %08lX)", kThermalVNames[i], static_cast<void*>(made),
+             static_cast<size_t>(n), ok, static_cast<unsigned long>(hrs[0]), static_cast<unsigned long>(hrs[1]));
+}
+
+// THERMAL SHADERS (settings::kSaveThermalShaders; 2026-12-13, toward no thermal glow on the player's own body). Static
+// (analysis/shaders): the lighting shaders' thermal branch (`if_nz cb1[82].z`, cb_g_Frame m_ThermalVision) takes heat
+// from the G-buffer -- sat(albedo.r * sat(depth * 5000)) + the emissive's luminance * 10000 -- so the material shaders
+// must write a heat value into the albedo's red while that flag is set. They aren't in the engine's container: every pixel
+// shader the game makes whose code reads cb1[82] .z is saved, once, to bpvr_thermal\<size>_<checksum>.dxbc (at most
+// 600), to be disassembled offline (where a material's heat comes from: a constant, a texture, vertex data).
+std::mutex g_thermalSaveMutex;
+std::unordered_set<uint64_t> g_thermalSaved; // (under the mutex)
+std::atomic<int> g_thermalSavedCount{0}, g_thermalSeen{0};
+
+bool ReadsThermalFlag(const void* code, SIZE_T n)
+{
+    if (n < 64 || (n & 3))
+        return false;
+    const auto* t = static_cast<const uint32_t*>(code);
+    const size_t count = n / 4;
+    for (size_t i = 0; i + 3 < count; ++i)
+    {
+        const uint32_t op = t[i];
+        if ((op & 0x003FF000u) != 0x00208000u) // (a constant buffer operand with two indices)
+            continue;
+        const size_t at = (op & 0x80000000u) ? i + 2 : i + 1; // (an extended operand: one more token before the indices)
+        if (at + 1 >= count || t[at] != 1u || t[at + 1] != 82u)
+            continue;
+        const uint32_t mode = (op >> 2) & 3u;
+        if (mode == 2u && ((op >> 4) & 3u) == 2u) // select one: z
+            return true;
+        if (mode == 1u) // a swizzle: any z
+            for (int k = 0; k < 4; ++k)
+                if (((op >> (4 + 2 * k)) & 3u) == 2u)
+                    return true;
+    }
+    return false;
+}
+
+bool ThermalCandidate(const void* code, SIZE_T n) // (no C++ objects to unwind: __try)
+{
+    __try
+    {
+        return memcmp(code, "DXBC", 4) == 0 && ReadsThermalFlag(code, n);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+void SaveThermalShader(const void* code, SIZE_T n)
+{
+    if (!settings::kSaveThermalShaders || !code || n < 20)
+        return;
+    if (!ThermalCandidate(code, n))
+        return;
+    g_thermalSeen.fetch_add(1, std::memory_order_relaxed);
+    uint64_t key = 0;
+    memcpy(&key, static_cast<const char*>(code) + 4, sizeof(key));
+    key ^= static_cast<uint64_t>(n) << 40;
+    char path[MAX_PATH];
+    {
+        std::lock_guard<std::mutex> lock(g_thermalSaveMutex);
+        if (g_thermalSaved.size() >= 600 || !g_thermalSaved.insert(key).second)
+            return;
+        const int len = snprintf(path, sizeof(path), "%sbpvr_thermal", ModuleFolder().c_str());
+        if (len <= 0 || len >= static_cast<int>(sizeof(path)) - 40)
+            return;
+        CreateDirectoryA(path, nullptr);
+        const auto* sum = static_cast<const uint8_t*>(code) + 4;
+        snprintf(path + len, sizeof(path) - len, "\\%zu_%02X%02X%02X%02X%02X%02X.dxbc", static_cast<size_t>(n), sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
+    }
+    const HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    DWORD wrote = 0;
+    WriteFile(f, code, static_cast<DWORD>(n), &wrote, nullptr);
+    CloseHandle(f);
+    const int saved = g_thermalSavedCount.fetch_add(1, std::memory_order_relaxed) + 1;
+    snprintf(settings::gThermalSaveNote, sizeof(settings::gThermalSaveNote), "%d saved this session (bpvr_thermal)", saved);
+    if (saved == 1 || saved == 10 || saved % 100 == 0)
+        BPVR_LOG("thermal shaders: %d pixel shader(s) with a thermal branch saved to bpvr_thermal\\ (%d seen)", saved, g_thermalSeen.load());
+}
+
 HRESULT STDMETHODCALLTYPE HookedCreateComputeShader(ID3D11Device* d, const void* code, SIZE_T n, ID3D11ClassLinkage* link, ID3D11ComputeShader** out)
 {
     const HRESULT hr = g_createCs(d, code, n, link, out);
@@ -318,6 +639,10 @@ HRESULT STDMETHODCALLTYPE HookedCreateComputeShader(ID3D11Device* d, const void*
         NoteHeatShader(MatchHeat(code, n, "cs"), *out, made);
     return hr;
 }
+// SHADER IDS (2026-12-14, for hudeye.cpp's conversation / cutscene backdrop): each pixel shader's own id -- the first 8
+// bytes of its bytecode's DXBC checksum (bytes 4..11) -- by the shader object, so a pass can be recognised in any session.
+std::mutex g_psIdMutex;
+std::unordered_map<void*, uint64_t> g_psId;
 HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* code, SIZE_T n, ID3D11ClassLinkage* link, ID3D11PixelShader** out)
 {
     TakePrints(); // (validation calls too: the DLL is only loaded during them)
@@ -325,7 +650,21 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
     g_created.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr) && out && *out)
     {
+        if (n >= 20) // (SHADER IDS)
+        {
+            uint64_t id = 0;
+            memcpy(&id, static_cast<const uint8_t*>(code) + 4, 8);
+            std::lock_guard<std::mutex> lock(g_psIdMutex);
+            g_psId[*out] = id;
+        }
         NoteHeatShader(MatchHeat(code, n, "ps"), *out, g_created.load()); // (THERMAL HEAT SHADERS)
+        NoteThermalV(d, MatchThermalV(code, n), code, n, *out); // (THERMAL MODES: white hot / black hot copies)
+        SaveThermalShader(code, n); // (THERMAL SHADERS: the ones with a thermal branch, for offline reading)
+        if (const int bi = MatchBlur(code, n); bi >= 0 && !g_blurShader[bi].load())
+        {
+            g_blurShader[bi].store(*out); // (CONVERSATION BLUR SHADERS)
+            BPVR_LOG("conversation blur: shader %s made (%p)", kBlurNames[bi], reinterpret_cast<void*>(*out));
+        }
         const int i = MatchPrint(code, n);
         if (i < 0 && g_printsHave.load(std::memory_order_relaxed) > 0)
         {
@@ -418,6 +757,12 @@ void WatchDevice(IUnknown* unknown)
     TakePrintsFromFile(); // (the game's DLL is already gone by now: read the file)
     if (MH_CreateHook(vt[18], reinterpret_cast<void*>(&HookedCreateComputeShader), reinterpret_cast<void**>(&g_createCs)) == MH_OK)
         MH_EnableHook(vt[18]); // (THERMAL HEAT SHADERS: CreateComputeShader)
+    {
+        MH_STATUS ss = MH_CreateHook(vt[7], reinterpret_cast<void*>(&HookedCreateSrv), reinterpret_cast<void**>(&g_createSrv));
+        if (ss == MH_OK)
+            ss = MH_EnableHook(vt[7]);
+        BPVR_LOG("reticle registry: CreateShaderResourceView watch %s", ss == MH_OK ? "on" : MH_StatusToString(ss));
+    }
     MH_STATUS st = MH_CreateHook(vt[15], reinterpret_cast<void*>(&HookedCreatePixelShader), reinterpret_cast<void**>(&g_createPs));
     if (st == MH_OK)
         st = MH_EnableHook(vt[15]);
@@ -492,6 +837,28 @@ bool TracedButtonOut(bool real)
 
 void OnPixelShaderNv(ID3D11PixelShader* ps);
 
+// THERMAL MODES: the shader to bind in place of the game's thermal pass (null = the game's own) -- its white / black hot
+// copy while settings::kThermalMode is set. Every PSSetShader while a mode is set (hudeye.cpp).
+ID3D11PixelShader* ThermalModeShader(ID3D11PixelShader* ps)
+{
+    const int mode = settings::kThermalMode;
+    if (!ps || mode < 1 || mode > 2)
+        return nullptr;
+    for (int i = 0; i < kThermalV; ++i)
+        if (g_thermalVPs[i].load(std::memory_order_relaxed) == ps)
+        {
+            ID3D11PixelShader* copy = g_thermalVCopy[i][mode - 1].load(std::memory_order_relaxed);
+            static std::atomic<int> logged{0};
+            const int key = (i + 1) * 4 + mode + (copy ? 0 : 64);
+            if (logged.exchange(key) != key)
+                BPVR_LOG("thermal modes: %s bound -> %s", kThermalVNames[i],
+                         copy ? (mode == 1 ? "its white hot copy" : "its black hot copy") : "NO copy for this variant: the game's palette stays");
+            g_thermalVUses.fetch_add(1, std::memory_order_relaxed);
+            return copy;
+        }
+    return nullptr;
+}
+
 void OnPixelShader(ID3D11PixelShader* ps)
 {
     OnPixelShaderNv(ps);
@@ -517,6 +884,13 @@ void OnDpad(unsigned short button)
     g_dpadAt.store(GetTickCount64());
     if (button == 0x0008) // d-pad right: the NVG flips down / cycles -- learn its parts then, if not known yet
         culltrace::RequestLearn(GetTickCount64() + 1500);
+}
+
+uint64_t ShaderId(void* ps)
+{
+    std::lock_guard<std::mutex> lock(g_psIdMutex);
+    const auto it = g_psId.find(ps);
+    return it == g_psId.end() ? 0 : it->second;
 }
 
 
@@ -643,6 +1017,53 @@ void OnLightingDraw(ID3D11DeviceContext* c, int v, unsigned count, char kind)
             r->Release();
     if (dsv)
         dsv->Release();
+}
+
+// CONVERSATION BLUR SHADERS: a draw with one of the blur's pixel shaders bound -- counted, logged once per shader per 10 s
+// (its targets and blending), and skipped while the setting is off.
+bool SkipBlurDraw(ID3D11DeviceContext* c, ID3D11PixelShader* ps, unsigned count, char kind)
+{
+    if (!ps)
+        return false;
+    int v = -1;
+    for (int i = 0; i < kBlur && v < 0; ++i)
+        if (g_blurShader[i].load(std::memory_order_relaxed) == ps)
+            v = i;
+    if (v < 0)
+        return false;
+    g_blurDraws[v].fetch_add(1, std::memory_order_relaxed);
+    const bool skip = !settings::kDepthRangeBlur && settings::FirstPersonFeatures(); // (first person only)
+    const unsigned long long now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(g_lightingLogMutex);
+        if (now < g_blurLogged[v])
+            return skip;
+        g_blurLogged[v] = now + 10000;
+    }
+    ID3D11RenderTargetView* rtv[2] = {};
+    ID3D11DepthStencilView* dsv = nullptr;
+    c->OMGetRenderTargets(2, rtv, &dsv);
+    char rt0[96], rt1[96];
+    DescribeView(rtv[0], rt0, sizeof(rt0));
+    DescribeView(rtv[1], rt1, sizeof(rt1));
+    ID3D11BlendState* bs = nullptr;
+    float factor[4];
+    UINT mask = 0;
+    c->OMGetBlendState(&bs, factor, &mask);
+    D3D11_BLEND_DESC bd{};
+    if (bs)
+    {
+        bs->GetDesc(&bd);
+        bs->Release();
+    }
+    BPVR_LOG("conversation blur: %s draw '%c' %u verts, RT0 %s, RT1 %s, blend %d (src %d dst %d) -- %s", kBlurNames[v], kind, count, rt0, rt1,
+             bd.RenderTarget[0].BlendEnable, bd.RenderTarget[0].SrcBlend, bd.RenderTarget[0].DestBlend, skip ? "SKIPPED" : "drawn");
+    for (auto* r : rtv)
+        if (r)
+            r->Release();
+    if (dsv)
+        dsv->Release();
+    return skip;
 }
 void Frame()
 {

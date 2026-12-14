@@ -7,6 +7,8 @@
 #include "postfx.h"
 #include "taa.h"
 #include "vr_input.h"
+#include "vehicle.h"
+#include "perf.h"
 
 #include "../vr/bp_math.h"
 
@@ -88,6 +90,9 @@ bool g_jitterForced = false;      // the main view's TAA jitter flag is held off
 unsigned char g_savedMainJitter = 1;
 
 float YawOf(const Vec3& forward) { return std::atan2(-forward.x, forward.y); }
+// (GAME CAMERA CHECK: the last frame's final view direction in FIRST PERSON HEAD BONE -- with the animated head's own motion.)
+Vec3 g_lastViewFwd{};
+bool g_lastViewFwdValid = false;
 
 struct ViewPose
 {
@@ -269,6 +274,8 @@ struct CamSteer
     int still[2] = {};
     unsigned long long holdUntil = 0; // the game holds the camera until then
     unsigned long long lastFlip[2] = {}; // when the stick direction last flipped (a flip back soon after = momentum)
+    int wrong[2] = {};                    // wrong-way windows in a row (on foot a flip needs 3: 2026-12-14)
+    unsigned long long graceUntil = 0;    // no live checks until then (steering just resumed after a scene / menu)
     float out[2] = {};
 };
 CamSteer g_steer;
@@ -524,6 +531,7 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
 // Under g_stateMutex, stereo set up: both eyes' poses and the FOV.
 void UpdateEyesLocked()
 {
+    perf::Scope frameTiming(perf::kView); // (FRAME TIMING)
     // The game camera: the main view's pose as the engine's camera update just wrote it. If that update didn't run this
     // frame, the view still holds our left eye from last frame: then the last real camera pose is used instead, so the
     // eye offset is never applied on top of itself.
@@ -708,8 +716,47 @@ void UpdateEyesLocked()
         lastQpc = nowQpc;
     }
     const bool steerHeld = GetTickCount64() < g_steer.holdUntil;
-    const bool steering = settings::kCameraFollowsHead && !steerHeld;
-    if (!steering)
+    // (THIRD PERSON, remade 2026-12-13, user: "use head look to aim(inputs still allowed)": always in that profile -- the game
+    // camera, and with it the game's reticle aim, goes where the headset looks; the turn stick still turns the view.)
+    const bool steering = (settings::kCameraFollowsHead || settings::kThirdPersonMode) && !settings::gTemporaryProfile && !settings::gSceneView && !steerHeld; // (a conversation / cutscene: the camera director's)
+    // (2026-12-13 10:07:37: the conversation cut its camera 78 deg in a frame and W followed it -- user: the camera "stops at
+    // wherever I press the talk button", then had to be turned back.) FIRST PERSON HEAD BONE on foot: a game camera jump
+    // turns our view only when the player teleports too (over 2 m in a frame: respawn, fast travel), not for a scene's own
+    // camera cut. Once a frame.
+    const bool hbOnFoot = settings::kHeadBoneView && vehicle::CurrentPhase() == vehicle::Phase::None;
+    bool hbTeleported = false;
+    {
+        static double lastPos[3] = {};
+        static bool haveLastPos = false;
+        double pos[3];
+        const GateInputs tg = ReadGate();
+        if (tg.localPlayer && ReadBytes(tg.localPlayer + 0x20, pos, sizeof(pos)))
+        {
+            if (haveLastPos)
+            {
+                const double dx = pos[0] - lastPos[0], dy = pos[1] - lastPos[1], dz = pos[2] - lastPos[2];
+                hbTeleported = dx * dx + dy * dy + dz * dz > 4.0;
+            }
+            memcpy(lastPos, pos, sizeof(pos));
+            haveLastPos = true;
+        }
+    }
+    if (!steering && settings::kHeadBoneView && vehicle::CurrentPhase() == vehicle::Phase::None && g_steer.havePrev)
+    {
+        // (2026-12-13, user: in a conversation "negate the camera position change" -- log 09:01-09:03: the game held its
+        // camera and swung it to the conversation's framing, and the view followed it.) FIRST PERSON HEAD BONE on foot: our
+        // turn W never follows a camera the game holds -- only the turn stick (the game gets the real right stick while it
+        // holds) and a teleport's camera jump move it. Vehicles still follow it.
+        g_steer.active = false;
+        const float jump = std::remainder(camYawRaw - g_steer.prevCamYaw, 6.2831853f);
+        if (hbTeleported && std::fabs(jump) > 0.785f)
+            g_steer.W = std::remainder(g_steer.W + jump, 6.2831853f);
+        vrinput::PadState tp;
+        if (vrinput::GetPad(&tp) && std::fabs(tp.turnX) > 0.15f)
+            g_steer.W = std::remainder(g_steer.W - tp.turnX * settings::kTurnSpeedDeg * 0.0174533f * steerDt, 6.2831853f);
+        gameYaw = g_steer.W;
+    }
+    else if (!steering)
     {
         g_steer.active = false; // the view follows the game camera (as before)
         g_steer.W = gameYaw;
@@ -718,14 +765,22 @@ void UpdateEyesLocked()
     {
         if (!g_steer.active)
         {
+            g_steer.graceUntil = GetTickCount64() + 4000; // (2026-12-14: the game blends its camera back after a scene)
+            g_steer.wrong[0] = g_steer.wrong[1] = 0;
+        }
+        if (!g_steer.active)
+        {
             g_steer.active = true;
-            g_steer.W = gameYaw;
+            // (FIRST PERSON HEAD BONE on foot: our turn was kept while the game held its camera -- it stays; the camera is
+            // steered back to us.)
+            if (!(settings::kHeadBoneView && vehicle::CurrentPhase() == vehicle::Phase::None && g_steer.havePrev))
+                g_steer.W = gameYaw;
         }
         // The game moved its camera by itself (respawn, a scene cut): the view goes with it.
         if (g_steer.havePrev)
         {
             const float jump = std::remainder(camYawRaw - g_steer.prevCamYaw, 6.2831853f);
-            if (std::fabs(jump) > 0.785f)
+            if (std::fabs(jump) > 0.785f && (!hbOnFoot || hbTeleported)) // (head bone on foot: only with a teleport)
                 g_steer.W = std::remainder(g_steer.W + jump, 6.2831853f);
         }
         // The player's turn stick turns the view (right = clockwise = yaw down).
@@ -753,8 +808,25 @@ void UpdateEyesLocked()
         // (FIRST PERSON HEAD BONE, 2026-12-12: the camera goes to our yaw -- the right stick's -- not to the head: the view follows
         // the body there, and a camera chasing the view would turn the body after the head without end.)
         // (HEAD DIRECTION, 2026-12-12: to the chest's yaw -- where the hands point -- while the body is decoupled from the view.)
+        // (2026-12-14, user: the world markers "stay mostly in position if we rotate using the right stick, but if we head turn
+        // they completely lose their position and don't go back until some right stick input, and then not to their exact
+        // position". The game draws them for ITS camera, and here that camera went to the chest, never to the head.) While
+        // the body is decoupled the view is our yaw W + the headset -- it no longer turns with the body -- so the camera
+        // can follow the head's look again (yaw and pitch, as in the other profiles) without the loop above. The target is
+        // W + the headset, NOT the final view: that also carries the animated head's own motion, and if the game turns the
+        // head toward its camera (look-at) a camera chasing it would run away. Not decoupled (a seat): our yaw W, as before.
         float hbBodyYaw = 0.0f;
-        const float wantYaw = settings::kHeadBoneView ? (HeadBoneBodyYaw(&hbBodyYaw) ? hbBodyYaw : gameYaw) : YawOf(hf);
+        const bool hbDecoupled = settings::kHeadBoneView && HeadBoneBodyYaw(&hbBodyYaw);
+        const float wantYaw = settings::kHeadBoneView && !hbDecoupled ? gameYaw : YawOf(hf);
+        {
+            static int lastTarget = -1;
+            const int target = !settings::kHeadBoneView ? 0 : hbDecoupled ? 1 : 2;
+            if (target != lastTarget)
+            {
+                lastTarget = target;
+                BPVR_LOG("camera steer: the game camera is steered to %s", target == 2 ? "our turn (the body is the view's source)" : "the head's look (the headset)");
+            }
+        }
         const float err[2] = {std::remainder(wantYaw - camYawRaw, 6.2831853f), wantPitch - camPitch};
         const float camNow[2] = {camYawRaw, camPitch};
         for (int a = 0; a < 2; ++a)
@@ -773,7 +845,12 @@ void UpdateEyesLocked()
             }
             g_steer.out[a] = u;
             // Live check over 0.4 s windows of steady, strong steering: did the camera move the way we asked?
-            if (std::fabs(u) >= 0.5f && ae > 0.17f)
+            // (2026-12-14, log 12:48:29-12:49:00: right after a cutscene the game turned its own camera a full circle while the
+            // player stood still; the first wrong-way window flipped the stick, the flip back held steering 15 s, twice -- the
+            // world markers rode the head for 30 s. Now: no checks for 4 s after steering resumes; on foot a flip needs three
+            // wrong-way windows in a row and the momentum hold is 3 s -- the 15 s hold and the single-window flip stay for vehicles.)
+            const bool steerOnFoot = vehicle::CurrentPhase() == vehicle::Phase::None;
+            if (std::fabs(u) >= 0.5f && ae > 0.17f && GetTickCount64() >= g_steer.graceUntil)
             {
                 if (g_steer.winTime[a] <= 0.0f)
                 {
@@ -797,6 +874,10 @@ void UpdateEyesLocked()
                                      "trying again in 3 s", a ? "vertical" : "horizontal");
                         }
                     }
+                    else if (!rightWay && std::fabs(moved) > 0.035f && steerOnFoot && ++g_steer.wrong[a] < 3)
+                    {
+                        g_steer.still[a] = 0; // (on foot: not yet -- two more wrong-way windows in a row first)
+                    }
                     else if (!rightWay && std::fabs(moved) > 0.035f)
                     {
                         // (2026-12-10, user: in a helicopter the view "was near constantly spinning itself around my view in
@@ -810,21 +891,26 @@ void UpdateEyesLocked()
                             g_steer.lastFlip[a] = 0;
                             g_steer.flip[a] = -g_steer.flip[a]; // (undo the first flip)
                             g_steer.still[0] = g_steer.still[1] = 0;
-                            g_steer.holdUntil = nowMs + 15000;
+                            g_steer.holdUntil = nowMs + (steerOnFoot ? 3000 : 15000);
+                            g_steer.wrong[a] = 0;
                             BPVR_LOG("camera steer: the %s direction would flip back within 3 s (a camera with momentum: a vehicle?): "
-                                     "its first flip undone (now %+.0f); the game holds it -- the view follows it, trying again in 15 s", a ? "vertical" : "horizontal", g_steer.flip[a]);
+                                     "its first flip undone (now %+.0f); the game holds it -- the view follows it, trying again in %d s", a ? "vertical" : "horizontal", g_steer.flip[a], steerOnFoot ? 3 : 15);
                         }
                         else
                         {
                             g_steer.lastFlip[a] = nowMs;
                             g_steer.flip[a] = -g_steer.flip[a];
+                            g_steer.wrong[a] = 0;
                             g_steer.still[a] = 0;
                             BPVR_LOG("camera steer: the camera turned the wrong way for the %s stick: its direction flipped (now %+.0f)", a ? "vertical" : "horizontal",
                                      g_steer.flip[a]);
                         }
                     }
                     else
+                    {
+                        g_steer.wrong[a] = 0;
                         g_steer.still[a] = 0;
+                    }
                     g_steer.winTime[a] = 0.0f;
                 }
             }
@@ -863,9 +949,10 @@ void UpdateEyesLocked()
             Read(g_main + kViewNearFarFov + 0x14, &vfov); // (+0x44 = the vertical FOV)
             static int lines = 0;
             if (lines++ < 300)
-                BPVR_LOG("game camera check: camera yaw %.1f pitch %.1f | head yaw %.1f pitch %.1f (%.1f deg from the camera) | gun %syaw %.1f "
+                BPVR_LOG("game camera check: camera yaw %.1f pitch %.1f | head yaw %.1f pitch %.1f (%.1f deg from the camera; the final view %.1f deg) | gun %syaw %.1f "
                          "pitch %.1f (%.1f deg from the camera) | view vfov %.1f deg",
                          YawOf(cam.forward) * 57.2958f, pitchOf(cam.forward), YawOf(headFwd) * 57.2958f, pitchOf(headFwd), angle(cam.forward, headFwd),
+                         g_lastViewFwdValid ? angle(cam.forward, g_lastViewFwd) : -1.0f,
                          haveGun ? "" : "(none) ", haveGun ? YawOf(gunFwd) * 57.2958f : 0.0f, haveGun ? pitchOf(gunFwd) : 0.0f,
                          haveGun ? angle(cam.forward, gunFwd) : 0.0f, vfov * 57.2958f);
         }
@@ -910,7 +997,9 @@ void UpdateEyesLocked()
             headAnchored = haveHeadPoint = true;
         }
     }
-    else if (settings::kSkeletonViewer || settings::BoneListPending() || settings::kHeadFollowsHeadset || settings::kArmIk || settings::kWeaponToController)
+    else if (settings::kSkeletonViewer || settings::BoneListPending() || settings::ThirdPersonHeadOn() || // (THIRD PERSON, remade: its head and neck)
+             (settings::kHeadFollowsHeadset && settings::FirstPersonFeatures()) || settings::ArmIkOn() || settings::WeaponToControllerOn() ||
+             (settings::gSceneView && settings::kSceneHeadView)) // (CUTSCENE HEAD VIEW: the Head bone)
     {
         // First person off: the skeleton tools (viewer, bone list), the head lock and the arm IK (watched from the
         // game's own camera) still get the pose; the head point isn't used for the eyes (live 19:51: the viewer went to
@@ -1138,7 +1227,7 @@ void UpdateEyesLocked()
     // ARM IK (game.cpp POSE EDITS): the controllers in the world, placed off the head point the way the headset is
     // (the headset's own offset only in first person, where it moves the eyes): world = head point + game * undo *
     // (controller - headset), rotation = game * undo * controller. The game side turns them into hand targets.
-    if ((settings::kArmIk || settings::kWeaponToController) && haveHeadPoint)
+    if ((settings::ArmIkOn() || settings::WeaponToControllerOn()) && haveHeadPoint)
     {
         vr::HeadSample hands[2];
         if (vr::LatestHands(hands))
@@ -1181,6 +1270,115 @@ void UpdateEyesLocked()
                 SetHandHeadOffsets(valid, rel);
             }
         }
+    }
+    // SCENE VIEW (settings::gSceneView, 2026-12-14; user: in a cutscene "the cinematic manager needs to have authoritative
+    // positioning on ... camera transform specifically", "to include rotation"). Everything above builds the view from the
+    // game camera's YAW only (its pitch and roll dropped, our own turn and offsets added) -- right for play, wrong for a
+    // scene the game frames. While a cutscene has the camera the eyes' centre is the game camera's position and their
+    // rotation is the game camera's whole rotation; nothing of ours is added (no turn, lean, body follow, head bone, eye
+    // offsets). With settings::kSceneHeadLook the headset's turn and movement since the scene began go on top, in the
+    // camera's frame (looking where you looked when it began = the shot as framed); without it the eyes are the camera
+    // exactly. Before the alternating-eye pair hold, so both eyes of a pair share it.
+    {
+        static bool wasScene = false;
+        static float sceneYaw = 0.0f, sceneRef = 0.0f;
+        static Vec3 scenePos;
+        const bool scene = settings::gSceneView;
+        if (scene)
+        {
+            if (!wasScene || sceneRef != g_refYaw) // (the scene's start, or a recenter during it)
+            {
+                sceneYaw = YawOf(ForwardOf(hmd.rotation));
+                scenePos = hmd.position;
+                sceneRef = g_refYaw;
+            }
+            // CUTSCENE HEAD VIEW (settings::kSceneHeadView, 2026-12-14; user: "if the player skeleton is present, and within x
+            // meters, keep the camera on the head ... an option to accept head animation or not. Outside of that distance
+            // restore the camera to the cinematic control"). The player's Head bone (read above) against the scene camera:
+            // within kSceneHeadMeters (0.5 m more to leave) the eyes are on the head -- its position + the user's own eye
+            // offset; the base rotation is the animated head's (kSceneHeadAnim) or the head's level facing taken when the
+            // head view began; the headset's turn and movement since the scene began on top, as for the camera.
+            static bool inHead = false, wasInHead = false;
+            static float headYaw = 0.0f;
+            double hp[3] = {};
+            float hq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            float camDist = -1.0f;
+            bool headView = false;
+            if (settings::kSceneHeadView && settings::UserViewProfile() != 0 && haveHeadPoint && HeadBoneWorldView(hp, hq))
+            {
+                const double dx = cam.pos[0] - hp[0], dy = cam.pos[1] - hp[1], dz = cam.pos[2] - hp[2];
+                camDist = static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz));
+                inHead = camDist <= settings::kSceneHeadMeters + (inHead ? 0.5f : 0.0f);
+                headView = inHead;
+            }
+            else
+                inHead = false;
+            {
+                static unsigned long long nextNote = 0;
+                const unsigned long long nowNote = GetTickCount64();
+                if (headView != wasInHead)
+                    BPVR_LOG("scene view: the eyes are %s (scene camera %.2f m from the player's head, limit %.1f m; head animation %s)",
+                             headView ? "on the player's head" : "back on the scene camera", camDist, settings::kSceneHeadMeters,
+                             settings::kSceneHeadAnim ? "turns the view" : "off");
+                if (nowNote >= nextNote || headView != wasInHead)
+                {
+                    nextNote = nowNote + 500;
+                    if (camDist >= 0.0f)
+                        snprintf(settings::gSceneHeadNote, sizeof(settings::gSceneHeadNote), "now: camera %.1f m from your head%s", camDist, headView ? " (in your head)" : "");
+                    else
+                        snprintf(settings::gSceneHeadNote, sizeof(settings::gSceneHeadNote), "now: your head not found");
+                }
+            }
+            settings::gSceneHeadView = headView;
+            if (headView)
+            {
+                const Quat hqQ = NormalizeQ(Q(hq[0], hq[1], hq[2], hq[3]));
+                if (!wasInHead)
+                    headYaw = YawOf(Rotate(hqQ, V3(0, 1, 0)));
+                const Quat base = settings::kSceneHeadAnim ? hqQ : FromAxisAngle(zAxis, headYaw);
+                const Quat unyaw = FromAxisAngle(zAxis, -sceneYaw);
+                headRot = NormalizeQ(Mul(base, Mul(unyaw, hmd.rotation)));
+                headOffset = Rotate(base, Rotate(unyaw, hmd.position - scenePos));
+                const Vec3 o = Rotate(base, V3(settings::gUserEyeCm[0] * 0.01f, settings::gUserEyeCm[1] * 0.01f, settings::gUserEyeCm[2] * 0.01f));
+                anchor[0] = hp[0] + o.x;
+                anchor[1] = hp[1] + o.y;
+                anchor[2] = hp[2] + o.z;
+                haveTurn = false;
+            }
+            wasInHead = headView;
+            Vec3 r = cam.right, f = cam.forward, u = cam.up;
+            if (!headView && Normalize(&r) && Normalize(&f) && Normalize(&u))
+            {
+                const Quat camFull = NormalizeQ(FromBasis(r, f, u));
+                if (settings::kSceneHeadLook)
+                {
+                    const Quat unyaw = FromAxisAngle(zAxis, -sceneYaw);
+                    headRot = NormalizeQ(Mul(camFull, Mul(unyaw, hmd.rotation)));
+                    headOffset = Rotate(camFull, Rotate(unyaw, hmd.position - scenePos));
+                }
+                else
+                {
+                    headRot = camFull;
+                    headOffset = V3(0, 0, 0);
+                }
+                anchor[0] = cam.pos[0];
+                anchor[1] = cam.pos[1];
+                anchor[2] = cam.pos[2];
+                haveTurn = false;
+                static unsigned long long nextLog = 0;
+                const unsigned long long nowScene = GetTickCount64();
+                if (!wasScene || nowScene >= nextLog)
+                {
+                    nextLog = nowScene + 5000;
+                    BPVR_LOG("scene view: game camera at %.2f %.2f %.2f, forward %.3f %.3f %.3f (pitch %.1f deg), up %.3f %.3f %.3f; headset look %s",
+                             cam.pos[0], cam.pos[1], cam.pos[2], f.x, f.y, f.z, std::asin(std::fmax(-1.0f, std::fmin(1.0f, f.z))) * 57.29578f, u.x,
+                             u.y, u.z, settings::kSceneHeadLook ? "on top" : "off");
+                }
+            }
+        }
+        if (!scene)
+            settings::gSceneHeadView = false;
+        wasScene = scene;
     }
     float stampHead[3][4];
     memcpy(stampHead, head.m, sizeof(stampHead));
@@ -1277,9 +1475,10 @@ void UpdateEyesLocked()
         const Quat headsetTurn = NormalizeQ(Mul(undo, hmd.rotation));
         Quat place = NormalizeQ(Mul(game, undo));
         Quat localTurn = Q(0.0f, 0.0f, 0.0f, 1.0f);
-        float aq[4], hbBody = 0.0f;
+        float aq[4], seatViewQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, hbBody = 0.0f;
         bool hbDec = false;
-        if (have && settings::kHeadBoneIk && HeadBoneAnimRotation(aq, &hbBody, &hbDec))
+        int hbKind = 0; // (SEAT HEAD: 0 the animated head, 1 on foot decoupled, 2 the seat frame)
+        if (have && settings::kHeadBoneIk && HeadBoneAnimRotation(aq, &hbBody, &hbDec, &hbKind, seatViewQ))
         {
             // HEAD DIRECTION (2026-12-12): while the body is decoupled (on foot, "Body follows hands and movement"), the
             // animated head is taken at our yaw W instead of the body's -- a = Rz(W - chest yaw) * A -- so the view is W +
@@ -1291,10 +1490,16 @@ void UpdateEyesLocked()
             auto aFor = [&](bool dec, float w) { return dec ? NormalizeQ(Mul(FromAxisAngle(zAxis, w - hbBody), a0)) : a0; };
             static Quat k = Q(0.0f, 0.0f, 0.0f, 1.0f);
             static bool haveK = false, lastDec = false;
+            // (SEAT HEAD, 2026-12-13: the base itself changes between the animated head and the seat frame -- boarding ends,
+            // the hand-off setting changes: the view is kept from the last frame's own view frame, the new base can't rebuild it.)
+            static int lastKind = -1;
+            static Quat lastAk = Q(0.0f, 0.0f, 0.0f, 1.0f);
+            const bool kindChanged = haveK && lastKind >= 0 && hbKind != lastKind;
+            const bool resetAsked = g_hbViewReset; // (SEAT FORWARD below: a recenter this frame)
             float W = gameYaw;
-            if (haveK && hbDec != lastDec && !g_hbViewReset)
+            if (haveK && (hbDec != lastDec || kindChanged) && !g_hbViewReset)
             {
-                const Quat oldFrame = NormalizeQ(Mul(aFor(lastDec, W), k));
+                const Quat oldFrame = kindChanged ? lastAk : NormalizeQ(Mul(aFor(lastDec, W), k));
                 const float wc = YawOf(Rotate(oldFrame, V3(0.0f, 1.0f, 0.0f)));
                 if (hbDec && g_steer.active)
                     g_steer.W = wc;
@@ -1310,10 +1515,74 @@ void UpdateEyesLocked()
                 g_hbViewReset = false;
                 BPVR_LOG("first person head bone: the view's neutral against the animated head taken (%s)", hbDec ? "body decoupled" : "body = view");
             }
+            // SEAT FORWARD (2026-12-14, user: "Getting in vehicles at some point freezes the head so once we're in we're not
+            // quite forward facing"). When the base became the seat's frame (boarding over), the branch above kept the view's
+            // yaw of that instant -- the boarding animation's head, mid-turn -- as the seat's straight-ahead. In the seat's
+            // frame the neutral is the SEAT's own forward (the root as animated less its base facing, game.cpp
+            // SeatHeadRotation): the headset's straight-ahead = the seat's, so K = conj(base) * that frame -- a constant of
+            // the skeleton. Blended in over 0.6 s from the view as it was; taken at once on a recenter.
+            {
+                static bool seatK = false;
+                static Quat kSeatFrom = Q(0.0f, 0.0f, 0.0f, 1.0f);
+                static unsigned long long kSeatBlendAt = 0;
+                if (hbKind == 2)
+                {
+                    const unsigned long long nowSeat = GetTickCount64();
+                    const Quat kSeat = NormalizeQ(Mul(Conjugate(a0), NormalizeQ(Q(seatViewQ[0], seatViewQ[1], seatViewQ[2], seatViewQ[3]))));
+                    if (!seatK || resetAsked)
+                    {
+                        kSeatFrom = k;
+                        kSeatBlendAt = seatK ? 0 : nowSeat; // (a recenter: at once)
+                        const float off = YawOf(Rotate(NormalizeQ(Mul(a0, k)), V3(0.0f, 1.0f, 0.0f))) - YawOf(Rotate(NormalizeQ(Mul(a0, kSeat)), V3(0.0f, 1.0f, 0.0f)));
+                        BPVR_LOG("seat forward: the view's neutral is the seat's own forward now (%s; it was %.0f deg off it, the game camera is %.0f deg off it)", seatK ? "recenter" : "seated",
+                                 std::remainder(off, 6.2831853f) * 57.2958f,
+                                 std::remainder(gameYaw - YawOf(Rotate(NormalizeQ(Mul(a0, kSeat)), V3(0.0f, 1.0f, 0.0f))), 6.2831853f) * 57.2958f);
+                        seatK = true;
+                    }
+                    const float t = kSeatBlendAt ? std::fmin(1.0f, static_cast<float>(nowSeat - kSeatBlendAt) / 600.0f) : 1.0f;
+                    k = t >= 1.0f ? kSeat : NormalizeQ(Slerp(kSeatFrom, kSeat, t * t * (3.0f - 2.0f * t)));
+                }
+                else
+                    seatK = false;
+            }
             lastDec = hbDec;
             const Quat a = aFor(hbDec, W);
             const Quat ak = NormalizeQ(Mul(a, k));
+            lastKind = hbKind;
+            lastAk = ak;
             headRot = NormalizeQ(Mul(ak, headsetTurn));
+            // AER PAIR in this mode (2026-12-14, user: AER "frame to frame it felt very choppy", normal stereo "feels
+            // dramatically better"). The pair hold above keeps the right eye on the left eye's rotation, because SteamVR on
+            // Steam Link applies eye 0's submitted pose to both eyes -- but this block replaced the rotation afterwards with
+            // the CURRENT headset's, so the right eye was drawn one game frame later in head rotation than the pose it was
+            // submitted with: every head turn put the two eyes out of step (1-2 deg at an ordinary turn, flipping each pair).
+            // The right eye of a pair now reuses the left eye's whole view rotation (headset, animated head, our turn W),
+            // as the other profiles do; its position still comes from this frame's Head bone.
+            {
+                static Quat hbPairRot = Q(0.0f, 0.0f, 0.0f, 1.0f);
+                static bool hbPairValid = false, logged = false;
+                if (aer)
+                {
+                    if (aerEye == 0 || !hbPairValid)
+                    {
+                        hbPairRot = headRot;
+                        hbPairValid = true;
+                    }
+                    else
+                    {
+                        headRot = hbPairRot;
+                        if (!logged)
+                        {
+                            logged = true;
+                            BPVR_LOG("alternating eye (head bone): the right eye reuses the left eye's view rotation (its pair's pose)");
+                        }
+                    }
+                }
+                else
+                    hbPairValid = false;
+            }
+            g_lastViewFwd = Rotate(headRot, V3(0, 1, 0));
+            g_lastViewFwdValid = true;
             localTurn = NormalizeQ(Mul(Mul(k, headsetTurn), Conjugate(k)));
             // (2026-12-12: decoupled, room -> world is a pure turn -- our yaw W, as in the other profiles -- not through the
             // animated head: its turn since the recenter (the shooter stance turns it a lot) swung the hands and the gun
@@ -1331,7 +1600,7 @@ void UpdateEyesLocked()
         // ARM IK in this mode (2026-12-12, user: "add arm IK"): the controllers placed off the eyes' centre through the
         // head's frame -- world = eyes + place * (controller - headset), place = A * K * undo -- so the hands sit where the
         // controllers are in the view; rebased (game.cpp HAND REBASE) on the Head bone the game thread reads next.
-        if (have && (settings::kArmIk || settings::kWeaponToController))
+        if (have && (settings::ArmIkOn() || settings::WeaponToControllerOn()))
         {
             vr::HeadSample hands[2];
             if (vr::LatestHands(hands))
@@ -1391,6 +1660,76 @@ void UpdateEyesLocked()
             const float dArr[3] = {dW.x, dW.y, dW.z};
             const float qArr[4] = {localTurn.x, localTurn.y, localTurn.z, localTurn.w};
             SetHeadBoneIkTarget(dArr, qArr);
+            // BODY FOLLOWS in this mode (2026-12-14, user: "When hitting the end of the lean area we need to bring the body
+            // underneath our head via input, to an x distance from center"). The headset's movement leans the body (the IK
+            // above) until the head is the lean bound out -- "Head moves the camera up to", never more than 90% of what the
+            // IK can reach -- then the left stick walks the body toward the head (the Follow settings: least input at the
+            // bound, full a ramp past it) until it is within the stop distance; never to the exact centre. The recentre
+            // spot moves with the body's own movement, so the head -- and the world round you -- stays where it is while
+            // the body comes under it. On foot only; Positional movement = Body Follows.
+            {
+                static bool following = false, haveLastPlayer = false;
+                static double lastPlayer[3] = {};
+                float sx = 0.0f, sy = 0.0f, reach = 0.0f;
+                const bool can = have && settings::kHeadBoneIk && settings::kPositionalMove == 2 && hbKind != 2 && vehicle::CurrentPhase() == vehicle::Phase::None &&
+                                 !settings::gSceneView && !settings::gTemporaryProfile;
+                const float r = std::sqrt(dW.x * dW.x + dW.y * dW.y);
+                const float bound = settings::kLeanCameraCm * 0.01f;
+                const float radius = std::fmax(0.05f, HeadBoneIkReach(&reach) ? std::fmin(bound, 0.9f * reach) : bound);
+                const float stop = std::fmin(settings::kFollowStopCm * 0.01f, 0.8f * radius);
+                float m = 0.0f;
+                if (!can)
+                    following = false;
+                else
+                {
+                    if (!following && r > radius)
+                    {
+                        following = true;
+                        BPVR_LOG("body follows (head bone): the head is %.0f cm from the body (the lean bound %.0f cm; the IK reaches %.0f cm) -- walking the body under it",
+                                 r * 100.0f, radius * 100.0f, reach * 100.0f);
+                    }
+                    else if (following && r < stop)
+                    {
+                        following = false;
+                        BPVR_LOG("body follows (head bone): the body is within %.0f cm of the head (stop at %.0f cm) -- stopped", r * 100.0f, stop * 100.0f);
+                    }
+                    if (following && r > 0.001f)
+                    {
+                        const float ramp = std::fmax(0.01f, settings::kFollowRampCm * 0.01f);
+                        m = settings::kFollowMinInput + (1.0f - settings::kFollowMinInput) * std::fmin(1.0f, std::fmax(0.0f, (r - radius) / ramp));
+                        // (the game moves the player in its camera's frame: the world direction turned into it)
+                        const float c = std::cos(camYawRaw), sn = std::sin(camYawRaw);
+                        sx = (dW.x * c + dW.y * sn) / r * m;
+                        sy = (-dW.x * sn + dW.y * c) / r * m;
+                    }
+                }
+                double pp[3];
+                if (gate.localPlayer && ReadBytes(gate.localPlayer + 0x20, pp, sizeof(pp)))
+                {
+                    vrinput::PadState up;
+                    const bool userStick = vrinput::GetPad(&up) && (std::fabs(up.moveX) > 0.1f || std::fabs(up.moveY) > 0.1f);
+                    if (haveLastPlayer && following && !userStick)
+                    {
+                        const double mx = pp[0] - lastPlayer[0], my = pp[1] - lastPlayer[1];
+                        if (mx * mx + my * my < 0.25) // (not a teleport)
+                        {
+                            const Vec3 tr = Rotate(Conjugate(place), V3(static_cast<float>(mx), static_cast<float>(my), 0.0f));
+                            g_refPos.x += tr.x;
+                            g_refPos.y += tr.y;
+                        }
+                    }
+                    memcpy(lastPlayer, pp, sizeof(lastPlayer));
+                    haveLastPlayer = true;
+                }
+                else
+                    haveLastPlayer = false;
+                SetFollowStick(sx, sy);
+                if (can)
+                    snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "head %.0f cm from the body%s (bound %.0f)", r * 100.0f,
+                             following ? ", body following" : "", radius * 100.0f);
+                else
+                    snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "head bone: the body IK leans%s", settings::kPositionalMove == 2 ? "" : "; follow off");
+            }
         }
         if (static_cast<int>(have) != lastHave)
         {
@@ -1927,7 +2266,53 @@ void FrameUpdate()
             BPVR_LOG("menu page 0x%X closed", lastPage);
         lastPage = page;
     }
-    const bool menuState = BackMenuOpen() || flatPage;
+    // CONVERSATIONS IN THIRD PERSON (settings::kConversationThirdPerson, 2026-12-13; user: "enable third person for those
+    // conversations ... and allow the camera director to do its thing"): the Third Person profile in force while the
+    // conversation page is up; the user's own back 0.5 s after it closes (the page drops for a moment between a
+    // conversation's parts).
+    const bool cutsceneNow = CutsceneUpdate(g_gateActive.load()); // (CUTSCENES: once a frame; only with the player camera)
+    {
+        static bool convThird = false;
+        static unsigned long long convOffAt = 0;
+        const unsigned long long nowConv = GetTickCount64();
+        // CUTSCENES (settings::kCutsceneView, 2026-12-14): while the game runs a cutscene with the player camera, mode 1 puts
+        // the Third Person profile in force like a conversation does (so every first-person override is off and the game's
+        // scene runs whole) and gives the eyes the game camera's whole transform (UpdateEyesLocked SCENE VIEW); mode 2 = the
+        // flat screen (menuState below).
+        const bool cutStereo = cutsceneNow && settings::kCutsceneView == 1;
+        const bool wantThird = (settings::kConversationThirdPerson && page == kConversationPage) || cutStereo;
+        if (wantThird)
+        {
+            convOffAt = 0;
+            if (!convThird)
+            {
+                convThird = true;
+                settings::SetTemporaryViewProfile(0);
+            }
+        }
+        else if (convThird)
+        {
+            if (!convOffAt)
+                convOffAt = nowConv + 500;
+            else if (nowConv >= convOffAt)
+            {
+                convThird = false;
+                convOffAt = 0;
+                settings::SetTemporaryViewProfile(-1);
+            }
+        }
+        // SCENE VIEW: on with the cutscene, off when the profile it put in force goes back (so the eyes don't pass through
+        // the plain Third Person view for the half second between).
+        static bool sceneView = false;
+        if (cutStereo)
+            sceneView = true;
+        else if (!convThird || page == kConversationPage) // (a conversation right after: its own view)
+            sceneView = false;
+        if (sceneView != settings::gSceneView)
+            BPVR_LOG("scene view: %s", sceneView ? "the eyes take the game camera's whole transform (cutscene)" : "off");
+        settings::gSceneView = sceneView;
+    }
+    const bool menuState = BackMenuOpen() || flatPage || (cutsceneNow && settings::kCutsceneView == 2); // (CUTSCENES: flat screen)
     static bool lastMenu = false;
     static unsigned long long menuClosedAt = 0;
     if (menuState != lastMenu)

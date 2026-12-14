@@ -16,6 +16,7 @@
 #include "suntiles.h"
 #include "culltrace.h"
 #include "nvgcut.h"
+#include "perf.h"
 
 #include "log.h"
 #include "settings.h"
@@ -123,7 +124,7 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
     // (Not with the SHOOTER STANCE: the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
     // (Not in a vehicle: LT / RT are the brake / throttle there.)
-    if (!inVehicle && game::AdsWanted() && !settings::kShooterStance)
+    if (!inVehicle && game::AdsWanted() && !settings::ShooterStanceOn())
         pad.bLeftTrigger = 0xFF;
     // MANUAL RELOAD (game.cpp): no firing with the magazine out; the game's reload tapped when it's pulled.
     if (!inVehicle)
@@ -326,6 +327,7 @@ void LogXInputUse()
 // ---- Present ----
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 PresentFn g_present = nullptr;
+bool g_frameStereo = false; // (FRAME TIMING: stereo ran this frame)
 std::atomic<bool> g_swapChainWindowed{true}; // exclusive fullscreen keeps the real size (its buffer isn't enlarged)
 
 void OnPresent(IDXGISwapChain* swapChain)
@@ -338,9 +340,11 @@ void OnPresent(IDXGISwapChain* swapChain)
     nvg::Frame(); // NIGHT VISION: the d-pad log
     LogXInputUse();
     vr::FrameStamp stamp; // flat unless stereo is running
+    g_frameStereo = false;
     if (!vr::IsConnected())
         return;
     stereo::StampForPresent(&stamp);
+    g_frameStereo = stamp.stereo; // (FRAME TIMING: only while stereo runs)
     ID3D11Device* device = nullptr;
     ID3D11Texture2D* backBuffer = nullptr;
     if (SUCCEEDED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))) &&
@@ -362,7 +366,72 @@ void OnPresent(IDXGISwapChain* swapChain)
         device->Release();
 }
 
-HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapChain, UINT sync, UINT flags)
+// FRAME TIMING (perf.h): the game's frame interval measured at each Present, the time the real Present blocked, and every
+// 5 s one line with the mod's own time per frame and how long each new image stayed up in the headset.
+long long g_presentCallStart = 0, g_presentCallEnd = 0;
+void FrameTiming(long long tEnter)
+{
+    static long long lastEnter = 0, windowStart = 0, blockTicks = 0;
+    static int frames = 0;
+    static double sum = 0.0, sumSq = 0.0, maxMs = 0.0;
+    static double intervals[1024];
+    blockTicks += g_presentCallEnd - g_presentCallStart;
+    if (lastEnter)
+    {
+        const double ms = perf::ToMs(tEnter - lastEnter);
+        if (ms < 1000.0) // (not across a pause / load)
+        {
+            if (frames < 1024)
+                intervals[frames] = ms;
+            ++frames;
+            sum += ms;
+            sumSq += ms * ms;
+            maxMs = std::fmax(maxMs, ms);
+        }
+    }
+    lastEnter = tEnter;
+    if (!windowStart)
+        windowStart = tEnter;
+    if (perf::ToMs(tEnter - windowStart) < 5000.0)
+        return;
+    const double secs = perf::ToMs(tEnter - windowStart) / 1000.0;
+    double mod[perf::kBucketCount];
+    for (int b = 0; b < perf::kBucketCount; ++b)
+        mod[b] = perf::ToMs(perf::g_ticks[b].exchange(0, std::memory_order_relaxed));
+    int held[6];
+    for (int i = 0; i < 6; ++i)
+        held[i] = perf::g_held[i].exchange(0, std::memory_order_relaxed);
+    if (frames > 0 && settings::kLogFrameTiming && g_frameStereo)
+    {
+        const double avg = sum / frames, sd = std::sqrt(std::fmax(0.0, sumSq / frames - avg * avg));
+        int slow = 0;
+        for (int i = 0; i < frames && i < 1024; ++i)
+            if (intervals[i] > 1.5 * avg)
+                ++slow;
+        double modTotal = 0.0;
+        for (int b = 0; b < perf::kBucketCount; ++b)
+            modTotal += mod[b];
+        char parts[256] = "";
+        size_t used = 0;
+        for (int b = 0; b < perf::kBucketCount && used < sizeof(parts); ++b)
+            used += static_cast<size_t>(snprintf(parts + used, sizeof(parts) - used, "%s%s %.2f", b ? ", " : "", perf::kBucketNames[b], mod[b] / frames));
+        static int lines = 0;
+        if (lines++ < 2000)
+            BPVR_LOG("frame timing (%.1f s, AER %s): %.1f fps, frame %.1f ms avg / %.1f max, spread %.1f ms, %d of %d over 1.5x the average; "
+                     "the real Present blocked %.1f ms a frame; the mod %.2f ms a frame (%s); each new image stayed up 1/2/3/4/5+ headset "
+                     "frames: %d/%d/%d/%d/%d",
+                     secs, settings::AerOn() ? "on" : "off", frames / secs, avg, maxMs, sd, slow, frames, perf::ToMs(blockTicks) / frames,
+                     modTotal / frames, parts, held[1], held[2], held[3], held[4], held[5]);
+        snprintf(settings::gFrameTimingNote, sizeof(settings::gFrameTimingNote), "%.0f fps, %.1f ms spread, mod %.2f ms", frames / secs, sd,
+                 modTotal / frames);
+    }
+    windowStart = tEnter;
+    frames = 0;
+    sum = sumSq = maxMs = 0.0;
+    blockTicks = 0;
+}
+
+HRESULT HookedPresentBody(IDXGISwapChain* swapChain, UINT sync, UINT flags)
 {
     DXGI_SWAP_CHAIN_DESC d{};
     swapChain->GetDesc(&d);
@@ -381,6 +450,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapChain, UINT sync, UI
     rendersize::OnPresent(d.BufferDesc.Width, d.BufferDesc.Height);
     if (!(flags & DXGI_PRESENT_TEST))
     {
+        perf::Scope work(perf::kPresentWork); // (FRAME TIMING: the HUD per eye and everything in OnPresent)
         // HUD PER EYE: the back buffer (compared by pointer only; the reference is dropped at once) and this frame's shift.
         ID3D11Texture2D* back = nullptr;
         if (SUCCEEDED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back)
@@ -390,7 +460,19 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapChain, UINT sync, UI
         }
         OnPresent(swapChain);
     }
-    return g_present(swapChain, sync, flags);
+    g_presentCallStart = perf::Now();
+    const HRESULT hr = g_present(swapChain, sync, flags);
+    g_presentCallEnd = perf::Now();
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapChain, UINT sync, UINT flags)
+{
+    const long long tEnter = perf::Now();
+    const HRESULT hr = HookedPresentBody(swapChain, sync, flags);
+    if (!(flags & DXGI_PRESENT_TEST))
+        FrameTiming(tEnter);
+    return hr;
 }
 
 // ---- A swap chain buffer larger than the window (kRenderScale, windowed only) ----
@@ -417,6 +499,19 @@ bool ScaleToWindow(HWND hwnd, UINT* w, UINT* h, const char* what)
     {
         BPVR_LOG("%s %ux%u: not the window's size (%ux%u), left as is", what, *w, *h, cw, ch);
         return false;
+    }
+    // (2026-12-14, user: "remove the render scale cap" -- the dashboard went to 2.0. Now only D3D11's 16384 px per side
+    // limits it: a scale past that for this window is lowered to the largest that fits, for the whole session, instead of
+    // leaving the buffer at the window's size.)
+    {
+        const UINT longest = cw > ch ? cw : ch;
+        if (longest && static_cast<float>(longest) * settings::gActiveRenderScale > 16384.0f)
+        {
+            const float fit = std::floor(16384.0f / static_cast<float>(longest) * 100.0f) / 100.0f;
+            BPVR_LOG("%s: render scale %.2f would need a buffer over the GPU's 16384 px per side for a %ux%u window: x%.2f used", what,
+                     settings::gActiveRenderScale, cw, ch, fit);
+            settings::gActiveRenderScale = fit;
+        }
     }
     UINT sw = static_cast<UINT>(cw * settings::gActiveRenderScale + 0.5f) & ~1u, sh = static_cast<UINT>(ch * settings::gActiveRenderScale + 0.5f) & ~1u;
     if (sw > 16384 || sh > 16384)

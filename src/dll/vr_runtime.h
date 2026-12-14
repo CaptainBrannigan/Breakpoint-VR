@@ -63,6 +63,9 @@ struct ScopeStamp
     float tube = 0.0f;
     double zero[3] = {};
     float dotMoa = 2.0f;
+    // GAME RETICLE: the game's reticle view for this optic + mode (0 = none: the dot / crosshair), its width in degrees, gain
+    uintptr_t reticleView = 0;
+    float reticleDeg = 0.0f, reticleGain = 1.0f;
 };
 
 // What one frame is. stereo: the back buffer holds both eyes side by side, each rendered with its exact frustum;

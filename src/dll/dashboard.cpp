@@ -21,6 +21,7 @@ constexpr int kTitleHeight = 80, kColumnCount = 3;
 constexpr int kColumnX[kColumnCount] = {30, 815, 1600};
 constexpr int kColumnWidth = 755;
 constexpr int kHeaderHeight = 42, kRowHeight = 36, kButtonWidth = 52, kButtonGap = 6, kToggleWidth = 120;
+constexpr int kLockWidth = 96, kResetWidth = 72; // (2026-12-14) the inline LOCK / RESET buttons (settings::Entry::lock / reset)
 const char* const kColumnTitles[kColumnCount] = {"Technical", "Body", "Weapons and in-game"};
 // Each column scrolls on its own when its settings don't fit: the thumbstick / wheel over it, or its scroll bar (drag
 // the thumb, click the track to page).
@@ -344,7 +345,10 @@ void DrawMenu(Canvas& c)
         char value[64] = "";
         if (!toggle)
             snprintf(value, sizeof(value), "%.*f %s", e.kind == settings::Kind::Float ? e.decimals : 0, v, e.unit);
-        const int valueLeft = toggle ? buttonsLeft : buttonsLeft - 12 - c.TextWidth(value, row);
+        // INLINE CONTROLS (settings::Entry::lock / reset): left of the step buttons; the value moves left of them.
+        const bool hasLock = !toggle && e.lock, hasReset = !toggle && e.reset;
+        const int controlsLeft = buttonsLeft - (hasLock ? kLockWidth + kButtonGap : 0) - (hasReset ? kResetWidth + kButtonGap : 0);
+        const int valueLeft = toggle ? buttonsLeft : controlsLeft - 12 - c.TextWidth(value, row);
         RECT label{x + 12, r.top, valueLeft - 12, r.bottom};
         c.Text(e.label, label, row, kText, DT_LEFT | DT_END_ELLIPSIS);
         const int labelEnd = x + 12 + c.TextWidth(e.label, row);
@@ -359,7 +363,21 @@ void DrawMenu(Canvas& c)
             DrawButton(c, b, v != 0.0f ? "ON" : "OFF", row, v != 0.0f ? kOn : kButton, i, 1);
             continue;
         }
-        RECT valueRect{valueLeft, r.top, buttonsLeft - 12, r.bottom};
+        RECT valueRect{valueLeft, r.top, controlsLeft - 12, r.bottom};
+        {
+            int cx = controlsLeft;
+            if (hasLock)
+            {
+                RECT lr{cx, top, cx + kLockWidth, bottom};
+                DrawButton(c, lr, *e.lock ? "LOCKED" : "LOCK", row, *e.lock ? kOn : kButton, i, settings::kStepLock);
+                cx += kLockWidth + kButtonGap;
+            }
+            if (hasReset)
+            {
+                RECT rr{cx, top, cx + kResetWidth, bottom};
+                DrawButton(c, rr, "RESET", row, kButton, i, settings::kStepReset);
+            }
+        }
         c.Text(value, valueRect, row, kText, DT_RIGHT);
         const char* labels[4] = {"--", "-", "+", "++"};
         const int steps[4] = {-e.bigStep, -1, 1, e.bigStep}; // settings::Entry::bigStep (10 unless set)

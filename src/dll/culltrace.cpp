@@ -1,6 +1,7 @@
 #include "culltrace.h"
 #include "nvgcut.h"
 #include "nvg.h"
+#include "hudeye.h"
 
 #include "log.h"
 #include "settings.h"

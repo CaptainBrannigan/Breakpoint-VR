@@ -1,5 +1,6 @@
 #include "hudeye.h"
 #include "culltrace.h"
+#include "game.h"
 #include "nvgcut.h"
 #include "nvg.h"
 
@@ -13,6 +14,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +25,8 @@
 #include <map>
 #include <set>
 #include <unordered_set>
+#include <thread>
+#include <tuple>
 #include <vector>
 
 // HUD PER EYE (hudeye.h). Live 21:37 (first version, user: in AER "affects the eye views as well as the hud, but the hud is
@@ -55,7 +59,6 @@ struct IndirectOriginals
     DrawInstancedIndirectFn di = nullptr;
 };
 IndirectOriginals g_origIndirect[2];
-std::atomic<long long> g_drawCounts[6]; // per kind this frame: I D i d X(indexed indirect) Y(indirect)
 using RSSetViewportsFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
 using RSSetScissorRectsFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_RECT*);
 using ClearStateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*);
@@ -92,6 +95,8 @@ struct Ctx
     std::atomic<ID3D11DeviceContext*> key{nullptr};
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11Resource* rtRes = nullptr; // compared by pointer only (no reference held)
+    ID3D11Resource* rtRes1 = nullptr; // (RETICLE LAYER: the second render target, when two are bound)
+    bool rtLayer = false; // (RETICLE LAYER: a bound render target is the layer -- checked on the view itself, not the cache)
     bool onBack = false;
     unsigned rtW = 0, rtH = 0, rtFmt = 0;
     UINT nvp = 0;
@@ -227,11 +232,37 @@ void Classify(Ctx& s, ID3D11RenderTargetView* v)
     r.rtv.store(v, std::memory_order_release);
 }
 
+namespace reticlelayer {
+bool IsLayer(ID3D11Resource* r);
+extern std::atomic<ID3D11Resource*> g_layer;
+} // namespace reticlelayer
+
 void Bind(Ctx& s, unsigned count, ID3D11RenderTargetView* const* views)
 {
     if (count == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         return;
     s.rtv = count && views ? views[0] : nullptr;
+    s.rtLayer = false;
+    if (reticlelayer::g_layer.load(std::memory_order_relaxed) && views)
+        for (unsigned i = 0; i < count && i < 8; ++i)
+            if (views[i])
+            {
+                ID3D11Resource* r = nullptr;
+                views[i]->GetResource(&r);
+                if (r)
+                    r->Release();
+                if (reticlelayer::IsLayer(r))
+                    s.rtLayer = true;
+            }
+    s.rtRes1 = nullptr;
+    if (count > 1 && views && views[1])
+    {
+        ID3D11Resource* r1 = nullptr;
+        views[1]->GetResource(&r1);
+        if (r1)
+            r1->Release();
+        s.rtRes1 = r1;
+    }
     Classify(s, s.rtv);
 }
 
@@ -239,6 +270,8 @@ void Reset(Ctx& s)
 {
     s.rtv = nullptr;
     s.rtRes = nullptr;
+    s.rtLayer = false;
+    s.rtRes1 = nullptr;
     s.onBack = false;
     s.rtW = s.rtH = s.rtFmt = 0;
     s.nvp = s.nsc = 0;
@@ -278,353 +311,377 @@ void Restore(ID3D11DeviceContext* c, Ctx& s, const Originals& o)
     s.applied = 0;
 }
 
-// GLASS HUNT (2026-12-11; user: "we need to find the shader that makes the glass opaque and turn that off, so I'd like a
-// walk through the shaders" -- the NVG glass is part of the goggles' main mesh, no piece or LOD of its own). A halving
-// search: (1) one frame's pixel shaders of the indexed draws (geometry; the full-screen passes are Draw / DrawInstanced
-// and never skipped, so the picture can't go black) are snapshotted, sorted; (2) the draws of the first half of the
-// remaining range are skipped -- the user answers GONE (it's in that half) or THERE (the other half) -- until one shader
-// is left; (3) that shader's draws (count, start, base / instances) are snapshotted and halved the same way, to the one
-// draw of the glass. The result is logged; that draw stays skipped until Stop.
-namespace glasshunt {
-enum Phase { kOff = 0, kCollectShaders, kShaders, kCollectDraws, kDraws, kDone };
-struct Sig
+// RETICLE LAYER (2026-12-13; reticle hunt 13:41: the reticle vanished with draw #0 -- the full-screen Draw(6) that lays a
+// 3840x4320 RGBA8 layer over the final image while aiming; that layer, read back, holds the reticle (a circle, four ticks,
+// a dotted drop line, orange) in its colour with alpha 0). No draw writes the layer in the aiming frames recorded: it is
+// rendered when ADS starts / the mode changes and reused. The layer = t0 of an aiming-time Draw(6) into the UI target
+// whose t0 is a full-size RGBA8 texture; from then on a draw INTO it (its target) passes its pixel slot 32 view -- the reticle's
+// material texture -- to the reticle reader (game.cpp ReticleDrawn).
+namespace reticlelayer {
+// (2026-12-13) The layers the game composites over the image while aiming: up to 4, each with the time of its last
+// composite. A layer counts only while it was composited in the last 3 s -- the game frees and reuses these textures
+// (a freed one's address came back as a buffer, 14:14), and other things can be drawn into a texture at an old layer's
+// address; a stale slot is the first to be replaced.
+std::atomic<ID3D11Resource*> g_layers[4] = {};
+std::atomic<unsigned long long> g_layerTick[4] = {};
+std::atomic<ID3D11Resource*> g_layer{nullptr};      // (any layer known yet: the draw / bind checks' gate)
+std::atomic<unsigned long long> g_lastComposite{0}; // (GetTickCount64 of the last composite of a layer: the game's ADS reticle on)
+int SlotOf(ID3D11Resource* r)
 {
-    char kind;
-    unsigned a0, a1, a2;
-    bool operator<(const Sig& o) const
+    if (r)
+        for (int k = 0; k < 4; ++k)
+            if (g_layers[k].load(std::memory_order_relaxed) == r)
+                return k;
+    return -1;
+}
+bool IsLayer(ID3D11Resource* r)
+{
+    const int k = SlotOf(r);
+    return k >= 0 && GetTickCount64() - g_layerTick[k].load(std::memory_order_relaxed) < 3000;
+}
+
+void NoteComposite(Ctx& s, char kind, unsigned count)
+{
+    if (kind != 'D' || count != 6 || !s.srv[0])
+        return;
+    ID3D11Resource* r = nullptr;
+    s.srv[0]->GetResource(&r);
+    if (!r)
+        return;
+    const unsigned long long now = GetTickCount64();
+    const int known = SlotOf(r);
+    if (known >= 0)
     {
-        return kind != o.kind ? kind < o.kind : a0 != o.a0 ? a0 < o.a0 : a1 != o.a1 ? a1 < o.a1 : a2 < o.a2;
+        g_layerTick[known].store(now, std::memory_order_relaxed);
+        g_lastComposite.store(now, std::memory_order_relaxed);
+        r->Release();
+        return;
     }
-    bool operator==(const Sig& o) const { return kind == o.kind && a0 == o.a0 && a1 == o.a1 && a2 == o.a2; }
+    // a new one: only while LT is held -- a full-size RGBA8 texture laid over the final image
+    vrinput::PadState pad;
+    ID3D11Texture2D* t = nullptr;
+    if (vrinput::GetPad(&pad) && pad.leftTrigger > 100 && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t)
+    {
+        D3D11_TEXTURE2D_DESC d{};
+        t->GetDesc(&d);
+        if (d.Width == s.rtW && d.Height == s.rtH &&
+            (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))
+        {
+            int slot = 0; // a free slot, else the one composited longest ago
+            unsigned long long oldest = ~0ull;
+            for (int k = 0; k < 4; ++k)
+            {
+                const unsigned long long tk = g_layers[k].load(std::memory_order_relaxed) ? g_layerTick[k].load(std::memory_order_relaxed) : 0;
+                if (tk < oldest)
+                {
+                    oldest = tk;
+                    slot = k;
+                }
+            }
+            g_layers[slot].store(r, std::memory_order_relaxed);
+            g_layerTick[slot].store(now, std::memory_order_relaxed);
+            g_layer.store(r);
+            g_lastComposite.store(now, std::memory_order_relaxed);
+            static std::atomic<int> logs{0};
+            if (logs.fetch_add(1) < 12)
+                BPVR_LOG("reticle layer %d: %p (%ux%u f%d) -- composited over the image while aiming", slot, reinterpret_cast<void*>(r), d.Width, d.Height,
+                         static_cast<int>(d.Format));
+        }
+    }
+    if (t)
+        t->Release();
+    r->Release();
+}
+
+void OnDraw(ID3D11DeviceContext* c, Ctx& s, char kind, unsigned count)
+{
+    (void)kind;
+    (void)count;
+    if (!g_layer.load(std::memory_order_relaxed) || !s.rtLayer)
+        return;
+    // (2026-12-13, user: "remove the layer logger" -- its texture copies / DDS writes hitched the game on each new
+    // reticle) only the reticle's view: pixel slot 32 (its material's texture), passed on when it changes on this thread
+    ID3D11ShaderResourceView* v = nullptr;
+    c->PSGetShaderResources(32, 1, &v);
+    if (!v)
+        return;
+    static thread_local ID3D11ShaderResourceView* last = nullptr;
+    if (v != last)
+    {
+        last = v;
+        bpvr::game::ReticleDrawn(reinterpret_cast<uintptr_t>(v));
+    }
+    v->Release();
+}
+} // namespace reticlelayer
+
+// RETICLE CHECKSUM (2026-12-13): a reticle texture's identity across sessions (addresses change every launch) = an FNV-1a
+// hash of its top mip's pixels. Requested by the reader (game.cpp) per view; done at Present: one staging copy, read 2
+// frames later (128x128 -- no stall worth the name), one at a time.
+namespace reticlehash {
+// (2026-12-13: several at once -- the reticle registry hashes every reticle-shaped texture the game makes; results can be
+// dropped again (Forget) so a later view at the same address is hashed afresh; an all-zero texture hashes to kEmpty: not
+// filled yet.)
+constexpr uint64_t kEmpty = 1;
+constexpr int kFlights = 8;
+struct Flight
+{
+    ID3D11Texture2D* staging = nullptr;
+    uintptr_t view = 0;
+    int wait = 0;
+    unsigned rows = 0, rowBytes = 0;
 };
-std::atomic<int> g_phase{kOff};
 std::mutex g_m;
-std::set<void*> g_seenPs;
-std::set<Sig> g_seenDraws;
-std::vector<void*> g_shaders;
-std::vector<Sig> g_draws;
-size_t g_lo = 0, g_hi = 0;
-void* g_shader = nullptr;
-std::unordered_set<void*> g_skipPs;
-std::set<Sig> g_skipDraws;
-int g_frames = 0, g_step = 0;
+std::vector<uintptr_t> g_queue;
+std::map<uintptr_t, uint64_t> g_done;
+Flight g_flights[kFlights];
 
-void ApplyHalf()
+void Request(uintptr_t view)
 {
     std::lock_guard<std::mutex> lock(g_m);
-    const size_t mid = g_lo + (g_hi - g_lo + 1) / 2;
-    g_skipPs.clear();
-    g_skipDraws.clear();
-    if (g_phase.load() == kShaders)
-        for (size_t i = g_lo; i < mid; ++i)
-            g_skipPs.insert(g_shaders[i]);
-    else
-        for (size_t i = g_lo; i < mid; ++i)
-            g_skipDraws.insert(g_draws[i]);
-    ++g_step;
-    snprintf(settings::gGlassHuntNote, sizeof(settings::gGlassHuntNote), "%s: %zu left, skipping %zu (step %d) -- glass gone?",
-             g_phase.load() == kShaders ? "shaders" : "draws", g_hi - g_lo, mid - g_lo, g_step);
-    BPVR_LOG("glass hunt: %s %zu..%zu of %zu, skipping %zu..%zu", g_phase.load() == kShaders ? "shaders" : "draws of the shader", g_lo, g_hi,
-             g_phase.load() == kShaders ? g_shaders.size() : g_draws.size(), g_lo, mid);
+    if (g_done.count(view) || std::find(g_queue.begin(), g_queue.end(), view) != g_queue.end() || g_queue.size() >= 512)
+        return;
+    for (const Flight& f : g_flights)
+        if (f.view == view)
+            return;
+    g_queue.push_back(view);
+}
+uint64_t Get(uintptr_t view)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    const auto it = g_done.find(view);
+    return it == g_done.end() ? 0 : it->second;
+}
+void Forget(uintptr_t view)
+{
+    std::lock_guard<std::mutex> lock(g_m);
+    g_done.erase(view);
 }
 
-// Every indexed draw: collect, or say whether to skip it.
-bool Skip(void* ps, char kind, unsigned a0, unsigned a1, unsigned a2)
+unsigned BytesPerPixel(DXGI_FORMAT f)
 {
-    const int phase = g_phase.load(std::memory_order_relaxed);
-    if (phase == kOff || !ps)
-        return false;
-    std::lock_guard<std::mutex> lock(g_m);
-    switch (phase)
+    switch (f)
     {
-    case kCollectShaders:
-        g_seenPs.insert(ps);
-        return false;
-    case kShaders:
-        return g_skipPs.count(ps) != 0;
-    case kCollectDraws:
-        if (ps == g_shader)
-            g_seenDraws.insert({kind, a0, a1, a2});
-        return false;
-    case kDraws:
-    case kDone:
-        return ps == g_shader && g_skipDraws.count({kind, a0, a1, a2}) != 0;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return 4;
+    default:
+        return 0;
     }
-    return false;
 }
 
-void Narrow(bool gone)
+void Frame(ID3D11Resource* backBuffer)
 {
-    const size_t mid = g_lo + (g_hi - g_lo + 1) / 2;
-    if (gone)
-        g_hi = mid;
-    else
-        g_lo = mid;
-}
-
-// At Present: the buttons and the phase changes.
-void Frame()
-{
-    const int button = settings::ConsumeGlassHuntButton();
-    int phase = g_phase.load();
-    if (button == 1)
+    if (!backBuffer)
+        return;
     {
         std::lock_guard<std::mutex> lock(g_m);
-        g_seenPs.clear();
-        g_seenDraws.clear();
-        g_skipPs.clear();
-        g_skipDraws.clear();
-        g_frames = g_step = 0;
-        g_shader = nullptr;
-        g_phase.store(kCollectShaders);
-        snprintf(settings::gGlassHuntNote, sizeof(settings::gGlassHuntNote), "collecting the shaders...");
-        for (auto& k : g_drawCounts)
-            k.store(0);
-        BPVR_LOG("glass hunt: started");
+        bool busy = !g_queue.empty();
+        for (const Flight& f : g_flights)
+            busy = busy || f.staging;
+        if (!busy)
+            return;
+    }
+    ID3D11Device* dev = nullptr;
+    backBuffer->GetDevice(&dev);
+    if (!dev)
+        return;
+    ID3D11DeviceContext* imm = nullptr;
+    dev->GetImmediateContext(&imm);
+    if (!imm)
+    {
+        dev->Release();
         return;
     }
-    if (button == 4)
+    for (Flight& f : g_flights)
     {
-        std::lock_guard<std::mutex> lock(g_m);
-        g_phase.store(kOff);
-        g_skipPs.clear();
-        g_skipDraws.clear();
-        snprintf(settings::gGlassHuntNote, sizeof(settings::gGlassHuntNote), "stopped");
-        BPVR_LOG("glass hunt: stopped");
-        return;
-    }
-    if ((phase == kCollectShaders || phase == kCollectDraws) && ++g_frames >= 3)
-    {
+        // a copy made two frames ago: read and hash it
+        if (f.staging && ++f.wait >= 2)
         {
-            std::lock_guard<std::mutex> lock(g_m);
-            if (phase == kCollectShaders)
+            D3D11_MAPPED_SUBRESOURCE m{};
+            uint64_t h = 1469598103934665603ull;
+            bool any = false, ok = false;
+            if (SUCCEEDED(imm->Map(f.staging, 0, D3D11_MAP_READ, 0, &m)))
             {
-                g_shaders.assign(g_seenPs.begin(), g_seenPs.end());
-                g_lo = 0;
-                g_hi = g_shaders.size();
+                for (unsigned y = 0; y < f.rows; ++y)
+                {
+                    const uint8_t* row = static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
+                    for (unsigned x = 0; x < f.rowBytes; ++x)
+                    {
+                        h = (h ^ row[x]) * 1099511628211ull;
+                        any = any || row[x];
+                    }
+                }
+                imm->Unmap(f.staging, 0);
+                ok = true;
             }
-            else
             {
-                g_draws.assign(g_seenDraws.begin(), g_seenDraws.end());
-                g_lo = 0;
-                g_hi = g_draws.size();
+                std::lock_guard<std::mutex> lock(g_m);
+                g_done[f.view] = !ok || !any ? kEmpty : (h <= kEmpty ? kEmpty + 1 : h);
+            }
+            f.staging->Release();
+            f.staging = nullptr;
+            f.view = 0;
+        }
+        if (f.staging)
+            continue;
+        // a free flight: the next view asked for
+        uintptr_t view = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_m);
+            if (!g_queue.empty())
+            {
+                view = g_queue.front();
+                g_queue.erase(g_queue.begin());
             }
         }
-        BPVR_LOG("glass hunt: %zu %s (draws in %d frames: DrawIndexed %lld, DrawIndexedInstanced %lld, indexed indirect %lld, indirect %lld)", g_hi,
-                 phase == kCollectShaders ? "pixel shaders draw geometry" : "draws use the shader", g_frames, g_drawCounts[0].load(), g_drawCounts[2].load(),
-                 g_drawCounts[4].load(), g_drawCounts[5].load());
-        if (g_hi == 0)
+        if (!view)
+            continue;
+        bool started = false;
+        ID3D11Resource* res = nullptr;
+        reinterpret_cast<ID3D11ShaderResourceView*>(view)->GetResource(&res);
+        ID3D11Texture2D* t = nullptr;
+        if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t)
         {
-            g_phase.store(kOff);
-            snprintf(settings::gGlassHuntNote, sizeof(settings::gGlassHuntNote), "nothing collected -- start again in game");
-            return;
+            D3D11_TEXTURE2D_DESC d{};
+            t->GetDesc(&d);
+            const unsigned bpp = BytesPerPixel(d.Format);
+            if (bpp && d.Width <= 1024 && d.Height <= 1024 && d.SampleDesc.Count == 1)
+            {
+                D3D11_TEXTURE2D_DESC sd = d;
+                sd.MipLevels = 1;
+                sd.ArraySize = 1;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.BindFlags = 0;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                sd.MiscFlags = 0;
+                if (SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, &f.staging)) && f.staging)
+                {
+                    imm->CopySubresourceRegion(f.staging, 0, 0, 0, 0, t, 0, nullptr);
+                    f.view = view;
+                    f.rows = d.Height;
+                    f.rowBytes = d.Width * bpp;
+                    f.wait = 0;
+                    started = true;
+                }
+            }
+            t->Release();
         }
-        g_step = 0;
-        g_phase.store(phase == kCollectShaders ? kShaders : kDraws);
-        phase = g_phase.load();
-        if (g_hi - g_lo > 1)
-        {
-            ApplyHalf();
-            return;
-        }
-        // (only one: straight to the result below)
-    }
-    if ((button == 2 || button == 3) && (phase == kShaders || phase == kDraws))
-    {
-        BPVR_LOG("glass hunt: step %d: glass %s", g_step, button == 2 ? "GONE" : "still THERE");
-        Narrow(button == 2);
-    }
-    else if (!(phase == kShaders || phase == kDraws) || g_hi - g_lo > 1)
-        return;
-    if (g_hi - g_lo > 1)
-    {
-        ApplyHalf();
-        return;
-    }
-    // One left.
-    if (phase == kShaders)
-    {
-        {
-            std::lock_guard<std::mutex> lock(g_m);
-            g_shader = g_hi > g_lo ? g_shaders[g_lo] : nullptr;
-            g_skipPs.clear();
-            g_seenDraws.clear();
-            g_frames = 0;
-        }
-        BPVR_LOG("glass hunt: the glass's pixel shader is %p; now its draws", g_shader);
-        g_phase.store(g_shader ? kCollectDraws : kOff);
-        snprintf(settings::gGlassHuntNote, sizeof(settings::gGlassHuntNote), "shader %p found -- collecting its draws...", g_shader);
-    }
-    else
-    {
-        Sig d{};
+        if (res)
+            res->Release();
+        if (!started)
         {
             std::lock_guard<std::mutex> lock(g_m);
-            if (g_hi > g_lo)
-                d = g_draws[g_lo];
-            g_skipDraws.clear();
-            g_skipDraws.insert(d);
+            g_done[view] = kEmpty; // (not a texture this can read: answered as empty so the asker can let it go)
         }
-        g_phase.store(kDone);
-        BPVR_LOG("glass hunt: FOUND -- pixel shader %p, draw %c count %u start %u %s %u (kept skipped until Stop)", g_shader, d.kind, d.a0,
-                 d.a1, d.kind == 'I' ? "base" : "instances", d.a2);
-        snprintf(settings::gGlassHuntNote, sizeof(settings::gGlassHuntNote), "FOUND: shader %p, %u indices from %u (skipped)", g_shader, d.a0, d.a1);
     }
+    imm->Release();
+    dev->Release();
 }
-} // namespace glasshunt
-// NVG DRAW FINDER (2026-12-11; user: "start on the NVG draw identification" -- for the stencil cut: holes at the lenses
-// in the goggles' own draws). Three cycles of: one frame recorded with the goggles shown, the added pieces hidden
-// (settings::gNvgForceHide -> game.cpp MeshHideFrame, flags +0x58 bit 4), three frames later one frame recorded with
-// them hidden. The goggles' draws = in every shown frame and in no hidden one; logged with their signature (kind, count /
-// start / base or instances -- for the indirect ones the args buffer and offset --, vertex and pixel shader, target) and
-// how many times per frame (two views). Signatures seen in some shown frames only are counted: how stable they are.
-namespace nvgdraws {
-struct Key
-{
-    char kind;
-    unsigned a0, a1, a2;
-    void* vs;
-    void* ps;
-    bool operator<(const Key& o) const
-    {
-        if (kind != o.kind)
-            return kind < o.kind;
-        if (a0 != o.a0)
-            return a0 < o.a0;
-        if (a1 != o.a1)
-            return a1 < o.a1;
-        if (a2 != o.a2)
-            return a2 < o.a2;
-        if (vs != o.vs)
-            return vs < o.vs;
-        return ps < o.ps;
-    }
-};
-struct Info
-{
-    int perFrame = 0;
-    unsigned rtW = 0, rtH = 0, rtFmt = 0;
-};
-std::atomic<bool> g_recording{false};
-std::mutex g_m;
-std::map<Key, Info> g_cur;
-std::vector<std::map<Key, Info>> g_shown, g_hidden;
-int g_step = -1, g_cycle = 0;
-
-void Record(void* vs, void* ps, unsigned rtW, unsigned rtH, unsigned rtFmt, char kind, unsigned a0, unsigned a1, unsigned a2)
-{
-    std::lock_guard<std::mutex> lock(g_m);
-    Info& i = g_cur[{kind, a0, a1, a2, vs, ps}];
-    ++i.perFrame;
-    i.rtW = rtW;
-    i.rtH = rtH;
-    i.rtFmt = rtFmt;
-}
-
-void Start()
-{
-    std::lock_guard<std::mutex> lock(g_m);
-    g_cur.clear();
-    g_recording.store(true);
-}
-
-std::map<Key, Info> Stop()
-{
-    g_recording.store(false);
-    std::lock_guard<std::mutex> lock(g_m);
-    std::map<Key, Info> out;
-    out.swap(g_cur);
-    return out;
-}
-
-void Finish()
-{
-    std::map<Key, Info> stable = g_shown.empty() ? std::map<Key, Info>{} : g_shown[0];
-    for (size_t f = 1; f < g_shown.size(); ++f)
-        for (auto it = stable.begin(); it != stable.end();)
-            it = g_shown[f].count(it->first) ? std::next(it) : stable.erase(it);
-    std::set<Key> anyHidden, anyShown;
-    for (const auto& h : g_hidden)
-        for (const auto& kv : h)
-            anyHidden.insert(kv.first);
-    for (const auto& s : g_shown)
-        for (const auto& kv : s)
-            anyShown.insert(kv.first);
-    std::vector<std::pair<Key, Info>> nvg;
-    for (const auto& kv : stable)
-        if (!anyHidden.count(kv.first))
-            nvg.push_back(kv);
-    int unstable = 0;
-    for (const Key& k : anyShown)
-        if (!anyHidden.count(k) && !stable.count(k))
-            ++unstable;
-    BPVR_LOG("nvg draws: frames with the goggles shown %zu draws (first), hidden %zu (first); %zu draw(s) in every shown frame and no hidden one, "
-             "%d more in some shown frames only (unstable signatures)",
-             g_shown.empty() ? size_t{0} : g_shown[0].size(), g_hidden.empty() ? size_t{0} : g_hidden[0].size(), nvg.size(), unstable);
-    for (const auto& kv : nvg)
-    {
-        const Key& k = kv.first;
-        const Info& i = kv.second;
-        if (k.kind == 'X' || k.kind == 'Y')
-            BPVR_LOG("nvg draws:   %s args buffer %p offset %u, vs %p ps %p, target %ux%u fmt %u, %d a frame",
-                     k.kind == 'X' ? "indexed indirect" : "indirect",
-                     reinterpret_cast<void*>(static_cast<uintptr_t>(k.a0) | (static_cast<uintptr_t>(k.a2) << 32)), k.a1, k.vs, k.ps, i.rtW, i.rtH,
-                     i.rtFmt, i.perFrame);
-        else
-            BPVR_LOG("nvg draws:   %c count %u start %u %s %u, vs %p ps %p, target %ux%u fmt %u, %d a frame", k.kind, k.a0, k.a1,
-                     k.kind == 'I' ? "base" : "instances", k.a2, k.vs, k.ps, i.rtW, i.rtH, i.rtFmt, i.perFrame);
-    }
-    snprintf(settings::gNvgDrawsNote, sizeof(settings::gNvgDrawsNote), "%zu NVG draws found, %d unstable (log)", nvg.size(), unstable);
-}
-
-// At Present.
-void Frame()
-{
-    if (settings::ConsumeNvgDrawsButton())
-    {
-        g_shown.clear();
-        g_hidden.clear();
-        g_step = 0;
-        g_cycle = 0;
-        snprintf(settings::gNvgDrawsNote, sizeof(settings::gNvgDrawsNote), "recording (the goggles flicker a few times)...");
-        BPVR_LOG("nvg draws: started (3 cycles of shown / hidden)");
-    }
-    if (g_step < 0)
-        return;
-    switch (g_step)
-    {
-    case 0:
-        Start();
-        break;
-    case 1:
-        g_shown.push_back(Stop());
-        settings::gNvgForceHide = true;
-        break;
-    case 5:
-        Start();
-        break;
-    case 6:
-        g_hidden.push_back(Stop());
-        settings::gNvgForceHide = false;
-        break;
-    case 10:
-        if (++g_cycle < 3)
-        {
-            g_step = 0;
-            Start();
-            g_step = 1;
-            return;
-        }
-        Finish();
-        g_step = -1;
-        return;
-    }
-    ++g_step;
-}
-} // namespace nvgdraws
+} // namespace reticlehash
 
 
 // Before every draw: the game's viewport, or the shifted one for a HUD draw.
+// CONVERSATION BACKDROP (2026-12-13; dump 10:07:36): during the NPC conversation (menu page 0x17) one extra pixel shader
+// draws four full-screen Draw(6) passes into the final image (the UI target, right before it goes to the back buffer),
+// once per eye; in gameplay it never draws there. User: the blur "doesn't follow head rotation ... There is just a strip
+// that isn't blurred", with "visible boxes". The full-screen passes drawn into the UI target outside conversations are
+// learnt (the baseline); during one, a full-screen pass with a shader not in the baseline is skipped while
+// settings::kConversationBackdrop is off.
+std::atomic<bool> g_convUp{false};
+std::mutex g_convMutex;
+std::set<void*> g_convBase;
+std::atomic<long long> g_convSkipped{0};
+void* g_convLogged = nullptr;
+// CUTSCENES (2026-12-14, user: a cutscene at a new character's start "loaded that blurred thing we disabled previously").
+// "Not in the baseline" can't decide in a cutscene: one can play before any gameplay (nothing learnt yet -- the scene's own
+// final passes would be skipped), and a cutscene has passes of its own (fades). So the backdrop is also known by its
+// shader's bytecode id (nvg::ShaderId), learnt in any conversation -- whichever profile it runs in -- once the baseline has
+// 10 s of gameplay behind it, and kept in bpvr_backdrop.txt next to the DLL. In a cutscene only a known id is skipped (any
+// profile: the cutscene itself puts Third Person in force); other passes new to the baseline are logged, not touched.
+std::atomic<bool> g_convPage{false};      // the conversation page itself is up (g_convUp: or a cutscene)
+std::atomic<int> g_convPlayFrames{0};     // frames of gameplay the baseline was learnt over
+std::set<unsigned long long> g_backdropIds;
+bool g_backdropLoaded = false;
+std::set<void*> g_sceneLogged;
+void LoadBackdropIds() // (g_convMutex held)
+{
+    if (g_backdropLoaded)
+        return;
+    g_backdropLoaded = true;
+    FILE* f = nullptr;
+    if (fopen_s(&f, (bpvr::ModuleFolder() + "bpvr_backdrop.txt").c_str(), "r") || !f)
+        return;
+    unsigned long long id = 0;
+    while (fscanf_s(f, "%llx", &id) == 1)
+        if (id)
+            g_backdropIds.insert(id);
+    fclose(f);
+    BPVR_LOG("conversation backdrop: %zu shader id(s) known from bpvr_backdrop.txt", g_backdropIds.size());
+}
+void SaveBackdropIds() // (g_convMutex held)
+{
+    FILE* f = nullptr;
+    if (fopen_s(&f, (bpvr::ModuleFolder() + "bpvr_backdrop.txt").c_str(), "w") || !f)
+        return;
+    for (unsigned long long id : g_backdropIds)
+        fprintf(f, "%016llX\n", id);
+    fclose(f);
+}
+bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
+{
+    if (what != 'D' || count != 6 || !s.ps || !s.rtRes)
+        return false;
+    ID3D11Resource* ui = g_uiTarget.load(std::memory_order_relaxed);
+    ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
+    if (s.rtRes != ui && s.rtRes != ui2)
+        return false;
+    std::lock_guard<std::mutex> lock(g_convMutex);
+    if (!g_convUp.load(std::memory_order_relaxed))
+    {
+        if (g_convBase.size() < 64)
+            g_convBase.insert(s.ps);
+        return false;
+    }
+    if (nvg::LightingVariant(static_cast<ID3D11PixelShader*>(s.ps)) >= 0) // (never the lighting)
+        return false;
+    LoadBackdropIds();
+    const bool page = g_convPage.load(std::memory_order_relaxed), cut = bpvr::game::CutsceneOn();
+    const bool inBase = g_convBase.count(s.ps) != 0;
+    const unsigned long long id = bpvr::nvg::ShaderId(s.ps);
+    bool known = id && g_backdropIds.count(id);
+    // Learnt by watching, skipped or not: in a conversation, a pass the baseline (10 s of gameplay or more) never saw.
+    if (page && !inBase && !known && id && g_convPlayFrames.load(std::memory_order_relaxed) >= 600)
+    {
+        g_backdropIds.insert(id);
+        SaveBackdropIds();
+        known = true;
+        BPVR_LOG("conversation backdrop: shader id %016llX learnt (pixel shader %p; saved in bpvr_backdrop.txt, %zu known)", id, s.ps, g_backdropIds.size());
+    }
+    if (!page && cut && !inBase && g_sceneLogged.size() < 40 && g_sceneLogged.insert(s.ps).second)
+        BPVR_LOG("cutscene: full-screen pass into the final image with pixel shader %p, id %016llX -- %s", s.ps, id,
+                 known ? "the known conversation backdrop" : "not a known backdrop: left alone");
+    if (settings::kConversationBackdrop)
+        return false;
+    // A conversation: first person only (Third Person keeps the game's), a pass new to the baseline or a known backdrop.
+    // A cutscene: whatever the profile, a known backdrop only.
+    const bool skip = page ? (settings::FirstPersonFeatures() && (!inBase || known)) : (cut && known);
+    if (!skip)
+        return false;
+    g_convSkipped.fetch_add(1, std::memory_order_relaxed);
+    if (g_convLogged != s.ps)
+    {
+        g_convLogged = s.ps;
+        BPVR_LOG("conversation backdrop: full-screen pass with pixel shader %p (id %016llX) skipped (%s; %zu in the baseline)", s.ps, id,
+                 page ? "conversation" : "cutscene", g_convBase.size());
+    }
+    return true;
+}
+
 void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsigned a1, unsigned a2)
 {
     const bool on = g_on.load(std::memory_order_relaxed);
@@ -741,11 +798,21 @@ void STDMETHODCALLTYPE PsDetour(ID3D11DeviceContext* c, ID3D11PixelShader* sh, I
 {
     Get(c).ps = sh;
     nvg::OnPixelShader(sh); // NIGHT VISION: the game's NV shader in use
+    // THERMAL MODES (settings::kThermalMode): the thermal pass's white / black hot copy in place of the game's shader.
+    if (settings::kThermalMode)
+        if (ID3D11PixelShader* copy = nvg::ThermalModeShader(sh))
+        {
+            g_orig[K].ps(c, copy, ci, n);
+            return;
+        }
     g_orig[K].ps(c, sh, ci, n);
 }
+std::atomic<uintptr_t> g_srvVtable{0};
 template <int K>
 void STDMETHODCALLTYPE PsSrvDetour(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    if (!g_srvVtable.load(std::memory_order_relaxed) && v && n && v[0])
+        g_srvVtable.store(*reinterpret_cast<uintptr_t*>(v[0])); // (MATERIAL SEARCH: tells a shader view apart in game memory)
     Ctx& s = Get(c);
     for (UINT k = 0; k < n; ++k)
         if (start + k < kSrvs)
@@ -755,15 +822,10 @@ void STDMETHODCALLTYPE PsSrvDetour(ID3D11DeviceContext* c, UINT start, UINT n, I
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
 {
-    if (nvgdraws::g_recording.load(std::memory_order_relaxed))
-    {
-        Ctx& s = Get(c);
-        nvgdraws::Record(s.vs, s.ps, s.rtW, s.rtH, s.rtFmt, 'I', count, start, static_cast<unsigned>(base));
-    }
-    if (glasshunt::g_phase.load(std::memory_order_relaxed) != glasshunt::kOff && (g_drawCounts[0].fetch_add(1, std::memory_order_relaxed), true) &&
-        glasshunt::Skip(Get(c).ps, 'I', count, start, static_cast<unsigned>(base)))
-        return; // GLASS HUNT: this draw skipped
+    reticlelayer::OnDraw(c, Get(c), 'I', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'I', count, start, static_cast<unsigned>(base));
+    if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'I'))
+        return; // CONVERSATION BLUR
     if (const int lv = nvg::LightingVariant(static_cast<ID3D11PixelShader*>(Get(c).ps)); lv >= 0)
         nvg::OnLightingDraw(c, lv, count, 'I');
     const auto nvgTok = nvgcut::BeforeOtherDraw(c); // (NVG LENS CUT: our stencil bit masked out inside a circle's scope)
@@ -773,7 +835,18 @@ void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UIN
 template <int K>
 void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start)
 {
+    {
+        Ctx& rs = Get(c);
+        ID3D11Resource* uiT = g_uiTarget.load(std::memory_order_relaxed);
+        if (rs.rtRes && rs.rtRes == uiT)
+            reticlelayer::NoteComposite(rs, 'D', count); // (RETICLE LAYER: find it)
+        reticlelayer::OnDraw(c, rs, 'D', count);   // (RETICLE LAYER: its draws)
+    }
     BeforeDraw(c, K, 'D', count, start, 0);
+    if (SkipConversationBackdrop(Get(c), 'D', count))
+        return; // CONVERSATION BACKDROP
+    if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'D'))
+        return; // CONVERSATION BLUR: the depth range blur's pass dropped
     if (const int lv = nvg::LightingVariant(static_cast<ID3D11PixelShader*>(Get(c).ps)); lv >= 0)
     {
         nvg::OnLightingDraw(c, lv, count, 'D'); // (LIGHTING PASS LOG)
@@ -793,14 +866,7 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, INT base, UINT startInst)
 {
-    if (nvgdraws::g_recording.load(std::memory_order_relaxed))
-    {
-        Ctx& s = Get(c);
-        nvgdraws::Record(s.vs, s.ps, s.rtW, s.rtH, s.rtFmt, 'i', count, start, inst);
-    }
-    if (glasshunt::g_phase.load(std::memory_order_relaxed) != glasshunt::kOff && (g_drawCounts[2].fetch_add(1, std::memory_order_relaxed), true) &&
-        glasshunt::Skip(Get(c).ps, 'i', count, start, inst))
-        return; // GLASS HUNT: this draw skipped
+    reticlelayer::OnDraw(c, Get(c), 'i', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'i', count, start, inst);
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_orig[K].drawIndexedInstanced(c, count, inst, start, base, startInst);
@@ -809,77 +875,21 @@ void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT c
 template <int K>
 void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, UINT startInst)
 {
+    reticlelayer::OnDraw(c, Get(c), 'd', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'd', count, start, inst);
+    if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'd'))
+        return; // CONVERSATION BLUR
     if (const int lv = nvg::LightingVariant(static_cast<ID3D11PixelShader*>(Get(c).ps)); lv >= 0)
         nvg::OnLightingDraw(c, lv, count, 'd');
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_orig[K].drawInstanced(c, count, inst, start, startInst);
     nvgcut::AfterOtherDraw(c, nvgTok);
 }
-// (2026-12-11, NVG DRAW FINDER: the indirect args slots change every frame -- 600..7820 in one run, 620..1140 in the next --
-// so the slot isn't an identity; its CONTENT (index count, start index, base vertex) is. Logged once per args buffer:
-// its description -- CPU-written (dynamic, CPU write) can be shadowed at Unmap; GPU-written (UAV) can't be read cheaply.)
-// (settings::kLogArgsBuffers, dashboard "Log indirect args buffers": only while on; switched on = a fresh start.)
-std::atomic<ID3D11Buffer*> g_argsLast{nullptr}; // (most indirect draws share one buffer: no lock for those)
-std::atomic<unsigned> g_argsGeneration{0};
-std::mutex g_argsMutex;
-std::set<ID3D11Buffer*> g_argsSeen;
-unsigned g_argsSeenGeneration = 0;
-
-void NoteArgsBuffer(ID3D11Buffer* args)
-{
-    if (!settings::kLogArgsBuffers || !args || g_argsLast.load(std::memory_order_relaxed) == args)
-        return;
-    g_argsLast.store(args, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(g_argsMutex);
-        if (g_argsSeenGeneration != g_argsGeneration.load())
-        {
-            g_argsSeen.clear();
-            g_argsSeenGeneration = g_argsGeneration.load();
-        }
-        if (g_argsSeen.size() > 32 || !g_argsSeen.insert(args).second)
-            return;
-    }
-    D3D11_BUFFER_DESC d{};
-    args->GetDesc(&d);
-    BPVR_LOG("indirect args buffer %p: %u bytes, usage %u (%s), CPU access %X, bind %X, misc %X (%s)", static_cast<void*>(args), d.ByteWidth, d.Usage,
-             d.Usage == D3D11_USAGE_DYNAMIC ? "dynamic" : d.Usage == D3D11_USAGE_DEFAULT ? "default" : d.Usage == D3D11_USAGE_STAGING ? "staging" : "immutable",
-             d.CPUAccessFlags, d.BindFlags, d.MiscFlags,
-             (d.BindFlags & D3D11_BIND_UNORDERED_ACCESS) ? "GPU-writable: compute culling likely" : (d.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) ? "CPU-written" : "updated by copies");
-}
-
-// At Present: the toggle switched on starts a fresh check.
-void ArgsBufferFrame()
-{
-    static bool wasOn = false;
-    if (settings::kLogArgsBuffers && !wasOn)
-    {
-        g_argsGeneration.fetch_add(1);
-        g_argsLast.store(nullptr);
-        BPVR_LOG("indirect args buffers: logging each one the indirect draws use");
-    }
-    wasOn = settings::kLogArgsBuffers;
-}
-
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT off)
 {
-    NoteArgsBuffer(args); // (the args buffer's description, once)
     culltrace::OnIndirectDraw(c, args, off); // (CULLING TRACE: the frame's args slots, while a trace runs)
-    if (nvgdraws::g_recording.load(std::memory_order_relaxed))
-    {
-        Ctx& s = Get(c);
-        const uintptr_t a = reinterpret_cast<uintptr_t>(args);
-        nvgdraws::Record(s.vs, s.ps, s.rtW, s.rtH, s.rtFmt, 'X', static_cast<unsigned>(a), off, static_cast<unsigned>(a >> 32));
-    }
-    if (glasshunt::g_phase.load(std::memory_order_relaxed) != glasshunt::kOff)
-    {
-        g_drawCounts[4].fetch_add(1, std::memory_order_relaxed);
-        const uintptr_t a = reinterpret_cast<uintptr_t>(args);
-        if (glasshunt::Skip(Get(c).ps, 'X', static_cast<unsigned>(a), off, static_cast<unsigned>(a >> 32)))
-            return; // GLASS HUNT: this draw skipped
-    }
+    reticlelayer::OnDraw(c, Get(c), 'X', off); // (RETICLE LAYER: an indirect draw into it -- the count is in the args buffer; the offset logged)
     if (nvgcut::Active() && nvgcut::IsCutBuffer(args))
     {
         // NVG LENS CUT: the slot pass, the lens circle, the game's draw and ours
@@ -893,19 +903,7 @@ void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c
 template <int K>
 void STDMETHODCALLTYPE DrawInstancedIndirectDetour(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT off)
 {
-    if (nvgdraws::g_recording.load(std::memory_order_relaxed))
-    {
-        Ctx& s = Get(c);
-        const uintptr_t a = reinterpret_cast<uintptr_t>(args);
-        nvgdraws::Record(s.vs, s.ps, s.rtW, s.rtH, s.rtFmt, 'Y', static_cast<unsigned>(a), off, static_cast<unsigned>(a >> 32));
-    }
-    if (glasshunt::g_phase.load(std::memory_order_relaxed) != glasshunt::kOff)
-    {
-        g_drawCounts[5].fetch_add(1, std::memory_order_relaxed);
-        const uintptr_t a = reinterpret_cast<uintptr_t>(args);
-        if (glasshunt::Skip(Get(c).ps, 'Y', static_cast<unsigned>(a), off, static_cast<unsigned>(a >> 32)))
-            return; // GLASS HUNT: this draw skipped
-    }
+    reticlelayer::OnDraw(c, Get(c), 'Y', off); // (RETICLE LAYER: an indirect draw into it)
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_origIndirect[K].di(c, args, off);
     nvgcut::AfterOtherDraw(c, nvgTok);
@@ -1101,8 +1099,11 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
         return;
     const std::string path = ModuleFolder() + "bpvr_hud_draws.txt";
     FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "a") != 0 || !f)
+    // (2026-12-14: it had grown to 506 MB over the sessions -- started fresh at each session's first dump now)
+    static bool firstThisSession = true;
+    if (fopen_s(&f, path.c_str(), firstThisSession ? "w" : "a") != 0 || !f)
         return;
+    firstThisSession = false;
     SYSTEMTIME tm;
     GetLocalTime(&tm);
     fprintf(f, "===== %02d:%02d:%02d HUD draw dump: %u draws in one frame (back buffer %ux%u %p); shift left eye %+.4f, right eye %+.4f of the eye's "
@@ -1184,21 +1185,81 @@ void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
 
 void OnSetTargets(ID3D11DeviceContext* c, int /*kind*/, unsigned count, ID3D11RenderTargetView* const* views)
 {
-    if (!g_on.load(std::memory_order_relaxed) && !g_dumping.load(std::memory_order_relaxed))
+    if (!g_on.load(std::memory_order_relaxed) && !g_dumping.load(std::memory_order_relaxed) && !reticlelayer::g_layer.load(std::memory_order_relaxed))
         return; // bound again many times a frame: picked up once the shift / dump is on
     Bind(Get(c), count, views);
 }
 
+
+
+bool GameReticleDrawn() { return GetTickCount64() - reticlelayer::g_lastComposite.load() < 400; }
+void RequestReticleHash(uintptr_t view) { reticlehash::Request(view); }
+uint64_t ReticleHash(uintptr_t view) { return reticlehash::Get(view); }
+void ForgetReticleHash(uintptr_t view) { reticlehash::Forget(view); }
+uintptr_t SrvVtable() { return g_srvVtable.load(); }
 void SetHudInGame(bool on)
 {
     g_hudInGame.store(on, std::memory_order_relaxed);
 }
 
+// VIDEO MEMORY (2026-12-13, user: Windows reported "out of video memory" during a cutscene video 70 minutes into a session,
+// then the game crashed; no leak found in the mod's own resources -- all fixed pools -- and the log had nothing to show
+// where it went): the adapter's memory in use against its budget, every 10 s (at once when it passes 90 % of the budget
+// or jumps by 500 MB), with the change since the first reading and the peak. Shows a creep over a session or a jump.
+void VideoMemoryFrame(ID3D11Resource* backBuffer)
+{
+    static unsigned long long next = 0, first = 0, peak = 0, lastUse = 0;
+    static bool haveFirst = false;
+    const unsigned long long now = GetTickCount64();
+    static unsigned long long nextSample = 0;
+    if (!backBuffer || now < nextSample)
+        return;
+    nextSample = now + 1000;
+    ID3D11Device* dev = nullptr;
+    backBuffer->GetDevice(&dev);
+    if (!dev)
+        return;
+    IDXGIDevice* dx = nullptr;
+    IDXGIAdapter* ad = nullptr;
+    IDXGIAdapter3* ad3 = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dx))) && dx && SUCCEEDED(dx->GetAdapter(&ad)) && ad &&
+        SUCCEEDED(ad->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&ad3))) && ad3)
+    {
+        DXGI_QUERY_VIDEO_MEMORY_INFO local{}, shared{};
+        ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local);
+        ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &shared);
+        const unsigned long long use = local.CurrentUsage >> 20, budget = local.Budget >> 20;
+        if (!haveFirst)
+        {
+            first = use;
+            haveFirst = true;
+        }
+        peak = std::max(peak, use);
+        const bool nearBudget = budget && use * 10 >= budget * 9;
+        const bool jump = use > lastUse + 500 || lastUse > use + 500;
+        if (now >= next || jump || (nearBudget && now + 8000 >= next))
+        {
+            next = now + 10000;
+            lastUse = use;
+            BPVR_LOG("video memory: %llu MB in use of a %llu MB budget (%.0f%%)%s, shared %llu MB; %+lld MB since the first reading, peak %llu MB",
+                     use, budget, budget ? 100.0 * static_cast<double>(use) / static_cast<double>(budget) : 0.0, nearBudget ? " -- NEAR THE BUDGET" : "",
+                     static_cast<unsigned long long>(shared.CurrentUsage >> 20), static_cast<long long>(use) - static_cast<long long>(first), peak);
+        }
+    }
+    if (ad3)
+        ad3->Release();
+    if (ad)
+        ad->Release();
+    if (dx)
+        dx->Release();
+    dev->Release();
+}
+
 void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
 {
-    glasshunt::Frame(); // GLASS HUNT: the dashboard's buttons, the next half
-    nvgdraws::Frame(); // NVG DRAW FINDER
-    ArgsBufferFrame(); // (the args buffers' log toggle)
+    bpvr::game::ReticleCreatedFrame(); // RETICLE REGISTRY: the views the game made, matched to the known reticles
+    reticlehash::Frame(backBuffer);  // RETICLE CHECKSUM
+    VideoMemoryFrame(backBuffer);    // VIDEO MEMORY: use against the budget, logged
     g_back.store(backBuffer, std::memory_order_relaxed);
     g_backW.store(width, std::memory_order_relaxed);
     g_backH.store(height, std::memory_order_relaxed);
@@ -1293,6 +1354,69 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         if (a && !aWas && on && markerDumps < 3 && !markerAt)
             markerAt = now + 600;
         aWas = a;
+    }
+    // RETICLE FRAMES (2026-12-13, user: none of the captured HUD textures is the reticle -- it may be a vector shape or go
+    // to another target). One frame recorded 1.2 s into a held LT (the game's ADS, its reticle up) and one 1.5 s after
+    // letting go, into bpvr_hud_draws.txt (2 pairs a session): the draws only in the aiming frame are the reticle's.
+    {
+        static unsigned long long ltSince = 0, ltReleasedAt = 0;
+        static int adsDumps = 0;
+        static bool armedAfter = false;
+        vrinput::PadState pad;
+        const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+        if (lt)
+        {
+            if (!ltSince)
+                ltSince = now;
+            ltReleasedAt = 0;
+            if (now - ltSince > 1200 && !markerAt && state == 0 && adsDumps < 2 && !armedAfter)
+            {
+                markerAt = now;
+                armedAfter = true;
+                ++adsDumps;
+                BPVR_LOG("hud per eye: RETICLE FRAME %d -- aiming (LT held 1.2 s), recorded now", adsDumps);
+            }
+        }
+        else
+        {
+            if (ltSince && !ltReleasedAt)
+                ltReleasedAt = now;
+            ltSince = 0;
+            if (armedAfter && ltReleasedAt && now - ltReleasedAt > 1500 && !markerAt && state == 0)
+            {
+                markerAt = now;
+                armedAfter = false;
+                BPVR_LOG("hud per eye: RETICLE FRAME %d -- not aiming (1.5 s after LT), recorded now", adsDumps);
+            }
+        }
+    }
+    // CONVERSATION BACKDROP (2026-12-13, user: the conversation's blur "doesn't move with the camera ... I can see visible
+    // boxes, almost like someone made a false blur texture"; log: no depth range blur draw during page 0x17, while the UI
+    // target took ~170 draws a frame instead of 6-16). 1.5 s after the conversation page comes up, one frame is recorded
+    // and written out (each conversation, 3 at most) -- the UI target's draws with their textures, to find the backdrop.
+    {
+        static bool convWas = false;
+        static int convDumps = 0;
+        const bool conv = bpvr::game::MenuPageId() == 0x17;
+        // (CUTSCENES, 2026-12-14: a cutscene counts too -- log 09:23: a cutscene drew the same blurred backdrop outside page 0x17,
+        // where its pass was LEARNT as normal. No learning during one; in first person with Cutscenes = Off it is skipped.)
+        const bool convOrCut = conv || bpvr::game::CutsceneOn();
+        g_convPage.store(conv);
+        if (!convOrCut && bpvr::game::PlayingInWorld() && g_convPlayFrames.load() < 100000)
+            g_convPlayFrames.fetch_add(1); // (the baseline's gameplay time)
+        if (convOrCut != g_convUp.load())
+        {
+            g_convUp.store(convOrCut);
+            if (!convOrCut && g_convSkipped.load())
+                BPVR_LOG("conversation backdrop: %lld full-screen passes skipped in that conversation", g_convSkipped.exchange(0));
+        }
+        if (conv && !convWas && convDumps < 3 && !markerAt)
+        {
+            markerAt = now + 1500;
+            ++convDumps;
+            BPVR_LOG("hud per eye: NPC conversation up -- recording a frame in 1.5 s (bpvr_hud_draws.txt)");
+        }
+        convWas = conv;
     }
     if (state == 1)
     {

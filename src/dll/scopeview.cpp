@@ -59,7 +59,7 @@ bool EnsureDevice(ID3D11Device* device)
     }
     g_res.device = device;
     D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = 112; // Map, Centre, Inverse, Reticle, Params, Centre2, Inverse2 (shaders/scope_view.hlsl)
+    cb.ByteWidth = 128; // Map, Centre, Inverse, Reticle, Params, Centre2, Inverse2, Extra (shaders/scope_view.hlsl)
     cb.Usage = D3D11_USAGE_DEFAULT;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     D3D11_SAMPLER_DESC sd{};
@@ -137,6 +137,7 @@ struct SavedPipeline
     ID3D11DomainShader* ds = nullptr;
     ID3D11PixelShader* ps = nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
+    ID3D11ShaderResourceView* srv1 = nullptr; // (t1: GAME RETICLE)
     ID3D11SamplerState* sampler = nullptr;
     ID3D11Buffer* cb = nullptr;
     ID3D11RasterizerState* rs = nullptr;
@@ -160,6 +161,7 @@ struct SavedPipeline
         c->DSGetShader(&ds, nullptr, nullptr);
         c->PSGetShader(&ps, nullptr, nullptr);
         c->PSGetShaderResources(0, 1, &srv);
+        c->PSGetShaderResources(1, 1, &srv1);
         c->PSGetSamplers(0, 1, &sampler);
         c->PSGetConstantBuffers(0, 1, &cb);
         c->RSGetState(&rs);
@@ -179,6 +181,7 @@ struct SavedPipeline
         c->DSSetShader(ds, nullptr, 0);
         c->PSSetShader(ps, nullptr, 0);
         c->PSSetShaderResources(0, 1, &srv);
+        c->PSSetShaderResources(1, 1, &srv1);
         c->PSSetSamplers(0, 1, &sampler);
         c->PSSetConstantBuffers(0, 1, &cb);
         c->RSSetState(rs);
@@ -186,7 +189,7 @@ struct SavedPipeline
         c->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
         c->OMSetBlendState(blend, blendFactor, sampleMask);
         c->OMSetDepthStencilState(depth, stencilRef);
-        IUnknown* refs[] = {layout, vs, gs, hs, ds, ps, srv, sampler, cb, rs, dsv, blend, depth};
+        IUnknown* refs[] = {layout, vs, gs, hs, ds, ps, srv, srv1, sampler, cb, rs, dsv, blend, depth};
         for (IUnknown* r : refs)
             if (r)
                 r->Release();
@@ -215,7 +218,7 @@ bool Project(const vr::FrameStamp& st, int e, const double p[3], float uv[2])
 }
 
 // One eye's constants (shaders/scope_view.hlsl): false when the window isn't in front of that eye.
-bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, float halfPxH, float out[28], bool* magnified)
+bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, float halfPxH, float out[32], bool* magnified)
 {
     const vr::ScopeStamp& s = st.scope;
     double right[3], up[3];
@@ -256,7 +259,8 @@ bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, floa
     // Params: uv y per uv x for a round mark; y = the objective below is on.
     out[16] = halfPxH > 0.0f ? halfPxW / halfPxH : 1.0f;
     out[17] = out[18] = out[19] = 0.0f;
-    for (int i = 20; i < 28; ++i)
+    // (Params.z / .w / Extra.x are set below, after the loop that clears 20..31)
+    for (int i = 20; i < 32; ++i)
         out[i] = 0.0f;
     // SCOPE TUBE (magnified): the objective lens, tube ahead along the barrel, the same size -- its disc as this eye sees
     // it (Centre2, Inverse2); skipped when it can't be projected (the eyepiece's window still shows).
@@ -286,6 +290,14 @@ bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, floa
             }
         }
     }
+    // GAME RETICLE: the game's reticle in place of the dot / crosshair -- Params.z = 1, Params.w = its half width in uv x
+    // (its width in degrees across the half's horizontal tangents), Extra.x = brightness
+    if (s.reticleView && s.reticleDeg > 0.01f)
+    {
+        out[18] = 1.0f;
+        out[19] = std::tan(s.reticleDeg * 0.5f * 0.01745329f) / (t[1] - t[0]);
+        out[28] = s.reticleGain;
+    }
     *magnified = s.type == 2;
     return true;
 }
@@ -312,7 +324,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     D3D11_TEXTURE2D_DESC bb{};
     backBuffer->GetDesc(&bb);
     const float halfW = bb.Width * 0.5f, halfH = static_cast<float>(bb.Height);
-    float constants[2][28];
+    float constants[2][32];
     bool any = false, anyMagnified = false, draw[2] = {};
     for (int i = 0; i < n; ++i)
     {
@@ -345,7 +357,8 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     context->PSSetSamplers(0, 1, &g_res.sampler);
     context->PSSetConstantBuffers(0, 1, &g_res.constants);
     ID3D11ShaderResourceView* source = anyMagnified ? g_res.copyView : nullptr;
-    context->PSSetShaderResources(0, 1, &source);
+    ID3D11ShaderResourceView* views[2] = {source, reinterpret_cast<ID3D11ShaderResourceView*>(stamp.scope.reticleView)};
+    context->PSSetShaderResources(0, 2, views); // (t1: GAME RETICLE, the game's own view -- null = the dot / crosshair)
     context->RSSetState(nullptr);
     context->OMSetBlendState(g_res.blend, nullptr, 0xFFFFFFFFu);
     context->OMSetDepthStencilState(nullptr, 0);
@@ -359,8 +372,8 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
         context->RSSetViewports(1, &viewport);
         context->Draw(3, 0);
     }
-    ID3D11ShaderResourceView* none = nullptr;
-    context->PSSetShaderResources(0, 1, &none);
+    ID3D11ShaderResourceView* none[2] = {};
+    context->PSSetShaderResources(0, 2, none);
     saved.GiveBack(context);
     static bool logged = false;
     if (!logged)

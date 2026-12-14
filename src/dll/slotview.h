@@ -28,7 +28,7 @@ struct Box
     float rot[4] = {0, 0, 0, 1};  // x right, y forward, z up of the box, tracking space
     float size[3] = {};           // width (x), depth (y), height (z), m
 };
-constexpr int kBoxes = 11; // settings::kSlotCount, then the weapon's magazine box and secondary grip box
+constexpr int kBoxes = 16; // settings::kSlotCount, the weapon's magazine box and secondary grip box, then the 5 attachment sockets
 
 void Publish(const Box boxes[kBoxes]);                                  // game thread, every frame while the view is on
 void Start(::vr::IVROverlay* overlay, ::vr::IVRCompositor* compositor); // worker thread, after VR_Init

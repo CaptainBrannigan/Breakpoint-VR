@@ -24,9 +24,6 @@ std::atomic<bool> g_recenterButton{false};
 std::atomic<bool> g_standingButton{false};
 std::atomic<bool> g_boneListButton{false};
 std::atomic<bool> g_recordInputsButton{false}; // (RECORD ANIMATION INPUTS)
-std::atomic<int> g_glassHuntButton{0}; // (GLASS HUNT, hudeye.cpp: 1 start, 2 gone, 3 still there, 4 stop)
-std::atomic<int> g_heatHuntButton{0};  // (HEAT HUNT, game.cpp: 1 start, 2 glow gone, 3 still there, 4 stop)
-std::atomic<bool> g_nvgDrawsButton{false}; // (NVG DRAW FINDER, hudeye.cpp)
 std::atomic<bool> g_cullTraceButton{false}; // (CULLING TRACE, culltrace.cpp)
 std::atomic<bool> g_nvgLearnButton{false}; // (NVG PART LEARNING, culltrace.cpp)
 std::atomic<bool> g_meshListButton{false};
@@ -39,8 +36,8 @@ const Entry kEntries[] = {
     // LEFT: technical
     {"Stereo", "Rendering", "Engine stereo", Column::Technical, Kind::Toggle, &kStereo, 0, 1, 1, 0, "", "off: the flat game"},
     {"GameGraphicsBaseline", "Rendering", "Apply the game graphics baseline", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gGfxNote},
-    {"RenderScale", "Rendering", "Render scale (windowed)", Column::Technical, Kind::Float, &kRenderScale, 1.0f, 2.0f, 0.05f, 2, "x",
-     "sharper; restart"},
+    {"RenderScale", "Rendering", "Render scale (windowed)", Column::Technical, Kind::Float, &kRenderScale, 1.0f, 8.0f, 0.05f, 2, "x",
+     "sharper; restart; up to the GPU's 16384 px"},
     {"IpdOffsetMm", "Rendering", "IPD offset", Column::Technical, Kind::Float, &kIpdOffsetMm, -15.0f, 15.0f, 0.5f, 1, "mm",
      "if eyes cross"},
     {"SubmitWithPose", "Rendering", "Submit with render pose", Column::Technical, Kind::Toggle, &kSubmitWithPose, 0, 1, 1, 0, "",
@@ -56,30 +53,17 @@ const Entry kEntries[] = {
     {"HudDistanceM", "HUD", "HUD distance", Column::Technical, Kind::Float, &kHudDistanceM, 0.5f, 10.0f, 0.1f, 1, "m", "how far it looks"},
     {"WriteUiList", "HUD", "Write UI list (bpvr_ui.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "every UI entry"},
     {"FindUiPlayers", "HUD", "Find UI players (memory scan)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gUiScanNote},
-    {"RecordInputs", "Diagnostics", "Record animation inputs (10 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "then do the action (cover, NVG, ...)"},
-    {"GlassHuntStart", "Glass hunt", "Glass hunt: start", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gGlassHuntNote},
-    {"GlassHuntGone", "Glass hunt", "Glass is GONE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the half being skipped has it"},
-    {"GlassHuntThere", "Glass hunt", "Glass still THERE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the other half has it"},
-    {"GlassHuntStop", "Glass hunt", "Glass hunt: stop", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "draws everything again"},
-    {"HeatHuntStart", "Heat hunt", "Heat hunt: start (thermal on)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gHeatHuntNote},
-    {"HeatHuntGone", "Heat hunt", "My glow is GONE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the values being zeroed have it"},
-    {"HeatHuntThere", "Heat hunt", "My glow still THERE", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the other values have it"},
-    {"HeatHuntStop", "Heat hunt", "Heat hunt: stop", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "puts every value back"},
-    {"HeatHuntCompare", "Heat hunt", "Compare body vs gun", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "gun drawn; differences to the log"},
-    {"HeatTest", "Heat hunt", "Heat test on my pieces", Column::Technical, Kind::Choice, &kHeatTest, 0, 3, 1, 0, "", "thermal on: does my glow go?", 0, 10,
-     kHeatTestNames},
-    {"FindNvgDraws", "Glass hunt", "Find the NVG's draws", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gNvgDrawsNote},
-    {"LogArgsBuffers", "Glass hunt", "Log indirect args buffers", Column::Technical, Kind::Toggle, &kLogArgsBuffers, 0, 1, 1, 0, "", "CPU- or GPU-written? (log)"},
-    {"CullTrace", "Glass hunt", "Trace the culling inputs", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gCullTraceNote},
-    {"NvgLearn", "Glass hunt", "Learn the NVG's parts on the d-pad", Column::Technical, Kind::Toggle, &kNvgLearn, 0, 1, 1, 0, "", gNvgLearnNote},
-    {"NvgLearnNow", "Glass hunt", "Learn the NVG's parts now", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the goggles blink once"},
     {"NvgLensCut", "Night vision", "Lens holes in the goggles", Column::Technical, Kind::Toggle, &kNvgLensCut, 0, 1, 1, 0, "", gNvgCutNote},
     {"NvgLensView", "Night vision", "Night vision only through the lenses", Column::Technical, Kind::Toggle, &kNvgLensView, 0, 1, 1, 0, "",
      "normal vision around the lenses"},
     {"ThermalFill", "Night vision", "Lens Only Thermal(Faked)", Column::Technical, Kind::Toggle, &kThermalFill, 0, 1, 1, 0, "",
      "normal scene; thermal palette in the lenses"},
+    {"ThermalMode", "Night vision", "Thermal look", Column::Technical, Kind::Choice, &kThermalMode, 0, 2, 1, 0, "", "real thermal only (not the faked one)", 0, 1,
+     kThermalModeNames},
     {"NvgLensSwapEyes", "Night vision", "Swap the lens eyes", Column::Technical, Kind::Toggle, &kNvgLensSwapEyes, 0, 1, 1, 0, "", "if each hole shows in the wrong eye"},
     {"NvgStencilBit", "Night vision", "Lens stencil bit", Column::Technical, Kind::Int, &kNvgStencilBit, 0, 7, 1, 0, "", "change if lighting breaks in the holes", 0, 1},
+    {"NvgLearn", "Night vision", "Learn the NVG's parts on the d-pad", Column::Technical, Kind::Toggle, &kNvgLearn, 0, 1, 1, 0, "", gNvgLearnNote},
+    {"NvgLearnNow", "Night vision", "Learn the NVG's parts now", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "the goggles blink once"},
     {"NvgReset", "NVG profile", "Reset this NVG to the default", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gNvgProfileNote},
     {"NvgLensLeft", "NVG profile", "Left lens", Column::Technical, Kind::Toggle, &kNvgLensLeft, 0, 1, 1, 0, "", "off for a mono NVG on the right"},
     {"NvgLensRadiusL", "NVG profile", "Left lens radius", Column::Technical, Kind::Float, &kNvgLensRadiusL, 2.0f, 60.0f, 0.5f, 1, "% of view"},
@@ -89,8 +73,15 @@ const Entry kEntries[] = {
     {"NvgLensRadiusR", "NVG profile", "Right lens radius", Column::Technical, Kind::Float, &kNvgLensRadiusR, 2.0f, 60.0f, 0.5f, 1, "% of view"},
     {"NvgLensXR", "NVG profile", "Right lens across", Column::Technical, Kind::Float, &kNvgLensXR, -50.0f, 50.0f, 0.5f, 1, "% (+ right)"},
     {"NvgLensYR", "NVG profile", "Right lens up", Column::Technical, Kind::Float, &kNvgLensYR, -50.0f, 50.0f, 0.5f, 1, "% (+ up)"},
+    {"RecordInputs", "Diagnostics", "Record animation inputs (10 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "then do the action (cover, NVG, ...)"},
+    {"LogFrameTiming", "Diagnostics", "Log frame timing", Column::Technical, Kind::Toggle, &kLogFrameTiming, 0, 1, 1, 0, "", gFrameTimingNote},
+    {"CullTrace", "Diagnostics", "Trace the culling inputs", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gCullTraceNote},
     {"TraceButton", "Diagnostics", "Trace a button", Column::Technical, Kind::Choice, &kTraceButton, 0, 2, 1, 0, "", "holds it 0.5 s; finds what it changes", 0, 10, kTraceButtonNames},
-    {"WatchShoulderSide", "Diagnostics", "Watch shoulder side writes", Column::Technical, Kind::Toggle, &kWatchShoulderSide, 0, 1, 1, 0, "", "logs the code that swaps it"},
+    {"WatchWeaponSelect", "Diagnostics", "Watch weapon selection writes", Column::Technical, Kind::Toggle, &kWatchWeaponSelect, 0, 1, 1, 0, "",
+     "keys 1-3 / Y; d-pad right, LT aiming"},
+    // THERMAL SHADERS (nvg.cpp, toward no thermal glow on the player's own body): the pixel shaders with a thermal branch, saved.
+    {"SaveThermalShaders", "Diagnostics", "Save thermal shaders (bpvr_thermal)", Column::Technical, Kind::Toggle, &kSaveThermalShaders, 0, 1, 1, 0, "",
+     gThermalSaveNote},
     // Fixes for the game's own bugs that two-view runs into.
     {"ProjectorCrashFix", "Bug fixes", "Stereo Headlight Null Skip", Column::Technical, Kind::Toggle, &kProjectorCrashFix, 0, 1, 1, 0, "", gProjectorFixNote},
     {"ThermalBothEyes", "Bug fixes", "Thermal vision in both eyes", Column::Technical, Kind::Toggle, &kThermalBothEyes, 0, 1, 1, 0, "",
@@ -100,7 +91,9 @@ const Entry kEntries[] = {
      0, "", "one eye a frame"},
     {"AerInVehicles", "Alternating eye (AER)", "Alternating eye in vehicles", Column::Technical, Kind::Toggle, &kAerInVehicles, 0, 1, 1, 0, "", "two-view crashes in vehicles"},
     {"WaitForGpuReadbacks", "Alternating eye (AER)", "Wait for GPU readbacks", Column::Technical, Kind::Toggle, &kWaitForGpuReadbacks,
-     0, 1, 1, 0, "", "fixes mesh pop-in"},
+     0, 1, 1, 0, "", "fixes mesh pop-in (AER only)"},
+    {"ReadbackWaitMaxMs", "Alternating eye (AER)", "GPU readbacks: wait at most", Column::Technical, Kind::Float, &kReadbackWaitMaxMs, 0.5f, 20.0f,
+     0.5f, 1, "ms", "per read; then the game skips it"},
     {"TaaPerEyeHistory", "Alternating eye (AER)", "TAA history per eye", Column::Technical, Kind::Toggle, &kTaaPerEyeHistory, 0, 1, 1,
      0, "", "no eye ghosting"},
     {"SunTileFix", "Alternating eye (AER)", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
@@ -113,7 +106,22 @@ const Entry kEntries[] = {
      "menu can't"},
     {"LensFlare", "Game effects", "Lens flare", Column::Technical, Kind::Toggle, &kLensFlare, 0, 1, 1, 0, "", "not in the menu"},
     {"DepthOfField", "Game effects", "Depth of field", Column::Technical, Kind::Toggle, &kDepthOfField, 0, 1, 1, 0, "", gDofNote},
-    {"DepthRangeBlur", "Game effects", "Conversation blur (depth range)", Column::Technical, Kind::Toggle, &kDepthRangeBlur, 0, 1, 1, 0, "", gDrbNote},
+    {"DepthRangeBlur", "Game effects", "1st person + cutscenes: depth blur", Column::Technical, Kind::Toggle, &kDepthRangeBlur, 0, 1, 1, 0, "", gDrbNote},
+    {"ConversationCamera", "Game effects", "1st person: conversation camera", Column::Technical, Kind::Toggle, &kConversationCamera, 0, 1, 1, 0, "",
+     "game's shots / zoom; off = skipped"},
+    {"ConversationBackdrop", "Game effects", "1st person + cutscenes: backdrop", Column::Technical, Kind::Toggle, &kConversationBackdrop, 0, 1, 1, 0, "",
+     "the blurred screen; off = skipped"},
+    {"ConversationThirdPerson", "Game effects", "Conversations in third person", Column::Technical, Kind::Toggle, &kConversationThirdPerson, 0, 1, 1, 0, "",
+     "game's camera, blur, backdrop"},
+    {"CutsceneView", "Game effects", "Cutscenes", Column::Technical, Kind::Choice, &kCutsceneView, 0, 2, 1, 0, "", gCutsceneNote, 0, 10, kCutsceneViewNames},
+    {"SceneHeadLook", "Game effects", "Cutscenes: headset look on top", Column::Technical, Kind::Toggle, &kSceneHeadLook, 0, 1, 1, 0, "",
+     "off = the scene camera exactly"},
+    // CUTSCENE HEAD VIEW (settings.h): the eyes stay on your head while the scene camera is close to it.
+    {"SceneHeadView", "Game effects", "Cutscenes: stay in your head when close", Column::Technical, Kind::Toggle, &kSceneHeadView, 0, 1, 1, 0, "", gSceneHeadNote},
+    {"SceneHeadMeters", "Game effects", "Cutscenes: close = camera within", Column::Technical, Kind::Float, &kSceneHeadMeters, 0.5f, 30.0f, 0.5f, 1, "m",
+     "of your head; past it, the scene camera"},
+    {"SceneHeadAnim", "Game effects", "Cutscenes: head animation turns the view", Column::Technical, Kind::Toggle, &kSceneHeadAnim, 0, 1, 1, 0, "",
+     "off = the head's position only"},
     {"GlobalIllumination", "Game effects", "Global illumination", Column::Technical, Kind::Toggle, &kGlobalIllumination, 0, 1, 1, 0, "",
      "not in the menu"},
     {"VolumetricFog", "Game effects", "Volumetric fog", Column::Technical, Kind::Toggle, &kVolumetricFog, 0, 1, 1, 0, "", "menu can't"},
@@ -139,6 +147,14 @@ const Entry kEntries[] = {
      "stand straight, look ahead"},
     {"RecenterOnMenuExit", "", "Recenter + standing height after menus", Column::Body, Kind::Toggle, &kRecenterOnMenuExit, 0, 1, 1, 0, "",
      "when a menu closes"},
+    // THIRD PERSON, REMADE (settings.h; 2026-12-13): shown in the Third Person profile only -- the game's whole animation, its own
+    // reticle aim, the camera steered to the head look; these are the head and neck.
+    {"TpHeadLook", "Third person", "Head and neck follow the headset", Column::Body, Kind::Toggle, &kTpHeadLook, 0, 1, 1, 0, "", gTpHeadNote},
+    {"TpHeadYawDeg", "Third person", "Head turns at most (from the chest)", Column::Body, Kind::Float, &kTpHeadYawDeg, 0.0f, 120.0f, 5.0f, 0, "deg",
+     "further round: back to the animation"},
+    {"TpHeadPitchDeg", "Third person", "Head looks up / down at most", Column::Body, Kind::Float, &kTpHeadPitchDeg, 0.0f, 85.0f, 5.0f, 0, "deg", nullptr},
+    {"TpNeckShare", "Third person", "Neck's share of the turn", Column::Body, Kind::Float, &kTpNeckShare, 0.0f, 1.0f, 0.05f, 2, "", "the head makes up the rest"},
+    {"TpHeadSeconds", "Third person", "Head turn smoothing", Column::Body, Kind::Float, &kTpHeadSeconds, 0.0f, 1.0f, 0.02f, 2, "s", "0 = none"},
     {"FirstPerson", "", "Eyes at the head bone", Column::Body, Kind::Toggle, &kFirstPerson, 0, 1, 1, 0, "",
      "off: game camera"},
     {"EyeForwardCm", "", "Eyes forward of the head", Column::Body, Kind::Float, &kEyeForwardCm, -30.0f, 50.0f, 0.05f, 2, "cm",
@@ -162,15 +178,15 @@ const Entry kEntries[] = {
     {"HbAnimEdit", "Adjust animation for:", "Part", Column::Body, Kind::Choice, &kHbAnimEdit, 0, kHbAnimParts - 1, 1, 0, "", gHbAnimNote, 0, 10,
      kHbAnimPartNames},
 #define BPVR_HBA_ROWS(p)                                                                                                                  \
-    {"HbAnim" #p "RotX", "Adjust animation for:", "Rotation about X", Column::Body, Kind::Float, &kHbAnim[p][0], 0.0f, 1.0f, 0.05f, 2, "", nullptr}, \
-    {"HbAnim" #p "RotY", "Adjust animation for:", "Rotation about Y", Column::Body, Kind::Float, &kHbAnim[p][1], 0.0f, 1.0f, 0.05f, 2, "", nullptr}, \
-    {"HbAnim" #p "RotZ", "Adjust animation for:", "Rotation about Z", Column::Body, Kind::Float, &kHbAnim[p][2], 0.0f, 1.0f, 0.05f, 2, "",           \
+    {"HbAnim" #p "RotX", "Adjust animation for:", "Rotation about X", Column::Body, Kind::Float, &kHbAnim[p][0], 0.0f, 1.0f, 0.01f, 2, "", nullptr}, \
+    {"HbAnim" #p "RotY", "Adjust animation for:", "Rotation about Y", Column::Body, Kind::Float, &kHbAnim[p][1], 0.0f, 1.0f, 0.01f, 2, "", nullptr}, \
+    {"HbAnim" #p "RotZ", "Adjust animation for:", "Rotation about Z", Column::Body, Kind::Float, &kHbAnim[p][2], 0.0f, 1.0f, 0.01f, 2, "",           \
      p == 0 ? "Z = up (turning)" : nullptr},                                                                                                    \
     {"HbAnim" #p "RotSmooth", "Adjust animation for:", "Rotation Smoothing", Column::Body, Kind::Float, &kHbAnimSmooth[p][0], 0.0f, 1.0f, 0.01f, 2, "s",   \
      "0 = off; filters jitter"},                                                                                                                  \
-    {"HbAnim" #p "PosX", "Adjust animation for:", "Position X", Column::Body, Kind::Float, &kHbAnim[p][3], 0.0f, 1.0f, 0.05f, 2, "", nullptr},      \
-    {"HbAnim" #p "PosY", "Adjust animation for:", "Position Y", Column::Body, Kind::Float, &kHbAnim[p][4], 0.0f, 1.0f, 0.05f, 2, "", nullptr},      \
-    {"HbAnim" #p "PosZ", "Adjust animation for:", "Position Z", Column::Body, Kind::Float, &kHbAnim[p][5], 0.0f, 1.0f, 0.05f, 2, "",                \
+    {"HbAnim" #p "PosX", "Adjust animation for:", "Position X", Column::Body, Kind::Float, &kHbAnim[p][3], 0.0f, 1.0f, 0.01f, 2, "", nullptr},      \
+    {"HbAnim" #p "PosY", "Adjust animation for:", "Position Y", Column::Body, Kind::Float, &kHbAnim[p][4], 0.0f, 1.0f, 0.01f, 2, "", nullptr},      \
+    {"HbAnim" #p "PosZ", "Adjust animation for:", "Position Z", Column::Body, Kind::Float, &kHbAnim[p][5], 0.0f, 1.0f, 0.01f, 2, "",                \
      p == 0 ? "Z = up" : nullptr},                                                                                                              \
     {"HbAnim" #p "PosSmooth", "Adjust animation for:", "Position Smoothing", Column::Body, Kind::Float, &kHbAnimSmooth[p][1], 0.0f, 1.0f, 0.01f, 2, "s",   \
      "0 = off; filters jitter"},                                                                                                                  \
@@ -206,6 +222,8 @@ const Entry kEntries[] = {
     {"BodySplitHips", "Skeleton", "Split: hips share of the chest turn", Column::Body, Kind::Float, &kBodySplitHips, 0.0f, 1.0f, 0.05f, 2, "", "body faces 5"},
     {"ChestTurnSeconds", "Skeleton", "Split: chest follow time", Column::Body, Kind::Float, &kChestTurnSeconds, 0.0f, 5.0f, 0.05f, 2, "s", "body faces 5"},
     {"ChestTurnLimitDeg", "Skeleton", "Split: chest turns at most", Column::Body, Kind::Float, &kChestTurnLimitDeg, 10.0f, 150.0f, 5.0f, 0, "deg", "either side (4: from the head)"},
+    {"ChestDampNearCm", "Skeleton", "Split: chest holds with a hand within", Column::Body, Kind::Float, &kChestDampNearCm, 0.0f, 40.0f, 1.0f, 0, "cm", "of the torso (not the gun hand); 0 = off"},
+    {"ChestDampFarCm", "Skeleton", "Split: chest free again past", Column::Body, Kind::Float, &kChestDampFarCm, 5.0f, 60.0f, 1.0f, 0, "cm", "of the torso"},
     {"PoseSource", "Skeleton", "Pose source", Column::Body, Kind::Int, &kPoseSource, -1, 63, 1, 0, "", gPoseSourceNote},
     // A grid, 4 wide: each part's name is its button (lit = keeps its animation).
     {"AnimKeepRoot", "Preserve Animation For:", "Hips", Column::Body, Kind::Toggle, &kAnimKeep[0], 0, 1, 1, 0, "", nullptr, 4},
@@ -259,6 +277,17 @@ const Entry kEntries[] = {
     {"RightHandYaw", "Arm IK", "Right hand yaw", Column::Body, Kind::Float, &kHandYawDeg[1], -180, 180, 1, 0, "deg", "+ fingers left", 0, 5},
     {"RightHandRoll", "Arm IK", "Right hand roll", Column::Body, Kind::Float, &kHandRollDeg[1], -180, 180, 1, 0, "deg", "about the fingers", 0, 5},
     {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", "RT on the left"},
+    // FIRST PERSON (2026-12-13, user: "Move this to the first person section, disable for third person"): not per profile
+    // (GlobalBodyRow) -- one switch for every first-person profile; hidden and masked in Third Person.
+    {"NoAutoCover", "First person", "No auto cover", Column::Body, Kind::Toggle, &kNoAutoCover, 0, 1, 1, 0, "", gNoCoverNote},
+    // (2026-12-13, user: "Move this portion to the center column, near the bottom but above the technical and diagnostic
+    // sections" -- from Weapons; not per profile either.)
+    // HAND-OFF (settings.h): what the game's animation gets back in vehicles and ragdoll.
+    {"HandoffSeated", "Hand-off to the game", "In a vehicle seat", Column::Body, Kind::Choice, &kHandoffSeated, 0, 2, 1, 0, "", gHandoffNote, 0, 10, kHandoffNames},
+    {"HandoffBoarding", "Hand-off to the game", "Boarding / leaving", Column::Body, Kind::Choice, &kHandoffBoarding, 0, 2, 1, 0, "", nullptr, 0, 10, kHandoffNames},
+    {"SeatHeadSmoothSeconds", "Hand-off to the game", "Seat: head position smoothing", Column::Body, Kind::Float, &kSeatHeadSmoothSeconds, 0.0f, 3.0f, 0.05f, 2, "s",
+     "head ours in a seat; 0 = as animated"},
+    {"BoardingSeconds", "Hand-off to the game", "Boarding lasts", Column::Body, Kind::Float, &kBoardingSeconds, 0.0f, 8.0f, 0.25f, 2, "s", "after the seat attach"},
     // Body mesh hide (game.cpp MESH HIDE): all at once (as in ADS), or each piece.
     {"HideBodyAll", "Hide body meshes", "Hide the whole body (as in ADS)", Column::Body, Kind::Toggle, &kHideBodyAll, 0, 1, 1, 0, "", gMeshNote},
     // 8 rows of 4: each piece's name is its button (lit = shown). Names from the user's tests (2026-11-29); the pieces are found by
@@ -272,21 +301,75 @@ const Entry kEntries[] = {
     BPVR_MESH_ROW(12, "Plate carrier") BPVR_MESH_ROW(13, "Pouches") BPVR_MESH_ROW(14, "Shirt") BPVR_MESH_ROW(15, "Arms")
     BPVR_MESH_ROW(16, "Hands") BPVR_MESH_ROW(17, "Belt") BPVR_MESH_ROW(18, "Backpack") BPVR_MESH_ROW(19, "Pants")
     BPVR_MESH_ROW(20, "Holster leg") BPVR_MESH_ROW(21, "Holster pistol") BPVR_MESH_ROW(22, "22") BPVR_MESH_ROW(23, "23")
-    BPVR_MESH_ROW(24, "24") BPVR_MESH_ROW(25, "25") BPVR_MESH_ROW(26, "26") BPVR_MESH_ROW(27, "27")
-    BPVR_MESH_ROW(28, "28") BPVR_MESH_ROW(29, "29") BPVR_MESH_ROW(30, "30") BPVR_MESH_ROW(31, "31")
+    // (2026-12-14, user: "even by hiding every available option, parts of the mesh still show") Every piece no other
+    // button covers: an id not listed whose bones are mixed or not found.
+    {"MeshShownOther", "Hide body meshes", "Other pieces", Column::Body, Kind::Toggle, &kMeshShown[24], 0, 1, 1, 0, "", nullptr, 4},
 #undef BPVR_MESH_ROW
     // SKELETON TOOLS (the bottom of the column): diagnostics and tests.
     {"BoneMotionLog", "Skeleton tools", "Bone motion log (test)", Column::Body, Kind::Toggle, &kBoneMotionLog, 0, 1, 1, 0, "",
      "head chain, per move direction"},
     {"WriteMeshList", "Skeleton tools", "Write mesh list (bpvr_meshes.txt)", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "",
      "what hangs on the body"},
-    {"NvgHide", "Skeleton tools", "NVG piece hide (find the glass)", Column::Body, Kind::Choice, &kNvgHide, 0, 7, 1, 0, "", gNvgPiecesNote, 0, 10, kNvgHideNames},
     {"SkeletonViewer", "Skeleton tools", "Skeleton viewer (left hand)", Column::Body, Kind::Toggle, &kSkeletonViewer, 0, 1, 1, 0, "",
      "watch the pose live"},
     {"WriteBoneList", "Skeleton tools", "Write bone list (bpvr_bones.txt)", Column::Body, Kind::Button, nullptr, 0, 0, 0, 0, "",
      nullptr},
     // RIGHT: weapons and in-game
     // WEAPON PROFILES (settings.h): per weapon; the reset button's note says which weapon is held and whether it has its own.
+    // BODY SLOTS (settings.h): the view, the slot selector, and that slot's rows (only the selected slot's are shown).
+    {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "boxes in the world"},
+    {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotCount + 1, 1, 0, "", nullptr, 0, 10, kSlotEditNames},
+#define BPVR_SLOT_ROWS(i)                                                                                                                         \
+    {"Slot" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kSlotOffCm[i][0], -60.0f, 60.0f, 0.5f, 1, "cm", "from its bone"},  \
+    {"Slot" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kSlotOffCm[i][1], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},      \
+    {"Slot" #i "Up", "Grip Slots", "Box up", Column::Weapons, Kind::Float, &kSlotOffCm[i][2], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},                \
+    {"Slot" #i "Width", "Grip Slots", "Box width", Column::Weapons, Kind::Float, &kSlotSizeCm[i][0], 2.0f, 80.0f, 0.5f, 1, "cm", "left-right"},      \
+    {"Slot" #i "Depth", "Grip Slots", "Box depth", Column::Weapons, Kind::Float, &kSlotSizeCm[i][1], 2.0f, 80.0f, 0.5f, 1, "cm", "front-back"},      \
+    {"Slot" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kSlotSizeCm[i][2], 2.0f, 80.0f, 0.5f, 1, "cm", nullptr},         \
+    {"Slot" #i "Priority", "Grip Slots", "Priority", Column::Weapons, Kind::Int, &kSlotPriority[i], 0, 10, 1, 0, "", "0 off; higher wins"},          \
+    {"Slot" #i "Action", "Grip Slots", "Action", Column::Weapons, Kind::Choice, &kSlotAction[i], 0, kSlotActionCount - 1, 1, 0, "", nullptr, 0, 10,  \
+     kSlotActionNames},
+    BPVR_SLOT_ROWS(0) BPVR_SLOT_ROWS(1) BPVR_SLOT_ROWS(2) BPVR_SLOT_ROWS(3) BPVR_SLOT_ROWS(4) BPVR_SLOT_ROWS(5) BPVR_SLOT_ROWS(6)
+    BPVR_SLOT_ROWS(7) BPVR_SLOT_ROWS(8)
+#undef BPVR_SLOT_ROWS
+    {"MagBoxRight", "Grip Slots", "Magazine box right", Column::Weapons, Kind::Float, &kMagBoxOffCm[0], -30, 30, 0.5f, 1, "cm", "from the seated mag"},
+    {"MagBoxForward", "Grip Slots", "Magazine box forward", Column::Weapons, Kind::Float, &kMagBoxOffCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
+    {"MagBoxUp", "Grip Slots", "Magazine box up", Column::Weapons, Kind::Float, &kMagBoxOffCm[2], -30, 30, 0.5f, 1, "cm", nullptr},
+    {"MagBoxWidth", "Grip Slots", "Magazine box width", Column::Weapons, Kind::Float, &kMagBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
+    {"MagBoxDepth", "Grip Slots", "Magazine box depth", Column::Weapons, Kind::Float, &kMagBoxSizeCm[1], 2, 60, 0.5f, 1, "cm", "along the barrel"},
+    {"MagBoxHeight", "Grip Slots", "Magazine box height", Column::Weapons, Kind::Float, &kMagBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
+    {"GripBoxRight", "Grip Slots", "Grip box right", Column::Weapons, Kind::Float, &kGripBoxOffCm[0], -40, 40, 0.5f, 1, "cm", "from wb-HandLeft"},
+    {"GripBoxForward", "Grip Slots", "Grip box forward", Column::Weapons, Kind::Float, &kGripBoxOffCm[1], -40, 80, 0.5f, 1, "cm", nullptr},
+    {"GripBoxUp", "Grip Slots", "Grip box up", Column::Weapons, Kind::Float, &kGripBoxOffCm[2], -40, 40, 0.5f, 1, "cm", nullptr},
+    {"GripBoxWidth", "Grip Slots", "Grip box width", Column::Weapons, Kind::Float, &kGripBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
+    {"GripBoxDepth", "Grip Slots", "Grip box depth", Column::Weapons, Kind::Float, &kGripBoxSizeCm[1], 2, 120, 0.5f, 1, "cm", "along the barrel"},
+    {"GripBoxHeight", "Grip Slots", "Grip box height", Column::Weapons, Kind::Float, &kGripBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
+    // MOVABLE ATTACHMENTS (settings.h): on / off, the selector, the selected attachment's offset and turn (per weapon),
+    // each axis with its inline lock (the drag leaves a locked axis alone) and reset; steps 0.1 and 1 (cm / deg).
+    {"AttachMove", "Attachments", "Move attachments", Column::Weapons, Kind::Toggle, &kAttachMove, 0, 1, 1, 0, "", gAttachNote},
+    {"AttachEdit", "Attachments", "Attachment", Column::Weapons, Kind::Choice, &kAttachEdit, 0, kAttachCount - 1, 1, 0, "", nullptr, 0, 10, kAttachNames},
+    {"AttachReset", "Attachments", "Reset this attachment (this gun)", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", nullptr},
+#define BPVR_ATTACH_ROWS(i)                                                                                                                            \
+    {"Attach" #i "Right", "Attachments", "Moved right", Column::Weapons, Kind::Float, &kAttachOffCm[i][0], -30.0f, 30.0f, 0.1f, 1, "cm", nullptr, 0, 10, \
+     nullptr, &kAttachLock[i][0], true, 0.0f},                                                                                                         \
+    {"Attach" #i "Forward", "Attachments", "Moved forward", Column::Weapons, Kind::Float, &kAttachOffCm[i][1], -40.0f, 40.0f, 0.1f, 1, "cm", nullptr, 0,  \
+     10, nullptr, &kAttachLock[i][1], true, 0.0f},                                                                                                     \
+    {"Attach" #i "Up", "Attachments", "Moved up", Column::Weapons, Kind::Float, &kAttachOffCm[i][2], -20.0f, 20.0f, 0.1f, 1, "cm", nullptr, 0, 10,       \
+     nullptr, &kAttachLock[i][2], true, 0.0f},                                                                                                         \
+    {"Attach" #i "Pitch", "Attachments", "Turned pitch", Column::Weapons, Kind::Float, &kAttachRotDeg[i][0], -90.0f, 90.0f, 0.1f, 1, "deg", nullptr, 0, \
+     10, nullptr, &kAttachLock[i][3], true, 0.0f},                                                                                                     \
+    {"Attach" #i "Yaw", "Attachments", "Turned yaw", Column::Weapons, Kind::Float, &kAttachRotDeg[i][1], -90.0f, 90.0f, 0.1f, 1, "deg", nullptr, 0, 10,  \
+     nullptr, &kAttachLock[i][4], true, 0.0f},                                                                                                         \
+    {"Attach" #i "Roll", "Attachments", "Turned roll", Column::Weapons, Kind::Float, &kAttachRotDeg[i][2], -180.0f, 180.0f, 0.1f, 1, "deg", nullptr, 0,  \
+     10, nullptr, &kAttachLock[i][5], true, 0.0f},                                                                                                     \
+    {"AttachLock" #i "X", "Attachments", "lock", Column::Weapons, Kind::Toggle, &kAttachLock[i][0], 0, 1, 1, 0, "", nullptr},                          \
+    {"AttachLock" #i "Y", "Attachments", "lock", Column::Weapons, Kind::Toggle, &kAttachLock[i][1], 0, 1, 1, 0, "", nullptr},                          \
+    {"AttachLock" #i "Z", "Attachments", "lock", Column::Weapons, Kind::Toggle, &kAttachLock[i][2], 0, 1, 1, 0, "", nullptr},                          \
+    {"AttachLock" #i "P", "Attachments", "lock", Column::Weapons, Kind::Toggle, &kAttachLock[i][3], 0, 1, 1, 0, "", nullptr},                          \
+    {"AttachLock" #i "W", "Attachments", "lock", Column::Weapons, Kind::Toggle, &kAttachLock[i][4], 0, 1, 1, 0, "", nullptr},                          \
+    {"AttachLock" #i "R", "Attachments", "lock", Column::Weapons, Kind::Toggle, &kAttachLock[i][5], 0, 1, 1, 0, "", nullptr},
+    BPVR_ATTACH_ROWS(0) BPVR_ATTACH_ROWS(1) BPVR_ATTACH_ROWS(2) BPVR_ATTACH_ROWS(3) BPVR_ATTACH_ROWS(4)
+#undef BPVR_ATTACH_ROWS
     {"WeaponToController", "Gun", "Gun follows the controller", Column::Weapons, Kind::Toggle, &kWeaponToController, 0, 1, 1, 0, "",
      gWeaponNote},
     {"GunUseGrip", "Gun", "Hold the gun by its grip", Column::Weapons, Kind::Toggle, &kGunUseGrip, 0, 1, 1, 0, "", "wb-HandRight on the hand"},
@@ -300,18 +383,6 @@ const Entry kEntries[] = {
     {"GunRotZ", "Weapon profile", "Gun yaw", Column::Weapons, Kind::Float, &kGunRotDeg[2], -180, 180, 1, 0, "deg", "+ muzzle left", 0, 5},
     {"AdsSightHeightCm", "Weapon profile", "Sight line above the bore", Column::Weapons, Kind::Float, &kAdsSightHeightCm, 0.0f, 15.0f, 0.5f, 1,
      "cm", "for ADS from alignment"},
-    {"MagBoxRight", "Weapon profile", "Magazine box right", Column::Weapons, Kind::Float, &kMagBoxOffCm[0], -30, 30, 0.5f, 1, "cm", "from the seated mag"},
-    {"MagBoxForward", "Weapon profile", "Magazine box forward", Column::Weapons, Kind::Float, &kMagBoxOffCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
-    {"MagBoxUp", "Weapon profile", "Magazine box up", Column::Weapons, Kind::Float, &kMagBoxOffCm[2], -30, 30, 0.5f, 1, "cm", nullptr},
-    {"MagBoxWidth", "Weapon profile", "Magazine box width", Column::Weapons, Kind::Float, &kMagBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
-    {"MagBoxDepth", "Weapon profile", "Magazine box depth", Column::Weapons, Kind::Float, &kMagBoxSizeCm[1], 2, 60, 0.5f, 1, "cm", "along the barrel"},
-    {"MagBoxHeight", "Weapon profile", "Magazine box height", Column::Weapons, Kind::Float, &kMagBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
-    {"GripBoxRight", "Weapon profile", "Grip box right", Column::Weapons, Kind::Float, &kGripBoxOffCm[0], -40, 40, 0.5f, 1, "cm", "from wb-HandLeft"},
-    {"GripBoxForward", "Weapon profile", "Grip box forward", Column::Weapons, Kind::Float, &kGripBoxOffCm[1], -40, 80, 0.5f, 1, "cm", nullptr},
-    {"GripBoxUp", "Weapon profile", "Grip box up", Column::Weapons, Kind::Float, &kGripBoxOffCm[2], -40, 40, 0.5f, 1, "cm", nullptr},
-    {"GripBoxWidth", "Weapon profile", "Grip box width", Column::Weapons, Kind::Float, &kGripBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
-    {"GripBoxDepth", "Weapon profile", "Grip box depth", Column::Weapons, Kind::Float, &kGripBoxSizeCm[1], 2, 120, 0.5f, 1, "cm", "along the barrel"},
-    {"GripBoxHeight", "Weapon profile", "Grip box height", Column::Weapons, Kind::Float, &kGripBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
     {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},
     {"OpticSight", "Optic profile", "Sight", Column::Weapons, Kind::Choice, &kOpticSight, 0, 2, 1, 0, "", nullptr, 0, 10, kOpticSightNames},
     {"OpticMag", "Optic profile", "Magnification", Column::Weapons, Kind::Float, &kOpticMag, 1.0f, 12.0f, 0.5f, 1, "x", "magnified only"},
@@ -323,7 +394,27 @@ const Entry kEntries[] = {
     {"OpticElevCm", "Optic profile", "Elevation", Column::Weapons, Kind::Float, &kOpticElevCm, -300.0f, 300.0f, 1.0f, 0, "cm", "at the zero; + shots up"},
     {"OpticWindCm", "Optic profile", "Windage", Column::Weapons, Kind::Float, &kOpticWindCm, -300.0f, 300.0f, 1.0f, 0, "cm", "+ shots right"},
     {"OpticDotMoa", "Optic profile", "Dot size", Column::Weapons, Kind::Float, &kOpticDotMoa, 0.5f, 10.0f, 0.5f, 1, "MOA", "holographic"},
+    {"OpticReticle", "Optic profile", "Reticle", Column::Weapons, Kind::Choice, &kOpticReticle, 0, kReticleChoices - 1, 1, 0, "", nullptr, 0, 10,
+     kReticleChoiceNames},
+    {"OpticReticleDeg", "Optic profile", "Game reticle size", Column::Weapons, Kind::Float, &kOpticReticleDeg, 0.0f, 20.0f, 0.1f, 1, "deg", "0 = dot / crosshair"},
+    {"OpticReticleGain", "Optic profile", "Game reticle brightness", Column::Weapons, Kind::Float, &kOpticReticleGain, 0.1f, 4.0f, 0.1f, 1, "", nullptr},
     {"OpticTubeCm", "Optic profile", "Scope tube", Column::Weapons, Kind::Float, &kOpticTubeCm, 0.0f, 40.0f, 0.5f, 1, "cm", "magnified; 0 = none"},
+    {"OpticAltSight", "Optic profile", "Alternate: sight", Column::Weapons, Kind::Choice, &kOpticAltSight, 0, 2, 1, 0, "", gOpticAlternateNote, 0, 10,
+     kOpticSightNames},
+    {"OpticAltMag", "Optic profile", "Alternate: magnification", Column::Weapons, Kind::Float, &kOpticAltMag, 1.0f, 12.0f, 0.5f, 1, "x", "magnified only"},
+    {"OpticAltLensRight", "Optic profile", "Alternate: window right", Column::Weapons, Kind::Float, &kOpticAltLensCm[0], -10, 10, 0.1f, 1, "cm", "from wb-Scope"},
+    {"OpticAltLensForward", "Optic profile", "Alternate: window forward", Column::Weapons, Kind::Float, &kOpticAltLensCm[1], -30, 30, 0.25f, 2, "cm", nullptr},
+    {"OpticAltLensUp", "Optic profile", "Alternate: window up", Column::Weapons, Kind::Float, &kOpticAltLensCm[2], -5, 15, 0.1f, 1, "cm", nullptr},
+    {"OpticAltLensRadius", "Optic profile", "Alternate: window radius", Column::Weapons, Kind::Float, &kOpticAltLensRadiusCm, 0.3f, 6.0f, 0.05f, 2, "cm", nullptr},
+    {"OpticAltZeroM", "Optic profile", "Alternate: zero", Column::Weapons, Kind::Float, &kOpticAltZeroM, 25.0f, 800.0f, 25.0f, 0, "m", "on the shot line"},
+    {"OpticAltElevCm", "Optic profile", "Alternate: elevation", Column::Weapons, Kind::Float, &kOpticAltElevCm, -300.0f, 300.0f, 1.0f, 0, "cm", "at the zero; + shots up"},
+    {"OpticAltWindCm", "Optic profile", "Alternate: windage", Column::Weapons, Kind::Float, &kOpticAltWindCm, -300.0f, 300.0f, 1.0f, 0, "cm", "+ shots right"},
+    {"OpticAltDotMoa", "Optic profile", "Alternate: dot size", Column::Weapons, Kind::Float, &kOpticAltDotMoa, 0.5f, 10.0f, 0.5f, 1, "MOA", "holographic"},
+    {"OpticAltReticle", "Optic profile", "Alternate: reticle", Column::Weapons, Kind::Choice, &kOpticAltReticle, 0, kReticleChoices - 1, 1, 0, "", nullptr, 0, 10,
+     kReticleChoiceNames},
+    {"OpticAltReticleDeg", "Optic profile", "Alternate: game reticle size", Column::Weapons, Kind::Float, &kOpticAltReticleDeg, 0.0f, 20.0f, 0.1f, 1, "deg", "0 = dot / crosshair"},
+    {"OpticAltReticleGain", "Optic profile", "Alternate: game reticle brightness", Column::Weapons, Kind::Float, &kOpticAltReticleGain, 0.1f, 4.0f, 0.1f, 1, "", nullptr},
+    {"OpticAltTubeCm", "Optic profile", "Alternate: scope tube", Column::Weapons, Kind::Float, &kOpticAltTubeCm, 0.0f, 40.0f, 0.5f, 1, "cm", "magnified; 0 = none"},
     {"ManualReload", "Reload", "Manual reload (off hand)", Column::Weapons, Kind::Toggle, &kManualReload, 0, 1, 1, 0, "", gReloadNote},
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},
@@ -337,8 +428,9 @@ const Entry kEntries[] = {
     {"MagRangeCm", "Reload", "Magazine turns in from", Column::Weapons, Kind::Float, &kMagRangeCm, 5.0f, 60.0f, 1.0f, 0, "cm", "of the seat"},
     {"MagLockRangeCm", "Reload", "Locks onto the magwell at", Column::Weapons, Kind::Float, &kMagLockRangeCm, 1.0f, 20.0f, 0.5f, 1, "cm", nullptr},
     {"MagSeatRangeCm", "Reload", "Seats within", Column::Weapons, Kind::Float, &kMagSeatRangeCm, 0.5f, 10.0f, 0.5f, 1, "cm", "below the seat"},
-    {"PouchGrab", "Reload", "Magazine taken from the pouch", Column::Weapons, Kind::Int, &kPouchGrab, 0, 2, 1, 0, "",
-     "0 as grabbed, 1 snap at grip height, 2 snap"},
+    {"PouchMagShown", "Reload", "Show the magazine on the pouch", Column::Weapons, Kind::Toggle, &kPouchMagShown, 0, 1, 1, 0, "", "all guns; off = it shows once taken"},
+    {"PouchSnap", "Reload", "Pouch magazine snaps to the hand", Column::Weapons, Kind::Choice, &kPouchSnap, 0, 2, 1, 0, "", "the hold = the 'Magazine in hand' rows", 0, 1,
+     kPouchSnapNames},
     {"MagHoldRightCm", "Reload", "Magazine in hand right", Column::Weapons, Kind::Float, &kMagHoldCm[0], -15.0f, 15.0f, 0.5f, 1, "cm", nullptr},
     {"MagHoldForwardCm", "Reload", "Magazine in hand forward", Column::Weapons, Kind::Float, &kMagHoldCm[1], -15.0f, 15.0f, 0.5f, 1, "cm", nullptr},
     {"MagHoldUpCm", "Reload", "Magazine in hand up", Column::Weapons, Kind::Float, &kMagHoldCm[2], -15.0f, 15.0f, 0.5f, 1, "cm", nullptr},
@@ -372,7 +464,7 @@ const Entry kEntries[] = {
     {"AdsSpeedLateral", "Movement", "ADS lateral", Column::Weapons, Kind::Float, &kAdsSpeedLateral, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
     {"AdsSpeedBackward", "Movement", "ADS backward", Column::Weapons, Kind::Float, &kAdsSpeedBackward, 0.0f, 1.0f, 0.05f, 2, "", "x run speed"},
     {"Lean", "Lean", "Upper body lean", Column::Weapons, Kind::Toggle, &kLean, 0, 1, 1, 0, "", gLeanNote},
-    {"LeanCameraCm", "Lean", "Head moves the camera up to", Column::Weapons, Kind::Float, &kLeanCameraCm, 0.0f, 60.0f, 1.0f, 0, "cm", "lean bound"},
+    {"LeanCameraCm", "Lean", "Head moves the camera up to", Column::Weapons, Kind::Float, &kLeanCameraCm, 0.0f, 60.0f, 1.0f, 0, "cm", "lean bound; then the body follows"},
     {"PositionalMove", "Lean", "Positional movement", Column::Weapons, Kind::Choice, &kPositionalMove, 0, 2, 1, 0, "", nullptr, 0, 10, kPositionalMoveNames},
     {"FollowStopCm", "Lean", "Follow: stop within", Column::Weapons, Kind::Float, &kFollowStopCm, 2.0f, 40.0f, 1.0f, 0, "cm", "of you"},
     {"FollowRampCm", "Lean", "Follow: full input past the radius by", Column::Weapons, Kind::Float, &kFollowRampCm, 5.0f, 100.0f, 5.0f, 0, "cm", nullptr},
@@ -389,22 +481,6 @@ const Entry kEntries[] = {
     {"LeanSideMaxCm", "Lean", "Lateral input full at", Column::Weapons, Kind::Float, &kLeanSideMaxCm, 10.0f, 100.0f, 1.0f, 0, "cm",
      "full stick"},
     {"LeanSideCurve", "Lean", "Lateral curve", Column::Weapons, Kind::Int, &kLeanSideCurve, 0, 4, 1, 0, "", "0 lin 1-2 relaxed 3-4 steep"},
-    // BODY SLOTS (settings.h): the view, the slot selector, and that slot's rows (only the selected slot's are shown).
-    {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "boxes in the world"},
-    {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotCount - 1, 1, 0, "", nullptr, 0, 10, kSlotNames},
-#define BPVR_SLOT_ROWS(i)                                                                                                                         \
-    {"Slot" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kSlotOffCm[i][0], -60.0f, 60.0f, 0.5f, 1, "cm", "from its bone"},  \
-    {"Slot" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kSlotOffCm[i][1], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},      \
-    {"Slot" #i "Up", "Grip Slots", "Box up", Column::Weapons, Kind::Float, &kSlotOffCm[i][2], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},                \
-    {"Slot" #i "Width", "Grip Slots", "Box width", Column::Weapons, Kind::Float, &kSlotSizeCm[i][0], 2.0f, 80.0f, 0.5f, 1, "cm", "left-right"},      \
-    {"Slot" #i "Depth", "Grip Slots", "Box depth", Column::Weapons, Kind::Float, &kSlotSizeCm[i][1], 2.0f, 80.0f, 0.5f, 1, "cm", "front-back"},      \
-    {"Slot" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kSlotSizeCm[i][2], 2.0f, 80.0f, 0.5f, 1, "cm", nullptr},         \
-    {"Slot" #i "Priority", "Grip Slots", "Priority", Column::Weapons, Kind::Int, &kSlotPriority[i], 0, 10, 1, 0, "", "0 off; higher wins"},          \
-    {"Slot" #i "Action", "Grip Slots", "Action", Column::Weapons, Kind::Choice, &kSlotAction[i], 0, kSlotActionCount - 1, 1, 0, "", nullptr, 0, 10,  \
-     kSlotActionNames},
-    BPVR_SLOT_ROWS(0) BPVR_SLOT_ROWS(1) BPVR_SLOT_ROWS(2) BPVR_SLOT_ROWS(3) BPVR_SLOT_ROWS(4) BPVR_SLOT_ROWS(5) BPVR_SLOT_ROWS(6)
-    BPVR_SLOT_ROWS(7) BPVR_SLOT_ROWS(8)
-#undef BPVR_SLOT_ROWS
     {"AimFromGun", "Aiming", "Shots follow the gun", Column::Weapons, Kind::Toggle, &kAimFromGun, 0, 1, 1, 0, "", gAimNote},
     {"NoSpread", "Aiming", "No weapon spread", Column::Weapons, Kind::Toggle, &kNoSpread, 0, 1, 1, 0, "", "the gun aims"},
     {"NoRecoil", "Aiming", "No recoil", Column::Weapons, Kind::Toggle, &kNoRecoil, 0, 1, 1, 0, "", "your hands do"},
@@ -417,10 +493,6 @@ const Entry kEntries[] = {
      "first person; RB still swaps"},
     {"ScopeGlassDist", "Aiming", "Scope glass clears within", Column::Weapons, Kind::Float, &kScopeGlassDist, -0.5f, 1.0f, 0.005f, 3, "",
      "lower = closer; 0 = game"},
-    // HAND-OFF (settings.h): what the game's animation gets back in vehicles and ragdoll.
-    {"HandoffSeated", "Hand-off to the game", "In a vehicle seat", Column::Weapons, Kind::Choice, &kHandoffSeated, 0, 2, 1, 0, "", gHandoffNote, 0, 10, kHandoffNames},
-    {"HandoffBoarding", "Hand-off to the game", "Boarding / leaving", Column::Weapons, Kind::Choice, &kHandoffBoarding, 0, 2, 1, 0, "", nullptr, 0, 10, kHandoffNames},
-    {"BoardingSeconds", "Hand-off to the game", "Boarding lasts", Column::Weapons, Kind::Float, &kBoardingSeconds, 0.0f, 8.0f, 0.25f, 2, "s", "after the seat attach"},
     // VEHICLE PROFILES (settings.h): per vehicle; the reset button's note says which vehicle and whether it has its own.
     {"VehicleReset", "Vehicle profile", "Reset this vehicle to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gVehicleProfileNote},
     {"VehicleType", "Vehicle profile", "Type", Column::Weapons, Kind::Choice, &kVehicleType, 0, 5, 1, 0, "", gVehicleNote, 0, 10, kVehicleTypeNames},
@@ -452,7 +524,10 @@ void Set(const Entry& e, float v)
 
 // VIEW PROFILES (settings.h): every Body-column value per profile. The active profile's values live in the settings
 // themselves; the table holds the others (and the active one's as of the last capture).
-bool PerProfile(const Entry& e) { return e.column == Column::Body && e.kind != Kind::Button && e.kind != Kind::Choice; }
+// (2026-12-13: the rows moved into the centre column that are NOT per profile -- one value for every profile: the hand-off to
+// the game and the first-person switches.)
+bool GlobalBodyRow(const Entry& e) { return strcmp(e.group, "Hand-off to the game") == 0 || strcmp(e.group, "First person") == 0; }
+bool PerProfile(const Entry& e) { return e.column == Column::Body && e.kind != Kind::Button && e.kind != Kind::Choice && !GlobalBodyRow(e); }
 float g_profileValues[kViewProfileCount][kEntryCount] = {};
 
 int EntryIndex(const char* key)
@@ -492,6 +567,11 @@ void ApplyProfile(int p)
     ForceProfile(p);
 }
 
+
+// CONVERSATIONS IN THIRD PERSON (settings.h): a temporary view profile over the user's own. The user's values are kept as
+// on any profile switch; Save writes the user's profile as "ViewProfile" while a temporary one is in force (a crash in a
+// conversation can't leave the ini in third person); a profile picked by hand meanwhile ends it (the pick stays).
+int g_userProfile = -1; // the user's own profile while a temporary one is in force (-1 = none)
 // A profile not in the ini: the current values (code defaults, or an ini from before the profiles) and its own
 // defaults -- Third Person the game camera, Smoothed the view anchor on, Immersive off.
 void SeedProfile(int p)
@@ -515,7 +595,13 @@ void SeedProfile(int p)
 
 // WEAPON PROFILES (settings.h): the "Weapon profile" settings per weapon. The active weapon's values live in the settings
 // themselves; a weapon gets its own profile once its values differ from the default (the plain ini keys).
-bool PerWeapon(const Entry& e) { return e.kind != Kind::Button && e.kind != Kind::Choice && strcmp(e.group, "Weapon profile") == 0; }
+// (2026-12-14: the gun's magazine / grip box rows moved into "Grip Slots" stay per weapon by their keys.)
+bool PerWeapon(const Entry& e)
+{
+    return e.kind != Kind::Button && e.kind != Kind::Choice &&
+           (strcmp(e.group, "Weapon profile") == 0 || strncmp(e.key, "MagBox", 6) == 0 || strncmp(e.key, "GripBox", 7) == 0 ||
+            (strncmp(e.key, "Attach", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9'));
+}
 std::vector<float> g_weaponDefault;              // per entry index (only the weapon settings used)
 std::map<unsigned, std::vector<float>> g_weapons; // the weapons with their own profile
 unsigned g_weaponKey = 0;                         // the weapon whose values the settings hold (0 = none yet: the default)
@@ -626,10 +712,12 @@ void ApplyOptic(unsigned long long key)
         if (PerOptic(kEntries[i]))
             Set(kEntries[i], v[i]);
     // (2026-12-09, user: "we need an off mode. Iron sights don't need optic renders" -- the irons' rear aperture has a
+    // glass-like LOD and is found as an optic; 2026-12-13: new optics start Holographic again, user: "all optics that don't
+    // have a profile should default to holographic")
     // glass-like LOD and is found as an optic) a newly found optic starts with its sight Off; turned on, it gets its own
     // profile.
     if (key && it == g_optics.end())
-        kOpticSight = 0;
+        kOpticSight = 1; // (2026-12-13, user: "all optics that don't have a profile should default to holographic")
 }
 
 void OpticNote()
@@ -822,6 +910,8 @@ void Save()
             continue;
         // (a weapon / optic setting's plain key = the default weapon / optic profile)
         float v = ValueOf(e);
+        if (g_userProfile >= 0 && strcmp(e.key, "ViewProfile") == 0)
+            v = static_cast<float>(g_userProfile); // (CONVERSATIONS IN THIRD PERSON: never the temporary profile)
         if (PerWeapon(e) && static_cast<int>(g_weaponDefault.size()) == kEntryCount)
             v = g_weaponDefault[i];
         else if (PerNvg(e) && static_cast<int>(g_nvgDefault.size()) == kEntryCount)
@@ -929,6 +1019,15 @@ bool EntryVisible(int i)
     if (strncmp(e.key, "HbAnim", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9')
         return kViewProfile == 3 && atoi(e.key + 6) == kHbAnimEdit;
     // BODY SLOTS: only the selected slot's rows ("Slot<n>..."); the pouch's action is the magazine, not a pad action.
+    // (2026-12-14) The gun's boxes (per weapon): their rows with their entry in the selector.
+    if (strncmp(e.key, "AttachLock", 10) == 0)
+        return false; // (MOVABLE ATTACHMENTS: the locks are drawn inline on their axis rows; these rows only save them)
+    if (strncmp(e.key, "Attach", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9')
+        return e.key[6] - '0' == kAttachEdit; // (MOVABLE ATTACHMENTS: the selected one's rows)
+    if (strncmp(e.key, "MagBox", 6) == 0)
+        return kSlotEdit == kSlotCount;
+    if (strncmp(e.key, "GripBox", 7) == 0)
+        return kSlotEdit == kSlotCount + 1;
     if (strncmp(e.key, "Slot", 4) == 0 && e.key[4] >= '0' && e.key[4] <= '9')
     {
         const int slot = e.key[4] - '0';
@@ -952,13 +1051,22 @@ bool EntryVisible(int i)
         return false;
     // FIRST PERSON HEAD BONE: its own eye offsets (only here), the mesh hiding, the near clip, recenter and the skeleton
     // tools; everything it masks is hidden.
+    // THIRD PERSON, REMADE (2026-12-13): its own rows only there; there, everything it masks is hidden (the first-person
+    // eyes / head / body / arm settings, the shooter stance, the body facing, the first-person switches) -- the view
+    // rows that still apply, the hand-off, the mesh hiding and the skeleton tools stay.
+    const bool tpRow = strcmp(e.group, "Third person") == 0;
+    if (tpRow)
+        return p == 0;
+    if (p == 0 && (strcmp(e.group, "Skeleton") == 0 || strcmp(e.group, "Preserve Animation For:") == 0 || strcmp(e.group, "Head look") == 0 ||
+                   strcmp(e.group, "Body") == 0 || strcmp(e.group, "Arm IK") == 0 || strcmp(e.group, "Hands") == 0 || strcmp(e.group, "First person") == 0))
+        return false;
     const bool headBoneRow = strncmp(e.key, "HeadBoneEye", 11) == 0 || strcmp(e.group, "Head bone IK") == 0 || strcmp(e.group, "Adjust animation for:") == 0;
     if (p != 3)
         return !headBoneRow;
     if (headBoneRow || is("ViewProfile") || is("RecenterStanding") || is("RecenterOnMenuExit"))
         return true;
     // (2026-12-12: the arm IK, hands, shoulder offsets and the Shooter Stance too)
-    return strcmp(e.group, "Hide body meshes") == 0 || strcmp(e.group, "Skeleton tools") == 0 || strcmp(e.group, "Arm IK") == 0 ||
+    return strcmp(e.group, "Hide body meshes") == 0 || strcmp(e.group, "Skeleton tools") == 0 || strcmp(e.group, "Arm IK") == 0 || GlobalBodyRow(e) ||
            strcmp(e.group, "Hands") == 0 || strstr(e.key, "Shoulder") != nullptr || is("ShooterStance") ||
            // (HEAD DIRECTION: the chest / legs / hips facing settings it uses)
            is("LegsFaceLimitDeg") || is("BodyTurnSeconds") || is("BodyTurnCurve") || is("BodySplitHips") || is("ChestTurnSeconds") ||
@@ -980,26 +1088,6 @@ void Adjust(int i, int steps)
             g_uiListButton.store(true);
         if (strcmp(e.key, "RecordInputs") == 0)
             g_recordInputsButton.store(true);
-        if (strcmp(e.key, "GlassHuntStart") == 0)
-            g_glassHuntButton.store(1);
-        if (strcmp(e.key, "GlassHuntGone") == 0)
-            g_glassHuntButton.store(2);
-        if (strcmp(e.key, "GlassHuntThere") == 0)
-            g_glassHuntButton.store(3);
-        if (strcmp(e.key, "HeatHuntStart") == 0)
-            g_heatHuntButton.store(1);
-        if (strcmp(e.key, "HeatHuntGone") == 0)
-            g_heatHuntButton.store(2);
-        if (strcmp(e.key, "HeatHuntThere") == 0)
-            g_heatHuntButton.store(3);
-        if (strcmp(e.key, "HeatHuntCompare") == 0)
-            g_heatHuntButton.store(5);
-        if (strcmp(e.key, "HeatHuntStop") == 0)
-            g_heatHuntButton.store(4);
-        if (strcmp(e.key, "GlassHuntStop") == 0)
-            g_glassHuntButton.store(4);
-        if (strcmp(e.key, "FindNvgDraws") == 0)
-            g_nvgDrawsButton.store(true);
         if (strcmp(e.key, "CullTrace") == 0)
             g_cullTraceButton.store(true);
         if (strcmp(e.key, "NvgLearnNow") == 0)
@@ -1056,6 +1144,15 @@ void Adjust(int i, int steps)
             Save();
             return;
         }
+        if (strcmp(e.key, "AttachReset") == 0)
+        {
+            const int a = std::clamp(kAttachEdit, 0, kAttachCount - 1);
+            for (int k = 0; k < 3; ++k)
+                kAttachOffCm[a][k] = kAttachRotDeg[a][k] = 0.0f;
+            BPVR_LOG("dashboard: %s back to where the gun has it (this gun)", kAttachNames[a]);
+            Save();
+            return;
+        }
         if (strcmp(e.key, "GameGraphicsBaseline") == 0)
             ApplyGraphicsBaseline();
         if (strcmp(e.key, "RecenterStanding") == 0)
@@ -1075,12 +1172,28 @@ void Adjust(int i, int steps)
                 std::lock_guard<std::mutex> lock(g_saveMutex);
                 CaptureProfile(cur);
             }
+            g_userProfile = -1; // (a temporary profile, if any, is over: this pick stays)
             kViewProfile = next;
             ApplyProfile(next);
         }
         else
             *static_cast<int*>(e.value) = next;
         BPVR_LOG("dashboard: %s = %s", e.label, e.choices ? e.choices[next - lo] : "?");
+        Save();
+        return;
+    }
+    // INLINE CONTROLS (settings.h Entry::lock / reset): the row's lock flips, or its value goes back to resetTo.
+    if (steps == kStepLock && e.lock)
+    {
+        *e.lock = !*e.lock;
+        BPVR_LOG("dashboard: %s %s", e.label, *e.lock ? "locked" : "unlocked");
+        Save();
+        return;
+    }
+    if (steps == kStepReset && e.reset)
+    {
+        Set(e, e.resetTo);
+        BPVR_LOG("dashboard: %s reset to %.*f", e.label, e.kind == Kind::Float ? e.decimals : 0, ValueOf(e));
         Save();
         return;
     }
@@ -1319,6 +1432,50 @@ void SetActiveWeapon(unsigned key)
     BPVR_LOG("weapon profile: weapon %08X in the hands (%s)", key, g_weapons.count(key) ? "its own profile" : "the default");
 }
 
+// The user's own view profile, also while a temporary one is in force (CUTSCENE HEAD VIEW: first person only).
+int UserViewProfile() { return g_userProfile >= 0 ? g_userProfile : kViewProfile; }
+
+// CONVERSATIONS IN THIRD PERSON (settings.h): a view profile put in force for now / the user's own back (-1).
+void SetTemporaryViewProfile(int p)
+{
+    int apply = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_saveMutex);
+        if (p >= 0)
+        {
+            if (g_userProfile >= 0 || kViewProfile == p || p >= kViewProfileCount)
+                return;
+            CaptureProfile(kViewProfile);
+            // (CUTSCENE HEAD VIEW: the user's own pieces and eye offset, for when the eyes are on the head in a cutscene)
+            memcpy(gUserMeshShown, kMeshShown, sizeof(gUserMeshShown));
+            gUserHideBodyAll = kHideBodyAll;
+            if (kHeadBoneView)
+                memcpy(gUserEyeCm, kHeadBoneEyeCm, sizeof(gUserEyeCm));
+            else
+            {
+                gUserEyeCm[0] = 0.0f;
+                gUserEyeCm[1] = kEyeForwardCm;
+                gUserEyeCm[2] = kEyeUpCm;
+            }
+            g_userProfile = kViewProfile;
+            kViewProfile = p;
+            apply = p;
+        }
+        else if (g_userProfile >= 0)
+        {
+            CaptureProfile(kViewProfile);
+            kViewProfile = g_userProfile;
+            g_userProfile = -1;
+            apply = kViewProfile;
+        }
+    }
+    if (apply < 0)
+        return;
+    ApplyProfile(apply);
+    gTemporaryProfile = p >= 0;
+    BPVR_LOG("view profile: %s (%s)", kViewProfileNames[apply], p >= 0 ? "for now -- the user's own comes back after" : "the user's own again");
+}
+
 // OPTIC PROFILES: the optic on the gun (game thread, on a change; 0 = none found -> the default).
 void SetActiveOptic(unsigned long long key)
 {
@@ -1406,9 +1563,6 @@ unsigned long long FindNvg(const std::vector<unsigned long long>& onPlayer, std:
     return best;
 }
 bool ConsumeRecordInputsButton() { return g_recordInputsButton.exchange(false); }
-int ConsumeGlassHuntButton() { return g_glassHuntButton.exchange(0); }
-int ConsumeHeatHuntButton() { return g_heatHuntButton.exchange(0); }
-bool ConsumeNvgDrawsButton() { return g_nvgDrawsButton.exchange(false); }
 bool ConsumeCullTraceButton() { return g_cullTraceButton.exchange(false); }
 bool ConsumeNvgLearnButton() { return g_nvgLearnButton.exchange(false); }
 

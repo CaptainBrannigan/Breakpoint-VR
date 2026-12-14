@@ -23,5 +23,10 @@ void OnSetTargets(ID3D11DeviceContext* c, int kind, unsigned count, ID3D11Render
 void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height);
 // HudScaleFrame (game.cpp): the in-game HUD is up (no menu page, no back menu, the HUD manager shows it).
 void SetHudInGame(bool on);
+bool GameReticleDrawn(); // RETICLE LAYER: the game composited its reticle layer in the last 0.4 s (its ADS is on)
+void RequestReticleHash(uintptr_t view); // RETICLE CHECKSUM: hash this view's pixels (at a coming Present)
+uint64_t ReticleHash(uintptr_t view);    // RETICLE CHECKSUM: its hash, 0 = not yet, 1 = empty / unreadable
+void ForgetReticleHash(uintptr_t view);  // RETICLE CHECKSUM: its result dropped (the view is being let go)
+uintptr_t SrvVtable(); // the D3D11 shader-resource-view vtable (from the first view the game binds)
 
 } // namespace bpvr::hudeye

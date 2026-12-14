@@ -4209,3 +4209,562 @@ Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
   eyes + Rz(W) * undo -> drawn boxes sat away from where the grab is tested; the head bone block now sets g_w2t from its
   own anchor / place. The weapon boxes were already on the gun's sockets (wb-HandLeft, the magazine home, the gun's
   root rotation).
+- **2026-12-13 (after alpha-3 7bed67a):**
+  - CONVERSATION BLUR: the PFX_DepthRangeBlur vtable copy found 3 objects, hooked 1, logged no drop -> now rescans
+    (every 2 min at most) while the hooked object isn't asked. And the effect's pixel shaders (DepthRangeBlur_
+    GenHalfTarget / Horizontal / Vertical, plain / Edge / Fog; shadercontainer exports) are fingerprinted (nvg.cpp
+    kBlurNames) and their draws SKIPPED while "Conversation blur (depth range)" is off; each logged once per 10 s with
+    RT0 / RT1 and blend ("conversation blur: ... SKIPPED").
+  - CONVERSATION CAMERA (head bone, on foot): log 09:01-09:03 -- the game held its camera (camera steer: "the game
+    holds it -- the view follows it") and swung it; our W followed. Now W is kept while held (turn stick + >45 deg
+    jumps only) and kept when steering resumes. Vehicles unchanged.
+  - WEAPON SELECTION: Steam Input action names at GRB.exe+1D4F60 (GetDigitalActionHandle into one object:
+    interact +0xBD0 (index 7), toggleHud +0xC18 (16), selectPrimaryWeapon +0xC88 (30), selectSecondaryWeapon +0xC90
+    (31), selectSidearm +0xC98 (32), nextWeapon +0xCA0, previousWeapon +0xCA8, stowWeapon +0xCB0; base +0xB98);
+    polled by GRB.exe+1E6A70 per Steam controller (0x10B0 blocks at +0x9E0) -- only with a Steam controller.
+    WEAPON SELECT WATCH (game.cpp weaponwatch, kWatchWeaponSelect): 3 s after key 1/2/3 or pad Y, the weapon component
+    page (current item handle +0x1B0, switching +0x3C0) guarded; writes in +0x000..+0x3FF logged with writer / stack.
+  - PROMPTS: no readable interaction names in the strings (hashed); next: the UI scan ("Find UI players" / "Write UI
+    list") with a "loot cache" / "grab body" prompt on screen, to find the prompt's UI element.
+- **Conversation blur is NOT the depth range blur (2026-12-13 09:47):** page 0x17 "NPC conversation" up 09:47:14-40,
+  the DepthRangeBlur pixel shaders were made but never drew; meanwhile the UI target took ~170 draws a frame (6-16 in
+  gameplay). User: it doesn't move with the camera and shows "visible boxes, almost like someone made a false blur
+  texture" -> a UI backdrop (a box-filtered capture drawn in the UI). hudeye: 1.5 s after page 0x17 comes up, one frame
+  is recorded to bpvr_hud_draws.txt (UI-target draws with their textures), 3 conversations at most.
+- **Conversation backdrop + camera (2026-12-13 10:07 log / dump):**
+  - BACKDROP: page 0x17 adds one pixel shader drawing 4 full-screen Draw(6) passes per eye into the final image (the UI
+    target, fmt 24 3840x4320, last before the back-buffer composite), textures 4x4 / 64x64 / 4x4; never in gameplay.
+    hudeye SkipConversationBackdrop: full-screen passes into the UI target outside page 0x17 are learnt; during it, an
+    unknown one (never a lighting variant) is skipped unless kConversationBackdrop.
+  - CAMERA: job "Ai::UpdateDialogueCamera" (set up in GRB.exe+13F0C00, fn GRB.exe+13B87A4 = [obj] vt+0x420) on the
+    service [GRB.exe+5A65B90] (0x18 bytes, made by GRB.exe+20846A0, vtable GRB.exe+480DDC0). vt+0x420 = GRB.exe+20E4FC0:
+    active dialogue (GRB.exe+20A6E60) -> +0x1338 director GRB.exe+20E7A30 (shots; camera transform GRB.exe+20E58C0 on
+    +0x2AE0; FOV via [GRB.exe+5B54710]+0xE8) and +0x1340 GRB.exe+20E7FC0. "Ai::UpdateCamera" = GRB.exe+10F94C0 on
+    [GRB.exe+5A65B68]. game.cpp dlgcam: vtable copy with slot +0x420 a no-op while kConversationCamera is off.
+    The conversation's camera cut (10:07:37, 78 deg in a frame, vFOV 50 -> 15.2) had turned W via the >45 deg jump
+    rule; in head bone mode on foot that rule now needs a >2 m teleport too.
+- **2026-12-13 (later):** conversation camera / backdrop / depth blur apply in first person only (FirstPersonFeatures;
+  labels "1st person: ..."). User: blur gone; the camera no longer follows conversation cuts (the player model moves to
+  a fixed spot for the scene while the eyes stay where the talk started -- open).
+  - MAGNIFIER (ADS + d-pad right; Steam action name "switchScope", gameplay code name-hashed): TOGGLE WATCH gets a 1.5 s
+    window after d-pad right while aiming, logging every steady-dword change past the caps, tagged [MAGNIFIER].
+  - RETICLES: no reticle / scope shader names in either shader container (material shaders). GLASS HUNT at FOUND now
+    copies the found draw's PS textures t0-t15 (mip 0, staging, recorded on the draw's context) and writes them at
+    the next presents as bpvr_found_t<slot>_<w>x<h>_f<fmt>.dds (DX10 header; BC / 8-bit / 16-bit formats).
+  - switchScope = Steam action handle +0xCC0 (index 37; switchTrigger +0xCB8, switchUnderbarrel +0xCC8) in the
+    GRB.exe+1D4F60 table.
+  - RETICLE CAPTURE (hudeye reticlecap; user: "the reticle is drawn only to the HUD. Something has to link the optic to
+    the reticle"): textures read by UI-target draws are learnt while not aiming; 0.8 s into a held LT, new ones (12 max)
+    are copied and written as bpvr_hud_tex_<n>_<w>x<h>_f<fmt>.dds with the texture pointer logged (to search memory for
+    what holds it -> the optic's data). 3 presses a session. glasshunt WriteDds / CopyForWrite shared.
+  - The HUD reticle isn't hidden by the mod: it only shows in the game's own ADS, which first person blocks (ADS anim
+    block, Cancel ADS camera). The aim-behaviour descriptors (bpvr_ads_behavior.txt) are camera rig data (FOV / offsets),
+    no reticle. The reticle capture now also asks for "Write UI list" (settings::RequestUiList) at the same moment, so
+    bpvr_ui.txt shows the HUD entries (live / idle, strings, names) while the game's reticle is up.
+- **Magnifier / reticle results (live 10:51-10:52):**
+  - Each ADS + d-pad right flips GUN ITEM +0x9C 2 <-> 1 (held; the game's sight in use), with [item+0x2D0]+0xC2 1 <-> 0,
+    gun component (vtable GRB.exe+4A3D528) +0x3D0 / +0x3D4 the flip angles (0 / 90, easing) and +0x154 10 -> 4 -> 10 while
+    it plays, gun entity +0x08 0xD -> 0xF -> 0xD. settings::kOpticMagnifier (per optic: Off / magnified at sight 1 / 2)
+    picks Magnified vs Holographic from it (game.cpp g_gameSight at the frame callback).
+  - weaponwatch: d-pad right while aiming arms the write watch on the gun item around +0x9C (the switchScope handler +
+    its stack).
+  - Reticle capture 10:51:30: 12 new HUD textures while aiming: tex_7 4096x4096 A8 = the HUD font atlas, tex_11
+    256x256 BC3 = a soft radial glow (scope edge?), the rest BC7 (WIC can't decode): 16x16, 256x16 (BC3), 256x256 (tex_2,
+    tex_5), 64x64 (3, 8, 10), 32x64, 32x32 (BC3), 64x44. The reticle is most likely tex_2 or tex_5. bpvr_ui.txt has no
+    names on the entries. Next capture also searches memory for each texture / view pointer's holders (2 levels).
+  - (Same day, user) "Optic Alternate" replaces the magnifier choice: per optic, Off / when the game's sight (+0x9C) is
+    1 / 2, plus a full alternate set (OpticAlt*: sight, magnification, window offsets / radius, zero, elevation,
+    windage, dot, tube; shown only while it's on); OpticsFrame picks the set. Optics with no profile start Holographic.
+- **switchScope traced (live 11:32:05):** gun item +0x9C written by GRB.exe+21968FB in **SetSight GRB.exe+21968F0**
+  (item, value): +0x9C = value, then the firing component (QI 0xc8b69c2d at item +0x190) vt+0x218 (refresh). Called by
+  **GRB.exe+22EFB40** (handler: event id 0xA3 / 0xA4; this +0x120 = gun item handle, +0x128 attachment slot, +0x12C
+  wanted state): if GRB.exe+2146B40(item, slot) (= [[item+0xD8]] +0x88 + 4 * slot, 8 slots, 3 = none) != wanted ->
+  GRB.exe+2190EC0(item, slot) (toggle: next state GRB.exe+2572090, set GRB.exe+2194C30); then sight =
+  GRB.exe+214F3B0(item) (= GRB.exe+2569F20([[item+0xD8]], 4) -> GRB.exe+214F2C0) -> SetSight. Dispatched by the event
+  bus GRB.exe+1A00F30 (listeners per event id: {fn at +0x20}). Other SetSight caller GRB.exe+36523C0.
+  game.cpp logs the state object (vtable, 8 slot states, 0x200-byte dump) on gun change and on each sight flip.
+- Reticle capture 11:32: 0 new HUD textures -- the game's ADS (where its reticle shows) is blocked in first person; the
+  capture also needs 600 frames learnt while not aiming now.
+- **Attachment slots (user, 2026-12-13): 0 barrel, 1 magazine, 2 muzzle, 3 rail, 4 scope, 5 stock, 6 trigger,
+  7 underbarrel** (the state object [[item+0xD8]], vtable GRB.exe+4877FD0: +0x88 + 4 * slot = the attachment's MODE --
+  live: "0 0 0 0 0 0 1 0" at sight 2, "0 0 0 0 1 0 1 0" at sight 1: the magnifier = scope mode 0 / 1, trigger 1 = fire
+  mode?; +0x140 + 8 * slot = one object per slot, 0x240 apart). The sight in use = from the scope slot's mode.
+  Crash 12:02 (menu, swapping optics; crash log empty): overlapping reticle holder searches shared static buffers ->
+  per-search buffers, one search at a time; screen-sized / render-target textures no longer captured.
+  - User: the magnifier's alternate (zoomed) mode changes the HUD reticle -> the reticle follows the scope slot's mode.
+    Reticle capture also runs 0.4 s after each sight flip while aiming (up to 8): the texture new then = that mode's
+    reticle. game::GameSight() exposes g_gameSight.
+- **12:33 run:** reticle capture's one genuinely new texture = **bpvr_hud_tex_11, 1024x1024 BC7** (the rest the same small
+  set as before; the after-flip captures found nothing new -> likely a reticle SHEET, the mode picking the region).
+  Holders: tex_11 in one place with no class header within 0x400 (a plain table); the small HUD images in texture
+  wrappers vtable GRB.exe+45CF518 (+0x18 texture, +0x20 view). Scope slot object (vtable GRB.exe+48A3988): +0x08..+0x20
+  game-data pointers (0x7FF4... region: the scope attachment's descriptors), then 7 x 0x40 entries {ptr or sentinel
+  GRB.exe+5968418, value, name hash (F9442AF3, 997D5652, ECAEE0FB, 9FEEF82B, 8D47F04F, 55CC3A0F, 63662BC6)}. Next build
+  dumps those descriptors and 0x40 bytes around class-less holders.
+- OPTIC ALTERNATE now from the scope slot's MODE ([[item+0xD8]]+0x98; 0 = base, else alternate; user: drop the manual
+  choice); g_gameSight (+0x9C) kept for the reticle capture's flip trigger.
+- Reticle: user -- none of the captured HUD textures is the reticle (tex_8 / tex_9 = ADS HUD items). It may be a vector
+  shape (Phoenix UI triangles, no texture) or drawn into another target. hudeye RETICLE FRAMES: full draw dumps
+  (bpvr_hud_draws.txt) 1.2 s into a held LT and 1.5 s after release (2 pairs a session) -> diff for the ADS-only draws.
+- (User: trace from ADS instead.) Game ADS adds one Phoenix UI movie (12:02:28 "83 UI handles (was 82)", entry #55 live
+  at once = the scope / reticle overlay). weaponwatch: on each LT press, the UI manager [GRB.exe+5A52388] (handles +0x5C,
+  u16 count +0x66) is write-guarded 2 s -> the code that adds the movie + its stack (ADS -> HUD -> movie open, which
+  must name the movie / reticle).
+  - (User: another HUD element appears with ADS besides the reticle.) The watch now keys hits by writer + call path (first
+    3 game frames on the stack), so two movies added through the same code from different callers both log; at the end
+    of the UI-manager window every movie entry added (vs the list at arm) is logged: entry / player / core vtables, rect,
+    and its strings (FindUiStrings) -- to tell the reticle's movie from the other one.
+- **Reticle frames 13:09 (aiming vs not):** LT adds NO UI movie (81 throughout) -- the ADS HUD (ammo + load bar,
+  quick item, d-pad attachment options muzzle / fire mode / optic / underbarrel, the reticle) is an existing movie. The
+  final image (UI target fmt 24) gets 60 draws aiming vs 38: the extra ones are generic UI quads (ps ...9F84B8, 6
+  indices; t3 = a 256x256 mask on all) with t0 = 1024x1024 BC7, **512x512 BC7 (never captured: past the 12 limit)**,
+  256x256, 64x64, 64x44, 32x32, 32x64, 16x16, 4x4, text (4096 atlas), plus a full-screen composite (ps ...476AB8) of last
+  frame's 3840x4320 RGBA8 layer. User: tex_11 (1024x1024) isn't the reticle -> the 512x512 is the candidate. Capture
+  limit raised to 32.
+- User: none of the post-13:00 captures (incl. the 512x512) is the reticle. RETICLE HUNT (hudeye reticlehunt,
+  settings::kReticleHunt "Reticle hunt (hold LT, grip off hand)"): UI-target draw signatures (kind, count, start, ps, t0)
+  learnt while not aiming; while LT is held the new ones are collected 1 s, listed, then hidden one at a time for 2 s in a
+  loop; an off-hand grip press logs the one hidden then ("MARKED #n") and saves its textures (glasshunt CaptureFound).
+  If nothing hides the reticle, it isn't drawn into the final image's UI layer (3D on the lens? -> the glass hunt).
+- **RETICLE FOUND (reticle hunt 13:41):** the reticle disappeared with draw #0 = the aiming-only full-screen Draw(6)
+  into the final image (UI target) that composites a 3840x4320 RGBA8 LAYER (t0). Read back: the reticle (circle, four
+  ticks, dotted drop line; orange, R up to 129 / G 54, alpha 0) centred at ~(1920, 2160) of the eye. No draw writes that
+  layer in the aiming frames recorded -> it's rendered at ADS start / mode change and reused. hudeye reticlelayer: the
+  layer = t0 of the aiming-time Draw(6) into the UI target with a full-size RGBA8 t0; every draw INTO it then logged once
+  per (vs, ps, count, t0) with its textures saved as bpvr_layer_<n>_t<slot>_*.dds.
+- 13:51 run: the layer was found (000001FC319E6E60) but NO draw rendered into it afterwards, through two magnifier flips
+  -> it isn't drawn as a render target. Now also watched: CopyResource / CopySubresourceRegion into it (culltrace
+  NoteLayerCopy, logs the source), a compute pass with it bound as UAV (NoteLayerUavs, logs the compute shader), a draw with
+  it bound as UAV (hudeye RtsUavsDetour), and draws with it as the 2nd render target (Ctx::rtRes1). "reticle layer: written by".
+- 13:58 run: again nothing wrote the layer (no draw, copy, compute UAV). Now: every full-size RGBA8 texture composited
+  while aiming is tracked (up to 4, "reticle layer <n>:" with sample count, bind / misc flags, usage, and whether an RTV of
+  it was ever bound), plus ClearRenderTargetView (vt 50) and ResolveSubresource (vt 57) hooks in culltrace, and
+  UpdateSubresource via suntiles -> culltrace::BeforeUpdate.
+- 14:05 run: the layer (3840x4320 RGBA8, bind 0x28 = RT + SRV, 1 sample) IS a render target -- cleared twice a frame
+  (once per eye) on worker threads. Its draws were missed because hudeye::OnSetTargets (plain OMSetRenderTargets) only
+  tracks binds while the HUD shift / dump is on, and Classify's RTV cache can go stale. Fix: binds tracked while a layer is
+  known, Ctx::rtLayer checked on each bound view's own resource. Composite issued from GRB.exe+2B4EB9 <- 710642 <- 6DE965
+  <- 646426 <- 70FAE7 <- 260374 <- 26DA8D <- 2716BB <- 26D98C <- 7DBF7 <- 775F6 <- 42DD334.
+- 14:13 run: even with binds tracked on the view itself, no Draw / DrawIndexed / instanced draw into the layer, though it
+  is cleared twice a frame -> it must be filled by INDIRECT draws (DrawIndexedInstancedIndirect / DrawInstancedIndirect,
+  the GPU-driven mesh path) -- i.e. the reticle is likely a 3D mesh rendered into its own layer. OnDraw added to both
+  indirect detours ('X' / 'Y', the args offset in place of the count). The "UpdateSubresource" hits were a freed layer's
+  address reused by a buffer: IsReticleLayer now requires a Texture2D.
+- **14:19 run: the reticle's draw found** -- a DrawIndexedInstancedIndirect (args offset 0) into the layer, vs
+  ...47F8 / ps ...60F8, viewport 0,0 3840x4320 (one eye), right after the layer's clear. Tracked slots gave only t6 = 64x64
+  BGRA blue noise and t7 = 4x4 (engine globals) -> the material's textures are above slot 7. Stack: GRB.exe+765FC4 <-
+  6B2598 <- 6D0D20 <- 6CD1B7 <- 6D2C64 <- 6D2DFE <- 6CF671 <- 6B5A32 <- 6B5EA8 <- 6463A9 (the composite: 646426 -- the
+  same pass function at GRB.exe+646xxx renders the layer and composites it) <- 70FAE7 <- 260374 ... The reticle = a mesh
+  (GPU-driven path). OnDraw now reads all 32 PS + 16 VS slots from the context (PSGetShaderResources) and logs one line per
+  distinct draw + texture set, saving each texture (bpvr_layer_<n>_t<slot>_*.dds).
+- 14:24 run, all slots: the reticle draw's textures are t6 blue noise 64x64, t7/t12/t26 4x4, t8 3840x4320 R32_FLOAT
+  (a depth copy), t13 8x8, t17 1x1 R16_FLOAT, t19 + vs t1/t7/t8/t9 buffers (GPU-driven vertex / instance data).
+  NO reticle texture: the reticle's shape is its MESH (geometry, emissive), and a magnifier flip didn't change the texture
+  set. Options: one-time capture of the finished layer per optic + mode (crop, saved with the profile + its angular size
+  from the game's ADS vfov), or force the game's reticle pass (the pass function around GRB.exe+646300) outside ADS and
+  sample the live layer.
+- The reticle pass = FUN GRB.exe+646160 (callers: GRB.exe+6F5F40 + 3 data refs). It runs when any of 7 render lists on
+  [[param_2+0xB58]+0x41E8] is non-empty (counts at +0x5220, +0x5170, +0x50C0, +0x55E8, +0x5A60, +0x59B0, +0x5538), renders
+  bucket 8 (only if one of the first three is non-empty) then bucket 4 via GRB.exe+6B5A80 (the reticle's indirect draw is
+  in bucket 4, return GRB.exe+6463A9), then composites (GRB.exe+6B9E400 call -> 646426). So the reticle is a MESH queued
+  into a special render bucket, not a texture the pass picks; the asset comes with the optic's own mesh / material.
+  (2026-12-13) OnDraw now reads all 128 PS slots + the PS constant buffers.
+- **14:35 run: THE RETICLE TEXTURES** -- the reticle draw's t32 = 128x128 B8G8R8A8_UNORM_SRGB (f91), user-confirmed:
+  layer_0 = base mode (circle, ticks, centre dot, glow), layer_1 = the magnifier mode (circle, ticks, 4 drop dots). Colour
+  on black, alpha 255 everywhere -> drawn ADDITIVE. The draw also binds b3 (64 bytes, material params?) and many engine
+  slots (t64.. t99: lighting / atmosphere). The reticle is a quad mesh in render bucket 4 of the pass GRB.exe+646160,
+  sampling its material's t32.
+- RETICLE LINK (game.cpp ReticleLinkSearch / ReticleLinkFrame): on a new reticle draw, a background BFS (5 hops, 0x400
+  bytes a node, 400k nodes max) from g_linkRoots = gun item, gun entity, attachment state object [gun item+0xD8 handle],
+  scope slot object [state+0x160] for the t32 texture or its SRV; logs "reticle link: FOUND (depth n) root +off -> node
+  (vtable) ..." and keeps the shortest path, re-read every 2 s ("the path now reaches ...") -- with the game's ADS blocked
+  again that shows whether the texture is resident without it.
+- 14:50 run: forward walk (5 hops, ~170k objects, 94 ms) from gun item / entity / attachment states / scope slot: NO path
+  to either reticle texture or its view. Added the BACKWARD search (hudeye ReticleReverse, after the forward walk): memory
+  scan for holders of the texture / view, the object around each (OwnerOf, by vtable), their holders, 4 levels, classes
+  logged per level; a holder the forward walk reached = "JOINED" -> game::ReticleLinkAdopt keeps forward + tail path,
+  re-read every 2 s.
+- 15:05 run: backward from the reticle texture: level 0 holder = a texture wrapper (vtable GRB.exe+45CF518, +0x18
+  texture / +0x20 view, as the HUD images), higher levels lost in class-less objects -- the wrapper is held through HANDLE
+  CELLS ({+0 obj, +0xC flags < 0}, null sentinel GRB.exe+5968418). Reverse search now treats a hit with [at+0xC] < 0 as a
+  handle cell (next target = the cell itself, offset 0), scans with sorted targets (5 levels, 48 targets a level, 2048
+  hits); forward walk now 6 hops / 1.2M nodes. No path in the blocked-ADS phase (nothing kept to re-read).
+- 15:12 run: PATHS FOUND (forward, 6 hops, ~750k objects, ~0.5 s): e.g. gun item +0x378 -> (vt GRB.exe+457FE18) +0x40
+  -> +0x88 -> +0x290 -> +0x268 -> (vt GRB.exe+4BBC750) +0x320 = texture / +0x328 = view; gun entity +0x148 -> +0x348 ->
+  +0x120 -> +0x358 -> (vt GRB.exe+45CF508) +0x40 texture / +0x48 view; backward JOINED at level 1 via (vt GRB.exe+4BA40E0)
+  +0x20. The kept path followed the magnifier flip (reached the sight-1 texture) but broke once ADS ended (nothing /
+  garbage) -> those paths are ADS-time render data. Backward holders include a MESH COMPONENT (GRB.exe+45E2BD0) at levels
+  1-2. Now: roots also = the gun entity's mesh pieces (GunMeshPieces, up to 16), every path kept (32) and re-read every
+  2 s: "reticle link: paths now RR0?.. (n of m reach a reticle; LT held/up, sight)" + each path's offsets once.
+- 15:19 run: with the 16 mesh-piece roots the walk hit its 1.2M cap -> 0 paths; the flip's texture was dropped (search
+  busy 40 s with the backward pass). Now: 3M-node cap (reserved), a texture seen while busy is queued and searched next,
+  backward search only once a session.
+- 15:29 run: 32 paths, ALL reaching a reticle texture from 15:29:13 to the log's end (15:30:13) through LT releases and a
+  magnifier flip -- unchanged, so likely resident outside the game's ADS. Shortest family: gun item +0xB8 +0x300 +0x80
+  +0xD8 +{0x188, 0x198, 0x1A0, 0x238, 0x260, 0x290} (5 hops); also gun item +0xB8 +0x300 +0x80 +0xD0 +0x90 +..., +0xD8
+  +0x68 +..., +0xD8 +0x150 +...; mesh piece 0 +0x40 +0x388 +0x90 +0x228 +{0x348..}. NOTE: there is no "No game ADS
+  animation" setting (I misnamed it); only "Cancel ADS camera" exists, so no earlier phase truly blocked the game's ADS.
+  Now each status line ends "[game ADS on/off]" (hudeye GameReticleDrawn: a layer composited in the last 0.4 s) and is
+  logged when either changes.
+- 15:35 run: with "Cancel ADS camera" ON the game drew NO reticle layer at all (no composite 15:35:13-15:36:30) -> the
+  reticle draw needs the game's ADS camera. With it off: 18 + 12 paths; many keep reaching a reticle texture with
+  [game ADS off] (LT up) -> the textures STAY RESIDENT outside ADS. But the paths are different in every search / session
+  (6 hops through unrelated objects, several = arrays listing many textures, i.e. caches) -> not a structural chain.
+  Next (proposed): learn the material -> texture layout from the code that binds t32 for the reticle draw (stack
+  GRB.exe+765FC4 <- 6B2598 <- 6D0D20 ...), then follow known fields from the gun's mesh pieces.
+- **MATERIAL BINDING (decompiled 2026-12-13, from the reticle draw's stack):** draw item +0x58 -> +8 = the material
+  instance M; GRB.exe+708410(M, ctx, pass, flags) applies it: GRB.exe+6B7410(B = M + 0x18): B+0x1C != 0 = inline lists
+  (VS textures: count byte B+0x1E, slots B+0x20.., objects B+0x38 + 8i; PS: count B+0x1F, slots B+0x22.., objects
+  B+0x48 + 8i), else GRB.exe+6B6E20: VS table [B+0xD8] (GRB.exe+68B350), PS table T = [B+0xE0] (GRB.exe+68AFE0: entries
+  [T+0x08] + 8i, count u16 T+0x12, entry {u32 slot, +8 texture object}; UAV-ish list [T+0x14] count T+0x1E uses +0x50;
+  handle list [T+0x20] count T+0x2A, entry +8 = handle resolved by GRB.exe+7F690(h + 8)). Texture object +0x48 = the
+  D3D11 shader view. SRV set via GRB.exe+2BAA90(state, stage 0 VS / 1 PS, slot, view). Also GRB.exe+720B40(M, ...) binds
+  engine-global textures by kind (M +0x1A9 list, count u16 +0x1B3).
+- RETICLE MATERIAL (game.cpp MaterialSearch): from the gun entity + its mesh pieces, 4 hops / 600k objects, every node
+  tested as M; one with a PS slot-32 texture (view vtable = hudeye::SrvVtable, learnt from the first PSSetShaderResources)
+  logged with its path and all slots, marked if its slot-32 view is one the game drew. Runs 2 s after a gun item / sight
+  change and every 10 s, no ADS needed.
+- 16:02 run (material search): slot 32 is EVERY material's first slot (16+ gun-part materials, cap hit), none of them a
+  drawn reticle. Three optics' reticle textures seen (sight 1 / 2 on the magnifier scope, then sight 0 on another optic).
+  MaterialSearch now uncapped: counts all slot-32 materials, logs only those whose slot-32 view is a drawn reticle
+  ("DRAWN RETICLE") or reticle-like (square <= 512, B8G8R8A8_UNORM_SRGB), plus a tally of slot-32 texture sizes / formats.
+  (Handle-list textures, T+0x20, not read yet.)
+- **16:33 run: RETICLE MATERIALS FOUND WITHOUT ADS.** Signature: a material whose ONLY pixel texture is slot 32, 128x128
+  B8G8R8A8_UNORM_SRGB (f91) -- 1 such of ~233 slot-32 materials on the gun. Chain (same classes every time, offsets vary
+  = array entries): gun mesh piece (GunMeshPieces) +0x40 / +0x100 -> (vt GRB.exe+45D0540) +0xE0 / +0x30 -> (vt
+  GRB.exe+45CE8C8) +0x108 / +0x188 / +0x388 -> (vt GRB.exe+45EEA88) +0x188 / +0x1D8 / +0x238 -> the material.
+  - Optic A (sight 0): one material on mesh piece 0 (found from 16:33:35, ADS off throughout).
+  - Magnifier scope (sight 2 / 1): TWO materials, one per mode, each on its own mesh piece: piece 1 -> the sight-2 reticle
+    (drawn 16:35:30), piece 0 -> the sight-1 reticle (drawn after the flip, 16:36:23). Both present before either was
+    drawn -> each mode's reticle is a separate mesh piece, resident while the optic is on the gun.
+  Next: a class-restricted walk per mesh piece (only 45D0540 -> 45CE8C8 -> 45EEA88 -> material) as the runtime reader,
+  and the piece <-> mode mapping (piece flags / visibility per sight).
+- (User: the magnifier was the SECOND optic, equipped ~16:35:12, tested with "Cancel ADS camera" off only.)
+- **RETICLE READER (game.cpp ReadReticles / ReticleReaderFrame / ReticleViews):** every 0.5 s on the game thread: each
+  gun mesh piece (GunMeshPieces, up to 32) -> pointers of class GRB.exe+45D0540 -> of class 45CE8C8 -> of class 45EEA88 ->
+  any pointer that reads as a material whose only PS texture is slot 32 in B8G8R8A8(_SRGB). Logged ("reticle reader:
+  sight, scope mode, game ADS -- [piece n mesh id flags (hidden = +0x58 bit 4), view, size]") when the set / flags /
+  sight / scope mode change; ReticleViews() for the optic draw. The walk / material searches are switched off; the
+  drawn reticle's view is still logged once each ("the game drew the reticle view ...").
+- 16:48 run (reader): it found ONE single-slot-32 material (piece 0, view ...3D28, 128x128 f91), never one the game drew
+  (the magnifier's two modes drew views ...8D68 / ...8F28); after the swap to the sight-0 optic it found none. So the
+  class-restricted path misses the real reticles. Now: the reader logs per piece a/b/c/materials/single-slot-32 counts,
+  and the full MaterialSearch runs again 2 s after each gun / sight change (not every 10 s) -- its "DRAWN RETICLE" path
+  vs the reader's counts shows where the restricted walk diverges.
+- 16:57 run (Cancel ADS camera off throughout): the class-restricted reader found 0 (chains differ per session: this time
+  e.g. +0x338 +0x78 (vt 45D2230) +0xB8 and +0x340 (vt 45CE8C8) +0x8 (vt 45EEB68) +0x18 +0x10). The UNRESTRICTED material
+  search (depth 4 from the gun entity + mesh pieces, ~100-150 ms) with the reticle-like test (only PS texture = slot 32,
+  square, B8G8R8A8_UNORM_SRGB) found, BEFORE the game drew them: optic 1's reticle (view ...EB28, drawn 16:58:25) and
+  both magnifier reticles (...4268 = sight 2 / scope mode 0, ...2668 = sight 1 / mode 1). One extra candidate (...B3E8)
+  was present with both optics (not optic-specific). Optic 1 also drew a second view ...2CE8 (16:58:13) not found.
+  16:59:19: 7 new views drawn into the layer at once (something else uses the layer -- menu / map?).
+- **RETICLE READER take 2 (2026-12-13, user: "build the reader and remove the layer logger"):** game.cpp FindReticles
+  (own thread, 1 s after a gun / sight / scope-mode change + every 5 s): gun entity + mesh pieces walked 4 hops, a
+  reticle = material whose only PS texture is slot 32, square 16..512, B8G8R8A8(_SRGB). hudeye RETICLE CHECKSUM: FNV-1a of
+  the top mip via one staging copy at Present, read 2 frames later -> the reticle's identity across sessions. Learning:
+  hudeye's layer draw now only reads PS slot 32 and calls game::ReticleDrawn(view) -> once hashed, (optic key
+  g_opticResId, scope mode != 0) -> hash saved in bpvr_reticles.txt (next to the DLL). CurrentReticleView(): the learnt
+  one for optic + mode, else the only one if exactly one, else 0. Log: "reticle reader: optic .. mode .. -- n reticle(s)
+  on the gun: hashes; using view (learnt / the only one / none)", "LEARNT optic .. mode .. -> reticle ..".
+  Off: the layer logger's texture captures / DDS writes / stacks (the first-draw hitch), reticlecap (LT HUD captures +
+  holder scans), the material diagnostic search and the link walks.
+- 17:13 run (after a restart, no aiming): bpvr_reticles.txt had 4 learnt entries (optic 140A1D1F13B = the magnifier: mode
+  0 -> 7C332967F3C0D0A6, mode 1 -> 2429AD4F9F3D7D75; optic 181B2D0D45E: 0 -> 52E2026AFFBDE7A0, 1 -> 3399074783FF84E2).
+  Magnifier: the reader found 4 reticle-like materials on the gun (7C33, 52E2, 2429, 239F575067105D61) and PICKED THE
+  LEARNT ONE FOR EACH MODE, switching on the flip with no game ADS. Optic 181B: the reader found NO reticle on the gun
+  for 30 s while it was on; its learnt 52E2 then showed up with the magnifier -> suspect mislabel (learning used the
+  optic / mode when the hash came in). Fixed: optic + mode captured at the draw; a drawn view the reader hasn't found
+  triggers MaterialSearch once (logs its material's shape / path).
+- 17:20 relearn (file deleted first) gave the SAME 4 entries -> no mislabel: optic 181B2D0D45E mode 0 = 52E2026AFFBDE7A0,
+  mode 1 = 3399074783FF84E2; magnifier 140A1D1F13B mode 0 = 7C33.., mode 1 = 2429... 17:22 session (restart, no aiming
+  needed): optic 181B mode 0 -> picked 52E2 (learnt) from the gun; mode 1 -> 3399 NOT on the gun (only 52E2 found);
+  magnifier: both modes picked on the flip. 52E2 (181B's mode-0 reticle) is also on the gun with the magnifier fitted.
+  Open: where optic 181B's mode-1 reticle lives (needs its draw with the new missed-reticle search).
+- User: the first optic's d-pad right "just changes to a secondary reticle" (scope mode 1; the game's sight value stays).
+  In mode 1 the reader still found only the mode-0 reticle's material, unchanged -> the secondary reticle is another
+  material. GRB.exe+7F690(x) = *x, so the PS table's handle list = entries [T+0x20] + 8i, count u16 T+0x2A, {u32 slot, +8
+  handle}, texture object = [handle + 8] -- MaterialPsTextures now reads it too (the inline and table lists before).
+- **GAME RETICLE in our optic (2026-12-13):** ScopeStamp reticleView / reticleDeg / reticleGain (game.cpp OpticsFrame:
+  CurrentReticleView() + per-optic "Game reticle size" (deg, full width as seen, 0 = the old dot / crosshair; default 2.5)
+  and "Game reticle brightness", each with an Alternate: copy). scopeview binds the game's view at t1 (SavedPipeline now
+  keeps t1 too); constants 32 floats (Extra.x = gain; Params.z = 1 on, Params.w = half width in uv x =
+  tan(deg / 2) / (tan right - tan left)). shaders/scope_view.hlsl GameReticle(): the texture centred on the zero point,
+  * gain, gamma 1/2.2; holographic = glow over the scene (alpha = brightest channel), magnified = added to the picture
+  (no crosshair). Colour = the texture's own (the game tints it -- orange in the layer; tint not read yet).
+- 17:34 run (game reticle in our optic): the reader's finds FLICKER -- optic 181B: 3 reticles (52E2, 239F, 3399) at
+  17:35:50.075, 1 at 17:35:50.906, 2 at 17:36:01; the magnifier's 7C33 / 2429 never found that session (only 52E2) ->
+  "none" -> the old dot / crosshair. The paths to inactive reticles go through objects that come and go (draw data?).
+  User: magnifier holo mode showed the right reticle briefly then ours (placeholder); magnified mode looked right (likely
+  the game's own reticle inside the copied frame); red dot mode 0 right, mode 1 not.
+  Fix: (1) a per-session cache, hash -> AddRef'd view, filled whenever a reticle is seen; (2) when the learnt reticle
+  for the optic + mode isn't cached, a background scan of process memory for D3D11 shader-view objects (first qword =
+  the SRV vtable), filtered to square <= 512 B8G8R8A8 textures, hashed -- independent of the game's structures.
+- View scan trigger (user: only when a new optic is attached): once when the optic or scope mode changes to one whose
+  learnt reticle isn't cached, plus one retry 5 s later; never periodic; nothing once cached.
+- 17:48 CRASH: the view scan (memory scan for the SRV vtable, then GetResource on each hit under __try) called a method on
+  memory that only looked like a view -> execution jumped into garbage (crash log: three faults in d3d11 from our
+  SafeViewDesc on the scan thread, the last a call to a bad address). __try can't make arbitrary COM calls on unverified
+  memory safe. Scan REMOVED. Instead: while the learnt reticle for the optic + mode isn't cached, the reader's search runs
+  every 1 s for 15 s after the optic / mode changes (its finds flicker; one catch stays cached).
+- (User: works; but the first optic after a level load only gets its reticle once re-equipped.) A new gun entity (level
+  load) schedules one fresh 15 s search burst 20 s later.
+- RETICLE CHOICE (settings kOpticReticle / kOpticAltReticle, "Reticle" / "Alternate: reticle" in the optic profile): 0 =
+  the game's (learnt), 1 = ours (dot / crosshair), 2.. = discovered reticle n. Every hash cached is numbered in discovery
+  order (g_known; learnt ones first, in file order) and saved as "K <hash>" lines in bpvr_reticles.txt; names "Found n:
+  <top 16 bits of the hash> (not loaded)" refreshed every 2 s (game.cpp RefreshReticleNames). A chosen reticle not on hand
+  this session -> ours.
+
+## 2026-12-13 (evening): conversations in third person, seat head, no auto cover, reticle registry, video memory
+- **Log 18:12-19:24 (71 min, ended in a crash 19:24:00 at GRB.exe+1E4420, write to 2, during a cutscene VIDEO inside an NPC
+  conversation; user: Windows reported out of video memory first).** No leak found in the mod's own resources: every
+  texture / buffer it makes is a fixed pool or made once (second view the same object all session; "our copy and views
+  made" once). During the video the 3D scene stopped (TAA 0 runs) while the page-0x17 conversation "stays in stereo".
+  Built: hudeye VideoMemoryFrame -- "video memory: N MB in use of a M MB budget (..%), shared .., +d since the first
+  reading, peak" every 10 s, at once past 90 % or on a 500 MB jump (IDXGIAdapter3::QueryVideoMemoryInfo).
+- **CONVERSATIONS IN THIRD PERSON** (settings::kConversationThirdPerson, Technical > Game effects, on; user: "enable third
+  person for those conversations ... and allow the camera director to do its thing"): stereo.cpp puts view profile 0 in
+  force while menu page 0x17 is up and gives the user's back 0.5 s after it closes -- settings::SetTemporaryViewProfile
+  (the values captured / applied as on a dashboard switch; Save writes the USER's profile as ViewProfile meanwhile; a
+  profile picked by hand ends it). In third person FirstPersonFeatures() is false, so the dialogue camera job, the depth
+  range blur and the backdrop all run as the game means them.
+- **SEAT HEAD** (First Person Head Bone; user: driving with the hand-off at "Below the shoulders" / "Nothing" "was
+  allowing head animation through" -- HbAdjustAnimation returns in vehicles and the view rode the animated head). In a
+  seat with BodyHandoffLevel() < 2: HeadBoneIk's base head rotation = the animated ROOT * the reference pose's head
+  relative to the root (SeatHeadRotation: [owner+0x1F0] walked with the root at identity, once per skeleton) -- for the
+  published view base and the head bone alike; base kind 2 (0 animated head, 1 on foot decoupled) published with
+  HeadBoneAnimRotation, and stereo.cpp retakes K from the LAST view frame when the kind changes (boarding -> seated: no
+  jump). The Head bone's model position is low-passed in the character's frame (SeatHeadSmooth, settings::
+  kSeatHeadSmoothSeconds 0.5, Weapons > Hand-off "Seat: head position smoothing"; a jump over 0.5 m starts again).
+- **NO AUTO COVER** (settings::kNoAutoCover, Weapons > Aiming, on, first person; game.cpp coverblock). The cover state
+  class: vtable **GRB.exe+4A1FAE0**, 14 slots, 0x70 bytes, ctor GRB.exe+34798E0 from the factory GRB.exe+3558AB0 (called
+  by the controller's state builder GRB.exe+3586BE0); +8 = the controller (IsA 0xB8682FDB), +0x18 = handle to the cover
+  settings ([GRB.exe+5B665A0]+0x168), +0x20 children, +0x64 a timer, +0x68 / +0x69 / +0x6A flags. Slots: 0 dtor, 1
+  GRB.exe+34B86C0 enter (ctx+0x22B = 1, children entered), 2 GRB.exe+34CEAC0 update, 3 GRB.exe+34BAED0 exit, 4
+  GRB.exe+34C86B0, **5 GRB.exe+34905A0 the ENTRY TEST** (ctx+0x68 = 0, then GRB.exe+3488270(state, 1) == 0), 6
+  GRB.exe+34919B0, 9 GRB.exe+34C46C0 (sends event 0x126), 10 GRB.exe+34C2010 init (builds the children), 12
+  GRB.exe+34C8090 shutdown (event 0xFB). ctx = [controller+0x90]: +0x20.. the cover found (valid byte +0x68, ids +0xC8 /
+  +0xCC / +0xCE), +0x148, +0x22A / +0x22B. GRB.exe+3488270(state, entering): the cover check -- GRB.exe+3489BA0 (detect:
+  GRB.exe+34D4020 finds it, GRB.exe+35822E0 tests, GRB.exe+356E1C0 / +3586440 store it in ctx+0x20) -> 0 valid, 1 none,
+  2, 3 (GRB.exe+34E1840 false), 4 no request. GRB.exe+34B06B0(state) = leave cover (ctx+0x68 = 0, +0x148 = 0).
+  GRB.exe+20F7350(machine [controller+0x38], event id, args) = send an event to the state machine (825 callers).
+  The block: the player's own state object (found by a pointer walk from the controller of SideFlagFrame, on a thread: 3
+  hops, lists read whole; +8 must be that controller) gets a copy of the vtable whose slot 5 clears ctx+0x68 and answers
+  false -- the detection never runs. Log: "no auto cover: the cover state of controller .. found", "installed",
+  "N entry tests refused". UNTESTED live (slot 5 as the entry test is from the decompile).
+- **RETICLE REGISTRY** (user: the reticle finder "seemed to be pretty brittle"; log: the magnifier's reticles never found
+  in the 18:12 session, optic 181B's second one late). nvg.cpp WatchDevice hooks ID3D11Device::CreateShaderResourceView
+  (vtable slot 7); game.cpp ReticleViewCreated holds (AddRef) each view of a 2D, square 32..512, B8G8R8A8, single-sample,
+  non-RT / non-dynamic texture (64 MB / 2048 views at most); ReticleCreatedFrame (every Present) hashes it 0.7 s later
+  (all-zero = not filled: again, up to 6 times) and keeps it in the reticle cache when the hash is a known one
+  (g_wanted = g_known, bpvr_reticles.txt), else releases it. hudeye reticlehash: 8 copies in flight, Forget(view), an
+  unreadable / empty texture answers 1. Also: only reticle-shaped views are ever held or learnt (CacheHold, ReticleDrawn);
+  the layer slots expire 3 s after their last composite and the stalest is replaced (they filled up with freed layers);
+  learning happens where the hash arrives (LearnDrawn from CacheFile). The gun walk (FindReticles) stays for optics not
+  learnt yet ("the only one").
+
+## 2026-12-13 (night): thermal looks, Third Person remade, setting moves, diagnostics cleanup, pouch snap
+
+All built and deployed 21:48, UNTESTED live.
+
+- **THERMAL PIPELINE (offline, analysis\shaders: all 1023 engine pixel shaders disassembled).** `cb_g_Frame` = cb1:
+  `m_NightVision` offset 1316, `m_ThermalVision` 1320 (cb1[82].z), `m_WhiteHotThermal` 1476 (cb1[92].y). 91 engine
+  shaders (every Deferred* lighting pass, DeferredDecal*, SunSkyModel*) branch on cb1[82].z: heat =
+  sat(albedo.r * sat(depth * 5000)) + emissive luminance * 10000 (+ a bright-light term). So **heat is the G-buffer's
+  albedo red**, written by the MATERIAL shaders (not in the engine container); `HDRLighting_THERMAL_ps` only passes it
+  on. The palette pass = `DepthRangeBlur_ThermalVertical_{7x7,11x11}{,_Ansel}{,_HDR}_ps` (8 variants): `if_nz cb1[92].y`
+  -> grey (z = 0.5 + 0.75 * min(1, 2 * sat(heat - 0.3)); rgb = luma * z, or 1 - luma * z when cb5[2].y != 0), else the
+  LUT palette (t2 t_g_ThermalLUT). The game has white hot / black hot built in; nothing found that sets the flag (the
+  static hunt for the CPU fill of m_WhiteHotThermal was a false lead).
+- **THERMAL MODES** (nvg.cpp; settings::kThermalMode, "Thermal look", Technical > Night vision: Game's palette / White
+  hot / Black hot). The 8 palette shaders are fingerprinted from the container file (kThermalVNames); when the game makes
+  one, two patched copies are made (NoteThermalV / PatchThermalV): `if_nz` 0x0404001F -> `if_z` 0x0400001F (the grey
+  branch always); for black hot the `ne r1.w, 0, cb5[2].y` operand retargeted to cb1[92] and the opcode to `eq`
+  (0x0B000039 -> 0x0B000018). DXBC checksum = the modified MD5 over the bytes from offset 20, rewritten at +4
+  (DxbcChecksum; our value is checked against the game's own first). hudeye PsDetour binds the copy in place of the
+  game's shader (nvg::ThermalModeShader). Real thermal only (the faked lens-only thermal keeps its palette). Log:
+  "thermal modes: N of 8 thermal pass shader fingerprints read", "... made ... 2 of 2 copies made", "... bound -> its
+  white hot copy". Patch validated offline on the 7x7 variant; the 8 share the two patched instructions.
+- **THERMAL SHADERS collector** (nvg.cpp SaveThermalShader; settings::kSaveThermalShaders, "Save thermal shaders",
+  Technical > Diagnostics, on). Toward no glow on the player's own body: every pixel shader the game makes whose
+  bytecode reads cb1[82].z is saved once to `<game folder>\bpvr_thermal\<size>_<checksum>.dxbc` (600 at most) -- to
+  find, offline, what the material shaders write into albedo red in thermal (a per-object heat constant / texture).
+- **THIRD PERSON, REMADE** (user: "basing it off our newest first person, with everything 100 percent game animation
+  except the head and neck ... restore reticle aim and use head look to aim(inputs still allowed)").
+  - Masks (settings.h): ArmIkOn / WeaponToControllerOn / AimFromGunOn / AdsFromAlignmentOn / ShooterStanceOn = setting
+    && FirstPersonFeatures(); ThirdPersonHeadOn = kThirdPersonMode && kTpHeadLook. So in Third Person: the game's own
+    aim (its ADS, reticle, shots through the camera), no arm IK, no weapon on the controller, no optic picture, no
+    shooter stance; "Cancel ADS camera" stays the user's setting.
+  - game.cpp ApplyPoseEdits returns early in Third Person; at the last edit point it runs ThirdPersonHead only: the
+    chest's facing from the pose (reference pose walked from an identity root, TpRefFromRoot), the view
+    (g_headTarget) relative to it clamped to kTpHeadYawDeg 80 / kTpHeadPitchDeg 50 / roll 30, eased (kTpHeadSeconds
+    0.12); the head's whole turn D^w split neck (kTpNeckShare 0.35) / head, written to the local pose [owner+0x1F8]
+    and, for the neck's subtree, to the model-space pose [owner+0x200]. Weight 0: no fresh view, body handed to the
+    game (hand-off level 2), a special move, not upright, a conversation (settings::gTemporaryProfile), the view more
+    than 60 deg past the yaw limit ("looking behind"). Log every 3 s: "third person head: ...".
+  - stereo.cpp CAMERA STEER is always on in Third Person (not in a conversation): the game camera, and with it the
+    reticle, follows the headset; the turn stick still turns the view.
+  - Rows: group "Third person" (centre column, profile 0 only): Head and neck follow the headset, yaw / pitch limits,
+    neck share, smoothing. Hidden in profile 0: Skeleton, Preserve Animation For:, Head look, Body, Arm IK, Hands,
+    First person.
+- **SETTING MOVES.** settings.cpp GlobalBodyRow = groups "Hand-off to the game" and "First person": shown in the centre
+  column but ONE value for every profile (plain ini keys, not P<n>.). Hand-off rows (seated, boarding, seat head
+  smoothing, boarding seconds) + "No auto cover" (group "First person", hidden in Third Person) moved there from the
+  Weapons column.
+- **CHEST TARGET, LOW HANDS** (game.cpp HandsCenterYaw; user: "as the hands get lower the more the center point moves up
+  and outward"): the push for low hands now goes along the controllers' own forward plus up, weighted by how far they
+  point down.
+- **POUCH SNAP** (user: "magazines from the ammo pouch need to snap to the hand"). New key `PouchSnap` (Choice: At the
+  hold / At the grip's height / Off (as grabbed)), default at the hold; the old `PouchGrab` (0 = as grabbed, the user's
+  value) is gone. The snap now also runs when the new magazine shown is a dropped-magazine entity (was gunHook only).
+- **DIAGNOSTICS REMOVED** (user: "remove any diagnostic tools we don't need, such as the glass search"): glass hunt (+ its
+  found-draw texture capture), heat hunt + heat test, NVG draw finder, indirect args buffer log, NVG piece hide,
+  shoulder side watch toggle (the block keeps its guard), reticle hunt, reticle capture, reticle link (forward +
+  backward pointer walks), reticle material search, the class-restricted reticle reader, the reticle layer write log
+  (its ClearRenderTargetView / ResolveSubresource hooks are gone). hudeye.cpp 2720 -> ~1440 lines, game.cpp -860.
+  KEPT: the culling trace ("Trace the culling inputs", now under Diagnostics -- it shares its hooks with the lens cut and
+  is the tool for the parked goggle-ID refactor), NVG part learning (now under Night vision), Trace a button, Watch
+  weapon selection writes, Record animation inputs, UI list / UI players, mesh / bone lists, skeleton viewer.
+
+## Cutscenes: the cinematic manager (2026-12-14, static trace; not yet confirmed live)
+
+- User: the first cutscene of a new game came out turned 180 deg (the first-person view stayed on: Head bone + our own turn),
+  and a second, 3D one showed the conversation's blurred backdrop. "the cinematic manager needs to have authoritative
+  positioning on ... camera transform specifically", "to include rotation".
+- Strings: "UpdateCinematicManager" (`7ff61bba1890`), "Ai::UpdateCinematicManager", "AfterPhysicsUpdateCinematicManager",
+  "CinematicScene", "HandleCinematic", "FTUECinematic", "UI Cinematic Overlay Display", "CinematicId".
+- Job setup `GRB.exe+13F0C00` (the one that also registers "Ai::UpdateDialogueCamera") registers "UpdateCinematicManager":
+  function `GRB.exe+13857C0`, object = the **cinematic manager singleton `[GRB.exe+5A67F38]`** (made by `GRB.exe+136AD00`,
+  0xBD0 bytes; 30 references).
+- Manager: `+0x10` array of cinematic objects, `+0x1A` (u16) count -- every REGISTERED cinematic (`GRB.exe+1379A10`, from a
+  cinematic's init `GRB.exe+136AD20`); **`+0x5C` (int) = cinematics RUNNING**: `GRB.exe+136E640` (a cinematic state's enter
+  handler, vtable slot +0x38 of the table at `7ff61bb92d60`) adds one, writes the frame index to `+0x60`, sets the camera
+  manager's `[GRB.exe+5A65B68]+0x60 = 5`, saves time values on `[GRB.exe+5A67F60]` and raises event 0x14;
+  `GRB.exe+1370860` takes one off. `GRB.exe+12D9590` tests `0 < [mgr+0x5C]`. The update calls `GRB.exe+13855C0` each frame
+  while `+0x5C != 0` (it sets the camera manager's `+0x60 = 4`).
+- Per cinematic: `+0x26C` state, `+0x204` flags, `+0x2B0` time, `+0x3B5` stop requested, `+0x3D8` pending.
+- `GRB.exe+136D130(mgr)` (8 callers) is NOT "playing": true when `mgr+0x60` == this frame's index (clock
+  `[[GRB.exe+5A6B808]+0x98]+0xF38`, index +0x2C), or byte `[[GRB.exe+5A68000]+0x28]`, or the weak handle at
+  `GRB.exe+5A65F40` -- a camera cut this frame.
+- **Live evidence (log 2026-12-14 09:21-09:25, new character):** the Steam Input action set was 10 from the first cutscene's
+  start (09:21:38) until controls came back (09:25:49, set 1 OnFoot); the back menu did not switch to 10. The camera
+  manager's mode `+0x5C` stayed 3 (our gate) throughout. Menu page 0x11 (first-time tutorial) sat between the two cutscenes.
+- **Mod (game.cpp `cutscene`, `CutsceneUpdate` / `CutsceneOn`):** a cutscene = set 10 held 0.25 s, or `+0x5C > 0` while the
+  player has no control set (1..9); only with the player camera (the start menu holds set 10 too); off 0.3 s after both
+  stop. "cutscene watch" logs every change of: running count, registered count, action set, camera manager mode pair, the
+  cut byte, `[GRB.exe+5B5F5F0]+0x36A`. **Next log decides whether `+0x5C` alone is right** (does it rise for both
+  cutscenes; does it ever rise while the player has control).
+- **Scene view (stereo.cpp `UpdateEyesLocked`, settings `kCutsceneView` 0 off / 1 stereo with the game's camera / 2 flat
+  screen, `kSceneHeadLook`):** mode 1 puts the Third Person profile in force (as conversations do) and replaces the view
+  built from the camera's YAW with the camera's whole basis (`FromBasis(right, forward, up)`) at the camera's position;
+  the headset's rotation / movement since the scene began go on top in the camera's frame when `kSceneHeadLook`.
+  Camera steering and the third-person head follow are off (`settings::gSceneView`). The frustum is still the headset's:
+  a shot's own FOV (long lens) is not reproduced.
+- **Backdrop in cutscenes (hudeye.cpp):** no baseline learning while a cutscene is on (the 09:23 cutscene's backdrop pass
+  had been learnt as normal). The backdrop is now also known by shader id (nvg.cpp `ShaderId` = bytes 4..11 of the DXBC
+  checksum, kept per pixel shader at creation): learnt in any conversation (page 0x17) once the baseline has 600 frames of
+  gameplay, saved in `bpvr_backdrop.txt`; in a cutscene only a known id is skipped (other new passes are logged --
+  fades etc. stay). The depth range blur setting counts in cutscenes whatever the profile. In that log none of the 14
+  depth range blur shaders ever drew, so the cutscene's blur was not that effect.
+
+## Mesh pieces on other characters (2026-12-14)
+
+- User: on two new characters the legs were hidden "and were a different mesh setting than what my main character is".
+  Log 09:21:37: 12 of 21 pieces had ids not in the table (`kMeshSlotIds`, the main character's 24) and took a slot by
+  their POSITION among the components; position 2 (default hidden, "Head") was another piece there.
+- Ids don't generalise: a face preset's pieces share an id range (main `186A341xxxx`, new `18C6940xxxx`), clothes are other
+  ids again; base-body pieces are shared (eyes `165C84C88F5`, mouth `165C84C8910`, arms `165C84ED8A6`, hands `131AC088EB8`).
+- The resource record at `comp+0x38` is `{object, ?, int valid (negative), id}`; a sibling class (vtable near
+  `7ff61bda8188`, name function `GRB.exe+2B416B0`) calls the object a **VisualBodyPart** ("VisualBodyPart (%s)"; the name
+  getter `GRB.exe+276490` is stubbed to "UNKNOWN" in this build, so no names). Category strings "GLOVES / HEADWEARS /
+  SHOES / PANTS / VESTS" belong to the photobooth (`GRB.exe+4FA2A0`), not followed.
+- The game's own ADS changes nothing useful on the pieces (bpvr_meshes_ads.txt).
+- **Mod (game.cpp `piecebones`, EXPERIMENTAL):** the position fallback is gone. A piece with an unlisted id is searched
+  once for a table of the skeleton's bone hashes (record objects, mesh, node, two steps deep, never into the entity);
+  the body parts of those bones give a group -> the toggle named for what it covers (head -> slot 2, torso -> 14,
+  arms -> 15, legs -> 19); mixed / not found = never hidden. Logged as "mesh bones: piece id ... -> ..." with every table.
+  **Whether bone hashes sit in those objects is not known** -- if the log says "not found" for all, the next step is the
+  VisualBodyPart object's layout (a type / slot field).
+
+### 2026-12-14 (afternoon): cutscene detection, piece bone lists, head-bone camera steer, seat forward, grip lag
+- **Input action set 10 = the UI's set**, not a cutscene flag: the back menu (menu page 0xF) and conversations (page 0x17)
+  hold it too, and it lingers ~1.3 s after a conversation closes. A cutscene = set 10 with menu page 0 for 250 ms and no
+  conversation page in the last 2 s. The cinematic manager read (`[GRB.exe+5A67F38]`) gave "0 of 0 registered" the whole
+  session (wrong or null singleton): not used for detection.
+- **A mesh piece's own bone list:** piece id = `[[comp+0x38]+0x10]` (record 0's id) -> record 0's object
+  `obj = [[comp+0x38]+0x00]` is the piece itself; `[obj+0x38]` -> the bones it is skinned to, 8 bytes per entry, bone hash
+  first (one face-preset piece showed 4-byte spacing). Records 1..3 point to OTHER pieces' objects (links). The list's count
+  field is not known (read until 3 hashes in a row aren't skeleton bones). Groups: head >= 85% of body bones, legs >= 70%,
+  arms >= 90%, torso+arms with head < half = upper garment (Shirt); else "Other pieces" (slot 24).
+- **Head bone camera steer:** with the body decoupled (on foot), the camera target is now W + the headset's look
+  (yaw and pitch), not the chest yaw; markers are drawn for the game camera and showed head-locked otherwise. In a seat
+  (body = view source) the target stays our turn W. "game camera check" logs the final view's angle from the camera too.
+- **Seat forward:** the view's neutral in a seat (base kind 2) = conj(seat base) * (root as animated * Rz(-kRootBaseFacing))
+  in world (frameRot), blended in over 0.6 s; it used to keep the boarding animation's head yaw of the switch frame.
+- **Grip lag:** IkFrame (grips, slots, two-hand grip, magazine) ran before RebaseHandTargets, on hands = render-thread world
+  positions - this read's player: they lagged by the distance moved (hand rebase log: 15-30 cm while running). Now IkFrame
+  builds them from the last rebase's head (character frame, `g_rebaseHeadModel`) + `g_handRel`; HandsCenterYaw too.
+- **Head bone IK reach** published (`HeadBoneIkReach`): spine lean reach beyond the animated offset + hip shift; Body Follows in
+  the head bone view walks (left stick, game camera frame) once the headset pivot is past min(lean bound, 90% reach).
+
+### 2026-12-14: AER choppiness (log 10:53:44-10:55:34)
+- AER ran 50-62 fps = 25-31 new eye pairs a second; the compositor loop (our worker's WaitGetPoses) held a clean 90 Hz,
+  so SteamVR's own timing looked fine (2-3 ms: it only sees our resubmits). Each pair stayed up 3-4 headset frames.
+- Two-view just before: 30-34 fps, and the compositor loop dropped to 60-66 Hz (missed vsyncs).
+- Against the AER snapshots (best-visuals 2026-11-26: AER reached 80-90 fps uncapped; v0.85: render scale 1.65):
+  render scale 2.0 now, LevelOfDetail 2 -> 4, GrassQuality 2 -> 3 (AO, fog, long-range shadows are cheaper now). VRAM
+  38-57% of 23 GB: no paging.
+- FRAME TIMING probe (perf.h, "Log frame timing", Diagnostics): every 5 s the frame interval spread, the real Present's
+  blocking time, the mod's own ms per frame (present-side, views, pose read + IK, pose edits) and how many headset frames
+  each new image stayed up (1/2/3/4/5+).
+- **Cause found (user: normal stereo "feels dramatically better"):** the AER pair hold (stereo.cpp, the right eye reuses
+  the left eye's view rotation; Steam Link applies eye 0's pose to both) ran BEFORE the First Person Head Bone block,
+  which then rebuilt the rotation from the current headset. So in that profile (default since alpha 3) the right eye was
+  drawn with a headset rotation one game frame newer than its submitted pose: every head turn put the eyes out of step.
+  Fixed: the Head Bone block holds its own rotation per pair (left eye's whole view rotation reused by the right eye).
+
+### 2026-12-14: cutscenes are probably Theater scenes, not the cinematic manager (static trace)
+- Log 10:23:21: the opening cutscene was caught by the input set alone; `[GRB.exe+5A67F38]` (cinematic manager) said
+  "0 of 0 registered" throughout, and the camera manager's cinematic override flag stayed 0.
+- The same job setup (`GRB.exe+13F0C00`) registers **"UpdateTheater"**: function `GRB.exe+13A7B30` on
+  `[GRB.exe+5A67FF8]`. It clears the cut byte `[[GRB.exe+5A68000]+0x28]`, calls `GRB.exe+D568E0(frame value)` and
+  `GRB.exe+13A7B80([GRB.exe+5A68010])`.
+- `GRB.exe+D568E0` (under the lock `GRB.exe+5A59140`): while byte `[GRB.exe+5A59138]` and `[GRB.exe+5A59130]` are set,
+  `GRB.exe+D76CB0([GRB.exe+5A59170], dt)` = the Theater engine update: unless engine `+0x30`, walks its player list
+  (`+0x20` pointer, `+0x28` u64: count = low 28 bits, bit 60 without bit 59 = pointer relative to `+0x20`) and updates
+  each player with byte `+0xA1` set through `GRB.exe+D77410`.
+- Player (`GRB.exe+D77410`): `+0x70` int, 1 = playing (time `+0x80` ticks advances by dt x speed
+  `[[player+0x28]+0xE0]+0x278`, fraction kept in `+0x88`), else evaluated at `+0x78`; `+0x28` = its scene.
+- Mod: `cutscene::ReadTheater`; a playing player counts as a cutscene only with no gameplay control (input set not
+  1..9) and no menu page ("by the theater" in the log). "cutscene watch" logs the player / scene on every change,
+  "theater:" every 10 s (players, playing, time moved). Not yet seen live.
+
+### 2026-12-14 (afternoon 2): spikes, steering, cutscene head, AER HUD size, attachments
+- **Spikes (log 12:38-12:53):** "frame timing" put single 0.6-0.9 s frames inside the mod's present-side work
+  (12:46:16, 12:49:02, 12:49:27 = an AER switch) and one 0.9 s frame outside it (12:49:07). At 12:46:07 video memory was
+  19.6 of a 19.96 GB budget (Windows had lowered it from 23.4 GB), during the opening cutscene's camera cut 48 m away.
+  "Wait for GPU readbacks" waited 32-40 s of every minute in normal stereo from 12:46 (5000-5900 real waits a minute):
+  now AER only, and each read waits at most `kReadbackWaitMaxMs` (3 ms) by spinning on DO_NOT_WAIT.
+- `bpvr_hud_draws.txt` had grown to 506 MB (appended every session): now rewritten at each session's first dump.
+- **World markers stuck after the cutscene:** 12:48:29-12:49:00 the game turned its own camera a full circle while the
+  player stood; one wrong-way window flipped the steering, the flip-back held steering 15 s, twice. Now: 4 s of no
+  live checks after steering resumes; on foot a flip needs 3 wrong-way windows in a row and the momentum hold is 3 s.
+- **Cutscene head view 90 deg left:** the reference pose's root lacks the base facing (`kRootBaseFacing`, 90 deg) the
+  animated root carries; the reference is now walked with the root at Rz(kRootBaseFacing) (as SeatHeadRotation does).
+- **HUD per eye:** "0 shifted ... viewport not a half / whole" all session, in AER and stereo -- the UI-target search
+  picks a different texture each time (12:45 the lighting target `...ACE0`, 12:49 `...80A0` which then got no draws).
+  AER shift (log): +-15% of the width / -9.7% of the height = the exact frustum's centre (+-12.1% / -9.65% on Quest 3)
+  plus the IPD part (2.3%). AER HUD size now x (symmetric / exact frustum span, both axes averaged; ~1.22 on Quest 3).
+- **Gun skeleton names (CRC32, from bpvr_gun_bones.txt):** wb-gunroot E3B52940, wb-Scope 63E0810E, wb-SideRail
+  C52894E4, wb-TopRail E8392375, wb-Muzzle 65EF2F27, wb-FlashHider 8AF5A9E5, wb-FlashHiderEnd 258A66A3, wb-Barrel
+  6260D60A, wb-Magazine B1EAD5FE, wb-Magwell 1F27D31F, wb-Stock 287982BD, wb-Handguard C1CB9692, wb-Foregrip 8AB836E2,
+  wb-Receiver BBDE768C, wb-ChargingHandle 5417DBE7, wb-BoltCarrier 9F45D0B6, wb-EjectionFx 0F797979, wb-Bipod
+  FCFA051D, wb-HandLeft/Right(+_SYM). Strings in the exe: only wb-HandLeft(_SYM), wb-HandRight_SYM, wb-ref-anim,
+  wb-LightRoot, wb-gunroot. Unnamed on the rifle: 8679B4DD (under the receiver; trigger?), C6DFDB6B (under the
+  handguard), CB9CE76D (barrel child, parent of wb-FlashHider), 6D3E417D (parent of wb-Magazine), 1D1C14F6 / E7132995
+  (handguard left / right), A4C82310 (child of wb-SideRail), 3BC3FD65 / C01C5EAD (charging handle chain), 2146C11C.
+  Gun frame: +X right, +Y forward (barrel), +Z up.
+- **MOVABLE ATTACHMENTS v0.1:** sockets wb-Scope, wb-SideRail, wb-Foregrip, CB9CE76D, wb-Stock. `AttachApply` (beside
+  GunMagApply at every gun / player animation stage): local position = animated + offset (gun frame -> parent frame),
+  restoring the animated value first when our last write is still there; model pose subtree mirrored. `AttachFrame`
+  (IK frame, before ManualReloadFrame): bone indices via GunBoneInGunFrame, boxes, the off-hand drag (rails = Y only),
+  SaveNow on release; offsets `kAttachOffCm` per weapon (PerWeapon keys "Attach<n>...").

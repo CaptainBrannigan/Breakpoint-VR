@@ -18,12 +18,16 @@ namespace bpvr::nvg {
 
 void WatchDevice(IUnknown* device);        // from the swap chain's creation: hooks CreatePixelShader (once)
 void OnPixelShader(ID3D11PixelShader* ps); // every PSSetShader (any thread)
+ID3D11PixelShader* ThermalModeShader(ID3D11PixelShader* ps); // THERMAL MODES: the white / black hot copy to bind instead (null = none)
 bool NightVisionOn();                      // the NV shader ran in the last 0.25 s
 bool ThermalOn();
 // LIGHTING PASS (2026-12-11): the HDR lighting variant a pixel shader is (-1 = none), and a draw with it (hudeye.cpp's draw
 // hooks): logged per frame and once per variant per 10 s with its state.
 int LightingVariant(ID3D11PixelShader* ps);
+unsigned long long ShaderId(void* ps);          // SHADER IDS: a pixel shader's bytecode checksum (first 8 bytes), 0 = not seen made
 void OnLightingDraw(ID3D11DeviceContext* c, int variant, unsigned count, char kind);
+// CONVERSATION BLUR SHADERS: true = skip this draw (one of the depth range blur's pixel shaders, the setting off).
+bool SkipBlurDraw(ID3D11DeviceContext* c, ID3D11PixelShader* ps, unsigned count, char kind);
 bool IsLensVariant(int variant);              // NV ONLY THROUGH THE LENSES: an NV / thermal lighting variant
 ID3D11PixelShader* NormalFor(int variant);    // the normal variant to draw around the lenses (the last the game used)
 void OnComputeShader(void* cs);               // THERMAL HEAT SHADERS: every CSSetShader

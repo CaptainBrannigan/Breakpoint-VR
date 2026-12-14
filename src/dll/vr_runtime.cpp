@@ -1,4 +1,5 @@
 #include "vr_runtime.h"
+#include "perf.h"
 
 #include "log.h"
 #include "settings.h"
@@ -581,7 +582,19 @@ void RunSession()
         }
         RefreshTips(system); // CONTROLLER TIP
         vrinput::Update();
+        const uint64_t seqBefore = own.heldSeq;
         const bool have = TakeNewest(own);
+        {
+            // FRAME TIMING (perf.h): how many headset frames the previous image stayed up, counted when a new one comes.
+            static int upFor = 0;
+            ++upFor;
+            if (own.heldSeq != seqBefore)
+            {
+                if (seqBefore)
+                    perf::NoteHeld(upFor);
+                upFor = 0;
+            }
+        }
         if (have && own.heldStamp.stereo)
         {
             {
