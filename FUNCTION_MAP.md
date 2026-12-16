@@ -1731,7 +1731,7 @@ NameStubs, OrphanSite, CoverageStats, SetAnalysisOptions. Outputs in `analysis\`
   - Muzzle: item `+0x190` firing component handle, QI `0xc8b69c2d`, method `+0x58` (`GRB.exe+2146B70`) / `+0x48`
     (`GRB.exe+214BB50`, falls back to the weapon entity's matrix +0x30).
   - World matrix `GRB.exe+28FD20(e)`: `[e+0x10] == 0` -> doubles `e+0x20`, 3x4 rotation `e+0x40`, lock `+0x70`;
-    else `GRB.exe+28FE40` -> `GRB.exe+298370(link)` refreshes node `[link]` when dirty (`GRB.exe+2923B0`).
+    else `GRB.exe+28FE40` -> `GRB.exe+298370(link)` refreshes node `[link]` -- for a type-2 (bone) link only; type-1 children are pushed eagerly by `GRB.exe+2949F0` (`GRB.exe+2923B0` = parent handle resolves; corrected 2026-12-14).
   - **Attachment link** `[e+0x10]`: `+0x08` type (1 entity: handle `+0x10`; 2 bone: parent handle `+0x18`, `+0x20` /
     short `+0x24` (must be != -1, most likely the bone index) to the attach system `[GRB.exe+597F398]` method `+0x48`,
     `GRB.exe+290020`); `+0x38` compose mode 0..5 and `+0x50` local offset (`GRB.exe+2949F0`, via `GRB.exe+1C4600`).
@@ -3801,12 +3801,19 @@ Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
   GRB.exe+2A1E0C0 (`if [+0x6D4] != 1: [+0x654] = v`; 22 callers, analysis\cover_set.txt; the ones passing a literal 2:
   GRB.exe+232D6B0 at +232D900, GRB.exe+3536870 at +3536E30) and pushed / reset to 6 by GRB.exe+2A3B120 (write +2A3B344).
   The cover caller of GRB.exe+2A1E0C0 was not caught (the 09:29 watch hit its 8-writer limit on the push's resets).
+  **CORRECTION (2026-12-14 evening, static): +0x654 = 2 / 0x6C7B0D3C = 2 is NOT cover-specific** -- it is the speed level
+  (0 idle, 1 walk, 2 run, 3 sprint): GRB.exe+232D6B0 writes 2 whenever a speed is above a threshold and 0 otherwise, and
+  GRB.exe+3536870 (a movement update) writes 2 too (analysis\cp_654.txt). Whether those two are the player's writers is
+  not proven; either way, dropping it would break normal movement. (Seen on cover entry probably because the player was
+  moving into it -- inferred.)
 - **Cover data (world side, not the player):** navmesh cover generation -- "Build Cover Data", "Validate Cover Data",
   "Post Process Cover Vaults", CoverConfig / Cover Height Config (coverHeight, covers* tuning, contourConfig.*),
   Peeking Config GRB.exe+EDE890, coverValidPeekingMaterial, CoverId. No player-side "cover" names in the exe.
 - Ideas for blocking cover itself: vtable-copy the cover state objects (once their vtables are read live) and refuse
   their enter, or drop graph inputs 0x6C7B0D3C / 0x36DB491C / 0x89268B31 = 2 at the int stub (animation only -- the
   gameplay state would remain), or the exception technique on GRB.exe+34CEAC0's side-effects.
+  (2026-12-14 evening: NOT 0x6C7B0D3C -- see the correction above: it is the general speed level. The vtable copy is
+  what was built: NO AUTO COVER, 2026-12-13.)
 - **CRITICAL fixed (2026-12-11): gear changes lost first person.** Taking the NVG off / putting it on in the back menu
   gave the same animation owner a new skeleton (596 -> 593 -> 596 bones, a new pose buffer [owner+0x1F8]); the exact
   path's body test then failed every 2 s ("through the parents -0.59..1.27 m -> none is a body standing on the
@@ -4768,3 +4775,2285 @@ All built and deployed 21:48, UNTESTED live.
   restoring the animated value first when our last write is still there; model pose subtree mirrored. `AttachFrame`
   (IK frame, before ManualReloadFrame): bone indices via GunBoneInGunFrame, boxes, the off-hand drag (rails = Y only),
   SaveNow on release; offsets `kAttachOffCm` per weapon (PerWeapon keys "Attach<n>...").
+
+### 2026-12-14 (evening): left-hand switching through the game's shoulder side
+- Setter C `GRB.exe+3603EE0(state)` (decompiled): `state+0x18DC = (state+0x18DC == 0)`, then GRB.exe+2A3BC60(state, 1 / 2,
+  state+0x1904, 1). Setter B `GRB.exe+35FBD00(state, value)`: only when different, same notifications. (RVA -> address:
+  0x7ff6174c0000 + RVA; C = 0x7FF61AAC3EE0.)
+- Mod: SideFlagFrame publishes the controller state and +0x18DC (`g_sideState`, `g_sideNow`); `SetGunHand(hand)` calls C
+  when the side differs (our return address is not cover's, so the automatic-swap block lets it through). In first
+  person the gun hand `wside` = side (1 = left -> 0); kLeftHanded is applied once per controller state and on change;
+  `settings::gWeaponHand` feeds vr_input (RT on that trigger; kMirrorControls swaps Move/Turn, A/X, B/Y, LS/RS, LB/RB).
+- Left hold: gun grip socket wb-HandRight_SYM 7BB1B843, support wb-HandLeft_SYM 51389046 (fallback the plain ones);
+  grip box right offset, per-gun yaw / roll (kGunRotDeg[2] / [1]) and the magazine hold's right / yaw / roll mirrored.
+- Pistol-grip grab: off-hand grip press not in the support box but within 9 x 12 x 14 cm of the gun's grip socket ->
+  SetGunHand(off).
+- Weapon selection by code: still untraced (kWatchWeaponSelect never run). NVAPI VRS: RTX 4090 present; needs the NVAPI
+  SDK (github.com/NVIDIA/nvapi, libs MIT).
+- **VARIABLE-RATE SHADING (vrs.cpp):** NVAPI from github.com/NVIDIA/nvapi (third_party/nvapi: nvapi.h + lite headers,
+  amd64/nvapi64.lib; MIT), linked statically (loads nvapi64.dll at run time; imports unchanged). NvAPI_Initialize,
+  NvAPI_D3D1x_GetGraphicsCapabilities (bVariablePixelRateShadingSupported), an R8_UINT surface of 16 x 16 px tiles
+  (index 0 full / 1 = 2x2 / 2 = 4x4, ellipse rings about the image centre), NvAPI_D3D11_CreateShadingRateResourceView,
+  per context NvAPI_D3D11_RSSetShadingRateResourceView + RSSetViewportsPixelShadingRates (numViewports 0 = off). On at
+  the G-buffer bind (rendersize.cpp's test: 3+ targets, first R8G8B8A8_UNORM_SRGB), off at the next target change
+  (OMSetRenderTargets / ...AndUnorderedAccessViews), FinishCommandList and ClearState. Deferred-context support isn't
+  documented in nvapi.h: the first calls per context kind log their return codes.
+- **Hitches, log 15:04-15:58 (readback wait off):** worst 15:29:55-15:31:16 (frames to 0.99 s) and 15:41:08 (0.89 s); the
+  mod's own per-frame work stayed at 1-3 ms. 15:29:33-15:30:40 was an NPC conversation that ran as a Theater scene
+  ("theater 1 of 95 playing", no HDRLighting pass caught, the conversation backdrop drawn): video memory cycled ~3 GB ->
+  16-18 GB -> ~3 GB every 4-5 s (budget lowered to ~20 GB at the peaks), Present blocked 12-20 ms a frame. Other spikes:
+  +4-6 GB jumps, often at menu / stereo restarts. ALLOCATION WATCH (nvg.cpp, device vtable 5 / 3): each second over 200 MB
+  of textures / buffers created is logged with the biggest kinds and their creator module+offset.
+- **VRS live:** NVAPI init 0, supported YES; on deferred and immediate contexts both return 0; ~1000-1400 G-buffer binds a
+  second matched (the test catches every 3+ target SRGB bind).
+- **EYES ON THE BODY (game.cpp ExactHeadPoint, kEyesOnBody):** the Head bone world was BoneWorld(modelH = the pose's
+  header: its own origin / rotation); now + (entity position - modelH.origin) -- the eyes on the character's current
+  position. "eyes on the body (3 s)" logs the gap while moving (avg, along the movement, largest).
+- **Log 16:10-16:34 (one death, no hitches; user: earlier hitchy runs had many deaths):** "eyes on the body" gap 0.0 cm at
+  4-14 m/s (incl. the motorcycle 16:28:16-16:29:29) -> the pose origin IS the entity position at the read; the camera lag
+  is elsewhere. ALLOCATION WATCH: the game (creator GRB.exe+763DB7) re-creates its whole render-target set on view size
+  changes -- 7680x4320 (~6.1 GB: fmt 10 x5 1265 MB, fmt 24 x5 632 MB, fmt 28 x4 506 MB, fmt 41 x4 506 MB, ...), 3840x2160
+  (~2.6 GB), 3840x4320 (~2.4 GB) -- at 16:14:12/22/24, 16:18:36/37, 16:25:05/20, 16:26:14, 16:28:23/34/55, 16:29:21/32/46,
+  16:30:22, 16:33:56. Buffers by GRB.exe+764CF0 (streaming, up to 280 MB at once at load). Our own: 7680x4320 RGBA x3 by
+  dxgi.dll+A1B78 and one by +A3796 (the worker's slots / pair texture) at stereo start; vrclient_x64.dll+14F05F 7680x4320.
+
+## Camera lag, menu/death memory, stale picture: investigation + fixes (2026-12-14, log 16:10-16:34)
+
+- **CORRECTION (eyes on the body):** the check was a no-op -- ExactHeadPoint sets lh.origin = player (entity+0x20)
+  unconditionally before modelH is copied, so `player - modelH.origin` is 0 by construction. The pose header has no
+  usable world origin (origin 0, identity rotation, flags 04000000; sometimes a stale spawn). The eyes have come from
+  entity+0x20 + the entity rotation since the 16:48 build. Setting removed.
+- **CORRECTION (transform refresh):** GRB.exe+298370 rebuilds a node from its attachment ONLY for a type-2 (bone) link;
+  type-1 links (the player in a vehicle seat: 'player link ... type 1') are pushed EAGERLY: GRB.exe+2949F0 writes the node
+  and walks its children (link+0x28). GRB.exe+2923B0 is a 'parent handle resolves' test, not a dirty test. For a type-1
+  seat, GetWorldTransform GRB.exe+28FD20 returns the same bytes as a raw read of entity+0x20 / [link]+0x40.
+- **Seat view rotation one frame behind (fixed):** HeadBoneIk (animation workers) places g_hbAnimHead / g_hbSeatView with
+  IkFrame's s.frameRot = the PREVIOUS callback's character rotation; the eyes' position uses this callback's. Now published
+  as g_hbFrameRotUsed and rebased at the callback by g_headBoneFrameRot * conj(used) (not while decoupled on foot: there the
+  yaw is rebuilt from W with hbBody from the same old rotation).
+- **Camera trailing the body (open):** pose read, eye build and view write are all in the game-thread callback (slot +0x10
+  of GRB.exe+597FB20, after the camera -> view apply); the unmeasured link is when the renderer reads the body's world
+  transform. RENDER-TIME POSITION PROBE (stereo.cpp OnGBufferPass, from the OMSetRenderTargets detours at the first G-buffer
+  bind after each Present) logs "render-time position (3 s)": the character's offset along its last frame's movement, in
+  frames. "Eyes lead the movement by" (kEyeLeadFrames, default 0) writes the views that many frames ahead (view only).
+- **Menu / death full-size frame (fixed):** TeardownLocked wrote rect (0,0,1,1) + the saved modes (4/4); FlatViewRect only ran
+  at the next Present, after the renderer had taken the views (the renderer reads the rect between the callback and that
+  Present). So every stereo-off frame rendered 7680x4320 and the size-keyed pool (creator GRB.exe+763DB7) built a ~4.9 GB
+  set (fmt 10 x5 1265 MB, fmt 24 x5 632, fmt 28 x4 506, fmt 41 x4 506, fmt 34 x3 379 ...) for ~100 ms, then the 3840x2160
+  set. All 8 stereo-offs in the log. The pool frees a size's set ~10 s after its last use (video memory -4.9 GB ~10 s
+  later). Fix: FlatViewRect(true) inside TeardownLocked; the AER switch keeps the eye rect (no other size) and its frame
+  isn't shown.
+- **The frozen picture (fixed):** flat at window size draws only the top-left quarter; nothing cleared the rest, so the
+  window (TV, whole buffer, swap effect 0) kept the teardown frame around the menu. ClearOutsideScreen (hooks.cpp,
+  ClearView after PublishEyes) blacks it. The headset showed, for one Present at each switch, the previous layout's frame
+  with the new layout (kRenderPoseLagFrames = 1): the top of the left eye going flat, and coming back a flat frame
+  submitted as stereo with a pre-menu stamp. FRAME LAYOUT: each frame update's layout + region kept and used by the
+  Present that shows it; FrameStamp carries screenU/V and skip; ShowScreen copies only the region, once per frame.
+- **Stereo-start stall (fixed):** each return to stereo after a menu ran settings::Save() twice on the game thread
+  (~80 ms each: the standing-height button pressed by "recenter on menu exit", then the auto standing height), plus
+  bpvr_gun_bones.txt appends (~85 ms) for a new gun entity after a respawn. SaveNow now wakes a saver thread; the gun
+  bone text is written on its own thread.
+- **Review fixes (same day):** Save() now captures + formats under g_saveMutex and writes after letting it go (g_fileMutex,
+  .tmp + MoveFileEx) -- the game thread's profile switches take g_saveMutex, so holding it through the ~80 ms write moved
+  the stall instead of removing it. SetTemporaryViewProfile / the dashboard ViewProfile pick now apply under the lock
+  (an async Save could capture the old profile's live values under the new profile's name). The standing-height button
+  seeds the auto estimate (it overrode the button in the same frame -- 103.5 cm at 16:25:03 -- and saved a second time).
+  Eye lead = velocity (QPC interval) x a smoothed frame time; a >25 m/s speed jump keeps the last velocity; reset on an
+  entity change. The probe keeps recordings that start after the next callback apart; the note says "character ... on
+  at recording" (what is measured, not what is drawn). AER-switch teardown: if the next frame update doesn't set up,
+  FinishResetup restores the flat view (and SetupLocked keeps the pre-switch saved modes). Retired: ADS BEHAVIOR DIFF
+  (bpvr_ads_behavior.txt, ~80 ms game-thread writes, up to 24 a session) and the ADS bone report (held g_ikMutex ~80 ms
+  on a worker). Every file open/close on this machine costs ~80 ms (log), so no file I/O on the game thread.
+
+## Back-menu crash in the Phoenix UI teardown (2026-12-14 18:55:52)
+- Once in 7 back-menu opens that session, 0.17 s after Start (the menu page normally comes up ~0.2 s after): access
+  violation on job thread 2796 at GRB.exe+126749A = `XADD [RDX+8]` in the destructor GRB.exe+1267460 (vtable
+  GRB.exe+46C1A90, 0x30-byte object; refcounted handles at +8 / +0x10, null sentinel GRB.exe+5968418). RDX = [obj+0x10]
+  = BC23D70A00000000 (-0.01f in the high dword: the object's memory was freed and reused, or overwritten).
+- Chain (stack scan): GRB.exe+B06850 (destructor, vtable GRB.exe+4648CE8, 0x48 bytes) calls GRB.exe+B08C70 twice with
+  its handle at +0x20 on [[GRB.exe+5A52388] (Phoenix UI manager) + 0xF8]; B08C70 takes the handle's object (atomic
+  exchange 0), deletes it via GRB.exe+21A350 (virtual destructor), removes the handle from the list and releases +0x18.
+- CAUSE (review 19:10, strong but not proven without a dump): the MOD. The garbage {0.0f, -0.01f} is bit-exact the
+  rifle E493B3C4's saved scope offset (Attach0Forward = -1 cm -> -0.01 m; the only -1 in any profile). AttachApply (run
+  after every player animation stage, HookedPoint) writes the socket's local position (12 bytes) at bones + 0x20 * 14
+  and its rotation at +0x10; with obj+0x10 = bone 14's position slot the bone array starts at 0x7FF4024A65A0 (16-byte
+  aligned) and obj+0x00..0x0F falls in bone 13's untouched rotation -- vtable and +8 intact, +0x10 garbage. Freed-pose
+  garbage makes the math collapse to the bare offset (pointer bits read as tiny floats; near-zero quaternions leave it
+  unrotated). Timing: in the 18:52:12-18:55:34 back menu the gunsmith rebuilt the gun (entity 2852AAE0, 37 bones ->
+  4D502D60, 38 bones) -- the only gun change of the session; g_gunCachedGun / g_gunCachedOwner, g_gunMag.owner and
+  g_attach.owner kept the dead gun (nothing cleared them; the frame code didn't run in the menu) while the player's pose
+  hooks ran 107 times and wrote into it. The crash came at the next back-menu open, when the UI object living in that
+  memory was torn down.
+- FIX (GUN ALIVE, game.cpp; v2 after review): a check at EVERY write, through the game's handles. The gun cache keeps
+  the gun's item (recorded in InstallEvalHook while the cached gun is the current weapon, LiveGunEntity = FindGun
+  without its busy test) and the owner's slot in [ent+0x90]. GunEntityAlive: ResolveHandle(item+0xD0) == ent and
+  [[ent+0x90]+8*slot] == owner (a holstered gun stays alive; a gunsmith rebuild makes the item's handle name the new
+  entity). InstallEvalHook publishes g_liveGunEnt / Item / Owner / Slot while the cached gun is alive (it no longer
+  moves the cache: a weapon switch mid-reload still restores the old gun, as before). GunOwnerLive(owner, gun, bones):
+  the published owner and gun, GunEntityAlive, vtable GRB.exe+4645E28, skeleton count. AttachApply / GunMagApply /
+  GunWriteBone check it; g_gunMag / g_attach carry their gun entity (a new gun at a reused owner address doesn't pass)
+  and are cleared when no gun is alive; AttachApply / GunMagApply run one at a time (static scratch).
+- Same review (sweep for stale cached-pointer writes): SideFlagFrame drops the shoulder state on a body change (IkFrame
+  drops it before SetGunHand if it is another body's) and the side guard VEH stops re-arming when unconfirmed for
+  0.5 s; stereo.cpp writes the views' thermal / jitter / skip bytes only while they are still the game's views.
+  Rejected by the verifiers: optic mesh LOD (shared resource), reload reset, aim interface, NoRecoil, magazine drop
+  actions, fire actions, move-speed driver, dropped magazine, PFX vtable copies.
+- Final review (20:05): a gun rebuilt at the SAME entity address now resets the gun cache (InstallEvalHook: owner no
+  longer at its slot, or another bone count -> "gun alive: ... the gun cache starts over"); the live gun is published
+  only when it changes (no momentary owner 0 for the workers); AttachFrame takes the owner only when g_gunMag's gun is
+  the gun in hand (the gun-change frame paired the old gun with the new gun's socket indices -- older bug); the
+  teardown clears the second view's skip byte whenever the main view is current (the view is reused then). Known
+  limit: the side guard lapses in a first-person setup where IkFrame has nothing to do.
+- 2026-12-14 19:49 INCIDENT: a sed with an empty computed line number replaced every line of game.cpp. Rebuilt by
+  replaying all 291 edit steps since the beta commit (transcript) on the beta tree: every other replayed file came out
+  byte-identical, and anchor line numbers matched. Edits to game.cpp since go through the Edit tool (snapshots).
+- crashlog.cpp now dumps 0x40 bytes at rbx / rcx and keeps bpvr_crash_history.log, so a repeat can be compared.
+
+## Conversations as scenes (2026-12-14)
+- settings::gConversation (stereo.cpp FrameUpdate: page == 0x17, or the conversation's scene held through the page's short
+  drops). Depth blur (postfx DrbEnabled, nvg blur draw skip) and
+  the backdrop (hudeye SkipConversationBackdrop) are off in conversations whatever the profile -- the user's 18:50 test
+  had the Third Person profile in force, which let both run.
+- With kConversationThirdPerson the conversation also sets gSceneView (eyes = the dialogue camera's whole transform) so
+  the CUTSCENE HEAD VIEW (kSceneHeadView / kSceneHeadMeters / kSceneHeadAnim, now labelled "Scenes:") applies; held
+  through the page's short drops while the temporary profile is held.
+
+## Play-session fixes (2026-12-14 evening)
+### Off centre / can't move / camera forced back (stereo.cpp, Body Follows; log 19:23-20:25)
+- HEAD BONE PIVOT REFERENCE: `HeadBonePivotDiff(hmd, refPos, &refEye)` = head pivot (headset - R(hmd) * kHeadBoneEyeCm)
+  less the pivot AT the recenter (recentre spot - Rz(g_refYaw) * g_refTilt * e; g_refTilt = the recenter's headset
+  rotation with its yaw off, stored in UpdateEyesLocked's recenter; with a standing eye height the reference height is a
+  level look's). Was `refPos - Rz(current headset yaw) * e`: a level head turn read as the headset's arc round the neck
+  (2 rho sin(turn/2), 16-22 cm at 180 deg), leaned the body and started follows. The HEAD BONE BODY IK and, in FIRST
+  PERSON HEAD BONE, the recentre creep both use it now (same offset, same metric). Residual: 2|rho - e| sin(turn/2) if
+  the eye offset isn't the user's real neck-to-headset distance (log fit ~8 cm vs 11.05).
+- BODY FOLLOWS EPISODES (`FollowEpisode`, `FollowStart`, `FollowTake`, `FollowCheckEnd`, `FollowEnd`; both the head-bone
+  block and the other profiles' LeanOn block, Positional movement 2 only -- Lean to move unchanged, hooks.cpp untouched):
+  only the body's movement toward the head is taken into g_refPos, clamped to r - stop; no follow input while the user's
+  left stick is past 0.1 (episode kept); during the stick the head eases in to the stop distance over
+  kFollowStickReanchorS (0.3 s, 0 = off); ends at r <= stop + 0.5 cm, level with the head along the start direction, no
+  progress (r -1 cm or 1 cm taken in) for 1 s of follow input, or 5 s of follow input; cooldown 0.3 / 0.5 / 2 s. One
+  log line at the start (r, room side/forward, headset yaw from the recenter's, what the old reference would have read,
+  stick) and at the end (reason, duration, max r, taken in / re-anchored / safety-net cm, W turn, stick).
+- SAFETY NET (head bone): r past HeadBoneIkReach for 0.2 s -> g_refPos moved so r = the reach (where the IK holds the
+  head; not the lean bound, which would jump the camera ~30 cm). Logged at most once a second.
+- TURN ABOUT THE HEAD (kFollowTurnAboutHead, default on; head bone, on foot, body decoupled, Body Follows): the turn
+  stick's change d to W (hbTurnD, set where the turn stick turns g_steer.W, not for teleport jumps) moves g_refPos.xy so
+  the head's world offset is kept: diff' = Rz(-d) diff. Not applied when the body isn't decoupled (place is the animated
+  head's frame there, not W).
+- Settings (Lean group, Body Follows rows): FollowStickReanchorS "Follow: while you move, re-centre over" (0.3 s);
+  FollowTurnAboutHead "Follow: turn stick turns about the head" (on; shown in the head bone profile only).
+
+### Pouch magazine, magazine piece, auto cover, movement trace (game.cpp; log 19:21-20:25)
+- POUCH MAGAZINE / NO GAME DROP (`ManualReloadFrame`, MAGAZINE FLIGHT): the pouch magazine showed only at the flight's 4 s
+  cap -- with the reload animation dropped, +0x154 stays 8, MagDropFrame never freezes the flight, and the gun's single
+  piece can't be on the pouch while it flies. Now, when this reload's action is the one whose request was dropped
+  (`settings::kReloadAnimBlock && g_mdAction == g_sigBlockedAction && IsReloadAction`), the flight ends 150 ms after its
+  FIRST floor clamp (`r.flyLandedAt`, reset at the let-go) or 2 s after the let-go (strong throws are still in the air at
+  1 s), logged "no game drop, its animation was dropped: ...". `ReloadTraceOpen` now also clears `g_sigBlockedAction` at
+  each reload press, so an action at a reused address can't match a past reload's drop. MagDropHold 0 with the
+  animation blocked is still broken (the 3 s noDropSeen revert; pre-existing, untouched).
+- GAME RE-HIDE WATCH (diagnostic): per reload (reset in `askReload`), "magazine piece: the game set bit 0x02 (hidden) during
+  the flight" (once) and "... while the hand / the pouch showed it" (once; frames counted, the count logged at the seat).
+- MAGAZINE PIECE FROM ITS BONES (`MagPieceByBones(gunEnt, magBone, moveBone, why, n)`): each gun mesh piece's own bone list
+  (`[[comp+0x38]+0x00]` +0x38, 8-byte entries, hash first; read until 3 non-gun hashes in a row) against the gun skeleton:
+  a candidate has >= 1 bone in the moved bone's subtree and none outside it except the moved bone's ancestors; one
+  candidate -> it; several -> the single one with a bone in wb-Magazine's own subtree; else 0 (unsure: the old learning).
+  Run at the gun's first ManualReloadFrame (logged with every piece's counts and whether it agrees with a learnt id),
+  retried every 3 s up to 5 times while the piece is unknown. Not written to bpvr_magazines.txt. UNTESTED: whether gun
+  pieces carry such lists at all (the rifle's learnt 0x181B2D0A1EA line will say "agrees").
+- COVER WATCH (`coverblock::WatchFrame`, each frame from SideFlagFrame; `coverblock::Forget` on a new body): ctx =
+  [controller+0x90]; changes of +0x22B (cover entered / left: set by GRB.exe+34B86C0, cleared by GRB.exe+34BAED0) and of
+  +0x68 (cover found; at most one line in 2 s, counted), each with the block's state (`BlockStatus`: installed and on /
+  installed but off / NOT installed, try N). "cover ENTERED ... the block lapsed" or "... a way in that skips the entry
+  test!" are the lines to look for.
+- FIND THE COVER STATE AGAIN (`coverblock::FindState(ctrl, &foreign, budget, &how, &blocks)`, `Frame`): no give-up after 6
+  tries -- tries 5, 10, 20, 40, then every 60 s apart, budget 60000 / 100000 / 150000 blocks. Order: the learned path
+  (`g_path`, qword slots from the controller, from the last walk that found one), a walk from the state machine
+  [controller+0x38] (4 hops, a third of the budget), then the walk from the controller (3 hops). Pages checked with
+  VirtualQuery (`PagesOk`, PageCache) before every read: no guard / no-access page is touched. Nodes past the budget aren't
+  kept; a 2 MB direct-mapped cache replaces the every-pointer set. THE ARENA (`NearSibling`): a state with +8 = the
+  controller and one of the group's vtables (GRB.exe+4A1FBC0, 4A1FB50, 4A1F858, 4A1F8C8, 4A2E558, 4A1F938, 4A1FC30,
+  4A2E4E8) -> its page and the pages either side searched for cover (inferred bump arena). Note (`gNoCoverNote`, now 72
+  chars): "on" / "on -- but IN COVER" / "installed, off" / "searching (try N)" / "not found (try N; again in S s)".
+- MOVEMENT TRACE (`MoveTraceFrame(obj)`, after MoveSpeedFrame in the aim offset push; settings::kLogMovementTrace, ini
+  LogMovementTrace, Diagnostics "Log movement starts / stops (per frame)", default off): for 2 s after each on-foot stick
+  push (the stick the game gets past 0.10) / release (under 0.08), one line per frame: stick, speed level (the game's
+  g_ghGame[3] and the graph's 0x6C7B0D3C through the original read slot), gait 0x8ACFFE95, stance, driver +0x6BC / +0x6C0
+  / +0x6B0 (float and bits) / +0x6B4, measured speed (`g_msSpeedNow`, IkFrame, any speed), move multiplier. 40000 lines
+  a session at most.
+- The 1 s "move speed" line (GhDescribe) now has driver +0x6B0 (float and bits); its cap in MoveSpeedWatch went from 1500
+  lines to 20000. The move-speed multiplier squaring (StatHook) is unchanged (the user's decision; fixed later that night
+  with the user's yes -- SPEED MULTIPLIERS APPLIED ONCE below).
+
+### Move stick: skip the game's dead zone (hooks.cpp AddVrPad; inertia review fix 2, verifier's corrections)
+- MOVE STICK DEAD ZONE SKIP (`AddVrPad`, settings::kMoveStickGameDeadzone, ini MoveStickGameDeadzone, Controls "Move
+  stick: skip the game's dead zone", 0-0.5, step 0.01, default 0.24, 0 = off): the summed on-foot move vector (the
+  user's stick turned by MoveStick + the LeanStick lean / Body Follows input, normalised past 1) past our own dead zone
+  0.08 (was 0.05) is sent as length G + (1 - G) * min(1, (len - 0.08) / (kStickFullDeflection - 0.08)), its direction
+  kept. Why: a sustained 0.12-0.16 stick was ignored by the game (19:32:16-24), Body Follows' 0.17 stuck under it
+  (19:32:15). Only the move stick (the turn stick still goes through `apply`, 0.05 dead zone, linear); not with
+  `inVehicle` (vehicle::Seated() / the drone) nor settings::gInVehicle (the game thread's attachment check) -- the
+  vehicle's sticks keep vehicle.cpp's kVehicleDeadzone and ApplyPad. Both views. G = 0 is the old path exactly.
+  NoteMoveInput still gets the un-remapped vector; SetMoveStick (CUSTOM MOVE SPEEDS' direction blend, the movement trace)
+  gets the remapped pad value. One log line per change of G ("move stick: the game's dead zone skipped ...", 50 max).
+- G is NOT calibrated: only "a sustained 0.16 is ignored" is proven; 0.24 (XInput's standard left-thumb dead zone) is a
+  guess; the game's zone may be per axis (then a small diagonal still loses each axis to it) and small input may
+  register without starting a move (19:26:28). Calibrate: G = 0, Log movement starts / stops on, a slow stick sweep;
+  the least stick length that turns the speed level on = G.
+- FollowMinInput's row note no longer calls it "the game's dead zone" ("past the game's dead zone: Controls' skip"):
+  with the skip on any follow input past 0.08 clears G; its range (0.1-1) and the built-in 0.1 are unchanged.
+
+### Stick dead zone, Lean to move, menus, Body Follows backoff (2026-12-14 late; review items 2, 3, 6, 7, 9)
+- MOVE STICK DEAD ZONE (settings::kMoveStickDeadzone, ini MoveStickDeadzone, Controls "Move stick dead zone", right
+  after the skip row, 0.02-0.3, step 0.01, default 0.08; clamped to that range where it's read): ONE radial dead zone for
+  the move stick. hooks.cpp `AddVrPad` remaps from it (was the fixed `kOurDeadzone` 0.08); stereo.cpp `UserMoveStick(&pad)`
+  = GetPad && hypot(raw moveX, moveY) > it, the "your stick" test of both Body Follows blocks (the LeanOn block and the
+  head-bone block; was |x| > 0.1 || |y| > 0.1 per axis -- a raw (0.09, 0.09) walked the body at ~G while the follow read
+  the stick as idle and kept adding its input). The raw length is the one the skip sees (MoveStick only rotates). With
+  the skip off the move stick still uses `apply`'s 0.05.
+- LEAN TO MOVE KEPT (`AddVrPad`): `ownX/ownY` = the user's stick after MoveStick, before LeanStick's input is added. With
+  the skip on and `haveLean && kPositionalMove == 1` (stereo.cpp publishes LeanStick as lean-to-move input only in
+  Positional movement 1, as Body Follows' input only in 2): the user's stick past the dead zone is remapped and the lean
+  input added linearly as before (lean / kStickFullDeflection), the sum clamped to length 1; the user's stick inside the
+  dead zone -> `apply(stick + lean)`, the old path exactly. Positional movement 2 / none: stick + follow input summed
+  and remapped as before.
+- NO REMAP IN MENUS: the skip only when `game::MenuPageId() == 0` (any page, the map and conversations included, or -1
+  = the page manager not known yet -> the old linear `apply`).
+- BODY FACES MOVEMENT: with the skip on, `game::NoteMoveInput` gets the pad value the game gets (sThumbL / 32767, after the
+  remap; the real pad's if nothing was written), not the pre-remap vector. Its own 0.3 threshold (game.cpp) is unchanged:
+  game-space lengths G..0.3 (raw ~0.08-0.15 with G 0.24) still don't turn the body.
+- Skip log line: now also on a dead-zone change (50 max), naming the dead zone and the exclusions.
+- BODY FOLLOWS BACKOFF (stereo.cpp `FollowEpisode::Backoff {run, quietCount, maxCooldownMs}`, kept across `FollowStart`'s
+  reset; `FollowCheckEnd` sets `blockedEnd` (no progress / the 5 s timeout) or `normalEnd` (under the head / level with
+  it)): `FollowEnd` doubles the blocked cooldown per blocked end in a row -- 2, 4, 8, 15 s (cap 15 s); a normal end or a
+  recenter (`FollowRecentred`, called in both blocks on `recentredNow`; also clears a pending cooldown) resets it via
+  `FollowBackoffReset`, which logs one summary line if the run reached 2 ("N blocked follows in a row ... ended by ...").
+  Logging: the first blocked end as before; the first repeat's start and end lines (the end line says "blocked 2 times
+  in a row ... the further repeats are only counted"); after that `e.quiet` (run >= 2 at the start) suppresses both the
+  start and the end line of each blocked repeat, with a "still blocked" line every 20 of them. Ends for other reasons
+  (Positional movement changed, off here) are logged and don't reset the run.
+- settings.cpp FollowStickReanchorS row note: "0 off: the follow waits for you to let go" (was "0 off; no follow input
+  then" -- there is never follow input while the stick is in use).
+
+### Move speeds once, cover by the node table, near-cover watch, review items (2026-12-14 night; game.cpp)
+- SPEED MULTIPLIERS APPLIED ONCE (`StatHook`; user: "Yes, fix it"): the stand / crouch / prone posture stat now comes
+  back `r * sqrtf(g_moveMult)` (0 when the multiplier is <= 0), was `r * g_moveMult`. The speed path reads the stat twice
+  per move -- the movement step GRB.exe+3616470's target velocity (+0x6BC x factor) and GRB.exe+35FBC40's +0x6C0 =
+  |velocity| x factor, the animation's (and so the body's) speed -- so the multiplier came out squared: log 19:21-20:25,
+  +0x6C0 / +0x6BC = mult^2 over 266 samples (rms 0.0044, against 0.130 for mult), measured speed = +0x6BC x mult^2. Now
+  +0x6C0 = +0x6BC x mult (check: the 1 s "move speed" line's +0x6C0 / +0x6BC = its "move x"). A third reader of the stat
+  (~3 reads a frame, 120-129/s at ~42 fps) is unidentified and gets sqrt(mult) too. Sprint, ADS stat and Off unchanged.
+  VALUES TUNED BEFORE 2026-12-14 FELT LIKE THEIR SQUARE: the shipped defaults (default_settings.h) 1.0 / 0.9 / 0.75 and
+  ADS 0.85 / 0.75 / 0.6 ran at 1.0 / 0.81 / 0.56 and 0.72 / 0.56 / 0.36 of the run speed (review correction: not the
+  settings.h code defaults); square whatever the dashboard shows to keep the old feel
+  (default_settings.h and the user's ini are untouched; the 2026-12-06 "x0.85 forward 3.1 m/s, x0.65 lateral 1.8 m/s"
+  notes are squared figures).
+- COVER STATE BY THE GAME'S OWN TABLE (`coverblock::TableNode(ctrl, vt, vtAlt, size, cachedIndex, &read)`, `Frame`):
+  the primary lookup, the one the game's tree runner (GRB.exe+1A12E10 -> GRB.exe+1769BA0) makes every tick. T =
+  [ctrl+0x48] must be GRB.exe+5B66A70 with byte [T+0xC] != 0; E = [T]; for index i: w = word [E + i*10] (0xFFFF
+  skipped), page = w & 0xFF UNSIGNED (MOVZX at GRB.exe+1A12E92) < word [ctrl+0x12], offset = (w >> 8) * 0x20 with offset
+  + 0x70 <= 0x400, node = [[ctrl+8] + page*8] + offset; accepted only if [node] = GRB.exe+4A1FAE0 or our copy, [node+8]
+  = ctrl, word [node+0x10] = i and word [E + i*10 + 8] = i. Index cached (`g_coverIndex`, 393 tried first, else the scan
+  i = 0..word[T+0xA]-1; the table is shared by every owner of the class). Logged once a session: "cover state = table
+  index N of M (the static count's 393 confirmed / found by the scan: NOT ...)"; per controller "found: ... (the game's
+  node table ..., index N of M; P arena pages)". [ctrl+0x48] = 0 or [T+0xC] = 0 -> "isn't built yet" (logged once per
+  controller), asked again each second, never a failure and no walk. No match (built, or another tree-def's T) -> one
+  line per controller with [ctrl] (expected GRB.exe+4A303B8), [ctrl+0x48] (expected GRB.exe+5B66A70), word [T+0xA]
+  (612 expected) and the page count; the table is asked again each second and the old walk (`FindState`, its own thread,
+  its backoff and budgets) runs only once the table has missed for 3 s -- a last resort, its line now says so. Every
+  read SEH-guarded; every page VirtualQuery-checked (`PagesOk`). The per-second check of an installed state now also
+  needs [state+8] = the controller ("isn't the controller's any more ... looked up again"). Read-only apart from the
+  existing per-object vtable pointer write; nothing in GRB.exe's image is written.
+- Dashboard note (`gNoCoverNote`): on / on -- but IN COVER / installed, off / "waiting for the body's state tree" / "not
+  in the table; the walk is searching (try N)" / "not in the table (walk try N; next in S s)" / "looking for the cover
+  state". `BlockStatusText` says "waiting for the state tree" / "not in the table, the walk searching" / "not found".
+- NEAR COVER WATCH (`coverblock::NearWatchFrame(ctrl, entity, blockOn)`, from `WatchFrame(entity)`; looked up in `Frame`
+  by the same table: vtable GRB.exe+4A1FC30, size 0x80, `g_nearIndex` 400 first; at most 10 misses per controller; "the
+  near-cover state of controller ... = ... (table index N of M)"). WATCH ONLY, no block: each frame, while kNoAutoCover &&
+  FirstPersonFeatures(), [[state+0x18]+0x169] turning on / off is logged -- "NEAR COVER ON (state, [+0x18] ...): its
+  point x y z (w) (state+0x60..+0x6C), D m (H across) from the player" (distance to the body's transform position,
+  EntityTransform +0x20 doubles) and "near cover off ... after N ms" -- 300 lines a session. Its [state] / [state+8]
+  re-checked each frame (else looked up again). UNTESTED: whether +0x60.. is world space (the distance will say).
+- Review items (impl review, 2026-12-14 evening):
+  - 1 / 10 MOVEMENT TRACE (`MoveTraceFrame`): while the stick is pushed and the game's speed level (g_ghGame[3]) is
+    still 0, a change of the stick's length by > 0.01 keeps (or reopens) the window for 2 s more; every 0 <-> non-zero
+    change of the game's speed level is one line "movement trace: speed level A -> B at stick length L (x y), N ms after
+    the push / release -- the move STARTED / stopped", in or out of a window (the G calibration's reading). lastT is
+    reset when a window opens, so its first line's frame time is 0. Row note: "2 s after each push / release (longer in
+    a slow push), on foot".
+  - 4 COVER WATCH caps: +0x22B 2000 lines, +0x68 300 (separate counters, a "no more" line at each cap); +0x68 only
+    logged while kNoAutoCover && FirstPersonFeatures() (its changes aren't counted otherwise).
+  - 5 `coverblock::Forget()` (new body) also clears g_foundFor, g_state, g_tries, g_nextTry, g_table and the near-cover
+    state, and bumps `g_gen` so `Frame` starts over even for a controller at the same address.
+  - 8 `MagPieceByBones`: a candidate now also needs a bone on wb-Magazine's own subtree (moveBone != magBone; equal
+    bones are the old rule); exactly one candidate, else 0 and the old learning (the several-candidates tie-break is gone:
+    every candidate now has one).
+
+### Terrain virtual texture: frame queue cap, tile counters, refresh button (2026-12-14 night; hooks.cpp, readback.cpp)
+From the terrain VT analysis (its verdict: the render scale doesn't mis-size the VT; the likely cause of the low-detail
+terrain is the feedback readback dropped while the GPU runs ~3 frames behind, plus at most 4 new tiles per good frame).
+VT facts used (static, GRB.exe+X; dump = 0x7ff6174c0000 + X; all globals in `.arch` 0x5083000-0x5D09000, RW):
+- GRB.exe+6C7D70 copies the count (16-byte buffer) and the list (entries x 128 B: 131072 / 524288) into staging slot
+  [VT+0xE8] of 3 and advances it; GRB.exe+6B7130 (the VT update) maps the count with flags 0x31 (READ, DO_NOT_WAIT;
+  0x21 = blocking, only after a full reset), and the list only if the count came back; busy -> VT+0x1B8 = 0, no
+  sorting / processing / tile rendering that frame. GRB.exe+59A6E50 = VT+0x1B8 (written at GRB.exe+6B73E1); it keeps its
+  old value when 6B7130 returns early (scene+0x219 == 0 with byte GRB.exe+5A6B4A8 set, or scene+0xA0 != 0).
+- GRB.exe+6F34A0 (request processing) writes GRB.exe+59A6E54 = atlas entries (word [cache+0x4E]), GRB.exe+59A6E4C =
+  queued = min(missing, slots [+0x2AA]), GRB.exe+59A6E48 = the high-water mark of queued, and byte
+  [[GRB.exe+59A2850]+0xC1] = (queued == slots) (GRB.exe+59A2850 is returned by the getter GRB.exe+5AE180).
+- Byte GRB.exe+5A4F6F1: 6B7130 tests it after the +0x5C check (before the scene early returns), clears it and calls
+  GRB.exe+6DD110 (every entry's LRU / flags zeroed). Set by terrain code GRB.exe+5B2060, +582AF3, +5B7012, +5B7B32,
+  +5B80E5, +5B8102, and by 6B7130 itself on a +0x5C change (with VT+0x1EE, the full reset).
+- c = float GRB.exe+52668E8 (GRB.exe+622900, every frame): the DDX/DDY ratio's render-resolution factor; never read live
+  before this.
+
+- MAX FRAMES QUEUED AHEAD (`hooks.cpp FrameLatency(swapChain, w, h)`, from `HookedPresentBody` on every non-test Present,
+  VR or not; settings::kMaxFrameLatency, ini `MaxFrameLatency`, Rendering "Max frames queued ahead", Choice "The game's
+  own" / "1 frame" / "2 frames" / "3 frames" = 0-3, default 2 -- not in default_settings.h, so the built-in 2 applies to
+  the user's ini too). `IDXGISwapChain::GetDevice(IDXGIDevice1)`: GetMaximumFrameLatency on a new device (by pointer) is
+  logged as the game's own value; SetMaximumFrameLatency(setting) when > 0, the game's value put back at 0. Looked at
+  again when the swap chain pointer, the buffer size (ResizeBuffers) or the setting changes, and every 5 s: a value
+  different from ours = the game set its own (logged, taken as its new own, ours set again). 50 log lines a session
+  ("frame latency: ..."). Row note `gFrameLatencyNote` "now N (the game's M); 1 costs fps"; `gFrameLatencyNow` /
+  `gFrameLatencyGame` go into the terrain line. The game's swap chain is swap effect 0 (blt model, log 19:22), so the
+  device's value applies. D3D/DXGI calls only. Unverified: the game's own value (DXGI's default is 3), the fps cost of 2
+  at render scale 2.0, and that it ends the starvation (the terrain line says).
+- TERRAIN TILE COUNTERS (`readback.cpp`; read-only). The Map hook (`MapDetour`) now classifies every Map(READ or
+  READ_WRITE, DO_NOT_WAIT) by `VtBucket`: a STAGING buffer of ByteWidth 16 (the count) or 131072 / 524288 (the list);
+  per bucket it counts calls, first-try DXGI_ERROR_WAS_STILL_DRAWING, what the game got (differs only in AER with Wait
+  for GPU readbacks on) and up to 8 distinct buffers (the VT ring is 3: more = another system's 16-byte readback is
+  counted too). `TerrainFrame(stereo)` (hooks.cpp OnPresent, after the stamp, VR connected) samples the globals above at
+  each Present; a gap over 1 s restarts the window. Every 5 s, while stereo ran in the window and for the 3 windows after
+  it stops (a menu's catch-up), one line, 2000 a session: "terrain tiles (5.0 s, stereo S of F frames, fps): count
+  readback N/s (N a frame, B buffers), P% still drawing; list readback N/s (B buffers), P% still drawing; requests 0 on
+  P% of frames, else avg / max of E atlas entries (at them on P%); new tiles queued N a frame (max, most ever), slots
+  full on P%; c C (min-max); max frame latency N (the game's M)". Reading it: count readback mostly still drawing and
+  requests 0 = starvation; requests at the entries = saturation; neither = throughput. Count Maps per frame ~1 = the VT
+  update runs once a frame, ~2 = per eye (the analysis's open question). Caveats: sampled once per Present (a per-eye
+  update shows its last value); 59A6E50 is stale on 6B7130's early returns.
+- REFRESH TERRAIN TILES (Diagnostics button "Refresh terrain tiles", key `RefreshTerrainTiles`; `settings::
+  ConsumeTerrainRefreshButton`, run by `readback::OnPresent` -> `RefreshTerrainTiles`): byte GRB.exe+5A4F6F1 = 1 once,
+  the game's own light refresh. Written only if game::VerifyBuild passed (checked once), the RVA lies in the in-memory
+  PE section `.arch` with IMAGE_SCN_MEM_WRITE, VirtualQuery says committed + writable (no guard), and the byte reads 0 or
+  1; else "terrain tiles: refresh NOT requested -- <why>" and nothing written. `RefreshWatch` logs when the game clears
+  it ("the game took the refresh after N ms") or "wasn't taken in 5 s". Row note `gTerrainRefreshNote`: "terrain goes
+  coarse for a moment, then refills" / "requested: ..." / "taken after N ms; coarse, then refills". The analysis expects
+  every tile to drop at once (the entry arrays are uploaded whole) and a refill at <= 4 tiles per good frame: a
+  diagnostic, useless while the readbacks starve.
+- Not done: the VT's own resource pointers ([VT+0x88..0x98], [VT+0xA0..0xB0], VT = [render path+0xC20]) to confirm the
+  ByteWidth match, the tile-render countdown [[VT+0x1A0]+0] / byte GRB.exe+53D8E08, scene+0x219 / +0xA0, VT+0x1EE and
+  component+0x5C across a menu, and an event query for the busy readback's age (the verdict's extra counters); the
+  targeted VT-only wait (option 2: the verdict calls it unsound); the full reset (VT+0x1EE).
+- Round-two review fixes (22:38 build): Body Follows' own input is remapped with no dead zone when your stick is idle
+  (a raised "Move stick dead zone" >= its 0.1 minimum had stalled every follow); the backoff run also ends when the
+  head comes back inside the bound; "Max frames queued ahead" only while SteamVR is connected (0 = the game's own
+  otherwise); the terrain tiles line only with "Log frame timing"; a controller whose node table isn't the player
+  tree-def's gets the last-resort walk at most twice; the ADS "old feel" numbers corrected to the shipped defaults.
+
+## Review fixes (2026-12-15)
+
+### Render slice (hudeye, nvg, nvgcut, vrs, dashboard, scopeview / smaa / sharpen, taa, culltrace, readback)
+- HUD DRAW DUMPS (HE-1, hudeye.cpp): every bpvr_hud_draws.txt trigger (A press, LT hold / release "RETICLE FRAME",
+  NPC conversation, the first 3 UI-target searches) only with the new Diagnostics toggle `HudDrawDumps` (default off);
+  when on, Analyse copies the records / targets and a detached worker formats and writes the file (one mutex keeps the
+  dumps in order). The UI-target search itself still runs without the file. Each source counts its own dumps; the log
+  names it (`markerWhy`; was "WORLD MARKER frame 4 of 3"). The Sleep(1) at Present is gone: the recording stops at one
+  Present (state 2) and is read at the next (also no torn in-flight records).
+- SHARED UI TARGET (HE-2): two views, draws reached the UI target and none had an eye (ne == ud) = the one full-width
+  target -- latched: no 5 s re-looks, one quiet look a minute, cleared when on / AER changes. Dashboard row "HUD placed
+  per eye" now shows `gHudPerEyeNote` ("two views: one shared HUD target, no shift (AER only)" / "on: N HUD draws
+  shifted per eye"). HUD per eye still does nothing in two views -- functional limit, not fixed.
+- hudeye per-bind work (HE-3): the reticle-layer view loop only while a layer was composited in the last 3 s; rtRes1
+  removed; RtsUavsDetour's Bind gated like OnSetTargets; the RTV cache flushed when stereo / AER flips.
+- RETICLE CHECKSUM (RH-1): Map(READ, DO_NOT_WAIT) retried for 30 Presents (then blocking), rows copied out, the same
+  byte-wise FNV-1a (identical checksums) on a worker thread (`g_hashing` keeps a view from being queued twice).
+- CONVERSATION BACKDROP (HE-4): an id is saved only after 2 separate conversations (`g_convIndex`), dropped when the
+  shader draws in gameplay, and the new "Game effects" button `ForgetBackdrop` clears them; bpvr_backdrop.txt is read by a
+  worker at Install and written by workers (was file I/O under g_convMutex on a recording thread).
+- THERMAL SHADERS (NVG-1, nvg.cpp): off by default under a NEW ini key `SaveThermalShaderFiles` (the old
+  SaveThermalShaders=1 in the user's ini / default_settings.h no longer applies); when on, the hook only queues a copy, a
+  worker lists bpvr_thermal once and skips files already there.
+- SHADER IDENTITIES WITH A REFERENCE (NVG-2): lighting / blur / heat shaders AddRef'd and kept; a re-made one becomes
+  current (NormalFor / ThermalFor bind it), up to 7 older ones still recognised; all logged.
+- NVG LENS CUT (nvgcut.cpp): SLOT AGING (NVGCUT-1) -- an eye-target counter slot with no clear for 120 frames is freed
+  (history, K = 2 reset; g_lensSlot = -1 if it pointed there); "all 8 slots taken" is logged now. PER-CONTEXT DIRTY FLAG
+  (NVGCUT-2) in the lock-free Scope table (g_ctx only past 128 contexts); OnClearDsv's eye-target test + tick only with
+  the cut on and an NVG worn. LensSplitDraw puts the game's shader back after an `inside` other than it (LS-1: the
+  thermal colour fill left HDRLighting_THERMAL bound).
+- VRS (VRS-1, vrs.cpp): on only while stereo::ViewFrustum(0) is valid (stereo frames; false 250 ms after the last); a
+  context left on is turned off at its next target change. IsGBuffer's cached view + result are one atomic word.
+- DASHBOARD (DASH-1): an image identical to the last upload isn't sent; the tab's image goes into its own D3D11 device's
+  two shared textures and only SetOverlayTexture is under the overlay mutex (SetOverlayRaw = fallback). Not done here
+  (vr_runtime.cpp, another file): skip taking the overlay mutex in the stereo loop when the screen isn't shown.
+- BACK BUFFER VIEWS (BB-1): scopeview, smaa and sharpen make their back-buffer RTV per Draw and release it at the end --
+  no view of a swap chain buffer outlives the frame, so the game's ResizeBuffers can succeed. No hooks.cpp change needed.
+- REGION COPIES (SC-1): scope view copies only each magnified eye's sampled box (the window's bounding box through Map,
+  +4 px); SMAA (+64 px across the seam) and sharpening copy only the half in AER.
+- TAA (TAA-1): a full table reuses an entry whose object lost our vtable; an object found again at a known address has
+  its entry's views reset before hooking (stale history handles); scans that hook nothing back off 30 s -> 5 min.
+- NVG LEARNING (CT-1, culltrace.cpp): the 19 learn frames are copied into ONE staging buffer and read with DO_NOT_WAIT on
+  later Presents (blocking only after 60 tries); LearnAnalyse returns false while waiting.
+- READBACK WAIT (readback.cpp): Maps whose return address is inside our DLL (`__ImageBase` .. SizeOfImage) are never
+  waited on -- the mod's own DO_NOT_WAIT readbacks had become AER spin-waits.
+- Left as is: Refresh Terrain Tiles' byte write into GRB.exe's .arch section (a guarded diagnostic, but a write into the
+  game image); staging textures not pooled in the reticle checksum; BPVR_LOG's file I/O on render threads (log.cpp).
+
+### Core slice (stereo, hooks, vehicle, vr_runtime, log, crashlog)
+- CRASH LOGGER, SELF-GUARDED FAULTS (SL-2, crashlog.cpp): faults in dxgi.dll are no longer all skipped. The handler
+  unwinds a copy of the fault context (RtlLookupFunctionEntry + RtlVirtualUnwind) through this DLL's frames; a frame whose
+  C scope table (__try begin / end / filter / __except target) covers its address is one of our guarded regions
+  (ReadBytes / WriteBytes, Guarded*, the nvg byte compares, RtSafeQword ...) and is skipped; every other mod fault is
+  logged with its dxgi.dll offset and "THE MOD'S OWN CODE". Checked in a standalone test (guarded memcpy, a deref under
+  a caller's __try, a /GS frame = skipped; a plain deref, a C++ try/catch frame, an unguarded memcpy = logged). No heap
+  in the handler (stack buffers, GetModuleFileNameW; module ranges taken at Install); a thread-local guard keeps its own
+  probing from re-entering it. The stack line lists GRB.exe and this DLL only (the system dxgi.dll printed under the
+  same name before). Each entry also flushes bpvr.log.
+- LOG WRITER THREAD (SL-6, log.cpp): lines go into a 1 MB ring (a short SRW lock, no I/O on the calling thread); a
+  writer thread writes it every 150 ms (sooner at a quarter full); a full ring is written out by the logging thread
+  (backpressure, nothing dropped); ERROR lines are written out before Log returns; the crash logger's LogFlushForCrash
+  (no allocation, never waits on its own thread, ~100 ms at most for another); the rest at exit. Lines keep CRLF.
+  bpvr.log of the last session is kept as bpvr_prev.log (only when the host is GRB.exe). Also: "update rates" Event
+  level for its first 30 lines then DETAIL; the controller tip / base lines only when the device, model or result change.
+- LOADING = FRAME SYNCS STOPPED (SL-1, stereo.cpp OnPresent): the callback counts as stopped only when no frame callback
+  ran since the previous Present AND for kLoadingAfterMs -- a 250 ms+ stall inside a frame that had its callback (the
+  pool building the eye set, a mod search) is no longer a loading screen (the 19:23:27 black flash).
+- VEHICLE STATE AGE (SL-3, vehicle.cpp / hooks.cpp): vehicle::Frame stamps the state; the XInput side (hooks.cpp AddVrPad
+  via vehicle::StateCurrent(), ApplyPad) treats a state older than 500 ms as not in a vehicle (gInVehicle too); the grab
+  is kept while stale. Seated / CurrentPhase / CurrentType unchanged for the in-frame readers (game.cpp hand-off / IK,
+  stereo.cpp steer run before that frame's Frame). Not done: Frame itself still only runs from IkFrame (game.cpp).
+- RECENTRE AT STEREO START (SL-4, stereo.cpp): the room reference survives teardowns; a stereo start recentres only the
+  first time, after a player change (PlayerGeneration), after SteamVR was disconnected, or with "Recenter + standing
+  height after menus" on -- never in a re-setup (AER switch, SL-5). The recenter press is read every frame (no second
+  recentre a frame later); the menu exit takes its recenter press back at once (the flat screen no longer re-places
+  itself in the menu delay). Logged: "stereo start: recentre ... / kept".
+- SECOND VIEW STILL LISTED (SL-5, stereo.cpp FrameUpdate): with the main view and output unchanged but the output's
+  second entry no longer our view (count >= 2 and list[1] == g_view2), the view is forgotten untouched and stereo is
+  re-set up through the re-setup path (a new view); 5 times a session at most, then stereo off. TeardownLocked never
+  touches the count when g_view2 is 0.
+- HEADLIGHT LOG ON CHANGE (SL-7): the path line only when the path / flags / atlas change (40 at Event, then DETAIL),
+  plus a 30 s DETAIL count.
+- AER PAIR RESET (SL-8): aerEye / pairValid / hbPairValid start fresh at each set-up (g_setupCount).
+- SEAT TYPE HELD (SL-9, vehicle.cpp): once a seat has had a vehicle input set (4-8), non-vehicle sets (10 / 11 UI, the
+  leaving sets) keep that type and scheme -- no car flip, no grab reset.
+- HOOK BATCHES (SL-10, hooks.cpp): this file's hooks are created + MH_QueueEnableHook'd and enabled by one MH_ApplyQueued
+  per batch (XInput: 12 hooks, one freeze; swap chain + window rect; Present alone), falling back to one-by-one if a pass
+  fails. Order: swap chain hooks -> nvg shader hooks -> the d3d11 installers (still one MH_EnableHook each: other files)
+  -> Present last. The `if (ctx && dev)` block got its braces.
+
+### Mesh hide reworked + game-1 F2 / F3 / F4 / F9 (game.cpp, settings) -- 2026-12-15
+- **Facts used (mesh investigation + verification):** every head item incl. caps / glasses / neckwear / NVG pieces is a
+  skinned mesh component (vtable `GRB.exe+45E2BD0`) on the player entity. Handle record `[comp+0x38]` = {object, +0x8 a
+  count, +0xC bit 31 loaded + 24-bit add/release count (`GRB.exe+2B874F0` / `+2B87590`), +0x10 piece id}. Piece bone list =
+  `[obj+0x38]` (8-byte entries, hash first), **u16 count `[obj+0x40]`, capacity `[obj+0x42]`**. Skeleton record word 4:
+  high byte kind (04 face), low byte rig layer; the Neck subtree (159-379 on 596 bones) = 192 x 0406 face (incl. throat
+  373-379), Neck/Head, gear layers 0108 (NVG, 3 bones 357-359) / 0109 / 010A (other headgear), helpers 0102 / 0504 / 0105 /
+  0507. Component flags u16 `+0x58` bit 0x04 = hidden (also the game's ADS hide); mesh vtable `+0x1E8` = `GRB.exe+602A30`
+  clears it on (re)activation. The bone A8D41082 ("hat bone") is probably a chin / jaw helper, not a hat socket; Prop_Head
+  161 is the head socket.
+- **`meshhide` (game.cpp, replaces MeshHideFrame):** `MeshHideStep(stereo)` runs every frame from `HudScaleFrame` (stereo.cpp
+  FrameUpdate, stereo or not) -- no longer inside ExactHeadPoint. Own skeleton read (`ExactLocalPose` -> `[local+0x240]`,
+  records `[skel+0x70]`) on pointer / count change: per bone F face / C core / G gear / O other head / body. Per piece (cache
+  by id + skeleton bone count; unread pieces -- record not loaded -- retried every 1 s): F/C/G/O/B/X counts; head region =
+  F+C+G+O >= 85%; auto class by F/(F+C+G+O): >= 0.8 skin, <= 0.2 or G > half accessory, else unsure. Decision (head pieces,
+  Head setting on): hide whole body > per-piece override > the NVG's gear piece stays > Hide whole head > forced skin (eyes
+  `165C84C88F5`, mouth `165C84C8910`) > named ids (kMeshSlotIds: Glasses / Neckwear / Headwear accessory, the other head
+  ids skin -- named head ids always go by class while the setting is on) > auto class > "Unsure pieces". Other pieces /
+  Head Off: the buttons (named id slot, else MESH PIECE BONES group slot).
+- **Engine (F4, MISSED 3/4/8):** pieces we hid kept as (component, id); only our bits cleared; only components read from the
+  player's list this frame are written; only the u16 at +0x58; a new player entity (`ReadGate().localPlayer`, vtable
+  `GRB.exe+46A1368` checked) drops them unwritten. Stereo down (flat, menus, photo mode, loadout preview) = every piece we
+  hid shown again. Decisions + log listing rebuilt only on a change of pieces / skeleton(s) / settings; no 32-piece cap.
+- **ADDED PIECES / NVG (F2):** prevIds / added / gNvgModelKey / the NVG set reset per player entity; the NVG = a known
+  NVG (`FindNvg`) else the added pieces skinned to gear bones that aren't head skin (same key hash as before); only those
+  pieces are exempt from hiding. Limit: an NVG model without gear bones is found only through a saved NVG profile.
+- **piecebones (MISSED 2):** own bone list read with the u16 count at +0x40 (the 3-miss read as the fallback); cache keyed
+  by g_ik's bone count too (searched again when the skeleton changes).
+- **Settings:** `MeshHead` (per view profile; Choice Off / Hide head, keep accessories / Hide the whole head; P1-P3 default
+  1, P0 0, masked in Third Person), `MeshHeadUnsure` (global; Show default / Hide), per-piece overrides
+  `MeshPiece.<hex id>=1 show / 2 hide` (global, settings.cpp `g_meshPieceOverrides`, game thread copies on a generation
+  change); dashboard rows "Head piece" (live selector over the head pieces, name = "n/N class[!] short-id F C G") and "This
+  piece" (Auto / Show / Hide). While the dashboard draws the selector (EntryVisible stamps `gMeshPieceRowSeenAt`), the
+  selected piece blinks 0.4 s / 0.4 s. With Head on, the head buttons (0, 2-11) are hidden. Slot 7 renamed "Eyes"; shipped
+  defaults (settings.h + default_settings.h P1-P3) hide '4', Eyes, Hair, Facial hair. CUTSCENE HEAD VIEW keeps the user's
+  own Head setting (`gUserMeshHeadMode`).
+- **Mesh list (Write mesh list):** + the player entity's handle record; per piece component +0x08 / flags / +0x5A / +0x5C,
+  record +0x8 / +0xC decoded, F/C/G/O/B/X + A (bones outside the anchor head mesh = the piece with most face bones >= 100),
+  class + rule + decision, head pieces' bone indices with category letters; the skeleton's Neck subtree (index, parent,
+  type, hash, category, name); links of type 1 (`[link+0x10]`) and type 2 (`[link+0x18]`) to the owner's OR the player
+  entity's handle, each with `+0x28` / `+0x30` printed and `+0x28` followed while it is a valid link (3 deep; layout
+  unknown); ReadVt for component vtables ("on our copy"). Still a button on its worker thread.
+- **F9:** ToggleWatchFrame + InstallFiringTrace behind the new Diagnostics toggle `WatchToggles` ("Watch flag flips + fire
+  trace (log)", default off); off again = the firing interface gets the game's vtable back (only while it holds our copy);
+  the watch list is rebuilt fresh when it turns on.
+- **To test:** the new character + main character in P3 (head gone incl. eyes / '4' / hair / beard, caps / helmets /
+  glasses / NVG kept); the mesh list on bare head, cap, helmet, glasses, bandana, NVG on/off, long hair + beard (thresholds
+  0.8 / 0.2 are unverified); menu / photo mode / stereo off -> whole body back; NVG lens cut after putting an NVG on in the
+  menu and after a respawn; the blink and overrides.
+
+### game-1 F1 / F5 / F6 / F7 / F8: stale game pointers + reload / facing fixes (game.cpp) -- 2026-12-15
+- **LIVE AIM INTERFACE (F1):** `LiveAimIface()` -- g_aimIface only while (a) the PlayerGeneration() it was stored in
+  (`g_aimIfaceGen`, set at both stores in InstallAimTargetHook) is current and (b) the interface still holds our vtable copy
+  (`&g_aimVtCopy[1]`) at +0. Else g_aimIface AND `g_aimDescObject` (the ADS AIM BEHAVIOR chooser) are cleared (log "vr aim:
+  the aim interface ... forgotten", 20 max). NoRecoilFrame (writes +0x4B0 / +0x170) and AimBehaviorFrame (writes the
+  chooser's vtable) take the interface only from it. InstallAimTargetHook (haveGun frames, earlier in IkFrame) re-stores
+  the new player's, so the gap is only the frames with no usable gun. AdsAimTrace (reads only) unchanged.
+- **RELOAD ACTION ALIVE (F5):** `ReloadActionListed(act)`: -1 not a reload action (vtable), 1 listed in its action manager
+  (act +0x38, vtable GRB.exe+48CE330; lists +0x20 / +0x2A and +0x78 / +0x88 / +0x98 with u16 count +0xA, all states), 0 not
+  found. Live 12-14 (action watch): the held reload action stays listed from the catch to the seat and leaves one frame
+  after it. ManualReloadFrame checks this reload's action (reloadAsked; askReload clears g_mdAction) each frame in kEmpty /
+  kHolding: seen listed once and then not (or -1) = gone -> g_mdAction cleared (CAS), `r.actGone`; in kEmpty THE GAME
+  DIDN'T RELOAD returns the magazine to the gun at once (log "the game's reload action ended before a seat"); at the seat
+  the finish / the timer write only go to a live action (one never seen listed keeps the old vtable-only test), else
+  "finish at the seat: ... the seat refills nothing". A kHolding seat after a cancel still refills nothing (no new reload
+  is asked -- not done, the game's no-animation reload path is unproven).
+- **GUN DROPOUT GRACE + GUN CHANGE CLEANUP (F6):** gunEnt 0 with a reload in progress waits up to 1 s for the same gun
+  (nothing of ours written, firing blocked, finish held; logs "the gun left the hand while ..."), then the reset as before.
+  The reset now releases `g_reloadSeatPending` itself, and shows the old gun's magazine piece again whenever that gun is
+  alive (GunEntityAlive with the item / owner / slot recorded while it was the cached gun) and the piece is still among
+  its GunMeshPieces -- not only while the cache still names it; no recorded item = the old rule (cached) + the piece test.
+- **FIRE ACTION CHECK (F7):** FIRE READY AT THE PULL repeats the scan's test before each +0x130 write (vtable in
+  kFireActionVts, ResolveHandle(+0xD8) == the scanned weapon component or player entity); a failed one is dropped from
+  g_fireActions and a rescan asked (at most every 10 s; log "fire action: ... failed its check", 20 max).
+- **ROWS ARE FIXED (F8):** CheckFacing no longer sets g_frameColumns (rows, proven live twice); log-only, on foot only (not
+  gInVehicle / vehicle::Seated()), again per new player entity, 6 results a session max.
+- **No new settings.** To test: normal manual reloads (seat refills, log "finish at the seat: the reload action ... ends
+  now"); a vault / climb or a quick sling mid-reload (< 1 s keeps it, longer resets with the magazine back in); a weapon
+  swap with the magazine out (old rifle shows its magazine when drawn again); a respawn / fast travel / save load (log
+  "aim interface ... forgotten (the player changed)", then recoil still removed once the gun is in hand); a hit reaction
+  or dive while the magazine is out (look for "the reload action ... is gone").
+
+### game-2 F1-F10: reload watch / magazine handle / trace stubs / move speeds / scope glass / smoothing (game.cpp) -- 2026-12-15
+- **RELOAD ACTION WATCH GATED (F1, ReloadActionFrame):** the whole watch (its log, the full-memory ScanQwords scans, path
+  learning, per-frame reads) runs only with "Reload trace (test)" (`ReloadTrace`, built-in default 0). `g_raIds` (the STACK
+  CATCH's and SigFindAction's ids) are still stored every frame; `g_raCaught` is dropped while gated. With it on: a weapon
+  change = a non-zero component unlike the last non-zero one (was: every switch, FindGun's 0 during +0x3C0 counted), and a
+  pull never scans (the stack catch has the action at ~+160 ms). 31 scans / 69 s of full-memory reads per hour gone.
+- **THE GAME'S OWN HANDLE (F2, MagDropFrame / MdRetarget):** MdHandleScanThread (a ~3 s full scan per body for "handle
+  objects" whose filter let junk through) and its globals are removed. Mode 2 retargets the drop's bone reference through
+  `g_ik.ownerHandle` (= `[gun link+0x18]`, set by IkFrame while the gun is a type-2 attachment to the owner), and only after
+  `MdHandleOk`: `[h]` = the owner, `[h+0xC]` < 0, 0 < `[h+8]` < 1e6, not the null handle -- then the game's bone-valid test
+  (AE8800) on the new reference, then MdHandleOk again right before InterlockedIncrement(h+8). Any failure = the game's
+  own drop from the gun's magazine bone (logged).
+- **GUARD ARMED ONLY WHERE IT BLOCKS (F3, SideFlagFrame):** `sidewatch::Watch` only under the VEH's block condition
+  (`kBlockAutoShoulder && (kFirstPerson || kHeadBoneView) && FirstPersonFeatures()`), else disarmed (Third Person). Guard
+  faults on the page counted (`sidewatch::g_pageHits`), logged every 5 s with "Log frame timing" ("shoulder side watch: N
+  guard faults ... armed / disarmed", 2000 lines max). SideFlagFrame reads +0x18DC once a frame (was twice: each read trips
+  our own guard). Not done: caching the side from the VEH (a read inside the single-step handler can trip a guard another
+  thread re-armed).
+- **SMOOTHING CLOCK (F4, HbAdjustAnimation):** dt from NowSeconds (QPC), clamped 0..0.1 s; dt ~0 keeps the smoothed state
+  (the reset to raw is only for a bone not yet smoothed). g_hbBoost uses the same dt.
+- **MOVE SPEEDS IN THIRD PERSON (F5, AnimRequestFrame):** the animation-input stubs are installed in Third Person too while
+  "Custom move speeds" is on (were first person only, so Third Person depended on an earlier first-person profile). The
+  ADS-edge logging windows stay first person; every first-person part of the stubs keeps its own FirstPersonFeatures() test.
+  Third Person with "Third person head look" off: IkFrame stops early, no stubs, the game's speeds (unchanged).
+- **RETIRED DIAGNOSTICS IDLE (F6):** AdsBoneTrace returns while no window is open (its window was retired 2026-12-14 with
+  `if (false && ...)`; it still read the whole pose twice a frame under g_ikMutex). GRAPH INPUT DIFF (GdBucket -> GdPush /
+  GdFrame) only with the Diagnostics toggle "Log movement starts / stops" (`LogMovementTrace`, default off) and stops for
+  good after its 8 logs (`g_gdDumps`).
+- **OPTIC RE-CHECKED (F7, ScopeGlassFrame):** the optic's component and slot are cached with node and mesh; before every
+  LOD write and the restore, `[gun+0x90][slot]` -> component, `+0x40` -> node, `+0x28` -> mesh are re-read. A break = cache
+  and g_opticResId dropped, nothing written / restored (log "not where it was" / "no longer on gun", 20 max), searched again.
+- **DRIVER CHECKED (F8):** `g_msDriver` is `std::atomic<uintptr_t>`; MoveSpeedWatch clears it (CAS) the moment it no longer
+  matches the input object; `MoveSpeedFrame(obj)` calls the game (GRB.exe+295B480 / +20AA220, now in `MsStatComponent` under
+  SEH) only while `MsMatches(drv, obj)` (or g_sigObject). Not done (MISSED 5): MoveSpeedWatch / MoveSpeedFrame still run on
+  whichever thread pushes the graph input, with static locals.
+- **TRACE STUBS ONLY WHEN USED (F9) + UNTRACE ONLY THE LIVE (MISSED 2):** `ReloadTraceWanted()` = `kReloadTrace ||
+  (kManualReload && FirstPersonFeatures() && kMagDropHold != 0)` in ReloadTraceFrame and ReloadTraceOpenTrace. Turned off
+  (e.g. first person -> Third Person), `RtUntraceAll(entity, comp)` writes the game's vtable back ONLY into objects
+  reachable now: this frame's player entity and weapon component, and each traced gun (`g_rtGuns`, remembered with its item)
+  whose item's entity handle (+0xD0) still names it -- the gun, its current components, its item, the item's firing
+  component. Others (dead bodies, freed guns, dropped magazines) just lose their label and, if alive, keep the pass-through
+  copy. Labels are pruned at every 2 s retrace (objects no longer on a copy of ours; reads only).
+- **REFERENCE POSE RETRY (F10, TpRefFromRoot / SeatHeadRotation):** a failed reference-pose read is retried every 0.5 s for
+  the same skeleton (was: latched until the owner / bone count changed); failure logged once, success "on a retry".
+- **No new settings rows** (reused: ReloadTrace, LogMovementTrace, LogFrameTiming). Not touched: MISSED 1 (seat-pending
+  finish hold -- game-1 F6 releases it in the reset), MISSED 4 (dlgcam's fixed 256-slot copy).
+- **To test:** manual reloads with Magazine drop 2 -- with the gun's magazine not following the hand, look for "the drop's
+  bone moved ... through the player's handle" (or a "dropping from the gun's magazine bone (...)" reason); no "reload action
+  scan" / "magazine drop hold: ... places hold" lines and no hitch at spawn / weapon switches; first person -> Third Person
+  -> first person (log "reload trace: N objects back ...", "reload trace: off (...)"; reloads still caught after coming
+  back); custom move speeds in a Third Person profile started fresh (game launched in it); the "shoulder side watch: N guard
+  faults" lines in first person vs Third Person (should stop / be "disarmed"); cover still doesn't swap shoulders in first
+  person; profile 3 Root / Hips smoothing (smoother, no pops); scope glass on rifles with optics + gunsmith optic swaps.
+
+### game-3 S4-1..S4-6: head-bone neutral, game frame, reticle candidates, investigation traces, attachments, menu watch (game.cpp) -- 2026-12-15
+- **HEAD NEUTRAL FROM THE REFERENCE POSE (S4-1 + the verifier's recenter case, HeadBoneEye):** the eye offset's neutral is
+  `g_headBoneRefRot` (the Head bone of the reference pose `[owner+0x1F0]`, root at identity + kRootBaseFacing -- read in the
+  same ExactHeadPoint call that sets g_headBoneOwner) at a new skeleton AND at each recenter. Was the live head of the
+  skeleton's first read (before IkFrame hooked it: the spawn / get-up animation, 15-68 deg off in the 2026-12-14 log -> eyes
+  4-12 cm off until a recenter), and at a recenter last frame's pose already carrying our head edit. Fallback when the
+  reference can't be read: the live head, taken again once 2 s into the skeleton. Log "the head's neutral taken (...) from
+  the reference pose's Head ... (the live head ..., N deg from it)".
+- **GAME FRAME (S4-2; also core SL-3 / MISSED 2):** IkFrame's non-IK systems are functions now: `WorldFrame(entity, owner,
+  haveGun)` = weaponwatch::Frame, dlgcam::Frame, the vehicle check (vehicle::Frame, the only gInVehicle writer; moved
+  verbatim) and `GunSystemsFrame(entity, haveGun, gun, gunInHands, pos, rot)` = VR aim hooks / UpdateGunAim, AdsAlignFrame,
+  the reticle reader, g_scopeMode / g_gameSight, OpticsFrame, FireGate, ScopeGlass, ReloadTrace / ReloadAction, ToggleWatch,
+  NvgStateSearch, SideFlag, GunParts, AnimRequest, NoRecoil, AimBehavior, NoSpread, gAimNote (same order; BodySlotsFrame now
+  just before them). IkFrame calls them as before (same lock); `GameFrame()` (HudScaleFrame -> stereo FrameUpdate, every
+  frame, game thread) runs them itself, under g_ikMutex, when IkFrame didn't reach them the frame before (`g_sysFrame /
+  g_sysIkFrame / g_sysFallbackFrame`, `SystemsHere()`): Third Person with head look off (incl. the temporary profile 0 of
+  conversations / cutscenes), every body feature off, stereo down -- while the player camera is up and no back menu. Never
+  twice in a frame; one frame without at a switch. No pose read there: gunInHands = false (no VR aim gun frame, no optic
+  window). Log "game frame: the game systems ... run from the pose read / from the frame update / paused". Note: game-2 F5's
+  "Third Person with head look off: no stubs" no longer holds -- AnimRequestFrame now runs there too (custom move speeds).
+  Not done (MISSED 1): the systems still run inside g_ikMutex in IkFrame -- measure with perf::kPoseEdits before moving them out.
+- **RETICLE CANDIDATES (S4-3 + MISSED 2 / 4):** no COM call on a view pointer read from game memory any more. The RETICLE
+  REGISTRY keeps every hashed, non-known reticle-shaped view held as a candidate (`g_heldCand`: view, hash; own budget 32 MB
+  / 1024) for as long as the game holds it (every 5 s: AddRef + Release through our reference, count 1 = the game let go ->
+  released; also released when the cache holds the same view). FindReticles collects pointers only (no TextureDesc), every
+  read through a PageCache (no guard / no-access page touched). The worker keeps only views `HeldReticleView` (pointer
+  compare against the cache, its queue, the registry queue and the candidates) matches; the game thread re-checks each
+  frame, promotes a found candidate into the cache (`PromoteCandidate`, a "discovered" reticle as before) and publishes ONLY
+  cache views (held for the session): learnt -> CacheFind(hash), "the only one" -> CacheFind(its hash). The list is cleared
+  on gun / sight / scope mode / optic change (`g_retGen` drops a search started before it); no gun -> `ReticleReaderFrame(0,
+  ...)` publishes 0. Periodic search (5 s) only for 60 s after a change and not once the learnt reticle is cached.
+  SaveLearnt writes bpvr_reticles.txt on a worker (newest text wins).
+- **INVESTIGATION TRACES (S4-4):** new Diagnostics toggle `LogInvestigationTraces` ("Log body / ADS / shot / gun traces",
+  `settings::kInvestigationTraces`, default 0) gates AfterUsCheck, ChestWatch (both call sites), ChestLeakWatch,
+  BodyCameraTiming, ShotMotionCapture (+ ADS aim / pos / root / torso), AdsWatchFrame, CameraChestWatch (its 120-line cap now
+  before g_ikMutex), WHO POSES THE GUN (InstallGunMagHook) and the ATTACHMENT STATES dump (+ a 30-dump cap).
+- **ATTACHMENTS / KEYS ONLY ON CHANGE (S4-5):** AttachApply returns at once unless kAttachMove, some socket has an offset /
+  turn for this gun, or a socket still holds our write (the verifier's exact condition). GunSkeletonKey cached in
+  GunSystemsFrame until g_gunHashes / g_gunParents change. The by-name hand bone and gIkHandNote rebuilt only when the
+  owner / bone count / chain changes.
+- **MENU WATCH BACK-OFF (S4-6, MenuWatchThread):** the global (ManagerFromGlobal) is checked every 0.25 s while there is no
+  manager; ScanForManager only once a local player was seen (PlayerGeneration() > 0) and the global failed 5 s, then 10, 20 ...
+  160 s apart, 8 scans at most per missing spell (log "scanning memory for it (n of 8)").
+- **To test:** profile 3 load / respawn: eyes in the right place from the first second (no recenter needed), recenter
+  changes nothing visible; Third Person with "Head and neck follow the headset" off: board / leave a vehicle ("vehicle: in a
+  vehicle" lines), a conversation (dialogue camera moves), "game frame: ... run from the frame update" in the log; first
+  person scopes: the game reticle still shows on learnt optics and on a new optic after one ADS, after gunsmith / weapon
+  swaps; registry log "candidates: N held"; no "who poses the gun" / "attachments:" / "ads pos" lines unless the new toggle
+  is on; boot: no "scanning memory" lines before the world.
+
+### Integration of the 2026-12-15 review fixes (build check)
+- Full `build.ps1` clean (no errors, no warnings) before and after the items below.
+- **DASH-1 follow-up (vr_runtime.cpp RunSession):** the stereo branch takes `dashboard::OverlayMutex()` only while
+  `screen.shown` (HideScreen did nothing once hidden, but the lock was taken every headset frame against the tab's upload).
+  `screen` is local to the worker thread, so the read needs no lock.
+- **Cross-file declarations moved into headers:** `bpvr::LogFlushForCrash()` into log.h (was declared in crashlog.cpp),
+  `bpvr::vehicle::StateCurrent()` into vehicle.h (was declared in hooks.cpp).
+- **default_settings.h:** the dead `SaveThermalShaders=1` line removed (NVG-1 moved the toggle to `SaveThermalShaderFiles`;
+  the old key was ignored).
+- Note: game-3's GameFrame runs WorldFrame (vehicle::Frame included) when IkFrame doesn't, so the core slice's SL-3 caveat
+  "vehicle::Frame only runs from IkFrame" no longer holds while the player camera is up; and game-2 F5's "no stubs in Third
+  Person with head look off" is superseded (AnimRequestFrame runs from GameFrame there).
+
+### Follow-up to the review fixes' own review (2026-12-15)
+- Head class: an ACCESSORY needs positive evidence -- gear-dominant, or face <= 0.2 with gear bones or mostly HAT BONES
+  (Skel::hat: 'other head' bones in the Neck's subtree outside the Head's, 365-372). Head + Head-helper pieces with few
+  face bones (hair, ponytails, rigid glasses) are UNSURE, so "Unsure pieces" / "This piece" decide them.
+- Added-pieces NVG rule: needs the NVG's own layer (Info::nvgLayer: gear bones with type low byte 0x08), not 0109/010A.
+- Mesh hide prune: a component still in this frame's list whose resource id changed gets our 0x04 cleared before it is forgotten.
+- Head reference pose read retried every 0.5 s while it failed; HeadBoneEye re-takes the neutral once it succeeds.
+- GameFrame falls back only after IkFrame missed 3 frames (one failed pose read no longer drops ADS-from-alignment / optic).
+- MeshHideAfterSetup (game.h) runs the hide again right after SetupLocked succeeds: no head on the first stereo frame.
+- crashlog: bpvr.log flushed (at most every 50 ms) also for faults at a seen rip and past the entry cap (never for our
+  own guarded reads). log.cpp: bpvr.log becomes bpvr_prev.log only when >= 256 KB.
+- The "Refresh terrain tiles" byte (GRB.exe+5A4F6F1) is in .arch = the game's read-write data section (flags C0000020),
+  not code; .xcode (read-only) holds the vtables.
+- (verifier's corrections) The crash-time flush is rate-limited to once a second, not 50 ms. bpvr.log also becomes
+  bpvr_prev.log when the last session left anything in bpvr_crash.log (read in OpenLog, before crashlog::Install empties
+  it), so an early crash's short log survives. Known gap left: a hidden piece whose component briefly drops out of the
+  list while a new resource streams in is forgotten with our bit still set (the game's own ADS exit clears it).
+
+## Batch 2 (2026-12-15)
+
+### Real crouch -> the game's crouch (First Person Head Bone + Head bone IK; untested)
+
+Plan: scratchpad inv2/crouch.txt section 2, with the review's corrections C1-C11 (verify1.txt). Fixes the double crouch
+(the IK's hips dropping under the game's own 35-46 cm crouch: eyes 0.74 m).
+
+- **Stance**: anim graph int `0x8ACFFE95` (0 stand, 1 crouch, 2 prone). `RealCrouchGaitFrame(obj)` reads it each frame in
+  the aim-offset push (SigHit, after MoveTraceFrame) through the ORIGINAL read slot `g_sigOrigCell[3]` on the hooked
+  input object. It checks `obj == g_sigObject` and runs in `__try` (`realcrouch::StanceRead`).
+  - C1: never `GRB.exe+AE00D0` on obj. That function takes the component+0x110 holder; obj is `[component+0x110]`, with
+    our table copy.
+- **Tap**: B for at least 120 ms AND at least 2 XInput polls, never longer than 250 ms (the prone hold is about 430 ms or
+  less).
+  - It is ORed in `hooks.cpp AddVrPad` after SlotPadButtons. B there is always the game's B (the mirror swap happens
+    earlier, in vr_input). Not in a vehicle or the drone.
+  - `game::RealCrouchPress()` counts the polls that carried it (C6).
+  - At press time a menu page (`MenuPageId() != 0`, and -1 counts as a menu), `gSceneView` or `gTemporaryProfile` drops
+    the tap, or ends it if it already started (C7).
+  - `game::NoteUserCrouchButton()` records your own B before ours is added.
+- **Decision** (`RealCrouchIk`, in HeadBoneIk right after H0, under g_ikMutex; the shared state is atomics, C11).
+  - You are DOWN when the headset pivot (d.z) is `RealCrouchDownCm` below the standing eye height for `RealCrouchHoldMs`.
+    You are UP again above `RealCrouchUpCm`, which is clamped to at least 5 cm less than the down line.
+  - A tap needs all of these:
+    - the stance is fresh, is 0 or 1, and differs from you;
+    - not stopped, not paused, no manual override;
+    - this stance's last tap was not refused;
+    - our last tap was at least 1.5 s ago, and your B has been up for at least 0.3 s;
+    - on foot, not in a vehicle or the drone;
+    - speed level (`g_ghGame[3]`) is not 3 (sprint);
+    - not in cover (`coverblock::g_inCover`);
+    - no special move;
+    - only action classes `4845940` / `4A39150` are running (C5; `actionwatch::g_otherClass` / `g_readTick`, set in
+      actionwatch::Frame);
+    - no menu page, no scene or conversation;
+    - the hand-off is below 2;
+    - for a crouch tap, the standing head has been learnt.
+  - A stance change after your own B sets a manual override (no taps until you next cross a line).
+  - A refused tap is never repeated until you next cross a line (C6). A tap is refused when polls carried it but the
+    stance had not moved 850 ms after its start. If the stance can't be read at that point, the tap is treated the same
+    way. Three refusals in a row pause the taps for 30 s.
+  - Hold mode (C10): stance 0 -> 1 -> 0 within 0.6 s of our crouch tap, without your B, stops the feature until the
+    setting is turned off and on again.
+- **Standing head Hs**: the animated Head's z, run through a 3 s EMA. It samples only while the game stands, on foot, not
+  sprinting, not in cover, no special move, w = 0. Ready after 1 s of samples. Reset only for a new animation owner (C3:
+  a bone-count change from NVGs does not reset it). While w > 0 and Hs is not ready, liveDrop is frozen.
+- **Offset**: `d.z += w * liveDrop`, where `liveDrop = clamp(Hs - H0.z, 0, 0.8)`. The head target becomes Hs + your
+  real dz.
+  - Latch L is set when you are DOWN with stance 1, or when our crouch tap is less than 0.6 s old.
+  - L clears when the stance is 0 with liveDrop under 3 cm, on prone, or when an offset gate fails (C2: off foot, a
+    special move, a scene or conversation, the setting). A held-back tap never clears it.
+  - While the stance is stale, w is held.
+  - w eases toward L over 0.15 s plus 1 s per metre of liveDrop.
+- **IK**:
+  - The hip clamp's lower bound is `-riseCap`. riseCap = w x `RealCrouchRiseCm`, limited per leg so that hip joint to
+    foot is at most 0.97 (thigh + shin).
+  - The hips step runs on `drop != 0`, the legs step on `fabs(drop) > 0.0005`.
+  - Step 3b: the Head's local position is lifted up only (C4), by `clamp(T.z - head.z, 0, w x RealCrouchStretchCm)`.
+  - With w = 0 the IK is exactly what it was before.
+- **Settings** (Body column, group "Head bone IK", per profile, shown in P3 only). Rows 2-6 are hidden while RealCrouch
+  is off; that check comes before the head-bone rows' own `return true` (C9).
+  - `RealCrouch` "Real crouch crouches the game", default 1. Its note is the live status (`gRealCrouchNote`). It needs a
+    standing eye height above 0.
+  - `RealCrouchDownCm` 30.
+  - `RealCrouchUpCm` 18.
+  - `RealCrouchHoldMs` 150.
+  - `RealCrouchRiseCm` 10.
+  - `RealCrouchStretchCm` 20.
+  - Diagnostics: `LogRealCrouch` "Log real crouch (per frame)", default 0.
+  - default_settings.h: P0-P3 keys added.
+- **Log lines**:
+  - `real crouch: stance read 0x8ACFFE95 = N (input object ..., the graph's original read slot GRB.exe+X)`
+  - `real crouch: ON -- ...`, or `OFF: no standing eye height ...`
+  - `real crouch: standing head learnt X cm (N samples)`
+  - `real crouch: head -38 cm -> DOWN (crouch below 30 / stand above 18); gait 0 -> B tap #N (standing head ...)`
+  - `real crouch: gait 0 -> 1 (our tap | your B | the game's own, N ms after our tap #N)`
+  - `real crouch: tap held back: sprint | cover | special move | action GRB.exe+X | manager not found | menu | scene |
+    your B | vehicle / drone | prone | not learnt | hand-off | manual override (your B) | the last tap was refused | paused
+    ... | the game's crouch is hold-to-crouch ...`
+  - `real crouch: tap #N didn't take (...) -- not repeated until you cross a line again | 3 in a row: taps PAUSED 30 s`
+  - `real crouch: tap #N not delivered (...)`
+  - `real crouch: STOPPED -- ... HOLD ...`
+  - `real crouch: offset ON | off (...)`
+  - Every 2 s while w > 0: `real crouch: w ...; standing head ..., animated ... (game drop ...), real ... -> target ...;
+    hips ... (rise cap ...), head lift ..., miss ... cm`
+  - With LogRealCrouch on, for 2 s after each tap or stance change: `real crouch frame: ...`
+  - The event lines are capped at 2000, held-back at 300, the 2 s line at 3000, frame lines at 20000.
+
+### Grip slots: game input actions, rear hip slots, primary stowed on the stomach (2026-12-15; untested)
+Plans: scratchpad inv2/actions.txt, slots.txt, with verify2.txt's corrections. Files: settings.h / .cpp, default_settings.h,
+game.cpp / .h, slotview.h / .cpp, hooks.cpp.
+
+- **Game input actions on the grip slots** (game.cpp SLOT GAME ACTIONS, `SlotActionsFrame`):
+  - The action list keeps 0-14 (the pad buttons, unchanged) and appends: 15 Weapon primary 0x3E, 16 Weapon sidearm 0x3F,
+    17 Weapon secondary 0x40, 18 Swap weapon (game's delay) 0x3B, 19 Sidearm toggle 0x41, 20 Next weapon 0x3C,
+    21 Previous weapon 0x3D, 22 Holster 0x53, 23-31 Item 1-9 = 0x1E0-0x1E8, 32 Cycle items 0x44, 33 Cycle items (d-pad left)
+    0x42, 34 Cycle vision 0x43, 35 Toggle HUD 0x17C, 36 Custom game action id. Append only: the saved value is the index.
+    A later mod action ("Swap headgear") goes at 37. Tables: `kSlotActionNames / kSlotActionMask / kSlotActionGameId`,
+    each checked against `kSlotActionCount` (37) by a static_assert.
+  - The queue: `GRB.exe+1248270(mgr, id, -2)`, where mgr = `[GRB.exe+5A67238]`.
+    - Checked first: vtable `GRB.exe+46BAA80`; byte mgr+8 != 0 (its update `GRB.exe+12338E0` runs); id < 0x2A0; the pending
+      count u16 mgr+0x6E6 < 64; the pending list (+0x6DC) readable.
+    - The call sits in `CallQueueGameAction`, a `__try` function of its own. A fault sets `g_slotActionsOff`: the slot game
+      actions are off for the session, and the pad actions keep working.
+  - Threads:
+    - `BodySlotsFrame` (IkFrame, g_ikMutex) hands each press edge's id to `g_slotTap[side]`, and a held custom id to
+      `g_slotHold[side]` (honoured while stamped within 250 ms).
+    - `SlotActionsFrame` runs at the end of `GameFrame` (FrameUpdate, game thread), outside g_ikMutex. Stereo's g_stateMutex
+      is held there; that is safe because the game's +0x6E8 sections make no callouts.
+    - It is skipped in a FrameUpdate that the Present fallback drives. hooks.cpp `OnPresent` brackets `stereo::OnPresent`
+      with `game::SetInPresent(true/false)` (a thread_local), because Present and the frame callback run on the same thread
+      (13532).
+  - Gun-hand rule: `SlotResolve(s, p, side)` skips a slot whose action is a weapon id (0x3B-0x41, 0x53;
+    `settings::GunHandGameId`) for the hand that isn't `s.weaponSide`. The off hand's reload misses into a stomach box no
+    longer swap weapons. Items, the HUD toggle and the custom id answer either hand. The callers are BodySlotsFrame (side),
+    the hover (side) and ManualReloadFrame's pouch test (`off`).
+  - Re-queue: only the direct selects 0x3E / 0x3F / 0x40, and only while the game's update took the id (pending 0) but
+    nothing asked for it.
+    - It stops when the game asked, or when the current weapon item (weapon component +0x1B0) changes.
+    - At most 6 tries; after 12 frames still pending it is given up.
+    - No other id is ever queued twice.
+  - Gate: the same as the pad actions (wherever BodySlotsFrame runs). Third Person is logged once.
+  - Custom rows (per slot): `Slot<n>GameId` "Game action id" (Int 0..671, outer step 16; its note shows the hex) and
+    `Slot<n>GameHold` "Hold while gripped" (queued every frame while the grip holds the slot).
+    - Shown only for the selected slot with its action at "Custom game action id"; never for the pouch.
+    - EntryVisible now parses the slot number with `atoi` (the old one-digit parse read "Slot10" as slot 1).
+  - Defaults (settings.h and default_settings.h's Slot<n>Action lines; the user's own ini still overrides them):
+    Slot0/1 stomachs 15, Slot6/7 shoulders 17, Slot4/5 hips 16, Slot3 right chest 23 (Item 1), Slot2 left chest 24 (Item 2),
+    rear hips 0.
+  - Diagnostics button `WriteInputBindings` "Write input bindings (bpvr_input_bindings.txt)".
+    - Walks the pushed layers (mgr+0x718, count +0x722) and every registered context (mgr+0x724, count +0x72E; 12-byte
+      records).
+    - For each context: id, vtable and blocker. For each action: the id, whether it was asked / on this frame, and each
+      binding object (+0x14 device, +0x80 swap, +0x90 -> inputs at +0x50 / +0x5A), with each input's device and its u32
+      codes (+0x38 / +0x42) and alternative codes (+0x44 / +0x4E). Also mgr+0x630.
+    - Collected on the game thread, written by a detached thread.
+- **Rear hip slots** (settings.h):
+  - `kSlotCount` 11; 9 "Left hip rear" {-15, -19, -6}, 10 "Right hip rear" {15, -19, -6}. Size {16, 16, 22}, priority 4,
+    action None. No overlap with the front hips.
+  - `kSlotBone` (enum SlotBone) replaced game.cpp's 9-entry anchor list and the `(i == 4 || i == 5)` frame choice: kOnHips
+    takes the hips' frame, every other bone the chest's.
+  - Every per-slot table is sized by its initializer, with a static_assert against kSlotCount.
+  - `kSlotEditNames`: the gun's boxes are now 11 and 12. Rows: `BPVR_SLOT_ROWS(9)` and `BPVR_SLOT_ROWS(10)`.
+  - `slotview::kBoxes` is 18.
+  - The overlay budget:
+    - A slot of priority 0 is never valid, so no overlays are made for it.
+    - With "Show grip slots" off, slotview's thread destroys every face overlay it made (`DestroyAll`); they are made again
+      when the view comes back on.
+- **Primary stowed on the stomach** (game.cpp STOWED PRIMARY):
+  - The bone: hash `0x48674E6D` (bone 509, or 517 with NVGs), found by hash at the skeleton build. The secondary's
+    `0x776266E1` is logged and left alone.
+  - Written at point 6, in the BODY SLOTS block after the slot centres. Target = Spine1 + chestQ * offset (the stomach
+    slots' bone and frame); rotation = chestQ * QEuler(pitch, m*yaw, m*roll), with m = -1 while `gWeaponHand == 0`. The
+    right offset is negated the same way.
+  - It saves the game's local on the first write since the last put-back. It is mirrored into [owner+0x200] like the gun's
+    bone (`stowDriven`), and `RestoreStowBone` (called from `RestoreGunBone`) puts the local back at the frame callback if
+    our write is still there.
+  - Conditions: the setting on, `FirstPersonFeatures()`, hand-off < 2, not `gInVehicle` / `vehicle::Seated()`, and the live
+    skeleton record's hash ([pose+0x240]+0x70 + 16*b + 12) still 0x48674E6D.
+  - Axes: in the gun's own frame the barrel is +Y and the top +Z (bpvr_gun_bones.txt: wb-Muzzle y ~0.76 m, pistol grip
+    z -0.12; the root is the rear). The link's local rotation has been identity, so the stow bone's +Y is the barrel; the
+    first slung primary's link is dumped to confirm this.
+  - Defaults: right 22, forward 20, up 20 cm; pitch -45, yaw 90, roll 0. The stock sits up at the right chest, the barrel
+    runs down-left at 45 deg, the right side (ejection port) faces out and the magazine points toward the right hip.
+  - Rows (group "Stowed primary", Weapons column, global): `StowPrimaryFront` "Primary on the stomach" (default on;
+    its note is the live state), then `StowPrimaryRightCm` / `ForwardCm` / `UpCm` and `StowPrimaryPitch` / `Yaw` / `Roll`,
+    shown only while the toggle is on. No default_settings.h keys.
+- **Log lines**:
+  - `body slots: right hand took Right stomach (Weapon primary) -> game action 0x03E` (200).
+  - `body slots: left hand skipped Right stomach (Weapon primary: the gun hand's) -> took ...` (50).
+  - `body slots: boxes placed (11 slots; anchors ...)` or `NOT placed: an anchor bone is missing` (20).
+  - `slot actions: Right stomach (right hand) -> game action 0x03E (Weapon primary) queued (manager ..., pending 1)`, or
+    `NOT queued: <why>` (400).
+  - `slot actions: 0x03E frame N after the queue: result R, asked A, pending P` for frames 1-3 (900). Expect result 1,
+    asked 1, pending 0. In a menu, expect asked 0 or "NOT queued: the manager isn't updating".
+  - `slot actions: current weapon item A -> B (x.x s after 0x03E Weapon primary)`, within 2.5 s of a weapon id (300).
+  - `slot actions: 0x03E Weapon primary MISSED (...) -- queued again (try k of 6)`, `... given up`, or
+    `no answer in 12 frames` (300).
+  - `slot actions: ... held: queued every frame ...` and `... released ... after N queued frames` (300).
+  - `slot actions: the game's queue GRB.exe+1248270 faulted ...` (3). Present fallback: `slot actions: FrameUpdate driven
+    from Present ...` (once). Third Person: once.
+  - `input bindings: collected N contexts (M pushed), K actions ...`, then `input bindings: bpvr_input_bindings.txt
+    written (...)`.
+  - `body slots view: N face overlays made (...)` and `body slots view: off -- N face overlays destroyed (...)` (40 each).
+  - `stomach stow: stow bones 509 (48674E6D, ...) / 510 (776266E1, ...), parent 508 / 508; 588 bones` at each skeleton
+    build (40).
+  - `stomach stow: on: bone 509 at the stomach` / `off` / `Third Person: masked` / `hand-off Everything` /
+    `in a vehicle` / ... on each change (60).
+  - `stomach stow: the slung primary is gun ... link ... on bone 509 (ours 509), node ..., 0.000 m from our bone now`,
+    plus the link's qword dump (10).
+  - Every 10 s while writing: `stomach stow: wrote N frames, ours at the callback M (put back M); slung primary ... node
+    0.000 m from its bone (avg of K ...)`. Expect ~0.000; a large value means the engine doesn't place slung guns from our
+    bone.
+
+### Static secondary grip for gunstock users (2026-12-15; untested)
+
+Plan: scratchpad inv2/static.txt section 2, with verify3.txt corrections C1-C8. C9 is left alone: the pistol two-hand
+threshold is unchanged and only logged once as a known issue. User: "every muzzle should point at the same position for any
+gun with that setting"; moving the off hand's IK away from its controller is allowed. Mod-side math only: no new game calls,
+no new writes beyond the existing gun-bone and arm-bone writes at point 6.
+
+- **Idea**: a one-time calibration in the WEAPON CONTROLLER's frame (x right, y forward, z up; stored for the right hand).
+  The gun's BORE is the shot line: wb-Muzzle (0x65EF2F27) x/z along the gun's +Y, the same line UpdateGunAim feeds to the
+  shot provider, the aim ray and the optics. That bore is placed on a line fixed to the controllers. The per-gun GunRot is
+  ignored. GunOffset is kept as a parallel shift (the default 0 / 0.5 / 0 leaves the line unchanged). The off hand's IK
+  stays on the gun's wb-HandLeft.
+- **Controller data** (`IkHand::ctrlPos / ctrlRot / ctrlValid`, IkFrame hands loop): the controller's origin
+  (`cpos - crot * WristInController`) and `crot` (no hand settings), in the character frame. `RebaseHandTargets` shifts
+  ctrlPos with pos.
+- **Game thread** (IkFrame gun block, g_ikMutex held):
+  - `StaticGripFrame`, called after the weapon's profile is put in (SetActiveWeapon) and before the grab test:
+    - It snapshots the rows into IkShared in metres: `sgB` (bore point), `sgQ` (QEuler of pitch/yaw/roll), `sgS` (off
+      controller), `sgAimFrom`, `sgOneHand`, `sgSlip`. With the gun in the left hand they are mirrored: x -> -x, and q
+      (x, y, z, w) -> (x, -y, -z, w).
+    - It reads wb-Muzzle only when the feature is wanted or a calibration is running.
+    - Gate (`staticOn`): (the weapon's `StaticGrip`, or `StaticGripAll` and not a pistol) and calibrated (|Sec| >= 10 cm)
+      and `FirstPersonFeatures()` and Arm IK and the gun drive and the grip / muzzle bones and the weapon controller
+      tracked and `!vehicle::HandOnControls(gun hand)` (C5).
+      - Pistol test (C8): `gunHandLeftValid` and `HL.y - HR.y < 10 cm`. Both bones are the _SYM ones with the gun in the
+        left hand, as IkFrame reads them.
+      - Arm IK is an extra gate of mine: without it the hand isn't at the controller, so the gun would leave the hand.
+    - While on, it moves the secondary grip box: centre `Pc + Rc * grab` (the off hand's calibrated GRAB point, C2), turned
+      `Rc * sgQ`, the per-weapon box size. This runs after the existing box write (C1).
+  - `StaticGripAfter`, called after `gunOffPos` is set: the calibration capture, the shot-line check and the 5 s line.
+  - `g_heldWeaponKey`: the weapon key given to SetActiveWeapon, for the logs.
+- **Hook** (`ApplyPoseEdits` point 6, after the arm IK):
+  - `twoHand` is now computed before the root (C1).
+  - `StaticGripRoot`:
+    - R0 = Rc * sgQ, B = Pc + Rc * sgB, d0 = R0 * Y.
+    - Line mode (two-handed, "Both hands"): v = S - B, D = |v|, and r = the calibrated off controller's distance off the
+      bore. d = cos(th) u - sin(th) w, with th = asin(r / D), u = v / D, w = Rc * oc less its u part.
+    - The line needs D > max(1.25 r, 15 cm), S ahead of B now and at the calibration, and |rNow - r| < the slip allowed.
+      Otherwise that frame uses the weapon controller alone.
+    - The line's turn is kept in the gun's frame (R = R0 * turn) and faded in or out over 150 ms.
+    - root = R with the bore station (wb-Muzzle x / z at wb-HandRight's y, less gunOffPos) at B. Any non-finite result
+      falls back to the old path.
+  - `StaticGripBlend`: the static share `sgW`, 150 ms, blends position AND rotation (C4). On a fade-out it blends from the
+    last static root. A gap over 250 ms snaps.
+  - The old two-hand QFromTo turn runs only while `sgW < 1` (C1).
+  - Weapon hand back on the gun (C3): the weapon arm is re-solved onto A' = root * inv(adj) * G (blended from A while
+    `sgW < 1`).
+    - Skipped when HANDS ON THE GUN has the animation's grip for that hand: it places the hand on the gun itself.
+    - If ArmIk's reach clamp leaves the hand short by more than 5 mm, the gun is moved (not turned) into the hand. The gun
+      bone's parent is re-read before its local is written.
+  - Comment fix (C6): the line has no "no first-order leak". The weapon controller's rotation noise reaches it through B
+    and o, at a gain of about (|sgB| + r) / D.
+- **Calibration** (button, 30 s window, `FirstPersonFeatures()` only, C8):
+  - It captures once the two-handed grip has held 2 s and the weapon controller has stayed within 1 cm / 2 deg for 0.5 s.
+    It uses the gun as currently placed (`s.gunRoot`, any mode).
+  - B = Pg + Rg * (station - gunOffPos). It stores b = Rc^-1 (B - Pc), Q = Rc^-1 Rg, S = Rc^-1 (So - Pc), and the off
+    grab point, mirrored to the right hand's convention.
+  - Euler angles: pitch = asin(f.z), yaw = atan2(-f.x, f.y), roll = atan2(-(QX).z, (QZ).z). The round-trip error is logged.
+  - It writes the rows (clamps are logged), then calls `settings::SaveNow()`.
+- **Settings** (Weapons column):
+  - `StaticGrip` "Static secondary grip (gunstock)": group "Weapon profile", so per weapon; default 0; its note is the live
+    state.
+  - Group "Static grip" (global, not per profile or weapon):
+    - `StaticGripAll` "Static grip on every gun", 0.
+    - Button `StaticGripCalibrate` "Calibrate from this gun (hold it two-handed on the stock)"; its note is the
+      calibration status.
+    - `StaticGripAimFrom` "Two-handed aim from": Choice {Both hands (line), Weapon hand only (rigid stock)}, 0.
+    - `StaticGripOneHand` "Calibrated aim one-handed too", 1.
+    - `StaticGripSlipCm`, 5 (1..20).
+    - `StaticGripPitch` / `Yaw` / `Roll`: deg, +-180 (C8).
+    - `StaticGripRight` / `Forward` / `Up`: the bore point, cm, +-60.
+    - `StaticGripSecRight` / `SecForward` / `SecUp`: the off controller, cm, +-100.
+    - `StaticGripGrabRight` / `GrabForward` / `GrabUp`: the grip box centre, cm, +-100.
+    - All default 0, so the feature is inert until calibrated.
+    - Visibility: the tuning rows show once calibrated or with either toggle on. No default_settings.h keys.
+- **Log lines**:
+  - `static grip: calibration armed for 30 s -- hold the gun two-handed on the stock and keep still (weapon X, right hand)`.
+  - Calibration ends with one of:
+    - `static grip: calibrated from weapon X (right hand): bore point x y z cm, pitch/yaw/roll p y r deg, off controller
+      x y z cm, off grab point x y z cm (r R, D D cm; Euler round trip 0.000 deg)`. A `-- CLAMPED ...` suffix means a
+      bad hold.
+    - `... TIMED OUT ...`.
+    - `... NOT armed -- Third Person`.
+  - `static grip: weapon X ON (two-handed: the line from both hands; right hand)` or `... off (<why>)`, on each change
+    (100).
+  - 1.5 s after a weapon change or turning on: `static grip: weapon X shot line dir dx dy dz through x y z cm (the weapon
+    controller's frame, right hand), A deg / C cm from the calibration (now: line)` (60). Pass with the stock still: under
+    0.2 deg and under 0.5 cm. A GunOffset up/right shows here as cm (the cheek weld).
+  - Every 5 s while on: `static grip: N frames line, M weapon-hand-only (slip a, short D b), K one-handed; line vs
+    weapon-hand ray avg .. max .. deg; D ..-.. cm; r now .. (cal ..) cm; jitter rms .. deg line / .. deg weapon hand; the
+    weapon hand short of the gun's grip F frames (up to .. cm ...)` (300). The jitter is the frame-to-frame turn: with
+    the stock still, that is the noise.
+  - Once: `two-handed grip: KNOWN ISSUE (left as it is) -- weapon X looks like a pistol (wb-HandLeft .. cm ahead of the
+    grip) but its span .. cm is over the 12 cm pistol rule ...` (static.txt F4: pistols aren't exempt from the off-hand
+    turn. Changing the threshold is the user's decision.)
+
+### Mesh hide test: extra flag bits on the hidden head (eyes; 2026-12-15; diagnostic, untested)
+
+- **Why**: the eyes (piece 165C84C88F5, flags 0xE1) are still seen with the head hidden. Our hide bit `+0x58 0x04` only
+  takes a piece out of the main draw lists. The walker GRB.exe+4AE630 skips a piece only on bit **0x02**. These lists ignore
+  0x04:
+  - the shadow cascades (4..7)*0x478, which need piece bit **0x80**;
+  - the "set 2" pass lists, which need bit **0x40**;
+  - the +0x6B40 and +0x78A8 lists, which no piece bit gates.
+  (glass_writers.txt 434-450, caller FUN_7ff61796d1c0 only; verify3 eyes 2/3.)
+- **Setting** (Diagnostics, Technical column, so one value for every profile): `MeshHideTest` "Hidden head: extra flag
+  test", Choice, default 0:
+  - 0 Off;
+  - 1 "Also set 0x02 (no pass)";
+  - 2 "Also clear 0x40 (set 2)";
+  - 3 "Also clear 0x80 (shadows)".
+  `settings::kMeshHideTest` / `kMeshHideTestNames`; no default_settings.h key.
+- **Code**: game.cpp `meshhide` (`Test`, `g_test`, `TestRestore`, `TestRestoreAll`; `ReleaseAll`, `MeshHideStep`):
+  - **Which pieces**: only head-path pieces the hide wants hidden this frame (`p.headPath && want`, the blink included).
+    Never `gNvgForceHide && p.inNvgSet` (NVG part learning).
+  - **Gate**: the same as the head hide itself, `userSet || FirstPersonFeatures()`.
+  - **Tracking**: kept apart from `g_ours`, because a piece the game had hidden itself is never in g_ours. Per piece, the
+    bits WE set (0x02, only if it was clear) and the bits WE cleared (0x40 / 0x80, only if they were set).
+  - **Restore**: exactly those bits go back when:
+    - the mode changes (then the new mode applies in the same frame);
+    - the piece is no longer hidden (each blink too);
+    - stereo goes off (`ReleaseAll`);
+    - a new player entity shows up. Only components in that frame's validated list are written; the old ones are forgotten
+      unwritten.
+  - **Another resource on a live component**: only our 0x02 is cleared; 0x40 / 0x80 are never written there.
+  - The mesh list (bpvr_meshes.txt) shows the mode and, per piece, `mesh hide test (mode N): we set XX, cleared XX`.
+- **Log** (80 lines a session):
+  - `mesh hide test: mode A (name) -> B (name)`. A ` -- held off: Third Person` suffix means the gate is closed.
+  - `mesh hide test: mode N on M pieces; eyes 165C84C88F5 flags XXXX -> YYYY (head setting H; K piece(s) tracked)`, or
+    `... eyes 165C84C88F5 not on the player ...`. Logged at each change of M; the blinking piece is not counted.
+    Expected for the eyes (0xE1 plus our 0x04 = 0xE5): mode 1 `00E5 -> 00E7`, mode 2 `00E5 -> 00A5`, mode 3
+    `00E5 -> 0065`.
+  - `mesh hide test: <why> -- the test bits of N piece(s) put back (W written ...)`.
+- **Reading the result** (verify3 eyes 3):
+  - Mode 1 removes the eyes but modes 2 and 3 don't: the culprit is +0x6B40 or +0x78A8, and only "no shadow" (0x02)
+    works.
+  - Mode 2 removes them: it is a set-2 pass. Mode 3 removes them: the shadow lists.
+  - The follow-up row `MeshHeadShadow` needs index 0 = "as now (0x04 only)" as its default, head-path pieces only, and a
+    deliberate per-profile decision (verify3 eyes 6).
+
+### Headgear trace: phase A of the headgear swap (2026-12-15; diagnostic, untested)
+
+- **Why**: the game applies a headgear change only when the back menu (page 0xF) closes. In bpvr.log 20314-20461, 7 pieces
+  and the 588 -> 596 bones arrive 85-95 ms after the close, on the same entity. The apply call and the place the worn
+  headgear is stored are unknown, so the swap action waits for this trace. There is no swap action yet.
+- **Setting** (Diagnostics): `HeadgearTrace` "Headgear trace (log)", Toggle, default 0 (`settings::kHeadgearTrace`; no
+  default_settings.h key).
+- **Code**: game.cpp `namespace hgtrace` (`Step`, `Pass`, `TraceOne`, `Untrace`, `TakeSnap`, `Diff`, `OpenWindow` /
+  `WindowEnd`), called every frame from `HudScaleFrame` right after `MeshHideStep`. That is the game thread under stereo's
+  state lock, never under g_ikMutex. No game function is called. Off costs one setting read.
+  - **Tracing**: the RELOAD TRACE stubs (`RtTrace`), once a second. Each object is traced only 3 s after it first shows in
+    the list, so the mod's own vtable hooks get there first; they refuse an object that is already on a copy.
+  - **Never traced**:
+    - the animation component `[[entity+0xA8]+0x10]` (pose edits `g_compHook`);
+    - the clip component (vtable GRB.exe+4646950, `g_clipHook`);
+    - the hooks' own objects (`g_compHookObject` / `g_graphHookObject`);
+    - anything on another hook's copy (RtTrace's own rule).
+  - **Labels**: `player entity`, `player component [i] (GRB.exe+VT)`, `player mesh piece [i] (id X)`. Mesh labels are
+    refreshed each pass; existing labels such as the reload trace's `weapon component` are kept.
+  - **RtTrace** now returns 1 traced / 0 left alone / -1 not traced (no slots, or the budget `kRtMaxThunks` 30000 /
+    `kRtMaxVts` 256 is out). It takes `quiet`. The reload trace's calls and lines are unchanged.
+  - **RtSlotHit** accepts either window:
+    - The reload window works exactly as before: hits, STACK CATCH, `kReloadTrace`, the 1.5 s per-slot filter, 200
+      lines.
+    - The headgear window has its own `g_hgWinAt` / `g_hgWinMs` / `g_hgWinLogs` / `g_hgWinHits`: the same per-slot filter
+      against its own start, 1000 lines a window, no STACK CATCH.
+    - The filter is per vtable SLOT, not per object (verify2 headgear 1). Once a slot is logged in a window, the same
+      slot on another object of that class isn't, and a slot that other mesh pieces call every frame never logs.
+  - **Windows**: the back menu closing opens a 3 s window. Each A press (`hooks::LastPadButtons() & 0x1000`) while it is
+    up opens a 2 s window.
+  - **S0**, taken when page 0xF shows up:
+    - the entity: 0x400 bytes;
+    - each non-mesh component: 0x400 bytes, with qword 0 stored as the game's own vtable;
+    - 0x100 bytes behind every readable heap pointer in those blocks (VirtualQuery-checked, up to 20000);
+    - player manager `[GRB.exe+5B5F4E8]+0x288`: 4 words, plus 0x800 bytes of each object they point to.
+  - **S1**: taken at the first change of the component list after the close (pointers, count and each mesh piece's
+    resource record), +250 ms to settle; or 3 s after the close; or at a re-open first.
+  - **Diff** (400 lines): components removed / added / given another class or resource first. Then the changed qwords,
+    the most telling first:
+    - id? (in [0x100'0000'0000, 0x400'0000'0000) and not readable);
+    - pointers (readable heap, or GRB.exe+X);
+    - integers;
+    - floats.
+  - **Off**: `Untrace` puts the entity and the components listed now back on their own vtables and drops their labels.
+    - While the reload trace is wanted, its objects stay traced: the entity, and anything labelled by it.
+    - Objects no longer on the player stay on the pass-through copy and are never written.
+    - Turned off with no player body: nothing can be restored.
+- **Log lines**:
+  - `headgear trace: on -- ...`
+  - `reload trace: vtable GRB.exe+VT (player component [i] (GRB.exe+VT)): N slots traced`: the first copy of each class.
+  - `headgear trace: player P (N components): T object(s) traced (M mesh pieces, the entity counted), W waiting 3 s, S
+    skipped (...), O left alone (...), B not traced (budget); V traced vtables, U of 30000 stubs`, on each change (100).
+  - `headgear trace: <label> P: vtable GRB.exe+VT not traced -- no game-code slots or the stub budget is out (...)`, once
+    per vtable (60).
+  - `headgear trace: back menu up (page 0xF): S0 -- entity P, N components (M mesh pieces), K blocks behind pointers,
+    players +0x288 w0 w1 w2 w3 (J objects read); T ms`
+  - `headgear trace: window open (A press with the back menu up | the back menu closed; 2000 | 3000 ms; ...)` and
+    `headgear trace: window closed (...): N call(s) logged[ (cap reached)], H stub call(s) in it` (300). H = 0 means the
+    traced copies were not called.
+  - **The calls**: `headgear trace: +N ms <label> <object> slot +0xS = GRB.exe+F (first call since traced | last called X
+    s before; thread T), called from GRB.exe+R; stack: GRB.exe+.. <- ...`. When the reload window is open too, the prefix
+    is `reload + headgear trace:`. Filter by the cap's labels `(id 182EEE0582A)` and the hair `(id 1B02DA98E3E)`.
+  - `headgear trace: back menu closed (page now 0x0, K A press(es) while it was up): S1 at the first component change ...`
+  - `headgear trace: the player's component list changed N ms after the close`
+  - `headgear trace: S1 (<why>) N ms after S0: entity ... ; changed qwords: a id?, b pointers, c integers, d floats ...`
+  - Then the diff lines:
+    - `headgear trace: component removed: [i] P mesh piece (id X)` (or `added`, or `component [i] P now ... (was ...)`);
+    - `headgear trace: [comp i] GRB.exe+VT +0xOFF A -> B (id?)`;
+    - `[comp i] GRB.exe+VT +0xOFF -> P +0xII A -> B`;
+    - `[entity] +0xOFF ...`;
+    - `[players +0x288 #k] P +0xOFF ...` / `[players +0x288 word k] ...`;
+    - `headgear trace: diff done -- N line(s); M changed qword(s) not logged (cap 400)`.
+  - `headgear trace: off (turned off): R object(s) of the player P back on their own vtables, K left to the reload trace
+    (it traces them), L no longer on the player left on the pass-through copy`
+- **Next (phase B)**:
+  - Run DecompileList on the stack frames of the cap pieces' removal and of the close window's first calls.
+  - Find the field the diff shows changing: the item id behind an "id?" or a pointer.
+  - Only then build the "Swap headgear" action (phase C). Run it outside g_ikMutex (verify2 headgear 2). Write no
+    PlayerCustomization / Loadout field (verify2 3). Keep the pair of headgear ids across respawns (verify2 4). Test the
+    588 <-> 596 skeleton change with the gun drive live (verify2 5).
+
+### Terrain readback hold (2026-12-15; readback.cpp, setting `TerrainReadbackHold`; untested)
+Fix for terrain that only sharpens after a menu: in two-view stereo the game's VT copy pass runs twice a frame, so the
+count ring slot is overwritten before the game reads it back (DO_NOT_WAIT read: "still drawing") and the requests are lost.
+The hold skips a copy into a count slot the game hasn't read back yet, so the slot keeps its older, finished data.
+- **Game side**:
+  - VT update GRB.exe+6B7130 maps the count buffer +0x88[E8], then the list buffer +0xA0[E8], engine flags 0x31
+    (0x21 = blocking, after the full reset GRB.exe+6AC540).
+  - Copy pass GRB.exe+6C7D70 copies through the wrapper GRB.exe+7639C0 -> GRB.exe+2B33E0 -> CopySubresourceRegion (vtable
+    slot 46). Count box [0,4); list = entries << 7 bytes. Then E8 = (E8+1) % 3.
+  - Requests land in VT+0x1B8 / GRB.exe+59A6E50 (0 when the read failed).
+- **Mod side** (D3D calls only, nothing written to the game):
+  - Learned table of 8 slots (`g_ring`): a 16-byte STAGING buffer the game Maps with DO_NOT_WAIT = a count slot; the
+    128 K / 512 K STAGING buffer it Maps right after a count slot came back = that slot's list buffer (only that exact
+    buffer is ever held: review T2). An entry not read for 2 s can be reused (generation bump, held copies dropped first: T7).
+  - State word per slot: generation << 8 | unread 0x10 | held-in-a-row (low 4 bits, max 3).
+  - `readback::HoldVtCopy` is called first from culltrace.cpp's CopySubresourceRegion / CopyResource detours (true = skip
+    the original). Holds only when: setting on, two-view stereo (not AER: T6), slot unread, < 3 in a row, not part of a
+    reset burst, and the VT's shape (16-byte STAGING dst at offset 0, 4-byte box from 0). Idle when TerrainFrame hasn't run
+    for 250 ms.
+  - The Map hook (vtable slot 14) is `MapDetour` -> `MapBody` (the old logic) plus the before / after steps; a read that comes
+    back clears the unread flag and drops the held copy.
+  - T1: a held copy is stored (src AddRef'd, box, offsets, context) and re-issued on the immediate context before a
+    BLOCKING read of that slot (with its held list copy); our own re-issue passes the copy hook (`t_reissuing`). Burst guard:
+    two count copies back to back on one thread / context (the full reset) are never held, and the one held just before is
+    issued then. Residual: if GRB.exe+5B5E60 (between the reset's copies) issues a copy of its own, the burst isn't seen and
+    slots 1/2 may hand back the pre-reset requests once.
+  - Dashboard note `gTerrainHoldNote` (5 s): "held N/s (list M/s); readbacks ok K/s[; capped C]", "off (the game's own); ...",
+    "AER: not used (its own wait); ..." or "flat: not needed; ...".
+- **Log lines**:
+  - `terrain hold: count ring buffer %p learned (table entry %d[; reused ...])`, `terrain hold: list buffer %p learned (read
+    right after count buffer %p came back: its pair)` (20 a session).
+  - `terrain hold: active (two-view stereo)` / `terrain hold: idle (the setting is off | flat frames | alternating eye: its own
+    readback wait instead | no stereo frame for 250 ms: VR disconnected?)` (40).
+  - Once / capped: `terrain hold: first held copy (...)`, `first held list copy (...)`, `count copy into %p held, its list
+    buffer not known yet (...)` (3), `a copy into count buffer %p NOT held -- not the VT's shape (box ...)` (3), `a held
+    count|list copy into %p issued on the immediate context before the game's blocking read ...` (10), `count copies into 2
+    ring slots back to back (... the full reset?) -- the held one issued now ...` (5), `the table is full ...` (3).
+  - The 5 s `terrain tiles` line gains `; hold on (two-view)|off|idle (flat)|idle in AER (...): held count copies X/s (list
+    Y/s), max R in a row, capped C, read after a hold Z/s, re-issued before a blocking read N, reset bursts B (held copies
+    released Rl), not the VT's shape S; K count slots known`; its queued label is now "new tiles queued (the last update's,
+    sampled) avg" (T4: kVtQueued keeps its last value, it is not a per-frame count).
+  - Trace ("Log frame timing" on, 1500 lines a session; 3 s after each of the first 2 stereo starts, 1 s into the first flat
+    window, 1 s after each of the first 3 hold toggles): `terrain trace: start (<why>) -- 10 Presents; ...`, `terrain trace fN
+    PRESENT stereo %d aer %d hold active|idle|off latency %d (the game's %d); K count slots known`, `terrain trace fN.E
+    COPY|HELD count|list #i res %p ctx %p imm|def tid %lu box L-R[ (CopyResource)]`, `terrain trace fN.E MAP count|list #i
+    res %p ctx %p tid %lu flags 0x%X -> ok|still drawing|failed`, `terrain trace fN.E REISSUE ...`, `terrain trace: end`.
+- **Pass** (two-view, ~40 fps): held count copies ~25-40/s (list about the same), capped ~0, read after a hold ~20-40/s;
+  count readback ~40-60 % still drawing, list readback > 0/s; "requests 0 on 60-70 % of frames" is a pass (T5); the ground
+  sharpens in stereo with no menu trip. Hold off -> back to "100% still drawing; list readback 0.0/s".
+- Not done: the VT ring pointers aren't checked against `[[VT+0x88+8i]+0x28]` (no stored VT pointer); learned from the
+  game's own Maps instead.
+
+### Batch 2 integration build (2026-12-15)
+- build.ps1 of all six batch-2 features together: 0 errors, 0 warnings; imports d3d11 / USER32 / GDI32 / KERNEL32 only.
+- Cross-checks done: slot actions append-only (pad 0-14 as before, game actions 15-35, custom 36, kSlotActionCount 37 --
+  a later mod action such as "Swap headgear" goes at 37: SlotGameId gives -1 and SlotGunHandOnly false for it, so only its
+  own dispatch is needed); no duplicate ini key in the expanded settings table (646 rows); every per-slot array sized by its
+  initializer with a static_assert against kSlotCount = 11 (names, bones, offsets, sizes, priorities, actions, custom ids /
+  holds, the edit names = kSlotCount + 2, slotview::kBoxes = 11 + 2 + 5 = 18), BPVR_SLOT_ROWS(0..10); EntryVisible: the
+  slot rows parse the number whole (Slot10 is not Slot1), the real-crouch rows are hidden before the head-bone "shown" line,
+  the Static grip / Stowed primary rules sit before the Body-column part; default_settings.h: Slot0-8Action match
+  kSlotAction, the six P<n>.RealCrouch* keys match the code defaults; the AddVrPad order is the slot pad mask, then
+  `NoteUserCrouchButton` (a slot held on pad B counts as your own B: a manual override), then the real-crouch B tap.
+- settings.h: the "Refresh terrain tiles" comment no longer says "at most 4 tiles a good frame" (T4).
+
+## Batch 3 (2026-12-15)
+
+### Full-animation action kinds: using items, interacting (game.cpp actionwatch; untested)
+
+User: "Have there been any new action candidates for the full animation list? Bandages and other useables should have full
+animation." Plan: scratchpad inv3r/fullanim.txt A-D, with verify1's corrections 1-6 + "Missed", and verify2 (4A3A670 is the
+game's attachment switch, not an item use). **No bandage / heal class has been seen in any log yet**: its first run will show
+as a `NEW class ... [unknown: unknown]` line.
+
+- **Class table** (`actionwatch::kClasses`; it replaces `kSpecialClasses`). GRB.exe offsets of the action vtables, with
+  their kinds:
+  - **Move**: `4A32F18` jump / vault; `484B350`, `484B208`, `484B490` going prone (the old list). Uses `kHbAnimBoost`,
+    unchanged, with no time limit.
+  - **Use** (LIKELY): `4A280A0` LB item use / throw (thumbrest LB, ids 4D 4E), and its action-factory sibling `4A27250`
+    (ctors GRB.exe+3493E20 / +3493EC0). Gives the boost plus the arms handed to the game.
+  - **Interact** (LIKELY): `4848008` interact / loot (X, 0x100), `4847B50` short pickup, `4A3A428` weapon pickup (X, 0x16F).
+    Boost only.
+  - **Noise** (counted only, NEW line only): `4845940` base on-foot action, `4A39150` turning, `4A39D90` walking start /
+    stop, and `4A3A670` attachment switch.
+  - **Named, nothing changes**: `484E0F8` reload, `484E860` holster -> `484F2A8` draw (Y swap), `4A39938` crouch / stand.
+  - **Unknown until a test names them**: `484FC80` (ran 11 s after an LB tap), the 5 s timers `484F1A0` / `4A3A320`,
+    `4999E50`, `4A37FA0`, and anything new.
+- **Watch** (`actionwatch::Frame`, from MeshHideStep on the game thread):
+  - It now runs in EVERY profile; before, it ran in Head Bone only. In Third Person it reads at most every 50 ms; only its
+    head look reads the result there.
+  - No per-frame allocation: fixed arrays (64 running, 96 class stats) instead of std::map / vector.
+  - It publishes `g_kindMask`, `g_kindClass[3]` (the first Move / Use / Interact class running), `g_special`,
+    `g_otherClass` and `g_readTick`.
+  - Use / Interact classes stop counting once they have run 20 s (logged once per class).
+  - **Freshness** (verify1 C5 / F6): readers use `actionwatch::Kinds()` / `Special()`, which give 0 once the last read is
+    250 ms or more old. That covers HbAdjustAnimation, ThirdPersonHead's "special move" and REAL CROUCH's `special`.
+    `Clear()` also runs when the manager or entity is lost.
+- **Manager** (`FindManager(comps, count, log)`):
+  - It now enumerates every object with vtable GRB.exe+48CE330 through the player's components (up to 8, 2 levels deep)
+    and picks the one listing the most running actions (`ScanManager`).
+  - **Re-search on foot only** (`EmptyCheck`). Condition: nothing running for 5 s, with no vehicle phase, gInVehicle, scene,
+    conversation or menu page. If it finds the same manager, the next try is 60 s later.
+- **Boost** (`HbAdjustAnimation`, Head Bone):
+  - Move with `kHbAnimBoost`, Use with `kHbAnimBoostUse`, Interact with `kHbAnimBoostInteract`.
+  - The blend is the same (kHbAnimBoostSeconds tau, kHbAnimFull per part).
+  - The note reads "special move / using an item / interacting N%".
+- **Using items: arms to the game** (`UseArmsShare(s)`, after BodyHandoffLevel; ApplyPoseEdits point 6, g_ikMutex held):
+  - **When**: a Use class is running and `kHandoffUseArms && FirstPersonFeatures()`.
+  - **Held back** (logged with the reason):
+    - in a vehicle (any phase, gInVehicle, Seated);
+    - a manual reload is under way (ManualReloadFrame state != ready). It is published by `MdPublish` as `g_mrMagOut` /
+      `g_mrMagOutTick`, fresh for 500 ms;
+    - a grip slot is held (`s.slotHeld`);
+    - an attachment is being dragged (`s.attachHeld`).
+  - **Share**: linear over `kHandoffUseArmsSeconds` with a smoothstep.
+  - **Blend** (ApplyPoseEdits): the game's own arm / forearm / hand rotations and the gun bone's local are snapshotted
+    right after the pose read, before Animation off. After every arm and gun write, each one is moved toward the game's by
+    the share (XfBlend). `writtenFore` / `gunWritten` follow the blended values.
+  - **At share 1**: the arm IK and the gun drive don't run (`!armsGame`). Only a bone Animation off changed is written
+    back to the game's.
+  - **Not BodyHandoffLevel**: the vehicle hand-off log and gHandoffNote are untouched. The head, the head bone IK / camera
+    and the STOWED PRIMARY write stay ours.
+
+**Settings rows**
+
+| Key | Section | Label | Kind / scope | Default |
+|---|---|---|---|---|
+| `HbAnimBoostUse` | Adjust animation for: (Head Bone only) | Full animation when using items | Toggle, per profile (P0-P3 in default_settings.h) | 1 |
+| `HbAnimBoostInteract` | same | Full animation when interacting | Toggle, per profile (P0-P3) | 1 |
+| `HandoffUseArms` | Hand-off to the game | Using items: arms to the game | Toggle, global, hidden in Third Person; note `gUseArmsNote` | 1 |
+| `HandoffUseArmsSeconds` | same | Using items: arms blend time | Float 0-1 s, global, hidden in Third Person | 0.25 |
+
+**Log lines** (action watch: 5000 lines a session, then only NEW lines, +500)
+
+- `action watch: N manager candidate(s): <p> (<n> running) ... -- picked <p>`, then `action watch: the player's action
+  manager found: <p>`. The `NOT found yet` line appears for the first 10 tries, then every 20th.
+- `action watch: NEW class GRB.exe+X [kind: name] (action <p>) -- pad XXXX (last 600 ms XXXX), input ids on in the last
+  600 ms (n): ids, gait g, aim stance s, speed v, gun <p>, vehicle phase f[ (in a vehicle)], menu page m`. Every class, the
+  first time it runs in a session.
+- `action watch: + class GRB.exe+X [kind] #n (action <p>) -- <same context>` and `action watch: - class GRB.exe+X [kind]
+  (ran N ms)`. Sightings 2-25 for starts and 1-25 for ends, for every class except Noise.
+- `action watch (30 s): X [kind] xN a.aa-b.bb s | ... || running now: X (N s) ...`. Only for windows where an action ended.
+- `action watch: manager <p> lists nothing for 5 s on foot -- searched again: the same one, kept (next try in 60 s) | switched
+  to | none found, kept <p>`. Capped at 60.
+- `action watch: GRB.exe+X [use|interact: name] has run N s -- no longer counted for full animation (logged once per class)`
+- `adjust animation: special move ON: fuller (special move|using an item|interacting, GRB.exe+X name)` / `adjust animation:
+  special move off`. Capped at 1000.
+- `using items: arms to the game ON (GRB.exe+X name; blend 0.25 s)`, `using items: arms kept -- in a vehicle | manual reload:
+  the magazine is out | a grip slot is held | an attachment is held (GRB.exe+X name)`, `using items: arms back to the
+  controllers (item use over|were kept; the game's share S, blend T s)`. Capped at 300.
+
+**Test** (one session; about 5 s idle between steps; then one short run in First Person Immersive)
+
+1. Stand still on foot (Head Bone). Expect:
+   - `manager candidate(s)` and `found`;
+   - `NEW class GRB.exe+4845940 [noise: base on-foot action]`;
+   - no repeating `lists nothing` lines.
+2. Tap LB with each usable item selected. Expect:
+   - `NEW class GRB.exe+4A280A0 [use: ...]` (or 4A27250, or a NEW unknown) with ids 4D 4E;
+   - `adjust animation: special move ON: fuller (using an item, ...)`;
+   - `using items: arms to the game ON`;
+   - the arms and the gun easing to the game's throw / use animation and back, with no snap;
+   - the stowed rifle staying on the stomach.
+3. Heal / syringe / bandage (take damage; fall 6-8 m for an injury). Report the NEW line(s) and their durations: any heal
+   class is still unknown, so it gets no full animation yet. Report also what the character did.
+4. With the LB item, also tap it and wait 11 s (484FC80, verify1 C1). Report what the character did.
+5. Start a manual reload (magazine out), then tap LB. Expect `using items: arms kept -- manual reload: the magazine is out`.
+   Do the same while holding a grip slot: expect `arms kept -- a grip slot is held`.
+6. Loot a body, pick up ammo, open a crate, pick up a weapon. Expect:
+   - NEW / + lines for 4848008, 4847B50 and 4A3A428 `[interact]`;
+   - `special move ON: fuller (interacting, ...)`;
+   - NO `using items` line.
+7. ADS, then switch sight (d-pad right) / muzzle (d-pad left). Expect `NEW class GRB.exe+4A3A670 [noise: attachment
+   switch]`, with no boost and no arms line.
+8. Vault, prone, jump. Expect `special move ON: fuller (special move, GRB.exe+4A32F18 jump / vault)` etc., as before.
+9. Board a car and get out. The vehicle `hand-off:` lines are unchanged and no `using items` ON appears; an LB use in a seat
+   gives `arms kept -- in a vehicle`.
+10. Switch to First Person Immersive and tap LB. Expect the action watch lines (the watch runs there now) and `using items:
+    arms to the game ON`, with no boost line (the boost is Head Bone's).
+11. Third Person: no `using items` line. A vault turns the head look off ("special move" in the Third Person head note) and
+    it comes back afterwards. A stale special no longer holds it off.
+- At the end, check that `action watch (30 s)` lines are still appearing.
+
+### View fixes: focus follow and seat zero (stereo.cpp UpdateEyesLocked, game.cpp focuswatch; untested)
+
+Plans: scratchpad inv3r/focus.txt B-E (with verify1's focus corrections 1-3 and "Missed") and inv3r/vehicle.txt A (with
+verify1's vehicle fixes 1-4). Plan B of vehicle.txt (boarding ends when the body is still) was NOT built.
+
+**A. Focus follow** (user: "There is also a focus ability, it used to set my yaw in the direction of whatever the focus could
+be but now it seems to do nothing. I'd like to re add that.")
+
+- **The game's focus** is a state of the player controller's state machine, like cover:
+  - class vtable **GRB.exe+4A2BA68** (14 slots, 0x70 bytes), ctor GRB.exe+34F3CE0 from GRB.exe+3556830 (next to cover's
+    factory GRB.exe+3558AB0);
+  - tree-node base GRB.exe+19F4CE0: +8 the controller (IsA 0xB8682FDB), word +0x10 the node index;
+  - **+0x18** the near target's handle (slot 5 GRB.exe+3506360), **+0x20** the focused target's handle;
+  - +0x20 is set at the start (slot 2 GRB.exe+3539900: camera mode 0x47 pushed, look-at set). It is set back to the null
+    handle **GRB.exe+5968418** at the end GRB.exe+354A8A0 (mode 0x47 popped; the camera restore only with
+    [GRB.exe+5B54290]+0x2C) and in slot 1 GRB.exe+351C440;
+  - a handle is set when qword +0 != 0 and bit 31 of int +0xC is on; "is focusing" GRB.exe+35147F0 = camera mode-0x47 test
+    OR +0x20 set (we read the second half);
+  - game action **0x1A9** (hold Y): result / asked bits at [GRB.exe+5A67238] **+0x668 / +0x6BC bit 9**. It may be only a
+    pulse, so it is a diagnostic, and the trigger only while the module isn't known (seen within 150 ms).
+- **focuswatch** (game.cpp, before GameFrame; called at the end of `GameFrame`, game thread, every frame, reads only):
+  - The controller: `coverblock::g_ctrl` (SideFlagFrame's, from the gun's handler). It is looked up again per controller,
+    PlayerGeneration() and coverblock::g_gen.
+  - The lookup: `coverblock::TableNode(ctrl, GRB.exe+4A2BA68, 0, 0x70, index)` (cover's node-table lookup, the index cached),
+    else `ArenaScan`: the controller's arena pages ([ctrl+8], word count +0x12, 1 KB each), qword == vtable with the next ==
+    ctrl.
+  - Retries: 1 s (tree not built), 5 s (10 tries), then 60 s.
+  - Validated (vtable, +8) every frame. Published as atomics: `game::GameFocusNow()` returns {state 0 / 1 module / 2
+    fallback, moduleKnown, actionOn, available}, all 0 once 250 ms stale.
+- **stereo.cpp** (`FocusFollow g_focus`, under g_stateMutex):
+  - Before `steering`: `focusFollow = FollowGameFocus && state != 0`, with no vehicle phase, no gSceneView, no
+    gTemporaryProfile, `(CameraFollowsHead || Third Person || Head Bone)` and `g_steer.havePrev`; at most 10 s per hold.
+  - `steering &&= !focusFollow`: CameraSteer is false, so the player's own right stick goes to the game.
+  - New first branch: `d = remainder(cam - prevCam)`. A cut over 45 deg is not adopted (a teleport is taken whole). The rate
+    is capped at 360 deg/s. Then `W += d`, `hbTurnD = d` (TURN ABOUT THE HEAD), `gameYaw = W`. The turn stick is not added.
+  - It stops the frame the module clears. For 1 s after (`focusJustEnded`), the steering branch adopts no >45 deg camera jump
+    and its resume does not set W = the camera's yaw.
+  - It covers Head Bone with CameraFollowsHead = 0. Profiles where the view already follows the camera are left alone.
+  - **Not gated by FirstPersonFeatures()**: a camera-steer feature (Third Person's head look steers the same camera).
+  - TeardownLocked resets it.
+
+**B. Seat zero** (user: "Getting in vehicles doesn't zero the player camera on the seat forward, it plays through some of
+the animation then offsets the camera from an earlier point")
+
+- Cause (vehicle.txt F1): straight ahead in the seat frame was the LAST RECENTER's headset yaw. The view = seat forward +
+  (headset yaw now - its yaw at that recenter).
+- SEAT FORWARD block (UpdateEyesLocked, First Person Head Bone):
+  - A 128-entry ring of the headset's yaw from g_refYaw (cos / sin). It is cleared when g_refYaw changes.
+  - **Once per seat attach**: `vehicle::AttachCount()`, a new atomic bumped at each "vehicle: boarded seat", including a seat
+    change. At the first seat-frame frame of a new attach, `seatZ` = the wrap-safe mean of the last 0.5 s.
+  - `zq = Rz(-seatZ * s)`, where s = the seat frame's own smoothstep. Its timer is now **SeatTurnSeconds** (was a fixed 600
+    ms; 0 = at once). A re-entered seat frame (SeatHeadRotation retry, Seated / Leaving flicker) turns the SAME zero in again
+    with the k blend: no re-capture, no jump.
+  - Applied at `akz = ak * zq`: `headRot = akz * R`, `localTurn = k * zq * R * conj(k)`, `place = akz * undo` (hands,
+    g_w2tPlace / grip slots, the head IK target). `lastAk = akz` carries it out of the seat (no snap).
+  - A recenter anywhere clears it (seatZ = 0, that attach counts as zeroed). g_refYaw / g_refPos / the neutrals are
+    untouched.
+  - Gate: `kSeatZeroYaw && FirstPersonFeatures()`. The capture is still logged when the setting is off (A/B).
+  - Not applied with HandoffSeated = Everything (no seat frame); logged once per attach.
+- **Per-boarding log budget** (game.cpp WorldFrame): each new seat parent gives 10 `vehicle check: the game's input action
+  set` lines, taken before the session's 80 (those lines end in ` [this boarding's budget]`).
+- Known limit: a seat change that keeps the seat frame throughout (hand-off below Everything while boarding) keeps the old
+  zero.
+
+**Settings rows**
+
+| Key | Section | Label | Kind / scope | Default |
+|---|---|---|---|---|
+| `FollowGameFocus` | Movement (Weapons column) | Follow the game's focus turn | Toggle, global; note `gFocusFollowNote` | 1 |
+| `SeatZeroYaw` | Hand-off to the game | Seat: where you face = the seat's forward | Toggle, global (GlobalBodyRow), shown in Head Bone only; note `gSeatZeroNote` | 1 |
+| `SeatTurnSeconds` | Hand-off to the game | Seat: turn the view to it over | Float 0-2 s / 0.05, global, Head Bone only | 0.6 |
+
+All three are in default_settings.h.
+
+**Log lines**
+
+- Focus watch: `focus watch: the focus module of controller <c> = <m> (the game's node table, index N of 612[, found by the
+  scan] | the arena scan, N pages -- NOT by the table: ...)`, `focus watch: NO focus module of controller <c> found (try N;
+  ...)`, `focus watch: controller <c>'s state tree isn't built yet ...`, `focus watch: the game's focus ON (its module |
+  the fallback: ...; module <m> +0x20 handle <h> -> target <t>; game action 0x1A9 on X, asked Y)`, `focus watch: the game's
+  focus off after N ms (its module's +0x20 cleared | ...; game action 0x1A9 on in N of M frames)`. 200 lines a session.
+- Focus follow: `focus follow: on (the game's focus module | game action 0x1A9 held (fallback ...); camera C, W W, the
+  headset +H from the recenter's yaw) -- steering paused`, every 0.5 s `focus follow: +N deg adopted (camera C, W W); 0x1A9
+  on in N of M frames`, `focus follow: off after T s (the game's focus ended | 10 s | the setting | a vehicle / scene): N
+  deg adopted; ...; steering resumes`, `focus follow: camera +a / +b / +c deg from the focus's end at 250 / 500 / 1000 ms
+  (not followed)`. Guards: `focus follow: a camera cut of N deg in a frame -- not adopted`, `focus follow: frame turn N deg
+  capped to M`, `focus follow: skipped (in a vehicle | a scene | ...)`, `focus follow: the hold passed 10 s`.
+- Seat zero: `vehicle: boarded seat <p> (vehicle K, input set S; seat attach #N)`, then `seat forward: ...` and `seat zero:
+  your facing now is the seat's forward (seat attach #N; the headset was A deg from the last recenter's yaw -- n samples
+  over 0.5 s, B now; the view C deg off the seat's forward; turned in over 0.60 s)`. Also `seat zero: the seat frame is
+  back (seat attach #N) -- its zero (A deg) turned in again`, `seat zero: cleared by the recenter (it was A deg)`, `seat
+  zero: kept in the view on leaving the seat frame (A deg)`, `seat zero: not applied -- the seated hand-off is
+  Everything`. 200 lines a session.
+
+**Test** (First Person Head Bone; one session)
+
+1. Focus: on foot near a hold-Y focus prompt, head still, hold Y for 3 s, release, look ahead for 2 s, then turn your head.
+   Expect:
+   - `focus watch: the focus module ... found` (once, after the first second with a gun);
+   - `focus watch: the game's focus ON (its module ...)` and `focus follow: on (the game's focus module ...)` together;
+   - +N lines growing toward the camera's turn (~40 deg on 12-15);
+   - `focus watch: ... off after` and `focus follow: off after ... the game's focus ended` in the same frame;
+   - the 250 / 500 / 1000 ms line (it shows whether the game restores its camera);
+   - no `camera steer: ... flipped` line in the 4 s after;
+   - the user: the view ends on the target and stays there.
+   Repeat with the turn stick during the hold, and once with Camera follows the head off.
+2. Third Person: the same hold turns the view (the feature isn't first-person gated).
+3. Vehicle: recenter, physically turn ~90 deg, walk to a car, board as driver. Expect:
+   - `vehicle: boarded seat ... seat attach #N`;
+   - up to 10 `vehicle check: ... [this boarding's budget]` lines;
+   - `seat forward: ...`, then `seat zero: your facing now is the seat's forward (... the headset was ~90 deg ...)`.
+   Looking physically straight, the view should be along the seat's forward, with the hands under the controllers.
+4. Recenter in the seat: expect `seat zero: cleared by the recenter` and no jump. Then drive for a while: no second `seat zero:
+   your facing` line for the same attach.
+5. Exit: expect `seat zero: kept in the view on leaving the seat frame`, then `head direction: ... (view kept at X deg)`, with
+   no snap.
+6. A / B: `SeatZeroYaw=0` gives `seat zero: OFF (the setting) -- not applied` and today's 40-70 deg offset.
+
+### Conversation head view position: the scene head frame (game.cpp SceneHeadFramePlace, stereo.cpp SCENE VIEW; untested)
+
+User: "first person view in conversations put the camera at the head location when the conversation started, not where
+the head bone currently is".
+
+**Logs (12-15).**
+- The 19:55:57 conversation ran as a scene (Third Person profile in force, `scene view: ... (conversation)`). The eyes were
+  on the head from its first frame until 19:56:31 (`back on the scene camera (8.24 m)`), and again 19:56:50-59.
+- At 19:56:59.889 the user turned `Scenes: stay in your head when close` off (`dashboard: ... = 0`). The later
+  conversations (19:59:27, 20:16:22) never used the head view.
+- No log line has the player's position or its attachment state during a conversation. The only `character transform:`
+  line (18:50:57, once per entity) says `(itself)`, i.e. not attached at that moment.
+
+**Code (PROVEN).**
+- Our pose read rereads `[owner+0x1F8]` every frame, and `HeadBoneWorldView` is fresh, with a 0.2 s limit. Nothing in the
+  scene view latches the head's position.
+- The bones are placed at the entity's own `+0x20`, with the rows of `EntityTransform` (`[[entity+0x10]]` when linked).
+- The engine places this pose with `GetWorldTransform` (`GRB.exe+28FD20`) of `[owner+0x10]`:
+  - `GRB.exe+AF4DE0` (the model-pose rebuild, run when `[owner+0xC4C] < 0`) copies it into the `[owner+0x1F8]` and
+    `[owner+0x200]` headers (`GRB.exe+AB9790`).
+  - The world bone readers `GRB.exe+A9FCE0` and `+A9FF70` (behind `GRB.exe+AE1DD0`, 187 callers) return header origin +
+    header rotation * model bone.
+  - Decompiles: `analysis/inv3_convhead_dec.txt` and `inv3_convhead_dec2.txt`.
+- When the entity is ATTACHED (`[ent+0x10]` set), `GRB.exe+28FE40` takes the node `[[ent+0x10]]` for the position too
+  (`node+0x20` doubles, after `GRB.exe+298370` updates the node from the parent handle `[link+0x18]` when `[link+8] == 2`).
+  The entity's own `+0x20` is never read then.
+- So an attached player got the node's rotation at the entity's old position. LIKELY this is the conversation's "head where
+  it started", but it is not proven: the link state in a conversation has never been logged.
+
+**Fix.**
+- `SceneFrameActive()` = `gSceneView || gTemporaryProfile || gConversation || CutsceneOn()`. While it holds,
+  `SceneHeadFramePlace` (called from `ExactHeadPoint`) places the bones with the engine's own world transform:
+  - It uses `[owner+0x10]`, or the player entity when that is missing or more than 50 m off.
+  - Position and rows are read (not called) between two checks of the block's writer bits `+0x70 & 0x7FF00000`.
+  - While a writer holds the block, the last good read is used (up to 0.1 s), else the old frame.
+- The caller's `player` becomes that position too, so `IkFrame`, `g_playerWorld` and `RebaseHandTargets` keep the bones'
+  origin.
+- `g_headBonePos` and `g_headBoneFrameRot` follow, and with them `HeadBoneWorldView` (position, and the rotation when
+  `kSceneHeadAnim` is on), the `kSceneHeadMeters` distance switch, and `HeadBoneEye` in a first-person conversation.
+- Not attached, the result is identical to before.
+- Outside scenes nothing changes: the seat and vehicle paths were tuned on `+0x20`, and the node might lag a frame there.
+- stereo.cpp SCENE VIEW: `inHead` / `wasInHead` reset at each scene's start. They had carried over, so the 19:55:57
+  conversation entered the head without an `on the player's head` line, and with head animation off it would have kept
+  the previous scene's `headYaw`.
+- No new setting. The extra trace uses the existing Diagnostics toggle `LogInvestigationTraces`.
+
+**Logs.**
+- Always on:
+  - `scene head frame: <in a scene / conversation | play> -- <source>; frame X Y Z, the entity's own +0x20 X Y Z (D m apart);
+    pose entity [owner+0x10] P (the player); link [entity+0x10] L (state S, parent handle H), node N; [owner+0x200] header
+    D m from the frame` on each change of source, link or pose entity (60 lines in scenes, 40 in play).
+  - The sources are:
+    - `the engine's world transform: the attachment node [[entity+0x10]]` (the fix acting);
+    - `... the entity's block (not attached)` (same as before);
+    - `the last good world transform (block busy)`;
+    - `the entity's own +0x20 (world transform unreadable)`;
+    - `the entity's own +0x20 (play)`.
+  - `scene view: head at X Y Z (frame source S), moved D m since this head view began; scene camera D m from it; the
+    entity's own +0x20 D m from the frame, the pose header [owner+0x200] D m` at the head view's start and every 2 s in it
+    (400 lines).
+- With `LogInvestigationTraces`:
+  - `scene frame trace: ...` every 1 s in a scene: frame, the entity's own position, both pose headers, `[owner+0xC4C]`,
+    the root bone, `[[owner+0x1F8]+0xA0]` (the transform the anim update hands `GRB.exe+AB2230`, unnamed), the last head,
+    how far each moved since the scene began, and busy reads.
+  - `scene frame trace (play): the player is attached ...` every 5 s while attached in play.
+  - 600 lines in all.
+
+**Test (one session).**
+1. Dashboard: turn `Scenes: stay in your head when close` back on (the user's ini has it off since 19:56:59), and turn on
+   `Log body / ADS / shot / gun traces`. Use a first-person view profile, with `Conversations in third person` on.
+2. Talk to an NPC who walks or turns you during the dialogue, and look around between the shots. Expect:
+   - `scene head frame: in a scene / conversation -- ...`;
+   - `scene view: the eyes are on the player's head ...` at the first close shot (also in the first conversation after a
+     cutscene);
+   - `scene view: head at ...` every 2 s.
+3. If the head moves in the game, `moved` must grow with it, and the view must stay in the visible head.
+4. Read the result:
+   - Source `attachment node` with `the entity's own +0x20 D m from the frame` growing confirms the cause, and the view
+     follows the head.
+   - Source `entity's block (not attached)` with the head static while the body visibly moves means the cause is
+     elsewhere. Then the `scene frame trace` lines show which read moves: the root bone or `+0xA0` (root motion kept in
+     the pose), or nothing (a theater puppet / clone of the player: the next step is the theater actor list).
+5. Once with `Conversations in third person` off (the Head Bone profile stays in force): the same `scene head frame` line,
+   and the eyes on the head throughout.
+6. Play after the conversation: `scene head frame: play -- the entity's own +0x20 (play)` and no jump on leaving.
+   `scene frame trace (play)` lines appear only while attached (vehicles?). Their `m apart` decides whether play should
+   use the node too.
+
+### Attachment grip actions, NVG grab, the Cycle vision fix, press arbitration (game.cpp; untested)
+
+Users: "since we have grip slots for attachments on a rifle to move those attachments, we should also allow them to be assigned
+actions, such as gripping a scope switches to the alternate, etc." and "I'd also like to be able to swing the NVGs down by
+grabbing them, maybe a quick on off grip to toggle the dpad action for them". Plans: scratchpad inv3r/attachgrip.txt A-F and
+inv3r/nvggrab.txt A-F, with verify2's attachgrip corrections 1-12 and nvggrab corrections 1-9. Files: settings.h / .cpp,
+default_settings.h, game.cpp / .h, hooks.cpp, slotview.h. No game code written or patched; the only game call is the existing
+`QueueGameAction` (GRB.exe+1248270 through `CallQueueGameAction`, SEH, validated manager), from GameFrame outside g_ikMutex.
+
+**A. The Cycle vision fix** (settings.h SLOT ACTIONS)
+- 0x43 is NOT vision: its only consumer GRB.exe+34CB210 (handler vtable slot GRB.exe+4A268C0) cycles the inventory's category-3
+  items through GRB.exe+21948B0. In all 11 game-ADS d-pad-right presses 0x43 was on with no vision change.
+- Index 34 keeps id 0x43 and is renamed "Cycle items (d-pad right)" (a saved 34 keeps its meaning).
+- APPENDED at 37, after the custom id: "Cycle vision (NV / thermal)" = **0x38** (LIKELY cycleVisionMode: on in every press that
+  changed vision). `kSlotActionCount` 38, `kSlotActionCycleVision` 37; the mask / id tables and their static_assert follow.
+  SlotGameId / SlotGunHandOnly / GameActionName / EntryVisible recognise the custom id by equality, so 37 needs no new dispatch.
+  The next appended slot action (e.g. "Swap headgear") goes at **38** now, not 37.
+- A slot queuing 0x38 also calls `nvg::OnDpad(0x0008)` (SlotActionsFrame), so the NVG part learning and the d-pad result line run.
+- Still unproven: whether 0x38 alone cycles (the pad always sends 0x38 + 0x43 together).
+
+**B. Press arbitration** (IkShared `gripNow[2]`, `pressTaken[2]`, `pressBy[2]`; `TakePress`, `PressTaker`)
+- IkFrame's gun block reads both grips once a frame (`vrinput::GripDown`). BodySlotsFrame uses that same snapshot. Each hand's
+  edge is computed per hand; the old single `gripWas` belonged to whichever hand was the off hand.
+- A press taken on its edge stays taken until that grip is let go. Precedence within one frame:
+  1. an attachment's drag (Move attachments ON);
+  2. MANUAL RELOAD's magazine / pouch;
+  3. the two-handed grip or the pistol-grip hand switch;
+  4. an attachment's action;
+  5. (BodySlotsFrame, either hand) the NVG grab;
+  6. the body slots.
+- This fixes verify2 attachgrip 7. Before, a magazine grab or an attachment drag inside a stomach / chest box also took that slot,
+  because only the two-handed grip's hand was excluded.
+
+**C. Attachment actions** (settings.h `kAttachActs`, `kAttachAction`, `kAttachActAim`; game.cpp AttachFrame,
+`AttachActionPress`, `AttachActionFrame`, `AttachHoldsLt`)
+- The game's switch ids (handler vtable GRB.exe+4A26DB0, update GRB.exe+34CC440; slot = [[gun item +0xD8] +0x88 + 4 * slot]):
+
+  | Choice | Id | Slot | Notes |
+  |---|---|---|---|
+  | 1 Switch sight | 0x56 | 4 | ADS context only |
+  | 2 Muzzle / suppressor | 0x5A | 2 | also bound in gameplay context 0 |
+  | 3 Fire mode | 0x59 | 6 | ADS context only |
+  | 4 Underbarrel mode | 0x57 | 7 | ADS context only |
+  | 5 Rail mode (untested) | 0x58 | 3 | no live context seen: LIKELY does nothing |
+
+- **The choice list** (`kAttachActionNames.names`, 52 values):
+  - 0 None, then 1-5 the attachment actions above;
+  - 6-15 reserved: empty names, which settings.cpp Adjust now steps over (any Choice row);
+  - from the fixed offset `kAttachActSlotBase` = 16, the grip-slot actions passed through, without None and the custom id
+    (`AttachChoiceSlotAction`).
+  - A passthrough pad button is held while the grip stays down (`g_attachPadMask`, ORed in SlotPadButtons while IkFrame stamps).
+    A passthrough game id is queued once. The gun hand's weapon ids are refused, because only the off hand grips attachments.
+- **Boxes** (AttachFrame):
+  - With Move attachments OFF, every socket with an action gets a box. Its centre is the socket's gun-frame place, cached at the
+    2 s re-find (`sockPos`, no per-frame GunBoneInGunFrame), plus this gun's offset, through `s.gunRoot`.
+  - Gate: `(FirstPersonFeatures() || kHeadBoneView) && !gInVehicle`, gun in the hands. `s.attachActBoxes`.
+  - AttachApply's early-out is unchanged.
+  - With Move ON the grips drag as before.
+- **The press** (`AttachActionPress`, the end of IkFrame's gun block, off hand only):
+  - A free press in an action box runs it at once.
+  - A press the two-handed grip took, with the hand in an action box too, runs it only on a release within 0.35 s (a held
+    foregrip stays the grip). The Underbarrel box always overlaps the grip box, so it defaults to None (verify2 8).
+  - A press the magazine or the pistol-grip switch took never runs an action.
+- **The game side** (`AttachActionFrame`, GameFrame, game thread, outside g_ikMutex, never from a Present-driven FrameUpdate):
+  - Refused: a menu page; Third Person or a vehicle; the reload GRB.exe+484E0F8 or a switch GRB.exe+4A3A670 already running
+    (read from the action watch's last read, `ActionClassRunning`); within 300 ms of the last one; another one running.
+  - The ADS signal is the game's input action set (`GameInputActionSet`): [[[GRB.exe+59651C8] +0x2E0] +0x9F0] == 2 FastTuning,
+    read the way the vehicle check reads it (verify2 3).
+  - In set 2 the id is queued at once. 0x5A is queued at once too.
+  - Otherwise, with "Aim briefly to switch", LT is held (`g_attachLtUntil`, renewed each frame, so it expires 250 ms after the
+    game thread stops). The id is queued once set 2 shows, within 600 ms at most.
+  - 0x5A: with no 4A3A670 and no mode change 300 ms after the queue outside ADS, it goes the aim-briefly way once (verify2 2).
+  - No 0x02 queue (verify2 1) and no pad fallback (verify2 9).
+  - The watch: the slot's mode, and 4A3A670's start and end.
+  - Done when 4A3A670 ends, or 150 ms after a mode change when no switch action is seen, or after 2.5 s (verify2 6). LT is let
+    go then, followed by a 300 ms cooldown.
+  - `g_attachActRunning` marks the box as held in the view.
+- **hooks.cpp AddVrPad** LT line: `!inVehicle && ((AdsWanted() && !ShooterStanceOn()) || AttachHoldsLt())` (verify2 4: the Shooter
+  Stance is on by default and must not mask it).
+- **Risk** (verify2 12): the forced LT may trigger the game's controller aim-assist snap (GRB.exe+36E7600), which turns the yaw.
+  Test with enemies near.
+
+**D. NVG grab** (settings.h `kNvgGrab*`; game.cpp `NvgGrabGate`, BodySlotsFrame, `NvgGrabFrame`; `kSlotNvg` = -2 in s.slotHeld)
+- **Bones**: at the skeleton build (IkFrame), `s.nvgBone` holds the bones whose record word 4 low byte is 0x08 (layer 0108) and
+  that sit under the Head. They are found by type, never by index: with NVGs, 357 / 358 / 359 under Head 160 (bpvr_bones.txt).
+  0109 / 010A are other headgear (verify2 nvggrab 4).
+- **The box** (ApplyPoseEdits point 6, the BODY SLOTS block):
+  - The anchor is the centroid of those bones. With none, it is the Head + {0, 10, 6} cm, used only with "Also without goggles".
+  - The head's frame is the Head's model rotation x conj(reference), applied to the offset rows and to the box rotation.
+  - `s.nvgCenter` / `nvgQ` / `nvgHeadOff` / `nvgTick`.
+- **Live** (`NvgGrabGate`): the setting, `FirstPersonFeatures()`, `MenuPageId() == 0`, goggles worn (bones or `gNvgModelKey`)
+  unless "Also without goggles", and point 6 within 250 ms.
+- **The press** (BodySlotsFrame, either hand):
+  - It needs an untaken press, not the off hand on the barrel or inside the gun's grip box, and the NVG priority (default 7)
+    above the score of the slot under the hand.
+  - Then `slotHeld = kSlotNvg`. A release within `NvgGrabTapSec` (0.35 s) asks `NvgGrabFrame`.
+  - A longer hold falls through to that slot from then on: its pad mask and its game action (verify2 nvggrab 7). With no slot
+    under the hand, it does nothing.
+- **The vision** (`VisionMode`, no new atomic, verify2 nvggrab 3): `nvg::ThermalOn() || gThermalWanted` is thermal, else
+  `nvg::NightVisionOn()` is NV, else off. The game's cycle is off -> thermal -> NV -> off.
+- **The taps** (`NvgGrabFrame`, GameFrame, outside g_ikMutex):
+  - Mode "On / off (swing down / up)" (default) targets off from any vision, else "Goggles on =" (Night vision by default). It
+    taps through the cycle, waiting for each change, with 150 ms between taps.
+  - One retry 700 ms after a tap that changed nothing. That wait counts from the end of the goggles' flip GRB.exe+49B6DE0 when
+    it runs.
+  - Limits: 4 taps; 2.5 s (4 s once the flip was seen, since the interval with goggles on is unknown, verify2 nvggrab 2). A menu
+    page aborts.
+  - "Cycle (d-pad right)" taps once, with no retry.
+- **Send**:
+  - 0 queues game action 0x38;
+  - 1 queues 0x38 + 0x43 (T1's second step);
+  - both then call `nvg::OnDpad(0x0008)`, which runs the NVG part learning and the d-pad result line.
+  - 2 is the pad's d-pad right for 120 ms (`g_nvgPadTapUntil` -> SlotPadButtons; hooks.cpp's d-pad edge calls OnDpad). It is
+    NOT sent in input set 2, where the d-pad right switches the sight (verify2 nvggrab 1).
+- **The view**: `slotview::kBoxes` 19 (the NVG box last; BodySlotsFrame's static_assert). Held while gripped and for 0.3 s after a
+  tap; hover with a hand inside.
+
+**Settings rows**
+
+| Key | Group (column) | Label | Kind / scope | Default |
+|---|---|---|---|---|
+| `Attach<i>Action` (i 0-4) | Attachments (Weapons) | Action on grip | Choice 0-51, per attachment type (Choice: never per weapon); shown for the selected attachment | Scope 1, Side rail 0, Underbarrel 0, Muzzle 2, Stock 0 |
+| `AttachActAim` | Attachments | Aim briefly to switch (outside ADS) | Toggle, global; note `gAttachActNote` | 1 |
+| `NvgGrab` | Grip Slots (Weapons) | NVG grab (quick grip on the goggles) | Toggle, global; note `gNvgGrabNote` | 1 |
+| `NvgGrabMode` | Grip Slots | NVG grab does | Choice: 0 On / off (swing down / up), 1 Cycle (d-pad right) | 0 |
+| `NvgGrabOnMode` | Grip Slots | Goggles on = | Choice: 0 Night vision, 1 Thermal; On / off only | 0 |
+| `NvgGrabSend` | Grip Slots | NVG grab sends | Choice: 0 Game action 0x38, 1 0x38 + 0x43, 2 Pad d-pad right | 0 |
+| `NvgGrabTapSec` | Grip Slots | Quick grip within | Float 0.10-1.00 s, step 0.05 | 0.35 |
+| `NvgGrabNoGoggles` | Grip Slots | Also without goggles | Toggle | 0 |
+| `NvgGrabRight` / `Forward` / `Up` | Grip Slots | NVG box right / forward / up | Float -30..30 cm (the head's frame) | 0 / 0 / 0 |
+| `NvgGrabWidth` / `Depth` / `Height` | Grip Slots | NVG box width / depth / height | Float 4-40 cm | 16 / 14 / 14 |
+| `NvgGrabPriority` | Grip Slots | NVG grab priority | Int 0-10 (slots 3-6) | 7 |
+
+- The NvgGrab rows other than the toggle are hidden while it is off. "Goggles on =" shows only in On / off. These rules sit in
+  EntryVisible before the Weapons column's `return true`.
+- Every key above is in default_settings.h.
+- The AttachMove note (`gAttachNote`) now ends "-- grips move them" or "-- grips run their action".
+- The plan's NvgGrabMode order (Cycle = 0) was swapped so that On / off is the default.
+
+**Log lines** (each capped: attachments 300 + 600, nvg grab 600 + 300 + 100s)
+- `attachments: gun P action boxes (Move attachments off): Scope = Switch sight, Muzzle device = Muzzle / suppressor; slot modes
+  [[item +0xD8] +0x88] a b c d e f g h`. Logged once per gun.
+- The press:
+  - `attachments: Scope grip (left hand, grip) -> Switch sight`;
+  - `... inside the two-handed grip box -- the grip's; a release within 0.35 s runs X`;
+  - `... the left hand's press is the magazine / pouch's, no action`;
+  - `... -> pad Y, held while the grip stays down`.
+- The game side:
+  - `attachments: Scope grip (left hand) -> Switch sight: 0x56 queued (in the game's ADS: input set 2 FastTuning; manager P,
+    pending 1)`, or `... 0x56 not live (input set 1: no game ADS) -> holding LT (Aim briefly to switch)`.
+  - Then `attachments: Scope action: the game's ADS up after N ms (input set 2)`.
+  - `attachments: Scope action: frame 1..3 after the queue: 0x56 result R asked A, pending P`.
+  - `attachments: Scope action: the game's switch action GRB.exe+4A3A670 running, N ms after the queue`.
+  - `attachments: Scope action: slot 4 mode a -> b, N ms after the grip`.
+  - `attachments: Scope action done: slot 4 mode 0 -> 1 after 0.xx s (switch action ran 750 ms; sight 2 -> 1) -- LT released`.
+  - The other outcomes:
+    - `... done -- the switch action ended WITHOUT a slot mode change`;
+    - `no change in 2.5 s (the game refused)`;
+    - `gave up: the game's ADS didn't come up in 600 ms (...)`;
+    - `aborted: ...`.
+  - 0x5A outside ADS: `attachments: Muzzle device action: no switch 300 ms after 0x5A outside the game's ADS -> holding LT ...`.
+  - Refusals: `attachments: X grip (h hand) -> Y NOT run: the game's reload (GRB.exe+484E0F8) is running ... | a switch
+    (GRB.exe+4A3A670) is still running | a menu page is open | 300 ms after the last one | ...`.
+  - A passthrough: `attachments: X grip (h hand) -> grip-slot action Y: game action 0x0NN queued`.
+- Press arbitration: `body slots: left hand's press taken by <taker> -- <slot>[ / the NVG grab] not taken`.
+- NVG grab:
+  - At the skeleton build: `nvg grab: the goggles' bones (layer 0108 under the Head 160): 357 358 359 (3 of 596 bones)`.
+  - `nvg grab: active | inactive -- <why> (goggles' bones N, NVG pieces ..., anchor ...)`, on each change.
+  - `nvg grab: goggles (bones 357 358 359) at +x +y +z cm from the head (right / forward / up, the head's frame), vision V`,
+    1.2 s after each vision change (T2: off vs NV should differ by more than 5 cm if the flip moves the bones).
+  - `nvg grab: right hand on the goggles (vision off; a release within 0.35 s taps, a longer hold falls through to Right
+    shoulder)`, then either `nvg grab: right hand held the goggles past 0.35 s -- no tap; falls through to Right shoulder` or
+    `nvg grab: ... held N s, no tap`.
+  - `nvg grab: right hand quick grip (0.21 s) -> on / off: off -> night vision (2 taps), sends Game action 0x38 (cycle vision)`.
+  - `nvg grab: tap 1: game action 0x38 queued (manager P)`, then `nvg grab: 0x38 frame 1..3 after the queue: result R, asked A,
+    pending P`.
+  - Then nvg.cpp's own `night vision: d-pad right pressed: night vision off -> off ..., thermal off -> on`.
+  - `nvg grab: off -> thermal after N ms (tap 1/2)`, `nvg grab: the goggles' flip GRB.exe+49B6DE0 running, N ms after tap k`.
+  - The end: `nvg grab: done -- vision night vision, 2 taps, N ms`, or `still X 700 ms after tap k -- once more`, or
+    `gave up: ...`, or `pad d-pad right NOT sent: the game's ADS (input set 2) ...`.
+
+**Test** (one session; First Person Head Bone; Move attachments OFF; "Show grip slots" on helps)
+1. A rifle with a magnifier optic: hold LT and grip the scope box with the off hand. Expect, in order:
+   - `0x56 queued (in the game's ADS ...)`;
+   - the frame-1 bits `result 1 asked 1`;
+   - `switch action GRB.exe+4A3A670 running` within ~50 ms;
+   - `slot 4 mode 0 -> 1`;
+   - `done ... (switch action ran ~750 ms ...)`.
+   The optic set flips.
+2. The same without LT. Expect `holding LT`, then `ADS up after N ms`, then the step-1 lines with `-- LT released`. Watch for a
+   yaw snap with enemies near (aim assist).
+3. A suppressor gun: grip the muzzle box outside ADS. Expect `0x5A queued (... gameplay too ...)`, then either the switch
+   (`ran ~1.6-1.8 s`, `slot 2 mode a -> b`) or `no switch 300 ms after 0x5A ... holding LT` followed by the switch.
+4. Two-handed grip on the foregrip with Underbarrel set to an action: each press gives `two-handed grip: ON` and `... inside the
+   two-handed grip box -- the grip's; a release within 0.35 s runs Underbarrel mode`. A hold ends with `-- the grip held N s:
+   the two-handed grip's, no action`. A quick re-grip under 0.35 s gives `(left hand, a quick tap on the two-handed grip) ->
+   Underbarrel mode`, then a switch or `no change in 2.5 s`.
+5. Pull the magazine with the off hand inside a chest box: expect `manual reload: magazine grabbed` and
+   `body slots: left hand's press taken by the magazine / pouch -- ... not taken`, and NO `body slots: ... took`.
+6. During a reload (X), grip the scope: expect `NOT run: the game's reload (GRB.exe+484E0F8) is running`. With a menu page
+   open: `NOT run: a menu page is open`, or no line at all when no pose read runs there. LT is never held in a menu.
+7. Move attachments ON: only `attachments: X taken / let go` (drag), no action lines.
+8. NVG grab with goggles on (NvgGrabMode On / off): quick-grip the goggles three times, ~2 s apart. Expect:
+   - the bones line;
+   - `active`;
+   - `quick grip ... off -> night vision (2 taps)`, `tap 1 ... 0x38 queued` with result 1 / asked 1, `off -> thermal`,
+     `tap 2`, `thermal -> night vision`, `done`;
+   - then `night vision -> off (1 tap)`.
+   If 0x38 gives result 1 but vision never changes, set NvgGrabSend to "0x38 + 0x43", then to the pad.
+9. In game ADS with NvgGrabSend = pad: the grab must NOT switch the sight (`pad d-pad right NOT sent ...`). With 0x38: no sight
+   switch (no 4A3A670 line).
+10. Hold the goggles longer than 0.35 s with the hand also in a shoulder box: `falls through to Right shoulder` and the weapon
+    swap still happens.
+11. The T2 `goggles ... from the head` lines for vision off vs night vision: more than 5 cm apart means the box follows the flip.
+    If they don't differ, the gear bones aren't animated and the box stays at the goggles' raised place.
+12. A grip slot set to "Cycle vision (NV / thermal)": `slot actions: ... game action 0x038 (Cycle vision (NV / thermal)) queued`
+    and the vision cycles. A saved "Cycle items (d-pad right)" (34) still sends 0x43.
+
+### Batch 3 integration build (built 2026-12-16 01:42)
+- build.ps1 with all four batch-3 sections above: exit 0, 0 errors, 0 warnings (/W3); dxgi.dll 2,307,584 bytes; imports d3d11 /
+  USER32 / GDI32 / KERNEL32 only.
+- One wiring fix: game.cpp `NvgGrabFrame` -- the run's LATER taps and its retry (`QueueGameAction(0x38)`, GRB.exe+1248270) now
+  return early while `t_inPresent` (a FrameUpdate the Present fallback drives), like `SlotActionsFrame` / `AttachActionFrame`;
+  only the first tap had that check. No new log line: the run waits, or its budget ends it (`nvg grab: gave up: over the time budget`).
+- Cross-checks (no other change needed):
+  - Settings table: 672 rows (batch 2: 646; +26 = the four sections' rows), no duplicate key in the preprocessed table, every
+    group one contiguous run per column. default_settings.h: every new key present at its code default (P0-P3
+    `HbAnimBoostUse` / `HbAnimBoostInteract` = 1; `HandoffUseArms=1`, `HandoffUseArmsSeconds=0.25`, `SeatZeroYaw=1`,
+    `SeatTurnSeconds=0.6`, `FollowGameFocus=1`, `Attach0..4Action` = 1 / 0 / 0 / 2 / 0, `AttachActAim=1`, the `NvgGrab*` rows),
+    no duplicate keys, chunks 14,433 / 14,383 / 13,405 bytes.
+  - EntryVisible: `HandoffUseArms*` (hidden in Third Person) and `SeatZeroYaw` / `SeatTurnSeconds` (Head Bone only) sit before the
+    tpRow / GlobalBodyRow rules; the `NvgGrab*` rows before the Weapons column's `return true`; `HbAnimBoostUse` / `Interact` are
+    "Adjust animation for:" rows (key[6] not a digit: the part selector passes them; per profile, Head Bone only);
+    `Attach<i>Action` under the Attach<digit> selector rule (Choice: not per weapon); `FollowGameFocus` outside Lean's `Follow*` rule.
+  - Slot actions: pad 0-14 and game actions 15-35 keep their ids (34 renamed "Cycle items (d-pad right)", still 0x43), custom 36,
+    "Cycle vision" 0x38 appended at 37, `kSlotActionCount` 38. The attachment choice: 16 + 36 passthrough = 52 values, 6-15 reserved.
+  - `slotview::kBoxes` 19 = 11 slots + 2 gun boxes + 5 attachments + the NVG box (BodySlotsFrame's static_assert). RISK: with every
+    box valid that is 114 overlays (6 per box) against SteamVR's 128 for the whole system; typically about 16 boxes are valid.
+  - hooks.cpp AddVrPad LT: `!inVehicle && ((AdsWanted() && !ShooterStanceOn()) || AttachHoldsLt())`. `SlotPadButtons` adds the
+    attachment passthrough mask (while the slots' stamp is fresh) and the NVG grab's 120 ms d-pad right.
+  - Press arbitration: one `GripDown` per hand per IkFrame (`s.gripNow`, the gun block runs on every IkFrame). Takers in order:
+    attachment drag, magazine / pouch, two-handed grip, pistol-grip switch, attachment action, then in BodySlotsFrame the NVG grab
+    and the slots. The only grip reader outside it is vehicle.cpp's wheel grab, which runs in a vehicle only: attachment boxes are
+    off there, but the NVG box and the slots are not. For the slots this was already the case before batch 3.
+  - Action-watch kinds:
+    - Move = the old special classes (4A32F18, 484B350 / 208 / 490). It drives the boost, ThirdPersonHead and REAL CROUCH through
+      `Special()`, which is fresh only (250 ms).
+    - Use (4A280A0, 4A27250) gives the boost and `UseArmsShare`. Interact gives the boost only.
+    - 4A3A670 (attachment switch, d-pad) is Noise and 49B6DE0 (goggle flip) is unknown, so neither an attachment action nor the
+      NVG grab hands the arms to the game.
+    - REAL CROUCH's `g_otherClass` (anything but 4845940 / 4A39150) is unchanged.
+    - `AttachActionFrame` / `NvgGrabFrame` read `g_running` on the game thread, after `actionwatch::Frame` (MeshHideStep), in the
+      same HudScaleFrame.
+- Logs to check, beyond the four sections' tests: no `nvg grab: tap N:` line while FrameUpdate is driven from Present (the
+  `slot actions: FrameUpdate driven from Present ...` line marks it).
+
+## Batch 2 / batch 3 fixes, item-use hand-off, view steer (2026-12-15 / 16)
+
+### Batch 2 review fixes (built and deployed 2026-12-15 21:57)
+- readback.cpp terrain hold: StoreHeld AddRefs the destination too; ReleaseHeldRefs(HeldCopy) releases source and
+  destination (DropHeld, ReissueForRead, ReleaseHeldNow); ReissueForRead kind 1 only issues while h.dst is the slot's
+  list; PairList drops the held kind-1 copy when the pair changes.
+- RealCrouchIk: hold mode needs 2 suspect taps within 450 ms (not sprinting, no special move).
+- hgtrace: with no player readable at turn-off it waits up to 60 s; 5000 lines a session, the diff 20 a session.
+- Slot taps older than 250 ms are dropped (logged). RestoreStowBone clears the saved bone only after a good read.
+  The eyes lookup runs only in the test. slotview: createBlocked after a failed CreateOverlay, cleared when the view
+  turns off.
+
+### Batch 3 review fixes (built and deployed 2026-12-16 02:11)
+- M1 NvgGrabFrame: Run.tapTaken / bitsRead (result 1 seen in the 3 frames after the queue = the game took the tap: no
+  retry, a slow flip only waits); the time budget is checked first (no stale tap after a stall); a frame gap over
+  250 ms restarts the wait; the pad send waits 1.2 s before its retry.
+- M2 attachment actions: a press the two-handed grip took runs no action unless kAttachActInGripTap
+  ("Quick tap inside the two-handed grip runs it", default off).
+- M3 left as is: the full-animation strength per part (kHbAnimFull) is the user's own; the boost uses it.
+- M4 SceneHeadFramePlace: every candidate bounded at 25 m from the entity's own +0x20 (logged, 20 lines); not in a
+  seat unless a cutscene.
+- L1 settings Adjust: empty choice names are stepped over only on Attach<i>Action rows.
+- L3 AttachActionFrame / NvgGrabGate refuse in a scene / conversation (gSceneView, gTemporaryProfile).
+- L4/L5 view steer (below): the rate cap carries the excess (debt, |debt| <= 45 deg); its once-per-hold lines are
+  capped per session too.
+- L6 stereo.cpp seat zero: seatK / zApplied reset when the Head Bone seat block hasn't run for 0.5 s.
+- L9 AttachActionFrame kAimWait: the 600 ms give-up runs before any queue.
+
+### Item-use / interact hand-off (2026-12-16)
+- UseArmsShare: kKindInteract also hands the arms over when kHandoffUseArmsInteract ("Interacting (loot, pick up):
+  arms to the game", default on). A held grip slot keeps the arms only when its action is not an item use (game ids
+  0x1E0-0x1E8, 0x44 / 0x42 / 0x43, or the pad LB); the NVG box (kSlotNvg) keeps them.
+
+### VIEW STEER (viewsteer.h / .cpp, 2026-12-16)
+- One arbiter for every caller that may turn the view (our yaw W). Callers: Set(caller, Request) every frame while they
+  want it (lapses 250 ms after the last Set), Clear() when done. stereo.cpp UpdateEyesLocked: Pick() once a frame ->
+  the highest priority among enabled, fresh requests (equal: the earlier keeps it); the others wait (logged).
+- Request kinds: kFollowGameCamera (the game camera's yaw changes into W: cuts over 45 deg not taken unless a teleport,
+  the rate capped with the excess carried) and kTurnTo (W toward a yaw at a rate). maxSeconds caps one hold.
+- Settings: ViewSteer (master), FollowGameFocus (the focus caller's own), ViewSteerPriorityFocus (0-10, 5),
+  gViewSteerNote. Callers: kFocus (game.cpp focuswatch::Frame requests while the module's +0x20 is set, or 0x1A9 as
+  the fallback).
+- Log lines: "view steer: <caller> has the view (priority p, ...)", "view steer: <caller> waits -- <winner> has the
+  view", "view steer: <caller> on (...) -- steering paused", "view steer: <caller>: +x deg adopted (...)",
+  "view steer: <caller> off after t s (...)", "view steer: <a> takes over from <b>".
+- To add a caller: an id in viewsteer::Caller, its name in kNames, its toggle in CallerToggle, a priority in
+  settings::kViewSteerPriority (+ its dashboard row and default), and Set/Clear from where it knows it's active.
+
+## VR HUD foundation (2026-12-16)
+
+User: "X to Loot" popping up on the secondary hand (where X is), "right stick to carry" above the primary hand, a compass that
+can point to world markers / objectives with a pick of which one, and the ammo on the top of a magazine, readable by pulling the
+magazine out. Plan: scratchpad hudr/design.txt, research hudr/prompts, ammo, markers, overlays, uielems, with the corrections in
+hudr/verify1 and verify2. Built 2026-12-16; untested in game.
+
+**Rules kept.** The game is only READ (game.h Read / ReadBytes, SEH-safe). Nothing in GRB.exe's image is written or hooked; the
+ammo counters are never written (the game's load quarters a magazine it finds tampered with). The only game calls are two
+getters: the capacity GRB.exe+214A890(item, 0) and the weapon data GRB.exe+2147170(item). They run from hudsrc::Frame
+(HudScaleFrame, game thread, outside g_ikMutex), never from a Present-driven FrameUpdate (`game::InPresent()`), with their
+object chain checked first and each call in its own `__try`. The first fault turns both off for the session. GRB.exe+2146F40 is
+never called. The game's own HUD is not changed in this build, and world markers are never touched or hidden.
+
+### Modules
+- **hudsrc.h / .cpp** (game thread): reads the prompts, ammo and markers, builds a `vrhud::Snapshot` (OpenVR axes) each frame and
+  calls `vrhud::Publish`. No IVROverlay calls, no GDI. It also owns the watches and the two dump buttons.
+- **vrhud.h / .cpp** (its own thread): copies the snapshot, decides what shows where, draws the panels with GDI into its own
+  D3D11 textures and hands them to SteamVR. No game memory.
+- **vr_input** (VR worker): `PadButtonHand(gameBit, &hand, &label)` (any thread), `RequestOriginsReport()` (serviced in
+  `Update()`, IVRInput stays on the worker), `SetRenderModels()`; `g_profilePub[2]` is set in RefreshControllerTypes.
+- **vr_runtime.cpp** RunSession: `vrinput::SetRenderModels(...)` after `vrinput::Init`; `vrhud::Start(screen.overlay, system,
+  compositor)` after `slotview::Start`; `vrhud::Stop()` before `slotview::Stop()`.
+- **game.cpp** hooks (exact-string edits; +42 lines):
+  1. `FireGateFrame` top (under g_ikMutex): `hudsrc::NoteGun(item, comp)` -- two atomics and a tick; a 0 item is ignored.
+  2. `ManualReloadFrame`, right after `const Xf seatML`: the scope-exit struct `HudMagPublish` calls `hudsrc::NoteMagazine` on
+     every way out after that point (the earlier exits publish nothing; hudsrc drops a magazine not noted for 150 ms).
+     - mode 1 = `(kPulling && movedOut) || (kEmpty && magInHand)` (the old one out), 2 = `kHolding` (a new one from the pouch),
+       0 otherwise;
+     - valid = `magFollow && mode && r.haveGrab && s.target[off].ctrlValid`;
+     - `magML = hand * r.grabOff * XfInv(moveInMag)`: the gun-axes frame at the magazine's seat point as the hand holds it
+       (verify2 ammo correction 3, not the bone's own rotation);
+     - `rel = XfInv(XfOf(ctrlPos, ctrlRot)) * magML`: in the off-hand controller's frame (the controller itself, without the
+       hand settings: IkHand ctrlPos / ctrlRot). Both are in the character frame, so rel stays constant while held.
+  3. `IkFrame`, right after `BodySlotsFrame(s, player, frame.rot)`: `hudsrc::MagazineWorld(frame.rot)` (the World-attach pose:
+     QuatRotate(frameRot) then `stereo::WorldToTrackingRel`, BodySlotsFrame's conversion; outside hudsrc's leaf lock).
+  4. `HudScaleFrame`, after the IN-GAME HUD ONLY block: `hudsrc::Frame(stereo, hudShown)`. At that point `hudShown` is already
+     `why == 0` (HUD manager shows the HUD, no back menu, no menu page). The "no UI manager" early return publishes nothing, so the
+     panels hide when the snapshot goes stale.
+  5. `bool InPresent()` next to `SetInPresent` (declared in game.h).
+
+### Data flow and locks
+1. IkFrame (game thread, g_ikMutex held): NoteGun (atomics), NoteMagazine (leaf `g_magMutex`, copies only), MagazineWorld
+   (`g_magMutex` for the copy, then stereo's `g_w2tMutex` outside it).
+2. HudScaleFrame -> `hudsrc::Frame` (game thread, g_stateMutex held, outside g_ikMutex): the reads, the getter calls, then
+   `vrhud::Publish` -- one struct copy under the leaf `g_snapMutex`.
+3. The HUD thread (`vrhud::ThreadProc`), every 33 ms (8 ms while the count is World-attached):
+   - copies the snapshot;
+   - every 1 s, the controller roles (`GetTrackedDeviceIndexForControllerRole`) and `GetTrackingSpace`;
+   - reads `LatestHands` / `LatestHead`;
+   - plans visibility, content and placement;
+   - draws and uploads only the panels whose content key changed, outside every lock;
+   - then takes `dashboard::OverlayMutex()` once, only if there is an IPC call to make (create / destroy, flags, width,
+     `SetOverlayTexture`, transforms, alpha, show / hide).
+4. IVROverlay is never called from the game thread. IVRInput calls stay on the VR worker.
+
+### The snapshot contract (vrhud.h; everything in OpenVR axes)
+- Rig poses (x right, y forward, z up) are converted with `vrhud::RigToOpenVr`: a point (x, y, z) -> (x, z, -y); a rotation is
+  conjugated by that basis (qC = -90 deg about X), q -> (x, z, -y, w), so the converted frame is the same physical frame. This
+  matches PoseFromOpenVR (controller +X / -Z / +Y = rig right / forward / up) and slotview's `toVr`.
+- `prompt[kMaxPrompts = 8]` (third pass 2026-12-16; was `prompt[4]` with `label[4]`, `verb[24]`): `{valid, id, padBit, hand,
+  label[8], verb[32], hold, dim, progress, source}` in priority order, at most `kMaxPromptsPerHand` = 3 per hand (hudsrc keeps to it,
+  vrhud draws the first 3 of a side). hand -1 or an empty label = vrhud asks `PadButtonHand` itself. padBit may be the HUD-only
+  pseudo bits `vrinput::kPadBitLT` 0x0400 / `kPadBitRT` 0x0800. progress < 0 = not known. source: `kPromptSourceTable` /
+  `Store` (0x41) / `Asked` / `Legend` (0x40).
+- `ammo`: `{valid, count, reserve, predicted, plusOne}`.
+- `mag`: `{valid, mode, rel[3], relRot[4], worldValid, trk[3], trkRot[4]}`. Origin at the magazine's top (seat point); axes
+  +X = gun right, +Y = gun up (out of the top), +Z = toward the stock. rel / relRot: in the off-hand controller's frame; trk /
+  trkRot: tracking space. vrhud puts the count `VrHudAmmoUpCm` along +Y and turns it RotX(-90 deg): facing +Y, the text's up
+  toward the muzzle.
+- `compass`: `{valid, target[3], north[3], distM, label[40]}`. target = tracking-space position; north = `RigToOpenVrVec(WTT(p +
+  world Y) - WTT(p))`, only its horizontal part is used.
+- `tick`, `stereo`, `inGame`.
+- Cross-checked at integration: hudsrc fills every field vrhud reads, in OpenVR axes.
+
+### Offsets and game data
+**Prompts** (`PromptFrame`; THIRD PASS 2026-12-16, built, untested in game)
+
+User: "did not pick up A for climbing over things and such, did not pick up Y for focus, and while X worked for looting and so
+did Right Stick, X for vehicle interaction did not appear. Every button prompt should appear". Research: scratchpad
+trace2/prompts.md with verify.md's corrections. The first build showed the five ids of a fixed table from the asked bitmap
+alone; a bit there only says some code polled that action this frame. Everything below is READS on the game thread (hudsrc::Frame,
+under stereo's g_stateMutex as before), lock-free and validated; no game call, no hook, nothing written; no new lock.
+
+- Input action manager `[GRB.exe+5A67238]`, used only if its vtable == GRB.exe+46BAA80 and byte +8 != 0. The asked bitmap: +0x688,
+  21 dwords (672 ids), one 84-byte ReadBytes a frame (its update GRB.exe+12338E0 clears it; IsActive GRB.exe+124CA10 sets a bit).
+- **Four sources, merged in this order** (up to 3 a hand, 8 in all; the same button with the same id or verb once):
+  1. **A, property 0x41** of the HUD data store `store = [[GRB.exe+5B5D628]+0x88]` (getter GRB.exe+3939C0; the HUD manager's vtable
+     GRB.exe+4876A80 checked): the player-state prompts the game's own prompt widget draws (GRB.exe+33EEE70 -> +33FF0F0 ->
+     +34041E0). Published with ctx 0x28 by GRB.exe+35EC500 from a per-character prompt owner (vtable GRB.exe+4A32210; update
+     +360C3F0, clear +36082A0) whose records come from AddPrompt GRB.exe+35F21B0 (20 call sites in 19 functions; focus
+     GRB.exe+350D950 -> 0x1A9; the ids `kStorePromptIds`: 0x1A9 0x10A 0x10D 0x108 0x109 0x124 0xC3 0xC4 0x52 0x5E 0x5F 0x106 0x183
+     0xE 0x12 0x18 0x1AA 0xD; GRB.exe+34DCAC0 adds one with no constant id). In the game's order, shown while listed.
+  2. **W, the asked bitmap** for world interactions (asked only while available): a candidate is a fixed-table id, or an id with a
+     descriptor in the hint table's context 0x28 that is not in the current context signature's baseline. Never an id the store
+     owns while 0x41 reads (`kStorePromptIds`, an id listed there). Debounce: asked in the last 6 frames or 250 ms. Order: the table's
+     rows, then the rest by id.
+  3. **T, the fixed table** (`kPromptIds`): always W candidates when asked (never baselined); the button when the binding walk
+     can't say; the verb when the game's text can't be read.
+
+     | Id | Pad bit | Verb | |
+     |---|---|---|---|
+     | 0x16F | X 0x4000 | Pick up | a weapon on the ground; class GRB.exe+4A3A428 |
+     | 0x100 | X | Interact | loot / short pick-up; classes GRB.exe+4848008 / +4847B50 |
+     | 0x102 / 0x104 | X | Use | while carrying (0x104 likely the drop) |
+     | 0x103 | RS 0x0080 | Carry (hold) | a body near |
+     | 0x11 | X | Enter / Exit | the vehicle; GRB.exe+2B56390 SetInteractionAction(0x11); new in the third pass |
+     | 0x1A9 | Y 0x8000 | Focus (hold) | the 0x41 list's own; this row is its fallback while the store can't be read |
+
+  4. **L, property 0x40** (the context control legend; row `VrHudPromptLegends`, default on, lowest priority): built by
+     GRB.exe+2AB9110(ctx) from the hint table (ctx 0x37 'HumanInTurret' from GRB.exe+22F8970, 0x38 from GRB.exe+2A09250; cleared to
+     ctx 0xA9 by GRB.exe+2A64CB0; GRB.exe+2AB92B0 sets a given list); drawn by GRB.exe+33EDE90 / +33FA4D0. ctx 0xA9 = none.
+- **The list reader** (`ReadList`, never locked): store+0xC = the reader / writer word (readers in the low 20 bits, a writer adds
+  0x100000; +0x10 writer thread, +0x14 recursion). Skip the frame when `& 0x7FF00000`. holder = `[[store] + id*8]`, V = `[holder]`,
+  V's vtable GRB.exe+48DC478 (the setter GRB.exe+2A499D0 allocates a new 0x20-byte V and frees the old), V+8 ctx (0x41: 0x28, or
+  0xA9 = empty), V+0x10 the entries, u32 V+0x18 (count = >> 16), at most 16, copied in one read. Each 0x40-byte entry (copy
+  GRB.exe+2A4E110): +0 hold (the source's float +0x40 over the threshold DAT_7ff61ba16968 = GRB.exe+4556968), +1 / +2 / +3 flags (+2: two qwords at
+  +8 / +0x10), +0x18 the descriptor's handle, +0x20 the verb override (a bare wchar*), +0x28 the object's name, +0x30 the icon,
+  +0x38 the style (0x5748D47D normal; 0x5C48631B when source +0x3C == 4, 0x5FC51A05 when source +0x4E -- meaning unknown, drawn
+  dimmed), +0x3C the hold progress 0..1 (normal style only). After every pointer is followed: the lock word (no writer), the holder
+  (still V) and V's vtable / ctx / entries / count read again (verify's ABA note); a change = the last list kept, read next frame.
+  30 skipped frames in a row or 10 failed reads = the list unused (logged with the reason).
+- **The descriptor R** (Resolve: p = the handle record, valid while int [p+0xC] < 0, R = [p]; the null handle GRB.exe+5968418):
+  +0x18 the action id, +0x28 a secondary action (valid while u8 +0x30; 0x26E none, GRB.exe+2A93160), +0x2C the verb's loc id,
+  +0x30..+0x34 flags. A secondary action becomes a second prompt with the same verb on its own button.
+- **The hint table** `[GRB.exe+5B615D0]` (lookup GRB.exe+2A8ECD0(out, ctx, id), list builder GRB.exe+2A8EE70): +0x18 = 16-byte records
+  {int ctx, qword handle list at +4, u16 count at +0xE}, the record count u16 at +0x22, ctx < 0xA8; the match is R+0x18 == id (the
+  first). Context 0x28 = the interaction prompts (0x11 / 0x103 GRB.exe+2B56390, 0x103 GRB.exe+301B050, 0x10B GRB.exe+2AFDC00, every
+  AddPrompt id). `g_hint.d[id]` = context 0x28's descriptor per id, rebuilt when the table / its list / the count changes (checked
+  every 1 s). "Has a ctx-0x28 descriptor = promptable" is an inference (verify 5).
+- **The context signature**: the pushed layers `[mgr+0x718]` (12-byte records {qword context list, u16 count at +0xA}, the count u16
+  at `[mgr+0x722]`) top-down, each layer's contexts last to first (GetBinding's order); a context's id at +8. FNV-1a over (layer,
+  id); taken as current after 3 frames in a row. The manager's lock +0x730 is not taken.
+- **The baseline** (per signature, `g_base.known`): learnt in the first 2 s of each appearance (asked in >= 90% of at least 10
+  frames) and unioned into what that signature learnt before; then 10 s windows add ids asked in >= 98% of their frames (>= 50) and
+  drop ids asked in none. The fixed table's ids are never baselined. Until a signature has learnt, only the table's ids are W
+  candidates. Cost: an interaction the table doesn't know, stood at for ~10 s, is baselined until a window passes without it.
+- **The seat's 0x11** (`SeatRule`): 0x11 is enter AND exit (verify: X with 0x11 on in the seat -> "vehicle: off the seat" 0.6 s
+  later). On foot (`vehicle::CurrentPhase() == None`) "Enter". Seated, the first 2 s of each boarding (`vehicle::AttachCount`)
+  count the frames 0x11 is asked: >= 90% = asked every seated frame -> not shown seated (`prompts: vehicle seat: 0x11 asked in N
+  of M frames ...`); else "Exit" when asked. Boarding / leaving: not shown. A 0x41 / 0x40 entry for 0x11 (the game shows it):
+  "Enter" / "Exit" by phase, no seat rule.
+- **The button** (`PadForAction`, GetBinding GRB.exe+12458A0's walk read only): the snapshot of every pushed context's 32-byte entries
+  ({u32 id, +4 qword binding list, u16 count +0xE, +0x10 the current binding}; copied at a signature change and every 1 s), top-down,
+  in each the first entry with the id, its first binding with device +0x14 == 0 (the pad: the UI icon code GRB.exe+2B112C0 asks 0)
+  or 3; none = the next context down. Blockers (+0x28 vt+0x18) can't be evaluated without a call: ignored. The binding's inputs
+  (GetInputDescription GRB.exe+256D700): +0x90 -> list +0x50 (u16 count +0x5A), the input whose device +0x14 is the binding's (3:
+  0) -> pad codes +0x38 (u16 count +0x42). +0x80 = the LB / RB swap flag (dumped, not followed). Pad codes (the pad name table
+  GRB.exe+4569DC0): 0 A 0x1000, 1 B 0x2000, 2 X 0x4000, 3 Y 0x8000, 4 D-pad down 0x0002, 5 left 0x0004, 6 up 0x0001, 7 right
+  0x0008, 8 Back 0x0020, 9 Start 0x0010, 10 LB 0x0100, 11 LT (pseudo 0x0400), 12 RB 0x0200, 13 RT (pseudo 0x0800), 14 LS 0x0040,
+  15 RS 0x0080; the stick directions 0x28..0x2F no button. Two codes = a chord ("LB+A": the shoulder / trigger is the modifier).
+  `CheckMapping`: 0x16F / 0x100 = X, 0x103 = RS, 0x1A9 = Y, judged only while that id is asked; a mismatch before any match =
+  `mapVerdict` -1 (the table's buttons only, logged once with the codes); a match = verified (logged once); a mismatch after that is
+  logged once and ignored. `ButtonFor`: the binding when verified (or not checked yet and the id has no table row), else the
+  table's; no button = not shown (`prompts: 0x.. "verb" isn't shown: no pad button (why)`, once per id).
+- **The verb** (`ChooseVerb`): the entry's +0x20 override, else `LocText(R+0x2C)`, else the table's, else "Use"; 0x11 by phase.
+  `LocText` = GRB.exe+12842F0's lookup read only (the game's loc function GRB.exe+13D7CC0 is never called: it allocates game
+  strings): mgr `[GRB.exe+5A673A0]`, skipped while `[mgr+0xD0] != 0`; tables `[mgr+0x28]` (u16 count +0x32), T = Resolve; first
+  pass: the FIRST table with U = Resolve(T+0x40) -- an id in U's sorted int array (+0x10, count +0x18 & 0x3FFFFFFF) has no text;
+  second pass: S = Resolve(T+0x28) / Resolve(T+0x30), S+0x18 = 16-byte {wchar* text, int id at +8} sorted by id, count [S+0x20] &
+  0x0FFFFFFF, binary search. Not found = the compressed bank S+0x28 (decoder GRB.exe+1299160, NOT ported). Text into CP-1252 (other
+  scripts: the table's verb), [tags] / <markup> / {placeholders} / %s stripped. Cached per loc id (4096). The lock +0xA0 not taken.
+- `PadButtonHand`: undoes Update's mirror swap (A<->X, B<->Y, LS<->RS, LB<->RB when `gWeaponHand == 0 && kMirrorControls`), then
+  the hand from kPadActions' default path (Touch / Index), or the WMR / Vive wand / Steam Frame layout table; LB -> left, RB ->
+  right; the pseudo bits LT -> the off hand, RT -> the gun hand (Update's trigger rule; labels "LT" / "RT"). Labels A B X Y LS RS LB
+  RB, D-pad double presses 2xY / 2xA / 2xX / 2xB; on Index the left hand's X / Y show as A / B. False for Start and Back. A binding
+  changed in SteamVR's binding UI is not followed (the report's origins show it).
+- vrhud: up to 3 rows per hand on a 512 x 192 canvas (rows centred); a hold prompt: the glyph 21 px, a dim ring round it and the
+  progress arc in amber (when known), "Hold: " in front of the verb unless the game's text starts with "hold"; dimmed = glyph and verb
+  halfway to the plate. The content key carries hold / dim / progress in 5% steps.
+- **Open** (to settle with "Write prompt sources" + Prompt watch, one session): which 0x41 id, if any, is climb / vault (candidates
+  0x108 0x109 0x10A 0x10D 0x124; A's 0x10C is never added and is polled every frame -- NOT shown unless 0x41 lists it); whether
+  bindings use the pad code numbering above (the mapping check logs it); whether the verbs are in the plain arrays or only in the
+  compressed bank; the action-tag names; the styles 0x5C48631B / 0x5FC51A05; 0xD (asked near a vehicle; AddPrompt from
+  GRB.exe+3537700); which HUD element draws the world interactions; binding +0x80; whether a prompted id resolves to a lower,
+  blocked context's binding; whether 0x11 is asked every seated frame.
+
+**Ammo** (`AmmoFrame`; item and comp from NoteGun, fresh 150 ms, 1 s while a magazine is out)
+- `Dec(rec)` = GRB.exe+1A52020: byte pointers at rec+0 / 8 / 0x10 / 0x18 (re-read every time), key at +0x20; bit j of byte m is
+  value bit 4j+m, then XOR the key. Each value read twice, kept only if both agree and lie in 0..999.
+- Slot 0 only: mag0 = Dec(item+0x1E8), ch0 = Dec(item+0x198) (GRB.exe+21448F0: +0x1E8 / +0x198 + cur * 0x28). The last good pair
+  is kept for 500 ms.
+- Slot records (GRB.exe+2142DC0 writes, refresh GRB.exe+21A2B90): `Resolve(comp + 0x290 / 0x2C8 / 0x300) == item` picks the
+  record at comp+0xC8 / 0x318 / 0x110; u16 +0x40 = reserve, u8 +0x42 = rounds in the gun. "agrees" = +0x42 == mag0 + ch0. Records
+  can be stale after an equip (verify2 correction 8).
+- Capacity GRB.exe+214A890(item, 0) = `[Resolve(item+0xD8)+0xC8]` vt+0x38(slot); result masked to u16, accepted 1..200. Checked
+  first: S = Resolve(item+0xD8), `[S+0xC8]`, its vtable and slot +0x38 inside GRB.exe (SizeOfImage from the PE header).
+- Weapon data GRB.exe+2147170(item) = S vt+0xB8 (checked the same way): data+0x250 != 0 = bolt / pump (the shot takes the
+  chamber, "+1" when ch0 > 0), +0x358, +0x24C (logged).
+- Calls: at an item change, when a new magazine enters the hand, then every 2 s while a magazine is out or Ammo watch is on.
+- The fire slot chain (GRB.exe+36974B0 = firing interface vt+0x140) is only logged: fc = Resolve(item+0x190), interface fc+0xA8
+  (vtable GRB.exe+4A3D968), A = Resolve(fc+0xA8+0x38), B = Resolve(A+0x1F8), C = Resolve(B+0x78); 1 when C+0x104 and B+0xA8.
+- Which count: mode 1 = live mag0 (firing is blocked during a reload and the refill comes at the seat). Mode 2 = predicted
+  min(cap - ch0, reserve) (the load's discard rule, GRB.exe+218CD60); it switches to min(cap - ch0, mag0 + reserve) only once a
+  seat has shown the game keeps the old rounds. Mode 2 shows nothing without the capacity.
+- Reserve-fed guns (verify2 correction 6: the cycle GRB.exe+2187B30 takes the round from the reserve when +214A8C0(item) == 0):
+  mag0 == 0 while the record's rounds in the gun > ch0 for 500 ms hides the count until mag0 > 0.
+
+**Markers** (superseded 2026-12-16 second pass: see "Marker manager layout + compass scan (2026-12-16 second pass)" below. The
+first build's scan rejected any list over 1024 entries, so in the open world it never succeeded and only north worked.)
+
+**Marker manager layout + compass scan (2026-12-16 second pass)** (research trace2/markers.md with the corrections in
+trace2/verify.md; user: "Compass points north but never at any hud markers. I put a mission objective, a map beacon, and a
+weapon aim marker and did the write marker list" -- the log said `marker list NOT written: over 1024 markers`)
+- Manager `mgr = [GRB.exe+5B5D700]`, one instance: made by GRB.exe+2510450 / +24F64C0 (vtable GRB.exe+4879FD8), zeroed by the
+  destructor +25179F0 and the teardown +2800400.
+
+  | Offset | Field |
+  |---|---|
+  | +0x10 | pending handle array (u16 count +0x1A); register GRB.exe+25C4E30 only queues here and returns -1 |
+  | +0x1C | free-id array, u32 ids (u16 count +0x26) |
+  | +0x48 | record pool blocks (u16 count +0x52); 0x38-byte records from GRB.exe+24F8C90 |
+  | +0xA0 | u64 pointer to the list: an array of 8-byte pointers to records |
+  | +0xA8 | u32: capacity bits 0-13, flags 14-15, count 16-31 (the game reads the count as `MOVZX word [mgr+0xAA]`) |
+  | +0xB0 + t*8 | widget handle per type (5 types) |
+  | +0xD8 / +0xDC / +0xE0 | spin word (1 = held) / recursion depth / owner thread (TEB+0x48, -1 when free) |
+  | +0xF0 | frame counter |
+  | +0xF4 | "widgets 0-2 present" (GRB.exe+25C32C0); new markers are taken in only while it is set |
+  | +0x108 | handle record of the navigation target (in the sub-object at +0xF8) |
+
+- The list holds EVERY registered marker, the world map's places included: thousands in the open world. The game grows it up
+  to 0x3FFF (append GRB.exe+25F4620; a fatal path at 0x3FFF). It is DENSE: the per-frame update GRB.exe+25BAE60 (thunk
+  +2502E40, under the lock) first compacts -- GRB.exe+25F4C00 sorts the free ids and RemoveAtSwap GRB.exe+19DA60 moves the
+  LAST record into each hole, writing the new index to rec+0x34 and M+0x1EC -- then appends the pending markers (rec+0x34 =
+  M+0x1EC = index, the u16 at +0xAA incremented). A dead entry lives only between unregister GRB.exe+25EB9D0 and the next
+  compaction, and retire GRB.exe+2ABA180 has already set its M+0x1EC = -1.
+- Record (0x38): +0x00 handle record h (M = [h] while `[h+0xC] < 0`); +0x08 + t*4 u32 style id per widget type (0xA9 = none;
+  written by GRB.exe+25302A0 and +25E4D20); +0x1C + t*4 i32 item index in widget t (-1 = none; GRB.exe+25DDEF0, from the widget
+  add +3469D60 / remove +346A110); +0x30 u8 update phase (frame % 15); +0x31 u8 dirty; +0x34 u32 its own list index. Widget
+  types: 0 = 3D world markers, 1 = compass / minimap (LIKELY the top compass bar: its item update +345FC50 reads both the
+  heading +55BAD98 and the zoom +55BAD94), 2 = world map.
+- Marker M: +0x10 float4 world position (z up); +0x78 desc (styles at desc+0x80 / +0x90 / +0xA0, getter +2A921E0; desc+0x1C the
+  icon id, mirrored at M+0x114); +0xF0 owner handle; +0x114 icon; +0x181 + t*0x14 in-range byte per widget (+2ABA160; compass =
+  M+0x195); +0x1D4 area radius, +0x1D8 / +0x1DC the game's 3D / horizontal distance; +0x1EC list index; +0x1F0 place index (kind
+  2: into [GRB.exe+5B5D5A8]+0x188, stride 0x40); +0x259 source kind (below); +0x25D area type (2 = area); +0x25F bit 0
+  registered, bit 1 ACTIVE (register sets it when desc+0xD4 is under the threshold, else later via +2ABA950; retire clears it;
+  the widget item loop +344BE90 drops the items of a marker without it), bit 7 frustum.
+- M+0x259 source kind (from the route set-up +25DBF90): 1 entity-owned (owner Resolve(M+0xF0)); 2 world-map place; 5 GUESS the
+  per-player ping slots (four made up front by GRB.exe+264D800 at obj+0x120, stride 0x40; +2AC3B90 skips them); 6 GUESS a
+  custom beacon (target position M+0x138, route mode 4); 10 disabled.
+- Navigation target: the update compares GRB.exe+2569D80([GRB.exe+5B5D5A8]) against the handle at mgr+0x108 and refreshes it.
+  The getter: if u8[wm+0x920] & 1, Resolve(wm+0x508), else Resolve(wm+0x88) when that is empty; otherwise, when
+  [GRB.exe+5B5D628] is set and its u32 +0x78 == 9, none, else Resolve(wm+0xA8). The HUD item callback GRB.exe+34614C0 gives
+  that marker its own style (hashes 0x537A4E4C / 0x5DB5349D). LIKELY the map beacon while one is placed, else the tracked
+  objective (open: the dump's NAV flag checks it). In hudsrc terms: `Resolve(mgr + 0x108)` -- p = [mgr+0x108], M = [p] while
+  `[p+0xC] < 0` (not `Resolve([mgr+0x108])`, one dereference too many).
+- **The scan** (hudsrc.cpp `MarkerScanStep`, lock-free; the manager's lock is never taken): u32 +0xA8 read once (n = >> 16,
+  cap = & 0x3FFF); rejected only when n > cap or n with no list. A pass starts 100 ms after the last one finished, only with the
+  lock word +0xD8 free, and runs in slices: 0.25 ms of the game thread a frame (at least 64 entries), the budget growing by
+  0.25 ms per 200 ms of pass age; after 1 s it finishes in one go, after 2 s (the lock held) it is thrown away. Pointers are
+  copied 512 at a time (the chunk dropped at each slice). Each slice re-reads the lock word (held: the slice waits) and the
+  array pointer; the end re-reads the array pointer. Only a moved array throws the pass away -- a changed count doesn't, because
+  every entry is checked against its own index. Over 64 unreadable records or an unreadable pointer stops the pass.
+- **Per entry** (`CheckEntry`, all reads): the 0x38-byte record in one copy; `rec+0x34 == i`; `rec+0x08 != 0xA9 || rec+0x0C !=
+  0xA9` (a world or compass style; replaces the first build's desc+0x80 / +0x90 test); `[h+0xC] < 0`, M = [h]; `M+0x1EC == i`;
+  `(M+0x25F & 3) == 3` (the first build checked bit 0 only); `M+0x259 != 10`; M+0x10 finite, |x|, |y| < 30000, |z| < 10000, not
+  all 0; the owner is not the local player. A candidate also carries desc / kind (desc+0x1C), source (M+0x259), the area radius
+  and `onCompass` = `rec+0x0C != 0xA9 && rec+0x20 != -1 && M+0x195 != 0` (on the game's compass now: counted and shown, not a
+  filter). Kept: the nearest 256 by horizontal distance from the camera snapshot GRB.exe+5B5D8A0 (the current target kept past
+  the cap).
+- **Nav target** (`NavTarget`, at each pass's end and at once when a Waypoint target fails its re-check): Resolve(mgr+0x108),
+  id = M+0x1EC within the count, the list's record at id passes CheckEntry without the style filter and names the same M.
+- **Revalidate** (every frame): follows the marker, not the saved index -- `[h] == M`, `[h+0xC] < 0`, id = M+0x1EC, 0 <= id <
+  count, `[[list + 8*id]] == h`, `M+0x78 == desc`, `(M+0x25F & 3) == 3`, finite position; t.i = id. (The first build read
+  list[t.i]: a compaction moved a newly placed marker -- at the list's end -- whenever any other marker went, and Picked
+  silently switched.)
+- Target modes (`VrHudCompassPointsAt`): 2 Waypoint (default) = the nav target, else the Nearest rule; 0 Nearest = the first
+  candidate at least 2 m away, kept unless another is nearer by max(1 m, 5%); 1 Picked = kept while listed, Next / Previous wrap
+  through the candidates by distance (in Nearest / Waypoint the presses are only logged).
+- Cost estimate: one 0x38-byte copy per entry (~0.1 us, the pool is contiguous) plus ~8 scattered reads per styled entry (~1 us);
+  each pass's time is logged.
+- Placement: `stereo::WorldToTracking` of the position and of position + world +Y (north, LIKELY; the dump's heading check
+  compares the HUD heading GRB.exe+55BAD98 with atan2 of the camera forward GRB.exe+5B5D8C0, and logs the axis constant at
+  GRB.exe+454DFF0).
+
+**HUD option rows** (`WriteHudOptions`): `[GRB.exe+5B5D628]` (vtable GRB.exe+4876A80) +0xC0, 168 rows x 0x40 bytes, appended
+numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte diff against the previous dump is logged (up to
+12 rows, 8 bytes each). Nothing is written to the game.
+
+### Panels (vrhud.cpp)
+- Pool `kPanels` = 8, fixed ids: 0 prompt left, 1 prompt right, 2 watch, 3 ammo, 4 test, 5-7 spare. Keys `bpvr.hud.<n>`, flag
+  `VROverlayFlags_IsPremultiplied`, sort order 3, created hidden and only for enabled panels while VR HUD is on (4 by default).
+  All are destroyed when VR HUD is off and at Stop. A CreateOverlay error turns that panel off and blocks creation until VR HUD is
+  toggled; the note then names it.
+- Drawing: GDI at 2x (ANTIALIASED_QUALITY, Segoe UI, no ClearType), 2x2 box downsample, premultiplied with a = max(r, g, b) and
+  backing plates a >= 0.6. Two alternating RGBA8 `MISC_SHARED` textures per panel on the thread's own D3D11 device
+  (UpdateSubresource + Flush). Redrawn only when the content key changes.
+
+  | Panel | Canvas | Width | Anchor |
+  |---|---|---|---|
+  | Prompt (per hand) | 512 x 192 (third pass; was 512 x 128) | `VrHudPromptWidthCm` 9 cm | that hand's controller: up 7 cm, back 2 cm, tilt 35 deg |
+  | Watch | 256 x 256 | `VrHudWatchWidthCm` 6 cm | off-hand controller: right 4, up -1, back 13 cm; turn 90, tilt 0, roll 180 |
+  | Ammo | 128 x 64 | `VrHudAmmoWidthCm` 4 cm | off-hand controller (Controller) or absolute (World), on the magazine frame |
+  | Test | 512 x 256 | 10 cm | gun-hand controller: up 15 cm, back 2 cm, tilt 35 deg |
+
+- Offsets are the right hand's, in OpenVR controller axes (+X right, +Y up, +Z back); R = RotY(turn) * RotX(-tilt) * RotZ(roll).
+  "Mirror offsets on the left hand" negates right, turn and roll (S R S, a proper rotation).
+- Visibility: snapshot <= 500 ms old && `stereo` && `inGame` && `FirstPersonFeatures()`; test content skips these and only needs
+  VR HUD on. Fades: in 120 ms, out 250 ms (SetOverlayAlpha; the old content stays during a fade-out).
+- Watch: the face pose from `LatestHands` and the offset; arrow angle = atan2(d . faceRight, d . faceUp) with d the horizontal
+  direction to the target, N the same; redrawn on a 2 deg turn or a new distance text; the rose dims when |normal . Y| < 0.35;
+  look to show at 40 deg, hidden past 55. Device-relative with our own pose sample, so it lags about 3 deg at 200 deg/s.
+- Ammo, Controller: device-relative to the off-hand controller, re-sent past 2 mm / 1 deg. World: an absolute transform, re-sent
+  when the snapshot's tick or the transform changes (one game frame behind: MagazineWorld's pose is published by the next Frame).
+
+### Settings rows (Weapons column, group "VR HUD", after Reload; inline default = default_settings.h, its own 4th chunk)
+
+| Key | Label | Default |
+|---|---|---|
+| `VrHud` | VR HUD (note `gVrHudNote`) | 1 |
+| `VrHudPrompts` | Prompts on the button's hand | 1 |
+| `VrHudPromptUpCm` / `BackCm` / `TiltDeg` / `WidthCm` | Prompt height / back / tilt toward you / width | 7 / 2 / 35 / 9 |
+| `VrHudPromptLegends` | Control legends (turret / seat) -- property 0x40, lowest priority (third pass 2026-12-16; "VrHudPrompt" prefix: shown with Prompts on) | 1 |
+| `VrHudAmmo` | Ammo on the magazine (Choice Off / Out of the gun) | 1 |
+| `VrHudAmmoUpCm` / `WidthCm` | Count above the magazine top / Count width | 1 / 4 |
+| `VrHudAmmoAttach` | Count follows (Choice Controller / World) | 0 |
+| `VrHudAmmoReserve` | Show reserve | 0 |
+| `VrHudCompass` | Compass watch (off-hand wrist) | 1 |
+| `VrHudCompassPointsAt` | Compass target (Choice Nearest / Picked / Waypoint (the game's route); note `gCompassNote`). 2026-12-16 second pass: Waypoint appended and the default under this NEW key (was `VrHudCompassTarget`, default 0) | 2 |
+| `VrHudCompassNext` / `Prev` | Next / Previous compass target (buttons -> `ConsumeCompassStep`) | -- |
+| `VrHudWatchRightCm` / `UpCm` / `BackCm` | Watch right / up / back (`kVrHudWatchCm[3]`) | 4 / -1 / 13 |
+| `VrHudWatchYawDeg` / `TiltDeg` / `RollDeg` | Watch turn / tilt / dial roll | 90 / 0 / 180 |
+| `VrHudWatchWidthCm` | Watch width | 6 |
+| `VrHudWatchLook` | Show only when looked at | 1 |
+| `VrHudMirrorLeft` | Mirror offsets on the left hand | 1 |
+
+- `VrHudWatchRollDeg` is not in the plan: with turn 90 and tilt 0 alone the dial is upside down in the palm-down watch-check on
+  both hands; 180 makes it upright.
+- EntryVisible: the sub-rows only while VR HUD is on; each feature's tuning rows only while that feature is on.
+- Diagnostics (Technical column, after HeadgearTrace): `VrHudTest` 0, `WriteVrHudReport` (button), `PromptWatch` 0 (`kPromptWatch`),
+  `AmmoWatch` 0 (`kAmmoWatch`), `WriteMarkerList` (button), `WritePromptSources` (button -> `ConsumePromptSourcesButton`, note
+  `gPromptSourcesNote`; third pass), `WriteHudOptions` (button).
+
+### Log lines (all capped)
+- vrhud: `vrhud: started (device ok, up to 8 panels)`, `vrhud: VR HUD on` / `off -- N panels destroyed`, `vrhud: panel N (name)
+  made`, `vrhud: panel N (name) NOT made: overlay error E -- no more made until VR HUD is turned off and on`, `vrhud: roles: left ->
+  device N, right -> device M (gun hand right)`, and with "Log frame timing" on, while panels exist and one was shown or redrawn:
+  `vrhud: 5 s: loop avg X us max X us, redraws N (max X ms), upload max X ms, overlay lock max X ms`.
+- Report ("Write VR HUD report"): `vrhud report: overlays: N HUD made, N failed`, a line per panel, the roles, `vrhud report: game
+  X (0x4000) -> left hand, label X` per pad button, the snapshot; from the worker `vrhud report: PadX origin: device N, component
+  'x_button' (...)` per pad action and `vrhud report: model '...' (left hand, device N) components (n): ...`; from the game thread
+  `hudsrc report: frame ...`, `hudsrc report: prompts: ...`, `hudsrc report: ammo: ...`, `hudsrc report: markers: ...`.
+- Prompts: `prompt watch: on / off`, `prompt watch: asked +0x16F -0x100 (now ...)` (debounced over all 672 ids, at most 10 a second),
+  `prompt watch: always asked (90% of N frames in 10 s): ...` (excluded from the change lines). Third pass (`PromptLine`: at most 10
+  a second, 2000 a session): `prompt watch: context set S (N contexts, top-down layer:id): ... -- new: its baseline is learnt in 2 s`,
+  `prompt watch: baseline of context set S (new | seen before): +N polled every frame, M in all: ...`, `prompt watch: baseline of
+  context set S after 10 s: added ...; dropped ...`, `prompt list 0x41 (ctx 0x28): +0x10D (loc N 'text', verb '...', object '...',
+  hold H progress P, style S, flags .., R+0x30 .., secondary 0x..)`, `prompt list 0x41: -0x10D after N ms`, `prompt watch: asked
+  candidate +0x16F (the fixed table | hint context 0x28, not in the baseline; loc N 'text')` / `-0x16F after N ms`, `prompts: shown X
+  "Pick up" (0x16F, from table | 0x41 | asked | 0x40, button by binding | table: game X)[, hold][, dimmed] on the left hand`,
+  `prompts: 0x16F (asked) hidden after N ms`. Always (capped): `prompts: hint table P: context 0x28 has N descriptors for M action
+  ids` / `prompts: hint table: <why> -- ...`, `prompts: property 0x41 readable (ctx 0x28, N entries)` / `not readable (<why>)` /
+  `skipped for 30 frames`, `prompts: button mapping verified: action 0x16F -> pad code 2 = X (context 0x..)` / `MISMATCH: ...`,
+  `prompts: vehicle seat: 0x11 asked in N of M frames (the first 2 s) -> ...`, `prompts: 0x.. "verb" isn't shown: no pad button
+  (why)` (once per id), `prompts: prompt sources dump N: ... -> bpvr_prompt_sources.txt`.
+- bpvr_prompt_sources.txt (game folder), one section per press: the input manager and its device (+0x630), the UI's device
+  ([GRB.exe+59651C8]+0x320, 1 = keyboard); the context set top-down; the button mapping's verdict and the known actions' bindings
+  (0x16F 0x100 0x11 0x103 0x1A9 0x10C 0x17C); the lists 0x41 / 0x40 entry by entry (action, loc id and text, secondary, R+0x30..+0x34,
+  hold, progress, style, flags, verb override, object, R); the asked ids, the baseline, the shown candidates, the seat rule; the hint
+  table, every context with its descriptors (id, loc id 'text', secondary, flags; at most 6000); the input tag names per action
+  ([GRB.exe+5B5D6F8]+0x58 + id*0xC: {handle list, u16 count +0xA}, each variant's wchar* at T+0x28); every action bound in the
+  pushed contexts with its pad button, context, device, codes, LB / RB swap, and the contexts binding it top-down.
+- Ammo: `ammo: weapon item P, component P`, `ammo: raw item+0x190..+0x240: ...`, `ammo: records (byte pointers, key) ...`, the
+  change line `ammo: item P cur C mag0 M ch0 C (slot 1: a / b) | rec slot k +0x40 R +0x42 L (agrees) | cap N, data+0x250 0 | magazine
+  ...`, `ammo: capacity call +214A890 -> N`, `ammo: weapon data +2147170 -> P: +0x250 ...`, `ammo: capacity not asked: ...`,
+  `vrhud: magazine rel x y z cm (mode m), spread X mm over 1 s`, `ammo: seat: predicted P (keep K / discard D), actual A after 500 ms
+  (before B) -> keep | discard | ...`, `ammo: the game's load KEEPS / DISCARDS the old magazine's rounds ...`, `ammo: magazine 0 while
+  the record has N in the gun: reserve-fed ...`; faults: `ammo: capacity call GRB.exe+214A890 FAULTED ...` (error).
+- Markers / compass (2026-12-16 second pass): `markers: scan: manager P, count N of capacity C (flags F, P pending); K checked,
+  passed: record a, index b, style c, handle d, M index e, active f, enabled g, position h, not the player's i = V candidates (O on
+  the game's compass now, 256 kept); nav target #i kind259 S kind 0x.. at X m | none (why); T ms over F frame(s), lock busy B/s, D
+  scans thrown away` (the first finished pass, then every 60 s; also `dump scan` with each dump), `markers: no scan has finished
+  for X s (N failed in a row): <why>` (after 10 s of failures, once a minute), `markers: nav target #i kind259 K desc P kind 0x..
+  icon 0x.. at X m[, on the game's compass] (M P)` / `markers: nav target none (why)` (each change), `markers: dump N written:
+  count N of capacity C, L listed with a world / compass style (K candidates), S without a style counted; nav target ... ->
+  bpvr_markers.txt`, `markers: heading check: hud X deg, camera atan2(x,y) Y deg (axis constant ...)`, `markers: distance check
+  #i: ours A m (horizontal H), game +0x1D8 B m (+0x1DC C)`, `markers: marker list NOT written: <why> (30 frames)`, `compass: target
+  -> #i kind 0x.. at N m (Nearest | Picked | Waypoint: no route, nearest ...)`, `compass: target -> waypoint #i kind 0x.. (+0x259 K)
+  at N m (the game's route ...)`, `compass: target #i (kind 0x..[, the waypoint]) gone (failed its re-check through the list);
+  picking again`.
+- bpvr_markers.txt (game folder), one section per press: the manager line (count, capacity, the +0xA8 word, flags, pending,
+  list, the last pass's cost), the navigation target raw ([mgr+0x108] -> M, its +0x1EC, checked or why), the heading check, the
+  entries per reason and per filter passed, the records with a style / an item per widget type, then one line per entry with a
+  world or compass style (the nav target always; at most 3000): `#i [NAV] why | M | src +0x259 flags +0x25F icon +0x114 place
+  +0x1F0 | styles t0..t4 | items t0..t4 | in range +0x181 / +0x195 / +0x1A9 | kind desc | pos | distances | ON COMPASS | area |
+  owner`; raw desc / M bytes and strings for the first 100 candidates and the nav target; per source kind; per descriptor.
+- HUD options: `hud options: dump N written (the first ...)`, `hud options: dump N vs N-1: K rows changed: row R +0xOO aa->bb ...`.
+
+### Test plan (one session; VR HUD is on by default)
+1. Session start. Expect `vrhud: VR HUD on`, `vrhud: started (device ok, up to 8 panels)`, `vrhud: panel 0 (prompt left) made`,
+   panels 1-3 made, `vrhud: roles: left -> device N, right -> device M (gun hand right)`. Then turn on "VR HUD test content":
+   `vrhud: panel 4 (test) made`. Report: every panel sits where intended, the test panel's axis cross shows +X right and +Y up, the
+   test ammo count sits 5 cm ahead of the off-hand controller facing up, the watch's look line reads "shown" when you look at it.
+   With "Log frame timing" on: the `vrhud: 5 s` line every 5 s.
+2. Press "Write VR HUD report". Expect the `vrhud report: PadX origin: device N, component '...'` lines for every pad action, the
+   `vrhud report: model '...' components (n)` lines and `vrhud report: overlays: 5 HUD made, 0 failed`. Then turn on "Show grip
+   slots" and press it again; any limit shows as `vrhud: panel N (name) NOT made: overlay error 13` and in the VR HUD note.
+3. Switch the gun to the left hand. Expect `vrhud: roles: ... (gun hand left)`; the watch and the prompts move to the mirrored side,
+   and the test prompt "Test: Interact" moves to the right hand labelled A (mirrored controls). Then turn test content off.
+4. Prompt watch on (third pass). Press "Write input bindings" and "Write prompt sources" once on foot. Then a vaultable wall and
+   a climbable ledge; a focus point (hold Y); a vehicle (enter as driver and as passenger, sit 3 s, exit); loot a body, pick up a
+   weapon, open a crate and a door, carry a body and drop it; a turret if one is near. Expect `prompts: hint table ...`, `prompts:
+   property 0x41 readable ...`, `prompts: button mapping verified: action 0x16F -> pad code 2 = X`, `prompt list 0x41 (ctx 0x28):
+   +0x1A9 (...)` near the focus point, `prompts: shown Y "..." (0x1A9, from 0x41, ...)`, `prompts: shown X "Enter" (0x11, ...)` at the
+   vehicle, `prompts: vehicle seat: 0x11 asked in ...` 2 s after boarding, `prompt list 0x40 (ctx 0x37): ...` on a turret. Report
+   the game's own prompt text for each, which prompt list entry (if any) appears at the wall / ledge, and whether a panel flickers.
+5. Ammo watch on (Manual reload on). Five single shots; pull and reseat; a manual reload with a part-used magazine; an empty
+   reload; the sidearm. Expect `ammo: item ... mag0 25 ch0 1 | rec ... (agrees) | cap 30 ...`, `ammo: capacity call +214A890 ->
+   30`, `vrhud: magazine rel x y z cm (mode 1), spread X mm over 1 s` (a few mm while held), `ammo: seat: predicted 30 (keep .. /
+   discard ..), actual 30 after 500 ms -> ...`. Report: does the count on the magazine match the game's HUD, is it readable and
+   facing up, does a new magazine show the predicted count in blue? Try "Count follows" = World and compare.
+6. Compass. Baseline, then press "Write marker list". Place a custom waypoint and dump; tag enemies and dump; track another quest
+   and dump; stand by a vehicle and dump. Expect `markers: scan: manager ..., N entries, K valid, lock busy 0/s`, `markers: dump 1
+   written (K live, J kinds)`, `markers: heading check: ...`, `markers: distance check #i: ...`, `compass: target -> #i kind 0x..
+   at N m (Nearest)`. Report: does the arrow point at the waypoint, does N match the game's compass, how does look-to-show feel,
+   and which kinds (desc+0x1C) are the waypoint / objective / tagged enemy? Switch to Picked and step with Next / Previous.
+7. Game HUD options. Press "Write HUD option rows", turn the game's compass option off, press it again. Expect `hud options: dump
+   2 vs 1: 1 row changed: row R +0xOO 01->00`.
+8. Report any hitch when the panels redraw (the 5 s line's redraw / upload / lock maxima).
+
+### Integration build (2026-12-16)
+- build.ps1: exit 0, 0 errors, 0 warnings (/W3); dxgi.dll 2,408,960 bytes; imports d3d11 / USER32 / GDI32 / KERNEL32 only (no
+  static openvr link).
+- Settings table: 706 rows (30 new: 24 in "VR HUD", 6 in Diagnostics), no duplicate key in the preprocessed table, every titled
+  group one contiguous run per column. Every new non-button key is in default_settings.h at its inline value. Chunks 14,515 /
+  14,382 / 13,404 / 502 bytes (the VR HUD's own 4th chunk; chunks 1-2 were already over 14 KB before it -- 14,433 / 14,383 at
+  batch 3 -- and stay under MSVC's 16,380-byte literal limit).
+- One fix: vrhud.cpp's World attach re-sent the absolute transform only when `snapshot.tick` changed; GetTickCount64 steps about
+  16 ms, so two game frames could share a tick and the second pose was dropped. It now also re-sends when the transform differs.
+- Risks (untested): premultiplied alpha and GDI text quality; panel placement and sizes (offsets from the controller's tracking
+  origin, not the model's base); the prompt read may be sparse at HudScaleFrame (P6); capacity assumed returned in AX (masked
+  u16); slot records stale after an equip; the magazine pose only while the gun's own piece follows the hand (the dropped-magazine
+  stand-in shows no count); north = world +Y unverified; marker bounds 30000 / 10000 from the research (if the world is larger,
+  every marker is rejected and the dump says "out of bounds"); Nearest can pick tagged enemies or loot; a fault caught inside a
+  getter could leave a game lock held (both take none per the decompiles); the getters run under stereo's g_stateMutex, as the
+  slot game actions already do; PadButtonHand follows the default bindings only.
+
+### VR HUD review fixes (built and deployed 2026-12-16 03:50)
+- **Game calls off the stereo lock (F1):** hudsrc::Frame only records a request (g_reqComp / g_reqWhat / g_reqItem, release).
+  hudsrc::GameCalls() runs it from stereo.cpp HookSlot10 right after FrameUpdate() returns: the game thread, with g_stateMutex
+  and g_ikMutex free (both are lock_guards inside FrameUpdate; std::mutex isn't recursive), never the Present path (OnPresent
+  calls FrameUpdate directly, under SetInPresent). It drops a request whose item is no longer the current gun, keeps every
+  pre-check, the SEH wrappers and the g_callsOff kill switch, and publishes through a seqlock (g_resSeq ...). AmmoFrame applies
+  a result only when item AND comp match. Results arrive one frame late. The Present-fallback mode (no frame callback) never
+  fetches capacity -- the new-magazine count stays hidden there.
+- **Throttle (F4):** g_callAt is a file static outside AmmoState; weapon-change and new-magazine requests need 500 ms since the
+  last one, the periodic one 2 s; a new-magazine edge is kept until a request is made. A published result for the same item +
+  comp is restored at once after an item reset.
+- **Drawn magazine pose (F3):** ManualReloadFrame keeps per-call locals `shownMove` / `haveShown`, set wherever the drawn pose is
+  final (publishMove after its glide, placeInHand's raw hold, the flight block, the pouch block; moveToHand is never called).
+  HudMagPublish publishes World mode's ml7 = shownMove * XfInv(moveInMag) (raw hold if nothing was drawn); Controller mode's rel
+  is unchanged.
+- **Compass:** north from the camera point whenever WorldToTracking works (northValid), so the watch shows N with no target;
+  valid still = a target exists and always comes with north. kMaxCands 256; a target past the cap is kept as the last
+  candidate while it passes CheckMarker. Failed scans: 3 quick (16 ms) retries, then the 100 ms cadence (failStreak).
+  WriteMarkerList's string / style scans stop after 100 live markers.
+- **Ticks (L1):** Age(now, t) clamps every cross-call tick difference in hudsrc; vrhud's snapshot age is clamped too.
+- **Panel thread:** SetOverlayTexture is checked: a failed hand-over keeps the texture as `pending` with its key (no redraw, no
+  upload) and is retried 3 times at once, then once a second (texFails / texRetryAt); a texture whose hand-over failed doesn't
+  count for the fade-in. A failed transform is re-sent once a second (placeFailedAt). First transform / show error per panel
+  logged once. Opaque mask (m_opaque: MaskCircle / MaskLine / MaskPoly) makes glyph discs and the compass arrow solid. Ammo
+  fade-out 60 ms (kAmmoFadeOutMs). vrinput::ServiceReport() runs the origins report on the worker after the frame's submit.
+  slotview's CreateOverlay failure line names the VR HUD's overlays (up to 5).
+- **Open (low):** with more than 256 markers passing CheckMarker, the farthest can't be stepped to unless already picked. The
+  F3 comments mention moveToHand, which is never called (harmless).
+
+### Compass / marker fix (2026-12-16 second pass; built, not deployed, untested)
+- Why the compass never had a target: in the whole 12-16 morning session no marker scan succeeded (no `markers: scan:` line;
+  "Write marker list" logged `NOT written: over 1024 markers`). The u16 count at mgr+0xAA is real: the list holds every
+  registered marker, world-map places included. 1024 was the research plan's guess, not a game limit (the game's is 0x3FFF).
+  North needs no marker, so only N worked. See "Marker manager layout + compass scan (2026-12-16 second pass)" above.
+- hudsrc.cpp: `MarkerRec` (the 0x38-byte record), `MarkerWhy` (the filters in order, counted per pass), `CheckEntry` (replaces
+  CheckMarker), `NavTarget` / `UpdateNav`, `EntryAt` + `MarkerScanStep` (replaces MarkerScan: sliced passes), `LogScan`,
+  `Revalidate(Cand&)` (follows M+0x1EC), `ModeName` / `ChooseTarget` (Waypoint), WriteMarkerList rewritten for thousands (its own
+  full walk; map-only entries counted by reason; a line per styled entry, at most 3000). `MarkerState::entries` is gone.
+- Settings: `VrHudCompassPointsAt` (new key, Choice 0 Nearest / 1 Picked / 2 Waypoint (the game's route), default 2) replaces
+  the row `VrHudCompassTarget`; `kVrHudCompassTarget` keeps its name, default 2; default_settings.h line changed to match.
+- Test (one session):
+  1. Load in, VR HUD on. Expect within a second `markers: scan: manager ..., count N of capacity C ...; passed: ... = V candidates
+     (O on the game's compass now, K kept); nav target ...; T ms over F frame(s)` and a `markers: nav target ...` line. Report N,
+     V, O and T (the pass cost; expect under ~1 ms in total over a few frames).
+  2. Nothing placed: press "Write marker list". Place a map beacon: press it again. Track a mission objective: again. Put a weapon
+     aim marker (ping): again. Tag an enemy: again. After each, expect `markers: nav target ...` when the route changes and
+     `markers: dump N written ...`. Send bpvr_markers.txt: the NAV entry, its +0x259 / icon / styles, and the new lines between
+     dumps name the beacon, the objective, the ping and the tagged enemy (the GUESSES: 6 = beacon, 5 = ping slots).
+  3. Compass on Waypoint: the arrow should point where the game's own route leads (the beacon, else the objective), labelled
+     "Waypoint". Remove the beacon: it should switch to the objective, or to "No route, nearest". Switch to Picked and step with
+     Next / Previous: a picked marker should stay picked while loot and enemies come and go.
+- Open: is Resolve(mgr+0x108) the beacon / the objective (step 2)? Which M+0x259 / desc+0x1C values are which kind? Is widget
+  type 1 the top compass bar (the `ON COMPASS` flag assumes it)? The meaning of wm+0x920 bit 0 and the three world-map handles was
+  not traced (reading mgr+0x108 avoids needing it).

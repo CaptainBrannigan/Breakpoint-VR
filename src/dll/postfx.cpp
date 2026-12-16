@@ -130,7 +130,7 @@ uintptr_t DrbEnabled(uintptr_t self, uintptr_t ctx)
 {
     const uintptr_t game = g_origDrbEnabled(self, ctx);
     ++g_drbAsked;
-    if ((game & 0xFF) && !settings::kDepthRangeBlur && (settings::FirstPersonFeatures() || bpvr::game::CutsceneOn())) // (first person, and cutscenes whatever the profile)
+    if ((game & 0xFF) && !settings::kDepthRangeBlur && (settings::FirstPersonFeatures() || bpvr::game::CutsceneOn() || settings::gConversation)) // (first person; cutscenes and conversations whatever the profile)
     {
         ++g_drbBlocked;
         return 0;

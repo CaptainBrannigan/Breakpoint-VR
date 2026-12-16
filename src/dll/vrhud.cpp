@@ -1,0 +1,1728 @@
+// VR HUD (vrhud.h): the panel thread -- overlays, placement, drawing. No game memory: everything comes from the Snapshot the
+// game thread publishes (hudsrc.cpp), the controller / head poses (vr_runtime.cpp LatestHands / LatestHead) and the settings.
+//
+// THREADING / LOCKS
+//  - Publish (game thread): one struct copy under g_snapMutex, a leaf lock.
+//  - This thread, every ~33 ms: copies the snapshot (g_snapMutex, nothing under it), resolves the controller roles every 1 s,
+//    works out each panel's visibility, content and placement, draws + uploads the panels whose content changed OUTSIDE every
+//    lock, then takes dashboard::OverlayMutex() once for all of the loop's IPC calls (create / destroy, texture, transform,
+//    show / hide, alpha) -- and only when there is one to make. IVROverlay is never called from the game thread.
+//  - Drawing: GDI into a 2x canvas (ANTIALIASED_QUALITY fonts, no ClearType), box-downsampled 2x2, premultiplied (a =
+//    max(r, g, b); backing plates a >= 0.6; the prompt glyph discs and the compass arrow a = 1), uploaded into one of the
+//    panel's two alternating RGBA8 MISC_SHARED textures on this thread's own D3D11 device (skelview.cpp's pattern), handed
+//    over with SetOverlayTexture. A panel is drawn again only when its content changes.
+
+#include "vrhud.h"
+
+#include "dashboard.h"
+#include "hudsrc.h"
+#include "log.h"
+#include "perf.h"
+#include "settings.h"
+#include "vr_input.h"
+#include "vr_runtime.h"
+
+#include "../../third_party/openvr/headers/openvr.h"
+
+#include <windows.h>
+#include <d3d11.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace bpvr::vrhud {
+namespace {
+
+constexpr float kPi = 3.14159265f;
+constexpr float kDeg = kPi / 180.0f;
+constexpr int kSS = 2;                    // the canvas draws at 2x, box-downsampled
+constexpr unsigned long long kStaleMs = 500; // a snapshot older than this hides every game panel
+constexpr float kFadeInMs = 120.0f, kFadeOutMs = 250.0f;
+constexpr float kAmmoFadeOutMs = 60.0f; // (review L4: the count leaves with the magazine, not 250 ms after it)
+constexpr float kLookShowDeg = 40.0f, kLookHideDeg = 55.0f; // the watch's look to show
+constexpr ::vr::TrackedDeviceIndex_t kNoDevice = ::vr::k_unTrackedDeviceIndexInvalid;
+
+std::atomic<bool> g_stop{false};
+std::thread g_thread;
+::vr::IVROverlay* g_overlay = nullptr;
+::vr::IVRSystem* g_system = nullptr;
+::vr::IVRCompositor* g_compositor = nullptr;
+
+// THE SNAPSHOT (Publish): a leaf lock -- nothing is taken under it, nothing waits under it but the copy.
+std::mutex g_snapMutex;
+Snapshot g_snap{};
+unsigned long long g_snapAt = 0; // GetTickCount64 of the last Publish (0 = none)
+
+// The pool (vrhud.h Panel): name and canvas size (px); spares have none.
+struct Spec
+{
+    const char* name;
+    int w, h;
+};
+// (2026-12-16 third pass: the prompt panels 512 x 192 for 3 rows -- the rows centred, so 1 or 2 sit where they did)
+const Spec kSpecs[kPanels] = {
+    {"prompt left", 512, 192}, {"prompt right", 512, 192}, {"watch", 256, 256}, {"ammo", 128, 64}, {"test", 512, 256},
+    {"spare 5", 0, 0},         {"spare 6", 0, 0},          {"spare 7", 0, 0},
+};
+
+// ---- THE TRANSFORM MATH (one place, 2026-12-16) ----
+// OpenVR's own axes throughout: a controller's frame is +X right, +Y up, +Z back (toward the wrist; -Z is where it points);
+// tracking space is +Y up. (Checked against bp_math.h PoseFromOpenVR, 2026-12-16: it reads a controller's +X / -Z / +Y as
+// the rig's right / forward / up, i.e. rig (r, f, u) = OpenVR (r, u, -f), slotview.cpp's (x, z, -y). The Snapshot's poses
+// are already converted -- vrhud.h RigToOpenVr -- so nothing here converts axes.)
+// An overlay's own frame: the texture's right = +X, its up = +Y, seen from +Z (the normal toward the viewer).
+// Xf: r's columns = the local axes in the parent, t = the local origin in the parent -- exactly HmdMatrix34_t's m[row][col]
+// (column 3 = the origin). Compose(a, b) = b's frame given in a's, expressed in a's parent.
+struct Xf
+{
+    float r[3][3];
+    float t[3];
+};
+
+Xf Identity()
+{
+    Xf x{};
+    x.r[0][0] = x.r[1][1] = x.r[2][2] = 1.0f;
+    return x;
+}
+
+Xf Compose(const Xf& a, const Xf& b)
+{
+    Xf o{};
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+            o.r[i][j] = a.r[i][0] * b.r[0][j] + a.r[i][1] * b.r[1][j] + a.r[i][2] * b.r[2][j];
+        o.t[i] = a.t[i] + a.r[i][0] * b.t[0] + a.r[i][1] * b.t[1] + a.r[i][2] * b.t[2];
+    }
+    return o;
+}
+
+void Column(const Xf& x, int c, float out[3])
+{
+    for (int i = 0; i < 3; ++i)
+        out[i] = x.r[i][c];
+}
+
+float Dot3(const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+Xf FromHmd(const float m[3][4]) // a device pose (LatestHands / LatestHead: mDeviceToAbsoluteTracking as is)
+{
+    Xf x{};
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+            x.r[i][j] = m[i][j];
+        x.t[i] = m[i][3];
+    }
+    return x;
+}
+
+::vr::HmdMatrix34_t ToHmd(const Xf& x)
+{
+    ::vr::HmdMatrix34_t m{};
+    for (int i = 0; i < 3; ++i)
+    {
+        for (int j = 0; j < 3; ++j)
+            m.m[i][j] = x.r[i][j];
+        m.m[i][3] = x.t[i];
+    }
+    return m;
+}
+
+// A pose from a position and a unit quaternion (x, y, z, w).
+Xf FromPose(const float p[3], const float q[4])
+{
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float len = std::sqrt(x * x + y * y + z * z + w * w);
+    if (len > 1e-6f)
+        x /= len, y /= len, z /= len, w /= len;
+    else
+        x = y = z = 0.0f, w = 1.0f;
+    Xf o{};
+    o.r[0][0] = 1.0f - 2.0f * (y * y + z * z);
+    o.r[0][1] = 2.0f * (x * y - z * w);
+    o.r[0][2] = 2.0f * (x * z + y * w);
+    o.r[1][0] = 2.0f * (x * y + z * w);
+    o.r[1][1] = 1.0f - 2.0f * (x * x + z * z);
+    o.r[1][2] = 2.0f * (y * z - x * w);
+    o.r[2][0] = 2.0f * (x * z - y * w);
+    o.r[2][1] = 2.0f * (y * z + x * w);
+    o.r[2][2] = 1.0f - 2.0f * (x * x + y * y);
+    for (int i = 0; i < 3; ++i)
+        o.t[i] = p[i];
+    return o;
+}
+
+// Right-handed rotations about the local axes (radians): RotY(+90 deg) turns +Z (an overlay's normal) onto +X.
+Xf RotX(float a)
+{
+    Xf o = Identity();
+    const float c = std::cos(a), s = std::sin(a);
+    o.r[1][1] = c, o.r[1][2] = -s, o.r[2][1] = s, o.r[2][2] = c;
+    return o;
+}
+Xf RotY(float a)
+{
+    Xf o = Identity();
+    const float c = std::cos(a), s = std::sin(a);
+    o.r[0][0] = c, o.r[0][2] = s, o.r[2][0] = -s, o.r[2][2] = c;
+    return o;
+}
+Xf RotZ(float a)
+{
+    Xf o = Identity();
+    const float c = std::cos(a), s = std::sin(a);
+    o.r[0][0] = c, o.r[0][1] = -s, o.r[1][0] = s, o.r[1][1] = c;
+    return o;
+}
+
+// A panel's offset in its controller's frame, authored for the RIGHT hand: right / up / back (m), then turn (yaw about the
+// controller's +Y: + turns the face from +Z toward +X), tilt (about the panel's own +X after the turn: + tips its top toward
+// you, the face up -- skelview's -40 deg "toward the eyes" = tilt 40), roll (about the panel's normal: + turns the picture
+// counter-clockwise as seen). R = RotY(yaw) * RotX(-tilt) * RotZ(roll).
+// MIRROR (the left hand, "Mirror offsets on the left hand"): the same offset seen through the controller's YZ plane, S R S with
+// S = diag(-1, 1, 1): right, yaw and roll negate, tilt stays (a proper rotation, so the picture is not mirrored; bp_math.h
+// MirrorX is the same).
+Xf PanelOffset(float right, float up, float back, float yawDeg, float tiltDeg, float rollDeg, bool mirror)
+{
+    if (mirror)
+    {
+        right = -right;
+        yawDeg = -yawDeg;
+        rollDeg = -rollDeg;
+    }
+    Xf o = Compose(Compose(RotY(yawDeg * kDeg), RotX(-tiltDeg * kDeg)), RotZ(rollDeg * kDeg));
+    o.t[0] = right;
+    o.t[1] = up;
+    o.t[2] = back;
+    return o;
+}
+
+// The count's quad on a magazine frame (vrhud.h Snapshot::mag: +X gun right, +Y gun up out of the top, +Z toward the stock):
+// upM above the top, facing +Y, its text's up toward the muzzle (-Z) -- RotX(-90 deg): quad +Y -> -Z, quad normal -> +Y.
+Xf MagazineQuad(float upM)
+{
+    Xf q = RotX(-90.0f * kDeg);
+    q.t[1] = upM;
+    return q;
+}
+
+// Rotation angle between two transforms' rotations (radians) and their origins' distance (m).
+float AngleBetween(const ::vr::HmdMatrix34_t& a, const ::vr::HmdMatrix34_t& b)
+{
+    float trace = 0.0f;
+    for (int i = 0; i < 3; ++i)
+        for (int k = 0; k < 3; ++k)
+            trace += a.m[k][i] * b.m[k][i];
+    const float c = std::clamp((trace - 1.0f) * 0.5f, -1.0f, 1.0f);
+    return std::acos(c);
+}
+float OriginDistance(const ::vr::HmdMatrix34_t& a, const ::vr::HmdMatrix34_t& b)
+{
+    const float dx = a.m[0][3] - b.m[0][3], dy = a.m[1][3] - b.m[1][3], dz = a.m[2][3] - b.m[2][3];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// ---- DRAWING ----
+const COLORREF kPlate = RGB(12, 14, 18), kWhite = RGB(255, 255, 255), kSoft = RGB(205, 210, 218), kDimGrey = RGB(70, 74, 80),
+               kFrameGrey = RGB(130, 135, 145), kAmber = RGB(255, 186, 40), kNorth = RGB(255, 92, 64), kPredicted = RGB(120, 200, 255);
+
+// Fonts by size (at 2x) and weight, made on first use; this thread only. ReleaseFonts at the thread's end.
+struct FontEntry
+{
+    int height;
+    bool bold;
+    HFONT font;
+};
+std::vector<FontEntry> g_fonts;
+
+HFONT FontOf(int panelPx, bool bold)
+{
+    const int h = panelPx * kSS;
+    for (const FontEntry& f : g_fonts)
+        if (f.height == h && f.bold == bold)
+            return f.font;
+    HFONT f = CreateFontA(-h, 0, 0, 0, bold ? FW_BOLD : FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          ANTIALIASED_QUALITY, DEFAULT_PITCH, "Segoe UI");
+    g_fonts.push_back({h, bold, f});
+    return f;
+}
+
+void ReleaseFonts()
+{
+    for (const FontEntry& f : g_fonts)
+        if (f.font)
+            DeleteObject(f.font);
+    g_fonts.clear();
+}
+
+// A panel's drawing surface: a 32-bit DIB at kSS x the panel's size, plus a mask of where the backing plates are and one of
+// what must be opaque (the shapes drawn with opaque = true: glyph discs, the compass arrow; review L3 2026-12-16 -- a dark or
+// grey solid fill was see-through under a = max(r, g, b)). Every method takes the PANEL's pixels (it scales). Finish() gives
+// the panel-size premultiplied RGBA.
+class Canvas
+{
+public:
+    Canvas(int w, int h) : m_w(w), m_h(h), m_W(w * kSS), m_H(h * kSS)
+    {
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = m_W;
+        bi.bmiHeader.biHeight = -m_H;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        m_dc = CreateCompatibleDC(nullptr);
+        if (m_dc)
+            m_bitmap = CreateDIBSection(m_dc, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&m_bits), nullptr, 0);
+        if (m_dc && m_bitmap)
+        {
+            m_old = SelectObject(m_dc, m_bitmap);
+            SetBkMode(m_dc, TRANSPARENT);
+        }
+        m_plate.assign(static_cast<size_t>(m_W) * m_H, 0);
+        m_opaque.assign(static_cast<size_t>(m_W) * m_H, 0);
+        m_rgba.assign(static_cast<size_t>(m_w) * m_h * 4, 0);
+    }
+    ~Canvas()
+    {
+        if (m_old)
+            SelectObject(m_dc, m_old);
+        if (m_bitmap)
+            DeleteObject(m_bitmap);
+        if (m_dc)
+            DeleteDC(m_dc);
+    }
+    Canvas(const Canvas&) = delete;
+    Canvas& operator=(const Canvas&) = delete;
+    bool Ok() const { return m_dc && m_bitmap && m_bits; }
+    int W() const { return m_w; }
+    int H() const { return m_h; }
+
+    void Clear()
+    {
+        GdiFlush();
+        memset(m_bits, 0, static_cast<size_t>(m_W) * m_H * 4);
+        std::fill(m_plate.begin(), m_plate.end(), static_cast<uint8_t>(0));
+        std::fill(m_opaque.begin(), m_opaque.end(), static_cast<uint8_t>(0));
+    }
+    // Backing plates: the plate colour and the plate mask (software, so the mask and the pixels agree).
+    void PlateRound(float l, float t, float r, float b, float radius)
+    {
+        GdiFlush();
+        const float L = l * kSS, T = t * kSS, R = r * kSS, B = b * kSS, rad = radius * kSS;
+        const int x0 = std::max(0, static_cast<int>(L)), x1 = std::min(m_W, static_cast<int>(std::ceil(R)));
+        const int y0 = std::max(0, static_cast<int>(T)), y1 = std::min(m_H, static_cast<int>(std::ceil(B)));
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+            {
+                const float px = x + 0.5f, py = y + 0.5f;
+                const float dx = std::max(0.0f, std::max(L + rad - px, px - (R - rad)));
+                const float dy = std::max(0.0f, std::max(T + rad - py, py - (B - rad)));
+                if (px < L || px > R || py < T || py > B || dx * dx + dy * dy > rad * rad)
+                    continue;
+                PlatePixel(x, y);
+            }
+    }
+    void PlateCircle(float cx, float cy, float radius) { PlateRound(cx - radius, cy - radius, cx + radius, cy + radius, radius); }
+
+    // opaque: also marks the shape in the opaque mask (Finish: a = 1 there, so a dark or grey fill and any text drawn over it
+    // stay solid).
+    void FillCircle(float cx, float cy, float radius, COLORREF c, bool opaque = false)
+    {
+        HBRUSH brush = CreateSolidBrush(c);
+        HPEN pen = CreatePen(PS_SOLID, 1, c);
+        HGDIOBJ oldBrush = SelectObject(m_dc, brush), oldPen = SelectObject(m_dc, pen);
+        Ellipse(m_dc, S(cx - radius), S(cy - radius), S(cx + radius), S(cy + radius));
+        SelectObject(m_dc, oldBrush);
+        SelectObject(m_dc, oldPen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+        if (opaque)
+            MaskCircle(cx, cy, radius);
+    }
+    // An arc of a ring (the hold progress): from startDeg clockwise as seen (0 = up) through sweepDeg, as a wide-pen polyline.
+    void Arc(float cx, float cy, float radius, float width, float startDeg, float sweepDeg, COLORREF c)
+    {
+        const int n = std::clamp(static_cast<int>(std::fabs(sweepDeg) / 6.0f) + 1, 2, 61);
+        POINT pts[62];
+        for (int i = 0; i <= n; ++i)
+        {
+            const float a = (startDeg + sweepDeg * static_cast<float>(i) / static_cast<float>(n)) * kDeg;
+            pts[i] = POINT{S(cx + std::sin(a) * radius), S(cy - std::cos(a) * radius)};
+        }
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(width)), c);
+        HGDIOBJ old = SelectObject(m_dc, pen);
+        Polyline(m_dc, pts, n + 1);
+        SelectObject(m_dc, old);
+        DeleteObject(pen);
+    }
+    void Ring(float cx, float cy, float radius, float width, COLORREF c)
+    {
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(width)), c);
+        HGDIOBJ oldPen = SelectObject(m_dc, pen), oldBrush = SelectObject(m_dc, GetStockObject(NULL_BRUSH));
+        Ellipse(m_dc, S(cx - radius), S(cy - radius), S(cx + radius), S(cy + radius));
+        SelectObject(m_dc, oldBrush);
+        SelectObject(m_dc, oldPen);
+        DeleteObject(pen);
+    }
+    void Line(float x0, float y0, float x1, float y1, float width, COLORREF c, bool opaque = false)
+    {
+        HPEN pen = CreatePen(PS_SOLID, std::max(1, S(width)), c);
+        HGDIOBJ old = SelectObject(m_dc, pen);
+        MoveToEx(m_dc, S(x0), S(y0), nullptr);
+        LineTo(m_dc, S(x1), S(y1));
+        SelectObject(m_dc, old);
+        DeleteObject(pen);
+        if (opaque)
+            MaskLine(x0, y0, x1, y1, width);
+    }
+    void FillPoly(const float* xy, int n, COLORREF c, bool opaque = false)
+    {
+        POINT pts[8];
+        n = std::min(n, 8);
+        for (int i = 0; i < n; ++i)
+            pts[i] = POINT{S(xy[2 * i]), S(xy[2 * i + 1])};
+        HBRUSH brush = CreateSolidBrush(c);
+        HPEN pen = CreatePen(PS_SOLID, 1, c);
+        HGDIOBJ oldBrush = SelectObject(m_dc, brush), oldPen = SelectObject(m_dc, pen);
+        Polygon(m_dc, pts, n);
+        SelectObject(m_dc, oldBrush);
+        SelectObject(m_dc, oldPen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+        if (opaque)
+            MaskPoly(pts, n);
+    }
+    // A border round the whole panel (test content: where the panel is).
+    void Frame(COLORREF c, float width)
+    {
+        const float w = static_cast<float>(m_w), h = static_cast<float>(m_h), e = width * 0.5f;
+        Line(e, e, w - e, e, width, c);
+        Line(w - e, e, w - e, h - e, width, c);
+        Line(w - e, h - e, e, h - e, width, c);
+        Line(e, h - e, e, e, width, c);
+    }
+    void Text(const char* s, float l, float t, float r, float b, int sizePx, bool bold, COLORREF c, UINT align)
+    {
+        HGDIOBJ old = SelectObject(m_dc, FontOf(sizePx, bold));
+        SetTextColor(m_dc, c);
+        RECT rc{S(l), S(t), S(r), S(b)};
+        DrawTextA(m_dc, s, -1, &rc, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(m_dc, old);
+    }
+    float TextWidth(const char* s, int sizePx, bool bold)
+    {
+        HGDIOBJ old = SelectObject(m_dc, FontOf(sizePx, bold));
+        SIZE size{};
+        GetTextExtentPoint32A(m_dc, s, static_cast<int>(strlen(s)), &size);
+        SelectObject(m_dc, old);
+        return static_cast<float>(size.cx) / kSS;
+    }
+
+    // 2x2 box downsample, then premultiplied: a = max(r, g, b), a >= 0.6 x the plate's coverage and a >= the opaque mask's
+    // coverage. (GDI leaves the DIB's alpha byte alone; drawn on black, a pixel's brightness is its coverage, so the colour is
+    // already premultiplied.)
+    const uint8_t* Finish()
+    {
+        GdiFlush();
+        for (int y = 0; y < m_h; ++y)
+            for (int x = 0; x < m_w; ++x)
+            {
+                int sb = 0, sg = 0, sr = 0, sp = 0, so = 0;
+                for (int dy = 0; dy < kSS; ++dy)
+                    for (int dx = 0; dx < kSS; ++dx)
+                    {
+                        const size_t i = static_cast<size_t>(y * kSS + dy) * m_W + (x * kSS + dx);
+                        const uint8_t* p = m_bits + i * 4;
+                        sb += p[0];
+                        sg += p[1];
+                        sr += p[2];
+                        sp += m_plate[i];
+                        so += m_opaque[i];
+                    }
+                const int n = kSS * kSS;
+                const int r = sr / n, g = sg / n, b = sb / n, plate = sp / n, opaque = so / n;
+                const int a = std::max(std::max(std::max(r, g), std::max(b, (plate * 153 + 127) / 255)), opaque);
+                uint8_t* d = &m_rgba[(static_cast<size_t>(y) * m_w + x) * 4];
+                d[0] = static_cast<uint8_t>(r);
+                d[1] = static_cast<uint8_t>(g);
+                d[2] = static_cast<uint8_t>(b);
+                d[3] = static_cast<uint8_t>(a);
+            }
+        return m_rgba.data();
+    }
+
+private:
+    int S(float v) const { return static_cast<int>(std::lround(v * kSS)); }
+    void PlatePixel(int x, int y)
+    {
+        const size_t i = static_cast<size_t>(y) * m_W + x;
+        m_plate[i] = 255;
+        uint8_t* p = m_bits + i * 4;
+        p[0] = GetBValue(kPlate);
+        p[1] = GetGValue(kPlate);
+        p[2] = GetRValue(kPlate);
+    }
+    // THE OPAQUE MASK (review L3): software, in canvas pixels -- a pixel whose centre is inside the shape GDI fills. Only the
+    // mask is written (GDI draws the shape's colour), so no GdiFlush is needed.
+    void MaskPixel(int x, int y) { m_opaque[static_cast<size_t>(y) * m_W + x] = 255; }
+    void MaskCircle(float cx, float cy, float radius)
+    {
+        const float X = cx * kSS, Y = cy * kSS, R = radius * kSS;
+        const int x0 = std::max(0, static_cast<int>(X - R)), x1 = std::min(m_W, static_cast<int>(std::ceil(X + R)));
+        const int y0 = std::max(0, static_cast<int>(Y - R)), y1 = std::min(m_H, static_cast<int>(std::ceil(Y + R)));
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+            {
+                const float dx = x + 0.5f - X, dy = y + 0.5f - Y;
+                if (dx * dx + dy * dy <= R * R)
+                    MaskPixel(x, y);
+            }
+    }
+    // A pen line (round caps, as GDI's wide pens): within half the pen's width of the segment.
+    void MaskLine(float x0f, float y0f, float x1f, float y1f, float width)
+    {
+        const float AX = x0f * kSS, AY = y0f * kSS, BX = x1f * kSS, BY = y1f * kSS;
+        const float h = static_cast<float>(std::max(1, S(width))) * 0.5f;
+        const float ex = BX - AX, ey = BY - AY, len2 = ex * ex + ey * ey;
+        const int x0 = std::max(0, static_cast<int>(std::min(AX, BX) - h)), x1 = std::min(m_W, static_cast<int>(std::ceil(std::max(AX, BX) + h)));
+        const int y0 = std::max(0, static_cast<int>(std::min(AY, BY) - h)), y1 = std::min(m_H, static_cast<int>(std::ceil(std::max(AY, BY) + h)));
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+            {
+                const float px = x + 0.5f - AX, py = y + 0.5f - AY;
+                const float t = len2 > 1e-6f ? std::clamp((px * ex + py * ey) / len2, 0.0f, 1.0f) : 0.0f;
+                const float dx = px - t * ex, dy = py - t * ey;
+                if (dx * dx + dy * dy <= h * h)
+                    MaskPixel(x, y);
+            }
+    }
+    // A polygon (the same canvas points GDI was given; even-odd).
+    void MaskPoly(const POINT* pts, int n)
+    {
+        if (n < 3)
+            return;
+        LONG l = pts[0].x, r = pts[0].x, t = pts[0].y, b = pts[0].y;
+        for (int i = 1; i < n; ++i)
+        {
+            l = std::min(l, pts[i].x);
+            r = std::max(r, pts[i].x);
+            t = std::min(t, pts[i].y);
+            b = std::max(b, pts[i].y);
+        }
+        const int x0 = std::max(0, static_cast<int>(l)), x1 = std::min(m_W, static_cast<int>(r) + 1);
+        const int y0 = std::max(0, static_cast<int>(t)), y1 = std::min(m_H, static_cast<int>(b) + 1);
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+            {
+                const float px = x + 0.5f, py = y + 0.5f;
+                bool inside = false;
+                for (int i = 0, j = n - 1; i < n; j = i++)
+                {
+                    const float xi = static_cast<float>(pts[i].x), yi = static_cast<float>(pts[i].y);
+                    const float xj = static_cast<float>(pts[j].x), yj = static_cast<float>(pts[j].y);
+                    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi)
+                        inside = !inside;
+                }
+                if (inside)
+                    MaskPixel(x, y);
+            }
+    }
+
+    int m_w, m_h, m_W, m_H;
+    HDC m_dc = nullptr;
+    HBITMAP m_bitmap = nullptr;
+    HGDIOBJ m_old = nullptr;
+    uint8_t* m_bits = nullptr;
+    std::vector<uint8_t> m_plate;
+    std::vector<uint8_t> m_opaque; // (review L3) shapes drawn with opaque = true
+    std::vector<uint8_t> m_rgba;
+};
+
+// The glyph's colour: the button's (Xbox) colour for A / B / X / Y (and their double presses "2xA"), grey for the rest.
+COLORREF ButtonColour(const char* label, COLORREF* text)
+{
+    const size_t n = strlen(label);
+    char key = 0;
+    if (n == 1)
+        key = label[0];
+    else if (n == 3 && label[0] == '2' && label[1] == 'x')
+        key = label[2];
+    *text = kWhite;
+    switch (key)
+    {
+    case 'A': return RGB(48, 190, 70);
+    case 'B': return RGB(228, 60, 56);
+    case 'X': return RGB(52, 122, 245);
+    case 'Y':
+        *text = RGB(20, 20, 20);
+        return RGB(246, 200, 40);
+    default: return RGB(110, 116, 128);
+    }
+}
+
+struct PromptRow
+{
+    char label[8];
+    char verb[48];   // (with "Hold: " in front for a hold prompt)
+    bool hold, dim;
+    float progress; // 0..1, < 0 = not known (the ring alone)
+};
+
+// A colour halfway to the plate (a dimmed prompt: the game shows it in a non-normal style).
+COLORREF Dimmed(COLORREF c)
+{
+    return RGB((GetRValue(c) + GetRValue(kPlate)) / 2, (GetGValue(c) + GetGValue(kPlate)) / 2, (GetBValue(c) + GetBValue(kPlate)) / 2);
+}
+
+// PROMPT (512 x 192): one to three rows, centred -- a coloured button glyph with its label, then the verb, on a pill-shaped
+// plate. A hold prompt (2026-12-16 third pass): a ring round the glyph, its progress arc in amber when the game gives it, and the
+// verb with "Hold: " in front. A dimmed one (the game's non-normal style): the glyph and the verb halfway to the plate.
+void DrawPrompt(Canvas& c, const PromptRow* rows, int n, bool test)
+{
+    c.Clear();
+    const float rowH = 64.0f, top0 = (static_cast<float>(c.H()) - rowH * static_cast<float>(n)) * 0.5f;
+    for (int i = 0; i < n; ++i)
+    {
+        const PromptRow& r = rows[i];
+        const float top = top0 + rowH * static_cast<float>(i);
+        const float textW = c.TextWidth(r.verb, 34, true);
+        const float right = std::min(static_cast<float>(c.W()) - 4.0f, 76.0f + textW + 18.0f);
+        c.PlateRound(4.0f, top + 4.0f, right, top + rowH - 4.0f, 28.0f);
+        COLORREF textColour = kWhite;
+        COLORREF glyph = ButtonColour(r.label, &textColour);
+        if (r.dim)
+            glyph = Dimmed(glyph);
+        // (a hold prompt's glyph a little smaller, its ring round it inside the plate)
+        const float glyphR = r.hold ? 21.0f : 24.0f;
+        c.FillCircle(36.0f, top + 32.0f, glyphR, glyph, true); // (opaque: the grey disc and a dark "Y" on yellow stay solid)
+        if (r.hold)
+        {
+            c.Ring(36.0f, top + 32.0f, 25.5f, 3.0f, kDimGrey);
+            if (r.progress > 0.0f)
+                c.Arc(36.0f, top + 32.0f, 25.5f, 3.5f, 0.0f, 360.0f * std::min(r.progress, 1.0f), kAmber);
+        }
+        const size_t len = strlen(r.label);
+        const int labelPx = len >= 4 ? 14 : len == 3 ? 17 : len == 2 ? 21 : 30;
+        c.Text(r.label, 10.0f, top + 8.0f, 62.0f, top + 56.0f, labelPx, true, textColour, DT_CENTER);
+        c.Text(r.verb, 72.0f, top + 4.0f, static_cast<float>(c.W()) - 8.0f, top + rowH - 4.0f, 34, true, r.dim ? Dimmed(kWhite) : kWhite, DT_LEFT);
+    }
+    if (test)
+        c.Frame(kFrameGrey, 2.0f);
+}
+
+struct WatchView
+{
+    bool hasTarget = false; // a target (Snapshot compass.valid / test): the distance and its line; else "no target"
+    bool hasArrow = false, hasNorth = false, dim = false, test = false, looked = false;
+    float arrowDeg = 0.0f, northDeg = 0.0f, lookDeg = 0.0f;
+    char dist[16] = "";
+    char label[40] = "";
+};
+
+// WATCH (256 x 256): a round plate, the rose (ring, N / E / S / W at the world's north as the face sees it -- dimmed when
+// the face is near vertical, where the horizontal directions all project onto one line), the target arrow, the distance in
+// the middle and the target's line under it -- with no target (review M1 2026-12-16) only the rose and "no target", so north
+// can be checked. Angles: clockwise from the face's up, as seen.
+void DrawWatch(Canvas& c, const WatchView& v)
+{
+    c.Clear();
+    const float cx = 128.0f, cy = 128.0f;
+    c.PlateCircle(cx, cy, 124.0f);
+    const COLORREF rose = v.dim ? kDimGrey : kSoft;
+    c.Ring(cx, cy, 112.0f, 3.0f, rose);
+    if (v.hasNorth)
+    {
+        static const char* const kCardinal[4] = {"N", "E", "S", "W"};
+        for (int k = 0; k < 12; ++k)
+        {
+            const float a = (v.northDeg + 30.0f * static_cast<float>(k)) * kDeg;
+            const float sx = std::sin(a), sy = -std::cos(a);
+            const bool cardinal = k % 3 == 0;
+            const float inner = cardinal ? 98.0f : 104.0f;
+            c.Line(cx + sx * inner, cy + sy * inner, cx + sx * 111.0f, cy + sy * 111.0f, cardinal ? 4.0f : 2.0f, k == 0 && !v.dim ? kNorth : rose);
+            if (cardinal)
+            {
+                const float r = 84.0f;
+                const float lx = cx + sx * r, ly = cy + sy * r;
+                c.Text(kCardinal[k / 3], lx - 14.0f, ly - 14.0f, lx + 14.0f, ly + 14.0f, k == 0 ? 24 : 17, k == 0, k == 0 && !v.dim ? kNorth : rose,
+                       DT_CENTER);
+            }
+        }
+    }
+    if (v.hasTarget)
+    {
+        c.Text(v.dist, cx - 60.0f, cy - 22.0f, cx + 60.0f, cy + 22.0f, 32, true, kWhite, DT_CENTER);
+        c.Text(v.label, 44.0f, 162.0f, 212.0f, 186.0f, 15, false, kSoft, DT_CENTER);
+    }
+    else
+        c.Text("no target", cx - 60.0f, cy - 16.0f, cx + 60.0f, cy + 16.0f, 20, false, kSoft, DT_CENTER);
+    if (v.hasArrow)
+    {
+        const float a = v.arrowDeg * kDeg;
+        const float dx = std::sin(a), dy = -std::cos(a), px = std::cos(a), py = std::sin(a);
+        const float tip = 96.0f, base = 58.0f, half = 17.0f;
+        const float tri[6] = {cx + dx * tip, cy + dy * tip, cx + dx * base + px * half, cy + dy * base + py * half,
+                              cx + dx * base - px * half, cy + dy * base - py * half};
+        c.FillPoly(tri, 3, kAmber, true); // (opaque, review L3)
+        c.Line(cx + dx * 40.0f, cy + dy * 40.0f, cx + dx * base, cy + dy * base, 7.0f, kAmber, true);
+    }
+    if (v.test)
+    {
+        char line[48];
+        snprintf(line, sizeof(line), "TEST  look %.0f deg (%s)", v.lookDeg, v.looked ? "shown" : "hidden");
+        c.Text(line, 30.0f, 64.0f, 226.0f, 84.0f, 14, false, kSoft, DT_CENTER);
+        c.Frame(kFrameGrey, 2.0f);
+    }
+}
+
+// AMMO (128 x 64): the count big (a predicted count light blue), "+1" for a chambered round, the reserve small beside it.
+void DrawAmmo(Canvas& c, int count, int reserve, bool predicted, bool plusOne, bool showReserve, bool test)
+{
+    c.Clear();
+    c.PlateRound(2.0f, 2.0f, 126.0f, 62.0f, 14.0f);
+    char main[16];
+    snprintf(main, sizeof(main), "%d%s", count, plusOne ? "+1" : "");
+    const COLORREF colour = predicted ? kPredicted : kWhite;
+    if (showReserve)
+    {
+        char res[16];
+        snprintf(res, sizeof(res), "/%d", reserve);
+        c.Text(main, 4.0f, 2.0f, 82.0f, 62.0f, 42, true, colour, DT_RIGHT);
+        c.Text(res, 84.0f, 12.0f, 126.0f, 56.0f, 18, true, kSoft, DT_LEFT);
+    }
+    else
+        c.Text(main, 2.0f, 2.0f, 126.0f, 62.0f, 44, true, colour, DT_CENTER);
+    if (test)
+        c.Frame(kFrameGrey, 2.0f);
+}
+
+// TEST (512 x 256): the panel's frame, an axis cross (+X right red, +Y up green: the overlay's own axes as SteamVR shows
+// them) and live numbers.
+void DrawTest(Canvas& c, const std::vector<std::string>& lines)
+{
+    c.Clear();
+    c.PlateRound(2.0f, 2.0f, 510.0f, 254.0f, 18.0f);
+    c.Frame(kFrameGrey, 2.0f);
+    const COLORREF red = RGB(255, 70, 70), green = RGB(70, 230, 90);
+    const float ox = 70.0f, oy = 180.0f;
+    c.Line(ox, oy, ox + 74.0f, oy, 5.0f, red);
+    const float hx[6] = {ox + 86.0f, oy, ox + 70.0f, oy - 10.0f, ox + 70.0f, oy + 10.0f};
+    c.FillPoly(hx, 3, red);
+    c.Text("+X", ox + 88.0f, oy - 16.0f, ox + 140.0f, oy + 16.0f, 22, true, red, DT_LEFT);
+    c.Line(ox, oy, ox, oy - 74.0f, 5.0f, green);
+    const float hy[6] = {ox, oy - 86.0f, ox - 10.0f, oy - 70.0f, ox + 10.0f, oy - 70.0f};
+    c.FillPoly(hy, 3, green);
+    c.Text("+Y", ox - 30.0f, oy - 118.0f, ox + 30.0f, oy - 88.0f, 22, true, green, DT_CENTER);
+    float y = 12.0f;
+    for (size_t k = 0; k < lines.size() && y <= 230.0f; ++k, y += 30.0f)
+        c.Text(lines[k].c_str(), 168.0f, y, 504.0f, y + 30.0f, 19, k == 0, kWhite, DT_LEFT);
+}
+
+// ---- THE PANELS ----
+// This thread's own D3D11 device (the VR worker's immediate context isn't shared across threads; skelview.cpp).
+struct Gpu
+{
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    bool Init()
+    {
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+        return SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device, nullptr, &context));
+    }
+    bool MakeTextures(int w, int h, ID3D11Texture2D* out[2])
+    {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = static_cast<UINT>(w);
+        d.Height = static_cast<UINT>(h);
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        d.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        for (int i = 0; i < 2; ++i)
+            if (FAILED(device->CreateTexture2D(&d, nullptr, &out[i])))
+                return false;
+        return true;
+    }
+    void Release()
+    {
+        if (context)
+            context->Release();
+        if (device)
+            device->Release();
+        context = nullptr;
+        device = nullptr;
+    }
+};
+
+struct PanelState
+{
+    ::vr::VROverlayHandle_t handle = ::vr::k_ulOverlayHandleInvalid;
+    bool failed = false; // CreateOverlay failed: off until VR HUD is toggled
+    std::unique_ptr<Canvas> canvas;
+    ID3D11Texture2D* tex[2] = {};
+    int next = 0;
+    ID3D11Texture2D* pending = nullptr; // drawn and uploaded, handed to SteamVR in the IPC phase
+    bool hasContent = false;            // SteamVR has a texture of ours
+    std::string key;                    // what the texture shows
+    float alpha = 0.0f, alphaSent = -1.0f;
+    bool shown = false;
+    float widthSent = -1.0f;
+    bool placed = false, absolute = false;
+    ::vr::TrackedDeviceIndex_t device = kNoDevice;
+    ::vr::HmdMatrix34_t xf{};
+    unsigned long long placedTick = 0;
+    // the watch: look to show, and what was drawn (redrawn when the arrow / N move 2 deg or more)
+    bool looked = false;
+    float drawnArrow = 1e9f, drawnNorth = 1e9f;
+    // (review L2: the first SetOverlayTransform* / ShowOverlay error is logged once per panel, for the thread's life)
+    bool placeErrorLogged = false, showErrorLogged = false;
+    // (fix review 2026-12-16, L2 retry spin) a failed SetOverlayTexture keeps its texture as `pending` and only the hand-over is
+    // retried -- 3 quick tries, then once a second -- with no redraw and no fade-in meanwhile; a failed transform is re-sent once a
+    // second. Both reset on success.
+    int texFails = 0;
+    unsigned long long texRetryAt = 0, placeFailedAt = 0;
+
+    void ReleaseTextures()
+    {
+        for (ID3D11Texture2D*& t : tex)
+            if (t)
+            {
+                t->Release();
+                t = nullptr;
+            }
+        pending = nullptr;
+        hasContent = false;
+        key.clear();
+        next = 0;
+        drawnArrow = drawnNorth = 1e9f;
+        texFails = 0;
+        texRetryAt = 0;
+    }
+};
+
+// What a panel should be this loop.
+struct Plan
+{
+    bool exist = false;   // made (enabled)
+    bool visible = false; // the fade's target
+    bool place = false;   // a placement this loop (else the last one stays)
+    bool absolute = false;
+    bool coarse = false;  // device-relative, re-sent only past 2 mm / 1 deg (the magazine)
+    ::vr::TrackedDeviceIndex_t device = kNoDevice;
+    ::vr::HmdMatrix34_t xf{};
+    unsigned long long tick = 0; // absolute: the snapshot it came from (re-sent once per game frame)
+    float widthM = 0.1f;
+};
+
+struct Timing
+{
+    unsigned long long since = 0;
+    int loops = 0, redraws = 0;
+    double loopSumUs = 0.0, loopMaxUs = 0.0, redrawMaxMs = 0.0, uploadMaxMs = 0.0, lockMaxMs = 0.0;
+    double lastAvgUs = 0.0, lastMaxUs = 0.0;
+    int lastRedraws = 0;
+    bool anyShown = false; // a panel was up in this window (the 5 s line is written only then)
+};
+
+float AngleDiffDeg(float a, float b)
+{
+    float d = std::fmod(a - b + 540.0f, 360.0f) - 180.0f;
+    return std::fabs(d);
+}
+
+bool ValidDevice(::vr::TrackedDeviceIndex_t d) { return d < ::vr::k_unMaxTrackedDeviceCount; }
+
+// The prompts for one hand (at most kMaxPromptsPerHand, in the snapshot's priority order). Test content: the game's X, RS, A
+// and Y buttons, placed by PadButtonHand (live check of the mirror: gun in the left hand, X shows on the right hand labelled A),
+// RS as a hold prompt with its progress arc at 60%, Y dimmed.
+int PromptRows(const Snapshot& s, int side, bool test, PromptRow out[kMaxPromptsPerHand])
+{
+    int n = 0;
+    auto add = [&](const char* label, const char* verb, bool hold, float progress, bool dim) {
+        if (n >= kMaxPromptsPerHand)
+            return;
+        PromptRow& r = out[n];
+        snprintf(r.label, sizeof(r.label), "%s", label ? label : "?");
+        // ("Hold: " in front of a hold prompt's verb, unless the game's own text already says hold)
+        const char* v = verb ? verb : "";
+        const bool says = _strnicmp(v, "hold", 4) == 0;
+        snprintf(r.verb, sizeof(r.verb), "%s%s", hold && !says ? "Hold: " : "", v);
+        r.hold = hold;
+        r.progress = progress;
+        r.dim = dim;
+        ++n;
+    };
+    if (test)
+    {
+        static const struct
+        {
+            unsigned short bit;
+            const char* verb;
+            bool hold;
+            float progress;
+            bool dim;
+        } kTest[] = {{0x4000, "Test: Interact", false, -1.0f, false},
+                     {0x0080, "Test: carry", true, 0.6f, false},
+                     {0x1000, "Test: Jump", false, -1.0f, false},
+                     {0x8000, "Test: dimmed", false, -1.0f, true}};
+        for (const auto& t : kTest)
+        {
+            int hand = -1;
+            const char* label = nullptr;
+            if (vrinput::PadButtonHand(t.bit, &hand, &label) && hand == side)
+                add(label, t.verb, t.hold, t.progress, t.dim);
+        }
+        return n;
+    }
+    for (const Prompt& p : s.prompt)
+    {
+        if (!p.valid)
+            continue;
+        int hand = p.hand;
+        char ownLabel[sizeof(p.label) + 1] = {};
+        memcpy(ownLabel, p.label, sizeof(p.label)); // (terminated even if the source isn't)
+        const char* label = ownLabel[0] ? ownLabel : nullptr;
+        if ((hand != 0 && hand != 1) || !label)
+        {
+            int h2 = -1;
+            const char* l2 = nullptr;
+            if (vrinput::PadButtonHand(p.padBit, &h2, &l2))
+            {
+                if (hand != 0 && hand != 1)
+                    hand = h2;
+                if (!label)
+                    label = l2;
+            }
+        }
+        if (hand != side)
+            continue;
+        char verb[sizeof(p.verb) + 1] = {};
+        memcpy(verb, p.verb, sizeof(p.verb)); // (terminated even if the source isn't)
+        add(label, verb, p.hold, std::isfinite(p.progress) ? p.progress : -1.0f, p.dim);
+    }
+    return n;
+}
+
+void SetNote(const char* text)
+{
+    if (strncmp(settings::gVrHudNote, text, sizeof(settings::gVrHudNote)) != 0)
+        snprintf(settings::gVrHudNote, sizeof(settings::gVrHudNote), "%s", text);
+}
+
+const char* HandName(int side) { return side == 0 ? "left" : side == 1 ? "right" : "none"; }
+
+// "Write VR HUD report" (the HUD thread's half; vrinput logs the button origins on the worker, hudsrc the game side on the
+// game thread's next frame).
+void Report(const PanelState* panels, const Plan* plans, int made, int failed, bool createBlocked, const ::vr::TrackedDeviceIndex_t devices[2],
+            const Snapshot& s, unsigned long long snapAge, bool haveSnap)
+{
+    vrinput::RequestOriginsReport();
+    hudsrc::RequestReport();
+    BPVR_LOG("vrhud report: overlays: %d HUD made, %d failed%s; VR HUD %s, test content %s", made, failed, createBlocked ? " (creation blocked until VR HUD is toggled)" : "",
+             settings::kVrHud ? "on" : "off", settings::kVrHudTest ? "on" : "off");
+    for (int i = 0; i < kPanels; ++i)
+    {
+        if (!kSpecs[i].w)
+            continue;
+        const PanelState& p = panels[i];
+        if (p.handle == ::vr::k_ulOverlayHandleInvalid)
+        {
+            // (review nit: no "width -100.0 cm" for a panel never made)
+            BPVR_LOG("vrhud report: panel %d (%s): not made%s, %s", i, kSpecs[i].name, p.failed ? " (FAILED)" : "", plans[i].visible ? "wanted" : "hidden");
+            continue;
+        }
+        char width[24];
+        if (p.widthSent < 0.0f)
+            snprintf(width, sizeof(width), "not sent");
+        else
+            snprintf(width, sizeof(width), "%.1f cm", p.widthSent * 100.0f);
+        BPVR_LOG("vrhud report: panel %d (%s): made, %s, alpha %.2f, width %s, %s %d%s", i, kSpecs[i].name, plans[i].visible ? "wanted" : "hidden", p.alpha,
+                 width, p.absolute ? "absolute, tick" : "device", p.absolute ? static_cast<int>(p.placedTick % 100000) : static_cast<int>(p.device),
+                 p.hasContent ? "" : ", no texture in SteamVR");
+    }
+    BPVR_LOG("vrhud report: roles: left -> device %d, right -> device %d (gun hand %s, mirror controls %s, mirror offsets %s)",
+             ValidDevice(devices[0]) ? static_cast<int>(devices[0]) : -1, ValidDevice(devices[1]) ? static_cast<int>(devices[1]) : -1,
+             settings::gWeaponHand == 0 ? "left" : "right", settings::kMirrorControls ? "on" : "off", settings::kVrHudMirrorLeft ? "on" : "off");
+    static const struct
+    {
+        unsigned short bit;
+        const char* name;
+    } kBits[] = {{0x1000, "A"},         {0x2000, "B"},         {0x4000, "X"},          {0x8000, "Y"},           {0x0040, "LS"},
+                 {0x0080, "RS"},        {0x0100, "LB"},        {0x0200, "RB"},         {0x0001, "D-pad up"},    {0x0002, "D-pad down"},
+                 {0x0004, "D-pad left"}, {0x0008, "D-pad right"}, {0x0010, "Start"},   {0x0020, "Back"}};
+    for (const auto& b : kBits)
+    {
+        int hand = -1;
+        const char* label = nullptr;
+        if (vrinput::PadButtonHand(b.bit, &hand, &label))
+            BPVR_LOG("vrhud report: game %s (0x%04X) -> %s hand, label %s", b.name, b.bit, HandName(hand), label);
+        else
+            BPVR_LOG("vrhud report: game %s (0x%04X) -> no hand", b.name, b.bit);
+    }
+    if (!haveSnap)
+    {
+        BPVR_LOG("vrhud report: no snapshot from the game yet");
+        return;
+    }
+    int prompts = 0;
+    for (const Prompt& p : s.prompt)
+        prompts += p.valid ? 1 : 0;
+    BPVR_LOG("vrhud report: snapshot %llu ms old: stereo %d, in game %d, first person %d, %d prompts, ammo %s (%d / %d%s%s), magazine %s mode %d "
+             "(world %s), compass target %s (%.0f m), north %s",
+             snapAge, s.stereo ? 1 : 0, s.inGame ? 1 : 0, settings::FirstPersonFeatures() ? 1 : 0, prompts, s.ammo.valid ? "valid" : "none", s.ammo.count,
+             s.ammo.reserve, s.ammo.predicted ? ", predicted" : "", s.ammo.plusOne ? ", +1" : "", s.mag.valid ? "valid" : "none", s.mag.mode,
+             s.mag.worldValid ? "valid" : "none", s.compass.valid ? "valid" : "none", s.compass.distM, s.compass.northValid ? "valid" : "none");
+}
+
+void ThreadProc()
+{
+    Gpu gpu;
+    bool gpuReady = false, gpuFailed = false;
+    PanelState panels[kPanels];
+    bool wasOn = false, createBlocked = false;
+    int failedCount = 0, lastError = 0, failedPanel = -1;
+    ::vr::TrackedDeviceIndex_t devices[2] = {kNoDevice, kNoDevice};
+    unsigned long long rolesAt = 0, originAt = 0, lastLoop = GetTickCount64();
+    int loggedRoles[3] = {-2, -2, -2};
+    ::vr::ETrackingUniverseOrigin origin = ::vr::TrackingUniverseStanding;
+    Timing timing;
+    timing.since = GetTickCount64();
+    static int madeLogs = 0, failLogs = 0, timingLogs = 0, toggleLogs = 0; // (log caps, per process)
+
+    // Destroys every panel's overlay (under the lock) and its textures (after). Returns how many overlays went.
+    auto destroyAll = [&]() {
+        int destroyed = 0;
+        {
+            std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
+            for (PanelState& p : panels)
+                if (p.handle != ::vr::k_ulOverlayHandleInvalid)
+                {
+                    g_overlay->DestroyOverlay(p.handle);
+                    p.handle = ::vr::k_ulOverlayHandleInvalid;
+                    ++destroyed;
+                }
+        }
+        for (PanelState& p : panels)
+        {
+            p.ReleaseTextures();
+            p.canvas.reset();
+            p.alpha = 0.0f;
+            p.alphaSent = -1.0f;
+            p.shown = p.placed = p.looked = false;
+            p.widthSent = -1.0f;
+            p.placeFailedAt = 0;
+        }
+        return destroyed;
+    };
+
+    while (!g_stop.load())
+    {
+        const long long loopStart = perf::Now();
+        const unsigned long long now = GetTickCount64();
+        const float dtMs = static_cast<float>(std::min<unsigned long long>(200, now - lastLoop));
+        lastLoop = now;
+
+        Snapshot snap{};
+        unsigned long long snapAt = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_snapMutex);
+            snap = g_snap;
+            snapAt = g_snapAt;
+        }
+        // (review L1: `now` is read before the copy, so a Publish in between can be newer than it -- clamped, not ~2^64)
+        const unsigned long long snapAge = !snapAt ? ~0ull : (snapAt >= now ? 0 : now - snapAt);
+
+        // The controller roles, every 1 s (GetTrackedDeviceIndexForControllerRole; IVRSystem, not IVROverlay).
+        const int gunSide = settings::gWeaponHand == 0 ? 0 : 1;
+        if (g_system && now - rolesAt >= 1000)
+        {
+            rolesAt = now;
+            devices[0] = g_system->GetTrackedDeviceIndexForControllerRole(::vr::TrackedControllerRole_LeftHand);
+            devices[1] = g_system->GetTrackedDeviceIndexForControllerRole(::vr::TrackedControllerRole_RightHand);
+            const int l = ValidDevice(devices[0]) ? static_cast<int>(devices[0]) : -1, r = ValidDevice(devices[1]) ? static_cast<int>(devices[1]) : -1;
+            static int roleLogs = 0;
+            if ((l != loggedRoles[0] || r != loggedRoles[1] || gunSide != loggedRoles[2]) && roleLogs < 60)
+            {
+                ++roleLogs;
+                BPVR_LOG("vrhud: roles: left -> device %d, right -> device %d (gun hand %s)", l, r, HandName(gunSide));
+            }
+            loggedRoles[0] = l;
+            loggedRoles[1] = r;
+            loggedRoles[2] = gunSide;
+        }
+        if (g_compositor && now - originAt >= 1000)
+        {
+            origin = g_compositor->GetTrackingSpace();
+            originAt = now;
+        }
+
+        const bool on = settings::kVrHud;
+        Plan plans[kPanels];
+        int made = 0;
+        for (const PanelState& p : panels)
+            made += p.handle != ::vr::k_ulOverlayHandleInvalid ? 1 : 0;
+        const bool wantReport = settings::ConsumeVrHudReportButton();
+
+        // ---- VR HUD off: nothing of ours left in SteamVR ----
+        if (!on)
+        {
+            if (wantReport)
+                Report(panels, plans, made, failedCount, createBlocked, devices, snap, snapAge, snapAt != 0);
+            if (wasOn || made)
+            {
+                const int destroyed = destroyAll();
+                if (toggleLogs++ < 60)
+                    BPVR_LOG("vrhud: VR HUD off -- %d panels destroyed", destroyed);
+            }
+            wasOn = false;
+            createBlocked = false; // (toggling VR HUD tries again)
+            failedCount = 0;
+            failedPanel = -1;
+            for (PanelState& p : panels)
+                p.failed = false;
+            SetNote("off");
+            Sleep(200);
+            continue;
+        }
+        if (!wasOn)
+        {
+            wasOn = true;
+            if (toggleLogs++ < 60)
+                BPVR_LOG("vrhud: VR HUD on");
+        }
+        if (!gpuReady && !gpuFailed)
+        {
+            gpuReady = gpu.Init();
+            gpuFailed = !gpuReady;
+            if (gpuReady)
+                BPVR_LOG("vrhud: started (device ok, up to %d panels)", kPanels);
+            else
+            {
+                BPVR_ERROR("vrhud: own D3D11 device FAILED -- no VR HUD panels this session");
+                gpu.Release();
+            }
+        }
+        if (gpuFailed)
+        {
+            // (review nit: the press was consumed above -- written here too, not lost; no panel was ever made)
+            if (wantReport)
+            {
+                static int gpuReportLogs = 0;
+                if (gpuReportLogs++ < 20)
+                    BPVR_LOG("vrhud report: own D3D11 device FAILED -- no panels this session");
+                Report(panels, plans, made, failedCount, createBlocked, devices, snap, snapAge, snapAt != 0);
+            }
+            SetNote("own D3D11 device failed: no panels");
+            Sleep(500);
+            continue;
+        }
+
+        // ---- What shows where ----
+        const bool test = settings::kVrHudTest;
+        const bool fresh = snapAt != 0 && snapAge <= kStaleMs;
+        const bool gameOk = fresh && snap.stereo && snap.inGame && settings::FirstPersonFeatures();
+        const int offSide = gunSide ^ 1;
+        const bool mirrorLeft = settings::kVrHudMirrorLeft;
+        ::bpvr::vr::HeadSample hands[2], head;
+        ::bpvr::vr::LatestHands(hands);
+        const bool haveHead = ::bpvr::vr::LatestHead(&head);
+
+        auto upload = [&](int i, const uint8_t* rgba) {
+            PanelState& p = panels[i];
+            if (!p.tex[0] && !gpu.MakeTextures(kSpecs[i].w, kSpecs[i].h, p.tex))
+            {
+                static int texFails = 0;
+                if (texFails++ < 5)
+                    BPVR_ERROR("vrhud: panel %d (%s): textures not made", i, kSpecs[i].name);
+                p.ReleaseTextures();
+                return;
+            }
+            const long long t0 = perf::Now();
+            ID3D11Texture2D* t = p.tex[p.next];
+            p.next ^= 1;
+            gpu.context->UpdateSubresource(t, 0, nullptr, rgba, static_cast<UINT>(kSpecs[i].w * 4), 0);
+            gpu.context->Flush();
+            timing.uploadMaxMs = std::max(timing.uploadMaxMs, perf::ToMs(perf::Now() - t0));
+            p.pending = t;
+        };
+        // Draws panel i with `draw` when `key` differs from what it shows (outside every lock).
+        auto redraw = [&](int i, const std::string& key, auto&& draw) {
+            PanelState& p = panels[i];
+            if (p.key == key && (p.hasContent || p.pending))
+                return;
+            if (!p.canvas)
+                p.canvas = std::make_unique<Canvas>(kSpecs[i].w, kSpecs[i].h);
+            if (!p.canvas->Ok())
+                return;
+            const long long t0 = perf::Now();
+            draw(*p.canvas);
+            const uint8_t* rgba = p.canvas->Finish();
+            timing.redrawMaxMs = std::max(timing.redrawMaxMs, perf::ToMs(perf::Now() - t0));
+            ++timing.redraws;
+            upload(i, rgba);
+            p.key = key;
+        };
+
+        // PROMPTS: one panel per hand, above that controller.
+        for (int side = 0; side < 2; ++side)
+        {
+            const int i = side == 0 ? kPromptLeft : kPromptRight;
+            Plan& pl = plans[i];
+            pl.exist = settings::kVrHudPrompts || test;
+            if (!pl.exist)
+                continue;
+            PromptRow rows[kMaxPromptsPerHand];
+            const int n = (test || gameOk) ? PromptRows(snap, side, test, rows) : 0;
+            pl.device = devices[side];
+            pl.visible = n > 0 && ValidDevice(pl.device);
+            pl.widthM = std::max(0.01f, settings::kVrHudPromptWidthCm * 0.01f);
+            pl.place = ValidDevice(pl.device);
+            pl.xf = ToHmd(PanelOffset(0.0f, settings::kVrHudPromptUpCm * 0.01f, settings::kVrHudPromptBackCm * 0.01f, 0.0f,
+                                      settings::kVrHudPromptTiltDeg, 0.0f, side == 0 && mirrorLeft));
+            if (pl.visible)
+            {
+                std::string key = test ? "T" : "P";
+                for (int r = 0; r < n; ++r)
+                {
+                    // (the hold progress in 5% steps: at most 20 redraws through a hold)
+                    char extra[24];
+                    snprintf(extra, sizeof(extra), "|%d%d%d", rows[r].hold ? 1 : 0, rows[r].dim ? 1 : 0,
+                             rows[r].progress < 0.0f ? -1 : static_cast<int>(rows[r].progress * 20.0f));
+                    key += std::string("|") + rows[r].label + ":" + rows[r].verb + extra;
+                }
+                redraw(i, key, [&](Canvas& c) { DrawPrompt(c, rows, n, test); });
+            }
+        }
+
+        // THE WATCH: the off hand's wrist; the arrow from where the face is now.
+        float watchLookDeg = -1.0f;
+        {
+            const int i = kWatch;
+            Plan& pl = plans[i];
+            PanelState& p = panels[i];
+            pl.exist = settings::kVrHudCompass || test;
+            if (pl.exist)
+            {
+                const Xf offset = PanelOffset(settings::kVrHudWatchCm[0] * 0.01f, settings::kVrHudWatchCm[1] * 0.01f, settings::kVrHudWatchCm[2] * 0.01f,
+                                              settings::kVrHudWatchYawDeg, settings::kVrHudWatchTiltDeg, settings::kVrHudWatchRollDeg,
+                                              offSide == 0 && mirrorLeft);
+                pl.device = devices[offSide];
+                pl.place = ValidDevice(pl.device);
+                pl.xf = ToHmd(offset);
+                pl.widthM = std::max(0.01f, settings::kVrHudWatchWidthCm * 0.01f);
+                WatchView v;
+                v.test = test;
+                bool haveFace = hands[offSide].valid;
+                float faceX[3] = {}, faceY[3] = {}, faceN[3] = {}, faceP[3] = {};
+                if (haveFace)
+                {
+                    const Xf face = Compose(FromHmd(hands[offSide].m), offset);
+                    Column(face, 0, faceX);
+                    Column(face, 1, faceY);
+                    Column(face, 2, faceN);
+                    for (int k = 0; k < 3; ++k)
+                        faceP[k] = face.t[k];
+                    v.dim = std::fabs(faceN[1]) < 0.35f;
+                    if (haveHead)
+                    {
+                        float toEye[3] = {head.m[0][3] - faceP[0], head.m[1][3] - faceP[1], head.m[2][3] - faceP[2]};
+                        const float len = std::sqrt(Dot3(toEye, toEye));
+                        if (len > 1e-4f)
+                        {
+                            const float c = std::clamp(Dot3(toEye, faceN) / len, -1.0f, 1.0f);
+                            watchLookDeg = std::acos(c) / kDeg;
+                        }
+                    }
+                }
+                // LOOK TO SHOW: shown within 40 deg of facing the eyes, hidden past 55 (no pose: hidden).
+                if (watchLookDeg < 0.0f)
+                    p.looked = false;
+                else if (watchLookDeg <= kLookShowDeg)
+                    p.looked = true;
+                else if (watchLookDeg > kLookHideDeg)
+                    p.looked = false;
+                v.looked = p.looked;
+                v.lookDeg = std::max(0.0f, watchLookDeg);
+                // The target and north: the game's (tracking space), or for test content a point 10 m ahead of the tracking
+                // origin, north along tracking -Z. (Review M1, 2026-12-16: north alone -- compass.northValid, no target -- still
+                // shows the watch, the rose and N with "no target" in the middle, so north can be checked; the arrow, the
+                // distance and its line only with a target.)
+                bool haveTarget = false, haveNorth = false;
+                float target[3] = {}, north[3] = {};
+                float distM = 0.0f;
+                if (test)
+                {
+                    target[2] = -10.0f;
+                    north[2] = -1.0f;
+                    distM = haveFace ? std::sqrt(faceP[0] * faceP[0] + (faceP[2] + 10.0f) * (faceP[2] + 10.0f)) : 10.0f;
+                    snprintf(v.label, sizeof(v.label), "TEST: 10 m ahead of origin");
+                    haveTarget = haveNorth = true;
+                }
+                else if (gameOk)
+                {
+                    if (snap.compass.valid)
+                    {
+                        memcpy(target, snap.compass.target, sizeof(target));
+                        distM = snap.compass.distM;
+                        memcpy(v.label, snap.compass.label, sizeof(snap.compass.label));
+                        v.label[sizeof(v.label) - 1] = 0;
+                        haveTarget = true;
+                    }
+                    if (snap.compass.northValid || snap.compass.valid)
+                    {
+                        memcpy(north, snap.compass.north, sizeof(north));
+                        haveNorth = true;
+                    }
+                }
+                if (haveFace)
+                {
+                    // Horizontal directions (tracking +Y up) projected on the face: angle clockwise from the face's up.
+                    float d[3] = {target[0] - faceP[0], 0.0f, target[2] - faceP[2]};
+                    if (haveTarget && Dot3(d, d) > 1e-4f)
+                    {
+                        v.hasArrow = true;
+                        v.arrowDeg = std::atan2(Dot3(d, faceX), Dot3(d, faceY)) / kDeg;
+                    }
+                    float n[3] = {north[0], 0.0f, north[2]};
+                    if (haveNorth && Dot3(n, n) > 1e-6f)
+                    {
+                        v.hasNorth = true;
+                        v.northDeg = std::atan2(Dot3(n, faceX), Dot3(n, faceY)) / kDeg;
+                    }
+                }
+                v.hasTarget = haveTarget;
+                if (!haveTarget)
+                    v.dist[0] = 0; // (DrawWatch writes "no target"; the label stays empty)
+                else if (distM >= 1000.0f)
+                    snprintf(v.dist, sizeof(v.dist), "%.1f km", distM / 1000.0f);
+                else
+                    snprintf(v.dist, sizeof(v.dist), "%.0f m", distM);
+                pl.visible = ValidDevice(pl.device) && haveFace && (haveTarget || v.hasNorth) && (test || !settings::kVrHudWatchLook || p.looked);
+                if (pl.visible)
+                {
+                    // Redrawn when the arrow or N turns 2 deg or more, the target comes or goes, the distance's text changes
+                    // (1 m), the dim / look state or the label changes -- at most once a loop (~30 Hz).
+                    // (Review L8: test content redraws this up to ~30 Hz in menus too, against the worker's OverlayMutex: diagnostics only.)
+                    char keyBuf[160];
+                    snprintf(keyBuf, sizeof(keyBuf), "W|%d%d%d%d%d%d|%s|%s|%d", v.test ? 1 : 0, v.dim ? 1 : 0, v.hasTarget ? 1 : 0, v.hasArrow ? 1 : 0,
+                             v.hasNorth ? 1 : 0, v.looked ? 1 : 0, v.dist, v.label, test ? static_cast<int>(v.lookDeg / 5.0f) : 0);
+                    const bool turned = (v.hasArrow && AngleDiffDeg(v.arrowDeg, p.drawnArrow) >= 2.0f) || (v.hasNorth && AngleDiffDeg(v.northDeg, p.drawnNorth) >= 2.0f);
+                    if (turned)
+                        p.key.clear(); // (forces the redraw)
+                    if (p.key != keyBuf || !(p.hasContent || p.pending))
+                    {
+                        redraw(i, keyBuf, [&](Canvas& c) { DrawWatch(c, v); });
+                        // (what was drawn is the reference for the next 2 deg)
+                        p.drawnArrow = v.hasArrow ? v.arrowDeg : 1e9f;
+                        p.drawnNorth = v.hasNorth ? v.northDeg : 1e9f;
+                    }
+                }
+            }
+        }
+
+        // AMMO: on the magazine pulled out (or a new one) in the off hand.
+        bool fastLoop = false;
+        {
+            const int i = kAmmo;
+            Plan& pl = plans[i];
+            pl.exist = (settings::kVrHudAmmo == 1 && settings::kManualReload) || test;
+            if (pl.exist)
+            {
+                pl.widthM = std::max(0.01f, settings::kVrHudAmmoWidthCm * 0.01f);
+                const Xf quad = MagazineQuad(settings::kVrHudAmmoUpCm * 0.01f);
+                int count = 0, reserve = 0;
+                bool predicted = false, plusOne = false, have = false;
+                if (test)
+                {
+                    // A stand-in magazine 5 cm ahead of and 3 cm above the off-hand controller, its top up, the muzzle ahead.
+                    const float p[3] = {0.0f, 0.03f, -0.05f}, q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    pl.device = devices[offSide];
+                    pl.place = ValidDevice(pl.device);
+                    pl.xf = ToHmd(Compose(FromPose(p, q), quad));
+                    count = 30;
+                    reserve = 120;
+                    have = pl.place;
+                }
+                else if (gameOk && settings::kVrHudAmmo == 1 && settings::kManualReload && snap.ammo.valid && snap.mag.valid && snap.mag.mode != 0)
+                {
+                    count = snap.ammo.count;
+                    reserve = snap.ammo.reserve;
+                    predicted = snap.ammo.predicted;
+                    plusOne = snap.ammo.plusOne;
+                    if (settings::kVrHudAmmoAttach == 1)
+                    {
+                        // WORLD: the magazine's own frame this game frame, absolute (re-sent once per new snapshot).
+                        if (snap.mag.worldValid)
+                        {
+                            pl.absolute = true;
+                            pl.place = true;
+                            pl.tick = snap.tick;
+                            pl.xf = ToHmd(Compose(FromPose(snap.mag.trk, snap.mag.trkRot), quad));
+                            have = true;
+                            fastLoop = true;
+                        }
+                    }
+                    else
+                    {
+                        // CONTROLLER: relative to the off-hand controller (rigid while held: re-sent past 2 mm / 1 deg).
+                        pl.device = devices[offSide];
+                        pl.place = ValidDevice(pl.device);
+                        pl.coarse = true;
+                        pl.xf = ToHmd(Compose(FromPose(snap.mag.rel, snap.mag.relRot), quad));
+                        have = pl.place;
+                    }
+                }
+                pl.visible = have;
+                if (pl.visible)
+                {
+                    const bool showReserve = settings::kVrHudAmmoReserve || test;
+                    char keyBuf[64];
+                    snprintf(keyBuf, sizeof(keyBuf), "A|%d|%d|%d%d%d%d", count, showReserve ? reserve : 0, predicted ? 1 : 0, plusOne ? 1 : 0,
+                             showReserve ? 1 : 0, test ? 1 : 0);
+                    redraw(i, keyBuf, [&](Canvas& c) { DrawAmmo(c, count, reserve, predicted, plusOne, showReserve, test); });
+                }
+            }
+        }
+
+        // TEST: above the gun hand -- the axis cross and live numbers.
+        {
+            const int i = kTest;
+            Plan& pl = plans[i];
+            pl.exist = test;
+            if (pl.exist)
+            {
+                pl.device = devices[gunSide];
+                pl.place = ValidDevice(pl.device);
+                pl.visible = pl.place;
+                pl.widthM = 0.10f;
+                pl.xf = ToHmd(PanelOffset(0.0f, 0.15f, 0.02f, 0.0f, 35.0f, 0.0f, gunSide == 0 && mirrorLeft));
+                if (pl.visible)
+                {
+                    std::vector<std::string> lines;
+                    char line[128];
+                    lines.emplace_back("VR HUD test content");
+                    snprintf(line, sizeof(line), "roles: left %d, right %d; gun %s", ValidDevice(devices[0]) ? static_cast<int>(devices[0]) : -1,
+                             ValidDevice(devices[1]) ? static_cast<int>(devices[1]) : -1, HandName(gunSide));
+                    lines.emplace_back(line);
+                    if (snapAt)
+                        snprintf(line, sizeof(line), "game: %s, stereo %d, in game %d, 1st person %d", fresh ? "fresh" : "stale", snap.stereo ? 1 : 0,
+                                 snap.inGame ? 1 : 0, settings::FirstPersonFeatures() ? 1 : 0);
+                    else
+                        snprintf(line, sizeof(line), "game: no snapshot yet");
+                    lines.emplace_back(line);
+                    snprintf(line, sizeof(line), "watch: look %d deg (%s)", watchLookDeg < 0.0f ? -1 : static_cast<int>(watchLookDeg / 5.0f) * 5,
+                             panels[kWatch].looked ? "shown" : "hidden");
+                    lines.emplace_back(line);
+                    snprintf(line, sizeof(line), "loop %.0f us avg, %.0f max; %d redraws / 5 s", timing.lastAvgUs, timing.lastMaxUs, timing.lastRedraws);
+                    lines.emplace_back(line);
+                    snprintf(line, sizeof(line), "panels %d made, %d failed%s", made, failedCount, createBlocked ? " (blocked)" : "");
+                    lines.emplace_back(line);
+                    std::string key = "T";
+                    for (const std::string& l : lines)
+                        key += "|" + l;
+                    redraw(i, key, [&](Canvas& c) { DrawTest(c, lines); });
+                }
+            }
+        }
+
+        if (wantReport)
+            Report(panels, plans, made, failedCount, createBlocked, devices, snap, snapAge, snapAt != 0);
+
+        // ---- Fades (SetOverlayAlpha; no redraw) and what the IPC phase has to send ----
+        bool ipc = false;
+        for (int i = 0; i < kPanels; ++i)
+        {
+            PanelState& p = panels[i];
+            Plan& pl = plans[i];
+            const bool exists = p.handle != ::vr::k_ulOverlayHandleInvalid;
+            if (pl.exist != exists && !(pl.exist && (p.failed || createBlocked)))
+                ipc = true;
+            if (!pl.exist)
+                continue;
+            // (a texture whose hand-over failed doesn't count: no fade-in to an overlay SteamVR has no picture for)
+            const bool canShow = pl.visible && (p.hasContent || (p.pending && p.texFails == 0)) && (p.placed || pl.place);
+            const float target = canShow ? 1.0f : 0.0f;
+            if (p.alpha < target)
+                p.alpha = std::min(target, p.alpha + dtMs / kFadeInMs);
+            else if (p.alpha > target)
+                p.alpha = std::max(target, p.alpha - dtMs / (i == kAmmo ? kAmmoFadeOutMs : kFadeOutMs));
+            if (!exists)
+                continue;
+            timing.anyShown = timing.anyShown || p.shown || p.alpha > 0.0f;
+            if ((p.pending && now >= p.texRetryAt) || std::fabs(pl.widthM - p.widthSent) > 1e-4f)
+                ipc = true;
+            // (review nit: the final 1.0 of a fade-in is sent too, as the IPC phase's own test)
+            if ((p.alpha > 0.0f) != p.shown ||
+                (p.alpha > 0.0f && (std::fabs(p.alpha - p.alphaSent) > 0.01f || (p.alpha >= 1.0f && p.alphaSent < 1.0f))))
+                ipc = true;
+            if (pl.place)
+            {
+                bool changed = !p.placed || p.absolute != pl.absolute || (!pl.absolute && p.device != pl.device) ||
+                               (p.placeFailedAt && now - p.placeFailedAt >= 1000); // (a failed transform: re-sent once a second)
+                if (!changed && pl.absolute)
+                    // (integration 2026-12-16: the transform too -- GetTickCount64 steps ~16 ms, so two game frames can share a tick)
+                    changed = pl.tick != p.placedTick || memcmp(&p.xf, &pl.xf, sizeof(p.xf)) != 0;
+                else if (!changed && pl.coarse)
+                    changed = OriginDistance(p.xf, pl.xf) > 0.002f || AngleBetween(p.xf, pl.xf) > 1.0f * kDeg;
+                else if (!changed)
+                    changed = memcmp(&p.xf, &pl.xf, sizeof(p.xf)) != 0;
+                // (a hidden panel's placement waits until it shows; the first one is sent at once)
+                if (changed && (canShow || p.alpha > 0.0f || !p.placed))
+                    ipc = true;
+                else
+                    pl.place = false; // (nothing to send)
+            }
+        }
+
+        // ---- The IPC phase: one OverlayMutex hold for every call of this loop ----
+        if (ipc)
+        {
+            int toRelease[kPanels];
+            int releaseCount = 0;
+            const long long t0 = perf::Now();
+            {
+                std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
+                for (int i = 0; i < kPanels; ++i)
+                {
+                    PanelState& p = panels[i];
+                    const Plan& pl = plans[i];
+                    if (!pl.exist)
+                    {
+                        if (p.handle != ::vr::k_ulOverlayHandleInvalid)
+                        {
+                            g_overlay->DestroyOverlay(p.handle);
+                            p.handle = ::vr::k_ulOverlayHandleInvalid;
+                            toRelease[releaseCount++] = i;
+                        }
+                        continue;
+                    }
+                    if (p.handle == ::vr::k_ulOverlayHandleInvalid)
+                    {
+                        if (p.failed || createBlocked)
+                            continue;
+                        char key[32], name[64];
+                        snprintf(key, sizeof(key), "bpvr.hud.%d", i);
+                        snprintf(name, sizeof(name), "Breakpoint HUD %s", kSpecs[i].name);
+                        const ::vr::EVROverlayError e = g_overlay->CreateOverlay(key, name, &p.handle);
+                        if (e != ::vr::VROverlayError_None)
+                        {
+                            // THE OVERLAY BUDGET: SteamVR's 128 are for the whole system (the grip-slot view alone up to 114).
+                            p.handle = ::vr::k_ulOverlayHandleInvalid;
+                            p.failed = true;
+                            createBlocked = true;
+                            ++failedCount;
+                            lastError = static_cast<int>(e);
+                            failedPanel = i;
+                            if (failLogs++ < 20)
+                                BPVR_LOG("vrhud: panel %d (%s) NOT made: overlay error %d -- no more made until VR HUD is turned off and on", i,
+                                         kSpecs[i].name, static_cast<int>(e));
+                            continue;
+                        }
+                        g_overlay->SetOverlayFlag(p.handle, ::vr::VROverlayFlags_IsPremultiplied, true);
+                        g_overlay->SetOverlaySortOrder(p.handle, 3);
+                        g_overlay->SetOverlayAlpha(p.handle, 0.0f);
+                        p.alphaSent = 0.0f;
+                        p.shown = false;
+                        p.placed = false;
+                        p.widthSent = -1.0f;
+                        p.placeFailedAt = 0;
+                        if (madeLogs++ < 64)
+                            BPVR_LOG("vrhud: panel %d (%s) made", i, kSpecs[i].name);
+                    }
+                    if (std::fabs(pl.widthM - p.widthSent) > 1e-4f)
+                    {
+                        g_overlay->SetOverlayWidthInMeters(p.handle, pl.widthM);
+                        p.widthSent = pl.widthM;
+                    }
+                    static int texSetLogs = 0;
+                    if (p.pending && now >= p.texRetryAt)
+                    {
+                        ::vr::Texture_t vt{p.pending, ::vr::TextureType_DirectX, ::vr::ColorSpace_Auto};
+                        const ::vr::EVROverlayError te = g_overlay->SetOverlayTexture(p.handle, &vt);
+                        if (te == ::vr::VROverlayError_None)
+                        {
+                            if (p.texFails > 0 && texSetLogs++ < 40)
+                                BPVR_LOG("vrhud: panel %d (%s): SetOverlayTexture took after %d failure(s)", i, kSpecs[i].name, p.texFails);
+                            p.hasContent = true;
+                            p.texFails = 0;
+                            p.texRetryAt = 0;
+                            p.pending = nullptr;
+                        }
+                        else
+                        {
+                            // (review L2 + fix review: not handed over -- hasContent is left as it was (false unless an earlier
+                            // texture took). The uploaded texture stays `pending` with its key, so only the hand-over is retried
+                            // (no redraw, no upload): 3 quick tries, then once a second. A redraw for a new key in the meantime
+                            // goes into this same texture, never the one SteamVR may still show.)
+                            p.next = p.pending == p.tex[0] ? 0 : 1;
+                            ++p.texFails;
+                            p.texRetryAt = now + (p.texFails <= 3 ? 0ull : 1000ull);
+                            if (texSetLogs++ < 40)
+                                BPVR_LOG("vrhud: panel %d (%s): SetOverlayTexture error %d (failure %d) -- the hand-over is retried %s", i,
+                                         kSpecs[i].name, static_cast<int>(te), p.texFails, p.texFails <= 3 ? "next loop" : "in 1 s");
+                        }
+                    }
+                    if (pl.place)
+                    {
+                        const ::vr::EVROverlayError pe = pl.absolute ? g_overlay->SetOverlayTransformAbsolute(p.handle, origin, &pl.xf)
+                                                                     : g_overlay->SetOverlayTransformTrackedDeviceRelative(p.handle, pl.device, &pl.xf);
+                        if (pe != ::vr::VROverlayError_None && !p.placeErrorLogged)
+                        {
+                            p.placeErrorLogged = true; // (review L2: the first one per panel)
+                            static int placeErrLogs = 0;
+                            if (placeErrLogs++ < kPanels)
+                                BPVR_LOG("vrhud: panel %d (%s): SetOverlayTransform%s error %d (device %d) -- first one, not logged again",
+                                         i, kSpecs[i].name, pl.absolute ? "Absolute" : "TrackedDeviceRelative", static_cast<int>(pe),
+                                         ValidDevice(pl.device) ? static_cast<int>(pl.device) : -1);
+                        }
+                        // (fix review: a failed transform is re-sent once a second by the planning step; nothing is spun meanwhile)
+                        p.placeFailedAt = pe != ::vr::VROverlayError_None ? std::max(1ull, now) : 0ull;
+                        p.placed = true;
+                        p.absolute = pl.absolute;
+                        p.device = pl.device;
+                        p.xf = pl.xf;
+                        p.placedTick = pl.tick;
+                    }
+                    if (p.alpha > 0.0f && p.hasContent && p.placed)
+                    {
+                        if (std::fabs(p.alpha - p.alphaSent) > 0.01f || (p.alpha >= 1.0f && p.alphaSent < 1.0f))
+                        {
+                            g_overlay->SetOverlayAlpha(p.handle, p.alpha);
+                            p.alphaSent = p.alpha;
+                        }
+                        if (!p.shown)
+                        {
+                            const ::vr::EVROverlayError se = g_overlay->ShowOverlay(p.handle);
+                            if (se != ::vr::VROverlayError_None && !p.showErrorLogged)
+                            {
+                                p.showErrorLogged = true; // (review L2: the first one per panel)
+                                static int showErrLogs = 0;
+                                if (showErrLogs++ < kPanels)
+                                    BPVR_LOG("vrhud: panel %d (%s): ShowOverlay error %d -- first one, not logged again", i, kSpecs[i].name,
+                                             static_cast<int>(se));
+                            }
+                            p.shown = true;
+                        }
+                    }
+                    else if (p.shown)
+                    {
+                        g_overlay->HideOverlay(p.handle);
+                        p.shown = false;
+                        g_overlay->SetOverlayAlpha(p.handle, 0.0f);
+                        p.alphaSent = 0.0f;
+                        p.alpha = 0.0f;
+                    }
+                }
+            }
+            timing.lockMaxMs = std::max(timing.lockMaxMs, perf::ToMs(perf::Now() - t0));
+            for (int k = 0; k < releaseCount; ++k)
+            {
+                PanelState& p = panels[toRelease[k]];
+                p.ReleaseTextures();
+                p.canvas.reset();
+                p.alpha = 0.0f;
+                p.alphaSent = -1.0f;
+                p.shown = p.placed = p.looked = false;
+                p.widthSent = -1.0f;
+                p.placeFailedAt = 0;
+            }
+        }
+
+        // ---- The note ----
+        {
+            made = 0;
+            for (const PanelState& p : panels)
+                made += p.handle != ::vr::k_ulOverlayHandleInvalid ? 1 : 0;
+            char note[128];
+            if (createBlocked)
+                snprintf(note, sizeof(note), "%s: overlay %s %d -- turn off Show grip slots (its overlays), then VR HUD off / on",
+                         failedPanel >= 0 ? kSpecs[failedPanel].name : "panel", lastError == ::vr::VROverlayError_OverlayLimitExceeded ? "limit, error" : "error",
+                         lastError);
+            else
+            {
+                const char* state = !fresh                               ? "no game data"
+                                    : !settings::FirstPersonFeatures()   ? "hidden in Third Person"
+                                    : !snap.stereo                       ? "hidden: not in stereo"
+                                    : !snap.inGame                       ? "hidden: menu / HUD off"
+                                                                         : "live";
+                snprintf(note, sizeof(note), "%d panels; %s%s", made, state, test ? " (test content)" : "");
+            }
+            SetNote(note);
+        }
+
+        // ---- Timing: every 5 s (with "Log frame timing", while panels exist) ----
+        const double loopUs = perf::ToMs(perf::Now() - loopStart) * 1000.0;
+        ++timing.loops;
+        timing.loopSumUs += loopUs;
+        timing.loopMaxUs = std::max(timing.loopMaxUs, loopUs);
+        if (now - timing.since >= 5000)
+        {
+            timing.lastAvgUs = timing.loops ? timing.loopSumUs / timing.loops : 0.0;
+            timing.lastMaxUs = timing.loopMaxUs;
+            timing.lastRedraws = timing.redraws;
+            if (settings::kLogFrameTiming && made && (timing.anyShown || timing.redraws) && timingLogs < 1000)
+            {
+                ++timingLogs;
+                BPVR_LOG("vrhud: 5 s: loop avg %.0f us max %.0f us, redraws %d (max %.2f ms), upload max %.2f ms, overlay lock max %.2f ms",
+                         timing.lastAvgUs, timing.lastMaxUs, timing.redraws, timing.redrawMaxMs, timing.uploadMaxMs, timing.lockMaxMs);
+            }
+            timing.since = now;
+            timing.loops = timing.redraws = 0;
+            timing.loopSumUs = timing.loopMaxUs = timing.redrawMaxMs = timing.uploadMaxMs = timing.lockMaxMs = 0.0;
+            timing.anyShown = false;
+        }
+        // ~30 loops a second; faster while the count rides the magazine in world space (an absolute transform per game frame).
+        Sleep(fastLoop ? 8 : 33);
+    }
+
+    destroyAll();
+    ReleaseFonts();
+    gpu.Release();
+}
+
+} // namespace
+
+void Publish(const Snapshot& snapshot)
+{
+    std::lock_guard<std::mutex> lock(g_snapMutex);
+    g_snap = snapshot;
+    g_snapAt = GetTickCount64();
+}
+
+void Start(::vr::IVROverlay* overlay, ::vr::IVRSystem* system, ::vr::IVRCompositor* compositor)
+{
+    if (!overlay || g_thread.joinable())
+        return;
+    g_overlay = overlay;
+    g_system = system;
+    g_compositor = compositor;
+    g_stop.store(false);
+    g_thread = std::thread(ThreadProc);
+}
+
+void Stop()
+{
+    if (!g_thread.joinable())
+        return;
+    g_stop.store(true);
+    g_thread.join();
+    g_overlay = nullptr;
+    g_system = nullptr;
+    g_compositor = nullptr;
+    SetNote("-");
+}
+
+} // namespace bpvr::vrhud

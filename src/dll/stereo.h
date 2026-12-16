@@ -19,6 +19,8 @@ bool InstallFrameCallback(); // once, after the build check
 void OnPresent();
 // Present thread: the stamp for the frame being presented now. False while stereo isn't running (or loading).
 bool StampForPresent(vr::FrameStamp* out);
+// RENDER-TIME POSITION PROBE (stereo.cpp): a render thread, at a G-buffer pass.
+void OnGBufferPass();
 // CAMERA STEER (settings::kCameraFollowsHead): the virtual right stick that turns the game camera to the head; false =
 // the player's turn stick as before.
 bool CameraSteer(float* x, float* y);
@@ -33,6 +35,9 @@ bool ViewFrustum(int view, float out[4], bool* alternating);
 bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3], float rot[4]);
 // The same for a point relative to the player (world axes), against the player read with this frame's head point.
 bool WorldToTrackingRel(const double rel[3], const float worldRot[4], float pos[3], float rot[4]);
+// HANDS AT THE SOLVE (2026-12-16): each controller's wrist target as an offset from the Head bone (world) and its world
+// rotation, from the NEWEST tracking sample, placed the way the last frame callback placed them (head bone mode). Any thread.
+bool NewestHandRel(bool valid[2], double rel[2][3], float rot[2][4]);
 // The two eye views while stereo is set up (main = the game's own, second = ours); false when it isn't.
 bool Views(uintptr_t* main, uintptr_t* second);
 } // namespace bpvr::stereo

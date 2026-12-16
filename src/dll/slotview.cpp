@@ -89,6 +89,24 @@ void HideAll()
             }
 }
 
+// THE OVERLAY BUDGET (2026-12-15 batch 2, review slots-1: SteamVR's 128 overlays are for the whole system, and 18 boxes x 6
+// faces would be 108 of them): with "Show grip slots" off every face overlay made so far is destroyed (made again, lazily,
+// the next time it is on). Returns how many went.
+int DestroyAll()
+{
+    int destroyed = 0;
+    for (auto& box : g_faces)
+        for (FaceOverlay& o : box)
+            if (o.handle != ::vr::k_ulOverlayHandleInvalid)
+            {
+                std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
+                g_overlay->DestroyOverlay(o.handle);
+                o = FaceOverlay{};
+                ++destroyed;
+            }
+    return destroyed;
+}
+
 void ThreadProc()
 {
     std::vector<uint8_t> tex(static_cast<size_t>(kTex) * kTex * 4);
@@ -103,6 +121,7 @@ void ThreadProc()
     ::vr::ETrackingUniverseOrigin origin = ::vr::TrackingUniverseStanding;
     unsigned long long originAt = 0;
     int created = 0;
+    bool createBlocked = false; // (batch 2 review L8: after a failed CreateOverlay -- SteamVR's overlay limit -- no more tries)
     while (!g_stop.load())
     {
         Sleep(33);
@@ -114,7 +133,18 @@ void ThreadProc()
             at = g_published;
         }
         const unsigned long long now = GetTickCount64();
-        if (!settings::kShowBodySlots || !at || now - at > 500)
+        if (!settings::kShowBodySlots)
+        {
+            // (THE OVERLAY BUDGET: the view off = none of its overlays left in SteamVR)
+            const int destroyed = DestroyAll();
+            static int destroyLogs = 0;
+            if (destroyed && destroyLogs++ < 40)
+                BPVR_LOG("body slots view: off -- %d face overlays destroyed (%d were made)", destroyed, created);
+            created = 0;
+            createBlocked = false; // (batch 2 review L8: toggling the view off and on tries again)
+            continue;
+        }
+        if (!at || now - at > 500)
         {
             HideAll();
             continue;
@@ -142,16 +172,23 @@ void ThreadProc()
                 std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
                 if (o.handle == ::vr::k_ulOverlayHandleInvalid)
                 {
+                    if (createBlocked)
+                        continue;
                     char key[48], name[48];
                     snprintf(key, sizeof(key), "bpvr.slot.%d.%d", b, f);
                     snprintf(name, sizeof(name), "Breakpoint slot %d face %d", b, f);
                     const ::vr::EVROverlayError e = g_overlay->CreateOverlay(key, name, &o.handle);
                     if (e != ::vr::VROverlayError_None)
                     {
+                        // (2026-12-16 review L5: with VR HUD on -- the default -- its panels are made first, so at SteamVR's
+                        // overlay limit it is this view that fails; the line points at them)
                         static int warned = 0;
                         if (warned++ < 3)
-                            BPVR_LOG("body slots view: overlay %s not made (%d)", key, e);
+                            BPVR_LOG("body slots view: overlay %s not made (%d) -- no more made until the view is turned off and on (%d made); "
+                                     "VR HUD panels also use overlays (up to 5): turning VR HUD off frees them",
+                                     key, e, created);
                         o.handle = ::vr::k_ulOverlayHandleInvalid;
+                        createBlocked = true;
                         continue;
                     }
                     g_overlay->SetOverlayRaw(o.handle, tex.data(), kTex, kTex, 4);
@@ -218,9 +255,14 @@ void ThreadProc()
                     o.shown = true;
                 }
             }
-        static int logged = 0;
-        if (created && !logged++)
-            BPVR_LOG("body slots view: %d face overlays made", created);
+        // (2026-12-15 batch 2: logged again each time the view is turned on and makes overlays -- they are destroyed when off)
+        static int loggedCount = 0, madeLogs = 0;
+        if (created != loggedCount && created && madeLogs < 40)
+        {
+            ++madeLogs;
+            BPVR_LOG("body slots view: %d face overlays made (only the boxes in use: a slot of priority 0 makes none)", created);
+        }
+        loggedCount = created;
     }
     std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
     for (auto& box : g_faces)

@@ -28,7 +28,11 @@ struct Box
     float rot[4] = {0, 0, 0, 1};  // x right, y forward, z up of the box, tracking space
     float size[3] = {};           // width (x), depth (y), height (z), m
 };
-constexpr int kBoxes = 16; // settings::kSlotCount, the weapon's magazine box and secondary grip box, then the 5 attachment sockets
+// (2026-12-15 batch 2: 11 slots with the rear hips -> 18 boxes; up to 6 overlays each, out of SteamVR's 128 for the whole
+// system: a box's overlays are made only while "Show grip slots" is on and the box is valid -- a slot of priority 0 never is --
+// and every one is destroyed when the view is turned off.)
+// (2026-12-15 batch 3: + the NVG grab's box on the goggles, last -> 19; game.cpp BodySlotsFrame's static_assert checks it.)
+constexpr int kBoxes = 19; // settings::kSlotCount, the weapon's magazine box and secondary grip box, the 5 attachment sockets, the NVG grab
 
 void Publish(const Box boxes[kBoxes]);                                  // game thread, every frame while the view is on
 void Start(::vr::IVROverlay* overlay, ::vr::IVRCompositor* compositor); // worker thread, after VR_Init

@@ -3,6 +3,8 @@
 #include "game.h"
 #include "hudeye.h"
 #include "nvgcut.h"
+#include "vrs.h"
+#include "stereo.h"
 #include "log.h"
 #include "settings.h"
 
@@ -65,6 +67,9 @@ void STDMETHODCALLTYPE ImmediateDetour(ID3D11DeviceContext* c, UINT count, ID3D1
     Note(count, views);
     hudeye::OnSetTargets(c, 0, count, views);
     nvgcut::OnSetTargets(c, depth); // (NVG LENS CUT: a new depth target ends the circle's scope)
+    vrs::OnSetTargets(c, count, views); // (VARIABLE-RATE SHADING: on for the G-buffer, off after it)
+    if (vrs::IsGBufferTargets(count, views))
+        stereo::OnGBufferPass(); // (RENDER-TIME POSITION PROBE)
     g_immediateOriginal(c, count, views, depth);
 }
 
@@ -74,6 +79,9 @@ void STDMETHODCALLTYPE DeferredDetour(ID3D11DeviceContext* c, UINT count, ID3D11
     Note(count, views);
     hudeye::OnSetTargets(c, 1, count, views);
     nvgcut::OnSetTargets(c, depth); // (NVG LENS CUT)
+    vrs::OnSetTargets(c, count, views); // (VARIABLE-RATE SHADING)
+    if (vrs::IsGBufferTargets(count, views))
+        stereo::OnGBufferPass(); // (RENDER-TIME POSITION PROBE)
     g_deferredOriginal(c, count, views, depth);
 }
 

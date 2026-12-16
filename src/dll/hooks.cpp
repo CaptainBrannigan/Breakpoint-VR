@@ -16,6 +16,7 @@
 #include "suntiles.h"
 #include "culltrace.h"
 #include "nvgcut.h"
+#include "vrs.h"
 #include "perf.h"
 
 #include "log.h"
@@ -28,6 +29,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dxgi1_2.h>
 #include <Xinput.h>
 #include <intrin.h>
@@ -90,10 +92,16 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     float moveX = vr.moveX, moveY = vr.moveY, leanX = 0.0f, leanY = 0.0f;
     // (VEHICLES, 2026-12-10: in a seat, or flying the drone, the left stick is the vehicle's -- not turned to the head,
     // and no lean / Body Follows walking added to it.)
-    const bool inVehicle = vehicle::Seated() || vehicle::CurrentType() == vehicle::Type::Drone;
+    // VEHICLE STATE AGE (2026-12-15, review SL-3; vehicle.cpp): the vehicle state is only updated inside a stereo frame with a
+    // head pose, while this poll runs flat too -- a state older than 0.5 s (stereo off, a flat cutscene, the head pose lost)
+    // is read as not in a vehicle here, gInVehicle (game.cpp's attachment check, the same frame code) included.
+    const bool vehicleCurrent = vehicle::StateCurrent();
+    const bool inVehicle = vehicleCurrent && (vehicle::Seated() || vehicle::CurrentType() == vehicle::Type::Drone);
     if (!inVehicle)
         game::MoveStick(&moveX, &moveY); // MOVEMENT FOLLOWS THE HEAD: forward = where the head looks (the lean is already)
-    if (!inVehicle && game::LeanStick(&leanX, &leanY))
+    const float ownX = moveX, ownY = moveY; // (your own stick, before the lean / Body Follows input: the skip below)
+    const bool haveLean = !inVehicle && game::LeanStick(&leanX, &leanY);
+    if (haveLean)
     {
         moveX += leanX;
         moveY += leanY;
@@ -104,8 +112,95 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
             moveY /= len;
         }
     }
-    apply(moveX, moveY, &pad.sThumbLX, &pad.sThumbLY);
-    game::NoteMoveInput(moveX, moveY); // BODY FACES MOVEMENT (Body faces 3): the way the player moves
+    // MOVE STICK DEAD ZONE SKIP (settings.h kMoveStickGameDeadzone, 2026-12-14 evening; user: small movements and backing
+    // up feel heavy; the inertia review: a sustained 0.12-0.16 move stick was ignored by the game, and Body Follows' 0.17
+    // stuck under it). On foot, the summed move vector (your stick + the lean / Body Follows input above) past our own dead
+    // zone starts at the game's dead zone G and is full at the full deflection, the direction kept -- so every push past
+    // our dead zone reaches the game. Not the turn stick (apply, below); not in a vehicle (inVehicle, or the game thread's
+    // attachment check gInVehicle: the vehicle's sticks have their own dead zone in vehicle.cpp). 0 = off: the old linear
+    // stick (apply).
+    // (2026-12-14 late, the review of it:
+    //  - MOVE STICK DEAD ZONE (settings.h kMoveStickDeadzone): our dead zone is a setting, radial, and the same one Body
+    //    Follows' "your stick" test uses (stereo.cpp) -- it was a fixed 0.08 here against |x| or |y| > 0.1 there, so a small
+    //    push walked the body while Body Follows still added its input to it;
+    //  - LEAN TO MOVE (Positional movement 1) unchanged: the lean's input is not remapped -- only your stick is, the lean's
+    //    input added to it as before (linear, full at the full deflection); the lean alone, your stick inside the dead
+    //    zone, is the old path exactly. Body Follows' input (Positional movement 2) is still summed with your stick and
+    //    remapped: its input past the dead zone has to clear the game's. Which one LeanStick carries is Positional movement's
+    //    (stereo.cpp publishes the lean-to-move input only in 1, the follow's only in 2);
+    //  - not while a menu page is open (game::MenuPageId() != 0, the map too; -1, the page manager not found yet, counts
+    //    as one): there small pushes and drift would arrive as G -- the old linear stick instead;
+    //  - BODY FACES MOVEMENT (game::NoteMoveInput) gets the vector the game gets when the skip is on, so a small push the
+    //    remap carries past the game's dead zone turns the body too -- it was given the vector before the remap.)
+    const float skipG = std::fmin(std::fmax(settings::kMoveStickGameDeadzone, 0.0f), 0.5f);
+    const float ourDz = std::fmin(std::fmax(settings::kMoveStickDeadzone, 0.02f), 0.3f);
+    {
+        static float loggedG = -1.0f, loggedDz = -1.0f;
+        static int gLogs = 0;
+        if ((skipG != loggedG || (skipG > 0.0f && ourDz != loggedDz)) && gLogs < 50)
+        {
+            ++gLogs;
+            loggedG = skipG;
+            loggedDz = ourDz;
+            if (skipG > 0.0f)
+                BPVR_LOG("move stick: the game's dead zone skipped -- on foot, past %.2f (radial) the move stick starts at %.2f, full at %.2f (your "
+                         "stick and Body Follows' input; not Lean to move's lean input, not the turn stick, not in a vehicle or a menu)",
+                         ourDz, skipG, full);
+            else
+                BPVR_LOG("move stick: the game's dead zone skip off (the linear stick, 0.05 dead zone, full at %.2f)", full);
+        }
+    }
+    const bool skip = skipG > 0.0f && !inVehicle && !(settings::gInVehicle && vehicleCurrent) && game::MenuPageId() == 0;
+    if (skip)
+    {
+        // A vector past our dead zone, remapped: length G + (1 - G) x (len - dz) / (full - dz), the direction kept.
+        // dz: our dead zone (the user's stick), or 0 for Body Follows' own input alone (review 2026-12-14 night: it has no
+        // drift, and its least input -- FollowMinInput, 0.1 -- under a raised dead zone left every follow stuck).
+        auto remap = [skipG, full](float x, float y, float dz, float* ox, float* oy) {
+            const float len = std::sqrt(x * x + y * y);
+            if (len <= dz || len < 1e-4f)
+                return false;
+            const float t = std::fmin(1.0f, (len - dz) / std::fmax(0.01f, full - dz));
+            const float out = skipG + (1.0f - skipG) * t;
+            *ox = x / len * out;
+            *oy = y / len * out;
+            return true;
+        };
+        float gx = 0.0f, gy = 0.0f;
+        if (!(haveLean && settings::kPositionalMove == 1))
+        {
+            // (your stick + Body Follows' input, summed above; the follow's input alone -- your stick inside the dead zone --
+            // gets no dead zone of ours)
+            const bool ownIdle = std::sqrt(ownX * ownX + ownY * ownY) <= ourDz;
+            const bool followAlone = haveLean && ownIdle;
+            if (remap(followAlone ? leanX : moveX, followAlone ? leanY : moveY, followAlone ? 0.0f : ourDz, &gx, &gy))
+            {
+                pad.sThumbLX = ToThumb(gx);
+                pad.sThumbLY = ToThumb(gy);
+            }
+        }
+        else if (remap(ownX, ownY, ourDz, &gx, &gy)) // LEAN TO MOVE: your stick remapped, the lean's input added as before
+        {
+            gx += leanX / full;
+            gy += leanY / full;
+            const float len = std::sqrt(gx * gx + gy * gy);
+            if (len > 1.0f)
+            {
+                gx /= len;
+                gy /= len;
+            }
+            pad.sThumbLX = ToThumb(gx);
+            pad.sThumbLY = ToThumb(gy);
+        }
+        else
+            apply(moveX, moveY, &pad.sThumbLX, &pad.sThumbLY); // (the lean alone: as before)
+        game::NoteMoveInput(pad.sThumbLX / 32767.0f, pad.sThumbLY / 32767.0f); // BODY FACES MOVEMENT: what the game gets
+    }
+    else
+    {
+        apply(moveX, moveY, &pad.sThumbLX, &pad.sThumbLY);
+        game::NoteMoveInput(moveX, moveY); // BODY FACES MOVEMENT (Body faces 3): the way the player moves
+    }
     // CAMERA STEER (stereo.cpp): the game camera turned to the head by the right stick; else the player's turn stick.
     float steerX = 0.0f, steerY = 0.0f;
     if (stereo::CameraSteer(&steerX, &steerY))
@@ -117,6 +212,12 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
         apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
     pad.wButtons |= vr.buttons;
     pad.wButtons |= game::SlotPadButtons(); // BODY SLOTS: a held slot's action
+    // REAL CROUCH (game.cpp, First Person Head Bone): your own B noted first (a tap waits for it to be up 0.3 s, and a stance
+    // change right after it is yours: no taps against it), then the game's crouch tapped while a real crouch / stand asks for
+    // it. A bit ORed here is always the game's B (Mirrored controls swap B / Y inside vr_input, before this). Not in a vehicle.
+    game::NoteUserCrouchButton((pad.wButtons & XINPUT_GAMEPAD_B) != 0);
+    if (!inVehicle && game::RealCrouchPress())
+        pad.wButtons |= XINPUT_GAMEPAD_B;
     if (vr.leftTrigger > pad.bLeftTrigger)
         pad.bLeftTrigger = vr.leftTrigger;
     if (vr.rightTrigger > pad.bRightTrigger)
@@ -124,7 +225,9 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
     // (Not with the SHOOTER STANCE: the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
     // (Not in a vehicle: LT / RT are the brake / throttle there.)
-    if (!inVehicle && game::AdsWanted() && !settings::ShooterStanceOn())
+    // ATTACHMENT ACTIONS (game.cpp, 2026-12-15 batch 3, verify2 attachgrip 4): an attachment switch outside the game's ADS holds LT
+    // briefly ("Aim briefly to switch") -- its own OR: the Shooter Stance (on by default) must not mask it.
+    if (!inVehicle && ((game::AdsWanted() && !settings::ShooterStanceOn()) || game::AttachHoldsLt()))
         pad.bLeftTrigger = 0xFF;
     // MANUAL RELOAD (game.cpp): no firing with the magazine out; the game's reload tapped when it's pulled.
     if (!inVehicle)
@@ -266,16 +369,83 @@ template <int N> DWORD WINAPI HookedGetKeystroke(DWORD user, DWORD reserved, PXI
     return g_getKeystroke[N](user, reserved, keystroke);
 }
 
+// HOOK BATCHES (2026-12-15, review SL-10; log: InitThread 19:21:17.92 -> the CreateSwapChain hook 19:21:23.12, ~35 ms per
+// hook -- 11 XInput hooks took 18.000 -> 18.355). Each MH_EnableHook takes a snapshot of every thread on the system and
+// suspends the game's threads while it patches one target, so every hook here froze the game once during its boot. This
+// file's hooks are now created at once (MH_CreateHook: the original is set then) and queued, and each batch is enabled in
+// one pass (MH_QueueEnableHook + one MH_ApplyQueued: one freeze). MH_ApplyQueued only touches hooks whose queued state
+// differs from their enabled state, so the other files' installers (enabled one by one, as before) are never affected;
+// if the pass fails part way, the batch falls back to enabling each hook alone. The per-hook log lines are as before.
+struct HookBatch
+{
+    static constexpr int kMax = 32;
+    void* target[kMax] = {};
+    char label[kMax][112] = {};
+    bool ok[kMax] = {};
+    int count = 0;
+
+    // Created now, enabled at Apply. False if it couldn't be created (logged).
+    bool Add(void* t, void* detour, void** original, const char* name)
+    {
+        if (!t)
+            return false;
+        MH_STATUS s = MH_CreateHook(t, detour, original);
+        if (s == MH_OK && count >= kMax)
+            s = MH_EnableHook(t); // (more than a batch holds: on its own, as before)
+        else if (s == MH_OK)
+        {
+            s = MH_QueueEnableHook(t);
+            if (s == MH_OK)
+            {
+                target[count] = t;
+                strncpy_s(label[count], sizeof(label[count]), name, _TRUNCATE);
+                ok[count] = false;
+                ++count;
+                return true;
+            }
+        }
+        BPVR_LOG("%s hook @ %p: %s", name, t, MH_StatusToString(s));
+        return s == MH_OK;
+    }
+
+    // One pass for every queued hook. True if all of them are enabled.
+    bool Apply(const char* what)
+    {
+        if (!count)
+            return true;
+        LARGE_INTEGER f{}, a{}, b{};
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&a);
+        const MH_STATUS s = MH_ApplyQueued();
+        QueryPerformanceCounter(&b);
+        bool all = true;
+        for (int i = 0; i < count; ++i)
+        {
+            MH_STATUS one = s;
+            if (s != MH_OK)
+            {
+                one = MH_EnableHook(target[i]); // (the fallback: one by one)
+                if (one == MH_ERROR_ENABLED)
+                    one = MH_OK; // (the pass had got to it)
+            }
+            ok[i] = one == MH_OK;
+            all = all && ok[i];
+            BPVR_LOG("%s hook @ %p: %s", label[i], target[i], MH_StatusToString(one));
+        }
+        BPVR_LOG("hooks: %s -- %d enabled in one pass, %.1f ms (%s)", what, count, f.QuadPart ? (b.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart : 0.0,
+                 s == MH_OK ? "MH_OK" : "the pass failed: enabled one by one instead");
+        count = 0;
+        return all;
+    }
+};
+HookBatch g_batch; // (InitThread only)
+
 bool HookExport(HMODULE module, const char* label, const char* name, void* detour, void** original)
 {
     void* target = reinterpret_cast<void*>(GetProcAddress(module, name));
     if (!target)
         return false;
-    MH_STATUS s = MH_CreateHook(target, detour, original);
-    if (s == MH_OK)
-        s = MH_EnableHook(target);
-    BPVR_LOG("%s hook @ %p: %s", label, target, MH_StatusToString(s));
-    return s == MH_OK;
+    return g_batch.Add(target, detour, original, label); // (HOOK BATCHES: enabled by InstallXInput)
 }
 
 template <int N> bool HookXInputDll()
@@ -304,6 +474,8 @@ bool InstallXInput()
     bool any = HookXInputDll<0>();
     any = HookXInputDll<1>() || any;
     any = HookXInputDll<2>() || any;
+    if (!g_batch.Apply("XInput")) // (HOOK BATCHES: the three DLLs' hooks in one pass)
+        BPVR_ERROR("XInput: not every hook could be enabled (above)");
     if (!any)
         BPVR_ERROR("no XInput DLL could be hooked: no virtual pad");
     return any;
@@ -330,13 +502,58 @@ PresentFn g_present = nullptr;
 bool g_frameStereo = false; // (FRAME TIMING: stereo ran this frame)
 std::atomic<bool> g_swapChainWindowed{true}; // exclusive fullscreen keeps the real size (its buffer isn't enlarged)
 
+// TV CLEAR (2026-12-14, user: "on one death in the menu it had an old image of where I had just been looking on the tv
+// screen where the menu wasn't visible"). Flat at window size (stereo.cpp) draws only the top-left 1 / render scale of
+// the back buffer, and nothing ever redrew the rest, so the window -- it shows the whole buffer -- kept the last
+// full-size frame around the menu for as long as the menu was up (at a death: the view at that moment). After the
+// headset's copy of the frame, the rest of the buffer is cleared to black. Only for a flat frame laid out that way
+// (the frame's own layout: never a stereo frame, never a loading screen drawn across the window).
+void ClearOutsideScreen(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, float u, float v)
+{
+    static bool unavailable = false;
+    if (unavailable)
+        return;
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (FAILED(context->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))) || !c1)
+    {
+        unavailable = true;
+        BPVR_LOG("tv clear: no ID3D11DeviceContext1 -- the window keeps the old picture around the flat screen");
+        return;
+    }
+    ID3D11RenderTargetView* rtv = nullptr;
+    if (FAILED(device->CreateRenderTargetView(backBuffer, nullptr, &rtv)) || !rtv)
+    {
+        c1->Release();
+        unavailable = true;
+        BPVR_LOG("tv clear: no render target view on the back buffer -- the window keeps the old picture around the flat screen");
+        return;
+    }
+    D3D11_TEXTURE2D_DESC desc;
+    backBuffer->GetDesc(&desc);
+    const LONG w = std::lround(desc.Width * u), h = std::lround(desc.Height * v);
+    const D3D11_RECT rects[2] = {{w, 0, static_cast<LONG>(desc.Width), static_cast<LONG>(desc.Height)}, {0, h, w, static_cast<LONG>(desc.Height)}};
+    const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    c1->ClearView(rtv, black, rects, 2);
+    rtv->Release();
+    c1->Release();
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        BPVR_LOG("tv clear: the back buffer outside the flat screen's %ldx%ld is cleared while flat", w, h);
+    }
+}
+
 void OnPresent(IDXGISwapChain* swapChain)
 {
     readback::OnPresent();
     suntiles::OnPresent();
     culltrace::Frame(); // CULLING TRACE: the button and the frame steps
     nvgcut::Frame();    // NVG LENS CUT: the frame counter, the 5 s log
+    vrs::Frame();       // VARIABLE-RATE SHADING: the note and the 10 s log
+    game::SetInPresent(true); // (SLOT GAME ACTIONS, game.cpp: a FrameUpdate the fallback drives from here queues no game action)
     stereo::OnPresent();
+    game::SetInPresent(false);
     nvg::Frame(); // NIGHT VISION: the d-pad log
     LogXInputUse();
     vr::FrameStamp stamp; // flat unless stereo is running
@@ -345,6 +562,7 @@ void OnPresent(IDXGISwapChain* swapChain)
         return;
     stereo::StampForPresent(&stamp);
     g_frameStereo = stamp.stereo; // (FRAME TIMING: only while stereo runs)
+    readback::TerrainFrame(stamp.stereo); // TERRAIN TILE COUNTERS: sampled each frame, a line every 5 s while stereo runs
     ID3D11Device* device = nullptr;
     ID3D11Texture2D* backBuffer = nullptr;
     if (SUCCEEDED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))) &&
@@ -356,7 +574,10 @@ void OnPresent(IDXGISwapChain* swapChain)
         sharpen::Draw(device, context, backBuffer, stamp); // VR SHARPENING: before the optic's window
 
         scopeview::Draw(device, context, backBuffer, stamp); // SCOPE VIEW: the optic's window into the eye half / halves
-        vr::PublishEyes(device, context, backBuffer, stamp); // pairs alternating-eye frames, else as is
+        if (!stamp.skip) // (FRAME LAYOUT: a frame that isn't shown -- the headset keeps the last one)
+            vr::PublishEyes(device, context, backBuffer, stamp); // pairs alternating-eye frames, else as is
+        if (context && !stamp.stereo && !stamp.skip && (stamp.screenU < 0.999f || stamp.screenV < 0.999f))
+            ClearOutsideScreen(device, context, backBuffer, stamp.screenU, stamp.screenV); // (TV CLEAR, after the headset's copy)
         if (context)
             context->Release();
     }
@@ -431,6 +652,98 @@ void FrameTiming(long long tEnter)
     blockTicks = 0;
 }
 
+// MAX FRAMES QUEUED AHEAD (settings.h kMaxFrameLatency, 2026-12-14 evening; the terrain virtual texture analysis, its
+// verdict's option 3): IDXGIDevice1::SetMaximumFrameLatency on the game's device, at its Present (D3D / DXGI calls only).
+// The device's value before we first set one is the game's own (logged once per device; DXGI's default is 3); 0 puts it
+// back. Looked at again when the swap chain, its buffer size (a ResizeBuffers) or the setting changes, and every 5 s
+// otherwise: a value the game set over ours is taken as its new own value and ours set again. The game's swap chain is
+// the blt model (swap effect 0, log 19:22), where the device's value applies (a flip-model waitable swap chain would
+// ignore it). Logged at each change, 50 lines a session.
+void FrameLatency(IDXGISwapChain* swapChain, UINT width, UINT height)
+{
+    static const void* lastChain = nullptr;  // (identities only: no reference is kept)
+    static const void* lastDevice = nullptr;
+    static UINT lastW = 0, lastH = 0, gameValue = 0, ours = 0; // ours: the value we set on this device, 0 = none in force
+    static int lastWant = -1, lines = 0;
+    static unsigned long long nextCheck = 0;
+    // (review 2026-12-14 night: only while SteamVR is connected -- the flat game and a mod-off baseline keep the game's own
+    // queue; 0 restores it.)
+    const int want = !vr::IsConnected() ? 0 : settings::kMaxFrameLatency < 0 ? 0 : settings::kMaxFrameLatency > 3 ? 3 : settings::kMaxFrameLatency;
+    const unsigned long long now = GetTickCount64();
+    if (swapChain == lastChain && width == lastW && height == lastH && want == lastWant && now < nextCheck)
+        return;
+    nextCheck = now + 5000;
+    lastChain = swapChain;
+    lastW = width;
+    lastH = height;
+    const bool wantChanged = want != lastWant;
+    lastWant = want;
+    IDXGIDevice1* device = nullptr;
+    if (FAILED(swapChain->GetDevice(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&device))) || !device)
+    {
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            BPVR_LOG("frame latency: the swap chain's device has no IDXGIDevice1 -- the game's own frame queue stays");
+            snprintf(settings::gFrameLatencyNote, sizeof(settings::gFrameLatencyNote), "unavailable (no IDXGIDevice1)");
+        }
+        return;
+    }
+    UINT current = 0;
+    if (FAILED(device->GetMaximumFrameLatency(&current)))
+        current = 0;
+    if (device != lastDevice)
+    {
+        lastDevice = device;
+        gameValue = current;
+        ours = 0;
+        if (lines++ < 50)
+            BPVR_LOG("frame latency: the game's device %p queues up to %u frames ahead (its own maximum frame latency)",
+                     static_cast<void*>(device), current);
+    }
+    else if (ours && current != ours)
+    {
+        if (lines++ < 50)
+            BPVR_LOG("frame latency: the game set its maximum frame latency to %u over our %u -- taken as its own, ours set again",
+                     current, ours);
+        gameValue = current;
+        ours = 0;
+    }
+    else if (!ours && current != gameValue)
+    {
+        if (lines++ < 50)
+            BPVR_LOG("frame latency: the game changed its maximum frame latency %u -> %u", gameValue, current);
+        gameValue = current;
+    }
+    const UINT target = want > 0 ? static_cast<UINT>(want) : gameValue;
+    if (target && current != target)
+    {
+        const HRESULT hr = device->SetMaximumFrameLatency(target);
+        if (SUCCEEDED(hr))
+        {
+            if (lines++ < 50)
+                BPVR_LOG("frame latency: maximum frames queued ahead %u -> %u (%s)", current, target,
+                         want > 0 ? "the dashboard's" : "the game's own, restored");
+            current = target;
+            ours = want > 0 ? target : 0;
+        }
+        else if (lines++ < 50)
+            BPVR_LOG("frame latency: SetMaximumFrameLatency(%u) failed (0x%08lX) -- %u stays", target, static_cast<unsigned long>(hr), current);
+    }
+    else
+    {
+        ours = want > 0 ? target : 0; // (already the value wanted)
+        if (wantChanged && lines++ < 50)
+            BPVR_LOG("frame latency: maximum frames queued ahead %u (%s; already in force)", current,
+                     want > 0 ? "the dashboard's" : "the game's own");
+    }
+    device->Release();
+    settings::gFrameLatencyNow = static_cast<int>(current);
+    settings::gFrameLatencyGame = static_cast<int>(gameValue);
+    snprintf(settings::gFrameLatencyNote, sizeof(settings::gFrameLatencyNote), "now %u (the game's %u); 1 costs fps", current, gameValue);
+}
+
 HRESULT HookedPresentBody(IDXGISwapChain* swapChain, UINT sync, UINT flags)
 {
     DXGI_SWAP_CHAIN_DESC d{};
@@ -451,6 +764,7 @@ HRESULT HookedPresentBody(IDXGISwapChain* swapChain, UINT sync, UINT flags)
     if (!(flags & DXGI_PRESENT_TEST))
     {
         perf::Scope work(perf::kPresentWork); // (FRAME TIMING: the HUD per eye and everything in OnPresent)
+        FrameLatency(swapChain, d.BufferDesc.Width, d.BufferDesc.Height); // MAX FRAMES QUEUED AHEAD (VR or not)
         // HUD PER EYE: the back buffer (compared by pointer only; the reference is dropped at once) and this frame's shift.
         ID3D11Texture2D* back = nullptr;
         if (SUCCEEDED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back)
@@ -612,22 +926,18 @@ void InstallEngineWindowRectHook()
                  target);
         return;
     }
-    MH_STATUS s = MH_CreateHook(target, reinterpret_cast<void*>(&HookedEngineWindowRect), reinterpret_cast<void**>(&g_getWindowRectFn));
-    if (s == MH_OK)
-        s = MH_EnableHook(target);
-    BPVR_LOG("engine window size: %s hook @ %p: %s (scaled only for the call returning to GRB.exe+%IX)", name, target,
-             MH_StatusToString(s), kWindowRectReturn);
+    // (HOOK BATCHES: queued, enabled with the swap chain's hooks.)
+    char label[112];
+    snprintf(label, sizeof(label), "engine window size: %s (scaled only for the call returning to GRB.exe+%IX)", name, kWindowRectReturn);
+    g_batch.Add(target, reinterpret_cast<void*>(&HookedEngineWindowRect), reinterpret_cast<void**>(&g_getWindowRectFn), label);
 }
 
+// (HOOK BATCHES: queued; enabled by the caller's g_batch.Apply.)
 bool HookAt(void* target, void* detour, void** original, const char* name)
 {
     if (!target)
         return false;
-    MH_STATUS s = MH_CreateHook(target, detour, original);
-    if (s == MH_OK)
-        s = MH_EnableHook(target);
-    BPVR_LOG("%s hook @ %p: %s", name, target, MH_StatusToString(s));
-    return s == MH_OK;
+    return g_batch.Add(target, detour, original, name);
 }
 
 bool InstallPresent()
@@ -684,14 +994,33 @@ bool InstallPresent()
         if (dxgiDevice)
             dxgiDevice->Release();
     }
+    // HOOK BATCHES (above) -- the order (2026-12-15, review SL-10: the swap-chain hooks used to land last, ~5 s after the
+    // game's first DXGI call, so a swap chain made in that window would have missed the render scale for the session):
+    //  1. the swap chain's creation / resize and the engine's window size (render scale), in one pass;
+    //  2. the night vision's shader creation hooks (before the game makes its engine shaders);
+    //  3. the other d3d11 hooks (readback, render size, HUD per eye, sun tiles, culling trace) -- they enable their own;
+    //  4. Present last, in a pass of its own: as before, nothing presents through us before every installer has run.
+    if (settings::gActiveRenderScale > 1.0f)
+    {
+        HookAt(resizeBuffers, reinterpret_cast<void*>(&HookedResizeBuffers), reinterpret_cast<void**>(&g_resizeBuffers), "ResizeBuffers");
+        HookAt(createSwapChain, reinterpret_cast<void*>(&HookedCreateSwapChain), reinterpret_cast<void**>(&g_createSwapChain),
+               "CreateSwapChain");
+        HookAt(createSwapChainForHwnd, reinterpret_cast<void*>(&HookedCreateSwapChainForHwnd),
+               reinterpret_cast<void**>(&g_createSwapChainForHwnd), "CreateSwapChainForHwnd");
+        InstallEngineWindowRectHook();
+        g_batch.Apply("swap chain size (render scale)");
+    }
+    if (dev)
+        nvg::WatchDevice(dev); // NIGHT VISION: CreatePixelShader hooked now, before the game makes its device and engine shaders
+                               // (2026-12-11: at the swap chain was too late -- the lighting shaders were already made)
     if (ctx && dev)
-        readback::Install(ctx); // Map's code is d3d11's, shared with the game's device (the AER pop-in fix)
+    {
+        readback::Install(ctx);        // Map's code is d3d11's, shared with the game's device (the AER pop-in fix)
         rendersize::Install(dev, ctx); // OMSetRenderTargets: the scene's real render size, logged when it changes
         hudeye::Install(dev, ctx);     // HUD PER EYE: viewport / scissor / draw calls (the HUD moved per eye in stereo)
         suntiles::Install(dev, ctx);   // Unmap / UpdateSubresource: the sun tile classification constants (mode 2 fix)
         culltrace::Install(dev, ctx);  // CULLING TRACE: CS bindings, Dispatch, buffer copies (only work while a trace runs)
-        nvg::WatchDevice(dev);         // NIGHT VISION: CreatePixelShader hooked now, before the game makes its device and engine shaders
-                                       // (2026-12-11: at the swap chain was too late -- the lighting shaders were already made)
+    }
     if (ctx)
         ctx->Release();
     if (sc)
@@ -705,20 +1034,9 @@ bool InstallPresent()
         BPVR_ERROR("dummy swap chain FAILED (hr=0x%08lX): no Present hook", hr);
         return false;
     }
-    MH_STATUS s = MH_CreateHook(present, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void**>(&g_present));
-    if (s == MH_OK)
-        s = MH_EnableHook(present);
-    BPVR_LOG("Present hook @ %p: %s", present, MH_StatusToString(s));
-    if (settings::gActiveRenderScale > 1.0f)
-    {
-        HookAt(resizeBuffers, reinterpret_cast<void*>(&HookedResizeBuffers), reinterpret_cast<void**>(&g_resizeBuffers), "ResizeBuffers");
-        HookAt(createSwapChain, reinterpret_cast<void*>(&HookedCreateSwapChain), reinterpret_cast<void**>(&g_createSwapChain),
-               "CreateSwapChain");
-        HookAt(createSwapChainForHwnd, reinterpret_cast<void*>(&HookedCreateSwapChainForHwnd),
-               reinterpret_cast<void**>(&g_createSwapChainForHwnd), "CreateSwapChainForHwnd");
-        InstallEngineWindowRectHook();
-    }
-    return s == MH_OK;
+    bool presentOk = g_batch.Add(present, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void**>(&g_present), "Present");
+    presentOk = g_batch.Apply("Present") && presentOk;
+    return presentOk;
 }
 
 } // namespace

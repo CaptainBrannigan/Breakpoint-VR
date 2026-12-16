@@ -2,6 +2,7 @@
 #include "nvgcut.h"
 #include "nvg.h"
 #include "hudeye.h"
+#include "readback.h"
 
 #include "log.h"
 #include "settings.h"
@@ -464,12 +465,17 @@ template <int K>
 void STDMETHODCALLTYPE CopyRegionDetour(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT dstSub, UINT x, UINT y, UINT z, ID3D11Resource* src, UINT srcSub,
                                         const D3D11_BOX* box)
 {
+    // TERRAIN READBACK HOLD (readback.cpp): a copy into a terrain readback slot the game hasn't read yet is held back.
+    if (readback::HoldVtCopy(c, dst, dstSub, x, y, z, src, srcSub, box, false))
+        return;
     if (g_frame.load(std::memory_order_relaxed) == 0)
         NoteCopy(dst, src, x, box ? box->left : 0, box ? box->right : 0);
     g_orig[K].copyRegion(c, dst, dstSub, x, y, z, src, srcSub, box);
 }
 template <int K> void STDMETHODCALLTYPE CopyResourceDetour(ID3D11DeviceContext* c, ID3D11Resource* dst, ID3D11Resource* src)
 {
+    if (readback::HoldVtCopy(c, dst, 0, 0, 0, 0, src, 0, nullptr, true)) // (TERRAIN READBACK HOLD)
+        return;
     if (g_frame.load(std::memory_order_relaxed) == 0)
         NoteCopy(dst, src, 0, 0, 0);
     g_orig[K].copyResource(c, dst, src);
@@ -1231,8 +1237,68 @@ void FreeLearnSlots()
         }
 }
 
-void LearnAnalyse()
+// ONE READBACK, NOT WAITED FOR (2026-12-15, review CT-1: the 19 learn frames were read with 19 back-to-back StageCopy +
+// blocking Map(READ) on the Present thread -- the first drained the GPU queue, each later one another round trip: a freeze
+// of several frames on top of the intended blink). At the end all 19 slot buffers are copied into ONE staging buffer (each
+// at frame * its size), mapped with DO_NOT_WAIT on the next Presents; only after 60 still-drawing tries does it wait.
+// LearnAnalyse returns false while that readback isn't back yet (LearnFrame calls it again next Present).
+ID3D11Buffer* g_learnStaging = nullptr;
+bool g_learnStaged[kLearnFrames] = {};
+int g_learnReadTries = 0;
+constexpr UINT kLearnFrameBytes = kLearnCap * 20;
+
+bool LearnAnalyse()
 {
+    ID3D11Device* dev = g_learnDevice.load();
+    ID3D11DeviceContext* imm = nullptr;
+    if (dev)
+        dev->GetImmediateContext(&imm);
+    if (!g_learnStaging && imm)
+    {
+        D3D11_BUFFER_DESC s{};
+        s.ByteWidth = kLearnFrameBytes * kLearnFrames;
+        s.Usage = D3D11_USAGE_STAGING;
+        s.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (SUCCEEDED(dev->CreateBuffer(&s, nullptr, &g_learnStaging)) && g_learnStaging)
+        {
+            for (int f = 0; f < kLearnFrames; ++f)
+            {
+                g_learnStaged[f] = g_learnSlots[f] != nullptr;
+                if (g_learnStaged[f])
+                    imm->CopySubresourceRegion(g_learnStaging, 0, kLearnFrameBytes * f, 0, 0, g_learnSlots[f], 0, nullptr);
+            }
+            g_learnReadTries = 0;
+            imm->Release();
+            return false; // (read from the next Present on)
+        }
+        BPVR_ERROR("nvg learn: the readback buffer NOT made: nothing read");
+    }
+    std::vector<uint8_t> all;
+    bool mapped = false;
+    if (g_learnStaging && imm)
+    {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        const bool wait = ++g_learnReadTries > 60;
+        const HRESULT hr = imm->Map(g_learnStaging, 0, D3D11_MAP_READ, wait ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+        {
+            imm->Release();
+            return false; // (the next Present tries again)
+        }
+        if (SUCCEEDED(hr) && m.pData)
+        {
+            all.assign(static_cast<const uint8_t*>(m.pData), static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(kLearnFrameBytes) * kLearnFrames);
+            imm->Unmap(g_learnStaging, 0);
+            mapped = true;
+        }
+    }
+    if (imm)
+        imm->Release();
+    if (g_learnStaging)
+    {
+        g_learnStaging->Release();
+        g_learnStaging = nullptr;
+    }
     std::set<std::array<uint32_t, 2>> parts[kLearnFrames];
     std::map<std::array<uint32_t, 2>, std::map<void*, int>> srcOf;
     bool read = true;
@@ -1241,20 +1307,16 @@ void LearnAnalyse()
     {
         const unsigned n = std::min(g_learnCount[f].load(), kLearnCap);
         draws += std::to_string(n) + (f + 1 < kLearnFrames ? "," : "");
-        if (!g_learnSlots[f])
+        if (!mapped || !g_learnStaged[f])
         {
             read = false;
             continue;
         }
-        std::vector<uint8_t> v;
-        ID3D11Buffer* staging = StageCopy(g_learnSlots[f]);
-        read = ReadStaging(staging, &v) && read;
-        if (staging)
-            staging->Release();
-        for (unsigned i = 0; i < n && (i + 1) * 20 <= v.size(); ++i)
+        const uint8_t* v = all.data() + static_cast<size_t>(kLearnFrameBytes) * f;
+        for (unsigned i = 0; i < n && (i + 1) * 20 <= kLearnFrameBytes; ++i)
         {
             uint32_t a[5];
-            memcpy(a, v.data() + i * 20, 20);
+            memcpy(a, v + static_cast<size_t>(i) * 20, 20);
             if (!a[0] || !a[1])
                 continue;
             const std::array<uint32_t, 2> p{a[0], a[2]};
@@ -1302,7 +1364,7 @@ void LearnAnalyse()
     {
         snprintf(settings::gNvgLearnNote, sizeof(settings::gNvgLearnNote), "%s (%zu parts): look at the lowered NVG and try again",
                  learnt.parts.empty() ? "nothing learnt" : "too many", learnt.parts.size());
-        return;
+        return true;
     }
     g_learnt[key] = learnt;
     g_relearn.erase(key);
@@ -1310,6 +1372,7 @@ void LearnAnalyse()
     g_publishedKey = key;
     Publish(&learnt);
     snprintf(settings::gNvgLearnNote, sizeof(settings::gNvgLearnNote), "learnt %zu parts of this NVG", learnt.parts.size());
+    return true;
 }
 
 // (STALE PARTS, 2026-12-11; user: the cut worked across NVG switches, then after a gear change in the menu none were cut.
@@ -1482,10 +1545,14 @@ void LearnFrame()
         g_learnFrame.store(f + 1);
         return;
     }
-    if (g_learnWait-- > 0)
+    if (g_learnWait > 0)
+    {
+        --g_learnWait;
         return;
+    }
     settings::gNvgForceHide = false;
-    LearnAnalyse();
+    if (!LearnAnalyse())
+        return; // (ONE READBACK, NOT WAITED FOR: back at a later Present)
     g_learnFrame.store(-1);
 }
 

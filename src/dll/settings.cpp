@@ -8,11 +8,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstring>
 #include <mutex>
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <windows.h>
@@ -26,16 +29,33 @@ std::atomic<bool> g_boneListButton{false};
 std::atomic<bool> g_recordInputsButton{false}; // (RECORD ANIMATION INPUTS)
 std::atomic<bool> g_cullTraceButton{false}; // (CULLING TRACE, culltrace.cpp)
 std::atomic<bool> g_nvgLearnButton{false}; // (NVG PART LEARNING, culltrace.cpp)
+std::atomic<bool> g_terrainRefreshButton{false}; // (REFRESH TERRAIN TILES, readback.cpp)
+std::atomic<bool> g_forgetBackdropButton{false}; // (FORGET THE CONVERSATION BACKDROP, hudeye.cpp; 2026-12-15 review HE-4)
+std::atomic<bool> g_inputBindingsButton{false};  // (WRITE INPUT BINDINGS, game.cpp; 2026-12-15 batch 2)
+std::atomic<bool> g_staticGripCalButton{false};  // (STATIC SECONDARY GRIP's calibration, game.cpp; 2026-12-15 batch 2)
+std::atomic<bool> g_vrHudReportButton{false};    // (VR HUD report, vrhud.cpp; 2026-12-16)
+std::atomic<bool> g_markerListButton{false};     // (VR HUD: write marker list, hudsrc.cpp)
+std::atomic<bool> g_hudOptionsButton{false};     // (VR HUD: write HUD option rows, hudsrc.cpp)
+std::atomic<bool> g_promptSourcesButton{false};  // (VR HUD: write prompt sources, hudsrc.cpp; 2026-12-16 third pass)
+std::atomic<int> g_compassStep{0};               // (VR HUD: compass Next +1 / Previous -1, hudsrc.cpp)
 std::atomic<bool> g_meshListButton{false};
 std::atomic<bool> g_uiListButton{false};
 std::atomic<bool> g_uiScanButton{false};
 std::mutex g_saveMutex;
+// HEAD MESH HIDE (settings.h, 2026-12-15 review): the per-piece overrides, piece id -> 1 show / 2 hide (auto = absent), for
+// every profile and character; under g_saveMutex. The counter moves on every change (the game thread copies them then).
+std::map<unsigned long long, int> g_meshPieceOverrides;
+std::atomic<unsigned> g_meshPieceGen{1};
 
 // Order = order within each column. Every note says briefly why the setting is there.
 const Entry kEntries[] = {
     // LEFT: technical
     {"Stereo", "Rendering", "Engine stereo", Column::Technical, Kind::Toggle, &kStereo, 0, 1, 1, 0, "", "off: the flat game"},
     {"GameGraphicsBaseline", "Rendering", "Apply the game graphics baseline", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gGfxNote},
+    {"EyeLeadFrames", "Rendering", "Eyes lead the movement by", Column::Technical, Kind::Float, &kEyeLeadFrames, 0.0f, 2.0f, 0.1f, 1, "frames", gEyeLeadNote},
+    {"Vrs", "Rendering", "Variable-rate shading (NVIDIA)", Column::Technical, Kind::Toggle, &kVrs, 0, 1, 1, 0, "", gVrsNote},
+    {"VrsFullPct", "Rendering", "VRS: full rate within", Column::Technical, Kind::Float, &kVrsFullPct, 10.0f, 150.0f, 5.0f, 0, "%", "of the eye's half-size"},
+    {"VrsHalfPct", "Rendering", "VRS: half rate within", Column::Technical, Kind::Float, &kVrsHalfPct, 15.0f, 200.0f, 5.0f, 0, "%", "beyond: quarter rate"},
     {"RenderScale", "Rendering", "Render scale (windowed)", Column::Technical, Kind::Float, &kRenderScale, 1.0f, 8.0f, 0.05f, 2, "x",
      "sharper; restart; up to the GPU's 16384 px"},
     {"IpdOffsetMm", "Rendering", "IPD offset", Column::Technical, Kind::Float, &kIpdOffsetMm, -15.0f, 15.0f, 0.5f, 1, "mm",
@@ -44,12 +64,19 @@ const Entry kEntries[] = {
      "steadier image"},
     {"RenderPoseLagFrames", "Rendering", "Render pose lag", Column::Technical, Kind::Int, &kRenderPoseLagFrames, 0, 3, 1, 0, "frames",
      "pose to frame"},
+    // MAX FRAMES QUEUED AHEAD (settings.h kMaxFrameLatency, hooks.cpp): the note shows the value in force and the game's own.
+    // (2026-12-15: a NEW key -- the saved "MaxFrameLatency=2" from the wrong premise no longer applies; default the game's own)
+    {"MaxFramesQueuedAhead", "Rendering", "Max frames queued ahead", Column::Technical, Kind::Choice, &kMaxFrameLatency, 0, 3, 1, 0, "",
+     gFrameLatencyNote, 0, 10, kMaxFrameLatencyNames},
+    // TERRAIN READBACK HOLD (settings.h kTerrainReadbackHold, readback.cpp): the fix for terrain that only loads after a menu.
+    {"TerrainReadbackHold", "Rendering", "Terrain tiles: keep unread requests", Column::Technical, Kind::Toggle, &kTerrainReadbackHold, 0, 1, 1, 0,
+     "", gTerrainHoldNote},
     {"NearClip", "Rendering", "Near clip plane", Column::Technical, Kind::Float, &kNearClip, 0.0f, 0.3f, 0.005f, 3, "m",
      "0 = game's; hat, glasses (all profiles)"},
     {"HudScale", "HUD", "HUD size (centred)", Column::Technical, Kind::Float, &kHudScale, 0.3f, 1.0f, 0.05f, 2, "", gHudNote},
     {"HudOffsetX", "HUD", "HUD offset right", Column::Technical, Kind::Float, &kHudOffsetX, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = left"},
     {"HudOffsetY", "HUD", "HUD offset down", Column::Technical, Kind::Float, &kHudOffsetY, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = up"},
-    {"HudPerEye", "HUD", "HUD placed per eye", Column::Technical, Kind::Toggle, &kHudPerEye, 0, 1, 1, 0, "", "stereo: IPD for the HUD"},
+    {"HudPerEye", "HUD", "HUD placed per eye", Column::Technical, Kind::Toggle, &kHudPerEye, 0, 1, 1, 0, "", gHudPerEyeNote},
     {"HudDistanceM", "HUD", "HUD distance", Column::Technical, Kind::Float, &kHudDistanceM, 0.5f, 10.0f, 0.1f, 1, "m", "how far it looks"},
     {"WriteUiList", "HUD", "Write UI list (bpvr_ui.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "every UI entry"},
     {"FindUiPlayers", "HUD", "Find UI players (memory scan)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gUiScanNote},
@@ -76,12 +103,55 @@ const Entry kEntries[] = {
     {"RecordInputs", "Diagnostics", "Record animation inputs (10 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "then do the action (cover, NVG, ...)"},
     {"LogFrameTiming", "Diagnostics", "Log frame timing", Column::Technical, Kind::Toggle, &kLogFrameTiming, 0, 1, 1, 0, "", gFrameTimingNote},
     {"CullTrace", "Diagnostics", "Trace the culling inputs", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gCullTraceNote},
+    // REFRESH TERRAIN TILES (settings.h, readback.cpp): the game's own light terrain refresh, once per press.
+    {"RefreshTerrainTiles", "Diagnostics", "Refresh terrain tiles", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gTerrainRefreshNote},
     {"TraceButton", "Diagnostics", "Trace a button", Column::Technical, Kind::Choice, &kTraceButton, 0, 2, 1, 0, "", "holds it 0.5 s; finds what it changes", 0, 10, kTraceButtonNames},
     {"WatchWeaponSelect", "Diagnostics", "Watch weapon selection writes", Column::Technical, Kind::Toggle, &kWatchWeaponSelect, 0, 1, 1, 0, "",
      "keys 1-3 / Y; d-pad right, LT aiming"},
+    {"LogMovementTrace", "Diagnostics", "Log movement starts / stops (per frame)", Column::Technical, Kind::Toggle, &kLogMovementTrace, 0, 1, 1, 0, "",
+     "on foot; dead zone sweep: hold each step 1 s"},
+    // REAL CROUCH (settings.h kLogRealCrouch; 2026-12-15 batch 2): logging only, off by default.
+    {"LogRealCrouch", "Diagnostics", "Log real crouch (per frame)", Column::Technical, Kind::Toggle, &kLogRealCrouch, 0, 1, 1, 0, "",
+     "2 s after each tap / stance change"},
+    // WATCH FLAG FLIPS + FIRE TRACE (settings.h kWatchToggles; 2026-12-15 review game-1 F9): logging only, off by default.
+    {"WatchToggles", "Diagnostics", "Watch flag flips + fire trace (log)", Column::Technical, Kind::Toggle, &kWatchToggles, 0, 1, 1, 0, "",
+     "ADS / reload / magnifier; firing stacks"},
+    // INVESTIGATION TRACES (settings.h kInvestigationTraces; 2026-12-15 review game-3 S4-4): logging only, off by default.
+    {"LogInvestigationTraces", "Diagnostics", "Log body / ADS / shot / gun traces", Column::Technical, Kind::Toggle, &kInvestigationTraces, 0, 1, 1, 0, "",
+     "investigations; ms spikes at ADS / shots"},
     // THERMAL SHADERS (nvg.cpp, toward no thermal glow on the player's own body): the pixel shaders with a thermal branch, saved.
-    {"SaveThermalShaders", "Diagnostics", "Save thermal shaders (bpvr_thermal)", Column::Technical, Kind::Toggle, &kSaveThermalShaders, 0, 1, 1, 0, "",
+    // (2026-12-15, review NVG-1: a new key, off by default -- the old "SaveThermalShaders=1" no longer turns it on.)
+    {"SaveThermalShaderFiles", "Diagnostics", "Save thermal shaders (bpvr_thermal)", Column::Technical, Kind::Toggle, &kSaveThermalShaders, 0, 1, 1, 0, "",
      gThermalSaveNote},
+    // HUD DRAW DUMPS (settings.h, hudeye.cpp; 2026-12-15, review HE-1): bpvr_hud_draws.txt, written by a worker thread.
+    {"HudDrawDumps", "Diagnostics", "Write HUD draw dumps (bpvr_hud_draws.txt)", Column::Technical, Kind::Toggle, &kHudDrawDumps, 0, 1, 1, 0, "",
+     "A press, LT hold, conversations"},
+    // WRITE INPUT BINDINGS (settings.h; 2026-12-15 batch 2, SLOT GAME ACTIONS): the game's action ids and their bindings.
+    {"WriteInputBindings", "Diagnostics", "Write input bindings (bpvr_input_bindings.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     gInputBindingsNote},
+    // MESH HIDE TEST (settings.h kMeshHideTest; 2026-12-15 batch 2, the eyes with the head hidden): diagnostic, off by default;
+    // a Choice in the Technical column, so one value for every profile (not PerProfile).
+    {"MeshHideTest", "Diagnostics", "Hidden head: extra flag test", Column::Technical, Kind::Choice, &kMeshHideTest, 0, 3, 1, 0, "",
+     "hidden head pieces only; logged", 0, 10, kMeshHideTestNames},
+    // HEADGEAR TRACE (settings.h kHeadgearTrace; 2026-12-15 batch 2): logging only, off by default.
+    {"HeadgearTrace", "Diagnostics", "Headgear trace (log)", Column::Technical, Kind::Toggle, &kHeadgearTrace, 0, 1, 1, 0, "",
+     "finds the game's headgear apply"},
+    // VR HUD DIAGNOSTICS (settings.h; vrhud.cpp / hudsrc.cpp, 2026-12-16): off by default / buttons.
+    {"VrHudTest", "Diagnostics", "VR HUD test content", Column::Technical, Kind::Toggle, &kVrHudTest, 0, 1, 1, 0, "",
+     "every panel + axes, no game data; VR HUD on"},
+    {"WriteVrHudReport", "Diagnostics", "Write VR HUD report (log)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "button origins, roles, overlays"},
+    {"PromptWatch", "Diagnostics", "Prompt watch (log)", Column::Technical, Kind::Toggle, &kPromptWatch, 0, 1, 1, 0, "",
+     "the game's asked ids; shown / hidden"},
+    {"AmmoWatch", "Diagnostics", "Ammo watch (log)", Column::Technical, Kind::Toggle, &kAmmoWatch, 0, 1, 1, 0, "",
+     "counts, capacity, the magazine's place"},
+    {"WriteMarkerList", "Diagnostics", "Write marker list (bpvr_markers.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "the compass's markers, numbered"},
+    // WRITE PROMPT SOURCES (settings.h, hudsrc.cpp; 2026-12-16 third pass): the prompts' game data, numbered.
+    {"WritePromptSources", "Diagnostics", "Write prompt sources (bpvr_prompt_sources.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     gPromptSourcesNote},
+    {"WriteHudOptions", "Diagnostics", "Write HUD option rows (bpvr_hud_options.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0,
+     "", "then one game HUD option off, again"},
     // Fixes for the game's own bugs that two-view runs into.
     {"ProjectorCrashFix", "Bug fixes", "Stereo Headlight Null Skip", Column::Technical, Kind::Toggle, &kProjectorCrashFix, 0, 1, 1, 0, "", gProjectorFixNote},
     {"ThermalBothEyes", "Bug fixes", "Thermal vision in both eyes", Column::Technical, Kind::Toggle, &kThermalBothEyes, 0, 1, 1, 0, "",
@@ -106,21 +176,24 @@ const Entry kEntries[] = {
      "menu can't"},
     {"LensFlare", "Game effects", "Lens flare", Column::Technical, Kind::Toggle, &kLensFlare, 0, 1, 1, 0, "", "not in the menu"},
     {"DepthOfField", "Game effects", "Depth of field", Column::Technical, Kind::Toggle, &kDepthOfField, 0, 1, 1, 0, "", gDofNote},
-    {"DepthRangeBlur", "Game effects", "1st person + cutscenes: depth blur", Column::Technical, Kind::Toggle, &kDepthRangeBlur, 0, 1, 1, 0, "", gDrbNote},
+    {"DepthRangeBlur", "Game effects", "1st person + scenes: depth blur", Column::Technical, Kind::Toggle, &kDepthRangeBlur, 0, 1, 1, 0, "", gDrbNote},
     {"ConversationCamera", "Game effects", "1st person: conversation camera", Column::Technical, Kind::Toggle, &kConversationCamera, 0, 1, 1, 0, "",
      "game's shots / zoom; off = skipped"},
-    {"ConversationBackdrop", "Game effects", "1st person + cutscenes: backdrop", Column::Technical, Kind::Toggle, &kConversationBackdrop, 0, 1, 1, 0, "",
+    {"ConversationBackdrop", "Game effects", "1st person + scenes: backdrop", Column::Technical, Kind::Toggle, &kConversationBackdrop, 0, 1, 1, 0, "",
      "the blurred screen; off = skipped"},
+    // FORGET THE CONVERSATION BACKDROP (settings.h, hudeye.cpp; 2026-12-15, review HE-4): clears bpvr_backdrop.txt.
+    {"ForgetBackdrop", "Game effects", "Forget the learnt backdrop passes", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "if a cutscene pass goes missing"},
     {"ConversationThirdPerson", "Game effects", "Conversations in third person", Column::Technical, Kind::Toggle, &kConversationThirdPerson, 0, 1, 1, 0, "",
-     "game's camera, blur, backdrop"},
+     "dialogue camera; a scene (below)"},
     {"CutsceneView", "Game effects", "Cutscenes", Column::Technical, Kind::Choice, &kCutsceneView, 0, 2, 1, 0, "", gCutsceneNote, 0, 10, kCutsceneViewNames},
-    {"SceneHeadLook", "Game effects", "Cutscenes: headset look on top", Column::Technical, Kind::Toggle, &kSceneHeadLook, 0, 1, 1, 0, "",
+    {"SceneHeadLook", "Game effects", "Scenes: headset look on top", Column::Technical, Kind::Toggle, &kSceneHeadLook, 0, 1, 1, 0, "",
      "off = the scene camera exactly"},
     // CUTSCENE HEAD VIEW (settings.h): the eyes stay on your head while the scene camera is close to it.
-    {"SceneHeadView", "Game effects", "Cutscenes: stay in your head when close", Column::Technical, Kind::Toggle, &kSceneHeadView, 0, 1, 1, 0, "", gSceneHeadNote},
-    {"SceneHeadMeters", "Game effects", "Cutscenes: close = camera within", Column::Technical, Kind::Float, &kSceneHeadMeters, 0.5f, 30.0f, 0.5f, 1, "m",
+    {"SceneHeadView", "Game effects", "Scenes: stay in your head when close", Column::Technical, Kind::Toggle, &kSceneHeadView, 0, 1, 1, 0, "", gSceneHeadNote},
+    {"SceneHeadMeters", "Game effects", "Scenes: close = camera within", Column::Technical, Kind::Float, &kSceneHeadMeters, 0.5f, 30.0f, 0.5f, 1, "m",
      "of your head; past it, the scene camera"},
-    {"SceneHeadAnim", "Game effects", "Cutscenes: head animation turns the view", Column::Technical, Kind::Toggle, &kSceneHeadAnim, 0, 1, 1, 0, "",
+    {"SceneHeadAnim", "Game effects", "Scenes: head animation turns the view", Column::Technical, Kind::Toggle, &kSceneHeadAnim, 0, 1, 1, 0, "",
      "off = the head's position only"},
     {"GlobalIllumination", "Game effects", "Global illumination", Column::Technical, Kind::Toggle, &kGlobalIllumination, 0, 1, 1, 0, "",
      "not in the menu"},
@@ -175,6 +248,19 @@ const Entry kEntries[] = {
     {"HbMaxHipShiftCm", "Head bone IK", "Hips shift at most", Column::Body, Kind::Float, &kHbMaxHipShiftCm, 0.0f, 80.0f, 1.0f, 0, "cm",
      "sideways / forward"},
     {"HbMaxCrouchCm", "Head bone IK", "Hips drop at most", Column::Body, Kind::Float, &kHbMaxCrouchCm, 0.0f, 120.0f, 1.0f, 0, "cm", "crouching"},
+    // REAL CROUCH (settings.h kRealCrouch; game.cpp REAL CROUCH, 2026-12-15 batch 2): your real crouch taps the game's crouch.
+    // The note is its live status; it needs a standing eye height (> 0). Its tuning rows only while it is on (EntryVisible).
+    {"RealCrouch", "Head bone IK", "Real crouch crouches the game", Column::Body, Kind::Toggle, &kRealCrouch, 0, 1, 1, 0, "", gRealCrouchNote},
+    {"RealCrouchDownCm", "Head bone IK", "Real crouch: crouch below", Column::Body, Kind::Float, &kRealCrouchDownCm, 10.0f, 80.0f, 1.0f, 0, "cm",
+     "under standing eye height"},
+    {"RealCrouchUpCm", "Head bone IK", "Real crouch: stand above", Column::Body, Kind::Float, &kRealCrouchUpCm, 5.0f, 70.0f, 1.0f, 0, "cm",
+     "under it; 5+ less than crouch"},
+    {"RealCrouchHoldMs", "Head bone IK", "Real crouch: hold for", Column::Body, Kind::Int, &kRealCrouchHoldMs, 0, 1000, 50, 0, "ms",
+     "before the game crouches / stands"},
+    {"RealCrouchRiseCm", "Head bone IK", "Game crouched: hips rise at most", Column::Body, Kind::Float, &kRealCrouchRiseCm, 0.0f, 30.0f, 1.0f, 0, "cm",
+     "toward your real height"},
+    {"RealCrouchStretchCm", "Head bone IK", "Game crouched: head lifts at most", Column::Body, Kind::Float, &kRealCrouchStretchCm, 0.0f, 40.0f, 1.0f, 0,
+     "cm", "off the neck"},
     {"HbAnimEdit", "Adjust animation for:", "Part", Column::Body, Kind::Choice, &kHbAnimEdit, 0, kHbAnimParts - 1, 1, 0, "", gHbAnimNote, 0, 10,
      kHbAnimPartNames},
 #define BPVR_HBA_ROWS(p)                                                                                                                  \
@@ -197,6 +283,11 @@ const Entry kEntries[] = {
 #undef BPVR_HBA_ROWS
     {"HbAnimBoost", "Adjust animation for:", "Full animation in special moves", Column::Body, Kind::Toggle, &kHbAnimBoost, 0, 1, 1, 0, "",
      "climbing, vaulting... (first guess)"},
+    // FULL-ANIMATION ACTION KINDS (settings.h; game.cpp actionwatch, 2026-12-15 batch 3): the same boost for the Use / Interact kinds.
+    {"HbAnimBoostUse", "Adjust animation for:", "Full animation when using items", Column::Body, Kind::Toggle, &kHbAnimBoostUse, 0, 1, 1, 0, "",
+     "LB item use / throw (bandage: not seen yet)"},
+    {"HbAnimBoostInteract", "Adjust animation for:", "Full animation when interacting", Column::Body, Kind::Toggle, &kHbAnimBoostInteract, 0, 1, 1, 0,
+     "", "loot, pick up"},
     {"HbAnimBoostSeconds", "Adjust animation for:", "Blend Time To Full Animation", Column::Body, Kind::Float, &kHbAnimBoostSeconds, 0.0f, 2.0f, 0.05f, 2, "s", nullptr},
     {"PositionalHead", "", "Head movement moves the view", Column::Body, Kind::Toggle, &kPositionalHead, 0, 1, 1, 0, "",
      "lean, peek"},
@@ -258,6 +349,8 @@ const Entry kEntries[] = {
     {"RightShoulderForward", "Body", "Right shoulder forward", Column::Body, Kind::Float, &kShoulderForwardCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
     {"ArmIk", "Arm IK", "Arms follow the controllers", Column::Body, Kind::Toggle, &kArmIk, 0, 1, 1, 0, "", "our own two-bone IK"},
     {"HandsOnGun", "Arm IK", "Hands hold the gun as animated", Column::Body, Kind::Toggle, &kHandsOnGun, 0, 1, 1, 0, "", "MOHW-style grip sockets"},
+    {"HandsNewestSample", "Arm IK", "Hands from the newest controller pose", Column::Body, Kind::Toggle, &kHandsNewestSample, 0, 1, 1, 0, "", gHandsNewestNote},
+    {"SolveFreshBodyTurn", "Arm IK", "Solve with this frame's body turn", Column::Body, Kind::Toggle, &kSolveFreshBodyTurn, 0, 1, 1, 0, "", gSolveTurnNote},
     {"IkLeftHandBone", "Arm IK", "Left hand bone", Column::Body, Kind::Int, &kIkHandBone[0], -1, 2000, 1, 0, "", gIkHandNote[0]},
     {"IkRightHandBone", "Arm IK", "Right hand bone", Column::Body, Kind::Int, &kIkHandBone[1], -1, 2000, 1, 0, "", gIkHandNote[1]},
     {"LeftHandForward", "Arm IK", "Left hand forward", Column::Body, Kind::Float, &kHandForwardCm[0], -30, 30, 0.5f, 1, "cm", "from the controller's base"},
@@ -276,7 +369,9 @@ const Entry kEntries[] = {
     {"RightHandPitch", "Arm IK", "Right hand pitch", Column::Body, Kind::Float, &kHandPitchDeg[1], -180, 180, 1, 0, "deg", "+ fingers up", 0, 5},
     {"RightHandYaw", "Arm IK", "Right hand yaw", Column::Body, Kind::Float, &kHandYawDeg[1], -180, 180, 1, 0, "deg", "+ fingers left", 0, 5},
     {"RightHandRoll", "Arm IK", "Right hand roll", Column::Body, Kind::Float, &kHandRollDeg[1], -180, 180, 1, 0, "deg", "about the fingers", 0, 5},
-    {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", "RT on the left"},
+    {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", "the gun hand you start with"},
+    {"GripSwitchHands", "Hands", "Grab the pistol grip to switch hands", Column::Body, Kind::Toggle, &kGripSwitchHands, 0, 1, 1, 0, "", "the game's shoulder swap"},
+    {"MirrorControls", "Hands", "Mirror the controls with the gun hand", Column::Body, Kind::Toggle, &kMirrorControls, 0, 1, 1, 0, "", "sticks and buttons"},
     // FIRST PERSON (2026-12-13, user: "Move this to the first person section, disable for third person"): not per profile
     // (GlobalBodyRow) -- one switch for every first-person profile; hidden and masked in Third Person.
     {"NoAutoCover", "First person", "No auto cover", Column::Body, Kind::Toggle, &kNoAutoCover, 0, 1, 1, 0, "", gNoCoverNote},
@@ -285,18 +380,39 @@ const Entry kEntries[] = {
     // HAND-OFF (settings.h): what the game's animation gets back in vehicles and ragdoll.
     {"HandoffSeated", "Hand-off to the game", "In a vehicle seat", Column::Body, Kind::Choice, &kHandoffSeated, 0, 2, 1, 0, "", gHandoffNote, 0, 10, kHandoffNames},
     {"HandoffBoarding", "Hand-off to the game", "Boarding / leaving", Column::Body, Kind::Choice, &kHandoffBoarding, 0, 2, 1, 0, "", nullptr, 0, 10, kHandoffNames},
+    // USING ITEMS: ARMS TO THE GAME (settings.h; game.cpp UseArmsShare, 2026-12-15 batch 3): global, hidden in Third Person.
+    {"HandoffUseArms", "Hand-off to the game", "Using items: arms to the game", Column::Body, Kind::Toggle, &kHandoffUseArms, 0, 1, 1, 0, "", gUseArmsNote},
+    {"HandoffUseArmsInteract", "Hand-off to the game", "Interacting (loot, pick up): arms to the game", Column::Body, Kind::Toggle, &kHandoffUseArmsInteract, 0, 1,
+     1, 0, "", nullptr},
+    {"HandoffUseArmsSeconds", "Hand-off to the game", "Using items: arms blend time", Column::Body, Kind::Float, &kHandoffUseArmsSeconds, 0.0f, 1.0f, 0.05f, 2,
+     "s", "in and out"},
     {"SeatHeadSmoothSeconds", "Hand-off to the game", "Seat: head position smoothing", Column::Body, Kind::Float, &kSeatHeadSmoothSeconds, 0.0f, 3.0f, 0.05f, 2, "s",
      "head ours in a seat; 0 = as animated"},
+    // SEAT ZERO (settings.h, 2026-12-15 batch 3): global (GlobalBodyRow); First Person Head Bone only (EntryVisible: its seat frame).
+    {"SeatZeroYaw", "Hand-off to the game", "Seat: where you face = the seat's forward", Column::Body, Kind::Toggle, &kSeatZeroYaw, 0, 1, 1, 0, "", gSeatZeroNote},
+    {"SeatTurnSeconds", "Hand-off to the game", "Seat: turn the view to it over", Column::Body, Kind::Float, &kSeatTurnSeconds, 0.0f, 2.0f, 0.05f, 2, "s",
+     "0 = at once"},
+    {"SeatViewPitchDeg", "Hand-off to the game", "Seat: view pitch", Column::Body, Kind::Float, &kSeatViewPitchDeg, -30.0f, 30.0f, 1.0f, 0, "deg",
+     "negative = down"},
     {"BoardingSeconds", "Hand-off to the game", "Boarding lasts", Column::Body, Kind::Float, &kBoardingSeconds, 0.0f, 8.0f, 0.25f, 2, "s", "after the seat attach"},
     // Body mesh hide (game.cpp MESH HIDE): all at once (as in ADS), or each piece.
     {"HideBodyAll", "Hide body meshes", "Hide the whole body (as in ADS)", Column::Body, Kind::Toggle, &kHideBodyAll, 0, 1, 1, 0, "", gMeshNote},
+    // HEAD MESH HIDE (settings.h, 2026-12-15 review): the head by its pieces' classes (per profile, first person only); what
+    // the unsure pieces do; the head piece selector (it blinks while shown) and its override (global, MeshPiece.<id>).
+    {"MeshHead", "Hide body meshes", "Head", Column::Body, Kind::Choice, &kMeshHeadMode, 0, 2, 1, 0, "", nullptr, 0, 10, kMeshHeadModeNames},
+    {"MeshHeadUnsure", "Hide body meshes", "Unsure pieces", Column::Body, Kind::Choice, &kMeshHeadUnsure, 0, 1, 1, 0, "", nullptr, 0, 10,
+     kMeshHeadUnsureNames},
+    {"MeshHeadPiece", "Hide body meshes", "Head piece", Column::Body, Kind::Choice, &kMeshHeadPiece, 0, kHeadPieceMax - 1, 1, 0, "", nullptr, 0, 10,
+     kHeadPieceNames},
+    {"MeshHeadPieceThis", "Hide body meshes", "This piece", Column::Body, Kind::Choice, &kMeshHeadPieceThis, 0, 2, 1, 0, "", nullptr, 0, 10,
+     kMeshHeadPieceThisNames},
     // 8 rows of 4: each piece's name is its button (lit = shown). Names from the user's tests (2026-11-29); the pieces are found by
     // their resource id (game.cpp MESH IDS), not their order. Previously: in the
     // pieces' order on the player entity; the ones not identified keep their number.
 #define BPVR_MESH_ROW(i, name) \
     {"MeshShown" #i, "Hide body meshes", name, Column::Body, Kind::Toggle, &kMeshShown[i], 0, 1, 1, 0, "", nullptr, 4},
     BPVR_MESH_ROW(0, "Glasses") BPVR_MESH_ROW(1, "Neckwear") BPVR_MESH_ROW(2, "Head") BPVR_MESH_ROW(3, "Eyelashes")
-    BPVR_MESH_ROW(4, "4") BPVR_MESH_ROW(5, "Eye shader") BPVR_MESH_ROW(6, "Eyebrows") BPVR_MESH_ROW(7, "Eyes/NVG")
+    BPVR_MESH_ROW(4, "4") BPVR_MESH_ROW(5, "Eye shader") BPVR_MESH_ROW(6, "Eyebrows") BPVR_MESH_ROW(7, "Eyes") // (2026-12-15: the eyeballs, not the NVG)
     BPVR_MESH_ROW(8, "Mouth") BPVR_MESH_ROW(9, "Headwear") BPVR_MESH_ROW(10, "Hair") BPVR_MESH_ROW(11, "Facial hair")
     BPVR_MESH_ROW(12, "Plate carrier") BPVR_MESH_ROW(13, "Pouches") BPVR_MESH_ROW(14, "Shirt") BPVR_MESH_ROW(15, "Arms")
     BPVR_MESH_ROW(16, "Hands") BPVR_MESH_ROW(17, "Belt") BPVR_MESH_ROW(18, "Backpack") BPVR_MESH_ROW(19, "Pants")
@@ -328,9 +444,15 @@ const Entry kEntries[] = {
     {"Slot" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kSlotSizeCm[i][2], 2.0f, 80.0f, 0.5f, 1, "cm", nullptr},         \
     {"Slot" #i "Priority", "Grip Slots", "Priority", Column::Weapons, Kind::Int, &kSlotPriority[i], 0, 10, 1, 0, "", "0 off; higher wins"},          \
     {"Slot" #i "Action", "Grip Slots", "Action", Column::Weapons, Kind::Choice, &kSlotAction[i], 0, kSlotActionCount - 1, 1, 0, "", nullptr, 0, 10,  \
-     kSlotActionNames},
+     kSlotActionNames},                                                                                                                           \
+    {"Slot" #i "GameId", "Grip Slots", "Game action id", Column::Weapons, Kind::Int, &kSlotGameId[i], 0, kGameActionIds - 1, 1, 0, "",            \
+     gSlotGameIdNote[i], 0, 16},                                                                                                                  \
+    {"Slot" #i "GameHold", "Grip Slots", "Hold while gripped", Column::Weapons, Kind::Toggle, &kSlotGameHold[i], 0, 1, 1, 0, "",                  \
+     "on: every frame the grip holds it"},
+    // (SLOT GAME ACTIONS, 2026-12-15 batch 2: the custom id rows show only with the slot's action at "Custom game action id",
+    // never for the pouch; the rear hips 9 / 10.)
     BPVR_SLOT_ROWS(0) BPVR_SLOT_ROWS(1) BPVR_SLOT_ROWS(2) BPVR_SLOT_ROWS(3) BPVR_SLOT_ROWS(4) BPVR_SLOT_ROWS(5) BPVR_SLOT_ROWS(6)
-    BPVR_SLOT_ROWS(7) BPVR_SLOT_ROWS(8)
+    BPVR_SLOT_ROWS(7) BPVR_SLOT_ROWS(8) BPVR_SLOT_ROWS(9) BPVR_SLOT_ROWS(10)
 #undef BPVR_SLOT_ROWS
     {"MagBoxRight", "Grip Slots", "Magazine box right", Column::Weapons, Kind::Float, &kMagBoxOffCm[0], -30, 30, 0.5f, 1, "cm", "from the seated mag"},
     {"MagBoxForward", "Grip Slots", "Magazine box forward", Column::Weapons, Kind::Float, &kMagBoxOffCm[1], -30, 30, 0.5f, 1, "cm", nullptr},
@@ -344,12 +466,52 @@ const Entry kEntries[] = {
     {"GripBoxWidth", "Grip Slots", "Grip box width", Column::Weapons, Kind::Float, &kGripBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
     {"GripBoxDepth", "Grip Slots", "Grip box depth", Column::Weapons, Kind::Float, &kGripBoxSizeCm[1], 2, 120, 0.5f, 1, "cm", "along the barrel"},
     {"GripBoxHeight", "Grip Slots", "Grip box height", Column::Weapons, Kind::Float, &kGripBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
+    // NVG GRAB (settings.h kNvgGrab; 2026-12-15 batch 3): global (not per slot, weapon or profile); its other rows only while it is
+    // on, "Goggles on =" only in On / off (EntryVisible).
+    {"NvgGrab", "Grip Slots", "NVG grab (quick grip on the goggles)", Column::Weapons, Kind::Toggle, &kNvgGrab, 0, 1, 1, 0, "", gNvgGrabNote},
+    {"NvgGrabDoes", "Grip Slots", "NVG grab does", Column::Weapons, Kind::Choice, &kNvgGrabMode, 0, 1, 1, 0, "", "on / off taps through the cycle", 0, 10,
+     kNvgGrabModeNames},
+    {"NvgGrabOnMode", "Grip Slots", "Goggles on =", Column::Weapons, Kind::Choice, &kNvgGrabOnMode, 0, 1, 1, 0, "", "on from off (else off)", 0, 10,
+     kNvgGrabOnModeNames},
+    {"NvgGrabSend", "Grip Slots", "NVG grab sends", Column::Weapons, Kind::Choice, &kNvgGrabSend, 0, 2, 1, 0, "", "the pad: never in the game's ADS", 0, 10,
+     kNvgGrabSendNames},
+    {"NvgGrabTapSec", "Grip Slots", "Quick grip within", Column::Weapons, Kind::Float, &kNvgGrabTapSec, 0.10f, 1.00f, 0.05f, 2, "s",
+     "longer: the slot under the hand"},
+    {"NvgGrabNoGoggles", "Grip Slots", "Also without goggles", Column::Weapons, Kind::Toggle, &kNvgGrabNoGoggles, 0, 1, 1, 0, "", "a box at the forehead"},
+    {"NvgGrabRight", "Grip Slots", "NVG box right", Column::Weapons, Kind::Float, &kNvgGrabOffCm[0], -30.0f, 30.0f, 0.5f, 1, "cm",
+     "from the goggles, the head's frame"},
+    {"NvgGrabForward", "Grip Slots", "NVG box forward", Column::Weapons, Kind::Float, &kNvgGrabOffCm[1], -30.0f, 30.0f, 0.5f, 1, "cm", nullptr},
+    {"NvgGrabUp", "Grip Slots", "NVG box up", Column::Weapons, Kind::Float, &kNvgGrabOffCm[2], -30.0f, 30.0f, 0.5f, 1, "cm", nullptr},
+    {"NvgGrabWidth", "Grip Slots", "NVG box width", Column::Weapons, Kind::Float, &kNvgGrabSizeCm[0], 4.0f, 40.0f, 0.5f, 1, "cm", nullptr},
+    {"NvgGrabDepth", "Grip Slots", "NVG box depth", Column::Weapons, Kind::Float, &kNvgGrabSizeCm[1], 4.0f, 40.0f, 0.5f, 1, "cm", nullptr},
+    {"NvgGrabHeight", "Grip Slots", "NVG box height", Column::Weapons, Kind::Float, &kNvgGrabSizeCm[2], 4.0f, 40.0f, 0.5f, 1, "cm", nullptr},
+    {"NvgGrabPriority", "Grip Slots", "NVG grab priority", Column::Weapons, Kind::Int, &kNvgGrabPriority, 0, 10, 1, 0, "", "slots 3-6; higher wins"},
+    // STOWED PRIMARY ON THE STOMACH (settings.h kStowPrimaryFront; 2026-12-15 batch 2): global (not per profile / weapon), first
+    // person only; the offset rows only while it is on (EntryVisible).
+    {"StowPrimaryFront", "Stowed primary", "Primary on the stomach", Column::Weapons, Kind::Toggle, &kStowPrimaryFront, 0, 1, 1, 0, "", gStowNote},
+    {"StowPrimaryRightCm", "Stowed primary", "Stowed primary right", Column::Weapons, Kind::Float, &kStowPrimaryCm[0], -60.0f, 60.0f, 0.5f, 1, "cm",
+     "gun's rear from Spine1; mirrored left"},
+    {"StowPrimaryForwardCm", "Stowed primary", "Stowed primary forward", Column::Weapons, Kind::Float, &kStowPrimaryCm[1], -40.0f, 60.0f, 0.5f, 1, "cm",
+     nullptr},
+    {"StowPrimaryUpCm", "Stowed primary", "Stowed primary up", Column::Weapons, Kind::Float, &kStowPrimaryCm[2], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},
+    {"StowPrimaryPitch", "Stowed primary", "Stowed primary pitch", Column::Weapons, Kind::Float, &kStowPrimaryDeg[0], -180.0f, 180.0f, 5.0f, 0, "deg",
+     "+ muzzle up", 0, 3},
+    {"StowPrimaryYaw", "Stowed primary", "Stowed primary yaw", Column::Weapons, Kind::Float, &kStowPrimaryDeg[1], -180.0f, 180.0f, 5.0f, 0, "deg",
+     "+ muzzle left; mirrored left", 0, 3},
+    {"StowPrimaryRoll", "Stowed primary", "Stowed primary roll", Column::Weapons, Kind::Float, &kStowPrimaryDeg[2], -180.0f, 180.0f, 5.0f, 0, "deg",
+     "about the barrel; mirrored left", 0, 3},
     // MOVABLE ATTACHMENTS (settings.h): on / off, the selector, the selected attachment's offset and turn (per weapon),
     // each axis with its inline lock (the drag leaves a locked axis alone) and reset; steps 0.1 and 1 (cm / deg).
     {"AttachMove", "Attachments", "Move attachments", Column::Weapons, Kind::Toggle, &kAttachMove, 0, 1, 1, 0, "", gAttachNote},
+    // ATTACHMENT ACTIONS (settings.h; 2026-12-15 batch 3): global (not per weapon or profile); each attachment's "Action on grip" is
+    // its row below (Attach<i>Action, shown for the selected attachment).
+    {"AttachActAim", "Attachments", "Aim briefly to switch (outside ADS)", Column::Weapons, Kind::Toggle, &kAttachActAim, 0, 1, 1, 0, "", gAttachActNote},
+    {"AttachActInGripTap", "Attachments", "Quick tap inside the two-handed grip runs it", Column::Weapons, Kind::Toggle, &kAttachActInGripTap, 0, 1, 1, 0, "", nullptr},
     {"AttachEdit", "Attachments", "Attachment", Column::Weapons, Kind::Choice, &kAttachEdit, 0, kAttachCount - 1, 1, 0, "", nullptr, 0, 10, kAttachNames},
     {"AttachReset", "Attachments", "Reset this attachment (this gun)", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", nullptr},
 #define BPVR_ATTACH_ROWS(i)                                                                                                                            \
+    {"Attach" #i "Action", "Attachments", "Action on grip", Column::Weapons, Kind::Choice, &kAttachAction[i], 0, kAttachChoiceCount - 1, 1, 0, "",    \
+     "Move attachments off; off hand", 0, 10, kAttachActionNames.names},                                                                              \
     {"Attach" #i "Right", "Attachments", "Moved right", Column::Weapons, Kind::Float, &kAttachOffCm[i][0], -30.0f, 30.0f, 0.1f, 1, "cm", nullptr, 0, 10, \
      nullptr, &kAttachLock[i][0], true, 0.0f},                                                                                                         \
     {"Attach" #i "Forward", "Attachments", "Moved forward", Column::Weapons, Kind::Float, &kAttachOffCm[i][1], -40.0f, 40.0f, 0.1f, 1, "cm", nullptr, 0,  \
@@ -383,6 +545,41 @@ const Entry kEntries[] = {
     {"GunRotZ", "Weapon profile", "Gun yaw", Column::Weapons, Kind::Float, &kGunRotDeg[2], -180, 180, 1, 0, "deg", "+ muzzle left", 0, 5},
     {"AdsSightHeightCm", "Weapon profile", "Sight line above the bore", Column::Weapons, Kind::Float, &kAdsSightHeightCm, 0.0f, 15.0f, 0.5f, 1,
      "cm", "for ADS from alignment"},
+    // STATIC SECONDARY GRIP (settings.h kStaticGrip; 2026-12-15 batch 2): the toggle per weapon (this group); the "Static grip" rows
+    // global (not per weapon or profile). Its tuning rows show once calibrated or with either toggle on (EntryVisible).
+    {"StaticGrip", "Weapon profile", "Static secondary grip (gunstock)", Column::Weapons, Kind::Toggle, &kStaticGrip, 0, 1, 1, 0, "", gStaticGripNote},
+    {"StaticGripAll", "Static grip", "Static grip on every gun", Column::Weapons, Kind::Toggle, &kStaticGripAll, 0, 1, 1, 0, "", "but pistols"},
+    {"StaticGripCalibrate", "Static grip", "Calibrate from this gun (hold it two-handed on the stock)", Column::Weapons, Kind::Button, nullptr, 0, 0,
+     0, 0, "", gStaticGripCalNote},
+    {"StaticGripAimFrom", "Static grip", "Two-handed aim from", Column::Weapons, Kind::Choice, &kStaticGripAimFrom, 0, 1, 1, 0, "", nullptr, 0,
+     10, kStaticGripAimFromNames},
+    {"StaticGripOneHand", "Static grip", "Calibrated aim one-handed too", Column::Weapons, Kind::Toggle, &kStaticGripOneHand, 0, 1, 1, 0, "",
+     "off: the weapon profile's hold"},
+    {"StaticGripSlipCm", "Static grip", "Line: off hand may slip", Column::Weapons, Kind::Float, &kStaticGripSlipCm, 1.0f, 20.0f, 0.5f, 1, "cm",
+     "off the bore; else weapon hand"},
+    {"StaticGripPitch", "Static grip", "Bore pitch", Column::Weapons, Kind::Float, &kStaticGripDeg[0], -180.0f, 180.0f, 0.1f, 2, "deg",
+     "weapon controller's frame", 0, 10},
+    {"StaticGripYaw", "Static grip", "Bore yaw", Column::Weapons, Kind::Float, &kStaticGripDeg[1], -180.0f, 180.0f, 0.1f, 2, "deg", "+ muzzle left",
+     0, 10},
+    {"StaticGripRoll", "Static grip", "Bore roll", Column::Weapons, Kind::Float, &kStaticGripDeg[2], -180.0f, 180.0f, 0.1f, 2, "deg",
+     "about the bore", 0, 10},
+    {"StaticGripRight", "Static grip", "Bore point right", Column::Weapons, Kind::Float, &kStaticGripCm[0], -60.0f, 60.0f, 0.1f, 2, "cm",
+     "at the grip, from the controller", 0, 10},
+    {"StaticGripForward", "Static grip", "Bore point forward", Column::Weapons, Kind::Float, &kStaticGripCm[1], -60.0f, 60.0f, 0.1f, 2, "cm",
+     nullptr, 0, 10},
+    {"StaticGripUp", "Static grip", "Bore point up", Column::Weapons, Kind::Float, &kStaticGripCm[2], -60.0f, 60.0f, 0.1f, 2, "cm", nullptr, 0, 10},
+    {"StaticGripSecRight", "Static grip", "Off controller right", Column::Weapons, Kind::Float, &kStaticGripSecCm[0], -100.0f, 100.0f, 0.1f, 2,
+     "cm", "at the calibration", 0, 10},
+    {"StaticGripSecForward", "Static grip", "Off controller forward", Column::Weapons, Kind::Float, &kStaticGripSecCm[1], -100.0f, 100.0f, 0.1f, 2,
+     "cm", nullptr, 0, 10},
+    {"StaticGripSecUp", "Static grip", "Off controller up", Column::Weapons, Kind::Float, &kStaticGripSecCm[2], -100.0f, 100.0f, 0.1f, 2, "cm",
+     nullptr, 0, 10},
+    {"StaticGripGrabRight", "Static grip", "Grip box centre right", Column::Weapons, Kind::Float, &kStaticGripGrabCm[0], -100.0f, 100.0f, 0.1f, 2,
+     "cm", "the off hand's grab at the calibration", 0, 10},
+    {"StaticGripGrabForward", "Static grip", "Grip box centre forward", Column::Weapons, Kind::Float, &kStaticGripGrabCm[1], -100.0f, 100.0f, 0.1f,
+     2, "cm", nullptr, 0, 10},
+    {"StaticGripGrabUp", "Static grip", "Grip box centre up", Column::Weapons, Kind::Float, &kStaticGripGrabCm[2], -100.0f, 100.0f, 0.1f, 2, "cm",
+     nullptr, 0, 10},
     {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},
     {"OpticSight", "Optic profile", "Sight", Column::Weapons, Kind::Choice, &kOpticSight, 0, 2, 1, 0, "", nullptr, 0, 10, kOpticSightNames},
     {"OpticMag", "Optic profile", "Magnification", Column::Weapons, Kind::Float, &kOpticMag, 1.0f, 12.0f, 0.5f, 1, "x", "magnified only"},
@@ -441,6 +638,47 @@ const Entry kEntries[] = {
     {"MagDropHold", "Reload", "Magazine drop", Column::Weapons, Kind::Int, &kMagDropHold, 0, 2, 1, 0, "", "0 game, 1 on let go, 2 from the hand"},
     {"MagThrowScale", "Reload", "Throw strength", Column::Weapons, Kind::Float, &kMagThrowScale, 0.5f, 3.0f, 0.1f, 1, "x", "times the hand's speed"},
     {"ReloadTrace", "Reload", "Reload trace (test)", Column::Weapons, Kind::Toggle, &kReloadTrace, 0, 1, 1, 0, "", "logs the reload's calls"},
+    // VR HUD (settings.h, vrhud.cpp / hudsrc.cpp; 2026-12-16): the mod's own panels on the controllers -- the game's HUD is never
+    // changed. The master's note = gVrHudNote (panels made, the overlay limit, why hidden); its rows only while it is on.
+    {"VrHud", "VR HUD", "VR HUD", Column::Weapons, Kind::Toggle, &kVrHud, 0, 1, 1, 0, "", gVrHudNote},
+    {"VrHudPrompts", "VR HUD", "Prompts on the button's hand", Column::Weapons, Kind::Toggle, &kVrHudPrompts, 0, 1, 1, 0, "",
+     "X to loot above X's hand"},
+    {"VrHudPromptUpCm", "VR HUD", "Prompt height", Column::Weapons, Kind::Float, &kVrHudPromptUpCm, -10.0f, 30.0f, 0.5f, 1, "cm", "above the controller"},
+    {"VrHudPromptBackCm", "VR HUD", "Prompt back", Column::Weapons, Kind::Float, &kVrHudPromptBackCm, -20.0f, 20.0f, 0.5f, 1, "cm", "toward the wrist"},
+    {"VrHudPromptTiltDeg", "VR HUD", "Prompt tilt toward you", Column::Weapons, Kind::Float, &kVrHudPromptTiltDeg, -90.0f, 90.0f, 5.0f, 0, "deg", nullptr},
+    {"VrHudPromptWidthCm", "VR HUD", "Prompt width", Column::Weapons, Kind::Float, &kVrHudPromptWidthCm, 3.0f, 30.0f, 0.5f, 1, "cm", nullptr},
+    // CONTROL LEGENDS (settings.h, 2026-12-16 third pass): the "VrHudPrompt" prefix keeps EntryVisible's rule (with Prompts on).
+    {"VrHudPromptLegends", "VR HUD", "Control legends (turret / seat)", Column::Weapons, Kind::Toggle, &kVrHudPromptLegends, 0, 1, 1, 0, "",
+     "the game's control list; lowest priority"},
+    {"VrHudAmmo", "VR HUD", "Ammo on the magazine", Column::Weapons, Kind::Choice, &kVrHudAmmo, 0, 1, 1, 0, "", "needs Manual reload", 0, 1,
+     kVrHudAmmoNames},
+    {"VrHudAmmoUpCm", "VR HUD", "Count above the magazine top", Column::Weapons, Kind::Float, &kVrHudAmmoUpCm, -5.0f, 15.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudAmmoWidthCm", "VR HUD", "Count width", Column::Weapons, Kind::Float, &kVrHudAmmoWidthCm, 1.5f, 15.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudAmmoAttach", "VR HUD", "Count follows", Column::Weapons, Kind::Choice, &kVrHudAmmoAttach, 0, 1, 1, 0, "",
+     "Controller: no lag; World: on the magazine", 0, 1, kVrHudAttachNames},
+    {"VrHudAmmoReserve", "VR HUD", "Show reserve", Column::Weapons, Kind::Toggle, &kVrHudAmmoReserve, 0, 1, 1, 0, "", "rounds left to load"},
+    {"VrHudCompass", "VR HUD", "Compass watch (off-hand wrist)", Column::Weapons, Kind::Toggle, &kVrHudCompass, 0, 1, 1, 0, "",
+     "points at a world marker"},
+    // COMPASS TARGET (2026-12-16 second pass): "Waypoint (the game's route)" appended and the default, under a NEW key (the
+    // first build's "VrHudCompassTarget=0" no longer applies). The "VrHudCompass" prefix keeps EntryVisible's rule.
+    {"VrHudCompassPointsAt", "VR HUD", "Compass target", Column::Weapons, Kind::Choice, &kVrHudCompassTarget, 0, 2, 1, 0, "", gCompassNote, 0, 1,
+     kCompassTargetNames},
+    {"VrHudCompassNext", "VR HUD", "Next compass target", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "Picked: farther"},
+    {"VrHudCompassPrev", "VR HUD", "Previous compass target", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "Picked: nearer"},
+    {"VrHudWatchRightCm", "VR HUD", "Watch right", Column::Weapons, Kind::Float, &kVrHudWatchCm[0], -20.0f, 20.0f, 0.5f, 1, "cm",
+     "right hand's; mirrored on the left"},
+    {"VrHudWatchUpCm", "VR HUD", "Watch up", Column::Weapons, Kind::Float, &kVrHudWatchCm[1], -20.0f, 20.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudWatchBackCm", "VR HUD", "Watch back", Column::Weapons, Kind::Float, &kVrHudWatchCm[2], -20.0f, 40.0f, 0.5f, 1, "cm", "toward the elbow"},
+    {"VrHudWatchYawDeg", "VR HUD", "Watch turn", Column::Weapons, Kind::Float, &kVrHudWatchYawDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+     "90 = the back of the hand"},
+    {"VrHudWatchTiltDeg", "VR HUD", "Watch tilt", Column::Weapons, Kind::Float, &kVrHudWatchTiltDeg, -90.0f, 90.0f, 5.0f, 0, "deg", nullptr},
+    {"VrHudWatchRollDeg", "VR HUD", "Watch dial roll", Column::Weapons, Kind::Float, &kVrHudWatchRollDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+     "180 = upright, wrist turned to read"},
+    {"VrHudWatchWidthCm", "VR HUD", "Watch width", Column::Weapons, Kind::Float, &kVrHudWatchWidthCm, 2.0f, 20.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudWatchLook", "VR HUD", "Show only when looked at", Column::Weapons, Kind::Toggle, &kVrHudWatchLook, 0, 1, 1, 0, "",
+     "face within 40 deg of your eyes"},
+    {"VrHudMirrorLeft", "VR HUD", "Mirror offsets on the left hand", Column::Weapons, Kind::Toggle, &kVrHudMirrorLeft, 0, 1, 1, 0, "",
+     "right, turn and roll negated"},
     {"ThumbrestBumpers", "Controls", "Thumbrest double tap = LB / RB", Column::Weapons, Kind::Toggle, &kThumbrestBumpers, 0, 1, 1, 0,
      "", "spare buttons"},
     {"GripDoubleTapBumpers", "Controls", "Grip double tap = LB / RB", Column::Weapons, Kind::Toggle, &kGripDoubleTapBumpers, 0, 1, 1,
@@ -452,8 +690,20 @@ const Entry kEntries[] = {
     {"TurnSmoothingMs", "Controls", "Turn smoothing", Column::Weapons, Kind::Float, &kTurnSmoothingMs, 0.0f, 200.0f, 1.0f, 0, "ms", "0 off; MOHW 34"},
     {"StickFullDeflection", "Controls", "Stick full deflection", Column::Weapons, Kind::Float, &kStickFullDeflection, 0.5f, 1.0f,
      0.01f, 2, "", "VR sticks fall short"},
+    // (MOVE STICK DEAD ZONE SKIP, 2026-12-14 evening: the on-foot move stick starts at the game's dead zone)
+    {"MoveStickGameDeadzone", "Controls", "Move stick: skip the game's dead zone", Column::Weapons, Kind::Float, &kMoveStickGameDeadzone, 0.0f, 0.5f,
+     0.01f, 2, "", "0 off; = the game's dead zone"},
+    // (MOVE STICK DEAD ZONE, 2026-12-14 late: one radial dead zone, the skip's and Body Follows' "your stick")
+    {"MoveStickDeadzone", "Controls", "Move stick dead zone", Column::Weapons, Kind::Float, &kMoveStickDeadzone, 0.02f, 0.3f,
+     0.01f, 2, "", "radial; Body Follows' stick test too"},
     {"MoveFollowsHead", "Movement", "Stick forward = where you look", Column::Weapons, Kind::Toggle, &kMoveFollowsHead, 0, 1, 1, 0, "", nullptr},
     {"CameraFollowsHead", "Movement", "Game camera follows the head", Column::Weapons, Kind::Toggle, &kCameraFollowsHead, 0, 1, 1, 0, "", gCameraFollowNote},
+    // FOCUS FOLLOW (settings.h, 2026-12-15 batch 3): global; every steered profile, Third Person too (a camera-steer feature).
+    // VIEW STEER (settings.h / viewsteer.h, 2026-12-16): the master toggle for everything that may turn the view, then each caller.
+    {"ViewSteer", "Movement", "Let the game steer the view", Column::Weapons, Kind::Toggle, &kViewSteer, 0, 1, 1, 0, "", gViewSteerNote},
+    {"FollowGameFocus", "Movement", "Follow the game's focus turn", Column::Weapons, Kind::Toggle, &kFollowGameFocus, 0, 1, 1, 0, "", gFocusFollowNote},
+    {"ViewSteerPriorityFocus", "Movement", "Focus: steer priority", Column::Weapons, Kind::Int, &kViewSteerPriority[0], 0, 10, 1, 0, "",
+     "higher wins an overlap"},
     {"TurnSpeedDeg", "Movement", "Turn speed", Column::Weapons, Kind::Float, &kTurnSpeedDeg, 30.0f, 360.0f, 10.0f, 0, "deg/s", "with the camera following"},
     {"CameraFollowFullDeg", "Movement", "Camera follow: full stick at", Column::Weapons, Kind::Float, &kCameraFollowFullDeg, 2.0f, 40.0f, 1.0f, 0, "deg", "off the head; lower = faster"},
     {"MoveSpeedCustom", "Movement", "Custom move speeds", Column::Weapons, Kind::Toggle, &kMoveSpeedCustom, 0, 1, 1, 0, "", "1 = the game's run"},
@@ -468,7 +718,12 @@ const Entry kEntries[] = {
     {"PositionalMove", "Lean", "Positional movement", Column::Weapons, Kind::Choice, &kPositionalMove, 0, 2, 1, 0, "", nullptr, 0, 10, kPositionalMoveNames},
     {"FollowStopCm", "Lean", "Follow: stop within", Column::Weapons, Kind::Float, &kFollowStopCm, 2.0f, 40.0f, 1.0f, 0, "cm", "of you"},
     {"FollowRampCm", "Lean", "Follow: full input past the radius by", Column::Weapons, Kind::Float, &kFollowRampCm, 5.0f, 100.0f, 5.0f, 0, "cm", nullptr},
-    {"FollowMinInput", "Lean", "Follow: least input", Column::Weapons, Kind::Float, &kFollowMinInput, 0.1f, 1.0f, 0.05f, 2, "", "the game's dead zone"},
+    {"FollowMinInput", "Lean", "Follow: least input", Column::Weapons, Kind::Float, &kFollowMinInput, 0.1f, 1.0f, 0.05f, 2, "", "past the game's dead zone: Controls' skip"},
+    // (BODY FOLLOWS EPISODES / TURN ABOUT THE HEAD, 2026-12-14 evening: Body Follows rows, "Follow" keys)
+    {"FollowStickReanchorS", "Lean", "Follow: while you move, re-centre over", Column::Weapons, Kind::Float, &kFollowStickReanchorS, 0.0f, 2.0f, 0.05f, 2, "s",
+     "0 off: the follow waits for you to let go"},
+    {"FollowTurnAboutHead", "Lean", "Follow: turn stick turns about the head", Column::Weapons, Kind::Toggle, &kFollowTurnAboutHead, 0, 1, 1, 0, "",
+     "head bone profile"},
     {"CrouchIk", "Lean", "Crouch IK (hips follow the head down)", Column::Weapons, Kind::Toggle, &kCrouchIk, 0, 1, 1, 0, "", nullptr},
     {"CrouchMaxCm", "Lean", "Crouch IK: hips drop at most", Column::Weapons, Kind::Float, &kCrouchMaxCm, 0.0f, 100.0f, 1.0f, 0, "cm", nullptr},
     {"LeanFwdStartCm", "Lean", "Forward / back input begins at", Column::Weapons, Kind::Float, &kLeanFwdStartCm, 5.0f, 80.0f, 1.0f, 0, "cm",
@@ -527,7 +782,11 @@ void Set(const Entry& e, float v)
 // (2026-12-13: the rows moved into the centre column that are NOT per profile -- one value for every profile: the hand-off to
 // the game and the first-person switches.)
 bool GlobalBodyRow(const Entry& e) { return strcmp(e.group, "Hand-off to the game") == 0 || strcmp(e.group, "First person") == 0; }
-bool PerProfile(const Entry& e) { return e.column == Column::Body && e.kind != Kind::Button && e.kind != Kind::Choice && !GlobalBodyRow(e); }
+// (2026-12-15: choices are selectors, not per profile -- but for HEAD MESH HIDE's "Head", a per-profile setting.)
+bool PerProfile(const Entry& e)
+{
+    return e.column == Column::Body && e.kind != Kind::Button && (e.kind != Kind::Choice || strcmp(e.key, "MeshHead") == 0) && !GlobalBodyRow(e);
+}
 float g_profileValues[kViewProfileCount][kEntryCount] = {};
 
 int EntryIndex(const char* key)
@@ -883,30 +1142,60 @@ void NvgProfileNote()
     }
 }
 
-void WriteValue(FILE* f, const char* prefix, const Entry& e, float v)
+// (2026-12-14) Save formats the ini into memory under g_saveMutex and writes the file after letting it go (below).
+void Appendf(std::string& out, const char* fmt, ...)
+{
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    const int n = vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (n > 0)
+        out.append(buf, static_cast<size_t>(n < static_cast<int>(sizeof(buf)) ? n : static_cast<int>(sizeof(buf)) - 1));
+}
+
+void WriteValue(std::string& out, const char* prefix, const Entry& e, float v)
 {
     if (e.kind == Kind::Float)
-        fprintf(f, "%s%s=%.4f\n", prefix, e.key, v);
+        Appendf(out, "%s%s=%.4f\n", prefix, e.key, v);
     else
-        fprintf(f, "%s%s=%d\n", prefix, e.key, static_cast<int>(std::lround(v)));
+        Appendf(out, "%s%s=%d\n", prefix, e.key, static_cast<int>(std::lround(v)));
+}
+
+// (2026-12-14, the review of SAVE OFF THE GAME THREAD) Writing the file costs ~80 ms here (every open / close of a file
+// on this machine does, log), and the game thread takes g_saveMutex too (the weapon / optic / vehicle / NVG profile
+// switches, the temporary view profile). So the values are captured and formatted under g_saveMutex (well under 1 ms),
+// and the file is written after it is let go, in the order of the captures (g_fileMutex, taken first). It goes to a
+// .tmp and replaces the ini in one step, so a crash mid-write no longer leaves it cut short.
+std::mutex g_fileMutex;
+void WriteIniFile(const std::string& text)
+{
+    const std::string path = IniPath(), tmp = path + ".tmp";
+    FILE* f = nullptr;
+    if (fopen_s(&f, tmp.c_str(), "w") != 0 || !f)
+        return;
+    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    if (fclose(f) != 0 || !ok || !MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        BPVR_LOG("settings: writing %s failed (error %lu)", path.c_str(), GetLastError());
 }
 
 void Save()
 {
+    std::lock_guard<std::mutex> fileLock(g_fileMutex);
+    std::string out;
+    out.reserve(160 * 1024);
+    {
     std::lock_guard<std::mutex> lock(g_saveMutex);
     CaptureProfile(kViewProfile);
     CaptureWeapon();
     CaptureOptic();
     CaptureVehicle();
     CaptureNvg();
-    FILE* f = nullptr;
-    if (fopen_s(&f, IniPath().c_str(), "w") != 0 || !f)
-        return;
-    fprintf(f, "; Breakpoint VR settings, written by the SteamVR dashboard tab. Change them there.\n");
+    Appendf(out, "; Breakpoint VR settings, written by the SteamVR dashboard tab. Change them there.\n");
     for (int i = 0; i < kEntryCount; ++i)
     {
         const Entry& e = kEntries[i];
-        if (e.kind == Kind::Button || PerProfile(e))
+        if (e.kind == Kind::Button || PerProfile(e) || strncmp(e.key, "MeshHeadPiece", 13) == 0) // (HEAD MESH HIDE: live selectors, not settings)
             continue;
         // (a weapon / optic setting's plain key = the default weapon / optic profile)
         float v = ValueOf(e);
@@ -920,67 +1209,111 @@ void Save()
             v = g_vehicleDefault[i];
         else if (PerOptic(e) && static_cast<int>(g_opticDefault.size()) == kEntryCount)
             v = g_opticDefault[i];
-        WriteValue(f, "", e, v);
+        WriteValue(out, "", e, v);
     }
+    // HEAD MESH HIDE: the per-piece overrides ("MeshPiece.<piece id>=1 show / 2 hide"; all profiles and characters).
+    for (const auto& o : g_meshPieceOverrides)
+        Appendf(out, "MeshPiece.%llX=%d\n", o.first, o.second);
     // The NVGs with their own profile ("N<NVG key>.<key>").
     for (const auto& o : g_nvgs)
     {
-        fprintf(f, "; NVG %llX\n", o.first);
+        Appendf(out, "; NVG %llX\n", o.first);
         char prefix[24];
         snprintf(prefix, sizeof(prefix), "N%016llX.", o.first);
         for (int i = 0; i < kEntryCount; ++i)
             if (PerNvg(kEntries[i]))
-                WriteValue(f, prefix, kEntries[i], o.second[i]);
+                WriteValue(out, prefix, kEntries[i], o.second[i]);
         const auto pieces = g_nvgPieces.find(o.first);
         if (pieces != g_nvgPieces.end() && !pieces->second.empty())
         {
-            fprintf(f, "NP%016llX=", o.first);
+            Appendf(out, "NP%016llX=", o.first);
             for (size_t k = 0; k < pieces->second.size(); ++k)
-                fprintf(f, "%s%llX", k ? "," : "", pieces->second[k]);
-            fprintf(f, "\n");
+                Appendf(out, "%s%llX", k ? "," : "", pieces->second[k]);
+            Appendf(out, "\n");
         }
     }
     // The vehicles with their own profile ("V<vehicle id>.<key>").
     for (const auto& o : g_vehicles)
     {
-        fprintf(f, "; vehicle %llX\n", o.first);
+        Appendf(out, "; vehicle %llX\n", o.first);
         char prefix[24];
         snprintf(prefix, sizeof(prefix), "V%016llX.", o.first);
         for (int i = 0; i < kEntryCount; ++i)
             if (PerVehicle(kEntries[i]))
-                WriteValue(f, prefix, kEntries[i], o.second[i]);
+                WriteValue(out, prefix, kEntries[i], o.second[i]);
     }
     // The optics with their own profile ("O<optic id>.<key>").
     for (const auto& o : g_optics)
     {
-        fprintf(f, "; optic %llX\n", o.first);
+        Appendf(out, "; optic %llX\n", o.first);
         char prefix[24];
         snprintf(prefix, sizeof(prefix), "O%016llX.", o.first);
         for (int i = 0; i < kEntryCount; ++i)
             if (PerOptic(kEntries[i]))
-                WriteValue(f, prefix, kEntries[i], o.second[i]);
+                WriteValue(out, prefix, kEntries[i], o.second[i]);
     }
     // The weapons with their own profile ("W<weapon>.<key>").
     for (const auto& w : g_weapons)
     {
-        fprintf(f, "; weapon %08X\n", w.first);
+        Appendf(out, "; weapon %08X\n", w.first);
         char prefix[16];
         snprintf(prefix, sizeof(prefix), "W%08X.", w.first);
         for (int i = 0; i < kEntryCount; ++i)
             if (PerWeapon(kEntries[i]))
-                WriteValue(f, prefix, kEntries[i], w.second[i]);
+                WriteValue(out, prefix, kEntries[i], w.second[i]);
     }
     // The Body column, per view profile ("P<profile>.<key>").
     for (int p = 0; p < kViewProfileCount; ++p)
     {
-        fprintf(f, "; view profile %d: %s\n", p, kViewProfileNames[p]);
+        Appendf(out, "; view profile %d: %s\n", p, kViewProfileNames[p]);
         char prefix[8];
         snprintf(prefix, sizeof(prefix), "P%d.", p);
         for (int i = 0; i < kEntryCount; ++i)
             if (PerProfile(kEntries[i]))
-                WriteValue(f, prefix, kEntries[i], g_profileValues[p][i]);
+                WriteValue(out, prefix, kEntries[i], g_profileValues[p][i]);
     }
-    fclose(f);
+    } // (g_saveMutex let go)
+    WriteIniFile(out);
+}
+
+// HEAD MESH HIDE (settings.h, 2026-12-15 review): the dashboard's "Head piece" selector steps through the head pieces on the
+// player now (game.cpp publishes them; wraps at their count, not the row's maximum); "This piece" sets the selected piece's
+// override (Auto / Show / Hide), global, saved as MeshPiece.<id>.
+void AdjustHeadPiece(const Entry& e, int steps)
+{
+    const int count = gHeadPieceCount;
+    if (strcmp(e.key, "MeshHeadPiece") == 0)
+    {
+        const int next = count > 0 ? (((kMeshHeadPiece + steps) % count) + count) % count : 0;
+        kMeshHeadPiece = next;
+        const unsigned long long id = count > 0 ? gHeadPieceIds[next] : 0ull;
+        {
+            std::lock_guard<std::mutex> lock(g_saveMutex);
+            const auto it = g_meshPieceOverrides.find(id);
+            kMeshHeadPieceThis = it != g_meshPieceOverrides.end() ? it->second : 0;
+        }
+        BPVR_LOG("dashboard: head piece %d of %d: %s (id %llX)", next + 1, count, gHeadPieceName[next], id);
+        return;
+    }
+    const int sel = count > 0 ? std::clamp(kMeshHeadPiece, 0, count - 1) : -1;
+    const unsigned long long id = sel >= 0 ? gHeadPieceIds[sel] : 0ull;
+    if (!id)
+    {
+        BPVR_LOG("dashboard: This piece -- no head piece selected (none found on the player yet)");
+        return;
+    }
+    const int next = (((kMeshHeadPieceThis + steps) % 3) + 3) % 3;
+    {
+        std::lock_guard<std::mutex> lock(g_saveMutex);
+        if (next)
+            g_meshPieceOverrides[id] = next;
+        else
+            g_meshPieceOverrides.erase(id);
+        kMeshHeadPieceThis = next;
+        g_meshPieceGen.fetch_add(1);
+    }
+    BPVR_LOG("dashboard: head piece %llX: %s (all characters, every profile)", id, kMeshHeadPieceThisNames[next]);
+    Save();
 }
 
 } // namespace
@@ -1011,6 +1344,8 @@ bool EntryVisible(int i)
     {
         if (strncmp(e.key, "LeanFwd", 7) == 0 || strncmp(e.key, "LeanSide", 8) == 0)
             return kPositionalMove == 1;
+        if (strcmp(e.key, "FollowTurnAboutHead") == 0)
+            return kPositionalMove == 2 && kViewProfile == 3; // (TURN ABOUT THE HEAD: FIRST PERSON HEAD BONE's only)
         if (strncmp(e.key, "Follow", 6) == 0)
             return kPositionalMove == 2;
         return true;
@@ -1030,8 +1365,43 @@ bool EntryVisible(int i)
         return kSlotEdit == kSlotCount + 1;
     if (strncmp(e.key, "Slot", 4) == 0 && e.key[4] >= '0' && e.key[4] <= '9')
     {
-        const int slot = e.key[4] - '0';
-        return slot == kSlotEdit && !(slot == kSlotPouch && strstr(e.key, "Action"));
+        // (2026-12-15 batch 2: the slot number parsed whole -- "Slot10Right" was read as slot 1 by the old one-digit parse.)
+        const int slot = atoi(e.key + 4);
+        if (slot != kSlotEdit || slot < 0 || slot >= kSlotCount)
+            return false;
+        const bool customRow = strstr(e.key, "GameId") != nullptr || strstr(e.key, "GameHold") != nullptr;
+        // The pouch's action is the magazine: no action row, no custom id rows (SLOT GAME ACTIONS).
+        if (slot == kSlotPouch && (strstr(e.key, "Action") || customRow))
+            return false;
+        // SLOT GAME ACTIONS: the custom id rows only with this slot's action at "Custom game action id".
+        if (customRow)
+            return kSlotAction[slot] == kSlotActionCustom;
+        return true;
+    }
+    // STOWED PRIMARY (settings.h): its offset rows only while it is on.
+    if (strncmp(e.key, "StowPrimary", 11) == 0 && strcmp(e.key, "StowPrimaryFront") != 0)
+        return kStowPrimaryFront;
+    // NVG GRAB (settings.h, 2026-12-15 batch 3): its rows only while it is on; "Goggles on =" only in On / off (before the
+    // Weapons column's "return true" below).
+    if (strncmp(e.key, "NvgGrab", 7) == 0 && strcmp(e.key, "NvgGrab") != 0)
+        return kNvgGrab && (strcmp(e.key, "NvgGrabOnMode") != 0 || kNvgGrabMode == 0);
+    // STATIC SECONDARY GRIP (settings.h): "every gun" and the calibration button always; its other rows once calibrated or with
+    // either toggle on (the per-weapon "StaticGrip" row is in "Weapon profile": always shown).
+    if (strcmp(e.group, "Static grip") == 0)
+        return strcmp(e.key, "StaticGripAll") == 0 || strcmp(e.key, "StaticGripCalibrate") == 0 || kStaticGrip || kStaticGripAll ||
+               StaticGripCalibrated();
+    // VR HUD (settings.h, 2026-12-16): its rows only while it is on; each panel's tuning rows only with that panel on.
+    if (strcmp(e.group, "VR HUD") == 0 && strcmp(e.key, "VrHud") != 0)
+    {
+        if (!kVrHud)
+            return false;
+        if (strncmp(e.key, "VrHudPrompt", 11) == 0 && strcmp(e.key, "VrHudPrompts") != 0)
+            return kVrHudPrompts;
+        if (strncmp(e.key, "VrHudAmmo", 9) == 0 && strcmp(e.key, "VrHudAmmo") != 0)
+            return kVrHudAmmo != 0;
+        if ((strncmp(e.key, "VrHudCompass", 12) == 0 && strcmp(e.key, "VrHudCompass") != 0) || strncmp(e.key, "VrHudWatch", 10) == 0)
+            return kVrHudCompass;
+        return true;
     }
     if (e.column != Column::Body)
         return true;
@@ -1039,6 +1409,30 @@ bool EntryVisible(int i)
     auto is = [&](const char* k) { return strcmp(e.key, k) == 0; };
     if (is("FirstPerson"))
         return false; // every profile fixes it
+    // USING ITEMS: ARMS TO THE GAME (2026-12-15 batch 3): first person only (masked in Third Person, like the first-person switches).
+    if (p == 0 && strncmp(e.key, "HandoffUseArms", 14) == 0)
+        return false;
+    // SEAT ZERO (2026-12-15 batch 3): FIRST PERSON HEAD BONE's seat frame only (stereo.cpp SEAT FORWARD) -- before the GlobalBodyRow
+    // rules below, which would show it everywhere.
+    if (p != 3 && (is("SeatZeroYaw") || is("SeatTurnSeconds") || is("SeatViewPitchDeg")))
+        return false;
+    // HEAD MESH HIDE (settings.h, 2026-12-15 review): its rows in the first-person profiles only (Third Person: Off, masked);
+    // "Unsure pieces" with "Hide head, keep accessories"; the selector rows with the Head setting on -- drawn = the dashboard
+    // is open: the selected piece blinks (game.cpp). With it on, the head pieces' own buttons (Glasses 0, Head .. Facial
+    // hair 2-11) are hidden: the classes decide (Neckwear, 1, and the body's buttons stay).
+    if (strncmp(e.key, "MeshHead", 8) == 0)
+    {
+        const bool shown = p != 0 && (is("MeshHead") || (kMeshHeadMode != 0 && (!is("MeshHeadUnsure") || kMeshHeadMode == 1)));
+        if (shown && is("MeshHeadPiece"))
+            gMeshPieceRowSeenAt = GetTickCount64();
+        return shown;
+    }
+    if (p != 0 && kMeshHeadMode != 0 && strncmp(e.key, "MeshShown", 9) == 0 && e.key[9] >= '0' && e.key[9] <= '9')
+    {
+        const int slot = atoi(e.key + 9);
+        if (slot == 0 || (slot >= 2 && slot <= 11))
+            return false;
+    }
     if (p == 0 && (is("EyeForwardCm") || is("EyeUpCm") || is("StandingHeightCm") || is("ViewAnchor") ||
                    is("ViewAnchorSmoothMs")))
         return false;
@@ -1061,6 +1455,10 @@ bool EntryVisible(int i)
                    strcmp(e.group, "Body") == 0 || strcmp(e.group, "Arm IK") == 0 || strcmp(e.group, "Hands") == 0 || strcmp(e.group, "First person") == 0))
         return false;
     const bool headBoneRow = strncmp(e.key, "HeadBoneEye", 11) == 0 || strcmp(e.group, "Head bone IK") == 0 || strcmp(e.group, "Adjust animation for:") == 0;
+    // REAL CROUCH (settings.h kRealCrouch, 2026-12-15 batch 2): its tuning rows only while it is on -- before the head bone
+    // rows' own "shown" below, which would show them all.
+    if (strncmp(e.key, "RealCrouch", 10) == 0 && !is("RealCrouch") && !kRealCrouch)
+        return false;
     if (p != 3)
         return !headBoneRow;
     if (headBoneRow || is("ViewProfile") || is("RecenterStanding") || is("RecenterOnMenuExit"))
@@ -1092,6 +1490,27 @@ void Adjust(int i, int steps)
             g_cullTraceButton.store(true);
         if (strcmp(e.key, "NvgLearnNow") == 0)
             g_nvgLearnButton.store(true);
+        if (strcmp(e.key, "RefreshTerrainTiles") == 0)
+            g_terrainRefreshButton.store(true);
+        if (strcmp(e.key, "ForgetBackdrop") == 0)
+            g_forgetBackdropButton.store(true); // (FORGET THE CONVERSATION BACKDROP, hudeye.cpp)
+        if (strcmp(e.key, "WriteInputBindings") == 0)
+            g_inputBindingsButton.store(true); // (WRITE INPUT BINDINGS, game.cpp: the game thread collects, a worker writes)
+        if (strcmp(e.key, "StaticGripCalibrate") == 0)
+            g_staticGripCalButton.store(true); // (STATIC SECONDARY GRIP: IkFrame arms a 30 s window and writes the rows)
+        // VR HUD (2026-12-16): the report (vrhud.cpp's thread), the dumps and the compass steps (hudsrc.cpp, game thread).
+        if (strcmp(e.key, "WriteVrHudReport") == 0)
+            g_vrHudReportButton.store(true);
+        if (strcmp(e.key, "WriteMarkerList") == 0)
+            g_markerListButton.store(true);
+        if (strcmp(e.key, "WriteHudOptions") == 0)
+            g_hudOptionsButton.store(true);
+        if (strcmp(e.key, "WritePromptSources") == 0)
+            g_promptSourcesButton.store(true);
+        if (strcmp(e.key, "VrHudCompassNext") == 0)
+            g_compassStep.fetch_add(1);
+        if (strcmp(e.key, "VrHudCompassPrev") == 0)
+            g_compassStep.fetch_sub(1);
         if (strcmp(e.key, "NvgReset") == 0)
         {
             {
@@ -1162,16 +1581,27 @@ void Adjust(int i, int steps)
     }
     if (e.kind == Kind::Choice)
     {
+        if (strncmp(e.key, "MeshHeadPiece", 13) == 0)
+        {
+            AdjustHeadPiece(e, steps); // (HEAD MESH HIDE: the live selector and its override)
+            return;
+        }
         // Wraps around. The view profile: the old one's values kept, the new one's put in.
         const int lo = static_cast<int>(e.min), count = static_cast<int>(e.max) - lo + 1;
         const int cur = *static_cast<int*>(e.value);
-        const int next = lo + (((cur - lo + steps) % count) + count) % count;
+        int next = lo + (((cur - lo + steps) % count) + count) % count;
+        // (2026-12-15 batch 3, ATTACHMENT ACTIONS: an empty name is a reserved value -- "Action on grip" keeps room below its
+        // fixed grip-slot offset -- stepped over in the direction of the step.)
+        // (batch 3 review L1: only the "Action on grip" rows -- the reticle and head-piece selectors fill their names live, and an
+        // empty one there is a real value not loaded yet.)
+        const size_t keyLen = strlen(e.key);
+        const bool skipEmpty = strncmp(e.key, "Attach", 6) == 0 && keyLen > 6 && strcmp(e.key + keyLen - 6, "Action") == 0;
+        for (int guard = 0; skipEmpty && e.choices && steps != 0 && guard < count && (!e.choices[next - lo] || !*e.choices[next - lo]); ++guard)
+            next = lo + (((next - lo + (steps > 0 ? 1 : -1)) % count) + count) % count;
         if (strcmp(e.key, "ViewProfile") == 0)
         {
-            {
-                std::lock_guard<std::mutex> lock(g_saveMutex);
-                CaptureProfile(cur);
-            }
+            std::lock_guard<std::mutex> lock(g_saveMutex); // (the capture, switch and apply as one, against Save)
+            CaptureProfile(cur);
             g_userProfile = -1; // (a temporary profile, if any, is over: this pick stays)
             kViewProfile = next;
             ApplyProfile(next);
@@ -1201,7 +1631,13 @@ void Adjust(int i, int steps)
         Set(e, ValueOf(e) != 0.0f ? 0.0f : 1.0f);
     else
         Set(e, ValueOf(e) + steps * e.step);
-    BPVR_LOG("dashboard: %s = %.*f", e.label, e.kind == Kind::Float ? e.decimals : 0, ValueOf(e));
+    if (e.kind == Kind::Int && strncmp(e.key, "Slot", 4) == 0 && strstr(e.key, "GameId"))
+    {
+        RefreshSlotGameIdNotes(); // (SLOT GAME ACTIONS: the id's hex in its note)
+        BPVR_LOG("dashboard: %s (slot %d) = %d = 0x%03X", e.label, atoi(e.key + 4), static_cast<int>(ValueOf(e)), static_cast<unsigned>(ValueOf(e)));
+    }
+    else
+        BPVR_LOG("dashboard: %s = %.*f", e.label, e.kind == Kind::Float ? e.decimals : 0, ValueOf(e));
     Save();
 }
 
@@ -1319,6 +1755,23 @@ void Load()
             }
             return;
         }
+        // "MeshPiece.<piece id>=<0 auto / 1 show / 2 hide>": a HEAD MESH HIDE per-piece override (2026-12-15; all profiles).
+        if (strncmp(line, "MeshPiece.", 10) == 0)
+        {
+            const unsigned long long id = strtoull(line + 10, nullptr, 16);
+            const int o = static_cast<int>(std::lround(v));
+            if (id)
+            {
+                std::lock_guard<std::mutex> lock(g_saveMutex);
+                if (o == 1 || o == 2)
+                    g_meshPieceOverrides[id] = o;
+                else
+                    g_meshPieceOverrides.erase(id);
+                g_meshPieceGen.fetch_add(1);
+                loaded += user;
+            }
+            return;
+        }
         // (2026-12-06) The custom ADS state is part of the Shooter Stance now.
         if (strcmp(line, "CustomAdsState") == 0)
         {
@@ -1412,6 +1865,7 @@ void Load()
         it->second[o.second.first] = o.second.second;
     }
     NvgProfileNote();
+    RefreshSlotGameIdNotes(); // (SLOT GAME ACTIONS: the custom ids' hex notes)
     gActiveRenderScale = kRenderScale; // latched: the hooks size the swap chain with it for the whole session
     BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-10) (render scale %.2f this session); view profile %d %s", loaded,
              gActiveRenderScale, kViewProfile, kViewProfileNames[kViewProfile]);
@@ -1449,6 +1903,7 @@ void SetTemporaryViewProfile(int p)
             // (CUTSCENE HEAD VIEW: the user's own pieces and eye offset, for when the eyes are on the head in a cutscene)
             memcpy(gUserMeshShown, kMeshShown, sizeof(gUserMeshShown));
             gUserHideBodyAll = kHideBodyAll;
+            gUserMeshHeadMode = FirstPersonFeatures() ? kMeshHeadMode : 0; // (HEAD MESH HIDE, 2026-12-15: the user's own Head setting)
             if (kHeadBoneView)
                 memcpy(gUserEyeCm, kHeadBoneEyeCm, sizeof(gUserEyeCm));
             else
@@ -1468,11 +1923,16 @@ void SetTemporaryViewProfile(int p)
             g_userProfile = -1;
             apply = kViewProfile;
         }
+        // (2026-12-14, the review: applied under the lock too -- Save, now on its own thread, captures the live values
+        // into kViewProfile's slot, which would otherwise catch the old profile's values under the new profile's name.)
+        if (apply >= 0)
+        {
+            ApplyProfile(apply);
+            gTemporaryProfile = p >= 0;
+        }
     }
     if (apply < 0)
         return;
-    ApplyProfile(apply);
-    gTemporaryProfile = p >= 0;
     BPVR_LOG("view profile: %s (%s)", kViewProfileNames[apply], p >= 0 ? "for now -- the user's own comes back after" : "the user's own again");
 }
 
@@ -1565,6 +2025,21 @@ unsigned long long FindNvg(const std::vector<unsigned long long>& onPlayer, std:
 bool ConsumeRecordInputsButton() { return g_recordInputsButton.exchange(false); }
 bool ConsumeCullTraceButton() { return g_cullTraceButton.exchange(false); }
 bool ConsumeNvgLearnButton() { return g_nvgLearnButton.exchange(false); }
+bool ConsumeTerrainRefreshButton() { return g_terrainRefreshButton.exchange(false); }
+bool ConsumeForgetBackdropButton() { return g_forgetBackdropButton.exchange(false); } // (2026-12-15, review HE-4)
+bool ConsumeInputBindingsButton() { return g_inputBindingsButton.exchange(false); }   // (2026-12-15 batch 2)
+bool ConsumeStaticGripCalibrateButton() { return g_staticGripCalButton.exchange(false); } // (STATIC SECONDARY GRIP, 2026-12-15 batch 2)
+bool ConsumeVrHudReportButton() { return g_vrHudReportButton.exchange(false); } // (VR HUD, 2026-12-16)
+bool ConsumeMarkerListButton() { return g_markerListButton.exchange(false); }
+bool ConsumeHudOptionsButton() { return g_hudOptionsButton.exchange(false); }
+bool ConsumePromptSourcesButton() { return g_promptSourcesButton.exchange(false); } // (2026-12-16 third pass)
+int ConsumeCompassStep() { return g_compassStep.exchange(0); }
+// SLOT GAME ACTIONS (settings.h): each slot's custom id in hex for its row's note (the logs all use hex).
+void RefreshSlotGameIdNotes()
+{
+    for (int i = 0; i < kSlotCount; ++i)
+        snprintf(gSlotGameIdNote[i], sizeof(gSlotGameIdNote[i]), "= 0x%03X (hex)", static_cast<unsigned>(std::clamp(kSlotGameId[i], 0, kGameActionIds - 1)));
+}
 
 // RECENTER + STANDING HEIGHT (2026-12-06, user: one button, at the top of the profile section; also on leaving a menu,
 // kRecenterOnMenuExit): the recenter, and the standing eye height taken now -- not in Third Person (no eye height there).
@@ -1581,10 +2056,52 @@ void RescanGunParts() { g_gunPartsRescan.store(true); }
 bool ConsumeGunPartsRescan() { return g_gunPartsRescan.exchange(false); }
 bool ConsumeRecenterButton() { return g_recenterButton.exchange(false); }
 bool ConsumeStandingHeightButton() { return g_standingButton.exchange(false); }
-void SaveNow() { Save(); }
+// SAVE OFF THE GAME THREAD (2026-12-14, user: hitches after deaths). SaveNow() is called from the game thread (the
+// standing height at the recenter on leaving a menu, the auto standing height, an attachment let go), and Save()
+// rewrites the whole ini -- every row and every weapon / optic / vehicle / NVG profile -- about 80 ms, twice at each
+// return to stereo after a menu or a death (log: "stereo ON" -> "head base" 80 ms -> the next frame 80 ms). It now only
+// wakes a saver thread; several requests before it runs are one save. (The dashboard already saves from its own thread.)
+static std::mutex g_saverMutex;
+static std::condition_variable g_saverCv;
+static bool g_saveWanted = false;
+void SaveNow()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::thread([] {
+            for (;;)
+            {
+                {
+                    std::unique_lock<std::mutex> lock(g_saverMutex);
+                    g_saverCv.wait(lock, [] { return g_saveWanted; });
+                    g_saveWanted = false;
+                }
+                Save();
+            }
+        }).detach();
+    });
+    {
+        std::lock_guard<std::mutex> lock(g_saverMutex);
+        g_saveWanted = true;
+    }
+    g_saverCv.notify_one();
+}
 bool ConsumeBoneListButton() { return g_boneListButton.exchange(false); }
 bool BoneListPending() { return g_boneListButton.load(); }
 bool ConsumeMeshListButton() { return g_meshListButton.exchange(false); }
+// HEAD MESH HIDE: the per-piece overrides for the game thread (copied when the counter moves).
+unsigned MeshPieceOverrideGeneration() { return g_meshPieceGen.load(); }
+void CopyMeshPieceOverrides(std::vector<unsigned long long>* ids, std::vector<int>* values)
+{
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    ids->clear();
+    values->clear();
+    for (const auto& o : g_meshPieceOverrides)
+    {
+        ids->push_back(o.first);
+        values->push_back(o.second);
+    }
+}
 bool ConsumeUiListButton() { return g_uiListButton.exchange(false); }
 bool ConsumeUiScanButton() { return g_uiScanButton.exchange(false); }
 

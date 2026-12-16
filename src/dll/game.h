@@ -132,11 +132,26 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
 // player's pose for it (PlayerHeadPoint) -- false when this frame already did: a second read runs the frame callback twice.
 bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3] = nullptr, bool readPose = true);
 bool HeadBoneWorldView(double pos[3], float rot[4]); // CUTSCENE HEAD VIEW: the Head bone, world, in view axes
+// SCENE HEAD FRAME (game.cpp SceneHeadFramePlace, 2026-12-15 batch 3): what placed the player's pose in the last read. In a
+// scene / conversation / cutscene: the engine's own world transform of the pose's entity (the attachment node when the player
+// is attached); in play: the entity's own +0x20 as before. Same thread as the pose read; false when none in the last 0.25 s.
+struct SceneHeadFrame
+{
+    const char* source = "";   // (for the log)
+    bool scene = false;        // the scene frame was asked for
+    bool linked = false;       // the player entity is attached ([entity+0x10] set)
+    bool poseHeaderOk = false; // poseHeader was read
+    double frame[3] = {};      // where the bones were placed (the frame's origin)
+    double entityOwn[3] = {};  // the entity's own +0x20
+    double poseHeader[3] = {}; // [owner+0x200]'s header origin: the engine's placement at its last model-pose rebuild
+};
+bool LastSceneHeadFrame(SceneHeadFrame* out);
 void SetHeadBoneIkTarget(const float deltaWorld[3], const float headRotWorld[4]); // HEAD BONE BODY IK: the headset pivot's movement, its rotation
 void ResetHeadBoneIkNeutral();                                                    // (the recenter)
 // HEAD BONE VIEW: the animated Head's world rotation (before the headset's turn); the chest's world yaw under it and
 // whether the body is decoupled from the view (HEAD DIRECTION).
-bool HeadBoneAnimRotation(float q[4], float* bodyYaw = nullptr, bool* decoupled = nullptr, int* baseKind = nullptr, float seatView[4] = nullptr); // (baseKind: 0 animated head, 1 on foot decoupled, 2 the seat frame)
+bool HeadBoneAnimRotation(float q[4], float* bodyYaw = nullptr, bool* decoupled = nullptr, int* baseKind = nullptr, float seatView[4] = nullptr, float frameRotUsed[4] = nullptr); // (baseKind: 0 animated head, 1 on foot decoupled, 2 the seat frame; frameRotUsed: the character rotation they were placed with)
+bool HeadBoneFrameRotation(float q[4]); // (the character rotation this frame callback placed the Head bone with)
 bool HeadBoneBodyYaw(float* yaw); // HEAD DIRECTION: the chest's world yaw, when decoupled -- the game camera is steered there
 bool HeadBoneIkReach(float* metres); // BODY FOLLOWS (head bone): the head's horizontal reach in the body IK
 void SetFollowStick(float stickX, float stickY); // BODY FOLLOWS (head bone): the walking input (game camera frame)
@@ -192,8 +207,23 @@ bool AdsWanted();
 void RbPressed(); // SHOULDER SIDE: an RB press on the pad (hooks.cpp)
 // CUSTOM MOVE SPEEDS (game.cpp): the left stick the game gets this poll (-1..1, relative to the view).
 void SetMoveStick(float x, float y);
-// BODY SLOTS (game.cpp): the pad buttons the held slots press (their SteamVR actions), for the virtual pad.
+// BODY SLOTS (game.cpp): the pad buttons the held slots press (their SteamVR actions), for the virtual pad; (2026-12-15 batch 3)
+// with an attachment's grip-slot passthrough and the NVG grab's pad d-pad right tap.
 unsigned short SlotPadButtons();
+// ATTACHMENT ACTIONS (game.cpp, 2026-12-15 batch 3): the game's ADS (LT) held for an attachment switch outside ADS ("Aim briefly to
+// switch") -- self-expiring, any thread (hooks.cpp AddVrPad ORs it into its LT line, not in a vehicle).
+bool AttachHoldsLt();
+// SLOT GAME ACTIONS (game.cpp, 2026-12-15 batch 2): hooks.cpp OnPresent marks its span (this thread) -- the slots' game actions
+// are queued only from the game's own frame callback, never from a FrameUpdate the Present fallback drives (stereo.cpp).
+void SetInPresent(bool in);
+// (VR HUD, 2026-12-16) true inside that span on this thread: hudsrc.cpp makes no game call from a FrameUpdate the Present
+// fallback drives.
+bool InPresent();
+// REAL CROUCH (game.cpp, First Person Head Bone; 2026-12-15 batch 2), the XInput poll's side: your own B each poll (before
+// ours is added), and whether the game's crouch (B) is held this poll -- a tap of at least 120 ms and 2 polls, never past
+// 250 ms; at press time a menu page, a scene or a conversation drops / ends it (B is "back" in menus). Any thread.
+void NoteUserCrouchButton(bool down);
+bool RealCrouchPress();
 // ROOT FACES THE CAMERA (test, stereo.cpp): the game camera's yaw (world, rad, about up), every frame.
 void SetCameraYaw(float yaw);
 // UPPER BODY LEAN (stereo.cpp): the head's lean in the world (clamped to the camera radius, m) for the spine, and the
@@ -214,12 +244,25 @@ float CrouchDrop();
 bool ManualReloadPad(bool* pressReload);
 // HUD SIZE / OFFSET (game.cpp): every UI entry's rect shrunk about its centre and moved, in and out of stereo (settings::kHudScale, kHudOffsetX / Y).
 void HudScaleFrame(bool stereo);
+// MESH HIDE (game.cpp): applied again with stereo up, right after the stereo set-up succeeds in a frame (stereo.cpp).
+void MeshHideAfterSetup();
 void ResetHeadNeutral(); // Recenter: the next frame's head orientation becomes the neutral
 // HEAD FOLLOWS THE HEADSET (game.cpp HeadLock): the view's world rotation (x, y, z, w; +Y forward, +Z up) the head bone
 // is turned to, set by the stereo path before the head point each frame. Game thread.
 void SetHeadLookTarget(const float q[4]);
 // (2026-12-10) The gun's aim direction (world, unit), false when there is none fresh.
 bool GunAimDir(float out[3]);
+// FOCUS FOLLOW (game.cpp focuswatch, 2026-12-15 batch 3): the game's hold-Y focus as GameFrame last read it (all zero once that
+// read is 250 ms old). state: 0 not focusing, 1 focusing by its module (vtable GRB.exe+4A2BA68, +0x20 handle set), 2 focusing by
+// the fallback (the module isn't known: game action 0x1A9 seen in the last 150 ms). Any thread.
+struct GameFocus
+{
+    int state = 0;
+    bool moduleKnown = false; // the module was found (and validated in the last read)
+    bool actionOn = false;    // game action 0x1A9 on (result and asked bits) in the last read -- a diagnostic
+    bool available = false;   // a focus target is near (the module's +0x18 set; else 0x1A9 asked in the last 150 ms)
+};
+GameFocus GameFocusNow();
 // MOVEMENT FOLLOWS THE HEAD (game.cpp): the game camera's yaw (stereo.cpp, each frame); the left stick turned from it to
 // the head (XInput hook); the stick as sent (camera frame), for the body to face the way the player moves.
 void SetRawCameraYaw(float yaw);

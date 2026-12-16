@@ -6,6 +6,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -74,6 +75,27 @@ Slot8Fn g_orig8 = nullptr;
 Slot9Fn g_orig9 = nullptr;
 std::atomic<bool> g_scanning{false};
 unsigned long long g_lastScan = 0;
+// SCAN BACKOFF (2026-12-15, review TAA-1: with nothing hooked -- AA off, or a fifth object the full table couldn't take --
+// a 13 GB / 7 s memory scan repeated every 30 s for the rest of the session). A scan that hooks nothing doubles the wait
+// before the next one (30 s .. 5 min); one that hooks an object sets it back to 30 s.
+std::atomic<unsigned long long> g_scanEveryMs{30000};
+
+// (TAA-1) An entry's per-view state forgotten: a new object in it (a reused entry, or the same address made again) must not
+// get the old object's history handles. Only for an entry whose object doesn't carry our vtable (no Hook call reaches it).
+void ResetEntry(TaaObject& t, uintptr_t object)
+{
+    t.current = 0;
+    for (ViewState& v : t.views)
+    {
+        v.view = 0;
+        v.valid = false;
+        v.lastUse = 0;
+    }
+    t.swaps.store(0, std::memory_order_relaxed);
+    t.fresh.store(0, std::memory_order_relaxed);
+    t.runs.store(0, std::memory_order_relaxed);
+    t.object = object;
+}
 
 TaaObject* Find(uintptr_t object)
 {
@@ -412,27 +434,55 @@ void Scan()
     uintptr_t found[kMaxObjects] = {};
     unsigned long long scanned = 0;
     const int count = ScanRegions(vt, shadow, found, &scanned);
+    int hookedNow = 0;
     for (int i = 0; i < count; ++i)
     {
         const uintptr_t p = found[i];
-        if (!Find(p))
+        uintptr_t v = 0;
+        if (!Read(p, &v) || v != vt)
+            continue; // (ours already, or gone)
+        // (2026-12-15, review TAA-1) An entry for it: its own (the same address made again: its old views forgotten), a
+        // free one, or -- the table full -- one whose object no longer carries our vtable (rebuilt / freed). Before, the
+        // table was never pruned and a fifth TAA object was never hooked.
+        TaaObject* t = Find(p);
+        if (!t)
         {
             const int k = g_objectCount.load();
-            if (k >= kMaxObjects)
-                break;
-            g_objects[k].object = p;
-            g_objectCount.store(k + 1, std::memory_order_release);
+            if (k < kMaxObjects)
+            {
+                ResetEntry(g_objects[k], p);
+                g_objectCount.store(k + 1, std::memory_order_release);
+                t = &g_objects[k];
+            }
+            else
+                for (int j = 0; j < kMaxObjects && !t; ++j)
+                {
+                    uintptr_t ov = 0;
+                    if (!Read(g_objects[j].object, &ov) || ov != shadow)
+                        t = &g_objects[j];
+                }
+            if (!t)
+            {
+                static int told = 0;
+                if (told++ < 3)
+                    BPVR_LOG("TAA per eye: object %p found but all %d entries hold hooked objects: not hooked", reinterpret_cast<void*>(p), kMaxObjects);
+                continue;
+            }
         }
-        uintptr_t v = 0;
-        if (Read(p, &v) && v == vt && Write(p, shadow))
+        ResetEntry(*t, p);
+        std::atomic_thread_fence(std::memory_order_release); // (the entry is ready before our vtable can call into it)
+        if (Write(p, shadow))
         {
+            ++hookedNow;
             int mode = 0;
             Read(p + 0x190, &mode);
             BPVR_LOG("TAA per eye: object %p hooked (mode %d)", reinterpret_cast<void*>(p), mode);
         }
     }
-    BPVR_LOG("TAA per eye: %d TAA object(s) found (%.1f GB scanned in %llu ms)", count, scanned / 1073741824.0,
-             GetTickCount64() - t0);
+    const unsigned long long every = hookedNow ? 30000ull : std::min<unsigned long long>(g_scanEveryMs.load() * 2, 300000ull);
+    g_scanEveryMs.store(every);
+    BPVR_LOG("TAA per eye: %d TAA object(s) found, %d hooked now (%.1f GB scanned in %llu ms)%s", count, hookedNow, scanned / 1073741824.0,
+             GetTickCount64() - t0, hookedNow ? "" : "; the next look in up to 5 min");
     g_scanning.store(false);
 }
 
@@ -469,7 +519,7 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
         if (Read(g_objects[i].object, &v) && v == shadow)
             hooked = true;
     }
-    if (!hooked && !g_scanning.load() && (!g_lastScan || now - g_lastScan > 30000))
+    if (!hooked && !g_scanning.load() && (!g_lastScan || now - g_lastScan > g_scanEveryMs.load())) // (SCAN BACKOFF)
     {
         g_lastScan = now;
         g_scanning.store(true);

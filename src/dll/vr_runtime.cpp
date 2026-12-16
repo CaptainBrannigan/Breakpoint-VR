@@ -7,6 +7,7 @@
 #include "skelview.h"
 #include "slotview.h"
 #include "vr_input.h"
+#include "vrhud.h"
 
 #include "../../third_party/openvr/headers/openvr.h"
 
@@ -16,6 +17,7 @@
 #include <tlhelp32.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -170,6 +172,13 @@ void RefreshTips(::vr::IVRSystem* system)
         const bool ok = name[0] && models->GetComponentStateForDevicePath(name, "tip", source, &mode, &state);
         ::vr::RenderModel_ComponentState_t baseState{};
         const bool okBase = name[0] && models->GetComponentStateForDevicePath(name, "base", source, &mode, &baseState);
+        // (2026-12-15, review SL-6: a controller model without a "tip" was looked up again every 2 s for the whole session --
+        // fine, the model may load late -- and logged two lines per hand each time. Logged now only when the device, the
+        // model or what was found changes.)
+        static int loggedResult[2] = {-1, -1};
+        const int result = (ok ? 1 : 0) | (okBase ? 2 : 0);
+        const bool changed = d != lastDevice[side] || lastModel[side] != name || result != loggedResult[side];
+        loggedResult[side] = result;
         lastDevice[side] = d;
         lastModel[side] = name;
         std::lock_guard<std::mutex> lock(g_tipMutex);
@@ -178,13 +187,16 @@ void RefreshTips(::vr::IVRSystem* system)
         if (okBase)
             for (int k = 0; k < 3; ++k)
                 g_baseLocal[side][k] = baseState.mTrackingToComponentLocal.m[k][3];
-        BPVR_LOG("controller base: %s hand: %s%.1f %.1f %.1f cm from the tracking origin", side ? "right" : "left", okBase ? "" : "NOT FOUND -- ",
-                 g_baseLocal[side][0] * 100.0f, g_baseLocal[side][1] * 100.0f, g_baseLocal[side][2] * 100.0f);
+        if (changed)
+            BPVR_LOG("controller base: %s hand: %s%.1f %.1f %.1f cm from the tracking origin", side ? "right" : "left", okBase ? "" : "NOT FOUND -- ",
+                     g_baseLocal[side][0] * 100.0f, g_baseLocal[side][1] * 100.0f, g_baseLocal[side][2] * 100.0f);
         if (ok)
             for (int k = 0; k < 3; ++k)
                 g_tipLocal[side][k] = state.mTrackingToComponentLocal.m[k][3];
-        BPVR_LOG("controller tip: %s hand (%s): %s%.1f %.1f %.1f cm from the tracking origin", side ? "right" : "left", name[0] ? name : "no model",
-                 ok ? "" : "NOT FOUND -- ", g_tipLocal[side][0] * 100.0f, g_tipLocal[side][1] * 100.0f, g_tipLocal[side][2] * 100.0f);
+        if (changed)
+            BPVR_LOG("controller tip: %s hand (%s): %s%.1f %.1f %.1f cm from the tracking origin%s", side ? "right" : "left", name[0] ? name : "no model",
+                     ok ? "" : "NOT FOUND -- ", g_tipLocal[side][0] * 100.0f, g_tipLocal[side][1] * 100.0f, g_tipLocal[side][2] * 100.0f,
+                     ok ? "" : " (looked for again every 2 s; logged when that changes)");
     }
 }
 
@@ -330,10 +342,8 @@ struct Screen
     D3D11_TEXTURE2D_DESC copyDesc{};
     ID3D11Texture2D* black = nullptr;
     bool shown = false;
-    float boundsU = 1.0f, boundsV = 1.0f; // the texture region last given to the overlay
+    uint64_t copiedSeq = 0;                 // the held frame last copied into it
 };
-// The part of the back buffer the flat screen shows (stereo.cpp FLAT AT WINDOW SIZE: the top-left 1 / render scale).
-std::atomic<float> g_screenU{1.0f}, g_screenV{1.0f};
 
 // RECENTER ON THE FLAT SCREEN (2026-11-27): only the stereo path consumed the Recenter press, so flat (menus, loading,
 // stereo off) it did nothing. Flat, a press re-places the screen ahead of the headset, and the stereo view recentres
@@ -398,32 +408,41 @@ void ShowScreen(::vr::IVRCompositor* compositor, OwnSlots& own, Screen& s, const
         const ::vr::EVROverlayError fe = s.overlay->SetOverlayFlag(s.handle, ::vr::VROverlayFlags_IgnoreTextureAlpha, true);
         BPVR_LOG("menu screen: ignore texture alpha: %d", fe);
     }
+    // FRAME LAYOUT (2026-12-14): the region shown is the held frame's own (stereo.cpp: FLAT AT WINDOW SIZE's top-left
+    // 1 / render scale, or all of it), and only that region is copied, once per new frame -- it was the whole 7680x4320
+    // slot on every loop (120 a second) with the region set as the overlay's bounds, and SteamVR kept a full-size copy.
     D3D11_TEXTURE2D_DESC desc;
     own.tex[own.held]->GetDesc(&desc);
-    if (!s.copy || s.copyDesc.Width != desc.Width || s.copyDesc.Height != desc.Height || s.copyDesc.Format != desc.Format)
+    const float u = std::fmin(1.0f, std::fmax(0.05f, own.heldStamp.screenU));
+    const float v = std::fmin(1.0f, std::fmax(0.05f, own.heldStamp.screenV));
+    const UINT w = std::max<UINT>(1, static_cast<UINT>(std::lround(desc.Width * u)));
+    const UINT h = std::max<UINT>(1, static_cast<UINT>(std::lround(desc.Height * v)));
+    if (!s.copy || s.copyDesc.Width != w || s.copyDesc.Height != h || s.copyDesc.Format != desc.Format)
     {
         SafeRelease(s.copy);
         D3D11_TEXTURE2D_DESC d = desc;
+        d.Width = w;
+        d.Height = h;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
         d.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
         d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         if (FAILED(own.device->CreateTexture2D(&d, nullptr, &s.copy)))
             return;
-        s.copyDesc = desc;
+        s.copyDesc = d;
+        s.copiedSeq = 0;
     }
-    ID3D11DeviceContext* ctx = nullptr;
-    own.device->GetImmediateContext(&ctx);
-    ctx->CopyResource(s.copy, own.tex[own.held]);
-    ctx->Flush();
-    ctx->Release();
-    ::vr::Texture_t tex{s.copy, ::vr::TextureType_DirectX, ::vr::ColorSpace_Auto};
-    s.overlay->SetOverlayTexture(s.handle, &tex);
-    const float u = g_screenU.load(std::memory_order_relaxed), v = g_screenV.load(std::memory_order_relaxed);
-    if (u != s.boundsU || v != s.boundsV)
+    if (s.copiedSeq != own.heldSeq)
     {
-        ::vr::VRTextureBounds_t b{0.0f, 0.0f, u, v};
-        s.overlay->SetOverlayTextureBounds(s.handle, &b);
-        s.boundsU = u;
-        s.boundsV = v;
+        ID3D11DeviceContext* ctx = nullptr;
+        own.device->GetImmediateContext(&ctx);
+        const D3D11_BOX box{0, 0, 0, w, h, 1};
+        ctx->CopySubresourceRegion(s.copy, 0, 0, 0, 0, own.tex[own.held], 0, &box);
+        ctx->Flush();
+        ctx->Release();
+        ::vr::Texture_t tex{s.copy, ::vr::TextureType_DirectX, ::vr::ColorSpace_Auto};
+        s.overlay->SetOverlayTexture(s.handle, &tex);
+        s.copiedSeq = own.heldSeq;
     }
     if (s.shown && hmd.bPoseIsValid && ConsumeRecenterPress())
     {
@@ -545,12 +564,28 @@ void RunSession()
         uint32_t w = 0, h = 0;
         system->GetRecommendedRenderTargetSize(&w, &h);
         BPVR_LOG("SteamVR connected: it recommends %ux%u per eye", w, h);
+    {
+        // MOTION SMOOTHING CHECK (2026-12-14, user: Steam Link has motion smoothing disabled -- can it be forced on?). For
+        // drivers in driver direct mode (wireless streaming) SteamVR only passes the motion smoothing state to the driver
+        // (openvr.h VRCompositor_ReprojectionMotion_Enabled / _ForcedOn: "drivers to optionally respond to"); whether this
+        // headset path supports it is the compositor's own answer.
+        char driver[128] = "?", model[128] = "?";
+        ::vr::ETrackedPropertyError pe = ::vr::TrackedProp_Success;
+        system->GetStringTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_TrackingSystemName_String, driver, sizeof(driver), &pe);
+        system->GetStringTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_ModelNumber_String, model, sizeof(model), &pe);
+        const bool throttling = system->GetBoolTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_Hmd_SupportsAppThrottling_Bool, &pe);
+        const float hz = system->GetFloatTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_DisplayFrequency_Float, &pe);
+        BPVR_LOG("SteamVR: headset driver \"%s\", model \"%s\", %.0f Hz; motion smoothing supported %s, enabled %s; app throttling supported %s", driver, model, hz,
+                 compositor->IsMotionSmoothingSupported() ? "YES" : "no", compositor->IsMotionSmoothingEnabled() ? "yes" : "no", throttling ? "yes" : "no");
+    }
     }
     RefreshEyes(system);
     vrinput::Init(input, system);
+    vrinput::SetRenderModels(static_cast<::vr::IVRRenderModels*>(g_getInterface(::vr::IVRRenderModels_Version, &err))); // (VR HUD report)
     dashboard::Start(screen.overlay);
     skelview::Start(screen.overlay, system);
     slotview::Start(screen.overlay, compositor); // BODY SLOTS view
+    vrhud::Start(screen.overlay, system, compositor); // VR HUD (vrhud.h): its panels on the controllers
     g_connected.store(true);
 
     OwnSlots own;
@@ -597,6 +632,9 @@ void RunSession()
         }
         if (have && own.heldStamp.stereo)
         {
+            // Only take the overlay mutex when there is a screen to hide: HideScreen does nothing once it is hidden, and
+            // the dashboard tab's upload holds this mutex (render review DASH-1). screen is local to this thread.
+            if (screen.shown)
             {
                 std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
                 HideScreen(screen);
@@ -611,6 +649,9 @@ void RunSession()
         }
         else
             SubmitBlack(compositor, own, screen);
+        // VR HUD report (review L6, 2026-12-16): after this frame's Submit, so its IVRInput / render model IPC calls land in
+        // the wait for the next frame, not before a Submit; IVRInput stays on this thread.
+        vrinput::ServiceReport();
 
         ::vr::VREvent_t ev;
         while (system->PollNextEvent(&ev, sizeof(ev)))
@@ -633,6 +674,24 @@ void RunSession()
                 std::lock_guard<std::mutex> lock(g_slots.mutex);
                 dropped = g_slots.dropped;
             }
+            {
+                static unsigned long long nextStats30 = 0;
+                static ::vr::Compositor_CumulativeStats last{};
+                if (now >= nextStats30)
+                {
+                    nextStats30 = now + 30000;
+                    ::vr::Compositor_CumulativeStats cs{};
+                    compositor->GetCumulativeStats(&cs, sizeof(cs));
+                    ::vr::Compositor_FrameTiming ft{};
+                    ft.m_nSize = sizeof(ft);
+                    const bool haveFt = compositor->GetFrameTiming(&ft, 0);
+                    BPVR_LOG("SteamVR compositor (30 s): %u presents, %u re-shown old frames, %u reprojected; last frame flags %08X (motion smoothing %s)",
+                             cs.m_nNumFramePresents - last.m_nNumFramePresents, cs.m_nNumDroppedFrames - last.m_nNumDroppedFrames,
+                             cs.m_nNumReprojectedFrames - last.m_nNumReprojectedFrames, haveFt ? ft.m_nReprojectionFlags : 0u,
+                             haveFt && (ft.m_nReprojectionFlags & ::vr::VRCompositor_ReprojectionMotion) ? "ran" : "did not run");
+                    last = cs;
+                }
+            }
             BPVR_DETAIL("worker: %llu loops, %llu submits, %lld frames dropped so far", static_cast<unsigned long long>(sequence),
                      static_cast<unsigned long long>(submitted), dropped);
         }
@@ -650,6 +709,7 @@ void RunSession()
     }
     ReleaseOwnTextures(own);
     skelview::Stop();
+    vrhud::Stop(); // (VR HUD: its panels destroyed before the slot view's)
     slotview::Stop();
     dashboard::Stop();
     {
@@ -709,12 +769,6 @@ void Start()
     std::call_once(once, [] { std::thread(WorkerThread).detach(); });
 }
 
-void SetScreenRegion(float u, float v)
-{
-    g_screenU.store(u, std::memory_order_relaxed);
-    g_screenV.store(v, std::memory_order_relaxed);
-}
-
 void SetWanted(bool wanted)
 {
     if (g_wanted.exchange(wanted) != wanted)
@@ -758,6 +812,15 @@ bool LatestHands(HeadSample out[2])
     out[0] = g_hands[0];
     out[1] = g_hands[1];
     return g_hands[0].valid || g_hands[1].valid;
+}
+
+bool LatestHeadAndHands(HeadSample* head, HeadSample hands[2])
+{
+    std::lock_guard<std::mutex> lock(g_headMutex);
+    *head = g_head;
+    hands[0] = g_hands[0];
+    hands[1] = g_hands[1];
+    return g_head.valid && (g_hands[0].valid || g_hands[1].valid);
 }
 
 bool GetEyes(EyeInfo out[2])

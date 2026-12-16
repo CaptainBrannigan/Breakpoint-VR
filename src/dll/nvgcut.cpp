@@ -96,10 +96,16 @@ struct Scope
     float cb[16] = {};
     D3D11_VIEWPORT vp{};
     int bit = 7;
+    // PER-CONTEXT DIRTY FLAG (2026-12-15, review NVGCUT-2: MarkDirty locked the global g_m and scanned g_ctx on every game
+    // Dispatch from every recording thread while an NVG was worn): the slot pass's "wanted" flag and frame live here,
+    // lock-free (g_ctx stays only for a context past the 128 scopes).
+    std::atomic<bool> dirty{true};
+    std::atomic<unsigned> frame{~0u};
 };
 constexpr int kScopes = 128;
 Scope g_scopes[kScopes];
 std::atomic<int> g_open{0}; // scopes holding a circle
+Scope* ScopeFor(ID3D11DeviceContext* c, bool create);
 
 // Eye-target clears, per target (v3.1, 17:03 log: 14..18 eye-target clears a frame over 2-3 targets -- one count for all
 // mixed them): each eye-sized stencil target gets a counter slot (0-7) on the GPU; per slot, the clears this frame (CPU)
@@ -112,6 +118,12 @@ int g_slotHistory[kSlots][16] = {};
 int g_slotHistoryAt[kSlots] = {};
 std::atomic<int> g_slotK[kSlots] = {};
 int g_slotMin[kSlots], g_slotMax[kSlots];
+// SLOT AGING (2026-12-15, review NVGCUT-1: a slot, once given to a depth view, was never freed -- the game re-creates its
+// targets at every flat / stereo size change (46 times in the 2026-12-14 session), so after enough of them SlotOf found
+// all 8 taken and returned -1: circles on a dead counter (holes in the wrong eye) and NV through the lenses stopping
+// silently). A slot whose target had no clear for kSlotIdleFrames frames is freed (Frame), its history and K reset.
+constexpr int kSlotIdleFrames = 120;
+int g_slotIdle[kSlots] = {}; // (Present thread)
 // (2026-12-11, stale parts) The counter buffer: 0-7 the eye targets' clears, 8 the goggle slots the slot pass moved this
 // frame (nvg_cut.hlsl), read back a few frames later; no slot moved for a while while the cut is on = the learnt parts may
 // have moved in the index buffer (the goggles streamed back in after a gear change). Then a snapshot of the args slots
@@ -312,6 +324,11 @@ CtxState& StateFor(ID3D11DeviceContext* c)
 
 void MarkDirty(ID3D11DeviceContext* c)
 {
+    if (Scope* s = ScopeFor(c, true)) // (PER-CONTEXT DIRTY FLAG: lock-free)
+    {
+        s->dirty.store(true, std::memory_order_relaxed);
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_m);
     StateFor(c).dirty = true;
 }
@@ -691,11 +708,17 @@ void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn or
         original(c, args, offset);
         return;
     }
-    CtxState& st = StateFor(c);
     const unsigned frame = g_frame.load();
-    const bool slots = st.dirty || st.frame != frame;
-    st.dirty = false;
-    st.frame = frame;
+    bool slots = false;
+    if (Scope* sc = ScopeFor(c, true)) // (PER-CONTEXT DIRTY FLAG; both exchanged: `|`, not `||`)
+        slots = sc->dirty.exchange(false, std::memory_order_relaxed) | (sc->frame.exchange(frame, std::memory_order_relaxed) != frame);
+    else
+    {
+        CtxState& st = StateFor(c);
+        slots = st.dirty || st.frame != frame;
+        st.dirty = false;
+        st.frame = frame;
+    }
     ID3D11Buffer* our = r->ours;
     const ArgsRes res = *r;
     lock.unlock();
@@ -742,6 +765,13 @@ void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn or
                 {
                     std::lock_guard<std::mutex> slotLock(g_m);
                     slot = SlotOf(dsv);
+                }
+                if (slot < 0) // (SLOT AGING: should not happen now -- said, not silent)
+                {
+                    static std::atomic<int> told{0};
+                    if (told.fetch_add(1) < 5)
+                        BPVR_LOG("nvg lens cut: all %d eye-target counter slots taken (depth view %p): this circle's eye can't be picked on the GPU", kSlots,
+                                 static_cast<void*>(dsv));
                 }
                 if (nvp && vp.Width > 0 && vp.Height > 0)
                 {
@@ -803,7 +833,9 @@ void OnClearDsv(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv, UINT flags)
         if (s && s->dsv == dsv)
             EndScope(c, s, !(flags & D3D11_CLEAR_STENCIL)); // (a stencil clear wipes it anyway)
     }
-    if (!g_made.load(std::memory_order_relaxed) || !EyeTarget(dsv))
+    // (2026-12-15, review NVGCUT-2: the eye-target test and the tick pass ran on every eye-target clear forever after the
+    // first NVG use; now only while the cut can draw -- cut on and an NVG worn, LensSplitDraw's own gate)
+    if (!g_made.load(std::memory_order_relaxed) || !settings::kNvgLensCut || !settings::gNvgModelKey || !EyeTarget(dsv))
         return;
     int slot = -1;
     {
@@ -1000,6 +1032,10 @@ bool LensSplitDraw(ID3D11DeviceContext* c, ID3D11PixelShader* outside, ID3D11Pix
     original(c, count, start); // inside: the game's NV / thermal
     c->OMSetDepthStencilState(gameDss, gameRef);
     c->OMSetRenderTargets(n, rtvs, oldDsv);
+    // (2026-12-15, review LS-1: the THERMAL COLOUR FILL call ends on its `inside` shader -- HDRLighting_THERMAL stayed bound
+    // into the game's next draws on this context, and hudeye's PSSetShader hook recorded it as the context's shader)
+    if (inside && inside != nv)
+        c->PSSetShader(nv, nullptr, 0);
     t_own = false;
     if (nv)
         nv->Release();
@@ -1091,11 +1127,17 @@ void Frame()
 {
     g_frame.fetch_add(1);
     // Last frame's clears per eye target; its K = the most common count of its last 16 frames (the circle's eye rule).
+    unsigned idleMask = 0; // (SLOT AGING)
     for (int t = 0; t < kSlots; ++t)
     {
         const int n = g_slotNow[t].exchange(0);
         if (n <= 0)
+        {
+            if (++g_slotIdle[t] >= kSlotIdleFrames)
+                idleMask |= 1u << t;
             continue;
+        }
+        g_slotIdle[t] = 0;
         g_slotHistory[t][g_slotHistoryAt[t]++ % 16] = n;
         g_slotMin[t] = std::min(g_slotMin[t], n);
         g_slotMax[t] = std::max(g_slotMax[t], n);
@@ -1112,6 +1154,35 @@ void Frame()
         }
         if (best > 0)
             g_slotK[t].store(best);
+    }
+    // SLOT AGING (above): the slots idle for kSlotIdleFrames freed -- the depth view forgotten, its history and K reset.
+    if (idleMask)
+    {
+        int freed = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_m);
+            for (int t = 0; t < kSlots; ++t)
+            {
+                if (!(idleMask & (1u << t)))
+                    continue;
+                g_slotIdle[t] = 0;
+                if (!g_slotDsv[t])
+                    continue;
+                g_slotDsv[t] = nullptr;
+                memset(g_slotHistory[t], 0, sizeof(g_slotHistory[t]));
+                g_slotHistoryAt[t] = 0;
+                g_slotK[t].store(2);
+                g_slotMin[t] = 1 << 30;
+                g_slotMax[t] = 0;
+                int expected = t;
+                g_lensSlot.compare_exchange_strong(expected, -1); // (NV ONLY THROUGH THE LENSES: the next circle names its slot again)
+                ++freed;
+            }
+        }
+        static int told = 0;
+        if (freed && told++ < 20)
+            BPVR_LOG("nvg lens cut: %d eye-target counter slot(s) freed (no clear for %d frames: the game re-made its targets, or no NVG)", freed,
+                     kSlotIdleFrames);
     }
     // The immediate context: its circle gone, the GPU's view counters back to 0 for the next frame.
     if (g_made.load() && g_device)

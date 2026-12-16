@@ -44,6 +44,11 @@ enum class Phase
 void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key);
 
 bool Seated();                 // attached to a seat (any phase but None)
+// SEAT ZERO (stereo.cpp, 2026-12-15 batch 3): the seat attaches so far -- bumped at each "vehicle: boarded seat" (a new attach or
+// another seat), so a once-per-boarding step can key on it. Any thread.
+unsigned AttachCount();
+// VEHICLE STATE AGE (vehicle.cpp): the state was updated in the last 0.5 s. Any thread (the XInput side, hooks.cpp).
+bool StateCurrent();
 Phase CurrentPhase();
 Type CurrentType();
 const char* TypeName(Type t);

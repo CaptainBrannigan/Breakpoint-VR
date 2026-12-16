@@ -18,8 +18,6 @@ namespace bpvr::vr {
 void Start();                  // once, from the DLL's init thread
 void SetWanted(bool wanted);   // any thread
 bool IsConnected();
-// Any thread: the part of the back buffer the flat screen shows, from its top-left corner (fractions; 1, 1 = all).
-void SetScreenRegion(float u, float v);
 
 // Newest head pose from WaitGetPoses, SteamVR tracking space (column-major 3x4).
 struct HeadSample
@@ -31,6 +29,8 @@ struct HeadSample
 bool LatestHead(HeadSample* out);
 // Both controllers (left, right) from the same sample, device pose, SteamVR tracking space. True if either is valid.
 bool LatestHands(HeadSample out[2]);
+// HANDS AT THE SOLVE (2026-12-16): the head and both controllers of the newest sample, under one lock (never mixed).
+bool LatestHeadAndHands(HeadSample* head, HeadSample hands[2]);
 // CONTROLLER TIP: the render model's "tip" in the controller's own frame (OpenVR axes: x right, y up, z back; m).
 bool ControllerTip(int side, float out[3]);
 // CONTROLLER BASE: the render model's "base" (its bottom end), same frame. False when the model has none.
@@ -95,6 +95,11 @@ struct FrameStamp
     float camAxes[2][9] = {};
     float camTan[2][4] = {};
     ScopeStamp scope;
+    // FRAME LAYOUT (stereo.cpp, 2026-12-14): flat, the part of the back buffer the headset's screen shows, from its
+    // top-left corner (fractions; 1, 1 = all) -- this frame's own (FLAT AT WINDOW SIZE: the window's region). skip: the
+    // frame isn't shown (the headset keeps the last one).
+    float screenU = 1.0f, screenV = 1.0f;
+    bool skip = false;
 };
 
 // Present thread. Copies the back buffer (both eyes side by side) into a hand-off slot with its stamp. Never waits.

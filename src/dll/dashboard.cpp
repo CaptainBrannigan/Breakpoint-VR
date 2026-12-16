@@ -6,6 +6,10 @@
 #include "../../third_party/openvr/headers/openvr.h"
 
 #include <windows.h>
+#include <d3d11.h>
+#ifdef small
+#undef small // (rpcndr.h, via d3d11.h, defines small as char; DrawMenu has a font of that name)
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -73,6 +77,67 @@ bool Inside(const RECT& r, float x, float y)
     return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
 
+// UPLOAD OUTSIDE THE OVERLAY LOCK (2026-12-15, review DASH-1). The tab's 2400x1200 image went up with SetOverlayRaw --
+// 11.5 MB through SteamVR -- while holding the overlay mutex, which the VR submit loop takes every frame: while the tab was
+// open, every redraw (each 500 ms, each hover change, click and scroll) held the headset's submits back. Now:
+//  - an image the same as the last one uploaded isn't uploaded again (the 500 ms redraws mostly are);
+//  - the image goes into a texture of the tab's own D3D11 device (two shared textures in turn, as skelview.cpp does) and
+//    only the hand-over, SetOverlayTexture, is under the lock; SetOverlayRaw stays the fallback when no device can be made.
+struct OverlayGpu
+{
+    ID3D11Device* device = nullptr;
+    ID3D11DeviceContext* context = nullptr;
+    ID3D11Texture2D* tex[2] = {};
+    int next = 0;
+    bool tried = false, ok = false;
+    bool Init(int w, int h)
+    {
+        if (tried)
+            return ok;
+        tried = true;
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
+        if (FAILED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 1, D3D11_SDK_VERSION, &device, nullptr, &context)))
+        {
+            BPVR_LOG("dashboard tab: no D3D11 device of its own -- uploads stay SetOverlayRaw");
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = static_cast<UINT>(w);
+        d.Height = static_cast<UINT>(h);
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        d.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        for (ID3D11Texture2D*& t : tex)
+            if (FAILED(device->CreateTexture2D(&d, nullptr, &t)))
+            {
+                BPVR_LOG("dashboard tab: overlay textures NOT made -- uploads stay SetOverlayRaw");
+                Release();
+                return false;
+            }
+        ok = true;
+        return true;
+    }
+    void Release()
+    {
+        for (ID3D11Texture2D*& t : tex)
+            if (t)
+            {
+                t->Release();
+                t = nullptr;
+            }
+        if (context)
+            context->Release();
+        if (device)
+            device->Release();
+        context = nullptr;
+        device = nullptr;
+        ok = false;
+    }
+};
+
 class Canvas
 {
 public:
@@ -135,7 +200,8 @@ public:
         SelectClipRgn(m_dc, region);
         DeleteObject(region);
     }
-    void Upload(::vr::VROverlayHandle_t handle)
+    // gpu: the tab's own textures (UPLOAD OUTSIDE THE OVERLAY LOCK); null or not made = SetOverlayRaw under the lock.
+    void Upload(::vr::VROverlayHandle_t handle, OverlayGpu* gpu = nullptr)
     {
         GdiFlush();
         const uint8_t* s = m_bits;
@@ -146,6 +212,21 @@ public:
             d[1] = s[1];
             d[2] = s[0];
             d[3] = 255;
+        }
+        // (the same image as the last upload: nothing to send)
+        if (m_last.size() == m_rgba.size() && memcmp(m_last.data(), m_rgba.data(), m_rgba.size()) == 0)
+            return;
+        m_last = m_rgba;
+        if (gpu && gpu->Init(m_w, m_h))
+        {
+            ID3D11Texture2D* t = gpu->tex[gpu->next];
+            gpu->next ^= 1;
+            gpu->context->UpdateSubresource(t, 0, nullptr, m_rgba.data(), static_cast<UINT>(m_w) * 4, 0);
+            gpu->context->Flush();
+            ::vr::Texture_t vt{t, ::vr::TextureType_DirectX, ::vr::ColorSpace_Auto};
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_overlay->SetOverlayTexture(handle, &vt);
+            return;
         }
         std::lock_guard<std::mutex> lock(g_mutex);
         g_overlay->SetOverlayRaw(handle, m_rgba.data(), m_w, m_h, 4);
@@ -158,6 +239,7 @@ private:
     HGDIOBJ m_old = nullptr;
     uint8_t* m_bits = nullptr;
     std::vector<uint8_t> m_rgba;
+    std::vector<uint8_t> m_last; // (the last image uploaded)
 };
 
 HFONT MakeFont(int height, int weight)
@@ -478,6 +560,7 @@ void ThreadProc()
         thumb.Text("VR", bottom, big, kText, DT_CENTER);
         thumb.Upload(g_thumb);
     }
+    OverlayGpu gpu; // (UPLOAD OUTSIDE THE OVERLAY LOCK: made at the first upload, on this thread)
     bool dirty = true;
     unsigned long long lastDraw = 0;
     while (!g_stop.load())
@@ -534,7 +617,7 @@ void ThreadProc()
         if (visible && (dirty || now - lastDraw >= 500))
         {
             DrawMenu(menu);
-            menu.Upload(g_main);
+            menu.Upload(g_main, &gpu);
             dirty = false;
             lastDraw = now;
             // After a scroll the rows moved under the laser: hover what is there now (drawn on the next pass).
@@ -547,10 +630,13 @@ void ThreadProc()
         }
         Sleep(visible ? 15 : 100);
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_overlay->DestroyOverlay(g_main);
-    g_overlay->DestroyOverlay(g_thumb);
-    g_main = g_thumb = ::vr::k_ulOverlayHandleInvalid;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_overlay->DestroyOverlay(g_main);
+        g_overlay->DestroyOverlay(g_thumb);
+        g_main = g_thumb = ::vr::k_ulOverlayHandleInvalid;
+    }
+    gpu.Release(); // (after the overlay that showed its textures is gone)
 }
 
 } // namespace

@@ -56,8 +56,8 @@ struct Resources
     ID3D11Texture2D* blend = nullptr;
     ID3D11RenderTargetView* blendRtv = nullptr;
     ID3D11ShaderResourceView* blendView = nullptr;
-    ID3D11Texture2D* rtvFor = nullptr;
-    ID3D11RenderTargetView* backRtv = nullptr;
+    // (the back buffer's cached view, rtvFor / backRtv, REMOVED 2026-12-15, review BB-1: it held a reference to the swap
+    // chain's buffer for the session, and DXGI's ResizeBuffers fails while one lives -- made in Draw now, released at its end)
 };
 Resources g_res;
 
@@ -71,8 +71,6 @@ void ReleaseSized()
     SafeRelease(g_res.blendView);
     SafeRelease(g_res.blendRtv);
     SafeRelease(g_res.blend);
-    SafeRelease(g_res.backRtv);
-    g_res.rtvFor = nullptr;
     g_res.w = g_res.h = 0;
 }
 
@@ -152,7 +150,7 @@ bool MakeTarget(ID3D11Device* d, UINT w, UINT h, DXGI_FORMAT f, ID3D11Texture2D*
     return SUCCEEDED(d->CreateShaderResourceView(*tex, nullptr, view));
 }
 
-bool EnsureSized(ID3D11Device* d, ID3D11Texture2D* back, const D3D11_TEXTURE2D_DESC& bb)
+bool EnsureSized(ID3D11Device* d, const D3D11_TEXTURE2D_DESC& bb)
 {
     if (g_res.w != bb.Width || g_res.h != bb.Height || g_res.format != bb.Format || !g_res.copy)
     {
@@ -169,16 +167,6 @@ bool EnsureSized(ID3D11Device* d, ID3D11Texture2D* back, const D3D11_TEXTURE2D_D
         }
         g_res.w = bb.Width;
         g_res.h = bb.Height;
-    }
-    if (g_res.rtvFor != back || !g_res.backRtv)
-    {
-        SafeRelease(g_res.backRtv);
-        g_res.rtvFor = back;
-        if (FAILED(d->CreateRenderTargetView(back, nullptr, &g_res.backRtv)))
-        {
-            g_res.rtvFor = nullptr;
-            return false;
-        }
     }
     return true;
 }
@@ -270,9 +258,22 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
         return;
     D3D11_TEXTURE2D_DESC bb{};
     backBuffer->GetDesc(&bb);
-    if (bb.SampleDesc.Count != 1 || !EnsureSized(device, backBuffer, bb))
+    if (bb.SampleDesc.Count != 1 || !EnsureSized(device, bb))
         return;
-    context->CopyResource(g_res.copy, backBuffer);
+    ID3D11RenderTargetView* backRtv = nullptr; // (BB-1: this frame's view of the back buffer, released at the end)
+    if (FAILED(device->CreateRenderTargetView(backBuffer, nullptr, &backRtv)) || !backRtv)
+        return;
+    // HALF COPY (2026-12-15, review SC-1): with alternating eye only the half rendered this frame is processed -- only it
+    // is copied, with 64 pixels of the other half (the edge search / blend read a little across the seam, as before).
+    if (n == 1)
+    {
+        const UINT hw = bb.Width / 2, margin = hw < 64 ? hw : 64;
+        const UINT left = halves[0] == 0 ? 0 : hw - margin, right = halves[0] == 0 ? hw + margin : bb.Width;
+        const D3D11_BOX src{left, 0, 0, right, bb.Height, 1};
+        context->CopySubresourceRegion(g_res.copy, 0, left, 0, 0, backBuffer, 0, &src);
+    }
+    else
+        context->CopyResource(g_res.copy, backBuffer);
     SavedPipeline saved;
     saved.Take(context);
     const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -314,7 +315,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
         context->PSSetShader(g_res.ps[1], nullptr, 0);
         context->Draw(3, 0);
         // 3 blend into the back buffer
-        context->OMSetRenderTargets(1, &g_res.backRtv, nullptr);
+        context->OMSetRenderTargets(1, &backRtv, nullptr);
         ID3D11ShaderResourceView* blendIn[5] = {g_res.copyView, nullptr, nullptr, nullptr, g_res.blendView};
         context->PSSetShaderResources(0, 5, blendIn);
         context->VSSetShader(g_res.vs[2], nullptr, 0);
@@ -325,6 +326,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     ID3D11Buffer* noCb = nullptr;
     context->VSSetConstantBuffers(0, 1, &noCb);
     saved.GiveBack(context);
+    backRtv->Release(); // (BB-1)
     static bool logged = false;
     if (!logged)
     {

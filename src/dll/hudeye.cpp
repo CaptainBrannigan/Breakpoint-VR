@@ -2,6 +2,7 @@
 #include "culltrace.h"
 #include "game.h"
 #include "nvgcut.h"
+#include "vrs.h"
 #include "nvg.h"
 
 #include "log.h"
@@ -19,7 +20,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <map>
@@ -95,7 +99,7 @@ struct Ctx
     std::atomic<ID3D11DeviceContext*> key{nullptr};
     ID3D11RenderTargetView* rtv = nullptr;
     ID3D11Resource* rtRes = nullptr; // compared by pointer only (no reference held)
-    ID3D11Resource* rtRes1 = nullptr; // (RETICLE LAYER: the second render target, when two are bound)
+    // (rtRes1, the second render target, REMOVED 2026-12-15, review HE-3: written on every bind, never read)
     bool rtLayer = false; // (RETICLE LAYER: a bound render target is the layer -- checked on the view itself, not the cache)
     bool onBack = false;
     unsigned rtW = 0, rtH = 0, rtFmt = 0;
@@ -232,9 +236,19 @@ void Classify(Ctx& s, ID3D11RenderTargetView* v)
     r.rtv.store(v, std::memory_order_release);
 }
 
+// RTV CACHE FLUSH (2026-12-15, review HE-3): the cache is keyed by the view's address only, and the game re-creates its
+// whole render-target set at every flat <-> stereo size change -- a new view at an old address would hand back the old
+// texture and size until the ring evicted it (a misclassified HUD draw). Present calls this when stereo / AER flips.
+void FlushRtvCache()
+{
+    for (RtvInfo& r : g_rtvs)
+        r.rtv.store(nullptr, std::memory_order_release);
+}
+
 namespace reticlelayer {
 bool IsLayer(ID3D11Resource* r);
 extern std::atomic<ID3D11Resource*> g_layer;
+extern std::atomic<unsigned long long> g_lastComposite;
 } // namespace reticlelayer
 
 void Bind(Ctx& s, unsigned count, ID3D11RenderTargetView* const* views)
@@ -243,7 +257,11 @@ void Bind(Ctx& s, unsigned count, ID3D11RenderTargetView* const* views)
         return;
     s.rtv = count && views ? views[0] : nullptr;
     s.rtLayer = false;
-    if (reticlelayer::g_layer.load(std::memory_order_relaxed) && views)
+    // (2026-12-15, review HE-3) The per-view layer check (GetResource + Release on every bound view, thousands of interlocked
+    // pairs a frame on the shared G-buffer targets) only while a layer was composited in the last 3 s: IsLayer is false for
+    // every slot otherwise (each slot's tick <= the last composite's), so skipping it changes nothing.
+    if (reticlelayer::g_layer.load(std::memory_order_relaxed) && views &&
+        GetTickCount64() - reticlelayer::g_lastComposite.load(std::memory_order_relaxed) < 3000)
         for (unsigned i = 0; i < count && i < 8; ++i)
             if (views[i])
             {
@@ -254,15 +272,6 @@ void Bind(Ctx& s, unsigned count, ID3D11RenderTargetView* const* views)
                 if (reticlelayer::IsLayer(r))
                     s.rtLayer = true;
             }
-    s.rtRes1 = nullptr;
-    if (count > 1 && views && views[1])
-    {
-        ID3D11Resource* r1 = nullptr;
-        views[1]->GetResource(&r1);
-        if (r1)
-            r1->Release();
-        s.rtRes1 = r1;
-    }
     Classify(s, s.rtv);
 }
 
@@ -271,7 +280,6 @@ void Reset(Ctx& s)
     s.rtv = nullptr;
     s.rtRes = nullptr;
     s.rtLayer = false;
-    s.rtRes1 = nullptr;
     s.onBack = false;
     s.rtW = s.rtH = s.rtFmt = 0;
     s.nvp = s.nsc = 0;
@@ -435,11 +443,48 @@ std::mutex g_m;
 std::vector<uintptr_t> g_queue;
 std::map<uintptr_t, uint64_t> g_done;
 Flight g_flights[kFlights];
+// HASH WORKER (2026-12-15, review RH-1: a blocking Map two Presents after the copy could wait on the GPU, and the byte-wise
+// FNV over up to 1-4 MB ran on the game thread). The Map is DO_NOT_WAIT now (retried at the next Presents, blocking only
+// after 30 of them), the mapped rows are copied out and hashed on a worker thread -- the same FNV-1a over the same bytes in
+// the same order, so the checksums (reticle identities across sessions) are unchanged. (under g_m)
+struct HashJob
+{
+    uintptr_t view = 0;
+    std::vector<uint8_t> bytes; // the top mip's rows, packed
+};
+std::deque<HashJob> g_jobs;
+std::set<uintptr_t> g_hashing; // views copied out, waiting for / in the worker
+std::condition_variable g_jobCv;
+constexpr int kMapRetries = 30; // Presents a still-drawing copy is retried without waiting
+
+void HashWorker()
+{
+    for (;;)
+    {
+        HashJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_m);
+            g_jobCv.wait(lock, [] { return !g_jobs.empty(); });
+            job = std::move(g_jobs.front());
+            g_jobs.pop_front();
+        }
+        uint64_t h = 1469598103934665603ull;
+        bool any = false;
+        for (const uint8_t b : job.bytes)
+        {
+            h = (h ^ b) * 1099511628211ull;
+            any = any || b;
+        }
+        std::lock_guard<std::mutex> lock(g_m);
+        g_done[job.view] = !any ? kEmpty : (h <= kEmpty ? kEmpty + 1 : h);
+        g_hashing.erase(job.view);
+    }
+}
 
 void Request(uintptr_t view)
 {
     std::lock_guard<std::mutex> lock(g_m);
-    if (g_done.count(view) || std::find(g_queue.begin(), g_queue.end(), view) != g_queue.end() || g_queue.size() >= 512)
+    if (g_done.count(view) || g_hashing.count(view) || std::find(g_queue.begin(), g_queue.end(), view) != g_queue.end() || g_queue.size() >= 512)
         return;
     for (const Flight& f : g_flights)
         if (f.view == view)
@@ -497,32 +542,40 @@ void Frame(ID3D11Resource* backBuffer)
         dev->Release();
         return;
     }
+    static std::once_flag workerOnce;
+    std::call_once(workerOnce, [] { std::thread(HashWorker).detach(); });
     for (Flight& f : g_flights)
     {
-        // a copy made two frames ago: read and hash it
+        // a copy made two frames ago: read it (without waiting for the GPU while it may still be drawing), hash it on the worker
         if (f.staging && ++f.wait >= 2)
         {
             D3D11_MAPPED_SUBRESOURCE m{};
-            uint64_t h = 1469598103934665603ull;
-            bool any = false, ok = false;
-            if (SUCCEEDED(imm->Map(f.staging, 0, D3D11_MAP_READ, 0, &m)))
+            const HRESULT hr = imm->Map(f.staging, 0, D3D11_MAP_READ, f.wait < 2 + kMapRetries ? D3D11_MAP_FLAG_DO_NOT_WAIT : 0, &m);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+                continue; // (the next Present tries again)
+            const bool ok = SUCCEEDED(hr) && m.pData;
+            HashJob job;
+            job.view = f.view;
+            if (ok)
             {
+                job.bytes.resize(static_cast<size_t>(f.rows) * f.rowBytes);
                 for (unsigned y = 0; y < f.rows; ++y)
-                {
-                    const uint8_t* row = static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch;
-                    for (unsigned x = 0; x < f.rowBytes; ++x)
-                    {
-                        h = (h ^ row[x]) * 1099511628211ull;
-                        any = any || row[x];
-                    }
-                }
+                    memcpy(job.bytes.data() + static_cast<size_t>(y) * f.rowBytes, static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch,
+                           f.rowBytes);
                 imm->Unmap(f.staging, 0);
-                ok = true;
             }
             {
                 std::lock_guard<std::mutex> lock(g_m);
-                g_done[f.view] = !ok || !any ? kEmpty : (h <= kEmpty ? kEmpty + 1 : h);
+                if (ok)
+                {
+                    g_hashing.insert(f.view);
+                    g_jobs.push_back(std::move(job));
+                }
+                else
+                    g_done[f.view] = kEmpty;
             }
+            if (ok)
+                g_jobCv.notify_one();
             f.staging->Release();
             f.staging = nullptr;
             f.view = 0;
@@ -606,32 +659,59 @@ void* g_convLogged = nullptr;
 std::atomic<bool> g_convPage{false};      // the conversation page itself is up (g_convUp: or a cutscene)
 std::atomic<int> g_convPlayFrames{0};     // frames of gameplay the baseline was learnt over
 std::set<unsigned long long> g_backdropIds;
-bool g_backdropLoaded = false;
 std::set<void*> g_sceneLogged;
-void LoadBackdropIds() // (g_convMutex held)
+// BACKDROP FILE OFF THE RENDER THREADS (2026-12-15, review: the load / save opened bpvr_backdrop.txt -- ~80 ms per open on
+// this machine -- on a recording thread while holding g_convMutex, which every Draw(6) into the UI target takes). The file
+// is read by a worker at Install and merged in; each save is a worker that writes the set as it is when it runs.
+std::mutex g_backdropFileMutex; // (taken before g_convMutex, never inside it)
+void LoadBackdropIdsAsync()
 {
-    if (g_backdropLoaded)
-        return;
-    g_backdropLoaded = true;
-    FILE* f = nullptr;
-    if (fopen_s(&f, (bpvr::ModuleFolder() + "bpvr_backdrop.txt").c_str(), "r") || !f)
-        return;
-    unsigned long long id = 0;
-    while (fscanf_s(f, "%llx", &id) == 1)
-        if (id)
-            g_backdropIds.insert(id);
-    fclose(f);
-    BPVR_LOG("conversation backdrop: %zu shader id(s) known from bpvr_backdrop.txt", g_backdropIds.size());
+    std::thread([] {
+        std::set<unsigned long long> ids;
+        {
+            std::lock_guard<std::mutex> fileLock(g_backdropFileMutex);
+            FILE* f = nullptr;
+            if (fopen_s(&f, (bpvr::ModuleFolder() + "bpvr_backdrop.txt").c_str(), "r") || !f)
+                return;
+            unsigned long long id = 0;
+            while (fscanf_s(f, "%llx", &id) == 1)
+                if (id)
+                    ids.insert(id);
+            fclose(f);
+        }
+        size_t n = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_convMutex);
+            g_backdropIds.insert(ids.begin(), ids.end());
+            n = g_backdropIds.size();
+        }
+        BPVR_LOG("conversation backdrop: %zu shader id(s) known from bpvr_backdrop.txt", n);
+    }).detach();
 }
-void SaveBackdropIds() // (g_convMutex held)
+void SaveBackdropIdsAsync() // (any thread; not with g_convMutex needed -- the worker takes it)
 {
-    FILE* f = nullptr;
-    if (fopen_s(&f, (bpvr::ModuleFolder() + "bpvr_backdrop.txt").c_str(), "w") || !f)
-        return;
-    for (unsigned long long id : g_backdropIds)
-        fprintf(f, "%016llX\n", id);
-    fclose(f);
+    std::thread([] {
+        std::lock_guard<std::mutex> fileLock(g_backdropFileMutex);
+        std::set<unsigned long long> ids;
+        {
+            std::lock_guard<std::mutex> lock(g_convMutex);
+            ids = g_backdropIds;
+        }
+        FILE* f = nullptr;
+        if (fopen_s(&f, (bpvr::ModuleFolder() + "bpvr_backdrop.txt").c_str(), "w") || !f)
+            return;
+        for (unsigned long long id : ids)
+            fprintf(f, "%016llX\n", id);
+        fclose(f);
+    }).detach();
 }
+// TWO SIGHTINGS (2026-12-15, review HE-4: one sighting in one conversation saved an id for good -- then skipped in every
+// cutscene of every later session, with no reset). A candidate is learnt only once it was seen in 2 separate conversations
+// (g_convIndex counts the conversation pages); an id later drawn in normal gameplay is dropped again (the backdrop never
+// draws there); the dashboard's "Forget the learnt backdrop passes" clears them all. (under g_convMutex)
+std::atomic<int> g_convIndex{0};
+std::map<unsigned long long, std::pair<int, int>> g_backdropSeen; // id -> (the last conversation it was seen in, conversations)
+std::set<void*> g_playChecked;                                     // gameplay shaders already checked against the learnt ids
 bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
 {
     if (what != 'D' || count != 6 || !s.ps || !s.rtRes)
@@ -640,36 +720,66 @@ bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
     ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
     if (s.rtRes != ui && s.rtRes != ui2)
         return false;
-    std::lock_guard<std::mutex> lock(g_convMutex);
+    std::unique_lock<std::mutex> lock(g_convMutex);
     if (!g_convUp.load(std::memory_order_relaxed))
     {
         if (g_convBase.size() < 64)
             g_convBase.insert(s.ps);
+        // (TWO SIGHTINGS) a learnt id drawn in gameplay isn't the backdrop: dropped (each gameplay shader checked once)
+        if (!g_backdropIds.empty() && g_playChecked.size() < 256 && g_playChecked.insert(s.ps).second)
+        {
+            const unsigned long long id = bpvr::nvg::ShaderId(s.ps);
+            g_backdropSeen.erase(id);
+            if (id && g_backdropIds.erase(id))
+            {
+                const size_t left = g_backdropIds.size();
+                lock.unlock();
+                SaveBackdropIdsAsync();
+                BPVR_LOG("conversation backdrop: shader id %016llX drawn in gameplay -- not the backdrop: forgotten (%zu known)", id, left);
+            }
+        }
         return false;
     }
     if (nvg::LightingVariant(static_cast<ID3D11PixelShader*>(s.ps)) >= 0) // (never the lighting)
         return false;
-    LoadBackdropIds();
     const bool page = g_convPage.load(std::memory_order_relaxed), cut = bpvr::game::CutsceneOn();
     const bool inBase = g_convBase.count(s.ps) != 0;
     const unsigned long long id = bpvr::nvg::ShaderId(s.ps);
     bool known = id && g_backdropIds.count(id);
-    // Learnt by watching, skipped or not: in a conversation, a pass the baseline (10 s of gameplay or more) never saw.
+    // Learnt by watching, skipped or not: in a conversation, a pass the baseline (10 s of gameplay or more) never saw --
+    // (2026-12-15, TWO SIGHTINGS) in 2 separate conversations before it is saved.
     if (page && !inBase && !known && id && g_convPlayFrames.load(std::memory_order_relaxed) >= 600)
     {
-        g_backdropIds.insert(id);
-        SaveBackdropIds();
-        known = true;
-        BPVR_LOG("conversation backdrop: shader id %016llX learnt (pixel shader %p; saved in bpvr_backdrop.txt, %zu known)", id, s.ps, g_backdropIds.size());
+        const int conv = g_convIndex.load(std::memory_order_relaxed);
+        auto it = g_backdropSeen.find(id);
+        if (it == g_backdropSeen.end() && g_backdropSeen.size() < 64)
+            it = g_backdropSeen.emplace(id, std::make_pair(-1, 0)).first;
+        if (it != g_backdropSeen.end() && it->second.first != conv)
+        {
+            it->second.first = conv;
+            if (++it->second.second >= 2)
+            {
+                g_backdropIds.insert(id);
+                g_backdropSeen.erase(it);
+                known = true;
+                SaveBackdropIdsAsync(); // (the worker waits for g_convMutex: it writes the set with this id)
+                BPVR_LOG("conversation backdrop: shader id %016llX learnt (pixel shader %p, seen in 2 conversations; saved in bpvr_backdrop.txt, %zu known)",
+                         id, s.ps, g_backdropIds.size());
+            }
+            else
+                BPVR_LOG("conversation backdrop: shader id %016llX new in this conversation (pixel shader %p) -- learnt if it is seen in another one", id,
+                         s.ps);
+        }
     }
     if (!page && cut && !inBase && g_sceneLogged.size() < 40 && g_sceneLogged.insert(s.ps).second)
         BPVR_LOG("cutscene: full-screen pass into the final image with pixel shader %p, id %016llX -- %s", s.ps, id,
                  known ? "the known conversation backdrop" : "not a known backdrop: left alone");
     if (settings::kConversationBackdrop)
         return false;
-    // A conversation: first person only (Third Person keeps the game's), a pass new to the baseline or a known backdrop.
+    // A conversation (whatever the profile: Third Person is in force there): a pass new to the baseline or a known backdrop.
     // A cutscene: whatever the profile, a known backdrop only.
-    const bool skip = page ? (settings::FirstPersonFeatures() && (!inBase || known)) : (cut && known);
+    // (2026-12-14, review: without a learnt baseline every pass is "new", so the not-in-baseline rule waits for 10 s of gameplay.)
+    const bool skip = page ? (known || (!inBase && g_convPlayFrames.load(std::memory_order_relaxed) >= 600)) : (cut && known); // (a conversation whatever the profile)
     if (!skip)
         return false;
     g_convSkipped.fetch_add(1, std::memory_order_relaxed);
@@ -945,6 +1055,7 @@ template <int K>
 void STDMETHODCALLTYPE ClearStateDetour(ID3D11DeviceContext* c)
 {
     nvgcut::OnClearState(c); // (NVG LENS CUT)
+    vrs::OnEndOfList(c);       // (VARIABLE-RATE SHADING: off before the state is cleared)
     Reset(Get(c));
     g_orig[K].clearState(c);
 }
@@ -952,6 +1063,7 @@ template <int K>
 HRESULT STDMETHODCALLTYPE FinishDetour(ID3D11DeviceContext* c, BOOL restore, ID3D11CommandList** list)
 {
     nvgcut::OnFinish(c); // (NVG LENS CUT: the circle cleared before the list ends)
+    vrs::OnEndOfList(c); // (VARIABLE-RATE SHADING: off before the list ends)
     Ctx& s = Get(c);
     if (s.applied) // our shift must not leak into the list's end state
         Restore(c, s, g_orig[K]);
@@ -974,7 +1086,11 @@ void STDMETHODCALLTYPE RtsUavsDetour(ID3D11DeviceContext* c, UINT n, ID3D11Rende
 {
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         nvgcut::OnSetTargets(c, d); // (NVG LENS CUT: a new depth target ends the circle's scope)
-    Bind(Get(c), n, v);
+    if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+        vrs::OnSetTargets(c, n, v); // (VARIABLE-RATE SHADING)
+    // (2026-12-15, review HE-3: gated as OnSetTargets is -- this path ran Bind on every call, shift on or off)
+    if (g_on.load(std::memory_order_relaxed) || g_dumping.load(std::memory_order_relaxed) || reticlelayer::g_layer.load(std::memory_order_relaxed))
+        Bind(Get(c), n, v);
     g_orig[K].rtsUavs(c, n, v, d, us, un, u, ui);
 }
 
@@ -1097,37 +1213,64 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
              pick ? (pick == old ? " (same)" : " (found)") : old ? " (kept)" : " (NONE found: the HUD isn't moved)");
     if (!writeFile)
         return;
-    const std::string path = ModuleFolder() + "bpvr_hud_draws.txt";
-    FILE* f = nullptr;
-    // (2026-12-14: it had grown to 506 MB over the sessions -- started fresh at each session's first dump now)
-    static bool firstThisSession = true;
-    if (fopen_s(&f, path.c_str(), firstThisSession ? "w" : "a") != 0 || !f)
-        return;
-    firstThisSession = false;
-    SYSTEMTIME tm;
-    GetLocalTime(&tm);
-    fprintf(f, "===== %02d:%02d:%02d HUD draw dump: %u draws in one frame (back buffer %ux%u %p); shift left eye %+.4f, right eye %+.4f of the eye's "
-               "width, %+.4f of its height; UI target %p.\n",
-            tm.wHour, tm.wMinute, tm.wSecond, n, bw, bh, static_cast<void*>(back), fx[0], fx[1], fy, static_cast<void*>(g_uiTarget.load()));
-    fprintf(f, "-- targets (draws, non-indexed <= 6 vertex draws from 0, indexed):\n");
-    for (const Target& t : targets)
-        fprintf(f, "   %p %ux%u fmt %u: %u draws, %u small non-indexed, %u indexed%s%s\n", static_cast<void*>(t.res), t.w, t.h, t.fmt, t.draws, t.fullOnly,
-                t.indexed, t.res == back ? "  BACK BUFFER" : "", (t.res == g_uiTarget.load() || t.res == g_uiTarget2.load()) ? "  UI TARGET" : "");
-    fprintf(f, "-- draws: kind (I DrawIndexed, D Draw, i / d instanced) count start [base / instances] | viewport | shaders | target | scissors | "
-               "shifted for eye (1 left, 2 right)\n");
-    for (unsigned i = 0; i < n; ++i)
+    // DUMP ON A WORKER (2026-12-15, review HE-1: the fopen / ~4000 fprintf / fclose here ran at Present on the game thread,
+    // 80-95 ms each in the 2026-12-14 log). What the file needs is copied now (the records, the targets, the UI targets and
+    // the time) and a worker thread formats and writes it; dumps from one session go to the file in order (one mutex).
+    struct Dump
     {
-        const Rec& r = g_rec[i];
-        fprintf(f, "%5u ctx %2d %c %6u %6u %4u | vp %6.0f %5.0f %6.0f x %5.0f | vs %p ps %p | rt %p %ux%u fmt %u%s | sc %d | eye %d\n", r.seq, r.slot,
-                r.kind, r.a0, r.a1, r.a2, r.x, r.y, r.w, r.h, r.vs, r.ps, static_cast<void*>(r.rtRes), r.rtW, r.rtH, r.rtFmt, r.onBack ? " BACK" : "",
-                r.nsc, r.shifted);
-        if (r.onBack || r.srvRes[0] || r.srvRes[1])
-            for (int k = 0; k < kSrvs; ++k)
-                if (r.srvRes[k])
-                    fprintf(f, "        t%d = %p %ux%u fmt %u\n", k, static_cast<void*>(r.srvRes[k]), r.srvW[k], r.srvH[k], r.srvFmt[k]);
-    }
-    fclose(f);
-    BPVR_LOG("hud per eye: %u draws written to %s", n, path.c_str());
+        std::vector<Rec> recs;
+        std::vector<Target> targets;
+        ID3D11Resource *back, *ui, *ui2;
+        unsigned bw, bh;
+        float fx0, fx1, fy;
+        SYSTEMTIME tm;
+    };
+    auto dump = std::make_shared<Dump>();
+    dump->recs.assign(g_rec.begin(), g_rec.begin() + n);
+    dump->targets = targets;
+    dump->back = back;
+    dump->ui = g_uiTarget.load();
+    dump->ui2 = g_uiTarget2.load();
+    dump->bw = bw;
+    dump->bh = bh;
+    dump->fx0 = fx[0];
+    dump->fx1 = fx[1];
+    dump->fy = fy;
+    GetLocalTime(&dump->tm);
+    std::thread([dump] {
+        static std::mutex fileMutex;
+        // (2026-12-14: it had grown to 506 MB over the sessions -- started fresh at each session's first dump now)
+        static bool firstThisSession = true;
+        std::lock_guard<std::mutex> lock(fileMutex);
+        const std::string path = ModuleFolder() + "bpvr_hud_draws.txt";
+        FILE* f = nullptr;
+        if (fopen_s(&f, path.c_str(), firstThisSession ? "w" : "a") != 0 || !f)
+            return;
+        firstThisSession = false;
+        const Dump& d = *dump;
+        const unsigned n = static_cast<unsigned>(d.recs.size());
+        fprintf(f, "===== %02d:%02d:%02d HUD draw dump: %u draws in one frame (back buffer %ux%u %p); shift left eye %+.4f, right eye %+.4f of the eye's "
+                   "width, %+.4f of its height; UI target %p.\n",
+                d.tm.wHour, d.tm.wMinute, d.tm.wSecond, n, d.bw, d.bh, static_cast<void*>(d.back), d.fx0, d.fx1, d.fy, static_cast<void*>(d.ui));
+        fprintf(f, "-- targets (draws, non-indexed <= 6 vertex draws from 0, indexed):\n");
+        for (const Target& t : d.targets)
+            fprintf(f, "   %p %ux%u fmt %u: %u draws, %u small non-indexed, %u indexed%s%s\n", static_cast<void*>(t.res), t.w, t.h, t.fmt, t.draws, t.fullOnly,
+                    t.indexed, t.res == d.back ? "  BACK BUFFER" : "", (t.res == d.ui || t.res == d.ui2) ? "  UI TARGET" : "");
+        fprintf(f, "-- draws: kind (I DrawIndexed, D Draw, i / d instanced) count start [base / instances] | viewport | shaders | target | scissors | "
+                   "shifted for eye (1 left, 2 right)\n");
+        for (const Rec& r : d.recs)
+        {
+            fprintf(f, "%5u ctx %2d %c %6u %6u %4u | vp %6.0f %5.0f %6.0f x %5.0f | vs %p ps %p | rt %p %ux%u fmt %u%s | sc %d | eye %d\n", r.seq, r.slot,
+                    r.kind, r.a0, r.a1, r.a2, r.x, r.y, r.w, r.h, r.vs, r.ps, static_cast<void*>(r.rtRes), r.rtW, r.rtH, r.rtFmt, r.onBack ? " BACK" : "",
+                    r.nsc, r.shifted);
+            if (r.onBack || r.srvRes[0] || r.srvRes[1])
+                for (int k = 0; k < kSrvs; ++k)
+                    if (r.srvRes[k])
+                        fprintf(f, "        t%d = %p %ux%u fmt %u\n", k, static_cast<void*>(r.srvRes[k]), r.srvW[k], r.srvH[k], r.srvFmt[k]);
+        }
+        fclose(f);
+        BPVR_LOG("hud per eye: %u draws written to %s (by the dump worker)", n, path.c_str());
+    }).detach();
 }
 
 } // namespace
@@ -1181,6 +1324,8 @@ void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
     g_ready = ok == kHooks && deferredOk;
     BPVR_LOG("hud per eye: d3d11 hooks %d / %d immediate, %d deferred (%d slots share the immediate code)%s", ok, kHooks, okd, shared,
              g_ready ? "" : " -- NOT all in place: the HUD shift stays off");
+    static std::once_flag backdropOnce;
+    std::call_once(backdropOnce, [] { LoadBackdropIdsAsync(); }); // (CONVERSATION BACKDROP: the learnt ids, read by a worker)
 }
 
 void OnSetTargets(ID3D11DeviceContext* c, int /*kind*/, unsigned count, ID3D11RenderTargetView* const* views)
@@ -1325,6 +1470,13 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     g_fracY.store(fy, std::memory_order_relaxed);
     g_aerEye.store(on && aer ? (stamp.eye ^ 1) : -1, std::memory_order_relaxed);
     g_on.store(on, std::memory_order_relaxed);
+    // SHARED UI TARGET (2026-12-15, review HE-2): with two views the game draws its HUD into ONE eye-sized texture at full
+    // width and lays it into both halves, so no draw has an eye and nothing can be shifted (0 shifted all session in the
+    // 2026-12-14 log) -- while the 5 s check took that for a lost target and recorded + analysed a frame every 5 s for the
+    // whole session. Latched here (no 5 s re-looks, one look a minute in case the HUD moves to a per-eye target) and shown
+    // in the dashboard row's note; cleared when the mode or the on state changes.
+    static bool sharedTarget = false;
+    static unsigned long long sharedRelookAt = 0;
     static bool lastOn = false, lastAer = false;
     if (on != lastOn || (on && aer != lastAer))
     {
@@ -1332,10 +1484,25 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
                  on ? (aer ? ", alternating eye" : ", two views") : "", fx[0] * 100.0f, fx[1] * 100.0f, fy * 100.0f, settings::kHudDistanceM);
         lastOn = on;
         lastAer = aer;
+        sharedTarget = false;
+        snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s",
+                 !settings::kHudPerEye ? "stereo: IPD for the HUD" : on ? "on: looking for the HUD's target" : "on in stereo, with the HUD up");
+    }
+    // RTV CACHE FLUSH (2026-12-15, review HE-3): the game re-creates its render targets when stereo / AER starts or stops.
+    {
+        static bool lastStereo = false, lastAlt = false;
+        if (stereo != lastStereo || alternating != lastAlt)
+        {
+            FlushRtvCache();
+            lastStereo = stereo;
+            lastAlt = alternating;
+        }
     }
     // ANALYSIS: one frame recorded (Present to Present) 3 s into each in-game stretch (the UI target looked for again;
-    // up to 20), the first 3 also written out; while no UI target is known, again every 10 s.
-    static int state = 0; // 0 waiting, 1 recording
+    // up to 20), the first 3 also written out (with HUD draw dumps on); while no UI target is known, again every 10 s.
+    // (2026-12-15, review HE-2 / HE-1: the Sleep(1) at Present between stopping the recording and reading it went -- the
+    // recording stops at one Present (state 2) and is read at the next, so no in-flight writer is still filling it.)
+    static int state = 0; // 0 waiting, 1 recording, 2 stopped: read at this Present
     // (2026-12-10, user: "AER hud is not offsetting per eye" -- live 11:40: shifting worked, then the game moved its HUD to
     // another texture and only full-screen draws reached the known one, 0 shifted from then on) A 5 s window with the HUD on
     // and nothing shifted looks for the UI target again at once.
@@ -1345,14 +1512,22 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     // WORLD MARKERS (2026-12-09, user: the world markers aren't IPD-offset; they "appear when in ADS and pressing A a single
     // time"): 0.6 s after an A press in game, one frame is recorded and written out too (3 at most) -- against the
     // ordinary dumps, the marker's draws and the target they go to.
+    // (2026-12-15, review HE-1: every one of these dump triggers only with settings::kHudDrawDumps -- each dump froze the game
+    // thread 80-95 ms -- and each source counts its own dumps; markerWhy names it in the log: one shared counter had logged
+    // a reticle frame as "WORLD MARKER frame 4 of 3".)
     static bool aWas = false, markerFrame = false;
     static unsigned long long markerAt = 0;
-    static int markerDumps = 0;
+    static int markerDumps = 0, aDumps = 0;
+    static const char* markerWhy = "";
     {
         vrinput::PadState pad;
         const bool a = vrinput::GetPad(&pad) && (pad.buttons & 0x1000) != 0; // XINPUT_GAMEPAD_A
-        if (a && !aWas && on && markerDumps < 3 && !markerAt)
+        if (a && !aWas && on && aDumps < 3 && !markerAt && settings::kHudDrawDumps)
+        {
             markerAt = now + 600;
+            ++aDumps;
+            markerWhy = "WORLD MARKER frame (0.6 s after an A press)";
+        }
         aWas = a;
     }
     // RETICLE FRAMES (2026-12-13, user: none of the captured HUD textures is the reticle -- it may be a vector shape or go
@@ -1369,11 +1544,12 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             if (!ltSince)
                 ltSince = now;
             ltReleasedAt = 0;
-            if (now - ltSince > 1200 && !markerAt && state == 0 && adsDumps < 2 && !armedAfter)
+            if (now - ltSince > 1200 && !markerAt && state == 0 && adsDumps < 2 && !armedAfter && settings::kHudDrawDumps)
             {
                 markerAt = now;
                 armedAfter = true;
                 ++adsDumps;
+                markerWhy = "RETICLE FRAME (aiming)";
                 BPVR_LOG("hud per eye: RETICLE FRAME %d -- aiming (LT held 1.2 s), recorded now", adsDumps);
             }
         }
@@ -1384,9 +1560,13 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             ltSince = 0;
             if (armedAfter && ltReleasedAt && now - ltReleasedAt > 1500 && !markerAt && state == 0)
             {
-                markerAt = now;
                 armedAfter = false;
-                BPVR_LOG("hud per eye: RETICLE FRAME %d -- not aiming (1.5 s after LT), recorded now", adsDumps);
+                if (settings::kHudDrawDumps)
+                {
+                    markerAt = now;
+                    markerWhy = "RETICLE FRAME (not aiming)";
+                    BPVR_LOG("hud per eye: RETICLE FRAME %d -- not aiming (1.5 s after LT), recorded now", adsDumps);
+                }
             }
         }
     }
@@ -1397,7 +1577,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     {
         static bool convWas = false;
         static int convDumps = 0;
-        const bool conv = bpvr::game::MenuPageId() == 0x17;
+        const bool conv = bpvr::game::MenuPageId() == 0x17 || settings::gConversation; // (gConversation: held through the page's short drops)
         // (CUTSCENES, 2026-12-14: a cutscene counts too -- log 09:23: a cutscene drew the same blurred backdrop outside page 0x17,
         // where its pass was LEARNT as normal. No learning during one; in first person with Cutscenes = Off it is skipped.)
         const bool convOrCut = conv || bpvr::game::CutsceneOn();
@@ -1410,26 +1590,48 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             if (!convOrCut && g_convSkipped.load())
                 BPVR_LOG("conversation backdrop: %lld full-screen passes skipped in that conversation", g_convSkipped.exchange(0));
         }
-        if (conv && !convWas && convDumps < 3 && !markerAt)
+        if (conv && !convWas)
+            g_convIndex.fetch_add(1, std::memory_order_relaxed); // (TWO SIGHTINGS: a new conversation)
+        if (conv && !convWas && convDumps < 3 && !markerAt && settings::kHudDrawDumps)
         {
             markerAt = now + 1500;
             ++convDumps;
+            markerWhy = "NPC conversation frame";
             BPVR_LOG("hud per eye: NPC conversation up -- recording a frame in 1.5 s (bpvr_hud_draws.txt)");
         }
         convWas = conv;
+        // FORGET THE CONVERSATION BACKDROP (dashboard button, 2026-12-15 review HE-4)
+        if (settings::ConsumeForgetBackdropButton())
+        {
+            size_t n = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_convMutex);
+                n = g_backdropIds.size();
+                g_backdropIds.clear();
+                g_backdropSeen.clear();
+                g_playChecked.clear();
+            }
+            SaveBackdropIdsAsync();
+            BPVR_LOG("conversation backdrop: %zu learnt shader id(s) forgotten (dashboard); bpvr_backdrop.txt emptied", n);
+        }
     }
-    if (state == 1)
+    if (state == 2)
     {
-        g_dumping.store(false, std::memory_order_relaxed);
-        Sleep(1);
-        if (markerFrame)
-            BPVR_LOG("hud per eye: WORLD MARKER frame (0.6 s after an A press, %d of 3) -- in bpvr_hud_draws.txt", markerDumps);
-        Analyse(g_recCount.load(), width, height, fx, fy, files < 3 || markerFrame);
+        // (the recording stopped at the last Present: read it now)
+        const bool write = settings::kHudDrawDumps && (files < 3 || markerFrame);
+        if (markerFrame && write)
+            BPVR_LOG("hud per eye: %s (dump %d) -- in bpvr_hud_draws.txt", markerWhy, markerDumps);
+        Analyse(g_recCount.load(), width, height, fx, fy, write);
         if (files < 3 && !markerFrame)
             ++files;
         markerFrame = false;
         state = 0;
         nextTry = ~0ull; // (2026-12-06: no timed retry -- the next look is when the HUD shows again, below)
+    }
+    if (state == 1)
+    {
+        g_dumping.store(false, std::memory_order_relaxed);
+        state = 2;
     }
     if (state == 0 && markerAt && now >= markerAt)
     {
@@ -1453,6 +1655,12 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         inGameSince = 0;
     // (2026-12-06, user: seek when a menu closes or the HUD is shown again, if not found yet): a look 3 s after each time the
     // in-game HUD comes back (a menu closed, the HUD shown) while no target is known; once found, 20 looks in all.
+    if (sharedTarget && on && state == 0 && now >= sharedRelookAt)
+    {
+        sharedRelookAt = now + 60000; // (SHARED UI TARGET: one quiet look a minute, in case the HUD moved to a per-eye target)
+        nextTry = now;
+        passes = std::min(passes, 19);
+    }
     if (lostTarget && state == 0 && on)
     {
         lostTarget = false;
@@ -1476,7 +1684,35 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         nextLog = now + 5000;
         const long long sh = g_shifted.exchange(0), full = g_skippedFull.exchange(0), ud = g_uiDraws.exchange(0), ne = g_uiNoEye.exchange(0);
         if (on && sh == 0)
-            lostTarget = true;
+        {
+            // SHARED UI TARGET (above): two views, draws reached the target and none had an eye -- the one full-width target;
+            // anything else (nothing reached it, or AER with only full-screen draws: the HUD moved, 2026-12-10) looks again.
+            if (!aer && ud > 0 && ne == ud)
+            {
+                if (!sharedTarget)
+                {
+                    sharedTarget = true;
+                    sharedRelookAt = now + 60000;
+                    static int told = 0;
+                    if (told++ < 5)
+                        BPVR_LOG("hud per eye: two views draw the HUD into one shared full-width UI target (%lld draws, none with an eye): nothing can be "
+                                 "shifted per eye in this mode (it works with alternating eye) -- no 5 s re-looks now, one a minute",
+                                 ud);
+                    snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "two views: one shared HUD target, no shift (AER only)");
+                }
+            }
+            else
+            {
+                lostTarget = true;
+                if (!sharedTarget)
+                    snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "on: looking for the HUD's target");
+            }
+        }
+        else if (on && sh > 0)
+        {
+            sharedTarget = false;
+            snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "on: %lld HUD draws shifted per eye (5 s)", sh);
+        }
         static int lines = 0;
         if (on && lines++ < 40)
             BPVR_LOG("hud per eye: %lld draws into the UI target, %lld shifted, %lld without an eye (viewport not a half / whole), %lld full-screen left "

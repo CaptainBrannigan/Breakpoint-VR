@@ -18,11 +18,49 @@ inline bool kStereo = true;                // engine two-view stereo (off: the g
 inline float kRenderScale = 1.65f;          // render buffer vs window (windowed); the dashboard value, used from the next launch
 inline float gActiveRenderScale = 1.5f;    // the scale in effect: kRenderScale as loaded at startup (live changes broke the
                                            // engine's sizes: wrong eye offset, slow; 2026-11-25)
+// EYE LEAD (2026-12-14; stereo.cpp; user: the camera falls behind the body on the motorcycle, and drifts off the head
+// while parachuting or running). The eyes are placed from the character's position at the frame callback; if the body is
+// drawn where the character is a moment later, the eyes trail it by the movement of a frame -- at 14 m/s and 42 fps,
+// 33 cm. The views are written kEyeLeadFrames of the last frame's movement ahead (the view only: the hands, the grips
+// and the optic stay in the callback's frame). The RENDER-TIME POSITION PROBE (stereo.cpp) logs how far ahead the
+// character is when the frame is recorded -- gEyeLeadNote shows its average in frames.
+inline float kEyeLeadFrames = 0.0f;
+inline char gEyeLeadNote[96] = "-";
+// VARIABLE-RATE SHADING (2026-12-14; vrs.cpp): NVIDIA's DX11 variable pixel shading rate (NVAPI) on the game's G-buffer
+// pass only -- full rate inside kVrsFullPct of each eye's half-size from its centre, 2x2 out to kVrsHalfPct, 4x4 beyond.
+inline bool kVrs = false;
+inline float kVrsFullPct = 55.0f;
+inline float kVrsHalfPct = 85.0f;
+inline char gVrsNote[96] = "-";
 inline bool kSunTileFix = true;            // the sun-lighting tile classification's tile frustum offset corrected to the eye's
                                            // off-centre frustum (suntiles.cpp; mode 2's shadow box / light leak). AER only.
                                            // Live 2026-11-27: the game writes the centred offset; corrected, the leak went
 inline bool kSubmitWithPose = true;        // stamp each frame with the head pose it was rendered for
 inline int kRenderPoseLagFrames = 1;       // frames between the game's frame callback and the Present that shows it
+// MAX FRAMES QUEUED AHEAD (hooks.cpp FrameLatency, 2026-12-14 evening; user: low-detail terrain in stereo that only
+// sharpens after a menu; the terrain virtual texture analysis, its verdict's option 3). The terrain virtual texture reads
+// its tile requests back from the GPU through a ring of 3 staging buffers with Map(READ, DO_NOT_WAIT); with the GPU ~3
+// frames behind (GPU-bound at render scale 2.0, the DXGI queue full) the copy it maps is still drawing, the frame's
+// requests are dropped and no new terrain tiles are made. IDXGIDevice1::SetMaximumFrameLatency on the game's device caps
+// how many frames the CPU may queue ahead of the GPU, so the copy is done by the time it's mapped. 0 = the game's own
+// value (restored when set back to 0), else 1-3 frames. 1 makes the CPU wait for the GPU every frame (costs fps when
+// their times are close); 2 = the analysis's pick. Also changes every other game readback (the culling's too) and cuts a
+// frame of latency; which head pose each frame is stamped with is unchanged (that's the frame callback -> Present lag).
+// (2026-12-15 investigation: the premise was wrong -- the game's own value is 1, not DXGI's default 3, so "2" DEEPENED the
+// queue; and the readbacks fail because the VT update runs twice a frame in stereo (per view) against one copy per slot,
+// not because of the queue. Default back to the game's own, under a NEW ini key "MaxFramesQueuedAhead" so a saved
+// "MaxFrameLatency=2" no longer applies. The real fix is kTerrainReadbackHold below.)
+inline int kMaxFrameLatency = 0;
+inline const char* const kMaxFrameLatencyNames[4] = {"The game's own", "1 frame", "2 frames", "3 frames"};
+inline char gFrameLatencyNote[96] = "the game's own is 1; more adds latency";
+// TERRAIN READBACK HOLD (readback.cpp; 2026-12-15, user: "terrain still is needing to be loaded via menu in/out"). In stereo
+// the terrain virtual texture's feedback readback fails every frame ("100% still drawing": the game maps the ring slot its
+// next copy overwrites, and in stereo the copies run per view). On: a copy into a terrain readback slot whose previous copy
+// hasn't been read yet is held back (at most 3 in a row), so the game's Map finds it finished and new tiles are requested.
+// D3D calls only; flat play never holds. Off = the game's own behaviour.
+inline bool kTerrainReadbackHold = true;
+inline char gTerrainHoldNote[96] = "stereo only";
+inline volatile int gFrameLatencyNow = 0, gFrameLatencyGame = 0; // (hooks.cpp -> the terrain tile counters' log; 0 = not read yet)
 inline float kIpdOffsetMm = 0.0f;          // mm added to the headset's IPD (half outward on each eye; negative = closer)
 // Alternating eye (AER) and what it depends on.
 inline bool kAlternatingEye = true;       // alternating-eye rendering: one eye per frame (the other view skipped, view
@@ -44,6 +82,44 @@ inline char gFrameTimingNote[96] = "-";
 // WEAPON SELECT WATCH (game.cpp weaponwatch, diagnostic): 3 s after a key 1 / 2 / 3 or pad Y, the writes into the player's
 // weapon component are logged with their writers.
 inline bool kWatchWeaponSelect = true;
+// MOVEMENT TRACE (game.cpp MoveTraceFrame, diagnostic 2026-12-14 evening; inertia review: the start / stop delays are not
+// the velocity spring -- the speed level and driver +0x6BC stay 0 ~0.4 s after the stick moves, and the body slides
+// ~0.3 s after +0x6C0 is 0 -- and the 1 s move speed line can't time them): for 2 s after each on-foot move-stick push
+// (past 0.1) and release, one log line per frame (stick, speed level, gait, +0x6BC / +0x6C0 / +0x6B0, measured speed).
+// (2026-12-14 night, the review: a slow calibration sweep outlasted the 2 s) The window stays open while the stick keeps
+// moving and the speed level is still 0, and each speed level change 0 <-> moving is a line with the stick's length.
+inline bool kLogMovementTrace = false;
+// WATCH FLAG FLIPS + FIRE TRACE (game.cpp ToggleWatchFrame / InstallFiringTrace; 2026-12-15 "review" game-1 F9): both ran
+// every frame with no setting, for logging only -- the watch re-read ~200 objects a frame under g_ikMutex and logged bursts
+// (1,250 lines in 3 ms at the first ADS), the trace swapped the firing interface's vtable for a 160-slot copy. Off by
+// default; on: as before (the watch list built fresh when it turns on; off again, the firing interface gets the game's own
+// vtable back).
+inline bool kWatchToggles = false;
+// INVESTIGATION TRACES (game.cpp; 2026-12-15 "review" game-3 S4-4): the body / ADS / shot investigations -- AFTER US, CHEST
+// WATCH, CHEST LEAK WATCH, BODY VS CAMERA TIMING, SHOT MOTION (with the ADS aim / position / root / torso traces), ADS WATCH,
+// CAMERA VS CHEST -- and the gun dumps (WHO POSES THE GUN at every gun change, ATTACHMENT STATES at every gun / sight change)
+// ran with no setting on the game thread, most of them under g_ikMutex while the animation workers waited: 1-3 ms spikes at
+// the first ADS presses and shots of a session, ~3,500 log lines a session from the two dumps alone. Logging only: off by
+// default; on = as before. (2026-12-15 batch 3: also the SCENE FRAME TRACE, game.cpp SceneHeadFramePlace -- every 1 s in a
+// scene / conversation, every 5 s while the player is attached in play; 600 lines.)
+inline bool kInvestigationTraces = false;
+// MESH HIDE TEST (game.cpp meshhide, MeshHideStep; 2026-12-15 batch 2, eyes.txt / verify3 eyes 1-7: the eyes still seen with
+// the head hidden). Our hide bit +0x58 0x04 only takes a piece out of the main draw lists; the shadow cascades (bit 0x80),
+// the "set 2" passes (bit 0x40) and the +0x6B40 / +0x78A8 lists ignore it, while bit 0x02 skips the piece in the walker
+// GRB.exe+4AE630 (every pass). Diagnostic: 0 off; 1 also SET 0x02; 2 also CLEAR 0x40; 3 also CLEAR 0x80 -- only on the head
+// pieces the mesh hide hides now (never the NVG's pieces while its parts are learnt). Exactly the bits we changed are put
+// back (mode change, the piece shown again, stereo off, a new player entity, another resource on the component). Logged:
+// "mesh hide test: ...". Not per profile (Diagnostics); gated like the head hide itself (first person, or the cutscene head
+// view's own pieces).
+inline int kMeshHideTest = 0;
+inline const char* const kMeshHideTestNames[4] = {"Off", "Also set 0x02 (no pass)", "Also clear 0x40 (set 2)", "Also clear 0x80 (shadows)"};
+// HEADGEAR TRACE (game.cpp hgtrace; 2026-12-15 batch 2, headgear.txt phase A + verify2 headgear 1 / 2 / 5 / 7): toward a
+// "swap headgear" action -- finds the game's own headgear apply. While on: the player entity and its components (3 s after
+// each first shows, never the pose edits' animation / clip components) get the RELOAD TRACE's logging vtable copies; the
+// back menu's (page 0xF) open snapshots them (S0), its close opens a 3 s call window and snapshots again at the first
+// component change after it (S1), each A press with the back menu up opens a 2 s window. Logged: "headgear trace: ...".
+// Off = the objects put back on the game's own vtables (those still on the player). Logging only, off by default.
+inline bool kHeadgearTrace = false;
 // BLOCK AUTOMATIC SHOULDER SWAPS (game.cpp sidewatch, 2026-12-11; user: "We do stop the automatic switches"): the game's
 // "set side" setter GRB.exe+35FBD00 (cover's swaps) is turned into a no-op in first person; RB's toggle is untouched.
 inline bool kBlockAutoShoulder = true;
@@ -51,7 +127,7 @@ inline bool kBlockAutoShoulder = true;
 // hand holds on rifles, and caused me to lose first person briefly"): the player's cover state never passes its entry test
 // (the game's cover detection doesn't even run). First person only; off = the game's own.
 inline bool kNoAutoCover = true;
-inline char gNoCoverNote[48] = "";
+inline char gNoCoverNote[72] = ""; // (2026-12-14 evening: the search's try / next try, cover entered past the block)
 inline long long gAutoShoulderBlocked = 0;
 inline volatile bool gInVehicle = false; // the player entity attached to a parent (game.cpp)
 // STEREO HEADLIGHT NULL SKIP (dashboard Bug fixes; stereo.cpp, 2026-12-10 night): the two-view crash at GRB.exe+0x2597C2 (projected lights: car lights,
@@ -62,9 +138,9 @@ inline char gProjectorFixNote[96] = "nothing caught yet";
 // THERMAL IN BOTH EYES (stereo.cpp, 2026-12-11): the NVG's heat mode sets the main view's +0x98 (1) and +0x9C (0x100)
 // only; our second view never gets them, so heat showed in the left eye alone. Copied to the second view every frame.
 inline bool kThermalBothEyes = true;
-// NVG PART LEARNING / CULLING TRACE (culltrace.cpp): the added NVG pieces hidden (MeshHideFrame) for a few frames at a time.
+// NVG PART LEARNING / CULLING TRACE (culltrace.cpp): the NVG's pieces hidden (game.cpp MESH HIDE) for a few frames at a time.
 inline volatile bool gNvgForceHide = false;
-inline volatile int gNvgAddedCount = 0; // (game.cpp MeshHideFrame) how many pieces the last gear change added
+inline volatile int gNvgAddedCount = 0; // (game.cpp MESH HIDE) how many pieces the NVG has (2026-12-15: the gear-skinned added pieces, or a known NVG's)
 inline char gCullTraceNote[128] = "NVG on and down, then press";
 // (culltrace.cpp -> game.cpp, 2026-12-11) The goggles' mesh parts the trace found (indexCount, startIndex), and a request
 // to search the goggles' CPU mesh objects for where each part's start index is stored.
@@ -73,7 +149,8 @@ inline uint32_t gNvgParts[32][3] = {}; // indexCount, startIndex, part-table ent
 inline volatile bool gNvgPartSearch = false;
 // NVG PART LEARNING (culltrace.cpp, 2026-12-11; user: discover with the d-pad NVG toggle, only as needed): the goggles
 // are hidden for a few frames after a d-pad right press when the current NVG model's parts aren't known this session.
-inline volatile unsigned long long gNvgModelKey = 0; // (game.cpp MeshHideFrame) a hash of the added pieces' ids, 0 = none
+inline volatile unsigned long long gNvgModelKey = 0; // (game.cpp MESH HIDE UpdateNvg) a hash of the NVG pieces' ids, 0 = none
+                                                     // (2026-12-15 review F2: reset on a new player entity; only gear-skinned added pieces)
 inline bool kNvgLearn = true;
 inline char gNvgLearnNote[128] = "lower the NVG (d-pad right) to learn its parts";
 // NVG LENS CUT (nvgcut.cpp, 2026-12-11; user: real holes at the lenses, "Make the stencil adjustable and toggleable per
@@ -96,7 +173,11 @@ inline int kThermalMode = 0;
 inline const char* const kThermalModeNames[3] = {"Game's palette", "White hot", "Black hot"};
 // THERMAL SHADERS (nvg.cpp, diagnostic toward cooling the player's own body in thermal): the game's pixel shaders that have a
 // thermal branch are saved to bpvr_thermal\\ as the game makes them (once each, at most 600), to be read offline.
-inline bool kSaveThermalShaders = true;
+// (2026-12-15, review NVG-1: it blocked the game's shader-loading threads ~76 ms per file, rewriting the same 600 files
+// every launch.) Off by default -- the investigation it served is done -- under a new ini key (SaveThermalShaderFiles), so
+// the old SaveThermalShaders=1 in the ini / built-in defaults no longer turns it on. When on: files already in
+// bpvr_thermal are skipped and the rest are written by a worker thread, never on the thread that made the shader.
+inline bool kSaveThermalShaders = false;
 inline char gThermalSaveNote[64] = "on from game start; saves as shaders load";
 inline bool kNvgLensLeft = true, kNvgLensRight = true;
 inline float kNvgLensRadiusL = 18.0f, kNvgLensRadiusR = 18.0f;
@@ -158,6 +239,10 @@ inline bool kSceneHeadLook = true;
 // A scene has the camera now (set by stereo.cpp FrameUpdate): the eyes are the game camera's transform (SCENE VIEW), and
 // the camera steering and the third-person head follow are off.
 inline volatile bool gSceneView = false;
+// CONVERSATION UP (stereo.cpp FrameUpdate, 2026-12-14): the NPC conversation page (0x17) is up now. With it the depth blur
+// and the backdrop are off whatever the profile (user: "the conversation world blur is still in effect"), and with
+// kConversationThirdPerson the conversation is a scene (SCENE VIEW, CUTSCENE HEAD VIEW) like a cutscene.
+inline volatile bool gConversation = false;
 inline char gCutsceneNote[96] = "";
 // CUTSCENE HEAD VIEW (stereo.cpp SCENE VIEW, game.cpp HeadBoneWorldView; 2026-12-14, user: "if the player skeleton is
 // present, and within x meters, keep the camera on the head. With that option, an option to accept head animation or not.
@@ -238,7 +323,18 @@ inline const char* const kPositionalMoveNames[3] = {"Off", "Lean to move", "Body
 inline int kPositionalMove = 2;
 inline float kFollowStopCm = 10.0f;
 inline float kFollowRampCm = 30.0f;
-inline float kFollowMinInput = 0.35f;
+inline float kFollowMinInput = 0.35f; // (2026-12-14 evening: not the game's dead zone -- an input under it, e.g. the built-in 0.1,
+                                      // only moves the body with MOVE STICK DEAD ZONE SKIP on, kMoveStickGameDeadzone)
+// BODY FOLLOWS EPISODES (2026-12-14 evening; stereo.cpp; the investigation of user: "off centre", "can't move", the camera
+// "forced back to the centre"): while your own left stick moves you there is no follow input (it was added to your stick
+// and could cancel it); instead the recentre spot eases the head in to the stop distance over this many seconds, so the
+// body is already under you when you let go -- a small world shift during your own movement. 0 = off (the follow then
+// waits for you to let go).
+inline float kFollowStickReanchorS = 0.3f;
+// TURN ABOUT THE HEAD (same evening; stereo.cpp, FIRST PERSON HEAD BONE on foot with Body Follows): a turn stick turn keeps
+// the head's place in the world -- the view turns about the head, not the body, and the follow brings the body under it --
+// instead of swinging the head (and the eyes riding it) round the body by its offset.
+inline bool kFollowTurnAboutHead = true;
 inline float kLeanFwdStartCm = 65.0f, kLeanFwdMaxCm = 65.0f;   // forward / back: input begins, full
 inline float kLeanSideStartCm = 65.0f, kLeanSideMaxCm = 65.0f; // lateral: input begins, full
 inline int kLeanFwdCurve = 0, kLeanSideCurve = 0;              // 0 linear, 1 relaxed, 2 more relaxed, 3 steep, 4 more steep
@@ -261,6 +357,17 @@ inline bool kArmIk = true;                // arms follow the controllers (the gu
 inline int kIkHandBone[2] = {-1, -1};      // the IK's end bone per side (left, right): -1 = LeftHand / RightHand by name;
                                            // the chain is it, its parent and its grandparent
 inline char gIkHandNote[2][72] = {"-1 = LeftHand", "-1 = RightHand"}; // live notes (game thread)
+// HANDS AT THE SOLVE (2026-12-16; game.cpp RefreshHandTargets, stereo.cpp NewestHandRel; user: the gun "hitches and jumps a
+// cm or so" crossing straight ahead, and moves "very choppy"). First Person Head Bone, on foot:
+//   kHandsNewestSample -- the hands are placed again at the pose solve from the newest controller sample, on the Head bone
+//     the solve just posed (they used the sample from two frame callbacks before the image's head, ~70 ms at 28 fps, and
+//     the previous frame's Head bone);
+//   kSolveFreshBodyTurn -- the solve reads the character's rotation itself instead of the previous frame callback's, so a
+//     capsule turn between the two no longer swings the drawn body, hands and gun against the view.
+inline bool kHandsNewestSample = true;
+inline bool kSolveFreshBodyTurn = true;
+inline char gHandsNewestNote[96] = "-";
+inline char gSolveTurnNote[96] = "-";
 // HANDS ON THE GUN (2026-12-10; game.cpp): while the gun is held, the weapon hand -- and the off hand while it holds the
 // gun -- are put where the game's own animation holds the gun (the hand in the gun's frame, learnt from the animation
 // each frame), not at the controller; the gun itself still follows the controller.
@@ -311,16 +418,37 @@ inline float kMagHoldDeg[3] = {25.0f, 0.0f, 15.0f};
 // priority x active (0 = never; active = something there to grab: the pouch only while the gun waits for a magazine);
 // the slot's SteamVR action is held on the virtual pad while that grip stays held. The pouch's action is the
 // magazine (game.cpp MANUAL RELOAD), it replaced the pouch sphere (Pouch ahead / below / radius). game.cpp BODY SLOTS.
-constexpr int kSlotCount = 9;
+// (2026-12-15 batch 2, user: "I would also like to add two extra hip grip slots, hip rear, one on each side") 9 / 10 the rear
+// hips, APPENDED: every saved key ("Slot<n>...") and index keeps its meaning (the pouch stays 8). Every per-slot table below
+// is sized by its initializer and checked against kSlotCount (a short one would zero-fill silently: the old 9-entry anchor
+// list in game.cpp would have made every slot invalid).
+constexpr int kSlotCount = 11;
 constexpr int kSlotPouch = 8;
-inline const char* const kSlotNames[kSlotCount] = {"Left stomach",  "Right stomach", "Left chest",     "Right chest",   "Left hip",
-                                                   "Right hip",     "Left shoulder", "Right shoulder", "Magazine pouch"};
+inline const char* const kSlotNames[] = {"Left stomach",  "Right stomach", "Left chest",     "Right chest",    "Left hip",     "Right hip",
+                                         "Left shoulder", "Right shoulder", "Magazine pouch", "Left hip rear", "Right hip rear"};
+static_assert(sizeof(kSlotNames) / sizeof(kSlotNames[0]) == kSlotCount, "a name per slot");
+// The bone each slot's box sits on (game.cpp BODY SLOTS, point 6): the stomach Spine1, the chest / pouch Spine2, the hips Hips
+// (else the hips bone), the shoulders the arms' parents. The hips' boxes turn with the hips (right = thigh to thigh, up = the
+// model's), every other box with the chest (shoulder to shoulder, spine to neck). (Replaced game.cpp's hard-coded anchor list
+// and its "(i == 4 || i == 5) ? hips : chest" frame choice, 2026-12-15 batch 2.)
+enum SlotBone
+{
+    kOnSpine,
+    kOnChest,
+    kOnHips,
+    kOnShoulderL,
+    kOnShoulderR,
+};
+inline constexpr int kSlotBone[] = {kOnSpine, kOnSpine, kOnChest, kOnChest, kOnHips, kOnHips, kOnShoulderL, kOnShoulderR, kOnChest, kOnHips, kOnHips};
+static_assert(sizeof(kSlotBone) / sizeof(kSlotBone[0]) == kSlotCount, "a bone per slot");
 inline int kSlotEdit = 0;            // the dashboard's slot selector (which slot the rows below it edit)
 // (2026-12-14, user: move the gun grip settings "(per gun still) into the grip slot section") The selector also picks the
 // gun's two boxes (kSlotCount = magazine box, kSlotCount + 1 = grip box); their rows stay per weapon (settings.cpp PerWeapon).
-inline const char* const kSlotEditNames[kSlotCount + 2] = {"Left stomach", "Right stomach", "Left chest", "Right chest", "Left hip",
-                                                       "Right hip", "Left shoulder", "Right shoulder", "Magazine pouch",
-                                                       "Gun: magazine box (this gun)", "Gun: grip box (this gun)"};
+// (2026-12-15 batch 2: the gun's boxes after the rear hips -- a saved SlotEdit of 9 / 10 now selects a rear hip: only the selector.)
+inline const char* const kSlotEditNames[] = {"Left stomach", "Right stomach", "Left chest", "Right chest", "Left hip", "Right hip",
+                                             "Left shoulder", "Right shoulder", "Magazine pouch", "Left hip rear", "Right hip rear",
+                                             "Gun: magazine box (this gun)", "Gun: grip box (this gun)"};
+static_assert(sizeof(kSlotEditNames) / sizeof(kSlotEditNames[0]) == kSlotCount + 2, "the slots, then the gun's two boxes");
 // MOVABLE ATTACHMENTS (2026-12-14, v0.1; game.cpp ATTACHMENTS; user: "if a player grabs the grip box of an attachment
 // wherever they move that socket to becomes that rifle's new attachment point. On rails only allows forward/backward
 // movement from the current position, free allows any position"). With kAttachMove on, each attachment socket the gun
@@ -340,19 +468,178 @@ inline bool kAttachLock[kAttachCount][6] = {{false, false, false, true, true, tr
                                             {false, false, false, true, true, true}};
 inline char gAttachNote[96] = "-";
 inline bool kShowBodySlots = false;  // the slot view: every box drawn where it is (slotview.cpp)
-inline float kSlotOffCm[kSlotCount][3] = {{-12, 14, 0}, {12, 14, 0},  {-12, 14, 0}, {12, 14, 0}, {-22, 0, -8},
-                                          {22, 0, -8},  {0, -14, 12}, {0, -14, 12}, {0, 30, 5}};
-inline float kSlotSizeCm[kSlotCount][3] = {{16, 16, 16}, {16, 16, 16}, {16, 16, 16}, {16, 16, 16}, {16, 22, 24},
-                                           {16, 22, 24}, {22, 22, 22}, {22, 22, 22}, {40, 40, 40}};
-inline int kSlotPriority[kSlotCount] = {4, 4, 5, 5, 4, 4, 3, 3, 6};
-// The SteamVR pad actions (vr_input.cpp kPadActions), by name; the slot holds that action's button.
-constexpr int kSlotActionCount = 15;
-inline const char* const kSlotActionNames[kSlotActionCount] = {"None",     "A",         "B",          "X",           "Y",
-                                                               "Left stick click", "Right stick click", "D-pad up", "D-pad down", "D-pad left",
-                                                               "D-pad right", "Start / menu", "Back / view", "Left bumper", "Right bumper"};
-inline const unsigned short kSlotActionMask[kSlotActionCount] = {0,      0x1000, 0x2000, 0x4000, 0x8000, 0x0040, 0x0080, 0x0001,
-                                                                 0x0002, 0x0004, 0x0008, 0x0010, 0x0020, 0x0100, 0x0200};
-inline int kSlotAction[kSlotCount] = {0, 0, 0, 0, 0, 0, 4, 4, 0}; // shoulders: Y (weapon swap); the rest to set in game
+// (2026-12-15 batch 2) The rear hips: just behind the front hip boxes (front X 14..30, Y -11..11; rear X 7..23, Y -27..-11 --
+// no overlap: SlotResolve's strict ">" would give an overlap to the lower index), on the hips bone, the hips' frame.
+inline float kSlotOffCm[][3] = {{-12, 14, 0}, {12, 14, 0},  {-12, 14, 0}, {12, 14, 0}, {-22, 0, -8},    {22, 0, -8},
+                                {0, -14, 12}, {0, -14, 12}, {0, 30, 5},   {-15, -19, -6}, {15, -19, -6}};
+inline float kSlotSizeCm[][3] = {{16, 16, 16}, {16, 16, 16}, {16, 16, 16}, {16, 16, 16}, {16, 22, 24},  {16, 22, 24},
+                                 {22, 22, 22}, {22, 22, 22}, {40, 40, 40}, {16, 16, 22}, {16, 16, 22}};
+inline int kSlotPriority[] = {4, 4, 5, 5, 4, 4, 3, 3, 6, 4, 4};
+static_assert(sizeof(kSlotOffCm) / sizeof(kSlotOffCm[0]) == kSlotCount && sizeof(kSlotSizeCm) / sizeof(kSlotSizeCm[0]) == kSlotCount &&
+                  sizeof(kSlotPriority) / sizeof(kSlotPriority[0]) == kSlotCount,
+              "an offset, size and priority per slot");
+// SLOT ACTIONS. 0..14: the SteamVR pad buttons (vr_input.cpp kPadActions), held on the virtual pad while the grip stays held.
+// (2026-12-15 batch 2, user: "I want all game input actions accessible to our grip slots"; earlier: weapon selection without
+// keyboard input; plan scratchpad inv2/actions.txt A + its review.) 15..35: the game's OWN input actions by id -- queued once
+// on the grip press through the game's action queue (GRB.exe+1248270, game.cpp SLOT GAME ACTIONS), no keyboard and no pad
+// button: the game's menus, vehicles and other blocked contexts still filter them. 36: "Custom game action id" (the slot's
+// Slot<n>GameId / Slot<n>GameHold rows). The weapon ids (0x3B..0x41, 0x53) answer only the GUN hand's grip (an off hand
+// missing the pouch into a stomach box never swaps weapons); items, HUD and custom ids either hand.
+// APPEND ONLY: the saved value is the index (a later mod action, e.g. "Swap headgear", goes after the last entry: 38 now).
+// "Swap weapon" is the game's Y tap: it waits out the game's double-tap window (~0.9 s) and acts on release; the direct
+// selects don't wait.
+// (2026-12-15 batch 3, THE CYCLE VISION FIX -- plan scratchpad inv3r/nvggrab.txt F1 / F2 with verify2 nvggrab 5: id 0x43, which
+// the old "Cycle vision" (34) sent, is the d-pad right's OTHER id -- its only consumer GRB.exe+34CB210 cycles the inventory's
+// category-3 items (GRB.exe+21948B0); in all 11 game-ADS d-pad-right presses 0x43 was on with no vision change. 34 keeps its id
+// and index (a saved "34" still sends 0x43), renamed "Cycle items (d-pad right)"; the vision cycle is 0x38 (LIKELY
+// cycleVisionMode: on in every press that changed vision -- off -> thermal -> night vision -> off), APPENDED at 37, after the
+// custom id, so every saved index keeps its meaning. Whether 0x38 alone cycles is still untested: the pad always sends both.)
+constexpr int kSlotActionCount = 38;
+constexpr int kSlotActionFirstGame = 15;  // the first game action
+constexpr int kSlotActionCustom = 36;     // "Custom game action id" (the only index without a fixed id: SlotGameId / SlotGunHandOnly)
+constexpr int kSlotActionCycleVision = 37; // "Cycle vision (NV / thermal)" = 0x38 (batch 3)
+constexpr int kGameActionIds = 672;       // the game's action ids 0..0x29F (21 dwords of its bitmaps)
+inline const char* const kSlotActionNames[] = {
+    "None", "A", "B", "X", "Y", "Left stick click", "Right stick click", "D-pad up", "D-pad down", "D-pad left", "D-pad right",
+    "Start / menu", "Back / view", "Left bumper", "Right bumper",
+    // (15..) the game's own actions
+    "Weapon primary", "Weapon sidearm", "Weapon secondary", "Swap weapon (game's delay)", "Sidearm toggle", "Next weapon",
+    "Previous weapon", "Holster", "Item 1", "Item 2", "Item 3", "Item 4", "Item 5", "Item 6", "Item 7", "Item 8", "Item 9",
+    "Cycle items", "Cycle items (d-pad left)", "Cycle items (d-pad right)", "Toggle HUD", "Custom game action id",
+    // (37.., batch 3) appended after the custom id
+    "Cycle vision (NV / thermal)"};
+inline const unsigned short kSlotActionMask[] = {0,      0x1000, 0x2000, 0x4000, 0x8000, 0x0040, 0x0080, 0x0001, 0x0002, 0x0004,
+                                                 0x0008, 0x0010, 0x0020, 0x0100, 0x0200, 0,      0,      0,      0,      0,
+                                                 0,      0,      0,      0,      0,      0,      0,      0,      0,      0,
+                                                 0,      0,      0,      0,      0,      0,      0,      0};
+// The game action id of each choice; -1 = a pad button (or None), the custom choice's id is the slot's kSlotGameId.
+// 0x3E / 0x3F / 0x40 select weapon slot 0 / 1 / 2 (primary / sidearm / secondary -- slot 1 is the one the Y swap leaves
+// out), 0x3B the Y swap, 0x41 to / from the sidearm, 0x3C / 0x3D next / previous, 0x53 holster; 0x1E0..0x1E8 the 9
+// direct item selects (which item each is: the game's data -- test), 0x44 / 0x42 / 0x43 the item cycles (0x42 d-pad left's,
+// 0x43 d-pad right's: category-3 items, NOT vision -- batch 3); 0x17C the HUD toggle; 0x38 the vision cycle (37, batch 3).
+inline const short kSlotActionGameId[] = {-1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,    -1,
+                                          -1,    -1,    0x3E,  0x3F,  0x40,  0x3B,  0x41,  0x3C,  0x3D,  0x53,  0x1E0, 0x1E1, 0x1E2,
+                                          0x1E3, 0x1E4, 0x1E5, 0x1E6, 0x1E7, 0x1E8, 0x44,  0x42,  0x43,  0x17C, -1,    0x38};
+static_assert(sizeof(kSlotActionNames) / sizeof(kSlotActionNames[0]) == kSlotActionCount &&
+                  sizeof(kSlotActionMask) / sizeof(kSlotActionMask[0]) == kSlotActionCount &&
+                  sizeof(kSlotActionGameId) / sizeof(kSlotActionGameId[0]) == kSlotActionCount,
+              "a name, pad mask and game id per slot action");
+// The weapon ids: only the gun hand's grip takes a slot with one of these (game.cpp SlotResolve).
+inline bool GunHandGameId(int id) { return (id >= 0x3B && id <= 0x41) || id == 0x53; }
+// (2026-12-15 batch 2, user: "I'd like both stomach slots to default to primary, the shoulders to default to secondary, and
+// hips to be pistol. If there are quick item slots right chest should be 1 and left should be 2"; the rear hips None.) Also
+// the Slot<n>Action lines of default_settings.h; the user's own bpvr_settings.ini still overrides both.
+inline int kSlotAction[] = {15, 15, 24, 23, 16, 16, 17, 17, 0, 0, 0};
+// CUSTOM GAME ACTION (per slot, shown only for that slot with its action at "Custom game action id"; never for the pouch):
+// the id (0..671; the note shows it in hex, as every log does) and whether it is held -- queued every frame while the grip
+// holds the slot -- instead of once on the press.
+inline int kSlotGameId[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+inline bool kSlotGameHold[] = {false, false, false, false, false, false, false, false, false, false, false};
+inline char gSlotGameIdNote[kSlotCount][32] = {};
+static_assert(sizeof(kSlotAction) / sizeof(kSlotAction[0]) == kSlotCount && sizeof(kSlotGameId) / sizeof(kSlotGameId[0]) == kSlotCount &&
+                  sizeof(kSlotGameHold) / sizeof(kSlotGameHold[0]) == kSlotCount,
+              "an action, custom id and hold per slot");
+void RefreshSlotGameIdNotes(); // (settings.cpp: the notes' hex, after a load or a change)
+// ATTACHMENT ACTIONS (2026-12-15 batch 3; user: "since we have grip slots for attachments on a rifle to move those attachments, we
+// should also allow them to be assigned actions, such as gripping a scope switches to the alternate, etc."; plan scratchpad
+// inv3r/attachgrip.txt A-F with verify2's attachgrip corrections 1-12; game.cpp ATTACHMENT ACTIONS). With "Move attachments" OFF
+// the off hand's grip in an attachment's box runs that attachment's action (with it ON the grip drags, as before). The game's
+// own switches are input action ids its attachment handler (vtable GRB.exe+4A26DB0, update GRB.exe+34CC440) maps to the
+// attachment slots of [[gun item +0xD8]] +0x88 + 4 * slot: 0x56 -> 4 the scope (the alternate sight), 0x5A -> 2 the muzzle /
+// suppressor, 0x59 -> 6 the trigger (fire mode), 0x57 -> 7 the underbarrel, 0x58 -> 3 the rail (no live context seen: does
+// nothing, LIKELY). 0x56 / 0x57 / 0x59 are bound only in the game's ADS context (FastTuning), 0x5A in gameplay too.
+struct AttachAct
+{
+    const char* name;
+    unsigned short id; // the game's input action id (0 = none)
+    signed char slot;  // its attachment slot in [[item +0xD8]] +0x88 (-1 none)
+};
+constexpr int kAttachActCount = 6;
+inline const AttachAct kAttachActs[kAttachActCount] = {
+    {"None", 0, -1}, {"Switch sight", 0x56, 4}, {"Muzzle / suppressor", 0x5A, 2}, {"Fire mode", 0x59, 6}, {"Underbarrel mode", 0x57, 7},
+    {"Rail mode (untested)", 0x58, 3}};
+// The "Action on grip" choice: the attachment actions above, reserved room for more (empty names: the dashboard steps over
+// them), then -- from the FIXED offset kAttachActSlotBase, so a later attachment action never shifts a saved value -- the
+// grip-slot actions passed through (a pad button held while gripped, or a game action queued on the press), "None" and
+// "Custom game action id" left out (no id row for attachments). The gun hand's weapon ids are listed but never fire: only
+// the off hand grips the attachments.
+constexpr int kAttachActSlotBase = 16;
+constexpr int kAttachChoiceCount = kAttachActSlotBase + kSlotActionCount - 2;
+static_assert(kAttachActCount <= kAttachActSlotBase, "the attachment actions fit below the grip-slot passthrough");
+// An "Action on grip" value -> its grip-slot action index (-1: not a passthrough value).
+inline int AttachChoiceSlotAction(int v)
+{
+    if (v < kAttachActSlotBase || v >= kAttachChoiceCount)
+        return -1;
+    int a = v - kAttachActSlotBase + 1; // (1..: "None" left out)
+    if (a >= kSlotActionCustom)
+        ++a; // ("Custom game action id" left out)
+    return a < kSlotActionCount ? a : -1;
+}
+struct AttachActionNameTable
+{
+    const char* names[kAttachChoiceCount];
+    AttachActionNameTable()
+    {
+        for (int v = 0; v < kAttachChoiceCount; ++v)
+        {
+            const int a = AttachChoiceSlotAction(v);
+            names[v] = v < kAttachActCount ? kAttachActs[v].name : a >= 0 ? kSlotActionNames[a] : "";
+        }
+    }
+};
+inline const AttachActionNameTable kAttachActionNames;
+// Per attachment TYPE (not per weapon: settings.cpp PerWeapon skips Choice rows): Scope = Switch sight, Muzzle device = Muzzle /
+// suppressor, Side rail / Underbarrel / Stock = None (verify2 8: the underbarrel's box always overlaps the two-handed grip box).
+inline int kAttachAction[kAttachCount] = {1, 0, 0, 2, 0};
+// AIM BRIEFLY TO SWITCH: outside the game's ADS the switch is held back by the game (0x56 / 0x57 / 0x59 live only in its ADS
+// context) -- the game's ADS (LT) is held for the switch, then let go (game.cpp AttachHoldsLt, hooks.cpp AddVrPad).
+inline bool kAttachActAim = true;
+// QUICK TAP INSIDE THE TWO-HANDED GRIP BOX (batch 3 review M2): for an attachment box that overlaps the two-handed grip box (the
+// scope / muzzle on SMGs, short rifles, pistols). Off: a press the two-handed grip took never runs that attachment's action (a
+// fumbled support-hand grab can't switch the sight or suppressor); on: a release within 0.35 s runs it.
+inline bool kAttachActInGripTap = false;
+inline char gAttachActNote[96] = "-";
+// NVG GRAB (2026-12-15 batch 3; user: "I'd also like to be able to swing the NVGs down by grabbing them, maybe a quick on off grip
+// to toggle the dpad action for them"; plan scratchpad inv3r/nvggrab.txt with verify2's nvggrab corrections 1-9; game.cpp NVG
+// GRAB). A quick grip (within kNvgGrabTapSec) in a box on the goggles -- the NVG's own gear bones (layer 0108 under the Head) --
+// sends the game's vision cycle; a longer hold falls through to the grip slot under the hand. The game's vision is a 3-state
+// cycle off -> thermal -> night vision -> off (no direct on / off action): "On / off" taps through it to the target (night
+// vision by default: the goggles swing down / up), "Cycle" taps once. Priority against the slots' (3-6); either hand.
+inline bool kNvgGrab = true;
+// (2026-12-16, user: the grab "only triggered night vision, did not switch between modes") Cycle is the default now, under a
+// NEW ini key "NvgGrabDoes" so the On / off saved as the old default no longer applies.
+inline int kNvgGrabMode = 1;
+inline const char* const kNvgGrabModeNames[2] = {"On / off (swing down / up)", "Cycle (d-pad right)"};
+inline int kNvgGrabOnMode = 0;
+inline const char* const kNvgGrabOnModeNames[2] = {"Night vision", "Thermal"};
+inline int kNvgGrabSend = 0;
+inline const char* const kNvgGrabSendNames[3] = {"Game action 0x38 (cycle vision)", "Game actions 0x38 + 0x43", "Pad d-pad right"};
+inline float kNvgGrabTapSec = 0.35f;
+inline bool kNvgGrabNoGoggles = false;
+inline float kNvgGrabOffCm[3] = {0.0f, 0.0f, 0.0f};   // from the goggles, the head's frame: right / forward / up
+inline float kNvgGrabSizeCm[3] = {16.0f, 14.0f, 14.0f}; // width / depth / height
+inline int kNvgGrabPriority = 7;
+inline char gNvgGrabNote[96] = "-";
+// WRITE INPUT BINDINGS (Diagnostics button, 2026-12-15 batch 2; game.cpp): every input context the game's action manager
+// [GRB.exe+5A67238] has (pushed layers and all registered ones), each action id with its bindings (device, codes) into
+// bpvr_input_bindings.txt -- collected on the game thread, written by a worker thread. To name the ids against the game's
+// Controls menu.
+bool ConsumeInputBindingsButton();
+inline char gInputBindingsNote[96] = "every action id and its keys / buttons";
+// STOWED PRIMARY ON THE STOMACH (2026-12-15 batch 2, user: "place the primary weapon socket on the stomach with the ability to
+// offset, and for it to swap when in left handed mode"; game.cpp STOWED PRIMARY). The game hangs the stowed primary on a
+// gear-rig bone (hash 0x48674E6D, bone 509 / 517 with NVGs -- found by hash); in first person that bone is placed at the
+// stomach (Spine1, the stomach slots' frame) at point 6 and the game's own local put back at the frame callback, as the gun
+// drive does for the gun in the hands (visual only). Offsets in the stomach's frame (right / forward / up, cm) of the gun's
+// rear end (its root -- the gun's barrel is its +Y, its top +Z); the turn: pitch about right (+ muzzle up), yaw about up
+// (+ muzzle left), roll about the barrel. With the gun in the left hand right, yaw and roll are mirrored. Global, not per
+// profile. Defaults: the rear (the stock) up at the right chest, the barrel down-left at 45 deg across the stomach (a
+// right-handed patrol carry), the gun's right side (ejection port) out, the magazine toward the right hip.
+inline bool kStowPrimaryFront = true;
+inline float kStowPrimaryCm[3] = {22.0f, 20.0f, 20.0f};
+inline float kStowPrimaryDeg[3] = {-45.0f, 90.0f, 0.0f}; // pitch, yaw, roll
+inline char gStowNote[96] = "draw another weapon";
 inline char gReloadNote[96] = "-";
 // The game's own dropped magazine (the reload animation spawns it at the well): 0 left alone, 1 held in the off hand
 // until the grip is let go (then the game's physics has it), 2 hidden.
@@ -365,6 +652,75 @@ inline char gDropNote[96] = "0 leave, 1 in the hand, 2 hide";
 // RELOAD TRACE (test, game.cpp ReloadTraceFrame): the gun, its components, the weapon item and the player entity get
 // vtable copies that log, from the magazine pull for 3 s, each function the reload calls that wasn't called before.
 inline bool kReloadTrace = true;
+// VR HUD (2026-12-16, vrhud.h / vrhud.cpp / hudsrc.cpp; user: "X to Loot" popping up on the secondary hand where X is, "right
+// stick to carry" above the primary hand, a compass that can point to world markers / objectives with a pick of which one,
+// the ammo on the top of a magazine readable by pulling the magazine out). The mod's own panels as SteamVR overlays on the
+// controllers; the game's HUD is never changed (world markers untouched). Shown only in stereo, in game (no menu page, no back
+// menu) and first person: `kVrHud && FirstPersonFeatures()` (Third Person keeps the game's HUD). Global (not per profile).
+// Offsets are the RIGHT hand's, in the controller's own axes (+X right, +Y up, +Z back toward the wrist); on the left hand
+// "Mirror offsets on the left hand" negates right, turn and roll. gVrHudNote: panels made / the overlay limit / why hidden.
+inline bool kVrHud = true;
+inline char gVrHudNote[128] = "-";
+// Prompts on the button's hand: each interaction the game offers now (its "asked" ids, hudsrc.cpp) as the physical button's
+// label and a verb, above the controller that has that button (vrinput::PadButtonHand; with a left-handed gun the mirrored
+// layout followed). Height / back from the controller's origin; tilt: the top toward you.
+inline bool kVrHudPrompts = true;
+inline float kVrHudPromptUpCm = 7.0f;
+inline float kVrHudPromptBackCm = 2.0f;
+inline float kVrHudPromptTiltDeg = 35.0f;
+inline float kVrHudPromptWidthCm = 9.0f;
+// CONTROL LEGENDS (2026-12-16 third pass; user: "Every button prompt should appear"): the game's standing control list for the
+// current context (the HUD data store's property 0x40 -- a turret's or a seat's controls, built from the game's hint table),
+// shown with the prompts at the lowest priority (after the momentary prompts, up to 3 per hand). Off: momentary prompts only.
+inline bool kVrHudPromptLegends = true;
+// Ammo on the magazine (needs kManualReload): while a magazine is out of the gun in the off hand -- the pulled one's live
+// count, a new one's predicted load (shown only when the gun's capacity is known). Count follows: Controller = attached to the
+// off-hand controller (no lag; may lead the drawn magazine in fast moves), World = placed each game frame on the magazine.
+inline int kVrHudAmmo = 1;
+inline const char* const kVrHudAmmoNames[2] = {"Off", "Out of the gun"};
+inline float kVrHudAmmoUpCm = 1.0f;    // above the magazine's top
+inline float kVrHudAmmoWidthCm = 4.0f;
+inline int kVrHudAmmoAttach = 0;
+inline const char* const kVrHudAttachNames[2] = {"Controller", "World"};
+inline bool kVrHudAmmoReserve = false; // the rounds left to load, small, beside the count
+// Compass watch on the off-hand wrist (attached to that controller): an arrow to the target, N, the distance and the target's
+// kind. Target: Nearest marker, or Picked -- Next / Previous step through the markers by distance (gCompassNote: the target
+// now; hudsrc.cpp). Position / turn / tilt / dial roll of the face (the right hand's; 90 deg turn = the back of the hand, a
+// 180 deg dial roll = upright when the wrist is turned palm down to read it). Look to show: shown when the face points at
+// your eyes within 40 deg, hidden past 55.
+// WAYPOINT (2026-12-16 second pass; user: "Compass points north but never at any hud markers. I put a mission objective, a
+// map beacon, and a weapon aim marker"): value 2 = the game's own navigation target (the marker manager's route handle
+// mgr+0x108 -- LIKELY the map beacon while one is placed, else the tracked objective), the Nearest rule while there is none.
+// The default, under a NEW ini key "VrHudCompassPointsAt" so the first build's saved "VrHudCompassTarget=0" no longer keeps
+// Nearest. Values appended, never reordered: 0 Nearest, 1 Picked, 2 Waypoint.
+inline bool kVrHudCompass = true;
+inline int kVrHudCompassTarget = 2;
+inline const char* const kCompassTargetNames[3] = {"Nearest", "Picked", "Waypoint (the game's route)"};
+inline char gCompassNote[96] = "the game's route; else the nearest";
+int ConsumeCompassStep(); // the Next (+1) / Previous (-1) presses since the last call (hudsrc.cpp, game thread)
+inline float kVrHudWatchCm[3] = {4.0f, -1.0f, 13.0f}; // right, up, back
+inline float kVrHudWatchYawDeg = 90.0f;
+inline float kVrHudWatchTiltDeg = 0.0f;
+inline float kVrHudWatchRollDeg = 180.0f;
+inline float kVrHudWatchWidthCm = 6.0f;
+inline bool kVrHudWatchLook = true;
+inline bool kVrHudMirrorLeft = true;
+// VR HUD DIAGNOSTICS (Technical > Diagnostics). Test content: every panel shows a test picture (its name, frame, sample
+// content, the test panel's axis cross +X right / +Y up and live numbers) without game data -- VR HUD still on. The report
+// button logs the panels / overlays, the controller roles, each pad button's hand and (vrinput) every pad action's origin
+// and the controller models' components. The watches and the two dump buttons are hudsrc.cpp's.
+inline bool kVrHudTest = false;
+bool ConsumeVrHudReportButton();
+inline bool kPromptWatch = false; // log: the asked ids as they change, each prompt shown / hidden
+inline bool kAmmoWatch = false;   // log: the counts, capacity, the magazine's pose
+bool ConsumeMarkerListButton();   // "Write marker list (bpvr_markers.txt)"
+// WRITE PROMPT SOURCES (2026-12-16 third pass; hudsrc.cpp WritePromptSources): a numbered section appended to
+// bpvr_prompt_sources.txt -- the hint table (every context's descriptors with the game's text), the action -> input tag names,
+// each bound action's pad button (the binding walk), the HUD store's lists 0x41 / 0x40, the asked ids, the baseline. Collected
+// on the game thread, written by a worker thread.
+bool ConsumePromptSourcesButton();
+inline char gPromptSourcesNote[96] = "hint table, buttons, game text, lists";
+bool ConsumeHudOptionsButton();   // "Write HUD option rows (bpvr_hud_options.txt)"
 // MAGAZINE DROP HOLD (2026-12-02, game.cpp MagDropFrame; user: the magazine in the hand from the pull, "the game's drop /
 // velocity only on release"). The reload action's drop step (GRB.exe+22D4AB0) arms on one update (+0x15C 0 -> 1) and spawns
 // on the next, at its bone reference (+0x130) with velocity = (that bone now - +0x100) / dt. 0 the game's timing (~830 ms
@@ -387,6 +743,17 @@ inline float kHudOffsetY = 0.0f; // stereo: % of the eye's height
 inline bool kHudPerEye = true;
 inline float kHudDistanceM = 0.6f;
 inline char gHudNote[96] = "-";
+// HUD PER EYE NOTE (2026-12-15, review HE-2): what the per-eye placement does now -- in two views the game draws its HUD
+// into ONE full-width UI target laid into both halves, so nothing can be shifted per eye there (it works in AER).
+inline char gHudPerEyeNote[96] = "stereo: IPD for the HUD";
+// HUD DRAW DUMPS (2026-12-15, review HE-1; hudeye.cpp): the investigation dumps into bpvr_hud_draws.txt -- a frame's every
+// draw at an A press, 1.2 s into / 1.5 s after an LT hold, 1.5 s into an NPC conversation and the first 3 UI-target
+// searches. Each one froze the game thread 80-95 ms (file I/O at Present); now off by default and written on a worker
+// thread when on. The UI-target search itself (what HUD per eye needs) runs either way, without the file.
+inline bool kHudDrawDumps = false;
+// FORGET THE CONVERSATION BACKDROP (2026-12-15, review HE-4; hudeye.cpp): the button clears the learnt backdrop shader ids
+// (bpvr_backdrop.txt) -- a pass learnt by mistake would otherwise be skipped in every cutscene of every later session.
+bool ConsumeForgetBackdropButton();
 // FIND UI PLAYERS (2026-12-04, user: the 81-entry list "is not the hud, it's the main menu"): a memory scan for every
 // Phoenix player core (by the cores' vtables), the ones outside the menu list get the same size / offset (written to the
 // core directly); bpvr_ui_scan.txt lists them.
@@ -409,6 +776,39 @@ inline float kMagBoxSizeCm[3] = {16.0f, 16.0f, 24.0f};
 inline float kGripBoxOffCm[3] = {0.0f, 5.0f, 0.0f};
 inline float kGripBoxSizeCm[3] = {16.0f, 36.0f, 16.0f};
 inline char gWeaponProfileNote[96] = "no weapon yet";
+// STATIC SECONDARY GRIP (2026-12-15 batch 2; game.cpp STATIC SECONDARY GRIP; plan scratchpad inv2/static.txt 2 with verify3's
+// corrections; user: "For every weapon we need a 'Static Secondary Grip' so that those who have gunstocks don't have to adjust
+// them when two handed gripping different weapons. Every muzzle should point at the same position for any gun with that
+// setting, it's okay if while secondary gripping we move the secondary hand ik away from the controller"). A ONE-TIME
+// CALIBRATION in the WEAPON CONTROLLER's frame (x right, y forward, z up; stored for the right hand, mirrored with the gun in
+// the left): the bore's rotation (kStaticGripDeg, QEuler order: pitch about x, yaw about z, roll about y), the bore point at the
+// grip station (kStaticGripCm, the calibrating gun's own offset taken out), the off controller's origin (kStaticGripSecCm) and
+// the off hand's grab point (kStaticGripGrabCm, the grip box's centre). With it on, the gun's BORE (the shot line: wb-Muzzle's
+// x / z along the gun's +Y) goes through that point: two-handed on the line from the weapon controller's bore point that keeps
+// the off controller at its calibrated distance off the bore (kStaticGripAimFrom 0) or on the weapon controller alone (1);
+// one-handed on the weapon controller alone (kStaticGripOneHand, else the weapon profile's hold). The per-gun rotation
+// (GunRot) is ignored, the per-gun position offset (GunOffset) kept (a parallel shift: the cheek weld); the weapon arm is
+// re-solved onto the gun's grip and the off hand's IK stays on the gun's wb-HandLeft. kStaticGrip is per weapon ("Weapon
+// profile"); kStaticGripAll turns it on for every gun but pistols (wb-HandLeft less than 10 cm ahead of the grip). The rest
+// are global. Calibrated = the off controller at least 10 cm from the weapon controller; all zero (the default) = inert.
+inline bool kStaticGrip = false;
+inline bool kStaticGripAll = false;
+inline int kStaticGripAimFrom = 0;
+inline const char* const kStaticGripAimFromNames[2] = {"Both hands (line)", "Weapon hand only (rigid stock)"};
+inline bool kStaticGripOneHand = true;
+inline float kStaticGripDeg[3] = {};     // pitch, yaw, roll (deg)
+inline float kStaticGripCm[3] = {};      // the bore point: right, forward, up (cm)
+inline float kStaticGripSecCm[3] = {};   // the off controller's origin at the calibration (cm)
+inline float kStaticGripGrabCm[3] = {};  // the off hand's grab point at the calibration (cm; the grip box's centre)
+inline float kStaticGripSlipCm = 5.0f;   // two-handed, the line: the off hand this much nearer / further off the bore than
+                                         // calibrated = the weapon controller alone for that frame
+inline char gStaticGripNote[96] = "off";
+inline char gStaticGripCalNote[96] = "not calibrated: press, then hold the gun two-handed on the stock";
+bool ConsumeStaticGripCalibrateButton();
+inline bool StaticGripCalibrated()
+{
+    return kStaticGripSecCm[0] * kStaticGripSecCm[0] + kStaticGripSecCm[1] * kStaticGripSecCm[1] + kStaticGripSecCm[2] * kStaticGripSecCm[2] >= 100.0f;
+}
 // OPTICS (2026-12-06, user: "can you identify scopes?"; game.cpp GUN PARTS): the gun's optic as detected (a mesh piece whose
 // resource names say scope / sight / optic ...), else "unknown"; the dashboard row re-scans the gun's pieces into the log.
 inline char gOpticNote[96] = "no weapon yet";
@@ -517,17 +917,44 @@ unsigned long long FindNvg(const std::vector<unsigned long long>& onPlayer, std:
 inline const char* const kHandoffNames[3] = {"Nothing", "Below the shoulders", "Everything"};
 inline int kHandoffSeated = 1;
 inline int kHandoffBoarding = 2;
+// USING ITEMS: ARMS TO THE GAME (game.cpp UseArmsShare; 2026-12-15 batch 3): while an action of kind Use runs (actionwatch: the
+// LB item use / throw), the arms and the gun are the game's -- blended in and out over kHandoffUseArmsSeconds (a smoothstep),
+// never with a manual reload's magazine out, a grip slot or an attachment held, or in a vehicle. Not BodyHandoffLevel: the head,
+// the body IK and the stowed primary stay ours. Global (every first-person profile; masked in Third Person).
+inline bool kHandoffUseArms = true;
+inline float kHandoffUseArmsSeconds = 0.25f;
+// (2026-12-16, user: "interact could be a few things but I wouldn't call them constant"; the logs: loot 1.8 s, short pickups
+// 0.6 s, a weapon pickup 0.5 s) the same hand-off while an action of kind Interact runs (loot, pick up), its own toggle.
+inline bool kHandoffUseArmsInteract = true;
+inline char gUseArmsNote[96] = "";
 // SEAT HEAD (game.cpp, First Person Head Bone; 2026-12-13, user: driving with the hand-off at "Below the shoulders" / "Nothing"
 // "was allowing head animation through"): in a seat with the hand-off below Everything the head is ours -- the view turns
 // with the vehicle and the headset only (game.cpp SeatHeadRotation), and the head's place in the vehicle is low-passed over
 // this many seconds (0 = as animated): the torso's sway and bob don't reach the eyes.
 inline float kSeatHeadSmoothSeconds = 0.5f;
+// SEAT ZERO (stereo.cpp SEAT FORWARD, First Person Head Bone; 2026-12-15 batch 3, user: "Getting in vehicles doesn't zero the
+// player camera on the seat forward, it plays through some of the animation then offsets the camera from an earlier point").
+// Once per seat attach, where you face then (the headset's yaw from the last recenter's, averaged over 0.5 s) becomes the seat's
+// forward, turned in over kSeatTurnSeconds (also the seat frame's own blend, 0.6 s before; 0 = at once). A recenter clears it;
+// leaving the seat keeps the view where it is. Global; first person only (`kSeatZeroYaw && FirstPersonFeatures()`).
+inline bool kSeatZeroYaw = true;
+inline float kSeatTurnSeconds = 0.6f;
+// SEAT VIEW PITCH (2026-12-16; stereo.cpp seat frame): the seat's forward tilted by this (negative = down); the user found the
+// seated view about 10 deg high.
+inline float kSeatViewPitchDeg = -10.0f;
+inline char gSeatZeroNote[96] = "";
 inline float kBoardingSeconds = 2.5f;
 inline char gHandoffNote[96] = "";
 // RECORD ANIMATION INPUTS (game.cpp SigOpenWindow): the button logs every animation graph input that changes for 10 s.
 bool ConsumeRecordInputsButton();
 bool ConsumeCullTraceButton(); // CULLING TRACE (culltrace.cpp)
 bool ConsumeNvgLearnButton(); // NVG PART LEARNING (culltrace.cpp)
+// REFRESH TERRAIN TILES (readback.cpp, dashboard Diagnostics button, 2026-12-14 evening): the game's own light terrain
+// virtual texture refresh -- byte GRB.exe+5A4F6F1 = 1 once; the next VT update frees every atlas entry and every visible
+// terrain tile is asked for again (terrain goes coarse for a moment, then refills -- how many tiles a frame is unknown;
+// the queue reaches 32 (2026-12-15 batch 2, review T4: kVtQueued keeps its last value, it is not a per-frame count)).
+bool ConsumeTerrainRefreshButton();
+inline char gTerrainRefreshNote[96] = "terrain goes coarse for a moment, then refills";
 // VR AIM (2026-11-29; game.cpp VR AIM): the shots leave the gun's wb-Muzzle along its barrel (the player's shot
 // provider delegate wrapped), not from the muzzle toward the camera's crosshair.
 inline bool kAimFromGun = true;
@@ -547,7 +974,8 @@ inline bool kThirdPersonMode = false;
 // the other first persons"): set by the profile, never by hand. It masks every first-person feature the way Third Person
 // does (FirstPersonFeatures() false, no pose edits at all -- game.cpp ApplyPoseEdits), the lean too; only the mesh hiding
 // and its own eye placement (stereo.cpp) run. The eyes: the bone named Head + kHeadBoneEyeCm (right / forward / up, in the
-// character's frame at the head's neutral -- taken at the first reading and at each recenter -- turned with the head bone's
+// character's frame at the head's neutral -- since 2026-12-15 (review game-3 S4-1) the Head bone of the skeleton's reference
+// pose, at a new skeleton and at each recenter; the live head only when that can't be read -- turned with the head bone's
 // animated rotation from there); the view's rotation is the headset's.
 inline bool kHeadBoneView = false;
 inline volatile bool gHeadBoneNeutralReset = false; // (the recenter button: the head's neutral taken again)
@@ -564,6 +992,21 @@ inline bool kHbBodyFacesCamera = true;
 inline float kHbMaxLeanDeg = 35.0f;
 inline float kHbMaxHipShiftCm = 30.0f;
 inline float kHbMaxCrouchCm = 80.0f;
+// REAL CROUCH (game.cpp REAL CROUCH, First Person Head Bone with Head bone IK; 2026-12-15 batch 2, user asked for it): your
+// real crouch taps the game's crouch (B, 120 ms -- the game's crouch must be set to toggle; a hold-to-crouch game is
+// detected and the feature stops) when your head (the headset pivot) goes kRealCrouchDownCm under the standing eye height
+// for kRealCrouchHoldMs, and stands it again above kRealCrouchUpCm. While the game is crouched under your real crouch the
+// head target is your real height (the game's own crouch drop added back, eased), the hips may rise kRealCrouchRiseCm and
+// the head lift off the neck kRealCrouchStretchCm to reach it -- no double crouch. Needs a standing eye height (> 0): with
+// 0 the reference is the recenter's height, and a recenter while crouched would make crouching the new standing.
+inline bool kRealCrouch = true;
+inline float kRealCrouchDownCm = 30.0f;
+inline float kRealCrouchUpCm = 18.0f;  // (held to at least 5 cm under the crouch line when read)
+inline int kRealCrouchHoldMs = 150;
+inline float kRealCrouchRiseCm = 10.0f;
+inline float kRealCrouchStretchCm = 20.0f;
+inline bool kLogRealCrouch = false; // (Diagnostics) one line per frame for 2 s after each tap / stance change
+inline char gRealCrouchNote[72] = "needs Standing eye height > 0";
 // ADJUST ANIMATION FOR (game.cpp HbAdjustAnimation, view profile 3; 2026-12-12, user: "turn the cancel animation for section
 // into an 'adjust animation for' and then have a number of settings to adjust how that animation affects us ... for the
 // root maybe we want some rotation from xy but not z, and from position xyz we want 1.0 full effect"; "dynamic, like when
@@ -589,6 +1032,11 @@ inline float kHbAnimSmooth[kHbAnimParts][2] = {};
 inline float kHbAnimFull[kHbAnimParts] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 inline bool kHbAnimBoost = true;
 inline float kHbAnimBoostSeconds = 0.3f;
+// FULL-ANIMATION ACTION KINDS (game.cpp actionwatch, 2026-12-15 batch 3; user: "Bandages and other useables should have full
+// animation"): the same boost (per profile, Head Bone's Adjust animation for:) while an action of kind Use (the LB item use /
+// throw) or Interact (loot, pick up) runs. Move = the special moves above (kHbAnimBoost).
+inline bool kHbAnimBoostUse = true;
+inline bool kHbAnimBoostInteract = true;
 inline char gHbAnimNote[96] = "";
 // (2026-12-12, user: in First Person Head Bone "ADS isn't cancelled out in any way and reticle appears": the head bone mode is
 // first person -- the ADS / reload animation blocks, fire ready, manual reload and the shoulder-swap block apply there too;
@@ -718,6 +1166,15 @@ inline float kShoulderOutCm[2] = {0.0f, 0.0f};                       // (left, r
 inline float kShoulderUpCm[2] = {0.0f, 0.0f};
 inline float kShoulderForwardCm[2] = {9.0f, 9.0f};
 inline bool kLeftHanded = false;           // weapon hand: RT on this hand's trigger, LT on the other
+// LEFT-HAND SWITCHING (2026-12-14, user: "whenever we left hand primary grab a weapon, just use the shoulder switch rather
+// than our own bone mirroring ... mirror weapon and hand offsets ... the button layout needs to be mirrored"). In first
+// person the gun hand is the game's own shoulder side (left shoulder = the game holds the gun in the left hand, with its
+// mirrored animation and the gun's _SYM grip sockets); kLeftHanded is the side you start with. gWeaponHand = the hand
+// holding the gun now (0 left, 1 right; game.cpp); vr_input.cpp gives that hand RT and, with kMirrorControls, mirrors
+// the sticks and buttons.
+inline volatile int gWeaponHand = 1;
+inline bool kGripSwitchHands = true; // the off hand's grip on the gun's pistol grip makes it the gun hand
+inline bool kMirrorControls = true;  // gun in the left hand: sticks, face buttons, stick clicks and bumpers swap sides
 // Skeleton tools (2026-11-27, user: "I need to be able to test this manually"; game.cpp SKELETON TOOLS, skelview.cpp).
 inline int kPoseSource = -1;               // the pose the eyes follow: -1 the animation graph's ([owner+0x1F8]); 0.. the
                                            // poses of the player's skeleton found on the owner / component / pool
@@ -725,14 +1182,49 @@ inline bool kSkeletonViewer = false;       // the live skeleton viewer on the le
 // BODY MESH HIDE (2026-11-29, the ADS diff: aiming sets bit 0x04 of [component+0x58] on every body mesh piece; game.cpp
 // MESH HIDE): the player's mesh components (vtable GRB.exe+45E2BD0) in their order on the entity, hidden all at once
 // or one by one (kMeshShown: lit = shown).
+// (kMeshPieces = the buttons' slots: 24 named + "Other pieces" at 24; since 2026-12-15 the hide itself has no piece cap.)
+// (2026-12-15 review: the shipped defaults hide '4', Eyes (the eyeballs, slot 7 -- was "Eyes/NVG"), Hair and Facial hair too.)
 constexpr int kMeshPieces = 32;
 inline bool kHideBodyAll = false;
-inline bool kMeshShown[kMeshPieces] = {true, true, false, false, true, false, false, true, false, true, true, true, true, true, true, true,
+inline bool kMeshShown[kMeshPieces] = {true, true, false, false, false, false, false, false, false, true, false, false, true, true, true, true,
                                        true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true};
 inline char gMeshNote[48] = "";            // live: how many pieces the player has
 // (CUTSCENE HEAD VIEW: the user's own profile's pieces, kept while a temporary profile is in force)
 inline bool gUserMeshShown[kMeshPieces] = {};
 inline bool gUserHideBodyAll = false;
+// HEAD MESH HIDE (2026-12-15 "review"; game.cpp MESH HIDE, REWORKED; user: in first person hide ALL of the head -- face,
+// eyes, lashes, brows, mouth, hair, facial hair, head skin -- but KEEP the accessories: caps, helmets, bandanas, glasses,
+// NVGs, headsets, "with a reliable way to correct any piece"). Each piece on the head is classed by the bones it is skinned
+// to: head skin / accessory / unsure (game.cpp). kMeshHeadMode, per view profile, first person only (masked in Third
+// Person, never written): 0 Off = the buttons below as before; 1 the head skin hidden, the accessories kept (the
+// first-person profiles' default); 2 every head piece hidden. kMeshHeadUnsure (all profiles): the unsure pieces 0 shown,
+// 1 hidden. PER-PIECE CORRECTIONS are global (a piece id is an asset id: one choice works on every character): ini
+// MeshPiece.<hex id> = 0 auto, 1 show, 2 hide (settings.cpp), set in the dashboard with "Head piece" (steps through the
+// head pieces on the player now: its class -- '!' forced / named --, short id and face / core / gear bone counts) and
+// "This piece" (Auto / Show / Hide). While the dashboard shows those rows the selected piece BLINKS (hidden 0.4 s / shown
+// 0.4 s) so you can see which one it is. With the Head setting on, the head pieces' own buttons (Glasses, Head ... Facial
+// hair) are hidden: the classes decide; Neckwear and the body's buttons stay.
+inline int kMeshHeadMode = 1;
+inline const char* const kMeshHeadModeNames[3] = {"Off (the buttons)", "Hide head, keep accessories", "Hide the whole head"};
+inline int kMeshHeadUnsure = 0;
+inline const char* const kMeshHeadUnsureNames[2] = {"Show", "Hide"};
+constexpr int kHeadPieceMax = 24;
+inline int kMeshHeadPiece = 0;     // the dashboard's selector: an index into the head pieces on the player now (game.cpp)
+inline int kMeshHeadPieceThis = 0; // the selected piece's override, shown (game.cpp refreshes it; settings::Adjust sets it)
+inline const char* const kMeshHeadPieceThisNames[3] = {"Auto", "Show", "Hide"};
+inline char gHeadPieceName[kHeadPieceMax][48] = {}; // (game.cpp, the game thread: each head piece's line; the last byte stays 0)
+inline const char* const kHeadPieceNames[kHeadPieceMax] = {
+    gHeadPieceName[0],  gHeadPieceName[1],  gHeadPieceName[2],  gHeadPieceName[3],  gHeadPieceName[4],  gHeadPieceName[5],
+    gHeadPieceName[6],  gHeadPieceName[7],  gHeadPieceName[8],  gHeadPieceName[9],  gHeadPieceName[10], gHeadPieceName[11],
+    gHeadPieceName[12], gHeadPieceName[13], gHeadPieceName[14], gHeadPieceName[15], gHeadPieceName[16], gHeadPieceName[17],
+    gHeadPieceName[18], gHeadPieceName[19], gHeadPieceName[20], gHeadPieceName[21], gHeadPieceName[22], gHeadPieceName[23]};
+inline volatile int gHeadPieceCount = 0;
+inline volatile unsigned long long gHeadPieceIds[kHeadPieceMax] = {};
+inline volatile unsigned long long gMeshPieceRowSeenAt = 0; // (settings.cpp EntryVisible: the dashboard drew the selector -- it is open)
+inline int gUserMeshHeadMode = 0; // (CUTSCENE HEAD VIEW: the user's own profile's, kept while a temporary profile is in force)
+// The per-piece overrides (settings.cpp; under its save lock): a counter that moves on every change, and a copy.
+unsigned MeshPieceOverrideGeneration();
+void CopyMeshPieceOverrides(std::vector<unsigned long long>* ids, std::vector<int>* values);
 // ANIMATION OFF (2026-11-28, user: "0 all bone animation so we can peel back the layers"): every bone but the root of a
 // part not preserved = the skeleton's static reference pose [owner+0x1F0], under our edits (game.cpp ANIMATION OFF).
 // ALWAYS ON since 2026-12-03 (user: "each body part already has an animation off toggle, remove the universal
@@ -788,6 +1280,22 @@ inline float kTurnSpeedDeg = 120.0f;
 // the right stick chases the head: full stick at this far off (it was 25 deg).
 inline float kCameraFollowFullDeg = 8.0f;
 inline char gCameraFollowNote[96] = "";
+// FOCUS FOLLOW (stereo.cpp UpdateEyesLocked, game.cpp focuswatch; 2026-12-15 batch 3, user: "There is also a focus ability, it
+// used to set my yaw in the direction of whatever the focus could be but now it seems to do nothing. I'd like to re add that").
+// While the game's hold-Y focus is on -- its focus module (vtable GRB.exe+4A2BA68) has its +0x20 target handle set; game action
+// 0x1A9 only as a fallback while the module isn't found -- the game camera's yaw changes go into our turn W (the view turns with
+// the focus) and the camera steer pauses; adopting stops the instant the focus ends (the game's camera restore is never
+// followed). Global. NOT gated by FirstPersonFeatures(): a camera-steer feature of every steered profile -- Third Person's head
+// look steers the camera the same way and had the same problem.
+inline bool kFollowGameFocus = true;
+inline char gFocusFollowNote[96] = "";
+// VIEW STEER (viewsteer.h; 2026-12-16, user: "a reusable mechanic that we can toggle, to allow other things to steer our view
+// while active, so they all request a single place and we can control callers and overlap"): the master toggle for every caller
+// (the focus's own toggle is kFollowGameFocus above), each caller's priority (0-10; the higher wins an overlap), and the note
+// (who has the view now).
+inline bool kViewSteer = true;
+inline int kViewSteerPriority[1] = {5}; // [viewsteer::kFocus]
+inline char gViewSteerNote[96] = "";
 // BONE MOTION LOG (test, 2026-12-03; game.cpp): every 5 s, the head's parent chain from the head down to the furthest
 // bone that moved -- each one's own yaw per movement direction and how much it turns / shifts, still vs moving.
 inline bool kBoneMotionLog = false;
@@ -800,16 +1308,46 @@ inline bool kGripDoubleTapBumpers = true;  // grip double tap = LB / RB, only on
 inline bool kBothRestsStart = true;        // both thumbrests held together = Start
 inline float kBothRestsSeconds = 0.6f;     // how long
 inline float kStickFullDeflection = 0.92f; // VR stick travel that counts as full
+// MOVE STICK DEAD ZONE SKIP (2026-12-14 evening; hooks.cpp AddVrPad; user: small movements and backing up feel heavy, "like
+// inertia"). The game has its own dead zone on the move stick: in the inertia review a sustained stick of 0.12-0.16 (19:32:16
+// to 19:32:24) was ignored -- the move vector stale, the speed level, +0x6BC and +0x6C0 all 0 -- and Body Follows' 0.17
+// input stuck under it (19:32:15). Its value is unknown (only "above 0.16" is proven; XInput's standard 0.24 is suspected;
+// it may be per axis, and small input may register without starting a move). So the on-foot move stick -- your stick plus
+// the lean / Body Follows input, summed -- past our own dead zone (dz = kMoveStickDeadzone, 0.08, against drift) is
+// remapped to start at this value G and reach full at kStickFullDeflection: length G + (1 - G) x (len - dz) /
+// (full - dz), the direction kept. Not the turn stick; not in a vehicle (the seat or the drone: its own dead zone, kVehicleDeadzone); both views. 0 = off (the old
+// linear stick, 0.05 dead zone). Calibrate with "Log movement starts / stops" (kLogMovementTrace): set this to 0, push the
+// stick slowly; the least stick length that turns the speed level on = G (the trace's "speed level 0 -> N at stick
+// length L" lines, 2026-12-14 night).
+// (2026-12-14 late, the review: the lean input of Lean to move -- Positional movement 1 -- is NOT remapped: your stick is,
+// the lean's input is added to it as before, so the lean-to-walk start stays where its settings put it; and no remap while
+// a menu page is open -- game::MenuPageId() != 0, the map too -- where small pushes and drift would arrive as G.)
+inline float kMoveStickGameDeadzone = 0.24f;
+// MOVE STICK DEAD ZONE (2026-12-14 late; the review of MOVE STICK DEAD ZONE SKIP: its own dead zone was a fixed 0.08,
+// radial, while Body Follows' "your stick" test was |x| > 0.1 or |y| > 0.1 per axis on the raw stick -- so a raw push of
+// (0.09, 0.09) walked the body at ~G while Body Follows treated the stick as idle and kept adding its input to it, the
+// same cancelling behind "can't move", for small pushes). One radial dead zone on the move stick, used by both:
+//  - hooks.cpp AddVrPad: with the skip on, the move stick past it starts at G (the old 0.05 dead zone with the skip off);
+//  - stereo.cpp Body Follows (both profiles' blocks): your stick is "in use" -- no follow input, the follow's progress
+//    timer waits -- once the raw stick's length is past it.
+// Raise it for a drifting stick (with the skip on, drift past it walks you at G).
+inline float kMoveStickDeadzone = 0.08f;
 // CUSTOM MOVE SPEEDS (2026-12-05, user: "a speed setting for two modes, ADS and Default, split into forward, lateral,
 // and backwards multipliers. All 0-1 where 1 is the game's max running speed (not sprint speed)"). The game's movement
 // step (GRB.exe+3616470, and GRB.exe+35FBC40 for the animation's speed) scales the move by GRB.exe+35A8C30: the
 // posture's speed stat (stand / crouch / prone, GRB.exe+5B5E928 / 920 / 918), x the sprint stat (930) when sprinting,
 // x the ADS stat (990) and the gun's ADS mobility when GetStance says ADS. The player's stat object gets its own vtable
-// copy (game.cpp CUSTOM MOVE SPEEDS): the posture stat comes back x our multiplier, blended by the stick's direction
+// copy (game.cpp CUSTOM MOVE SPEEDS): the posture stat comes back scaled by our multiplier (x its square root per read,
+// see SPEED MULTIPLIERS APPLIED ONCE below), blended by the stick's direction
 // (the stick the game gets, relative to the view) from forward / lateral / backward; in ADS that one GetStance call is
 // answered "hip" so 1 = the run speed there too. Sprinting is left alone. Off = the game's own speeds (ADS slowdown).
 // With the Shooter Stance (2026-12-06, the custom ADS state merged into it) the ADS multipliers are the lined-up sights'
 // (no LT held then) and the game's own ADS on LT keeps its own speed.
+// SPEED MULTIPLIERS APPLIED ONCE (2026-12-14 night; inertia review, user: "Yes, fix it"): the game reads the posture stat
+// twice per move (the target velocity, then the animation's speed from that velocity), so until now each multiplier
+// came out SQUARED (log: +0x6C0 / +0x6BC = mult^2; backward 0.75 ran at 0.56 x run speed). The stat now returns x
+// sqrt(mult): a value here IS the fraction of the run speed. Values tuned before 2026-12-14 felt like their square
+// (the old feel of 0.9 / 0.75 is 0.81 / 0.56 now).
 inline bool kMoveSpeedCustom = true;
 inline float kMoveSpeedForward = 1.0f;
 inline float kMoveSpeedLateral = 0.9f;

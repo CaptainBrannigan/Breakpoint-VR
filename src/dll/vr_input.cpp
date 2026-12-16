@@ -370,6 +370,11 @@ struct GripGesture
 GripGesture g_gripGesture[2];
 std::atomic<bool> g_gripDownPub[2] = {}; // GripDown (two-handed grip, 2026-12-02)
 bool g_isIndex[2] = {}, g_hasThumbrest[2] = {}, g_hasRealBumper[2] = {};
+// VR HUD (PadButtonHand, any thread): each hand's controller profile (kProfiles index, -1 unknown), set by
+// RefreshControllerTypes on the worker.
+std::atomic<int> g_profilePub[2] = {-1, -1};
+std::atomic<bool> g_originsReport{false}; // (RequestOriginsReport -> ServiceReport)
+vr::IVRRenderModels* g_models = nullptr;   // (SetRenderModels: the report's component lists; worker thread)
 
 bool UpdateGrip(int hand, float pull, bool* bumper)
 {
@@ -468,8 +473,14 @@ void RefreshControllerTypes()
         g_hasThumbrest[h] = known[h] == "oculus_touch";
         g_hasRealBumper[h] = known[h] == "frame_controller";
         bool haveBinding = false;
-        for (const ControllerProfile& c : kProfiles)
-            haveBinding = haveBinding || known[h] == c.type;
+        int profile = -1;
+        for (int p = 0; p < static_cast<int>(sizeof(kProfiles) / sizeof(kProfiles[0])); ++p)
+            if (known[h] == kProfiles[p].type)
+            {
+                haveBinding = true;
+                profile = p;
+            }
+        g_profilePub[h].store(profile, std::memory_order_relaxed); // (VR HUD: PadButtonHand's labels and layout)
         BPVR_LOG("%s controller: %s%s", h == kLeft ? "left" : "right", type, haveBinding ? "" : " (no default binding: bind it in SteamVR)");
     }
 }
@@ -488,6 +499,98 @@ bool Analog(vr::VRActionHandle_t action, vr::InputAnalogActionData_t* d)
     *d = vr::InputAnalogActionData_t{};
     return action && g_input->GetAnalogActionData(action, d, sizeof(*d), vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None &&
            d->bActive;
+}
+
+// VR HUD (PadButtonHand): a pad action's physical button name on a Touch-style layout (Index: the left hand's x / y are its
+// a / b); other layouts get the pad's short name.
+const char* PadLabel(const PadAction& a, bool touch, bool indexLeft)
+{
+    struct Name
+    {
+        const char* pad;
+        const char* touch;
+        const char* indexLeft;
+        const char* other;
+    };
+    static const Name kNames[] = {
+        {"A", "A", "A", "A"},          {"B", "B", "B", "B"},          {"X", "X", "A", "X"},          {"Y", "Y", "B", "Y"},
+        {"LeftStick", "LS", "LS", "LS"}, {"RightStick", "RS", "RS", "RS"}, {"DpadUp", "2xY", "2xB", "DU"}, {"DpadDown", "2xA", "2xA", "DD"},
+        {"DpadLeft", "2xX", "2xA", "DL"}, {"DpadRight", "2xB", "2xB", "DR"}, {"LB", "LB", "LB", "LB"},   {"RB", "RB", "RB", "RB"},
+    };
+    for (const Name& n : kNames)
+        if (strcmp(n.pad, a.name) == 0)
+            return !touch ? n.other : indexLeft ? n.indexLeft : n.touch;
+    return "?";
+}
+
+// VR HUD REPORT (RequestOriginsReport, serviced in ServiceReport on the worker, after the frame's Submit): every pad action's
+// origins -- the device and the render model component SteamVR says the binding is on -- and each controller model's
+// component names.
+void OriginsReport()
+{
+    for (int i = 0; i < kPadActionCount; ++i)
+    {
+        if (!g_pad[i])
+        {
+            BPVR_LOG("vrhud report: Pad%s: no action handle", kPadActions[i].name);
+            continue;
+        }
+        vr::VRInputValueHandle_t origins[8] = {};
+        const vr::EVRInputError e = g_input->GetActionOrigins(g_mainSet, g_pad[i], origins, 8);
+        if (e != vr::VRInputError_None)
+        {
+            BPVR_LOG("vrhud report: Pad%s origins: error %d", kPadActions[i].name, e);
+            continue;
+        }
+        int found = 0;
+        for (vr::VRInputValueHandle_t o : origins)
+        {
+            if (o == vr::k_ulInvalidInputValueHandle)
+                continue;
+            ++found;
+            vr::InputOriginInfo_t info{};
+            const vr::EVRInputError ie = g_input->GetOriginTrackedDeviceInfo(o, &info, sizeof(info));
+            char name[128] = "";
+            g_input->GetOriginLocalizedName(o, name, sizeof(name), vr::VRInputString_All);
+            if (ie == vr::VRInputError_None)
+                BPVR_LOG("vrhud report: Pad%s origin: device %u, component '%s' (%s)", kPadActions[i].name, info.trackedDeviceIndex,
+                         info.rchRenderModelComponentName, name);
+            else
+                BPVR_LOG("vrhud report: Pad%s origin: device info error %d (%s)", kPadActions[i].name, ie, name);
+        }
+        if (!found)
+            BPVR_LOG("vrhud report: Pad%s: not bound", kPadActions[i].name);
+    }
+    if (!g_system)
+        return;
+    for (int h = 0; h < 2; ++h)
+    {
+        const vr::TrackedDeviceIndex_t d =
+            g_system->GetTrackedDeviceIndexForControllerRole(h == kLeft ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+        if (d >= vr::k_unMaxTrackedDeviceCount)
+        {
+            BPVR_LOG("vrhud report: %s hand: no controller", h == kLeft ? "left" : "right");
+            continue;
+        }
+        char model[256] = "";
+        g_system->GetStringTrackedDeviceProperty(d, vr::Prop_RenderModelName_String, model, sizeof(model));
+        if (!g_models || !model[0])
+        {
+            BPVR_LOG("vrhud report: model '%s' (%s hand, device %u): no render models interface", model, h == kLeft ? "left" : "right", d);
+            continue;
+        }
+        const uint32_t n = g_models->GetComponentCount(model);
+        std::string list;
+        for (uint32_t c = 0; c < n && list.size() < 1500; ++c)
+        {
+            char comp[128] = "";
+            g_models->GetComponentName(model, c, comp, sizeof(comp));
+            if (!list.empty())
+                list += ", ";
+            list += comp;
+        }
+        BPVR_LOG("vrhud report: model '%s' (%s hand, device %u) components (%u): %s", model, h == kLeft ? "left" : "right", d, n, list.c_str());
+    }
 }
 
 } // namespace
@@ -562,6 +665,7 @@ void Update()
     if (err != vr::VRInputError_None)
         return;
     RefreshControllerTypes();
+    // (VR HUD report: serviced in ServiceReport, after the frame's Submit -- review L6)
 
     vr::InputAnalogActionData_t move{}, turn{};
     float mx = 0, my = 0, tx = 0, ty = 0;
@@ -634,7 +738,27 @@ void Update()
         if (now < startUntil)
             buttons |= 0x0010;
     }
-    const int weapon = settings::kLeftHanded ? kLeft : kRight;
+    // LEFT-HAND SWITCHING (settings.h gWeaponHand): RT on the gun hand's trigger, LT on the other; with the gun in the
+    // left hand and kMirrorControls, the rest of the layout mirrors too -- the sticks (move on the right, turn on the left),
+    // A <-> X, B <-> Y, the stick clicks and the bumpers.
+    const int weapon = settings::gWeaponHand == 0 ? kLeft : kRight;
+    if (weapon == kLeft && settings::kMirrorControls)
+    {
+        std::swap(mx, tx);
+        std::swap(my, ty);
+        auto swapBits = [&](unsigned a, unsigned b) {
+            const bool ha = (buttons & a) != 0, hb = (buttons & b) != 0;
+            buttons &= ~(a | b);
+            if (ha)
+                buttons |= b;
+            if (hb)
+                buttons |= a;
+        };
+        swapBits(0x1000, 0x4000); // A <-> X
+        swapBits(0x2000, 0x8000); // B <-> Y
+        swapBits(0x0040, 0x0080); // left <-> right stick click
+        swapBits(0x0100, 0x0200); // LB <-> RB
+    }
     g_rt.store(trigger[weapon] ? 255u : 0u, std::memory_order_relaxed);
     g_lt.store(trigger[1 - weapon] ? 255u : 0u, std::memory_order_relaxed);
     g_buttons.store(buttons, std::memory_order_relaxed);
@@ -689,6 +813,101 @@ bool ConsumeRecenter()
 bool GripDown(int hand)
 {
     return hand >= 0 && hand < 2 && g_gripDownPub[hand].load(std::memory_order_relaxed);
+}
+
+void SetRenderModels(vr::IVRRenderModels* models)
+{
+    g_models = models;
+}
+
+void RequestOriginsReport()
+{
+    g_originsReport.store(true);
+}
+
+void ServiceReport()
+{
+    // (worker thread, after the frame's Submit; IVRInput only on this thread. Without SteamVR Input the request waits.)
+    if (!g_input || !g_mainSet)
+        return;
+    if (g_originsReport.exchange(false))
+        OriginsReport();
+}
+
+// VR HUD (vr_input.h). The physical button: Update's mirror swaps (their own inverse) undone; then its hand from the layout's
+// binding -- kPadActions' default path on Touch-style controllers, the layout's own table on the others; the bumpers come
+// from their own hand's thumbrest / grip double tap. (A binding changed in SteamVR's binding UI is not followed: the report's
+// origins show where SteamVR has it.)
+bool PadButtonHand(unsigned short gameBit, int* hand, const char** label)
+{
+    // (2026-12-16) the triggers' pseudo bits (vr_input.h): Update sends the gun hand's trigger as RT and the other's as LT,
+    // whatever the mirror -- so the hand follows the gun hand, nothing to undo.
+    if (gameBit == kPadBitLT || gameBit == kPadBitRT)
+    {
+        const int gun = settings::gWeaponHand == 0 ? kLeft : kRight;
+        if (hand)
+            *hand = gameBit == kPadBitRT ? gun : 1 - gun;
+        if (label)
+            *label = gameBit == kPadBitRT ? "RT" : "LT";
+        return true;
+    }
+    unsigned short bit = gameBit;
+    if (settings::gWeaponHand == 0 && settings::kMirrorControls)
+    {
+        static const unsigned short kPairs[4][2] = {{0x1000, 0x4000}, {0x2000, 0x8000}, {0x0040, 0x0080}, {0x0100, 0x0200}};
+        for (const auto& p : kPairs)
+            if (bit == p[0] || bit == p[1])
+            {
+                bit = bit == p[0] ? p[1] : p[0];
+                break;
+            }
+    }
+    const PadAction* a = nullptr;
+    for (const PadAction& pa : kPadActions)
+        if (pa.mask == bit)
+        {
+            a = &pa;
+            break;
+        }
+    if (!a)
+        return false;
+    int profile = g_profilePub[kRight].load(std::memory_order_relaxed);
+    if (profile < 0)
+        profile = g_profilePub[kLeft].load(std::memory_order_relaxed);
+    const Layout layout = profile >= 0 ? kProfiles[profile].layout : Layout::Touch;
+    int h = -1;
+    if (bit == 0x0100)
+        h = kLeft;
+    else if (bit == 0x0200)
+        h = kRight;
+    else
+    {
+        const LayoutBinding* table = nullptr;
+        size_t count = 0;
+        if (layout == Layout::MixedReality)
+            table = kMixedRealityBindings, count = sizeof(kMixedRealityBindings) / sizeof(kMixedRealityBindings[0]);
+        else if (layout == Layout::ViveWand)
+            table = kViveWandBindings, count = sizeof(kViveWandBindings) / sizeof(kViveWandBindings[0]);
+        else if (layout == Layout::SteamFrame)
+            table = kSteamFrameBindings, count = sizeof(kSteamFrameBindings) / sizeof(kSteamFrameBindings[0]);
+        const char* path = table ? nullptr : a->defaultPath;
+        for (size_t i = 0; i < count && !path; ++i)
+            if (strcmp(table[i].pad, a->name) == 0)
+                path = table[i].path;
+        if (path && strncmp(path, "/user/hand/left/", 16) == 0)
+            h = kLeft;
+        else if (path && strncmp(path, "/user/hand/right/", 17) == 0)
+            h = kRight;
+    }
+    if (h < 0)
+        return false;
+    const int handProfile = g_profilePub[h].load(std::memory_order_relaxed);
+    const bool indexLeft = h == kLeft && handProfile >= 0 && kProfiles[handProfile].indexPaths && layout == Layout::Touch;
+    if (hand)
+        *hand = h;
+    if (label)
+        *label = PadLabel(*a, layout == Layout::Touch, indexLeft);
+    return true;
 }
 
 } // namespace bpvr::vrinput

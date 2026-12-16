@@ -8,6 +8,7 @@
 namespace vr {
 class IVRInput;
 class IVRSystem;
+class IVRRenderModels;
 }
 
 namespace bpvr::vrinput {
@@ -15,6 +16,25 @@ namespace bpvr::vrinput {
 bool Init(::vr::IVRInput* input, ::vr::IVRSystem* system); // worker thread, after VR_Init
 void Update();                                          // worker thread, right after WaitGetPoses
 void Shutdown();                                        // worker thread, before VR_Shutdown: the pad goes idle
+// (VR HUD report, 2026-12-16) the render models, for the controller models' component lists; worker thread, after Init.
+void SetRenderModels(::vr::IVRRenderModels* models);
+
+// VR HUD (vrhud.cpp, 2026-12-16): which controller physically has the pad button the game sees as gameBit (an
+// XINPUT_GAMEPAD_* bit): the mirror for a left-handed gun (Update: A<->X, B<->Y, the stick clicks, the bumpers, with
+// settings::gWeaponHand == 0 && kMirrorControls) undone, then the hand from the default binding (the bumpers: that hand's
+// thumbrest / grip double tap). hand: 0 left, 1 right; label: the physical button's name ("A", "X", "RS", "2xY" for a
+// double press, ...; a static string). False for a button on no hand (Start, Back) or an unknown bit. Any thread.
+bool PadButtonHand(unsigned short gameBit, int* hand, const char** label);
+// (2026-12-16, prompts from the game's own bindings -- hudsrc.cpp PadForAction) LT / RT have no XINPUT_GAMEPAD bit: these two
+// pseudo bits stand for them in the VR HUD only (never sent to the game; the pad's 0x0400 / 0x0800 are unused). PadButtonHand
+// takes them: LT = the off hand's trigger, RT = the gun hand's (Update's own rule, no mirror swap), labels "LT" / "RT".
+constexpr unsigned short kPadBitLT = 0x0400, kPadBitRT = 0x0800;
+// VR HUD report ("Write VR HUD report"): any thread asks (lock-free); the next ServiceReport() (the worker -- IVRInput stays on
+// its thread) logs every pad action's origins (device, render model component) and each controller model's components.
+void RequestOriginsReport();
+// Worker thread, AFTER the frame's Submit (review L6 2026-12-16: the report's many IPC calls -- GetActionOrigins, the origins'
+// device info and names, the models' components -- then cost no frame): writes the report if one was asked.
+void ServiceReport();
 
 struct PadState
 {

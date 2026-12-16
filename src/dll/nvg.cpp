@@ -8,16 +8,20 @@
 #include "../../third_party/minhook/include/MinHook.h"
 
 #include <windows.h>
+#include <intrin.h>
 #include <d3d11.h>
 
 
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -111,6 +115,59 @@ struct Fingerprint
 Fingerprint g_prints[kLighting];
 std::atomic<ID3D11PixelShader*> g_lightingPs[kLighting] = {};
 std::atomic<int> g_printsHave{0};
+// SHADER IDENTITIES WITH A REFERENCE (2026-12-15, review NVG-2). The lighting, blur and heat shaders were known by the first
+// object made, with no reference: had the game released and re-made one (a graphics / HDR change, a shader reload), the
+// new one was never recognised (NV detection, the lens split, the thermal fill, the blur skip all stopping silently), and
+// the freed address could come back as another shader (a draw dropped, or LensSplitDraw binding a freed object). Now each
+// tracked shader is AddRef'd and kept for the session -- its address can't be reused -- and a re-made one becomes the
+// current (the one bound), the older ones still recognised; at most kOlder older objects per shader, later ones aren't
+// tracked (logged). Track() is under g_trackMutex (the creating threads); readers only load the atomics.
+constexpr int kOlder = 7;
+std::mutex g_trackMutex;
+std::atomic<bool> g_anyOlder{false};
+std::atomic<ID3D11PixelShader*> g_lightingOld[kLighting][kOlder] = {};
+// 1 = the first object, 2 = a re-made one (now current), 0 = already known, -1 = not tracked (full).
+template <typename T>
+int Track(std::atomic<T*>& cur, std::atomic<T*> (&older)[kOlder], T* made)
+{
+    if (!made)
+        return 0;
+    T* prev = cur.load(std::memory_order_relaxed);
+    if (prev == made)
+        return 0;
+    for (const auto& o : older)
+        if (o.load(std::memory_order_relaxed) == made)
+            return 0;
+    if (!prev)
+    {
+        made->AddRef();
+        cur.store(made, std::memory_order_release);
+        return 1;
+    }
+    for (auto& o : older)
+        if (!o.load(std::memory_order_relaxed))
+        {
+            made->AddRef();
+            o.store(prev, std::memory_order_release); // (keeps its reference: still recognised, never reused)
+            cur.store(made, std::memory_order_release);
+            g_anyOlder.store(true, std::memory_order_release);
+            return 2;
+        }
+    return -1;
+}
+template <typename T>
+bool IsOlder(const std::atomic<T*> (&older)[kOlder], const void* p)
+{
+    for (const auto& o : older)
+    {
+        const void* v = o.load(std::memory_order_relaxed);
+        if (!v)
+            return false;
+        if (v == p)
+            return true;
+    }
+    return false;
+}
 // THERMAL HEAT SHADERS (2026-12-11, user: clear the thermal glow on the player's own body, NVGs and helmet): the engine's
 // heat map shaders -- heat sources added by a compute pass, the map updated and rendered -- and the thermal histogram.
 // Diagnostic: which of them run per frame, with thermal on and off; if the bodies' heat comes from heat sources, the
@@ -120,7 +177,8 @@ constexpr const char* kHeatNames[kHeat] = {"Heatmap_AddHeatSource", "Heatmap_Upd
                                            "PhysicSnow_Draw_ThermalVision", "Heatmap_RenderHeatmap"};
 constexpr const char* kHeatKinds[kHeat] = {"cs", "cs", "cs", "ps", "ps", "vs"};
 Fingerprint g_heatPrints[kHeat];
-std::atomic<void*> g_heatShader[kHeat] = {};
+std::atomic<IUnknown*> g_heatShader[kHeat] = {}; // (2026-12-15, NVG-2: referenced, re-made ones tracked)
+std::atomic<IUnknown*> g_heatOld[kHeat][kOlder] = {};
 std::atomic<int> g_heatUses[kHeat] = {};
 
 // CONVERSATION BLUR SHADERS (2026-12-13, user: the conversation's forced blur "is still the same as before" -- the vtable
@@ -138,7 +196,8 @@ constexpr const char* kBlurNames[kBlur] = {"DepthRangeBlur_GenHalfTarget",      
                                            "DepthRangeBlur_Vertical_7x7_Edge",      "DepthRangeBlur_Vertical_7x7_Edge_Fog"};
 constexpr const char* kBlurKinds[kBlur] = {"ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps", "ps"};
 Fingerprint g_blurPrints[kBlur];
-std::atomic<void*> g_blurShader[kBlur] = {};
+std::atomic<IUnknown*> g_blurShader[kBlur] = {}; // (2026-12-15, NVG-2: referenced, re-made ones tracked)
+std::atomic<IUnknown*> g_blurOld[kBlur][kOlder] = {};
 std::atomic<int> g_blurDraws[kBlur] = {};
 unsigned long long g_blurLogged[kBlur] = {};
 
@@ -363,12 +422,23 @@ int MatchBlur(const void* code, SIZE_T n)
     return -1;
 }
 
-void NoteHeatShader(int i, void* shader, long long made)
+void NoteHeatShader(int i, IUnknown* shader, long long made)
 {
-    if (i < 0 || g_heatShader[i].load())
+    if (i < 0 || !shader)
         return;
-    g_heatShader[i].store(shader);
-    BPVR_LOG("thermal: heat shader %s_%s made (%p, shader #%lld)", kHeatNames[i], kHeatKinds[i], shader, made);
+    int r = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_trackMutex);
+        r = Track(g_heatShader[i], g_heatOld[i], shader); // (SHADER IDENTITIES WITH A REFERENCE)
+    }
+    if (r == 1)
+        BPVR_LOG("thermal: heat shader %s_%s made (%p, shader #%lld)", kHeatNames[i], kHeatKinds[i], static_cast<void*>(shader), made);
+    else if (r == 2)
+        BPVR_LOG("thermal: heat shader %s_%s made again (%p, shader #%lld): the new one is current, the older one still recognised", kHeatNames[i],
+                 kHeatKinds[i], static_cast<void*>(shader), made);
+    else if (r < 0)
+        BPVR_LOG("thermal: heat shader %s_%s made again (%p) -- more than %d times: not tracked", kHeatNames[i], kHeatKinds[i], static_cast<void*>(shader),
+                 kOlder + 1);
 }
 
 using CreateComputeShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11ComputeShader**);
@@ -597,6 +667,64 @@ bool ThermalCandidate(const void* code, SIZE_T n) // (no C++ objects to unwind: 
     }
 }
 
+// THERMAL SHADER FILES ON A WORKER (2026-12-15, review NVG-1: CreateDirectory + CreateFile(CREATE_ALWAYS) + WriteFile +
+// CloseHandle ran inside the game's CreatePixelShader, ~76 ms a file on its loading / streaming threads, and every launch
+// rewrote the same 600 files). The shader-making thread now only checks the bytecode and queues a copy; a worker thread
+// lists bpvr_thermal once (files already there are skipped) and writes the rest. (queue under g_thermalSaveMutex)
+struct ThermalJob
+{
+    std::string name; // "<size>_<checksum>.dxbc"
+    std::vector<uint8_t> code;
+};
+std::deque<ThermalJob> g_thermalJobs;
+std::condition_variable g_thermalCv;
+std::atomic<int> g_thermalSkipped{0};
+
+void ThermalSaveWorker()
+{
+    const std::string dir = ModuleFolder() + "bpvr_thermal";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    std::unordered_set<std::string> have; // (the files already written, any session)
+    WIN32_FIND_DATAA fd{};
+    const HANDLE find = FindFirstFileA((dir + "\\*.dxbc").c_str(), &fd);
+    if (find != INVALID_HANDLE_VALUE)
+    {
+        do
+            have.insert(fd.cFileName);
+        while (FindNextFileA(find, &fd));
+        FindClose(find);
+    }
+    BPVR_LOG("thermal shaders: %zu file(s) already in bpvr_thermal\\ (skipped when made again)", have.size());
+    for (;;)
+    {
+        ThermalJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_thermalSaveMutex);
+            g_thermalCv.wait(lock, [] { return !g_thermalJobs.empty(); });
+            job = std::move(g_thermalJobs.front());
+            g_thermalJobs.pop_front();
+        }
+        int saved = g_thermalSavedCount.load(std::memory_order_relaxed);
+        if (!have.insert(job.name).second)
+            g_thermalSkipped.fetch_add(1, std::memory_order_relaxed);
+        else
+        {
+            const HANDLE f = CreateFileA((dir + "\\" + job.name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f == INVALID_HANDLE_VALUE)
+                continue;
+            DWORD wrote = 0;
+            WriteFile(f, job.code.data(), static_cast<DWORD>(job.code.size()), &wrote, nullptr);
+            CloseHandle(f);
+            saved = g_thermalSavedCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (saved == 1 || saved == 10 || saved % 100 == 0)
+                BPVR_LOG("thermal shaders: %d pixel shader(s) with a thermal branch saved to bpvr_thermal\\ (%d seen, %d already there)", saved,
+                         g_thermalSeen.load(), g_thermalSkipped.load());
+        }
+        snprintf(settings::gThermalSaveNote, sizeof(settings::gThermalSaveNote), "%d saved, %d already there (bpvr_thermal)", saved,
+                 g_thermalSkipped.load(std::memory_order_relaxed));
+    }
+}
+
 void SaveThermalShader(const void* code, SIZE_T n)
 {
     if (!settings::kSaveThermalShaders || !code || n < 20)
@@ -607,28 +735,25 @@ void SaveThermalShader(const void* code, SIZE_T n)
     uint64_t key = 0;
     memcpy(&key, static_cast<const char*>(code) + 4, sizeof(key));
     key ^= static_cast<uint64_t>(n) << 40;
-    char path[MAX_PATH];
     {
         std::lock_guard<std::mutex> lock(g_thermalSaveMutex);
         if (g_thermalSaved.size() >= 600 || !g_thermalSaved.insert(key).second)
             return;
-        const int len = snprintf(path, sizeof(path), "%sbpvr_thermal", ModuleFolder().c_str());
-        if (len <= 0 || len >= static_cast<int>(sizeof(path)) - 40)
-            return;
-        CreateDirectoryA(path, nullptr);
+        static bool started = false;
+        if (!started)
+        {
+            started = true;
+            std::thread(ThermalSaveWorker).detach();
+        }
         const auto* sum = static_cast<const uint8_t*>(code) + 4;
-        snprintf(path + len, sizeof(path) - len, "\\%zu_%02X%02X%02X%02X%02X%02X.dxbc", static_cast<size_t>(n), sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
+        char name[64];
+        snprintf(name, sizeof(name), "%zu_%02X%02X%02X%02X%02X%02X.dxbc", static_cast<size_t>(n), sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]);
+        ThermalJob job;
+        job.name = name;
+        job.code.assign(static_cast<const uint8_t*>(code), static_cast<const uint8_t*>(code) + n);
+        g_thermalJobs.push_back(std::move(job));
     }
-    const HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE)
-        return;
-    DWORD wrote = 0;
-    WriteFile(f, code, static_cast<DWORD>(n), &wrote, nullptr);
-    CloseHandle(f);
-    const int saved = g_thermalSavedCount.fetch_add(1, std::memory_order_relaxed) + 1;
-    snprintf(settings::gThermalSaveNote, sizeof(settings::gThermalSaveNote), "%d saved this session (bpvr_thermal)", saved);
-    if (saved == 1 || saved == 10 || saved % 100 == 0)
-        BPVR_LOG("thermal shaders: %d pixel shader(s) with a thermal branch saved to bpvr_thermal\\ (%d seen)", saved, g_thermalSeen.load());
+    g_thermalCv.notify_one();
 }
 
 HRESULT STDMETHODCALLTYPE HookedCreateComputeShader(ID3D11Device* d, const void* code, SIZE_T n, ID3D11ClassLinkage* link, ID3D11ComputeShader** out)
@@ -660,10 +785,18 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
         NoteHeatShader(MatchHeat(code, n, "ps"), *out, g_created.load()); // (THERMAL HEAT SHADERS)
         NoteThermalV(d, MatchThermalV(code, n), code, n, *out); // (THERMAL MODES: white hot / black hot copies)
         SaveThermalShader(code, n); // (THERMAL SHADERS: the ones with a thermal branch, for offline reading)
-        if (const int bi = MatchBlur(code, n); bi >= 0 && !g_blurShader[bi].load())
+        if (const int bi = MatchBlur(code, n); bi >= 0)
         {
-            g_blurShader[bi].store(*out); // (CONVERSATION BLUR SHADERS)
-            BPVR_LOG("conversation blur: shader %s made (%p)", kBlurNames[bi], reinterpret_cast<void*>(*out));
+            int r = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_trackMutex);
+                r = Track(g_blurShader[bi], g_blurOld[bi], static_cast<IUnknown*>(*out)); // (CONVERSATION BLUR SHADERS; NVG-2)
+            }
+            if (r == 1)
+                BPVR_LOG("conversation blur: shader %s made (%p)", kBlurNames[bi], reinterpret_cast<void*>(*out));
+            else if (r != 0)
+                BPVR_LOG("conversation blur: shader %s made again (%p)%s", kBlurNames[bi], reinterpret_cast<void*>(*out),
+                         r > 0 ? ": the new one is current, the older one still recognised" : " -- too many times: not tracked");
         }
         const int i = MatchPrint(code, n);
         if (i < 0 && g_printsHave.load(std::memory_order_relaxed) > 0)
@@ -678,15 +811,25 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
                     break;
                 }
         }
-        if (i >= 0 && !g_lightingPs[i].load())
+        if (i >= 0)
         {
-            g_lightingPs[i].store(*out);
-            if (IsNv(i) && !g_nvPs.load())
-                g_nvPs.store(*out);
-            if (IsThermal(i) && !g_thermalPs.load())
-                g_thermalPs.store(*out);
-            BPVR_LOG("night vision: lighting shader %s made (%p, %zu bytes, pixel shader #%lld)", kLightingNames[i], reinterpret_cast<void*>(*out),
-                     static_cast<size_t>(n), g_created.load());
+            int r = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_trackMutex);
+                r = Track(g_lightingPs[i], g_lightingOld[i], *out); // (SHADER IDENTITIES WITH A REFERENCE, NVG-2)
+            }
+            if (r == 1)
+            {
+                if (IsNv(i) && !g_nvPs.load())
+                    g_nvPs.store(*out);
+                if (IsThermal(i) && !g_thermalPs.load())
+                    g_thermalPs.store(*out);
+                BPVR_LOG("night vision: lighting shader %s made (%p, %zu bytes, pixel shader #%lld)", kLightingNames[i], reinterpret_cast<void*>(*out),
+                         static_cast<size_t>(n), g_created.load());
+            }
+            else if (r != 0)
+                BPVR_LOG("night vision: lighting shader %s made again (%p, pixel shader #%lld)%s", kLightingNames[i], reinterpret_cast<void*>(*out),
+                         g_created.load(), r > 0 ? ": the new one is drawn with, the older one still recognised" : " -- too many times: not tracked");
         }
     }
     return hr;
@@ -740,6 +883,148 @@ const char* DpadName(unsigned short b)
     }
 }
 
+// ALLOCATION WATCH (2026-12-14, user: "It's not the readbacks causing huge hitches"; log 15:29:33-15:30:40, a scripted
+// conversation: video memory climbed ~3.8 GB a second to 16-18 GB and fell back to ~3 GB every 4-5 s, each fall a slow
+// frame). Every 2D texture and buffer the device creates is counted with its size and its creator (the caller's module
+// and offset: GRB.exe, the mod, a runtime DLL); a second with over 200 MB created is logged with its biggest kinds.
+using CreateTexture2DFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**);
+using CreateBufferFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const D3D11_BUFFER_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**);
+CreateTexture2DFn g_createTex2d = nullptr;
+CreateBufferFn g_createBuf = nullptr;
+struct AllocKind
+{
+    unsigned w = 0, h = 0, fmt = 0, arr = 0;
+    uintptr_t caller = 0;
+    long long count = 0, bytes = 0;
+};
+std::mutex g_allocMutex;
+AllocKind g_allocKinds[48];
+int g_allocKindCount = 0;
+long long g_allocTex = 0, g_allocTexBytes = 0, g_allocBuf = 0, g_allocBufBytes = 0;
+unsigned long long g_allocWindow = 0;
+
+unsigned BytesPerPixel(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_TYPELESS: return 16;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return 8;
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_A8_UNORM: return 1;
+    case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_D16_UNORM: return 2;
+    case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC1_TYPELESS: return 1; // (0.5, rounded up)
+    case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC7_TYPELESS: return 1;
+    default: return 4;
+    }
+}
+
+void AllocLog(unsigned long long now)
+{
+    // (g_allocMutex held)
+    const long long total = g_allocTexBytes + g_allocBufBytes;
+    if (total > 200ll * 1024 * 1024)
+    {
+        std::sort(g_allocKinds, g_allocKinds + g_allocKindCount, [](const AllocKind& a, const AllocKind& b) { return a.bytes > b.bytes; });
+        char kinds[640] = "";
+        size_t used = 0;
+        const uintptr_t game = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+        const uintptr_t mod = reinterpret_cast<uintptr_t>(&AllocLog);
+        for (int i = 0; i < g_allocKindCount && i < 6 && used < sizeof(kinds); ++i)
+        {
+            const AllocKind& k = g_allocKinds[i];
+            HMODULE m = nullptr;
+            char name[64] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(k.caller), &m) && m)
+            {
+                char path[MAX_PATH] = "";
+                GetModuleFileNameA(m, path, MAX_PATH);
+                const char* base = strrchr(path, '\\');
+                snprintf(name, sizeof(name), "%s+%llX", base ? base + 1 : path, static_cast<unsigned long long>(k.caller - reinterpret_cast<uintptr_t>(m)));
+            }
+            (void)game;
+            (void)mod;
+            used += static_cast<size_t>(snprintf(kinds + used, sizeof(kinds) - used, "%s %ux%u fmt %u x%u: %lld made, %lld MB (by %s)", i ? ";" : "", k.w, k.h, k.fmt,
+                                                 k.arr, k.count, k.bytes >> 20, name));
+        }
+        static int lines = 0;
+        if (lines++ < 300)
+            BPVR_LOG("allocation watch (1 s): %lld textures %lld MB, %lld buffers %lld MB -- biggest:%s", g_allocTex, g_allocTexBytes >> 20, g_allocBuf,
+                     g_allocBufBytes >> 20, kinds);
+    }
+    g_allocKindCount = 0;
+    g_allocTex = g_allocTexBytes = g_allocBuf = g_allocBufBytes = 0;
+    g_allocWindow = now;
+}
+
+void NoteAlloc(unsigned w, unsigned h, unsigned fmt, unsigned arr, long long bytes, uintptr_t caller, bool buffer)
+{
+    const unsigned long long now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_allocMutex);
+    if (!g_allocWindow)
+        g_allocWindow = now;
+    if (now - g_allocWindow >= 1000)
+        AllocLog(now);
+    if (buffer)
+    {
+        ++g_allocBuf;
+        g_allocBufBytes += bytes;
+    }
+    else
+    {
+        ++g_allocTex;
+        g_allocTexBytes += bytes;
+    }
+    for (int i = 0; i < g_allocKindCount; ++i)
+    {
+        AllocKind& k = g_allocKinds[i];
+        if (k.w == w && k.h == h && k.fmt == fmt && k.arr == arr && k.caller == caller)
+        {
+            ++k.count;
+            k.bytes += bytes;
+            return;
+        }
+    }
+    if (g_allocKindCount < 48)
+    {
+        AllocKind& k = g_allocKinds[g_allocKindCount++];
+        k.w = w;
+        k.h = h;
+        k.fmt = fmt;
+        k.arr = arr;
+        k.caller = caller;
+        k.count = 1;
+        k.bytes = bytes;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE HookedCreateTexture2D(ID3D11Device* d, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D** out)
+{
+    const HRESULT hr = g_createTex2d(d, desc, init, out);
+    if (SUCCEEDED(hr) && desc && out)
+    {
+        long long px = 0;
+        unsigned mw = desc->Width, mh = desc->Height;
+        for (unsigned m = 0; m < (desc->MipLevels ? desc->MipLevels : 1); ++m)
+        {
+            px += static_cast<long long>(mw) * mh;
+            mw = mw > 1 ? mw / 2 : 1;
+            mh = mh > 1 ? mh / 2 : 1;
+        }
+        const long long bytes = px * BytesPerPixel(desc->Format) * (desc->ArraySize ? desc->ArraySize : 1) * (desc->SampleDesc.Count ? desc->SampleDesc.Count : 1);
+        NoteAlloc(desc->Width, desc->Height, desc->Format, desc->ArraySize, bytes, reinterpret_cast<uintptr_t>(_ReturnAddress()), false);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE HookedCreateBuffer(ID3D11Device* d, const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* init, ID3D11Buffer** out)
+{
+    const HRESULT hr = g_createBuf(d, desc, init, out);
+    if (SUCCEEDED(hr) && desc && out)
+        NoteAlloc(desc->ByteWidth, 1, 0, 1, desc->ByteWidth, reinterpret_cast<uintptr_t>(_ReturnAddress()), true);
+    return hr;
+}
+
 } // namespace
 
 void WatchDevice(IUnknown* unknown)
@@ -763,6 +1048,11 @@ void WatchDevice(IUnknown* unknown)
             ss = MH_EnableHook(vt[7]);
         BPVR_LOG("reticle registry: CreateShaderResourceView watch %s", ss == MH_OK ? "on" : MH_StatusToString(ss));
     }
+    // ALLOCATION WATCH: CreateTexture2D (vtable 5) and CreateBuffer (3).
+    if (MH_CreateHook(vt[5], reinterpret_cast<void*>(&HookedCreateTexture2D), reinterpret_cast<void**>(&g_createTex2d)) == MH_OK)
+        MH_EnableHook(vt[5]);
+    if (MH_CreateHook(vt[3], reinterpret_cast<void*>(&HookedCreateBuffer), reinterpret_cast<void**>(&g_createBuf)) == MH_OK)
+        MH_EnableHook(vt[3]);
     MH_STATUS st = MH_CreateHook(vt[15], reinterpret_cast<void*>(&HookedCreatePixelShader), reinterpret_cast<void**>(&g_createPs));
     if (st == MH_OK)
         st = MH_EnableHook(vt[15]);
@@ -869,8 +1159,9 @@ void OnPixelShaderNv(ID3D11PixelShader* ps)
     // (2026-12-11: night vision / thermal on now come from their lighting draws -- OnLightingDraw)
     if (!ps)
         return;
+    const bool older = g_anyOlder.load(std::memory_order_relaxed); // (NVG-2: re-made ones)
     for (int k = 0; k < kHeat; ++k) // (THERMAL HEAT SHADERS: binds per frame)
-        if (g_heatShader[k].load(std::memory_order_relaxed) == ps)
+        if (g_heatShader[k].load(std::memory_order_relaxed) == ps || (older && IsOlder(g_heatOld[k], ps)))
             g_heatUses[k].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -901,6 +1192,10 @@ int LightingVariant(ID3D11PixelShader* ps)
     for (int i = 0; i < kLighting; ++i)
         if (g_lightingPs[i].load(std::memory_order_relaxed) == ps)
             return i;
+    if (g_anyOlder.load(std::memory_order_relaxed)) // (NVG-2: a re-made variant's older objects are still that variant)
+        for (int i = 0; i < kLighting; ++i)
+            if (IsOlder(g_lightingOld[i], ps))
+                return i;
     return -1;
 }
 
@@ -932,8 +1227,9 @@ void OnComputeShader(void* cs)
 {
     if (!cs)
         return;
+    const bool older = g_anyOlder.load(std::memory_order_relaxed); // (NVG-2: re-made ones)
     for (int k = 0; k < kHeat; ++k)
-        if (g_heatShader[k].load(std::memory_order_relaxed) == cs)
+        if (g_heatShader[k].load(std::memory_order_relaxed) == cs || (older && IsOlder(g_heatOld[k], cs)))
             g_heatUses[k].fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -1029,10 +1325,14 @@ bool SkipBlurDraw(ID3D11DeviceContext* c, ID3D11PixelShader* ps, unsigned count,
     for (int i = 0; i < kBlur && v < 0; ++i)
         if (g_blurShader[i].load(std::memory_order_relaxed) == ps)
             v = i;
+    if (v < 0 && g_anyOlder.load(std::memory_order_relaxed)) // (NVG-2: a re-made blur shader's older objects)
+        for (int i = 0; i < kBlur && v < 0; ++i)
+            if (IsOlder(g_blurOld[i], ps))
+                v = i;
     if (v < 0)
         return false;
     g_blurDraws[v].fetch_add(1, std::memory_order_relaxed);
-    const bool skip = !settings::kDepthRangeBlur && settings::FirstPersonFeatures(); // (first person only)
+    const bool skip = !settings::kDepthRangeBlur && (settings::FirstPersonFeatures() || bpvr::game::CutsceneOn() || settings::gConversation); // (first person; cutscenes and conversations whatever the profile)
     const unsigned long long now = GetTickCount64();
     {
         std::lock_guard<std::mutex> lock(g_lightingLogMutex);

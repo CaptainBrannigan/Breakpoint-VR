@@ -30,6 +30,26 @@ std::atomic<int> g_phase{0};
 std::atomic<int> g_type{0};
 std::atomic<int> g_scheme{0}; // 0 none, 2 wheel, 3 handlebars, 4 flight stick (settings::kVehicleControlNames)
 std::atomic<bool> g_active{false};
+std::atomic<unsigned> g_attachCount{0}; // (SEAT ZERO: AttachCount)
+// VEHICLE STATE AGE (2026-12-15, review SL-3). Frame runs only from the game thread's per-frame code inside a stereo frame
+// with a head pose (stereo.cpp UpdateEyesLocked -> game.cpp ExactHeadPoint -> IkFrame -- and not at all when IkFrame returns
+// early: Third Person with head look off, or every body feature off), but the XInput hook (hooks.cpp AddVrPad) reads the
+// state on every poll, flat too. With stereo off in the dashboard, a flat cutscene (Cutscene view 2) or the head pose lost,
+// the last state stuck: after leaving a vehicle unseen the move stick stopped following the head, lean / ADS from
+// alignment / the manual reload input stayed off and a grip drove the left stick through the old wheel or bars; after
+// boarding unseen the controls stayed dead. The state is now stamped each Frame, and the XInput side reads it as "not in
+// a vehicle" once it is older than kStaleMs (as LeanStick does with its own): StateCurrent() for hooks.cpp, and the pad
+// controls here (no controls, the grab kept -- a hitch never re-centres a held stick). Seated / CurrentPhase / CurrentType
+// stay the last state: their other readers (game.cpp's body hand-off and IK, stereo.cpp's camera steer) run inside the
+// stereo frame, some before that frame's Frame -- aged, the first frame after every menu while seated read "on foot".
+// 500 ms: past any ordinary frame and most hitches, short against the cases above.
+constexpr unsigned long long kStaleMs = 500;
+std::atomic<unsigned long long> g_frameMs{0};
+bool Fresh()
+{
+    const unsigned long long t = g_frameMs.load(std::memory_order_relaxed);
+    return t && GetTickCount64() - t <= kStaleMs;
+}
 
 constexpr float kPi = 3.14159265f;
 
@@ -152,15 +172,19 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
     static unsigned long long attachAt = 0;
     static bool sawVehicleSet = false;
     static uintptr_t lastSeat = 0;
+    // SEAT TYPE HELD (2026-12-15, review SL-9): the type resolved at this seat's last vehicle input set (4-8).
+    static Type seatType = Type::None;
     const unsigned long long now = GetTickCount64();
     const bool vehicleSet = actionSet >= 4 && actionSet <= 8;
     if (attached && (!wasAttached || seat != lastSeat))
     {
         attachAt = now;
         sawVehicleSet = false;
+        seatType = Type::None;
         if (key)
             settings::SetActiveVehicle(key);
-        BPVR_LOG("vehicle: boarded seat %p (vehicle %llX, input set %d)", reinterpret_cast<void*>(seat), key, actionSet);
+        const unsigned n = g_attachCount.fetch_add(1, std::memory_order_relaxed) + 1; // (SEAT ZERO)
+        BPVR_LOG("vehicle: boarded seat %p (vehicle %llX, input set %d; seat attach #%u)", reinterpret_cast<void*>(seat), key, actionSet, n);
     }
     if (!attached && wasAttached)
         BPVR_LOG("vehicle: off the seat (input set %d)", actionSet);
@@ -181,12 +205,29 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
             phase = Phase::Seated;
     }
     const bool active = attached || actionSet == 8;
-    const Type type = active ? ResolveType(actionSet) : Type::None;
+    // SEAT TYPE HELD (above). ResolveType sends every set but 4 / 6 / 7 / 8 to "car" on Auto, so the game's UI set (10:
+    // conversations and cutscenes, which stay in stereo; 11: pop-ups) and the leaving sets (2, 3, 9) while seated turned a
+    // helicopter or a plane into a car and back -- the scheme 4 -> 2 -> 4, which resets the grab: a held flight stick
+    // re-centred wherever the hand was and the collective reset; a passenger briefly got the wheel. Once this seat has had
+    // a vehicle set, a non-vehicle set keeps the type resolved there (and so its scheme).
+    Type type = active ? ResolveType(actionSet) : Type::None;
+    if (attached && vehicleSet)
+        seatType = type;
+    else if (attached && sawVehicleSet && seatType != Type::None)
+        type = seatType;
     const int scheme = active ? ResolveScheme(type) : 0;
     const int prevPhase = g_phase.exchange(static_cast<int>(phase));
     const int prevType = g_type.exchange(static_cast<int>(type));
     const int prevScheme = g_scheme.exchange(scheme);
     g_active.store(active);
+    // VEHICLE STATE AGE: logged when the state comes back after going stale (once per stale spell, 20 a session).
+    {
+        static int staleLogs = 0;
+        const unsigned long long was = g_frameMs.exchange(now, std::memory_order_relaxed);
+        if (was && now - was > kStaleMs && (active || prevPhase != 0) && staleLogs++ < 20)
+            BPVR_LOG("vehicle: the state is current again after %.1f s without the vehicle check (stereo off / no head pose); the pad "
+                     "read it as not in a vehicle meanwhile", (now - was) / 1000.0);
+    }
     if (prevPhase != static_cast<int>(phase) || prevType != static_cast<int>(type) || prevScheme != scheme)
     {
         static const char* const kPhase[4] = {"none", "boarding", "seated", "leaving"};
@@ -201,14 +242,20 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
 }
 
 bool Seated() { return g_phase.load(std::memory_order_relaxed) != 0; }
+unsigned AttachCount() { return g_attachCount.load(std::memory_order_relaxed); } // (SEAT ZERO; declared in vehicle.h)
 Phase CurrentPhase() { return static_cast<Phase>(g_phase.load(std::memory_order_relaxed)); }
 Type CurrentType() { return static_cast<Type>(g_type.load(std::memory_order_relaxed)); }
+// VEHICLE STATE AGE (above): the state was updated in the last kStaleMs. (Declared in vehicle.h.)
+bool StateCurrent() { return Fresh(); }
 
 namespace {
 bool ApplyPadImpl(_XINPUT_GAMEPAD* padIn)
 {
     XINPUT_GAMEPAD* pad = reinterpret_cast<XINPUT_GAMEPAD*>(padIn);
     Grab& g = g_grab;
+    // (VEHICLE STATE AGE: a stale state = no vehicle controls, the grab kept as it was -- only a real scheme change resets it.)
+    if (!Fresh())
+        return false;
     const int scheme = g_active.load(std::memory_order_relaxed) ? g_scheme.load(std::memory_order_relaxed) : 0;
     if (scheme != g.scheme)
         g = Grab{}, g.scheme = scheme;
@@ -349,10 +396,11 @@ bool ApplyPad(_XINPUT_GAMEPAD* pad)
     // HANDS ON THE CONTROLS: which hands hold them now.
     const Grab& g = g_grab;
     bool on[2] = {};
-    if (g.scheme == 2 || g.scheme == 3)
+    const bool current = Fresh(); // (VEHICLE STATE AGE: no hand on the controls while the state is stale)
+    if (current && (g.scheme == 2 || g.scheme == 3))
         for (int side = 0; side < 2; ++side)
             on[side] = g.wheel && vrinput::GripDown(side);
-    else if (g.scheme == 4)
+    else if (current && g.scheme == 4)
     {
         on[0] = g.coll;
         on[1] = g.stick;

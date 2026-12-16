@@ -39,8 +39,8 @@ struct Resources
     ID3D11ShaderResourceView* copyView = nullptr;
     UINT copyW = 0, copyH = 0;
     DXGI_FORMAT copyFormat = DXGI_FORMAT_UNKNOWN;
-    ID3D11Texture2D* rtvFor = nullptr;
-    ID3D11RenderTargetView* rtv = nullptr;
+    // (the back buffer's cached view, rtvFor / rtv, REMOVED 2026-12-15, review BB-1: it held a reference to the swap chain's
+    // buffer for the session, and DXGI's ResizeBuffers fails while one lives -- made in Draw now, released at its end)
 };
 Resources g_res;
 
@@ -54,8 +54,6 @@ bool EnsureDevice(ID3D11Device* device)
     SafeRelease(g_res.sampler);
     SafeRelease(g_res.copyView);
     SafeRelease(g_res.copy);
-    SafeRelease(g_res.rtv);
-    g_res.rtvFor = nullptr;
     g_res.device = device;
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = 32;
@@ -184,17 +182,20 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     backBuffer->GetDesc(&bb);
     if (bb.SampleDesc.Count != 1 || !EnsureCopy(device, bb))
         return;
-    if (g_res.rtvFor != backBuffer || !g_res.rtv)
+    ID3D11RenderTargetView* rtv = nullptr; // (BB-1: this frame's view of the back buffer, released at the end)
+    if (FAILED(device->CreateRenderTargetView(backBuffer, nullptr, &rtv)) || !rtv)
+        return;
+    // HALF COPY (2026-12-15, review SC-1): with alternating eye only the half rendered this frame is sharpened, and the
+    // shader clamps its samples to that half -- only it is copied.
+    if (n == 1)
     {
-        SafeRelease(g_res.rtv);
-        g_res.rtvFor = backBuffer;
-        if (FAILED(device->CreateRenderTargetView(backBuffer, nullptr, &g_res.rtv)))
-        {
-            g_res.rtvFor = nullptr;
-            return;
-        }
+        const UINT hw = bb.Width / 2;
+        const UINT left = halves[0] == 0 ? 0 : hw, right = halves[0] == 0 ? hw : bb.Width;
+        const D3D11_BOX src{left, 0, 0, right, bb.Height, 1};
+        context->CopySubresourceRegion(g_res.copy, 0, left, 0, 0, backBuffer, 0, &src);
     }
-    context->CopyResource(g_res.copy, backBuffer);
+    else
+        context->CopyResource(g_res.copy, backBuffer);
     SavedPipeline saved;
     saved.Take(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -210,7 +211,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     context->RSSetState(nullptr);
     context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
     context->OMSetDepthStencilState(nullptr, 0);
-    context->OMSetRenderTargets(1, &g_res.rtv, nullptr);
+    context->OMSetRenderTargets(1, &rtv, nullptr);
     const float halfW = bb.Width * 0.5f, h = static_cast<float>(bb.Height);
     for (int i = 0; i < n; ++i)
     {
@@ -224,6 +225,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     ID3D11ShaderResourceView* none = nullptr;
     context->PSSetShaderResources(0, 1, &none);
     saved.GiveBack(context);
+    rtv->Release(); // (BB-1)
     static bool logged = false;
     if (!logged)
     {

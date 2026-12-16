@@ -6,14 +6,10 @@ night-vision goggles you look through, and vehicle controls. Every setting is in
 "Breakpoint VR".
 
 **Status:** beta (2026-12-14). It builds on alpha 3 (tag `alpha-3`) with the work listed under
-[Since alpha 3](#since-alpha-3). Tested in game for the beta: the cutscene head view, world markers after cutscenes,
-the GPU readback change in normal stereo, AER pairs in First Person Head Bone and the movable attachments (before the
-lock / rotation rework). The rest of that list is mostly untested.
-
-> **New character? Turn off "Cutscenes: stay in your head when close"** (left column, Technical › Game effects)
-> **before the character customization at the very start of the game, and turn it back on once you've finished.**
-> The customization screen counts as a scene with the camera close to your character, so the view would sit inside
-> your character's head instead of showing you the character.
+[beta](#beta-2026-12-14). Tested in game for the beta: the cutscene head view and its distance switch, world markers
+after cutscenes, the GPU readback change in normal stereo, AER pairs in First Person Head Bone, and the movable
+attachments with their locks. The rest of that list is mostly untested, and so is everything under
+[after beta](#after-beta-2026-12-14-evening) (the evening of the same day).
 
 ## Visual quality: resolution first
 
@@ -35,7 +31,12 @@ you lower the render scale.
   effects) takes the softness off, and "VR sharpening limit" keeps it from making grass shimmer.
 - **SMAA** ("SMAA (use with AA off)") is there as an alternative to the game's TAA. In testing it was hard to see an
   improvement, so TAA stays the default.
+- **Ambient occlusion is one of the heaviest settings at high resolution.** Its cost grows with every pixel, so at
+  render scale 2.0 and up it eats a large share of the GPU. Turn it down or off first. Most other graphics settings
+  (textures, level of detail, vegetation, shadows) can stay fairly high with a much lighter impact.
 - Sharpening and AA are fine-tuning. If the image looks soft or crawls, check the render scale first.
+- **Coarse terrain at render scale 2.0:** when the GPU is the limit, the ground can stay blurry until a menu opens.
+  See "Low-detail terrain" under Known issues and "Max frames queued ahead".
 
 ## Installation
 
@@ -68,10 +69,10 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
 - **Recenter first:** stand straight, look ahead and press "Recenter + set standing height" (centre column, top). The
   standing height is also measured automatically while you play.
 - **Defaults** are the author's tested settings, built in (`default_settings.h`, generated from
-  `configs/alpha3-2026-12-13/bpvr_settings.ini`): every key, the four view profiles, and the weapon, optic, NVG and
-  vehicle profiles. `bpvr_settings.ini` in the game folder is read over them, so a key it lacks keeps the built-in
-  value. Settings added since alpha 3 use the values in `settings.h`. The default view profile is **First Person
-  Head Bone**.
+  `configs/beta-2026-12-14/bpvr_settings.ini`; the game's `GRB.ini` of the same day is in that folder too): every
+  key, the four view profiles, and the weapon, optic, NVG and vehicle profiles. `bpvr_settings.ini` in the game folder
+  is read over them, so a key it lacks keeps the built-in value. The default view profile is **First Person Head
+  Bone**.
 
 ## Features
 
@@ -83,13 +84,42 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
 - **Alternating-eye rendering (AER):** one eye per frame, with that eye's exact off-centre frustum; the pair shares
   one head pose and goes to SteamVR together (in First Person Head Bone too since 2026-12-14: before that the right eye
   was drawn one frame later in head rotation than its pose, which made AER judder on every head turn). Each frame costs
-  about half, but each eye updates at half the rate and its AA is weaker. Its helpers (left column, Alternating eye (AER)): "TAA history per eye", "Sun tiles: eye's
-  frustum" (fixes a light leak and a box of small squares in the sun lighting) and "Wait for GPU readbacks" (stops
-  rocks and plants vanishing for single frames).
+  about half, but each eye updates at half the rate and its AA is weaker. Its helpers (left column, Alternating eye
+  (AER)):
+  - "Sun tiles: eye's frustum" fixes a light leak and a box of small squares in the sun lighting. AER only.
+  - "Wait for GPU readbacks" stops rocks and plants vanishing for single frames. AER only since 2026-12-14 (in normal
+    stereo it took 32-40 s of every minute and caused frame spikes), and each read waits at most "GPU readbacks: wait
+    at most" (1 ms by default) before the game skips it. It is off in the defaults; turn it on if AER pop-in bothers
+    you.
+  - "TAA history per eye" also matters in normal stereo: the game's one TAA object serves both eyes, and without it
+    each eye would blend in the other's history. Keep it on in both modes.
+- **Eyes lead the movement by** (left column, Rendering; 0 frames by default, new 2026-12-14, untested): if the eyes
+  trail the body while you move (on a motorcycle, in free fall, running), the views are written this many frames of
+  the last frame's movement ahead. Only the view moves; the hands, grips and optic stay where the game has them. The
+  log's "render-time position" lines measure how far ahead the character already is when a frame is drawn, and the
+  row's note shows that in frames. Compare 0 and 1 while riding straight at a steady speed. (It replaces "Eyes on the
+  body's current position", which turned out to change nothing: the eyes already came from the character's position.)
+- **Variable-rate shading** (left column, Rendering; NVIDIA RTX only, off by default, new 2026-12-14; tested: the driver
+  takes it on the game's scene passes):
+  lowers the shading rate towards the edges of each eye during the game's scene pass (its G-buffer) only: full rate
+  inside "VRS: full rate within" (55% of the eye's half-size from its centre), 2x2 out to "VRS: half rate within"
+  (85%), 4x4 beyond. Edges and geometry stay full resolution; textures and lighting detail get softer out there.
+  Lighting, post effects and the HUD are never affected. The centre is the image's centre, which is exact in normal
+  stereo; in AER each eye's own axis is about 12% off it. Uses NVIDIA's NVAPI (`third_party/nvapi`, MIT). The note
+  says whether the GPU supports it and how many scene passes it ran on.
 - **Render scale** 1.0× to 8.0× (see above), **IPD offset**, and **Near clip plane** (1 cm by default, close enough
   to show a hat brim or glasses in first person; 0 = the game camera's).
 - **Submit with render pose:** each frame goes to SteamVR with the head pose it was rendered for ("Render pose lag"
   sets how many frames lie between the two).
+- **Max frames queued ahead** (left column, Rendering; "The game's own" by default since 2026-12-15): how many frames
+  the game may queue ahead of the GPU. The game's own value is 1; more only adds latency. (The 12-14 default of 2 rested
+  on a wrong guess and is no longer read from older ini files.) It only applies while SteamVR is connected.
+- **Terrain tiles: keep unread requests** (left column, Rendering; on, 2026-12-15, untested): the fix for ground that
+  stays coarse in stereo until a menu. The game reads which terrain tiles it needs back from the GPU through three
+  rotating buffers; in stereo it fills them twice a frame (once per eye), so the one it reads is always still being
+  drawn and it never asks for a tile. With this on, a new copy into a buffer the game hasn't read yet is held back
+  (at most 3 in a row), so the read succeeds. It never stalls the GPU, and it only acts in two-view stereo. The note
+  shows how many are held and read each second.
 - **Game effects** (left column; on = the game's own setting, off = forced off): Anti-aliasing, SMAA (SMAA 1x per eye
   at Present; `src/dll/third_party/smaa`, MIT), VR sharpening and its limit (AMD CAS on each eye at Present, with a
   per-pixel limit against shimmer), Screen-space reflections, Lens flare, Depth of field (the game blurs the arms
@@ -160,7 +190,7 @@ Remade since alpha 3 on top of the first-person work, and untested in game so fa
   chest: at most "Head turns at most (from the chest)" (80°) and "Head looks up / down at most" (50°), the neck taking
   "Neck's share of the turn" (0.35), eased over "Head turn smoothing" (0.12 s). When you look far behind you the head
   goes back to the animation. It also lets go in special moves, when the character isn't upright, and when a vehicle
-  has the whole body.
+  has the whole body. Since 2026-12-16 the action watch also runs here, so jumps and vaults let go for their length.
 - **Aiming is the game's own:** its reticle, its ADS and its shots through the camera. The game camera is steered to
   your head, so the reticle goes where you look, and the turn stick still turns the view. "Cancel ADS camera" still
   applies if you have it on.
@@ -179,6 +209,9 @@ Animation For:, Head look, Body).
 - **Body faces** (Skeleton): 0 game, 1 camera, 2 head, 3 movement, 4 hands, 5 split (legs to movement, chest toward
   the point between the hands, the hips taking a share and the stomach blending up to the chest). Turns are timed on
   a curve ("Body turn time", "Body turn curve", "Split: chest follow time") and can't jump in a frame.
+  - With "Move stick: skip the game's dead zone" on (see Controls), 3 (movement) follows the stick the game receives,
+    so slow walks turn the body too (2026-12-14 evening, untested). Pushes under about 0.15 of the stick's travel
+    still walk without turning it.
 
 ### Head, camera and movement
 
@@ -187,13 +220,22 @@ Animation For:, Head look, Body).
   own turn instead ("Turn speed"). Other players see where you look, and the game's look-based systems (world
   markers, prompts) follow your head. "Camera follow: full stick at" sets how hard it chases. When the game holds its
   camera (vehicles, scenes), the view follows the game camera and steering is retried every 3 s.
+- **View steer** (2026-12-16, untested; Movement): one place for everything that may turn your view, "Let the game
+  steer the view". The game's hold-Y focus is the first caller ("Follow the game's focus turn"): while it focuses, the
+  game camera's turn goes into your view and body, and control comes back when focus ends. Each caller has a priority
+  ("Focus: steer priority"); when two overlap, the higher one wins and the other waits, and the log names who has the
+  view ("view steer: ..." lines).
 - **Stick forward = where you look:** the left stick is turned from the game camera's facing to your head's.
 - **Auto standing height:** taken from the top of the headset's height while you look about level.
 - **Recentre drift:** inside a small dead zone the recentre spot follows your head over 10 s, so slow drift never
   becomes a lean or a walk.
 - Both are on in First Person Head Bone. Their rows ("Measure standing height automatically", "Recentre drift
   over") are only shown in the Immersive and Smoothed profiles.
-- **Custom move speeds:** forward, lateral and backward multipliers for the hip and for the Shooter Stance's ADS.
+- **Custom move speeds:** forward, lateral and backward multipliers for the hip and for the Shooter Stance's ADS, each
+  a share of the game's run speed. Since 2026-12-14 evening (untested) they apply as set. Before, the game took each
+  one twice, so it acted like its square: with the built-in defaults, lateral 0.9 and backward 0.75 ran at about 0.81
+  and 0.56, and ADS 0.85 / 0.75 / 0.6 at about 0.72 / 0.56 / 0.36. **Backward, sideways and ADS movement is now
+  faster.** To keep a speed you tuned by feel, set it to the square of the old value.
 
 ### Lean and positional movement
 
@@ -208,8 +250,33 @@ Right column, Lean; every view profile.
   the lean radius out (capped at 90% of what the IK can reach), then the left stick walks the body under your head,
   using the same Follow settings, until it is within "Follow: stop within". On foot only. The Lean row shows how far
   your head is from the body.
+- **Body Follows changes** (2026-12-14 evening, untested; every profile unless marked):
+  - Turning your head, even right round, no longer leans the body or starts a follow: how far out you are is measured
+    from where your head's pivot was at the recenter, not from the headset.
+  - Only the body's movement toward you is taken out of the view; the rest moves the view with the body. A follow
+    ends once the body is within "Follow: stop within" or level with your head, after 1 s with no progress, or after
+    5 s.
+  - **Your left stick always wins:** while you use it (past "Move stick dead zone", Controls) the follow adds nothing
+    to it, and the point it walks to eases in to you over "Follow: while you move, re-centre over" (0.3 s; 0 = the
+    follow waits for you to let go).
+  - **Against a wall:** a follow that gets nowhere ends after 1 s, and each one after it in a row waits longer before
+    it tries again: 2, 4, 8, then 15 s at most. A follow that gets there, or a recenter, starts the count again.
+  - First Person Head Bone only: "Follow: turn stick turns about the head" (on) turns the view about your head
+    instead of the body, so a turn while leaning doesn't swing you round, and the body then steps under you. If your
+    head stays further out than the IK reaches for 0.2 s, the recentre spot is moved in to where the IK holds the head.
 - **Crouch IK** ("Crouch IK (hips follow the head down)"): the hips keep their distance to the head and drop to
   follow it down, the torso tilts rigidly with no twist, and the legs bend with the feet planted.
+- **Real crouch** (2026-12-15, untested; First Person Head Bone, Head bone IK section, per profile, on): crouching in
+  real life crouches the game. Go 30 cm below your standing height for 0.15 s and the mod taps the game's crouch (a
+  120 ms B tap, never long enough to go prone); come back above 18 cm and it taps again to stand. While the game is
+  crouched, the head IK adds the game's own crouch drop back, so the view stays at your real height instead of
+  dropping twice: the hips rise up to 10 cm and the head lifts up to 20 cm off the neck to cover the difference.
+  - It needs a standing height ("Recenter + set standing height").
+  - It never taps in menus, conversations, scenes, vehicles, cover, a sprint or a special move. Prone is left alone.
+  - If you crouch or stand with B yourself, it stops overriding you until you next cross a line.
+  - If the game's crouch is set to "hold" instead of "toggle", it notices (twice) and stops; set the game to toggle.
+  - Rows: "crouch below", "stand above", "hold for", "hips rise at most", "head lifts at most"; "Log real crouch
+    (per frame)" in Diagnostics.
 
 ### Hands and the gun
 
@@ -222,16 +289,44 @@ Right column, Lean; every view profile.
 - **Hands hold the gun as animated:** while a gun is held, the weapon hand, and the off hand on the secondary grip,
   take the grip the game's own final pose has (learnt every frame); the off hand's palm sits on the gun's
   secondary-grip socket. The gun still follows the controller.
+- **Using items and interacting** (2026-12-16, untested; First Person Head Bone): using an item (LB, a bandage) or
+  interacting (loot, pick up, open) plays the game's full animation ("Full animation when using items" / "when
+  interacting", Adjust animation for:) and hands the arms and gun to the game with a short blend ("Using items: arms to
+  the game", "Interacting (loot, pick up): arms to the game", "Using items: arms blend time", centre column). Never with
+  a manual reload's magazine out, an attachment held, in a vehicle, or while you hold a grip slot, unless that slot's
+  action is itself an item use (Item 1-9, the item cycles, LB). The action watch logs a use it hasn't seen before as a
+  NEW class.
 - **Grab point:** grabs test from the controller itself, the midpoint of its length (between its "base" and "tip"),
   not from where the hand is drawn; "Grab point adjust forward / up" nudge it.
-- **Left-handed** swaps the hands.
-- **Hide body meshes** (centre column): a switch per piece of the character (glasses, head, eyes, headwear, hair,
-  plate carrier, arms, hands and so on). By default the head, eyelashes, eyebrows and mouth are hidden in first
-  person, and glasses, headwear and hair are kept. "Hide the whole body (as in ADS)" hides all of it. On a character
-  other than the one the list was made from, each piece is grouped by the list of bones it is skinned to (its own list,
-  read from the piece): mostly head bones -> Head, legs -> Pants, arms -> Arms, an upper-body garment -> Shirt. A piece
-  that fits none of these (a hat with hair, a jacket over the legs) goes to the new "Other pieces" switch, so every
-  piece can now be hidden. The numbered switches 25-32 are gone.
+- **Switching the gun hand** (new 2026-12-14, untested): in first person the gun hand is the game's own shoulder
+  side. With the left shoulder the game holds the gun in the left hand with its mirrored animation, and the mod uses
+  the gun's mirrored grip sockets. RB (the game's shoulder swap) switches hands, and so does closing the off hand's
+  grip on the gun's pistol grip ("Grab the pistol grip to switch hands"). "Left-handed" is the hand you start with: it
+  is put in place at each load and whenever you change it.
+  - The fire trigger is always the gun hand's. With the gun in the left hand, "Mirror the controls with the gun hand"
+    also swaps the sticks (move on the right, turn on the left), A with X, B with Y, the stick clicks and the bumpers.
+  - With the gun in the left hand, the per-gun yaw and roll, the grip box's right offset and the magazine-in-hand
+    hold (right offset, yaw, roll) are mirrored.
+- **Hide body meshes** (centre column). "Hide the whole body (as in ADS)" hides all of it.
+  - **How the head is built:** every head item -- face, eyes, lashes, hair, beard, and also caps, helmets, glasses,
+    neckwear and the NVG -- is a mesh piece skinned to the character's skeleton, not a separate object on a socket.
+    What tells them apart is which bones a piece is skinned to: the face's 192-bone facial rig, the Head and its own
+    helper bones (crown, the chain at the back), the hat bones on the Neck outside the Head, and the NVG and headgear
+    bones that arrive with the goggles.
+  - **"Head"** (2026-12-15; per profile): "Hide head, keep accessories" (the default in first person), "Hide the whole
+    head", or "Off (the buttons)". With the first, a head piece skinned mostly (80% or more) to the face is head skin and
+    hidden; one skinned to gear bones, or mostly to hat bones with few face bones, is an accessory and kept; anything
+    between -- hair, a ponytail, rigid glasses -- is **unsure**. The eyes and the mouth are always head skin; the NVG's
+    own pieces always stay.
+  - **"Unsure pieces"**: Show (default) or Hide.
+  - **"Head piece" / "This piece"**: pick any head piece on your character (the one picked **blinks** while the
+    dashboard is open, so you can see which it is) and set it to Auto, Show or Hide. The choice is saved by the piece's
+    id, so it applies on every character and profile that wears it.
+  - **The other switches** (Neckwear, the body pieces, "Other pieces") work as before; the head's own switches are
+    hidden while "Head" is on. On a character other than the one the list was made from, body pieces are grouped by
+    their bones: legs -> Pants, arms -> Arms, an upper-body garment -> Shirt, the rest -> "Other pieces".
+  - The hide is undone whenever stereo is off (flat play, menus, photo mode, the loadout preview), and it never
+    touches a piece the game hid itself.
 
 ### Aiming
 
@@ -246,6 +341,24 @@ Right column, Aiming; first person.
 
 Right column, "Weapon profile"; kept per weapon, keyed by its skeleton: the gun's offset and rotation in the hand,
 the sight line's height above the bore, a magazine box and a secondary-grip box on the weapon's bones.
+
+### Static secondary grip (gunstocks; 2026-12-15, untested)
+
+For a physical gunstock: every gun with it on aims exactly the same way from the same stock pose, so you don't re-adjust
+the stock per gun. Normally a two-handed gun is turned so its own grip-to-foregrip line points at your off hand, and
+that line sits 11-23 degrees off the bore depending on the gun, which is why guns aim differently.
+
+- **Calibrate once:** hold any gun two-handed on the stock, aim it where you want, and press "Calibrate from this gun"
+  (Static grip, right column). Keep still for about 2 s within the 30 s window. That stores the bore's line in your
+  weapon controller's frame.
+- **Then:** turn on "Static secondary grip (gunstock)" in a gun's weapon profile, or "Static grip on every gun" (not
+  pistols). The gun's bore is put on the line from your weapon hand through the calibrated point, steered by where your
+  off hand is (your idea: the off hand is kept at the calibrated distance from the line). The off hand's IK goes onto
+  the gun's own foregrip, even if that's away from your controller. The per-gun rotation offsets are ignored; the
+  per-gun position offsets (sight height) still apply.
+- "Two-handed aim from": both hands (the line, default) or the weapon hand only (a rigid stock). "Calibrated aim
+  one-handed too" (on). "Line: off hand may slip" (5 cm): further than that from the calibrated distance, it falls
+  back to the weapon hand only. The bore and off-hand rows are the calibration itself, editable.
 
 ### Optics
 
@@ -300,7 +413,13 @@ Right column, Reload.
 - Take a new one from the magazine pouch. It snaps into your hand at the tuned hold ("Pouch magazine snaps to the
   hand": At the hold, At the grip's height, or Off (as grabbed); the hold is the "Magazine in hand" rows).
 - "Show the magazine on the pouch" (on): while the gun is empty, its magazine waits on the pouch where you can see it.
-  Off hides it there for every gun; it shows again once your hand takes it.
+  Off hides it there for every gun; it shows again once your hand takes it. With "No game reload animation" on, a
+  dropped or thrown magazine is back on the pouch about 0.15 s after it lands, or 2 s after you let go if it never
+  lands, instead of after 4 s (2026-12-14 evening, untested).
+- **The magazine's mesh piece** (the part that leaves the gun and shows on the pouch): on a gun where it isn't known
+  yet, it is now read from the pieces' own bone lists, the piece skinned to the magazine's bones (2026-12-14 evening,
+  untested). A gun with no such piece says "NOT known" in the log's "manual reload: gun …" line instead of picking
+  the wrong part.
 - Bring it to the magwell: it turns in from "Magazine turns in from", locks on at "Locks onto the magwell at" and
   seats within "Seats within".
 - "No game reload animation": the game's reload animation is dropped at its source; the reload itself (ammo,
@@ -308,14 +427,49 @@ Right column, Reload.
 
 ### Grip Slots
 
-Right column, at the top: 9 boxes on the body (2 each on the stomach, chest, hips and shoulders, plus the magazine
-pouch). Each has a place, a size, a priority and a pad button that is held while a hand keeps its grip closed in the
-box; where boxes overlap, the highest priority with something to grab wins. The shoulders hold Y (weapon swap) by
-default. The upper body's slots turn with the chest and the hip slots with the hips. "Show grip slots" draws them in
-the headset (off / ready / edited / hover / held).
+Right column, at the top: 11 boxes on the body (2 each on the stomach, chest, front hips, rear hips and shoulders,
+plus the magazine pouch). Each has a place, a size, a priority and an action; where boxes overlap, the highest
+priority with something to grab wins. The upper body's slots turn with the chest and the hip slots with the hips.
+"Show grip slots" draws them in the headset (off / ready / edited / hover / held); turning it off frees their
+SteamVR overlays.
 
+- **Actions** (2026-12-15, untested): a pad button held while the grip stays closed (as before), or a **game action**
+  sent straight to the game's own input queue, with no keyboard and no pad remapping:
+  - Weapon primary / secondary / sidearm, Swap weapon (the game's own, with its short delay), Sidearm toggle, Next /
+    previous weapon, Holster.
+  - Item 1-9 (the game's direct item selects; which item each picks is still to be learnt), Cycle items, Cycle
+    items (d-pad left), Cycle items (d-pad right), Toggle HUD.
+  - **Cycle vision (NV / thermal)** (2026-12-16): the game's own vision cycle (action 0x38). The entry that was called
+    "Cycle vision" before was really the d-pad right's item cycle (0x43); a saved slot with it keeps that action under
+    its new name, "Cycle items (d-pad right)".
+  - "Custom game action id" with its own "Game action id" row (and "Hold while gripped"), for any of the game's 672
+    actions. "Write input bindings" (Diagnostics) writes `bpvr_input_bindings.txt`, every action with its bindings,
+    to name them.
+  - Weapon actions only fire for your **gun hand**, so a reload that misses the pouch with the off hand never swaps
+    weapons. The others work from either hand. Actions the game doesn't allow at that moment (menus, vehicles) do
+    nothing, the same as its own buttons.
+- **Defaults:** stomachs = primary, shoulders = secondary, front hips = sidearm, right chest = item 1, left chest =
+  item 2, rear hips = none. A saved ini keeps its own slot actions: set them in the dashboard to use these.
+- **Rear hips** (2026-12-15): one box behind each front hip box, on the hips, with no overlap.
 - **The gun's own boxes** are in the same section: pick "Gun: magazine box (this gun)" or "Gun: grip box (this gun)"
   in the "Slot" selector to edit them. They are still kept per gun.
+- **NVG grab** (2026-12-16, untested): a quick grip on the goggles ("NVG grab (quick grip on the goggles)", within
+  "Quick grip within", 0.3 s) swings them down or up. "NVG grab does": On / off (the mod taps through the game's
+  off -> thermal -> night vision cycle for you; "Goggles on =" picks night vision or thermal, and going on from off
+  may flash the other mode for a moment) or Cycle (one step, like d-pad right). "NVG grab sends" picks the game
+  action (default), the two d-pad actions, or the pad's d-pad right. Its box sits at the goggles; "Also without
+  goggles" keeps a box at the forehead. Holding longer falls through to the grip slot under your hand, so a shoulder
+  slot still works. Not in menus or scenes.
+- **One press, one thing:** a single grip press goes to the first of: an attachment drag, the magazine, the two-handed
+  grip, an attachment action, the NVG grab, then the grip slots.
+
+### Stowed primary (2026-12-15, untested)
+
+Right column, "Stowed primary". **"Primary on the stomach"** (on, first person): the slung primary is moved from the
+back to across the stomach, where the stomach slots draw it. Its place and turn are rows ("Stowed primary right /
+forward / up", cm, and "pitch / yaw / roll", degrees); the default hangs it diagonally, barrel down to the left,
+stock at the right chest. With the gun in your left hand it mirrors. Only the primary moves; the secondary stays on
+the back. Not in vehicles. The log checks the gun really sits on the moved bone ("stomach stow: ... node 0.000 m").
 
 ### Movable attachments (2026-12-14)
 
@@ -333,9 +487,18 @@ Right column, Attachments, under Grip Slots.
   is the old "on rails". The turns start locked, so a drag only moves the attachment until you unlock them. The locks
   are per attachment type, not per gun.
 - **"Reset this attachment (this gun)"** puts the selected one back where the gun has it.
+- **Attachment actions** (2026-12-16, untested): with "Move attachments" off, a quick off-hand grip on an attachment's
+  box runs its "Action on grip" (per attachment type): by default the scope switches the sight (magnifier / alternate
+  reticle) and the muzzle switches the suppressor; the underbarrel is off by default because its box overlaps the
+  foregrip. Any grip-slot action can be chosen instead. The game only accepts these switches while aiming, so outside
+  its ADS the mod holds LT for a moment ("Aim briefly to switch (outside ADS)"). A grip the two-handed grip takes runs
+  no action unless "Quick tap inside the two-handed grip runs it" is on.
 - The offsets are per gun, not per attachment: a different scope on the same gun sits at the scope's saved offset.
 - The sockets come from the gun's skeleton by bone name. The trigger slot's socket isn't identified yet, and the
   muzzle device's socket is the barrel's unnamed child that carries the flash hider.
+- **Crash fix (2026-12-14, untested):** a gun rebuilt in the gunsmith left the mod writing your saved offsets into
+  the old, freed gun, which crashed the game at a later menu open. Every write into a gun now first checks, through
+  the game's own references, that the gun still exists.
 
 ### Vehicles
 
@@ -347,6 +510,12 @@ Right column, Attachments, under Grip Slots.
   vehicle and your headset, and "Seat: head position smoothing" (0.5 s) keeps the torso's sway and bob from reaching
   your eyes. Your straight-ahead in a seat is the seat's own forward, not wherever the boarding animation left the
   head (it is blended in over 0.6 s when you sit down, and taken again on a recenter).
+- **Seat zero** (2026-12-16, untested; "Seat: where you face = the seat's forward"): your view is set to the
+  vehicle's forward when you sit down. Before, straight ahead in the seat was wherever your headset faced at your
+  last recenter, so after walking to a car the view was often 40-70° off. Now the way your head faces as you sit
+  (averaged over the last half second, so a glance doesn't count) becomes the vehicle's forward, once per boarding,
+  turned in over "Seat: turn the view to it over" (0 = at once). A recenter in the seat still sets it again, and
+  leaving the seat keeps the view where it is.
 - **Vehicle profile** (right column, bottom; kept per vehicle): "Type" (Auto, Car, Bike, Boat, Helicopter, Airplane)
   and "Controls" (Auto, Off, Steering wheel, Handlebars, Flight stick). The game uses one input set for cars, bikes
   and boats, so set the type once for each of those vehicles.
@@ -361,14 +530,21 @@ Right column, Attachments, under Grip Slots.
 
 Left column, Game effects.
 
-- **"Conversations in third person"** (on by default; new, untested): while an NPC conversation is up, the Third
-  Person profile is put in force over yours, so the game's dialogue camera, depth blur and backdrop all run as the
-  game means them. The head follow and the camera steering stay off for its length, and your own profile comes back
-  half a second after it closes. It is never saved as your profile.
-- With that off, conversations stay in your first-person view, and three switches (off by default) remove what
-  doesn't work there: "1st person + cutscenes: depth blur" (the blur field around the speakers), "1st person:
-  conversation camera" (the game's dialogue shots and cuts; the view stays where the conversation started and the
-  right stick still turns it) and "1st person + cutscenes: backdrop" (the blurred full-screen backdrop).
+- **"Conversations in third person"** (on by default): while an NPC conversation is up, the Third Person profile is
+  put in force over yours so the game's dialogue camera runs. The conversation is then a scene, like a cutscene
+  (below, 2026-12-14, untested): your eyes take the dialogue camera's whole transform, and while that camera is within
+  "Scenes: close = camera within" of your head they stay on your Head bone. The head follow and the camera steering
+  stay off for its length, and your own profile comes back half a second after it closes. It is never saved as your
+  profile.
+- **Head view follows the head** (2026-12-16, untested): in a conversation the character is attached to a node, and
+  the first-person head view used to stay where the head was when the conversation started. The mod now reads the
+  bones through that node, so the view follows the head bone wherever it is.
+- "1st person + scenes: depth blur" (the blur field around the speakers) and "1st person + scenes: backdrop" (the
+  blurred full-screen backdrop) are off by default, and now also off in conversations whatever profile is in force
+  (2026-12-14; the blur was still on with "Conversations in third person").
+- With "Conversations in third person" off, conversations stay in your first-person view. "1st person: conversation
+  camera" (off by default) then also removes the game's dialogue shots and cuts: the view stays where the
+  conversation started and the right stick still turns it.
 
 ### Cutscenes
 
@@ -381,18 +557,21 @@ Left column, Game effects. New 2026-12-14, untested.
   - "Flat screen": the game's own picture on the flat screen, as in menus. The comfortable choice if a cutscene's
     camera moves make you queasy.
   - "Off (your view)": nothing changes during cutscenes.
-- **"Cutscenes: headset look on top"** (on by default): your head's turn and movement since the cutscene began are
-  added on top of the scene camera, so you can look around the shot. Off = the eyes are the scene camera exactly.
-- **"Cutscenes: stay in your head when close"** (on by default): while the scene camera is within "Cutscenes: close =
-  camera within" (3 m) of your character's head, your eyes stay on the Head bone, as in first person; further away,
-  the scene camera takes over again. "Cutscenes: head animation turns the view" (on) lets the head's animation turn
-  the view; off, only the head's position is used and the view keeps the level facing the head had when it began. Only
-  when your own view profile is a first-person one.
-- A cutscene is recognised from its input action set, only while no menu or conversation page is up (the back menu
-  and conversations use the same set). The game's cinematic manager never reported a running cinematic, so it isn't
-  relied on. The log's "cutscene watch" lines show both. The headset's own field of view is used: a shot filmed with a
-  long lens looks further away than on a flat screen.
-- "1st person + cutscenes: depth blur" and "1st person + cutscenes: backdrop" also apply in cutscenes, whatever
+- The "Scenes:" rows apply to cutscenes and to conversations in third person:
+  - **"Scenes: headset look on top"** (on by default): your head's turn and movement since the scene began are added
+    on top of the scene camera, so you can look around the shot. Off = the eyes are the scene camera exactly.
+  - **"Scenes: stay in your head when close"** (on by default; tested in cutscenes): while the scene camera is within
+    "Scenes: close = camera within" (3 m) of your character's head, your eyes stay on the Head bone, as in first
+    person; further away, the scene camera takes over again. "Scenes: head animation turns the view" (on) lets the
+    head's animation turn the view; off, only the head's position is used and the view keeps the level facing the head
+    had when it began. Only when your own view profile is a first-person one.
+- A cutscene is recognised from two signals, only while no menu or conversation page is up and you have no gameplay
+  control: the game's Theater system playing a scene, or the input action set the game switches to (the back menu and
+  conversations use the same set, which is why menus are excluded). The Theater signal is from the game's code and
+  not yet confirmed in a session; the log's "cutscene watch" lines say which signal fired ("by the theater" / "by the
+  input set"). The cinematic manager the mod read first never reported anything and isn't used. The headset's own
+  field of view is used: a shot filmed with a long lens looks further away than on a flat screen.
+- "1st person + scenes: depth blur" and "1st person + scenes: backdrop" also apply in cutscenes, whatever
   profile is in force. The backdrop is recognised in a cutscene only after it has been seen once in an NPC
   conversation (any character, any session; kept in `bpvr_backdrop.txt`).
 
@@ -401,6 +580,12 @@ Left column, Game effects. New 2026-12-14, untested.
 - **"No auto cover"** (centre column, First person; on by default; new, untested): the game's automatic cover never
   takes hold of you in first person. It used to grab the player, break the two-handed hold on a rifle and could drop
   the first-person view. Teammates and enemies keep theirs. Off, or in Third Person, it's the game's own.
+  - **Finding cover (2026-12-14 evening, untested):** the mod now looks up the game's cover state in the game's own
+    table of the body's states, so the block should be in place within about a second of a spawn or redeploy. The
+    old memory search is only a last resort, and it no longer gives up after 6 tries. The row's note shows where it
+    stands: "on", "on -- but IN COVER (see the log)", "waiting for the body's state tree", or a search in progress.
+  - The log's "cover watch" lines record each time cover is entered or left, and whether the block was in place.
+    The game's "near cover" state is only logged, not blocked.
 - **"Block automatic shoulder swaps"** (right column, Aiming; on by default): the left / right shoulder swaps that
   cover triggers are blocked in first person. RB's own swap still works.
 
@@ -412,6 +597,95 @@ Left column, Game effects. New 2026-12-14, untested.
 - **World markers** (tags, objectives) are placed by the game with its own camera, which the mod steers to your head,
   so they sit on their targets in the view. In First Person Head Bone the camera used to be steered to the chest, so
   a head turn alone left the markers behind; it is now steered to where you look there too.
+
+### VR HUD (untested)
+
+Right column, VR HUD (under Reload). New 2026-12-16, not yet tried in the headset. **On by default**, with all three
+panels on; turning "VR HUD" off removes every panel. The mod draws its own small panels as SteamVR overlays attached
+to the controllers. **The game's own HUD is not changed, and world markers are never touched**: if you want, turn the
+duplicates off in the game's own HUD / Interface options. The panels show only in stereo, in game (no menu page, no
+back menu) and in the first-person profiles; Third Person keeps the game's HUD.
+
+- **Prompts on the button's hand** (on): a button prompt appears above the controller whose button does it,
+  labelled with that controller's button: "X Pick up" or "X Interact" (loot) above the X hand, "RS Hold: Carry" above
+  the right hand. With the gun in your left hand and mirrored controls, the label follows the mirror (the game's X then
+  shows as "A" on the right hand). LT / RT prompts go on the off hand / gun hand (the triggers). Up to 3 prompts per
+  hand. Rows: "Prompt height", "Prompt back", "Prompt tilt toward you", "Prompt width", "Control legends (turret /
+  seat)".
+  - **Third build (2026-12-16): "every button prompt should appear".** The first build only knew five prompts (pick up,
+    loot, use while carrying, carry), so focus (hold Y), entering a vehicle (X) and climbing (A) never showed. The
+    prompts now come from the game's own data:
+    - **the game's own prompt list** (the one its HUD prompt widget draws): focus, and the other prompts your character's
+      state offers;
+    - **world interactions** (loot, pick up, carry, enter a vehicle, and any interaction the game marks as prompted, even
+      ones the mod has never seen). New interactions need about 2 seconds after a context change (a menu, a vehicle)
+      before they can show; the known ones show at once;
+    - **"Control legends (turret / seat)"** (on): the game's standing control list for a turret or a seat, shown after
+      the momentary prompts. Turn it off to see only the momentary prompts.
+  - **The button** is the one the game binds the action to, read from its controls (checked against the buttons seen so
+    far: if they disagree, the log says so and the known prompts keep their fixed buttons). **The text** is the game's
+    own (English and other Latin-script languages), or a short fixed verb when the game's text can't be read.
+  - **Hold prompts** have a ring round the button and "Hold:" in front, with the game's hold progress filling the ring
+    in amber where the game gives it (focus). A prompt the game shows greyed out is drawn dimmed.
+  - **Vehicles:** on foot, X shows "Enter" near a vehicle. Seated, "Exit" shows only if the game asks for exit only when
+    you can get out; if it asks every frame (the log says which after 2 seconds in the seat), nothing shows while seated.
+  - **Climb / vault (A)** shows only if the game lists it in its own prompt list. The A action itself is checked by the
+    game every frame, so it can't be told from the rest; "Prompt watch" and "Write prompt sources" will show whether
+    the game lists a climb prompt (please report what you see near a wall or ledge).
+- **Ammo on the magazine** ("Out of the gun"; needs Manual reload): pull a magazine out of the gun and its rounds show
+  on its top. A fresh magazine from the pouch shows, in light blue, the count it will load (only once the gun's
+  capacity is known). Bolt and pump guns add "+1" for a round in the chamber. Nothing shows while the magazine is
+  seated, on the pouch or flying, or on guns fed from the reserve. Rows: "Count above the magazine top", "Count width",
+  "Count follows" (Controller: attached to the off-hand controller, no lag but it can lead the drawn magazine in fast
+  moves; World: placed on the magazine as it is drawn, each game frame, including its slide into the magwell) and
+  "Show reserve" (off: the rounds left to load, beside it). The count fades out quickly (60 ms) once the magazine
+  leaves your hand.
+- **Compass watch** (on): a watch face on the off-hand wrist with N, an arrow to a world marker, the distance and the
+  marker's number and kind. It shows when you look at it (facing your eyes within 40 degrees, hidden past 55; "Show
+  only when looked at"). "Compass target":
+  - **Waypoint (the game's route)** (default): the marker the game's own route leads to, labelled "Waypoint". This is
+    most likely your map beacon while one is placed, and otherwise the tracked objective (to be confirmed with
+    "Write marker list"). With no route it points at the nearest marker and the note says "No route, nearest".
+  - **Nearest**: the nearest marker at least 2 m away.
+  - **Picked**: "Next / Previous compass target" step through the markers by distance.
+
+  The note under the row names the target. The markers are the game's own HUD markers (objectives, beacons, tagged
+  enemies, loot, vehicles) that have a world or compass icon. Which kind is which isn't named yet, and north is taken
+  as the game world's +Y (to be checked). With no marker to point at, the watch still shows N and says "no target", so
+  north can be checked anywhere. The 256 nearest markers can be picked, and a picked one stays picked however far
+  away it is, even when other markers come and go. Rows: "Watch right / up / back", "Watch turn" (90 = the back of
+  the hand), "Watch tilt", "Watch dial roll" (180 = upright when you turn the wrist to read it), "Watch width".
+- **Compass fix (2026-12-16, second build):** the first build's compass never pointed at a marker. The open world
+  lists thousands of markers, the world map's places included, and the first build gave up on any list over 1024, so
+  every scan failed and only N worked. The scan now reads the whole list, spread over a few frames (about a quarter
+  of a millisecond a frame). Your saved "Compass target" is not carried over: the new default is Waypoint.
+- **"Mirror offsets on the left hand"** (on): every offset is the right hand's; on the left hand, right, turn and roll
+  are mirrored.
+- **The "VR HUD" note** says how many panels are made and why they are hidden.
+- **Overlay limit:** SteamVR has 128 overlays for the whole system. The VR HUD uses up to 5 and "Show grip slots" up to
+  114, so with both on, whichever is made last can fail. Turning grip slots on after the VR HUD makes the slot boxes
+  fail (the log says the VR HUD panels use overlays too). With grip slots on first, a VR HUD panel fails and the VR HUD
+  note says so: turn Show grip slots off, then VR HUD off and on.
+- **Diagnostics** (left column, all off or buttons): "VR HUD test content" (every panel with test content and an axis
+  cross, no game data), "Write VR HUD report (log)", "Prompt watch (log)", "Ammo watch (log)", "Write marker list
+  (bpvr_markers.txt)" and "Write HUD option rows (bpvr_hud_options.txt)" (press it, turn one of the game's HUD options
+  off, press again: the log names that option's row, for a later "hide the game's element" setting).
+  "Write marker list" adds a numbered section to bpvr_markers.txt in the game folder. It has the marker count and
+  capacity, how many markers each check removed, and one line for each marker with a world or compass icon. The
+  game's route target is flagged NAV. The thousands of world-map places are only counted. To name the marker kinds,
+  press it once with nothing placed, then again after each new marker (mission objective, map beacon, weapon aim
+  marker).
+  "Write prompt sources (bpvr_prompt_sources.txt)" (2026-12-16) adds a numbered section with what the prompts are built
+  from: the game's prompt descriptors with their text, every bound action with its pad button, the game's prompt list
+  and control legend, and the actions the game is asking about now. "Prompt watch (log)" now also logs each prompt
+  shown / hidden with where it came from, and the game's prompt list as it changes. A useful session: Prompt watch on,
+  press "Write input bindings" and "Write prompt sources" once on foot, then walk up to a vaultable wall and a
+  climbable ledge, a focus point (hold Y), a vehicle (enter as driver and as passenger), loot a body, pick up a weapon,
+  open a crate and a door, carry a body and drop it, and mount a turret if there is one. Report the game's own
+  on-screen text for each.
+- The game is only read. The one game call reads the gun's magazine capacity (with its weapon data). It runs on the
+  game's own frame callback, outside the mod's locks, at most every half second; if it ever faults, it is turned off
+  for the rest of the session.
 
 ## The dashboard
 
@@ -425,8 +699,8 @@ All of them live in `settings.h` / `settings.cpp`.
   the eye offsets, Head bone IK, Adjust animation for:, Shooter Stance and the body-turn rows, the shoulder offsets,
   Arm IK, Hands. In Third Person: the Third person section. Then, for every profile: First person (not in Third
   Person), Hand-off to the game, Hide body meshes, Skeleton tools.
-- **Right column, weapons and in-game:** Gun, Weapon profile, Optic profile, Reload, Controls, Movement, Lean, Grip
-  Slots, Aiming, Vehicle profile.
+- **Right column, weapons and in-game:** Gun, Weapon profile, Optic profile, Reload, VR HUD, Controls, Movement, Lean,
+  Grip Slots, Aiming, Vehicle profile.
 
 Profiles are kept per thing and picked automatically: view profiles (`P<n>.` keys in the ini), weapons (`W<id>.`),
 optics (`O<id>.`), NVG models (`N<id>.`) and vehicles (`V<id>.`). Each profile section has a "Reset … to the default"
@@ -436,9 +710,21 @@ button.
 
 SteamVR actions drive a virtual XInput pad that the game reads as its controller.
 
-- **Triggers:** the hand that holds the weapon is RT, the other is LT ("Left-handed" swaps the hands).
+- **Triggers:** the hand that holds the weapon is RT, the other is LT; with the gun in the left hand the rest of the
+  layout can mirror too (see "Switching the gun hand").
 - **Grips** grab: the gun's secondary grip, the magazine and the pouch, the grip slots, a vehicle's controls.
 - **Sticks:** left = move, right = turn ("Turn smoothing", "Stick full deflection"). **Stick clicks:** LS / RS.
+- **Move stick dead zone** (right column, Controls; 2026-12-14 evening, untested): the game ignores small left-stick
+  pushes (its own dead zone), so small steps and slow walks didn't start. On foot, a push past "Move stick dead zone"
+  (0.08, measured on the stick's length, not per axis) reaches the game starting at "Move stick: skip the game's dead
+  zone" (0.24) and is full at "Stick full deflection". The skip at 0 gives the old linear stick.
+  - 0.24 is an estimate of the game's dead zone. To measure it: set the skip to 0, turn on "Log movement starts /
+    stops (per frame)" (Diagnostics), push the stick very slowly and read the stick length in the "speed level 0 -> N"
+    line.
+  - Raise "Move stick dead zone" if a stick drifts. Body Follows uses it too, to tell that you're using the stick.
+  - Not in vehicles (they keep their own dead zone), menus, the map or conversations, and not on the turn stick. With
+    Lean to move, leaning alone walks you exactly as before; only your own stick is remapped, and the lean is added
+    on top.
 - **Face buttons:** A / B / X / Y map 1:1.
 - **D-pad:** double press Y = up, A = down, X = left, B = right.
 - **Start:** hold both thumbrests together ("Both thumbrests = Start", "Both thumbrests hold", 0.6 s). It's sent as a
@@ -458,15 +744,35 @@ the Steam Frame controllers use their own d-pad, bumpers and menu / view buttons
 - **Render scale and AA:** see "Visual quality" above. At low render scale the TAA blurs and shimmers, most of all on
   head rotation. The near-object motion the TAA uses probably comes from the game camera rather than the eyes;
   feeding it each eye's rotation is not done.
-- **Untested:** most of what is listed under [Since alpha 3](#since-alpha-3).
+- **Untested:** much of what is listed under [beta](#beta-2026-12-14) (see its marks), and everything under
+  [after beta](#after-beta-2026-12-14-evening).
+- **Low-detail terrain in stereo** (2026-12-14; cause found and fix built 2026-12-15, untested): the ground could stay
+  coarse and blurry until a menu. The 12-15 log showed why: in stereo the game's terrain tile request readback failed
+  on every frame ("100% still drawing"), because the copies into its three readback buffers run once per eye, so it
+  never asked for a tile; a flat menu let it catch up. "Terrain tiles: keep unread requests" (Rendering) is the fix.
+  The log's "terrain tiles" lines (with "Log frame timing" on) show held copies and successful reads; "Refresh terrain
+  tiles" (Diagnostics) only helps once the reads work.
 - **World markers lag fast head turns:** the game camera can only turn as fast as the game's right-stick look allows.
+- **Crash opening the back menu (2026-12-14, fixed, untested):** after changing the gun in the gunsmith, the movable
+  attachments (and the magazine in the hand) kept writing into the old, freed gun; the game crashed at a later menu
+  open. Each write now checks first that the gun still exists. The same review fixed two smaller cases of the
+  mod writing into memory that might be gone: the shoulder side after a respawn, and the thermal flags after a level load.
 - **Interior shading is buggy in AER:** some shaders don't work well with alternating-eye rendering, most visibly in
   interiors. Not looked into yet.
 - **The HUD isn't shifted per eye** (2026-12-14 log): the per-eye shift finds no HUD draws to move, in AER or in normal
   stereo. In normal stereo only the small IPD part is missing; in AER the off-centre frustum's part is too, so the HUD
   sits wrong there. Its size in AER is now matched to normal stereo.
-- **Frame spikes:** in the 2026-12-14 log the worst one (0.9 s) came at a cutscene camera cut, with video memory
-  briefly at 98% of a budget Windows had lowered to 20 GB.
+- **Frame spikes:** in normal stereo most came from "Wait for GPU readbacks" (fixed: AER only now, and capped). The
+  worst one left (0.9 s) came at a cutscene camera cut, with video memory briefly at 98% of a budget Windows had
+  lowered to 20 GB. Menus and deaths (fixed 2026-12-14, untested): every switch to the flat screen rendered one frame
+  over the whole 7680x4320 output, and the game built a ~4.9 GB set of render targets for it; and every return to
+  stereo saved the whole settings file twice on the game thread (~160 ms).
+- **The camera can trail the body while moving** (on a motorcycle, in free fall): the cause isn't confirmed yet. See
+  "Eyes lead the movement by" and the log's "render-time position" lines.
+- **No motion smoothing:** SteamVR reports the Quest 3's driver ("oculus", 120 Hz) as not supporting motion smoothing,
+  and SteamVR never reprojects frames for it (the headset does its own rotation-only timewarp). In normal stereo at
+  render scale 2.0 SteamVR presented 80-100 of 120 frames a second; in AER about 118, re-showing an old frame up to 3
+  times a second.
 - **Standing still, the body's turn is only in our pose** (First Person Head Bone): other players see your real
   facing once you move. The game's own turn in place isn't used yet.
 - **Special moves** are recognised by the game's action classes found so far (jump / vault, going prone); climbing
@@ -485,8 +791,10 @@ the Steam Frame controllers use their own d-pad, bumpers and menu / view buttons
 - **Out of video memory:** one session ended with Windows reporting it during a cutscene video, about 70 minutes in,
   and the game crashed. No leak was found in the mod's own resources; the log now records video memory use every
   10 s ("video memory:") to catch it.
-- **Body mesh hiding** matches the author's character's piece ids; other characters' face, hair or headwear fall back
-  to the piece's position and can hide the wrong part (the "mesh hide" log line lists them).
+- **Head mesh classes** come from bone counts, and the thresholds rest on little data so far. Hair on a new character
+  usually comes out "unsure" (shown by default), and a bandana or mask over the mouth is skinned like a beard, so it
+  may be hidden as head skin. "This piece" fixes either for good; the "mesh hide" log listing shows each piece's
+  bones and class.
 - **The Erewhon shop menu** (page 0x18) is shown flat and its UI is not IPD-offset per eye.
 - **Weapon profile key:** the gun's skeleton is read once per gun entity, so swapping an attachment on the same gun
   doesn't re-check the key.
@@ -506,26 +814,65 @@ sound, charging handle and bolt lock.
 
 Everything the mod writes goes into the game folder and starts with `bpvr`.
 
-- `bpvr.log`: the log ("Log level": 0 errors, 1 events, 2 all).
-- `bpvr_crash.log`: any fault's module and offset, registers and `GRB.exe` stack (a vectored exception handler).
+- `bpvr.log`: the log ("Log level": 0 errors, 1 events, 2 all). It's written by its own thread, up to 0.15 s behind;
+  errors and crashes are written at once. The previous session's log is kept as `bpvr_prev.log`.
+- `bpvr_crash.log`: any fault's module and offset, registers, the first 0x40 bytes at rbx / rcx and the `GRB.exe` stack
+  (a vectored exception handler). At start-up the previous session's entries are added to
+  `bpvr_crash_history.log`, newest last, so repeats can be compared.
 - `bpvr_settings.ini`: your settings and profiles. `bpvr_reticles.txt`: the reticles learnt and discovered.
 - `bpvr_actions.json`, `bpvr_bindings_*.json`: the SteamVR action manifest and default bindings, written at connect.
 
 Diagnostics, all in the dashboard:
 
-- **Left column, Diagnostics:** "Record animation inputs (10 s)" (logs every animation graph input that changes),
-  "Trace the culling inputs" (`bpvr_culltrace.txt`; shares its hooks with the NVG lens cut), "Trace a button" (holds
-  d-pad right or RB back for 0.5 s and logs what it changes), "Watch weapon selection writes", and "Save thermal
-  shaders (bpvr_thermal)" (saves every pixel shader that reads the thermal flag, for the player-heat work; on for
-  now).
+- **Left column, Diagnostics:** "Log frame timing" (every 5 s while stereo runs: the game's frame rate and spread, how
+  long Present blocks, the mod's own milliseconds per frame, and how many headset frames each new image stayed up),
+  "Record animation inputs (10 s)" (logs every animation graph input that changes), "Trace the culling inputs"
+  (`bpvr_culltrace.txt`; shares its hooks with the NVG lens cut), "Trace a button" (holds d-pad right or RB back for
+  0.5 s and logs what it changes), "Watch weapon selection writes", and "Save thermal shaders (bpvr_thermal)" (saves
+  every pixel shader that reads the thermal flag, for the player-heat work; off by default, written in the background).
+  - Off by default since the 2026-12-15 review, each of them only logs: "Write HUD draw dumps (bpvr_hud_draws.txt)"
+    (the world-marker frame dumps, now written in the background), "Watch flag flips + fire trace (log)", and "Log
+    body / ADS / shot / gun traces".
+  - "Log movement starts / stops (per frame)" (off; 2026-12-14 evening): on foot, one line per frame for 2 s after
+    each move-stick push or release (longer during a slow push), and one line whenever the game's speed level turns
+    on or off, with the stick's length. That line measures the game's dead zone for the move stick skip (see
+    Controls). It's verbose: turn it off afterwards.
+  - "Refresh terrain tiles" (button; 2026-12-14 evening): asks the game for its own terrain tile refresh. The terrain
+    goes coarse for a moment and then refills; the note and the log say when the game took it.
+  - 2026-12-15 batch 2:
+    - "Hidden head: extra flag test" (off / also hide from every pass / also clear one game flag / the other): the
+      head is hidden with a flag that keeps its shadow and some secondary passes, which is probably the eyes seen
+      from outside the head. Each setting tries another way on the hidden head pieces only, so you can see which
+      one removes them; everything it changes is put back exactly.
+    - "Headgear trace (log)": traces the player's components around a headgear change in the back menu, to find the
+      game's own apply call for a headgear swap action. Change headgear in the menu once with it on, then turn it off.
+    - "Write input bindings (bpvr_input_bindings.txt)" and "Log real crouch (per frame)".
+  - VR HUD (2026-12-16; see "VR HUD"): "VR HUD test content", "Write VR HUD report (log)", "Prompt watch (log)",
+    "Ammo watch (log)", "Write marker list (bpvr_markers.txt)", "Write prompt sources (bpvr_prompt_sources.txt)" and
+    "Write HUD option rows (bpvr_hud_options.txt)".
+    With "Log frame timing" on, the log also gets a "vrhud: 5 s" line while panels are up.
 - **Left column, HUD:** "Write UI list (bpvr_ui.txt)", "Find UI players (memory scan)".
 - **Centre column, Skeleton tools:** "Bone motion log (test)", "Write mesh list (bpvr_meshes.txt)", "Skeleton viewer
   (left hand)", "Write bone list (bpvr_bones.txt)".
 - **Right column:** "Reload trace (test)" (Reload); "Optic (press: list the gun's parts)" (Weapon profile).
 - **In the log:** "game camera check" (camera vs head vs gun), "TAA (5 s)" (TAA runs and history resets per eye),
   "mesh hide" (each body piece's id, slot and state), "action watch" (each game action that starts and ends, to name
-  special moves), "video memory", "third person head", "no auto cover", "reticle reader", "controller tip", and
-  world-marker frame dumps after an A press (`bpvr_hud_draws.txt`).
+  special moves), "video memory", "third person head", "no auto cover", "reticle reader", "controller tip", "camera
+  steer" (what the game camera is steered to, and any pause), "cutscene watch" / "theater:" (the cutscene signals),
+  "scene view", "attachments:" (sockets found, each drag and its saved offset), "chest damping", "body follows" and
+  "body follows (head bone)" (each follow's start and end, and why it ended; repeats against a wall are only
+  counted), "cover watch" (cover entered / left, near cover), "move stick" (the dead zone skip in force), "movement
+  trace", "frame latency" (the game's own frame queue and ours), "terrain tiles" (with "Log frame timing" on: every 5 s in
+  stereo and for 15 s after it stops: the terrain texture's tile requests, how many are missed and how full its tile slots are),
+  "seat forward", "GPU readbacks in 60 s (AER)", "SteamVR: headset driver …" (at start: the driver, refresh
+  rate and whether SteamVR supports motion smoothing for it), "SteamVR compositor (30 s)" (frames presented,
+  re-shown and reprojected), "render-time position (3 s)" (how far the character has moved on by the time a frame is
+  drawn, for "Eyes lead the movement by"), "allocation watch (1 s)" (any second in which over 200 MB of textures or
+  buffers are created: the biggest kinds and who made them), "tv clear", "game frame" (where the game systems run
+  from), and "stereo start: recentre / kept".
+- **Mesh list** ("Write mesh list"): each piece's flags, bones per kind (face, core, gear and its NVG layer, other head
+  and its hat bones, body), class and the rule that decided it; the bone indices of head pieces; and the skeleton's
+  Neck subtree.
 - Retired diagnostics that are no longer built are in `tools/diagnostics`.
 
 ## Building
@@ -577,9 +924,144 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
 
 ## Versions
 
-### Since alpha 3
+### VR HUD foundation (2026-12-16 overnight)
 
-Built 2026-12-13 and 2026-12-14. Not yet tested in game unless marked.
+Built and deployed 2026-12-16 03:50; untested in game. See "VR HUD" above.
+
+- Controller-attached SteamVR panels drawn by the mod: interaction prompts above the hand whose button does them, the
+  rounds on top of a pulled magazine, and a compass watch on the off-hand wrist pointing to a chosen world marker.
+  World markers and the game's own HUD are untouched. On by default.
+- Two adversarial reviews (panel thread and game side) found nothing critical or high. Their findings are fixed:
+  the capacity call moved out of the mod's frame lock onto the game's own frame callback and is throttled to every
+  0.5 s; the World count follows the magazine as it is drawn; the watch shows N without a target; the compass keeps
+  256 candidates and never drops a picked target; failed marker scans back off; the VR HUD report runs after the
+  frame is submitted; glyphs and the arrow are opaque; the ammo count fades out in 60 ms; failed overlay hand-overs
+  are retried at most once a second instead of every loop; "Write marker list" caps its deep scan at 100 markers.
+
+### Batch 3 (2026-12-16 overnight)
+
+Built and deployed 2026-12-16 02:11; untested in game. An adversarial review found no critical problems; its four
+medium findings and the low ones that mattered are fixed in this build.
+
+- **Full animation for item use and interact:** using an item (LB) and interacting (loot, pick up) get the full
+  animation in First Person Head Bone ("Full animation when using items" / "when interacting"), and hand the arms and
+  gun to the game with a short blend ("Using items: arms to the game", "Interacting (loot, pick up): arms to the
+  game", "Using items: arms blend time"). Never with a manual reload's magazine out, an attachment held, in a vehicle,
+  or while a grip slot is held, unless that slot's action is an item use (Item 1-9, the item cycles, LB). No bandage
+  or heal has been seen in a log yet; the action watch logs it as a NEW class the first time.
+- **View steer:** one place for everything that may turn your view ("Let the game steer the view", Movement). The
+  game's hold-Y focus is the first caller ("Follow the game's focus turn", "Focus: steer priority"): while it focuses,
+  the game camera's turn goes into your view, and the right stick goes back to the game as itself. When two callers
+  overlap, the higher priority wins and the other waits; the log names who has the view.
+- **Seat zero** (First Person Head Bone): boarding makes wherever you face the seat's forward, so the view lines up
+  with the vehicle instead of being 40-70 deg off ("Seat: where you face = the seat's forward", "Seat: turn the view to
+  it over", 0 = at once).
+- **Conversations:** the first-person head view now follows the head bone where it is, not where it was when the
+  conversation started (the player is attached to a node during scenes; the mod now places the bones with it).
+- **Attachment grip actions:** with "Move attachments" off, gripping an attachment's box runs its action: the scope
+  switches the sight (magnifier / alternate), the muzzle switches the suppressor ("Action on grip", per attachment
+  type; any grip-slot action can be chosen too). Outside the game's ADS, the mod holds LT for a moment so the game
+  accepts it ("Aim briefly to switch"). A grip that the two-handed grip takes never runs an action unless "Quick tap
+  inside the two-handed grip runs it" is on.
+- **NVG grab:** a quick grip on the goggles toggles night vision on / off ("NVG grab", Grip Slots; or "Cycle", which
+  steps the game's own off -> thermal -> night vision cycle). Holding longer falls through to the grip slot under
+  your hand.
+- **Grip slots:** "Cycle vision (NV / thermal)" is a new slot action (the game's vision cycle, 0x38). The old "Cycle
+  vision" entry was the d-pad-right item cycle and is renamed "Cycle items (d-pad right)". One grip press now does
+  one thing: an attachment drag, the magazine, the two-handed grip, an attachment action, the NVG grab and the grip
+  slots take it in that order.
+- **Third Person:** the action watch now runs there too, so jumps and vaults turn the head look off for their length.
+
+### Batch 2 (2026-12-15 evening)
+
+Built and deployed 2026-12-15 21:57; untested in game.
+
+- **Real crouch** crouches the game, with no double crouch (Lean and positional movement).
+- **Terrain:** the cause of the coarse ground in stereo found and fixed ("Terrain tiles: keep unread requests");
+  "Max frames queued ahead" back to the game's own.
+- **Grip slots:** game actions (weapon select, items, HUD, any action id), weapon actions on the gun hand only, two
+  rear hip slots, new defaults.
+- **Stowed primary on the stomach.**
+- **Static secondary grip** for gunstocks.
+- **Diagnostics:** the hidden head flag test (the eyes), the headgear trace, input bindings, real crouch log.
+
+### Review fixes (2026-12-15)
+
+A top-to-bottom review of the mod (52 findings, 51 confirmed by a second check) and a head mesh rework. Built, not
+tested in game.
+
+- **Hitches:** the world-marker HUD dumps (80-95 ms each, at the first ADS, LT, A presses and conversations) and the
+  thermal shader saving (about 76 ms per shader) are off by default and written in the background when on. A reload
+  watch no longer scans all game memory after weapon switches. The log is written by its own thread. Hooks are
+  enabled in batches at start-up.
+- **Crash risks of the same kind as the 12-14 crash** (saved game addresses used after the game rebuilt them): the aim
+  interface for no recoil, the reticle textures, the fire actions, the scope glass chain, the magazine drop and the
+  reload actions are each checked before use.
+- **First Person Head Bone:** the head's neutral comes from the skeleton's reference pose, so the eyes are right from
+  the first frame after a load or respawn, and a recenter no longer shifts them. The eye offset may need a small
+  retune (the new neutral is 0-8 degrees from the old one).
+- **Third Person with head look off, and flat play:** vehicle detection, the conversation camera, VR aim, no recoil
+  and the optics keep running.
+- **Head mesh:** the "Head" choice, "Unsure pieces", and the per-piece "Head piece" / "This piece" (see Hands and the
+  gun). Eyes, '4', hair and facial hair are hidden by default in first person; "Eyes/NVG" is renamed "Eyes" (it was
+  always the eyeballs).
+- **Night vision:** the lens holes no longer drift to the wrong eye after many menu trips; NV and thermal shaders the
+  game re-makes are still recognised; after Lens Only Thermal the scene outside the lenses is not thermal.
+- **Stereo:** no recentre at every stereo start (only a new body, the first start, SteamVR reconnects, or with
+  "Recenter after menus" on); the second view is checked each frame; VRS only on stereo frames; resizing the window
+  works after using an optic; the dashboard tab uploads only changed images.
+- **Crash log:** faults in the mod's own code are now logged ("THE MOD'S OWN CODE").
+- **Conversations:** a backdrop pass is learnt only after two conversations, and "Forget the learnt backdrop passes"
+  (Game effects) clears them.
+
+### After beta (2026-12-14 evening)
+
+Built the evening of 2026-12-14 from a play session's reports. None of it is tested in game yet.
+
+- **Body Follows:** head turns no longer lean the body or start a follow; only movement toward you is taken out of
+  the view; your left stick is never cancelled ("Follow: while you move, re-centre over"); a follow stuck at a wall
+  backs off (2, 4, 8, then 15 s); in First Person Head Bone the turn stick turns about your head ("Follow: turn stick
+  turns about the head") and the head is kept within the IK's reach.
+- **Move stick:** "Move stick: skip the game's dead zone" (0.24) and "Move stick dead zone" (0.08) in Controls, so
+  small pushes move you. Not in vehicles or menus; Lean to move alone walks as before; Body faces 3 follows what the
+  game receives.
+- **Custom move speeds** apply as set (they acted like their square): backward, sideways and ADS movement is faster.
+- **No auto cover:** the cover state comes from the game's own table, with the old search only as a last resort that
+  never gives up; the row's note shows its status; "cover watch" log lines (near cover logged, not blocked).
+- **Manual reload:** a dropped or thrown magazine is back on the pouch about 0.15 s after it lands instead of 4 s; the
+  magazine's mesh piece is read from the bone lists on guns where it wasn't known.
+- **Rendering:** "Max frames queued ahead" ("2 frames"), for the low-detail terrain at high render scale.
+- **Diagnostics:** "Log movement starts / stops (per frame)", "Refresh terrain tiles", and the "body follows",
+  "frame latency" and "terrain tiles" log lines.
+
+### beta (2026-12-14)
+
+Everything since alpha 3, built 2026-12-13 and 2026-12-14. Not yet tested in game unless marked.
+
+- **Built-in defaults** regenerated from `configs/beta-2026-12-14/bpvr_settings.ini` (the author's settings that day).
+- **Movable attachments** (tested): grab boxes on the gun's attachment sockets; drag them to move and turn them,
+  with an inline lock and reset per axis; saved per gun.
+- **Dashboard:** inline LOCK / RESET buttons on value rows; Grip Slots at the top of the right column, with the gun's
+  magazine and grip boxes in its selector (still per gun); "Show the magazine on the pouch".
+- **AER:** the right eye of each pair reuses the pair's view rotation in First Person Head Bone too (tested: AER is
+  smooth again); the HUD's size matched to normal stereo; "Wait for GPU readbacks" only in AER and capped per read
+  (tested: normal stereo much more consistent without it).
+- **Render scale** up to 8.0× (the GPU's 16384 px limit).
+- **Cutscenes:** the Theater scene signal; the head view's 90° error fixed and its distance switch (tested).
+- **World markers:** the camera steering no longer pauses for 30 s after a cutscene (tested).
+- **Diagnostics:** "Log frame timing"; the SteamVR motion smoothing and compositor lines.
+- **New after the beta commit** (untested): gun-hand switching through the game's shoulder side with mirrored
+  controls; variable-rate shading (NVIDIA).
+- **Menus and deaths** (2026-12-14, untested): the switch to the flat screen no longer renders one frame over the
+  whole output (the game built ~4.9 GB of render targets for it at every menu and death); the window (TV) is black
+  around the menu instead of keeping the picture from the moment the menu opened; the headset shows each frame with
+  its own layout, so the switch no longer flashes the top of the left eye, or the frame from before the menu; the
+  headset's screen copies only the part it shows, once per frame; settings are saved and the gun bone list written
+  off the game thread (each return to stereo stalled ~160 ms), the settings file is replaced in one step (a crash
+  mid-save no longer cuts it short), and "Set standing height" is no longer overridden by the automatic estimate in
+  the same moment (once 103.5 cm). Two old ADS investigation logs that wrote files on the game thread are retired.
+- **Camera lag** (2026-12-14, untested): in a seat the view's rotation is no longer one frame behind the vehicle;
+  "Eyes lead the movement by" and the "render-time position" log replace "Eyes on the body's current position".
 
 - **Third Person remade:** the game's animation except the head and neck, which follow the headset; the game's own
   reticle aim, steered by where you look.
@@ -592,17 +1074,17 @@ Built 2026-12-13 and 2026-12-14. Not yet tested in game unless marked.
 - **No auto cover** in first person.
 - **Reload:** the pouch magazine snaps into the hand.
 - **Chest facing:** the target between the hands moves up and forward when the hands hang low.
-- **Cutscenes** (2026-12-14): recognised from the game's cinematic manager and input action set; in stereo with the
-  game camera's whole transform, or on the flat screen ("Cutscenes", Game effects).
+- **Cutscenes** (2026-12-14): recognised from the game's input action set (and later the Theater scenes); in stereo
+  with the game camera's whole transform, or on the flat screen ("Cutscenes", Game effects).
 - **Body pieces on any character** (2026-12-14, experimental): a piece whose id isn't one of the listed ones is no
   longer placed by its position among the pieces (that hid the legs on new characters). It is grouped by the bones it
   is skinned to and follows the Head, Shirt, Arms or Pants switch. Later the same day: the bones come from the piece's
   own bone list, and a piece that fits no group goes to "Other pieces", so every piece can be hidden.
-- **Later on 2026-12-14** (untested): cutscenes keep your eyes in the head while the scene camera is close; the
-  back menu and conversations no longer count as cutscenes; in First Person Head Bone the game camera follows your
-  look (world markers stay put on head turns), a seat's straight-ahead is the seat's own forward, Body Follows walks
-  the body under your head, and a hand by the torso holds the chest still. Grips, grip slots, the two-hand grip and
-  the magazine grab no longer lag behind the controller while moving.
+- **Later on 2026-12-14:** cutscenes keep your eyes in the head while the scene camera is close (tested); the back
+  menu and conversations no longer count as cutscenes; in First Person Head Bone the game camera follows your look
+  (tested: world markers stay put on head turns), a seat's straight-ahead is the seat's own forward, Body Follows
+  walks the body under your head, and a hand by the torso holds the chest still. Grips, grip slots, the two-hand grip
+  and the magazine grab no longer lag behind the controller while moving.
 - **Settings:** "Hand-off to the game" and "No auto cover" moved to the centre column with one value for every
   profile; the NVG learning rows moved under Night vision; "Adjust animation for:" steps are 0.01.
 - **Diagnostics:** removed the glass hunt, heat hunt and heat test, NVG draw finder, args buffer log, NVG piece hide,

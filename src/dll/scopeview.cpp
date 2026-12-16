@@ -28,8 +28,7 @@ struct Resources
     ID3D11ShaderResourceView* copyView = nullptr;
     UINT copyW = 0, copyH = 0;
     DXGI_FORMAT copyFormat = DXGI_FORMAT_UNKNOWN;
-    ID3D11Texture2D* rtvFor[3] = {};
-    ID3D11RenderTargetView* rtv[3] = {};
+    // (the back buffer's cached RTVs, rtvFor[3] / rtv[3], REMOVED 2026-12-15 -- BACK BUFFER VIEW PER DRAW, below)
 };
 Resources g_res;
 
@@ -52,11 +51,6 @@ bool EnsureDevice(ID3D11Device* device)
     SafeRelease(g_res.blend);
     SafeRelease(g_res.copyView);
     SafeRelease(g_res.copy);
-    for (int i = 0; i < 3; ++i)
-    {
-        SafeRelease(g_res.rtv[i]);
-        g_res.rtvFor[i] = nullptr;
-    }
     g_res.device = device;
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth = 128; // Map, Centre, Inverse, Reticle, Params, Centre2, Inverse2, Extra (shaders/scope_view.hlsl)
@@ -108,22 +102,17 @@ bool EnsureCopy(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& bb)
     return ok;
 }
 
-ID3D11RenderTargetView* BackBufferRtv(ID3D11Device* device, ID3D11Texture2D* bb)
+// BACK BUFFER VIEW PER DRAW (2026-12-15, review BB-1). Up to 3 render target views on the swap chain's buffers were kept
+// for the session; each holds a reference to its buffer, and DXGI's ResizeBuffers fails (DXGI_ERROR_INVALID_CALL) while
+// any view of a buffer lives -- so after the first optic in stereo, any later game resize (an options resolution / window
+// mode change, a desktop resolution change, a move to another display) failed. The view is now made in Draw and released
+// at its end (a view is cheap to make; nothing of the swap chain's is held between frames).
+ID3D11RenderTargetView* MakeBackBufferRtv(ID3D11Device* device, ID3D11Texture2D* bb)
 {
-    for (int i = 0; i < 3; ++i)
-        if (g_res.rtvFor[i] == bb && g_res.rtv[i])
-            return g_res.rtv[i];
-    static int next = 0;
-    const int i = next;
-    next = (next + 1) % 3;
-    SafeRelease(g_res.rtv[i]);
-    g_res.rtvFor[i] = bb;
-    if (FAILED(device->CreateRenderTargetView(bb, nullptr, &g_res.rtv[i])))
-    {
-        g_res.rtvFor[i] = nullptr;
+    ID3D11RenderTargetView* rtv = nullptr;
+    if (FAILED(device->CreateRenderTargetView(bb, nullptr, &rtv)))
         return nullptr;
-    }
-    return g_res.rtv[i];
+    return rtv;
 }
 
 // The immediate context's state the draws touch, taken and given back (as the MOHW mod's lens picture).
@@ -218,7 +207,8 @@ bool Project(const vr::FrameStamp& st, int e, const double p[3], float uv[2])
 }
 
 // One eye's constants (shaders/scope_view.hlsl): false when the window isn't in front of that eye.
-bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, float halfPxH, float out[32], bool* magnified)
+// box (magnified only): the copy's uv the picture can sample -- see SOURCE REGION COPY in Draw.
+bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, float halfPxH, float out[32], bool* magnified, float box[4])
 {
     const vr::ScopeStamp& s = st.scope;
     double right[3], up[3];
@@ -299,6 +289,15 @@ bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, floa
         out[28] = s.reticleGain;
     }
     *magnified = s.type == 2;
+    // SOURCE REGION COPY (2026-12-15, review SC-1): the shader samples the copy only inside the window (clip(1 - |st|^2)),
+    // at uv * Map.xy + Map.zw. The window = Centre + A * st with |st| <= 1, A's columns (ax, ay) and (bx, by): its bounding
+    // box is Centre +- (sqrt(ax^2 + bx^2), sqrt(ay^2 + by^2)), and Map is increasing in both axes, so the box maps to the
+    // copy's sampled area directly.
+    const float ex = std::sqrt(ax * ax + bx * bx), ey = std::sqrt(ay * ay + by * by);
+    box[0] = (c[0] - ex) * out[0] + out[2];
+    box[2] = (c[0] + ex) * out[0] + out[2];
+    box[1] = (c[1] - ey) * out[1] + out[3];
+    box[3] = (c[1] + ey) * out[1] + out[3];
     return true;
 }
 
@@ -325,13 +324,15 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     backBuffer->GetDesc(&bb);
     const float halfW = bb.Width * 0.5f, halfH = static_cast<float>(bb.Height);
     float constants[2][32];
-    bool any = false, anyMagnified = false, draw[2] = {};
+    float boxes[2][4] = {};
+    bool any = false, anyMagnified = false, draw[2] = {}, mag[2] = {};
     for (int i = 0; i < n; ++i)
     {
         bool magnified = false;
-        if (stamp.camValid[eyes[i]] && EyeConstants(stamp, eyes[i], halves[i], halfW, halfH, constants[i], &magnified))
+        if (stamp.camValid[eyes[i]] && EyeConstants(stamp, eyes[i], halves[i], halfW, halfH, constants[i], &magnified, boxes[i]))
         {
             draw[i] = true;
+            mag[i] = magnified;
             any = true;
             anyMagnified |= magnified;
         }
@@ -340,11 +341,29 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
         return;
     if (anyMagnified && !EnsureCopy(device, bb))
         return;
-    ID3D11RenderTargetView* rtv = BackBufferRtv(device, backBuffer);
+    ID3D11RenderTargetView* rtv = MakeBackBufferRtv(device, backBuffer); // (BACK BUFFER VIEW PER DRAW: released below)
     if (!rtv)
         return;
-    if (anyMagnified)
-        context->CopyResource(g_res.copy, backBuffer); // (the picture's source: the frame as the game drew it)
+    // The picture's source: the frame as the game drew it. SOURCE REGION COPY (2026-12-15, review SC-1: the whole 7680x4320
+    // back buffer, ~133 MB read + written, was copied every scoped frame) -- only each magnified eye's sampled box, plus 4
+    // pixels for the bilinear filter and the 2x2 quads at the window's edge; the rest of the copy is never sampled.
+    for (int i = 0; i < n; ++i)
+    {
+        if (!draw[i] || !mag[i])
+            continue;
+        float b[4];
+        for (int k = 0; k < 4; ++k) // (kept in range before the conversion: a window near the eye projects huge)
+            b[k] = std::isfinite(boxes[i][k]) ? std::fmin(2.0f, std::fmax(-1.0f, boxes[i][k])) : (k < 2 ? -1.0f : 2.0f);
+        const LONG x0 = static_cast<LONG>(std::floor(b[0] * bb.Width)) - 4, x1 = static_cast<LONG>(std::ceil(b[2] * bb.Width)) + 4;
+        const LONG y0 = static_cast<LONG>(std::floor(b[1] * bb.Height)) - 4, y1 = static_cast<LONG>(std::ceil(b[3] * bb.Height)) + 4;
+        const UINT left = static_cast<UINT>(x0 < 0 ? 0 : x0), top = static_cast<UINT>(y0 < 0 ? 0 : y0);
+        const UINT right = x1 < 0 ? 0u : (static_cast<UINT>(x1) > bb.Width ? bb.Width : static_cast<UINT>(x1));
+        const UINT bottom = y1 < 0 ? 0u : (static_cast<UINT>(y1) > bb.Height ? bb.Height : static_cast<UINT>(y1));
+        if (right <= left || bottom <= top)
+            continue; // (the window's picture is all outside the image: nothing it samples)
+        const D3D11_BOX src{left, top, 0, right, bottom, 1};
+        context->CopySubresourceRegion(g_res.copy, 0, left, top, 0, backBuffer, 0, &src);
+    }
     SavedPipeline saved;
     saved.Take(context);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -375,6 +394,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     ID3D11ShaderResourceView* none[2] = {};
     context->PSSetShaderResources(0, 2, none);
     saved.GiveBack(context);
+    rtv->Release(); // (BACK BUFFER VIEW PER DRAW: no view of the swap chain's buffer outlives the frame)
     static bool logged = false;
     if (!logged)
     {

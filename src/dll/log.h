@@ -19,6 +19,9 @@ enum class LogLevel : int
 
 bool LogEnabled(LogLevel level);
 void Log(LogLevel level, const char* fmt, ...);
+// The crash logger's flush (crashlog.cpp, inside its exception handler): bpvr.log's queued lines written out now. No
+// allocation; never waits on its own thread, at most ~100 ms on another.
+void LogFlushForCrash();
 // Folder of this DLL, with a trailing backslash.
 const std::string& ModuleFolder();
 
