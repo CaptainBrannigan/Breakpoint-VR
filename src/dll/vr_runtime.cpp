@@ -38,6 +38,47 @@ PFN_ShutdownInternal g_shutdown = nullptr;
 PFN_GetGenericInterface g_getInterface = nullptr;
 PFN_InitErrorText g_errorText = nullptr;
 
+// OPENVR SESSION LOCK (2026-12-17, for the separate GRB AI Tuner mod's SteamVR tab, src\aimod vr_tab.cpp): a named mutex
+// "Local\BPVR_OpenVR_<pid>" held around VR_InitInternal2 and VR_ShutdownInternal, so another module's IVROverlay calls
+// (taken under the same mutex, with the session re-checked inside) can never overlap our init or shutdown. Created before
+// the first VR_Init. The wait is bounded: if the other side is stuck, we go ahead rather than hang SteamVR's teardown.
+HANDLE SessionLockHandle()
+{
+    static HANDLE h = [] {
+        wchar_t name[64];
+        swprintf_s(name, L"Local\\BPVR_OpenVR_%lu", GetCurrentProcessId());
+        return CreateMutexW(nullptr, FALSE, name);
+    }();
+    return h;
+}
+struct SessionLock
+{
+    HANDLE h = SessionLockHandle();
+    bool held = false;
+    SessionLock()
+    {
+        if (h)
+        {
+            const DWORD r = WaitForSingleObject(h, 2000);
+            held = r == WAIT_OBJECT_0 || r == WAIT_ABANDONED;
+            if (!held)
+                BPVR_LOG("SteamVR session lock: not taken within 2 s (another module holds it) -- going ahead");
+        }
+    }
+    ~SessionLock()
+    {
+        if (held)
+            ReleaseMutex(h);
+    }
+    SessionLock(const SessionLock&) = delete;
+    SessionLock& operator=(const SessionLock&) = delete;
+};
+void LockedShutdown()
+{
+    SessionLock lock;
+    g_shutdown();
+}
+
 std::atomic<bool> g_wanted{false};
 std::atomic<bool> g_connected{false};
 
@@ -541,7 +582,10 @@ void SubmitHeld(::vr::IVRCompositor* compositor, OwnSlots& own)
 void RunSession()
 {
     ::vr::EVRInitError err = ::vr::VRInitError_None;
-    g_init(&err, ::vr::VRApplication_Scene, nullptr);
+    {
+        SessionLock lock; // (OPENVR SESSION LOCK)
+        g_init(&err, ::vr::VRApplication_Scene, nullptr);
+    }
     if (err != ::vr::VRInitError_None)
     {
         BPVR_ERROR("VR_Init failed: %d %s", err, g_errorText ? g_errorText(err) : "");
@@ -555,7 +599,7 @@ void RunSession()
     if (!system || !compositor)
     {
         BPVR_ERROR("IVRSystem / IVRCompositor unavailable (%d)", err);
-        g_shutdown();
+        LockedShutdown(); // (OPENVR SESSION LOCK)
         return;
     }
     {
@@ -723,7 +767,7 @@ void RunSession()
         g_head.valid = false;
     }
     vrinput::Shutdown();
-    g_shutdown();
+    LockedShutdown(); // (OPENVR SESSION LOCK)
     BPVR_LOG("SteamVR disconnected%s", quit ? " (SteamVR quit)" : "");
     if (quit)
         Sleep(10000);

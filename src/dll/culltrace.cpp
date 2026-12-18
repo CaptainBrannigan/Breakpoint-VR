@@ -1,4 +1,5 @@
 #include "culltrace.h"
+#include "aerconst.h"
 #include "nvgcut.h"
 #include "nvg.h"
 #include "hudeye.h"
@@ -502,6 +503,7 @@ void STDMETHODCALLTYPE CsUavDetour(ID3D11DeviceContext* c, UINT start, UINT n, I
 template <int K> void STDMETHODCALLTYPE CsShaderDetour(ID3D11DeviceContext* c, ID3D11ComputeShader* sh, ID3D11ClassInstance* const* ci, UINT n)
 {
     nvg::OnComputeShader(sh); // (THERMAL HEAT SHADERS)
+    aerconst::OnShaderBound(sh); // (AER CONSTANTS: temporal pass census, always on)
     if (g_frame.load(std::memory_order_relaxed) >= 0)
         if (CsCtx* s = Ctx(c))
             s->cs = sh;

@@ -1,4 +1,5 @@
 #include "nvg.h"
+#include "aerconst.h"
 #include "culltrace.h"
 #include "game.h"
 
@@ -201,6 +202,28 @@ std::atomic<IUnknown*> g_blurOld[kBlur][kOlder] = {};
 std::atomic<int> g_blurDraws[kBlur] = {};
 unsigned long long g_blurLogged[kBlur] = {};
 
+// DEPTH OF FIELD IN SCENES (2026-12-17; hudeye.cpp BokehDraw). Read from the container's export table (scratchpad name_ids):
+// the passes that drew only with the dialogue camera running (third person on), never in play, never with third person off,
+// are the game's bokeh depth of field -- BokehDOFWeight (t0 t_DepthBuffer, t1 t_SourceTexture0 = the scene, cb5 cb_g_DOF:
+// colour * 16 * CoC, CoC = clamp(|P.x / depth + P.y| * P.z, 0.075, 64)), BokehBlur1AB (two targets) and BokehBlur2 (depth, t1,
+// t2 -> the blurred colour / 16, alpha 1/16). Its own lens DoF for the dialogue shot's 13.7-15.2 deg FOV. Neither the
+// PFX_DepthOfField slot-2 gate nor the depth range blur's covers it (postfx.cpp: both answered "off" in those talks). The
+// shaders are recognised as they're made (the HQ variants too); hudeye.cpp replaces the last pass with the sharp scene.
+constexpr int kBokeh = 5;
+constexpr const char* kBokehNames[kBokeh] = {"BokehDOFWeight", "BokehBlur1AB", "BokehBlur1AB_HQ", "BokehBlur2", "BokehBlur2_HQ"};
+constexpr const char* kBokehKinds[kBokeh] = {"ps", "ps", "ps", "ps", "ps"};
+constexpr int kBokehStages[kBokeh] = {1, 2, 2, 3, 3}; // (BokehStage: 1 weight, 2 blur 1, 3 blur 2)
+Fingerprint g_bokehPrints[kBokeh];
+std::atomic<IUnknown*> g_bokehShader[kBokeh] = {}; // (referenced, re-made ones tracked: Track)
+std::atomic<IUnknown*> g_bokehOld[kBokeh][kOlder] = {};
+
+// SHADER NAMES (2026-12-17): every engine pixel shader the container exports (sg_<name>_ps with a g_<name>_ps_size), by its
+// ShaderId (the DXBC checksum's first 8 bytes) -- so the conversation summary can say what a pass is (5944C1A4341D9F70 =
+// TextureMulColor_ps, a plain textured quad, was learnt as "the backdrop"). Several names with one id: the first + " (+N)".
+// Written once while the file is mapped (TakePrintsFromFile, before any draw hook reads it), read only after g_namesReady.
+std::unordered_map<uint64_t, std::string> g_names;
+std::atomic<bool> g_namesReady{false};
+
 // THERMAL MODES (2026-12-13, user: "add alternate heat modes, white hot and black hot"). Static (the container's shaders
 // disassembled, analysis/shaders; tools/shaders/Extract-ContainerShader.ps1): thermal's last pass, DepthRangeBlur_
 // ThermalVertical_* (8 variants: 7x7 / 11x11, Ansel, HDR), holds the game's own grey modes --
@@ -328,6 +351,110 @@ int ReadPrintsFrom(const uint8_t* base, const char* const* list, const char* con
     return have;
 }
 
+// SHADER NAMES: every export sg_<name>_ps that has a g_<name>_ps_size, its bytecode resolved as ReadPrintsFrom does, the id =
+// the u64 at the bytecode + 4. The names point into the mapped file (copied by the caller before it is freed). No C++ objects
+// to unwind: __try. -1: the export table faulted.
+struct NameHit
+{
+    uint64_t id;
+    const char* name; // without "sg_"
+};
+int ReadNamesRaw(const uint8_t* base, NameHit* out, int cap)
+{
+    int n = 0;
+    __try
+    {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        const IMAGE_DATA_DIRECTORY& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        const auto* ex = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+        const auto* names = reinterpret_cast<const uint32_t*>(base + ex->AddressOfNames);
+        const auto* ords = reinterpret_cast<const uint16_t*>(base + ex->AddressOfNameOrdinals);
+        const auto* funcs = reinterpret_cast<const uint32_t*>(base + ex->AddressOfFunctions);
+        const uint64_t imageBase = nt->OptionalHeader.ImageBase;
+        const uint32_t imageSize = nt->OptionalHeader.SizeOfImage;
+        auto rvaOf = [&](const char* sym) -> uint32_t {
+            uint32_t lo = 0, hi = ex->NumberOfNames; // (names are sorted)
+            while (lo < hi)
+            {
+                const uint32_t mid = (lo + hi) / 2;
+                const int c = strcmp(reinterpret_cast<const char*>(base + names[mid]), sym);
+                if (!c)
+                    return funcs[ords[mid]];
+                if (c < 0)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            return 0;
+        };
+        for (uint32_t i = 0; i < ex->NumberOfNames && n < cap; ++i)
+        {
+            const char* name = reinterpret_cast<const char*>(base + names[i]);
+            const size_t len = strnlen(name, 200);
+            if (len < 7 || len >= 160 || strncmp(name, "sg_", 3) != 0 || strcmp(name + len - 3, "_ps") != 0)
+                continue;
+            char sizeSym[192];
+            snprintf(sizeSym, sizeof(sizeSym), "g_%s_size", name + 3);
+            const uint32_t p = funcs[ords[i]], s = rvaOf(sizeSym);
+            if (!p || !s || p >= imageSize || s >= imageSize)
+                continue;
+            const uint32_t size = *reinterpret_cast<const uint32_t*>(base + s);
+            uint64_t dataRva = p;
+            if (memcmp(base + p, "DXBC", 4) != 0)
+            {
+                const uint64_t va = *reinterpret_cast<const uint64_t*>(base + p);
+                dataRva = va - imageBase;
+            }
+            if (size < 20 || dataRva + size > imageSize || memcmp(base + dataRva, "DXBC", 4) != 0)
+                continue;
+            out[n].id = *reinterpret_cast<const uint64_t*>(base + dataRva + 4);
+            out[n].name = name + 3;
+            ++n;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return -1;
+    }
+    return n;
+}
+
+void ReadNamesFrom(const uint8_t* base)
+{
+    if (g_namesReady.load(std::memory_order_acquire))
+        return; // (written once: readers never see it change)
+    std::vector<NameHit> hits(16384);
+    const int n = ReadNamesRaw(base, hits.data(), static_cast<int>(hits.size()));
+    if (n < 0)
+    {
+        BPVR_LOG("shader names: reading the shader container file's exports faulted -- passes stay unnamed");
+        return;
+    }
+    std::unordered_map<uint64_t, std::pair<std::string, int>> byId;
+    for (int i = 0; i < n; ++i)
+    {
+        auto it = byId.find(hits[i].id);
+        if (it == byId.end())
+            byId.emplace(hits[i].id, std::make_pair(std::string(hits[i].name), 1));
+        else
+            ++it->second.second;
+    }
+    int shared = 0;
+    for (auto& p : byId)
+    {
+        std::string s = p.second.first;
+        if (p.second.second > 1)
+        {
+            ++shared;
+            s += " (+" + std::to_string(p.second.second - 1) + ")";
+        }
+        g_names.emplace(p.first, std::move(s));
+    }
+    g_namesReady.store(true, std::memory_order_release);
+    BPVR_LOG("shader names: %d engine pixel shaders named from the container file (%d ids shared by more names)", n, shared);
+}
+
 void TakePrintsFromFile()
 {
     char path[MAX_PATH] = {};
@@ -347,6 +474,9 @@ void TakePrintsFromFile()
     const int heat = ReadPrintsFrom(base, kHeatNames, kHeatKinds, kHeat, g_heatPrints);
     const int blur = ReadPrintsFrom(base, kBlurNames, kBlurKinds, kBlur, g_blurPrints); // (CONVERSATION BLUR SHADERS)
     const int thermalV = ReadPrintsFrom(base, kThermalVNames, nullptr, kThermalV, g_thermalVPrints); // (THERMAL MODES)
+    const int bokeh = ReadPrintsFrom(base, kBokehNames, kBokehKinds, kBokeh, g_bokehPrints); // (DEPTH OF FIELD IN SCENES)
+    ReadNamesFrom(base); // (SHADER NAMES: before the file is freed -- the names point into it)
+    aerconst::ReadNames(base); // (AER CONSTANTS: the temporal pass census's ids, pixel and compute shaders)
     FreeLibrary(h);
     if (have < 0)
     {
@@ -362,6 +492,7 @@ void TakePrintsFromFile()
     BPVR_LOG("thermal: %d of %d heat shader fingerprints read (heat map / thermal histogram)", heat, kHeat);
     BPVR_LOG("conversation blur: %d of %d depth range blur shader fingerprints read", blur, kBlur);
     BPVR_LOG("thermal modes: %d of %d thermal pass shader fingerprints read", thermalV, kThermalV);
+    BPVR_LOG("depth of field (scenes): %d of %d bokeh shader fingerprints read", bokeh, kBokeh);
 }
 
 // A made shader: which lighting variant (by its DXBC size and checksum), -1 = none.
@@ -414,6 +545,25 @@ int MatchBlur(const void* code, SIZE_T n)
             return -1;
         for (int i = 0; i < kBlur; ++i)
             if (g_blurPrints[i].have && g_blurPrints[i].size == n && memcmp(static_cast<const char*>(code) + 4, g_blurPrints[i].sum, 16) == 0)
+                return i;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return -1;
+}
+
+// DEPTH OF FIELD IN SCENES: a made shader -> its bokeh entry, -1 = none.
+int MatchBokeh(const void* code, SIZE_T n)
+{
+    if (!code || n < 20)
+        return -1;
+    __try
+    {
+        if (memcmp(code, "DXBC", 4) != 0)
+            return -1;
+        for (int i = 0; i < kBokeh; ++i)
+            if (g_bokehPrints[i].have && g_bokehPrints[i].size == n && memcmp(static_cast<const char*>(code) + 4, g_bokehPrints[i].sum, 16) == 0)
                 return i;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -761,7 +911,10 @@ HRESULT STDMETHODCALLTYPE HookedCreateComputeShader(ID3D11Device* d, const void*
     const HRESULT hr = g_createCs(d, code, n, link, out);
     const long long made = g_createdCs.fetch_add(1, std::memory_order_relaxed) + 1;
     if (SUCCEEDED(hr) && out && *out)
+    {
         NoteHeatShader(MatchHeat(code, n, "cs"), *out, made);
+        aerconst::OnShaderMade(code, n, *out); // (AER CONSTANTS: temporal pass census)
+    }
     return hr;
 }
 // SHADER IDS (2026-12-14, for hudeye.cpp's conversation / cutscene backdrop): each pixel shader's own id -- the first 8
@@ -783,6 +936,7 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
             g_psId[*out] = id;
         }
         NoteHeatShader(MatchHeat(code, n, "ps"), *out, g_created.load()); // (THERMAL HEAT SHADERS)
+        aerconst::OnShaderMade(code, n, *out); // (AER CONSTANTS: temporal pass census)
         NoteThermalV(d, MatchThermalV(code, n), code, n, *out); // (THERMAL MODES: white hot / black hot copies)
         SaveThermalShader(code, n); // (THERMAL SHADERS: the ones with a thermal branch, for offline reading)
         if (const int bi = MatchBlur(code, n); bi >= 0)
@@ -796,6 +950,19 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
                 BPVR_LOG("conversation blur: shader %s made (%p)", kBlurNames[bi], reinterpret_cast<void*>(*out));
             else if (r != 0)
                 BPVR_LOG("conversation blur: shader %s made again (%p)%s", kBlurNames[bi], reinterpret_cast<void*>(*out),
+                         r > 0 ? ": the new one is current, the older one still recognised" : " -- too many times: not tracked");
+        }
+        if (const int ki = MatchBokeh(code, n); ki >= 0)
+        {
+            int r = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_trackMutex);
+                r = Track(g_bokehShader[ki], g_bokehOld[ki], static_cast<IUnknown*>(*out)); // (DEPTH OF FIELD IN SCENES)
+            }
+            if (r == 1)
+                BPVR_LOG("depth of field (scenes): shader %s made (%p)", kBokehNames[ki], reinterpret_cast<void*>(*out));
+            else if (r != 0)
+                BPVR_LOG("depth of field (scenes): shader %s made again (%p)%s", kBokehNames[ki], reinterpret_cast<void*>(*out),
                          r > 0 ? ": the new one is current, the older one still recognised" : " -- too many times: not tracked");
         }
         const int i = MatchPrint(code, n);
@@ -1182,6 +1349,40 @@ uint64_t ShaderId(void* ps)
     std::lock_guard<std::mutex> lock(g_psIdMutex);
     const auto it = g_psId.find(ps);
     return it == g_psId.end() ? 0 : it->second;
+}
+
+// SHADER NAMES: the container's name for this id ("" = not an engine shader the file names, or not read).
+const char* ShaderIdName(unsigned long long id)
+{
+    if (!id || !g_namesReady.load(std::memory_order_acquire))
+        return "";
+    const auto it = g_names.find(id);
+    return it == g_names.end() ? "" : it->second.c_str();
+}
+
+const char* ShaderName(void* ps)
+{
+    return ps ? ShaderIdName(ShaderId(ps)) : "";
+}
+
+bool ShaderNamesReady()
+{
+    return g_namesReady.load(std::memory_order_acquire);
+}
+
+// DEPTH OF FIELD IN SCENES: which bokeh pass a bound pixel shader is (1 weight, 2 blur 1, 3 blur 2; 0 none).
+int BokehStage(void* ps)
+{
+    if (!ps)
+        return 0;
+    for (int i = 0; i < kBokeh; ++i)
+        if (g_bokehShader[i].load(std::memory_order_relaxed) == ps)
+            return kBokehStages[i];
+    if (g_anyOlder.load(std::memory_order_relaxed)) // (a re-made one's older objects)
+        for (int i = 0; i < kBokeh; ++i)
+            if (IsOlder(g_bokehOld[i], ps))
+                return kBokehStages[i];
+    return 0;
 }
 
 

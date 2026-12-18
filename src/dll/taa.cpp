@@ -372,10 +372,64 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
     return r;
 }
 
+// TAA JITTER (2026-12-17; wf5 aerTemp B / A2 / B2 with its check). The projection's jitter (UpdateMatrices, through
+// GRB.exe+605280) and the TAA's SubPixelJitter (the getter GRB.exe+611D50) both index a table by the global frame counter
+// [[GRB.exe+59B8318]+0xF0]+0x2C masked by the view's pattern +0x95 (the jitter on: +0x97): 1-4 Halton 4 / 8 / 16 / 32
+// (built by GRB.exe+713990), 5 two samples (GRB.exe+5267A98), 6 four (+5267AA8), 7 eight (+5267AD0), 8 sixteen (+5267B10).
+// This object's per-view setup (slot 8, GRB.exe+3716630) writes +0x97 = 0, then +0x95 = the AA settings' pattern and +0x97 =
+// 1, every frame. In AER each eye only ever gets the even or the odd counter values: patterns 1-4 keep an eye's x jitter in
+// one half pixel, 5 gives each eye one fixed offset (no AA at all), 6 splits x by sign; 7 and 8 split evenly.
+//  - A2 (log, BeforeUpdateMatrices): the pattern, the counter's step per frame update, the parity each AER eye gets.
+//  - B2 (settings::kAerJitterPattern, AER only; 0 = the game's, nothing written): the main view's +0x95 written before
+//    UpdateMatrices (the projection) and again here right after the setup (SubPixelJitter), so both use the same pattern.
+//    Only while a TAA object carries our vtable (TAA history per eye): without this hook the setup would give SubPixelJitter
+//    the game's pattern back and the two would disagree.
+std::atomic<uintptr_t> g_jitterView{0}; // the view the pattern is written into (0 = none)
+std::atomic<int> g_jitterWant{0};
+// (2026-12-17 review) GetTickCount64 of the last BeforeUpdateMatrices that ran with the pattern in use. That only runs on stereo
+// frames, so when stereo stops (a menu, a flat cutscene, Stereo off, SteamVR lost) g_jitterView stayed set and Hook8 kept writing
+// the AER pattern into the flat game's view; Hook8 now writes only while this is under 250 ms old, else it clears g_jitterView
+// (the game's own setup then gives the view its pattern back on the next frame).
+std::atomic<unsigned long long> g_jitterUseTick{0};
+std::atomic<int> g_gamePattern{-1}; // the pattern the game's setup wrote last (with the jitter on)
+std::atomic<long long> g_jitterWritesSetup{0}, g_jitterWritesUpdate{0};
+
 uintptr_t Hook8(uintptr_t self, uintptr_t context, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7)
 {
-    SwapTo(self, KeyOf(ViewOf(context)));
-    return g_orig8(self, context, a3, a4, a5, a6, a7);
+    const uintptr_t raw = ViewOf(context);
+    SwapTo(self, KeyOf(raw));
+    const uintptr_t r = g_orig8(self, context, a3, a4, a5, a6, a7);
+    // TAA JITTER (B2): the setup just wrote the game's pattern; ours over it for this view's TAA run.
+    uintptr_t jv = g_jitterView.load(std::memory_order_relaxed);
+    if (jv)
+    {
+        const unsigned long long useAt = g_jitterUseTick.load(std::memory_order_relaxed), now = GetTickCount64();
+        if (!useAt || now < useAt || now - useAt > 250)
+        {
+            // stereo (or the AER frame callback) stopped: no fresh "in use" -- stop writing, forget the view
+            if (g_jitterView.compare_exchange_strong(jv, 0))
+            {
+                g_jitterWant.store(0);
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1, std::memory_order_relaxed) < 20)
+                    BPVR_LOG("AER jitter pattern: no stereo frame for %llu ms -- not written any more (the game's own setup restores its pattern)",
+                             useAt && now >= useAt ? now - useAt : 0ull);
+            }
+            jv = 0;
+        }
+    }
+    if (jv && raw == jv)
+    {
+        unsigned char on = 0, cur = 0;
+        if (Read(raw + 0x97, &on) && on && Read(raw + 0x95, &cur))
+        {
+            const int want = g_jitterWant.load(std::memory_order_relaxed);
+            g_gamePattern.store(cur, std::memory_order_relaxed);
+            if (want > 0 && want <= 8 && cur != want && Write<unsigned char>(raw + 0x95, static_cast<unsigned char>(want)))
+                g_jitterWritesSetup.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return r;
 }
 
 uintptr_t Hook9(uintptr_t self, uintptr_t a2, uintptr_t context)
@@ -486,6 +540,33 @@ void Scan()
     g_scanning.store(false);
 }
 
+// A TAA object carries our vtable now (TAA JITTER: B2 needs Hook8).
+bool AnyHooked()
+{
+    if (!g_shadow[1])
+        return false;
+    const uintptr_t shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
+    for (int i = 0, n = g_objectCount.load(); i < n; ++i)
+    {
+        uintptr_t v = 0;
+        if (Read(g_objects[i].object, &v) && v == shadow)
+            return true;
+    }
+    return false;
+}
+
+// TAA JITTER (A2): the frame counter the jitter tables are indexed by, [[GRB.exe+59B8318]+0xF0]+0x2C.
+bool ReadJitterCounter(uint32_t* out)
+{
+    uintptr_t mgr = 0, p = 0;
+    return Read(Base() + 0x59B8318, &mgr) && mgr && Read(mgr + 0xF0, &p) && p && Read(p + 0x2C, out);
+}
+
+const char* PatternName(int p)
+{
+    return p == 0 ? "none" : p > 0 && p <= 8 ? settings::kAerJitterPatternNames[p] : "?";
+}
+
 bool ShadowReady()
 {
     if (g_shadow[1])
@@ -563,6 +644,17 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
         BPVR_DETAIL("TAA alternating eye in 10 s: %lld runs; eye from the rendered pose = latest callback's in %lld; view already on the next "
                     "frame in %lld; own previous frame given in %lld, none yet in %lld",
                     aerRuns, g_aerEyeAgrees.exchange(0), g_aerOverlap.exchange(0), g_aerPatched.exchange(0), g_aerNoPrev.exchange(0));
+    // TAA JITTER (B2): while the AER pattern is written, every 10 s (Event for the first 30 lines, then Detail).
+    const long long writesUpdate = g_jitterWritesUpdate.exchange(0), writesSetup = g_jitterWritesSetup.exchange(0);
+    static int jitterLines = 0;
+    if (g_jitterView.load() && jitterLines < 400)
+    {
+        ++jitterLines;
+        const int want = g_jitterWant.load(), game = g_gamePattern.load();
+        BPVR_LOG_AT(jitterLines <= 30 ? LogLevel::Event : LogLevel::Detail,
+                    "AER jitter pattern (10 s): %d = %s written %lld times before UpdateMatrices and %lld after the TAA's setup (the game's own pattern %d = %s)",
+                    want, PatternName(want), writesUpdate, writesSetup, game, PatternName(game));
+    }
 }
 
 void SetAlternating(uintptr_t view, int eye)
@@ -595,6 +687,140 @@ void NoteAerFrame(uintptr_t view, int eye)
     }
     a = next;
     // (PREVIOUS FRAME PER EYE FOR THE WHOLE FRAME, kAerPrevPerEye, was removed 2026-12-06: it didn't fix the mode 2 leaf shimmer.)
+}
+
+// TAA JITTER (above Hook8): A2's log and B2's write before the projection is built.
+void BeforeUpdateMatrices(uintptr_t mainView, bool aer, int eye)
+{
+    if (!mainView)
+        return;
+    unsigned char on = 0, pat = 0;
+    Read(mainView + 0x97, &on);
+    Read(mainView + 0x95, &pat);
+    // ---- B2: AER: JITTER PATTERN ----
+    const int want = settings::kAerJitterPattern;
+    const bool hooked = AnyHooked();
+    const bool use = aer && want > 0 && want <= 8 && settings::kTaaPerEyeHistory && hooked;
+    int gamePat = pat;
+    const uintptr_t had = g_jitterView.load();
+    if (use)
+    {
+        if (had != mainView)
+            g_gamePattern.store(-1); // (a new view: the game's own isn't known until its setup runs)
+        g_jitterWant.store(want);
+        g_jitterUseTick.store(GetTickCount64(), std::memory_order_relaxed); // (review: Hook8 writes only while this is fresh)
+        g_jitterView.store(mainView);
+        const int gp = g_gamePattern.load();
+        if (gp >= 0)
+            gamePat = gp;
+        if (on && pat != want && Write<unsigned char>(mainView + 0x95, static_cast<unsigned char>(want)))
+        {
+            g_jitterWritesUpdate.fetch_add(1, std::memory_order_relaxed);
+            pat = static_cast<unsigned char>(want);
+        }
+    }
+    else if (had)
+    {
+        // Off again (the setting, AER off, the TAA unhooked): the game's own pattern back at once (its setup writes it next frame
+        // anyway). Only into the same view (after a teardown the old one may be gone).
+        const int gp = g_gamePattern.load();
+        g_jitterView.store(0);
+        g_jitterWant.store(0);
+        if (had == mainView && on && gp > 0 && gp <= 8 && pat != gp && Write<unsigned char>(mainView + 0x95, static_cast<unsigned char>(gp)))
+            pat = static_cast<unsigned char>(gp);
+        BPVR_LOG("AER jitter pattern: off -- the game's own pattern %d = %s back", gp, PatternName(gp));
+    }
+    // The dashboard note, on a change.
+    {
+        static int lastState = -100;
+        const int state = want == 0 ? 0 : !aer ? 1 : !settings::kTaaPerEyeHistory ? 2 : !hooked ? 3 : !on ? 4 : 100 + gamePat * 10 + want;
+        if (state != lastState)
+        {
+            lastState = state;
+            if (state == 0)
+                snprintf(settings::gAerJitterNote, sizeof(settings::gAerJitterNote), "AA test; AER only");
+            else if (state == 1)
+                snprintf(settings::gAerJitterNote, sizeof(settings::gAerJitterNote), "acts in AER only");
+            else if (state == 2)
+                snprintf(settings::gAerJitterNote, sizeof(settings::gAerJitterNote), "needs \"TAA history per eye\" on");
+            else if (state == 3)
+                snprintf(settings::gAerJitterNote, sizeof(settings::gAerJitterNote), "waiting for the TAA object");
+            else if (state == 4)
+                snprintf(settings::gAerJitterNote, sizeof(settings::gAerJitterNote), "Anti-aliasing is off: no jitter");
+            else
+                snprintf(settings::gAerJitterNote, sizeof(settings::gAerJitterNote), "the game's %s -> %s", PatternName(gamePat), PatternName(want));
+        }
+    }
+    // ---- A2: THE JITTER LOG ----
+    // A window of 32 frame updates at each stereo start (a gap of over 0.5 s) and each change of the pattern, the jitter flag or
+    // AER: the counter's step from one frame update to the next and, in AER, the counter's parity on each eye's frames.
+    struct Window
+    {
+        bool open = false;
+        char why[40] = {};
+        int frames = 0, step1 = 0, step0 = 0, stepMore = 0, leftEven = 0, leftOdd = 0, rightEven = 0, rightOdd = 0;
+    };
+    static Window w;
+    static unsigned long long lastCall = 0;
+    static int lastPat = -1, lastOn = -1, lines = 0;
+    static bool lastAer = false, haveLast = false;
+    static uint32_t lastCounter = 0;
+    const unsigned long long now = GetTickCount64();
+    const bool start = !lastCall || now - lastCall > 500;
+    lastCall = now;
+    if (start || pat != lastPat || on != lastOn || aer != lastAer)
+    {
+        w = Window{};
+        w.open = lines < 60;
+        snprintf(w.why, sizeof(w.why), "%s", start ? "stereo started" : aer != lastAer ? (aer ? "AER on" : "AER off") : "the pattern changed");
+        haveLast = false;
+    }
+    lastPat = pat;
+    lastOn = on;
+    lastAer = aer;
+    uint32_t counter = 0;
+    const bool haveCounter = ReadJitterCounter(&counter);
+    if (w.open && haveCounter)
+    {
+        if (haveLast)
+        {
+            const uint32_t d = counter - lastCounter;
+            ++(d == 1 ? w.step1 : d == 0 ? w.step0 : w.stepMore);
+        }
+        if (aer)
+            ++(eye == 0 ? ((counter & 1) ? w.leftOdd : w.leftEven) : ((counter & 1) ? w.rightOdd : w.rightEven));
+        if (++w.frames >= 32)
+        {
+            w.open = false;
+            ++lines;
+            auto parity = [](int even, int odd) { return even && odd ? "even and odd" : even ? "even" : odd ? "odd" : "no"; };
+            char aerText[160] = "";
+            if (aer)
+                snprintf(aerText, sizeof(aerText), "; AER: the left eye got %s indices (even %d, odd %d), the right eye %s (even %d, odd %d)",
+                         parity(w.leftEven, w.leftOdd), w.leftEven, w.leftOdd, parity(w.rightEven, w.rightOdd), w.rightEven, w.rightOdd);
+            char written[96] = "";
+            if (g_jitterView.load() == mainView)
+                snprintf(written, sizeof(written), " -- written for AER (the game's own %d = %s)", gamePat, PatternName(gamePat));
+            BPVR_LOG("TAA jitter (%s): pattern %d = %s (jitter %s)%s; the index counter stepped by 1 in %d of %d frame updates (by 0 in %d, more in "
+                     "%d)%s%s",
+                     w.why, pat, PatternName(pat), on ? "on" : "off", written, w.step1, w.frames - 1, w.step0, w.stepMore, aerText,
+                     lines == 60 ? " -- the last of these lines this session" : "");
+        }
+    }
+    else if (w.open && !haveCounter && ++w.frames >= 32)
+    {
+        w.open = false;
+        ++lines;
+        BPVR_LOG("TAA jitter (%s): pattern %d = %s (jitter %s); the index counter couldn't be read", w.why, pat, PatternName(pat), on ? "on" : "off");
+    }
+    lastCounter = counter;
+    haveLast = haveCounter;
+}
+
+int AerRenderEye()
+{
+    const uintptr_t v = g_altView.load(std::memory_order_relaxed);
+    return v ? EyeOfFrame(v) : -1;
 }
 
 } // namespace bpvr::taa

@@ -28,6 +28,14 @@ unsigned long long ShaderId(void* ps);          // SHADER IDS: a pixel shader's 
 void OnLightingDraw(ID3D11DeviceContext* c, int variant, unsigned count, char kind);
 // CONVERSATION BLUR SHADERS: true = skip this draw (one of the depth range blur's pixel shaders, the setting off).
 bool SkipBlurDraw(ID3D11DeviceContext* c, ID3D11PixelShader* ps, unsigned count, char kind);
+// SHADER NAMES (2026-12-17): the shader container's export name of an engine pixel shader ("TextureMulColor_ps"; several names
+// with one id: the first + " (+N)"), "" when it isn't one or the names aren't read. Any thread.
+const char* ShaderIdName(unsigned long long id);
+const char* ShaderName(void* ps);
+bool ShaderNamesReady();
+// DEPTH OF FIELD IN SCENES (2026-12-17; hudeye.cpp BokehDraw): the game's bokeh DoF pass a pixel shader is -- 1 BokehDOFWeight,
+// 2 BokehBlur1AB(_HQ), 3 BokehBlur2(_HQ); 0 none.
+int BokehStage(void* ps);
 bool IsLensVariant(int variant);              // NV ONLY THROUGH THE LENSES: an NV / thermal lighting variant
 ID3D11PixelShader* NormalFor(int variant);    // the normal variant to draw around the lenses (the last the game used)
 void OnComputeShader(void* cs);               // THERMAL HEAT SHADERS: every CSSetShader

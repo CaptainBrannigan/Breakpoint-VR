@@ -24,6 +24,12 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height);
 // HudScaleFrame (game.cpp): the in-game HUD is up (no menu page, no back menu, the HUD manager shows it).
 void SetHudInGame(bool on);
 bool GameReticleDrawn(); // RETICLE LAYER: the game composited its reticle layer in the last 0.4 s (its ADS is on)
+// AER WORLD MARKERS (aermark.cpp, 2026-12-17): the HUD per eye is shifting the HUD's draws in alternating eye this frame (on,
+// AER, a UI target known) -- the HUD offsets (settings) are part of that shift. Any thread.
+bool AerShifting();
+// DEPTH OF FIELD IN SCENES (2026-12-17): the game's bokeh DoF's last pass was replaced by the sharp scene (or skipped) in the
+// last 2 s -- postfx.cpp's "1st person + scenes: depth blur" note.
+bool RecentBokehReplaced();
 void RequestReticleHash(uintptr_t view); // RETICLE CHECKSUM: hash this view's pixels (at a coming Present)
 uint64_t ReticleHash(uintptr_t view);    // RETICLE CHECKSUM: its hash, 0 = not yet, 1 = empty / unreadable
 void ForgetReticleHash(uintptr_t view);  // RETICLE CHECKSUM: its result dropped (the view is being let go)

@@ -3494,7 +3494,8 @@ logging the nearest GRB.exe pointer before each one, which is the owner's vtable
   +0x10 groups (u16 count +0x1A); +0x28/+0x30 group handle (current/wanted; resolve [[h+0x18]], tag [+0xC] < 0);
   +0x44 layout mode; +0x50 default layout (2); +0x58 / +0x5B flags; +0x78 HUD context (0xB / 0x2C ...); +0x88 HUD
   option store (0xCD props; vt get/set GRB.exe+20F7350(store, id, &val); 0x8A = HUD on, toggled by 0x17C);
-  +0xC0 168 x 0x40 entries (per-element option rows) up to +0x2AC0; +0x2AC0..+0x2AD8 toggle fade timer;
+  +0xC0 168 x 0x40 entries (per-element option rows; fields decoded 2026-12-16 evening, see "HUD option rows" in the VR HUD
+  section) up to +0x2AC0; +0x38 current HUD preset, +0x40 second preset; +0x2AC0..+0x2AD8 toggle fade timer;
   +0x2B50 colour source (vt+0x40(hash 0xDF715532) -> vt+0xE8 fills HUD colours into GRB.exe+5B5D8A0..D8EC);
   +0x2B58 action id member (0x17C, registered with [GRB.exe+5B615A8]+0x158 vt+0x18).
 - Show/hide all: GRB.exe+25F71C0 -> GRB.exe+2B88F40(group, on): group +0x30 component handles (u16 +0x3A), component
@@ -4252,7 +4253,8 @@ Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
     rule; in head bone mode on foot that rule now needs a >2 m teleport too.
 - **2026-12-13 (later):** conversation camera / backdrop / depth blur apply in first person only (FirstPersonFeatures;
   labels "1st person: ..."). User: blur gone; the camera no longer follows conversation cuts (the player model moves to
-  a fixed spot for the scene while the eyes stay where the talk started -- open).
+  a fixed spot for the scene while the eyes stay where the talk started -- open; 2026-12-16: the moved body is NOT the
+  player entity the eyes ride -- see "Conversations 2026-12-16" and its SCENE BODY CENSUS).
   - MAGNIFIER (ADS + d-pad right; Steam action name "switchScope", gameplay code name-hashed): TOGGLE WATCH gets a 1.5 s
     window after d-pad right while aiming, logging every steady-dword change past the caps, tagged [MAGNIFIER].
   - RETICLES: no reticle / scope shader names in either shader container (material shaders). GLASS HUNT at FOUND now
@@ -4923,7 +4925,8 @@ All built and deployed 21:48, UNTESTED live.
 - HEAD BONE PIVOT REFERENCE: `HeadBonePivotDiff(hmd, refPos, &refEye)` = head pivot (headset - R(hmd) * kHeadBoneEyeCm)
   less the pivot AT the recenter (recentre spot - Rz(g_refYaw) * g_refTilt * e; g_refTilt = the recenter's headset
   rotation with its yaw off, stored in UpdateEyesLocked's recenter; with a standing eye height the reference height is a
-  level look's). Was `refPos - Rz(current headset yaw) * e`: a level head turn read as the headset's arc round the neck
+  level look's -- and since 2026-12-17 that height is measured as one, LevelEyeHeight: see "Head height vs head pitch").
+  Was `refPos - Rz(current headset yaw) * e`: a level head turn read as the headset's arc round the neck
   (2 rho sin(turn/2), 16-22 cm at 180 deg), leaned the body and started follows. The HEAD BONE BODY IK and, in FIRST
   PERSON HEAD BONE, the recentre creep both use it now (same offset, same metric). Residual: 2|rho - e| sin(turn/2) if
   the eye offset isn't the user's real neck-to-headset distance (log fit ~8 cm vs 11.05).
@@ -4955,13 +4958,16 @@ All built and deployed 21:48, UNTESTED live.
   animation blocked is still broken (the 3 s noDropSeen revert; pre-existing, untouched).
 - GAME RE-HIDE WATCH (diagnostic): per reload (reset in `askReload`), "magazine piece: the game set bit 0x02 (hidden) during
   the flight" (once) and "... while the hand / the pouch showed it" (once; frames counted, the count logged at the seat).
+  REMOVED 2026-12-17 ("Manual reload cleanup" below): no line in the 12-16 log's two full reloads; the per-frame clear of
+  0x06 on the shown piece it sat in stays.
 - MAGAZINE PIECE FROM ITS BONES (`MagPieceByBones(gunEnt, magBone, moveBone, why, n)`): each gun mesh piece's own bone list
   (`[[comp+0x38]+0x00]` +0x38, 8-byte entries, hash first; read until 3 non-gun hashes in a row) against the gun skeleton:
   a candidate has >= 1 bone in the moved bone's subtree and none outside it except the moved bone's ancestors; one
   candidate -> it; several -> the single one with a bone in wb-Magazine's own subtree; else 0 (unsure: the old learning).
   Run at the gun's first ManualReloadFrame (logged with every piece's counts and whether it agrees with a learnt id),
-  retried every 3 s up to 5 times while the piece is unknown. Not written to bpvr_magazines.txt. UNTESTED: whether gun
-  pieces carry such lists at all (the rifle's learnt 0x181B2D0A1EA line will say "agrees").
+  retried every 3 s up to 5 times while the piece is unknown. Not written to bpvr_magazines.txt. Seen working in the logs
+  (was UNTESTED): a piece picked "from its bone list (all its bones on the magazine)" at 12-16 20:16:42 and 12-17
+  09:50:13 (guns with no learnt id), and the rifle's learnt 0x181B2D0A1EA piece logged "learnt; its bone list agrees".
 - COVER WATCH (`coverblock::WatchFrame`, each frame from SideFlagFrame; `coverblock::Forget` on a new body): ctx =
   [controller+0x90]; changes of +0x22B (cover entered / left: set by GRB.exe+34B86C0, cleared by GRB.exe+34BAED0) and of
   +0x68 (cover found; at most one line in 2 s, counted), each with the block's state (`BlockStatus`: installed and on /
@@ -5329,6 +5335,7 @@ VT facts used (static, GRB.exe+X; dump = 0x7ff6174c0000 + X; all globals in `.ar
   CATCH's and SigFindAction's ids) are still stored every frame; `g_raCaught` is dropped while gated. With it on: a weapon
   change = a non-zero component unlike the last non-zero one (was: every switch, FindGun's 0 during +0x3C0 counted), and a
   pull never scans (the stack catch has the action at ~+160 ms). 31 scans / 69 s of full-memory reads per hour gone.
+  (2026-12-17: the watch itself is now REMOVED -- ReloadActionFrame only stores `g_raIds`; "Manual reload cleanup" below.)
 - **THE GAME'S OWN HANDLE (F2, MagDropFrame / MdRetarget):** MdHandleScanThread (a ~3 s full scan per body for "handle
   objects" whose filter let junk through) and its globals are removed. Mode 2 retargets the drop's bone reference through
   `g_ik.ownerHandle` (= `[gun link+0x18]`, set by IkFrame while the gun is a type-2 attachment to the owner), and only after
@@ -5412,7 +5419,8 @@ VT facts used (static, GRB.exe+X; dump = 0x7ff6174c0000 + X; all globals in `.ar
 - **INVESTIGATION TRACES (S4-4):** new Diagnostics toggle `LogInvestigationTraces` ("Log body / ADS / shot / gun traces",
   `settings::kInvestigationTraces`, default 0) gates AfterUsCheck, ChestWatch (both call sites), ChestLeakWatch,
   BodyCameraTiming, ShotMotionCapture (+ ADS aim / pos / root / torso), AdsWatchFrame, CameraChestWatch (its 120-line cap now
-  before g_ikMutex), WHO POSES THE GUN (InstallGunMagHook) and the ATTACHMENT STATES dump (+ a 30-dump cap).
+  before g_ikMutex), WHO POSES THE GUN (InstallGunMagHook) and the ATTACHMENT STATES dump (+ a 30-dump cap). (2026-12-17:
+  WHO POSES THE GUN is now REMOVED, "Manual reload cleanup" below; the toggle keeps the others.)
 - **ATTACHMENTS / KEYS ONLY ON CHANGE (S4-5):** AttachApply returns at once unless kAttachMove, some socket has an offset /
   turn for this gun, or a socket still holds our write (the verifier's exact condition). GunSkeletonKey cached in
   GunSystemsFrame until g_gunHashes / g_gunParents change. The by-name hand bone and gIkHandNote rebuilt only when the
@@ -6227,6 +6235,8 @@ the head bone currently is".
     D m from the frame` on each change of source, link or pose entity (60 lines in scenes, 40 in play).
   - The sources are:
     - `the engine's world transform: the attachment node [[entity+0x10]]` (the fix acting);
+    - (2026-12-16) `... the entity's own block (self node: [[entity+0x10]] = the entity)` -- every 12-16 conversation: the
+      player's link is a self node, not an attachment (see "Conversations 2026-12-16" below);
     - `... the entity's block (not attached)` (same as before);
     - `the last good world transform (block busy)`;
     - `the entity's own +0x20 (world transform unreadable)`;
@@ -6261,6 +6271,179 @@ the head bone currently is".
 6. Play after the conversation: `scene head frame: play -- the entity's own +0x20 (play)` and no jump on leaving.
    `scene frame trace (play)` lines appear only while attached (vehicles?). Their `m apart` decides whether play should
    use the node too.
+
+### Conversations 2026-12-16: the self node, the second body, the backdrop's final image (built, not deployed, untested)
+
+User: "conversations keeping the view in the head... It does work, but what I realized is that some conversations move the
+player mesh to a different position... It moves the one that doesn't have idle animations away. The skeleton head we attach
+to has idle animations playing. Also the blur is still present". Files: hudeye.cpp, game.cpp, postfx.cpp, settings.h / .cpp,
+default_settings.h. Evidence: the 12-16 08:50-10:09 log (bpvr_prev.log after the 10:44 relaunch; the 12-15 log is gone).
+
+**The head view rides the real player (PROVEN for the 12-16 talks).**
+- Two conversations used the head view: 10:00:09-10:00:37 and 10:04:33-10:04:43 (the vendor, then the shop page 0x18).
+- Every `scene head frame` line: pose entity `[owner+0x10]` = the player; link `[entity+0x10]` state 0, parent handle = the
+  null handle `GRB.exe+5968418`, node `[link]` = THE ENTITY ITSELF; the frame 0.00 m from the entity's own `+0x20`. The head
+  moved 0.04-0.11 m over 28 s; one pose owner (596 bones) and one player identity all session.
+- So on the player `[ent+0x10]` is a SELF-REFERENCING transform node (state 0), and the 12-15 "attached player" theory is
+  disproved for these conversations. SceneHeadFramePlace keeps its frame (no fix needed). Its label: source 5 `the engine's
+  world transform: the entity's own block (self node: [[entity+0x10]] = the entity)`; source 2 (`attachment node`) only when
+  the node is another object; the line adds `(the entity itself: a self node, not an attachment)` / `(another object: an
+  attachment)` after the node.
+
+**The second body: SCENE BODY CENSUS** (game.cpp `scenecensus`, `SceneBodyCensusStep` from HudScaleFrame after MeshHideStep;
+Diagnostics `Scene body census (log)`, key `SceneBodyCensus`, default off). Logging only, nothing written.
+- The moved body is not the entity or pose the mod reads (above). Leads, none traced: theater-staged talks (12-15: a theater
+  player added, 75 -> 76, 1 playing; 12-16's five talks: 0 of 94 playing); casting / spawning strings TheaterCasting
+  `GRB.exe+46D8FD8`, "Spawned Cinematic Entity ID:%s" `GRB.exe+46D6F98`, AcquireActorWithSkeleton `GRB.exe+458BFD8`,
+  AcquireActorById `GRB.exe+458BFC0`, CloneSkeletonPose `GRB.exe+45889D8`, HumanConversation `GRB.exe+4845BF8`.
+- When: 1.5 s after `gConversation` or `CutsceneOn()` rises, every 5 s while it holds (8 a scene), once 2 s after it ends.
+  One worker at a time (a due census waits 0.5 s); 200 lines a session.
+- Game thread copies: the player (`meshhide::g_entity`, vtable-checked), its position (`EntityTransform` +0x20), its piece
+  ids (`meshhide::g_cur`, sorted), its pose owner (`ExactLocalPose`), its pieces' `+0x58` flags OR / AND as the GAME has them
+  (our 0x04 from `g_ours` cleared, the mesh hide test's `set` / `cleared` bits undone; `hidden by the game` = 0x02 or 0x04),
+  `g_headBonePos` (the eyes' head point, fresh < 0.5 s), `cutscene::ReadTheater()`, the menu page, `gSceneHeadView`.
+- Worker: `ScanSorted({Base()+kEntityVt (GRB.exe+46A1368)})` over all private RW memory (~3 s); hits 8-aligned, not the
+  player, transform readable and finite, within 30 m, component list `[e+0x90]` / u16 `[e+0x9A]` 1..256. Nearest first, 24
+  listed. Per entity: mesh pieces (vtable `GRB.exe+45E2BD0`), ids shared with the player (`MeshResourceId` = `[[c+0x38]+0x10]`),
+  flags OR / AND; `ExactLocalPose` owner and `[owner+0x10]`; the model pose `[owner+0x200]` (`ReadExactPose`, bit 26 clear)
+  bone count and its Head (CRC32 "Head" in the skeleton's records) = header origin + header rotation * model bone
+  (`BoneWorld`; the engine's `GRB.exe+A9FCE0`); movement of the entity and its head since the last census.
+- Lines: `scene body census N (when; conversation / cutscene / after the scene): K character entities in memory, M within 30 m
+  (ms); theater P of Q players playing (first, scene, vt, time); menu page, the eyes on / not on the head`;
+  `scene body census N: the player ... the game's own flags OR / AND (n of ours left out), h hidden by the game; pose owner,
+  model pose B bones, its Head ... (D m from the eyes' head point)` -- the formula's check on a known body (expect ~0);
+  `scene body census N:   entity E at ..., D m from the player (dx dy dz); P mesh pieces, S of the player's I ids, flags OR /
+  AND; pose owner O ([owner+0x10] X = itself / = THE PLAYER), model pose B bones; Head ...; moved / new` and
+  `-- LIKELY A SCENE DOUBLE of the player` when B == the player's and S >= 20.
+- Reading: a double = the player's bone count + about 20 or more of its piece ids; its position and movement name the moved
+  body. Its flags vs the player's (game's own) say which one the game draws.
+- Next, if a double is found ("SCENE ACTOR", not built): keep it in scenes (re-checked each frame: vtable, id overlap, 30 m);
+  `HeadBoneWorldView` reads its Head (reads only), so kSceneHeadMeters measures against it; MeshHideStep applies the head
+  hide (0x04) to its head-path pieces with its own restore list; optionally a row to hide the real player's pieces (0x04)
+  while the double is shown, restored at the scene's end. If no second entity exists, the body is render-side: a draw census
+  of the skinned draws.
+
+**SCENE BODY CENSUS V2 (2026-12-16 evening; built, not deployed, untested; scratchpad sess1929 conversations.md + verify.md).**
+User (the 19:45 run): "With third person off my head still landed in the spot where I started the conversation as my body
+moved away". The v1 run (toggle on 19:45:48-19:46:19: the end of talk 3 and all of talk 4, both Third Person) could not have
+seen a walking body: all 168 entity lines were the player's own gear within 1.5 m (0 of its 27 ids, 161 no pose, 7 a 21-bone
+pose), "365/366 more within 30 m not listed", g_last held only the 24 listed, no "LIKELY A SCENE DOUBLE". 5-7 entities existed
+near the player only during the talks (390 within 30 m vs 383-384 after; 17471-17478 in memory vs 17468-17469), none listed.
+The player entity and its head never moved (+0x20 -3870.40 3053.89 458.54 in all 7; model Head 0.01-0.20 m from the eyes).
+Changes (game.cpp `scenecensus`, logging only):
+- Timing (`SceneBodyCensusStep`): the toggle going on sets `reset` (the worker clears its maps) and a PLAY BASELINE at once;
+  then every 30 s outside scenes (`PlayingInWorld()`, else retried in 1 s; the next one 30 s after a scene ends). In a scene
+  the first census at 0.3 s (was 1.5 s), then every 5 s (8 a scene); once 2 s after it. A due census waits 0.5 s while a scan
+  runs, 1 s without a player body.
+- One `ScanSorted` pass for both vtables {GRB.exe+46A1368 entity, GRB.exe+4645E28 pose owner}, hits split by the qword read
+  back. A `PageCache` checks every pointer followed from a hit (`[e+0x10]` link, the transform, the pieces list, each piece;
+  `ModelBones` / `ModelHead(..., &pages)`: `[owner+0x200]`, the header to +0x250, the skeleton, the first bone, the records and
+  the bones).
+- Every entity within 100 m (transform +0x20 finite, a component list 1..256) becomes an `Info`: position, distance, pieces,
+  ids shared with the player and NON-BASE ones (base = 131AC088EB8, 165C84C88F5, 165C84C8910, 165C84ED8A6, every character's),
+  flags OR / AND, `ExactLocalPose` owner, `[owner+0x10]`, model pose bones and Head.
+- Pose owners: not the player's, `ModelBones == the player's`, a world Head (`ModelHead`) within 100 m; owners of a scanned
+  entity are counted only; the rest get `[owner+0x10]`, its vtable and its pieces (page-checked).
+- Play baseline: one line `scene body census N (play baseline; every 30 s outside scenes): E character entities in memory, W
+  within 100 m (X within 30 m), B bodies (100+ bones); P pose owner(s) with the player's 596 bones besides its own within 100 m,
+  Q of them not a scanned entity's (ms)` (40 a session, apart from the 600). Kept as `g_play` / `g_playOwners`.
+- Scene / after censuses: the header (in memory, within 100 m / 30 m, bodies, pose owners, ms, `compared since play` -- the
+  scene's first census against the play baseline -- or `since the last census`, theater, page, the eyes), the player line, then
+  - BODIES (100+ bones) by non-base ids then distance, 10 listed: `BODY entity E at ..., D m from the player (dx dy dz); model
+    pose B bones, Head ...; P mesh pieces, S of the player's I ids (N not the base body's), flags; pose owner O ([owner+0x10] X
+    = itself / = THE PLAYER); NEW since play / moved d m, its head h m since ... / MOVED ...` and `-- LIKELY A SCENE DOUBLE of
+    the player (its bone count, 5+ of its non-base piece ids)` (was 20+ of all ids). In-scene censuses after the first list
+    only new / moved (> 0.5 m) bodies and doubles; `N more bodies within 100 m not listed (U unmoved ..., C past the first 10)`.
+  - `the player's gear: G entities within 2 m (under 100 bones, none of the player's ids; k with a pose), P mesh pieces, the
+    farthest D m; moved up to d m since ..., n new` (one line).
+  - The rest, NEW or MOVED over 0.5 m since the reference, nearest first, 12: `NEW since play: entity ...` / `MOVED 0.84 m, its
+    head ... since the last census: entity ...`; `N more entities new or moved ... not listed`.
+  - `POSE OWNER O with the player's B bones (not a scanned entity's): Head at ..., D m from the player (dx dy dz), h m from the
+    eyes' head point; [owner+0x10] X (vt GRB.exe+V[, THE PLAYER]): pieces, shared, non-base; NEW / moved` (6, by non-base ids).
+  - After the scene: `GONE after the scene: entity / pose owner P (scene only: not in the play baseline / in the play baseline
+    too), in the scene at ..., D m; B bones, pieces, ids (non-base); pose owner, [owner+0x10]` (16: scene-only first, then
+    bodies, then distance) from `g_sceneSeen` / `g_sceneOwners` (every in-scene census's whole in-range set, the latest
+    details); then `K entities / pose owner(s) seen in the scene are gone (n listed)`.
+  - `g_last` / `g_lastOwners` = the WHOLE in-range sets now (v1 kept the 24 listed). 600 lines a session (was 200).
+- User checks without a build (conversations.md (1); verify.md: the user never said the walking body was non-idle or had a
+  head): in a Third-Person-off talk turn on "Hide the whole body (as in ADS)" -- the walking body vanishes = the player's own
+  pieces drawn elsewhere (render-side), stays = a separate entity; and does it have a head (the mod hides the real head).
+- Zero-code workaround (verify.md): SceneHeadView=0 with ConversationThirdPerson=1 puts the eyes on the dialogue camera, which
+  stays 1.8-3.8 m from the real player -- it relies on the game's dialogue camera being restored there (Third Person only;
+  in first person game.cpp's dlgcam skip keeps it off).
+
+**Camera steer paused in every conversation (2026-12-16 evening, stereo.cpp `steering`).** With "Conversations in third
+person" off neither `gTemporaryProfile` nor `gSceneView` is set, so the steer kept feeding the virtual right stick against the
+conversation's camera (19:44:40.814 `camera steer: the game camera didn't move with the horizontal stick for 1.2 s: the game
+holds it`, vertical at 19:44:48.632; input set 10 = UI). Now `&& !settings::gConversation` (the page and its short drops,
+`g_convSceneHeld`): in First Person Head Bone on foot the `!steering` branch keeps W (turn stick only); other profiles follow
+the game camera's yaw there, as in scenes.
+
+**Final image: colour formats only (2026-12-16 evening, hudeye.cpp `NoteFinalImage`).** 19:44:00.492: `000001F5FE281CA0`
+3840x4320 fmt 41 (R32_FLOAT), t0 of the back-buffer composite, was taken as a final image (size-only test) and 1101 of 1102
+draws of `1F2C22C5C55F489F` into it were skipped. Now a new texture is kept only for DXGI formats 9 / 10 (R16G16B16A16), 23 /
+24 (R10G10B10A2), 26 (R11G11B10_FLOAT), 27 / 28 / 29 (R8G8B8A8, sRGB), 87 / 90 / 91 (B8G8R8A8, sRGB) -- never single-channel or
+depth (39-41, 53-57, 60-65). A screen-sized one refused is logged: `conversation backdrop: screen-sized texture P (WxH fmt F, tK
+of the back-buffer composite) not taken as a final image: not a colour format` (once per texture in a row, 8 a session) --
+verify.md: what samples that t0 is still worth seeing. The backdrop itself (5944C1A4341D9F70 into the fmt 24 UI target) was
+skipped on every draw in all four 19:43-19:46 talks.
+
+**The blur: CONVERSATION BACKDROP (hudeye.cpp).**
+- Evidence (12-16): the skip logged nothing in any talk (`1 shader id known`, E41C66E462632E51 from 12-14 under the old
+  one-sighting rule -- unconfirmed as the backdrop). (1) It compared only the HUD pick's UI target: at 10:00:09 the composite
+  read the lighting pass's own RT0 `00000227BF3536A0` for the whole talk while the mod watched the gameplay copy BF36D5E0
+  (with two views the UI target is looked for once a minute). (2) At 10:04:33 the UI target was right (picked 10:04:28,
+  the lighting wrote it at 10:04:37), yet no skip and no "new in this conversation" line: the backdrop's shader was most
+  likely already in the baseline -- learnt outside `g_convUp`, which included menu pages (the vendor's shop 0x18 draws the
+  same kind of backdrop) and the 0.5 s after a page closed.
+- Changes:
+  - (a) FINAL IMAGE: `NoteFinalImage` at every Draw(6) / DrawIndexed(6) into the back buffer (`rtRes == g_back`): the bound
+    pixel views' resources that are SCREEN-SIZED (TexInfo `w * 2 == back width` -- an eye, two views -- or `w == back width`,
+    in case AER composites a whole-width one; `h == back height`) go into `g_finalSrc[4]` with a tick; `IsFinalImage` =
+    pointer match read in the last 2 s. One GetResource per bound view; TexInfo only for a new texture. Log: `conversation
+    backdrop: final image P (WxH fmt F, tK of the back-buffer composite) -- the UI target / NOT the UI target` (24 a session).
+  - (b) SkipConversationBackdrop's targets: `watched` (ui / ui2) or `finalImg` (never the back buffer itself); the baseline
+    `g_convBase` learns on the same set, other screen-sized targets go into `g_eyeBase` (256 each). NORMAL = in either set:
+    with the dialogue camera the final image is the lighting's own target, so a gameplay pass that drew there or anywhere
+    screen-sized must never be taken for the backdrop (a skipped tone map / copy would break the picture). The not-in-
+    baseline skip, the TWO SIGHTINGS learning and the gameplay drop all use that.
+  - (c) `g_baseLearn` (set at Present): no conversation / cutscene for 3 s AND `PlayingInWorld()` (in the world, no menu page,
+    no cutscene) AND no back menu. The baseline, the TWO SIGHTINGS gameplay drop and `g_convPlayFrames` (the 600-frame
+    gate) all go by it; outside it and outside scenes the skip returns before any lock.
+  - (d) On the conversation page a known id is skipped on ANY screen-sized target; the not-in-baseline rule stays on the
+    watched / final targets; cutscenes: a known id on the watched / final targets.
+  - (e) The UI target looked for again 1 s after a scene starts and 0.5 s after it ends (`convRelookAt`: `nextTry = now`,
+    `passes = min(passes, 19)`, when the shift is on) -- for the HUD per eye too.
+  - (f) `g_convPasses` (per pixel shader, 24 a scene + 16 more into the image you see, under `g_convMutex`; listed image
+    first, then the page's, then by draws): where it drew (1 UI target, 2 final image, 4
+    other screen-sized), in `g_convBase`, in `g_eyeBase`, known, on the page, draws, skipped. At the scene's end:
+    `conversation backdrop: that conversation / cutscene is over -- N full-screen pass shader(s) into screen-sized targets, M
+    draw(s) skipped` and one `conversation backdrop:   pixel shader P id I into <targets>: D draw(s), S skipped; on the
+    conversation page / outside the page; normal in play: into the image you see YES / no, elsewhere YES / no; known backdrop
+    id YES / no` per shader (16 a scene, 400 lines a session). At the start: `conversation backdrop: a conversation began --
+    watching UI target ..., final image ...; baseline N shader(s) (+M elsewhere) over F frames of play, K known`.
+  - The skip's per-shader `skipped` line: once per shader per scene (60 a session); it was logged on every change of the
+    last skipped shader.
+  - Bind (RtsUavsDetour / OnSetTargets) also runs while `g_convUp` or `g_baseLearn`: with the HUD per eye off (a cutscene
+    with the HUD hidden) the targets weren't followed and the skip compared a stale one.
+- Test: one conversation where the blur shows (a first-person profile, "Conversations in third person" on), then one with
+  it off. Expect `final image ... NOT the UI target` early in the talk and, at its end, the summary. The backdrop = the
+  shader(s) on the conversation page into the final image with 4 Draw(6) per eye per frame; "skipped" > 0 means it was
+  removed. If it shows a `YES` under normal in play, real play drew it too (an in-world UI blur?). Optional:
+  "Write HUD draw dumps" for the 1.5 s frame (the backdrop's real target and shader).
+
+**PFX_DepthRangeBlur (postfx.cpp DrbScan) is not the visible blur** (no tracked-shader draw, one scan `3 found, 1 hooked`, no
+rescan, so the hooked object was asked every window and the game never wanted it on). Robustness only:
+- The scan skips its own thread's stack (`GetCurrentThreadStackLimits`): its `vt` / `shadow` locals were the 2 extra hits.
+- Hits (16 at most) count when LINKED to a post-process owner (vtable `GRB.exe+4A57B40`, collected by the same pass, 8 at
+  most): inside an owner's first 0x800 bytes or pointed to from them. None linked (the owner's layout for this effect is not
+  traced): every hit, as before. Log: `depth range blur: H hit(s) of the class vtable, O post-process owner(s), L hit(s)
+  linked to one -> N effect object(s): K hooked, A already ours (...; this thread's stack skipped)`.
+- Each 30 s window: `asked N, M dropped (S of the asks in a conversation / cutscene)` at log level 1 when M > 0, else
+  `asked N, 0 dropped -- the game never wanted it on` at level 2.
+
+Not changed: the DoF and DRB gates (no gate leaves a blur on); the other screen-space blurs (PFX_EdgeBlur `GRB.exe+4A57960`,
+PFX_RadialBlur `GRB.exe+4A571B8`, PFX_MotionBlur, GaussianBlur5x5) -- only if the backdrop fix leaves the blur.
 
 ### Attachment grip actions, NVG grab, the Cycle vision fix, press arbitration (game.cpp; untested)
 
@@ -6663,14 +6846,15 @@ under stereo's g_stateMutex as before), lock-free and validated; no game call, n
      descriptor in the hint table's context 0x28 that is not in the current context signature's baseline. Never an id the store
      owns while 0x41 reads (`kStorePromptIds`, an id listed there). Debounce: asked in the last 6 frames or 250 ms. Order: the table's
      rows, then the rest by id.
-  3. **T, the fixed table** (`kPromptIds`): always W candidates when asked (never baselined); the button when the binding walk
-     can't say; the verb when the game's text can't be read.
+  3. **T, the fixed table** (`kPromptIds`): always W candidates when asked (never baselined); the button when the action has no
+     pad binding in the pushed contexts; the verb when the game's text can't be read (verbs for other ids: `kVerbs`, below).
 
      | Id | Pad bit | Verb | |
      |---|---|---|---|
      | 0x16F | X 0x4000 | Pick up | a weapon on the ground; class GRB.exe+4A3A428 |
      | 0x100 | X | Interact | loot / short pick-up; classes GRB.exe+4848008 / +4847B50 |
-     | 0x102 / 0x104 | X | Use | while carrying (0x104 likely the drop) |
+     | 0x102 | X | Release | while carrying (input tag RELEASE, X; was "Use" until 2026-12-16 evening) |
+     | 0x104 | RS 0x0080 | Throw | while carrying (input tag "Throw", RS in context 0; was X "Use" until 2026-12-16 evening) |
      | 0x103 | RS 0x0080 | Carry (hold) | a body near |
      | 0x11 | X | Enter / Exit | the vehicle; GRB.exe+2B56390 SetInteractionAction(0x11); new in the third pass |
      | 0x1A9 | Y 0x8000 | Focus (hold) | the 0x41 list's own; this row is its fallback while the store can't be read |
@@ -6707,27 +6891,63 @@ under stereo's g_stateMutex as before), lock-free and validated; no game call, n
   later). On foot (`vehicle::CurrentPhase() == None`) "Enter". Seated, the first 2 s of each boarding (`vehicle::AttachCount`)
   count the frames 0x11 is asked: >= 90% = asked every seated frame -> not shown seated (`prompts: vehicle seat: 0x11 asked in N
   of M frames ...`); else "Exit" when asked. Boarding / leaving: not shown. A 0x41 / 0x40 entry for 0x11 (the game shows it):
-  "Enter" / "Exit" by phase, no seat rule.
+  no seat rule, the game's own override when it has one ('DRIVE' + object 'Trail TX' on foot, hold 1, 19:29 session), else
+  "Enter" / "Exit" by phase (2026-12-16 evening; before, the override was replaced). The seat rule logged verdict 1 (asked every
+  seated frame) in all five boardings of the 19:29 session, so a seated Exit can only come from a 0x40 / 0x41 entry; ctx 0x2D
+  (the driver legend) has a 0x11 descriptor with loc 23725 (ctx 0x28's is 25988: likely exit / enter).
 - **The button** (`PadForAction`, GetBinding GRB.exe+12458A0's walk read only): the snapshot of every pushed context's 32-byte entries
   ({u32 id, +4 qword binding list, u16 count +0xE, +0x10 the current binding}; copied at a signature change and every 1 s), top-down,
   in each the first entry with the id, its first binding with device +0x14 == 0 (the pad: the UI icon code GRB.exe+2B112C0 asks 0)
   or 3; none = the next context down. Blockers (+0x28 vt+0x18) can't be evaluated without a call: ignored. The binding's inputs
   (GetInputDescription GRB.exe+256D700): +0x90 -> list +0x50 (u16 count +0x5A), the input whose device +0x14 is the binding's (3:
-  0) -> pad codes +0x38 (u16 count +0x42). +0x80 = the LB / RB swap flag (dumped, not followed). Pad codes (the pad name table
-  GRB.exe+4569DC0): 0 A 0x1000, 1 B 0x2000, 2 X 0x4000, 3 Y 0x8000, 4 D-pad down 0x0002, 5 left 0x0004, 6 up 0x0001, 7 right
-  0x0008, 8 Back 0x0020, 9 Start 0x0010, 10 LB 0x0100, 11 LT (pseudo 0x0400), 12 RB 0x0200, 13 RT (pseudo 0x0800), 14 LS 0x0040,
-  15 RS 0x0080; the stick directions 0x28..0x2F no button. Two codes = a chord ("LB+A": the shoulder / trigger is the modifier).
-  `CheckMapping`: 0x16F / 0x100 = X, 0x103 = RS, 0x1A9 = Y, judged only while that id is asked; a mismatch before any match =
-  `mapVerdict` -1 (the table's buttons only, logged once with the codes); a match = verified (logged once); a mismatch after that is
-  logged once and ignored. `ButtonFor`: the binding when verified (or not checked yet and the id has no table row), else the
-  table's; no button = not shown (`prompts: 0x.. "verb" isn't shown: no pad button (why)`, once per id).
-- **The verb** (`ChooseVerb`): the entry's +0x20 override, else `LocText(R+0x2C)`, else the table's, else "Use"; 0x11 by phase.
+  0) -> pad codes +0x38 (u16 count +0x42). +0x80 = the LB / RB swap flag (0xE0 on every binding seen; dumped, not followed).
+  **Pad codes (VERIFIED 2026-12-16 evening on the 19:29 session's bpvr_input_bindings.txt; the first guess A B X Y / LB LT RB RT
+  was wrong):** the pad name table GRB.exe+4569DC0's Button1..4 = **A X Y B** (clockwise from the bottom), ShoulderLeft1 / 2 =
+  **LT / LB**, ShoulderRight1 / 2 = **RT / RB**: 0 A 0x1000 (VAULTPARA 0x0D, SKYDIVE 0x10C, menu ACCEPT 0x73, driver HANDBREAK
+  0x27), 1 X 0x4000 (RELOAD 0x5F, INTERACT 0x100 / 0x16F, INTERACT|EXITVEHICLE 0x11, RELEASE 0x102, WATERREFILL 0x1AA), 2 Y 0x8000
+  (FOCUSCAMERA 0x1A9, SWAPWEAPON 0x3B, SWAPHANDGUN 0x41), 3 B 0x2000 (CROUCH 0x08, ROLL 0x0C, SWIMUNDERWATER 0x120,
+  SLIDEDOWNLADDER 0x183, STOPCONVERSATION 0x106, menu BACK 0x77, passenger EXITSP 0x12 / SWITCHSEAT 0x13 in context 3), 4 D-pad
+  down 0x0002 (binoculars 0x37), 5 left 0x0004, 6 up 0x0001 (drone 0x4B), 7 right 0x0008 (NV 0x38), 8 Back 0x0020 (map 0xDE), 9
+  Start 0x0010, 10 LT (pseudo 0x0400; AIM 0x02), 11 LB 0x0100 (USESELECTED 0x4D..0x51), 12 RT (pseudo 0x0800; FIRE 0x04), 13 RB
+  0x0200 (SHOLDCAMERA 0x71, OPENFASTWHEEL 0x191), 14 LS 0x0040, 15 RS 0x0080 (Throw 0x104, driver LOOKBEHIND 0x1F); the stick
+  directions 0x28..0x2F no button. Two codes = a chord: the shoulder / trigger is the modifier, two of a kind keep the second as
+  the button (SOFTSKILL 0x184 = 11 + 13 = "LB+RB"; 0x26A = 13 + 1 = "RB+X"; photo mode 0x208 = LS+RS).
+  `CheckMapping` (2026-12-16 evening: LOG ONLY): a majority over the known ids asked this frame with a single-code binding --
+  0x5F X, 0x08 B, 0x3B Y, 0x10C A, 0x02 LT, 0x04 RT (polled every frame on foot, so it settles at once), 0x16F / 0x100 / 0x11 X,
+  0x103 RS, 0x1A9 Y, 0x0D A -- decided once 3 were seen: `prompts: button mapping verified | differs from the default layout
+  (rebound controls?): N of M known actions bound as the default layout: 0x5F X ... -- logged only`. It never disables the walk
+  (the old first-mismatch verdict hid every non-table prompt for the rest of the 19:29 session, and it would flag a rebind).
+  `ButtonFor`: the binding whenever found with a button, else the table's, else (no pad binding at all) **the tag sibling**:
+  the first other id with the same first input tag that has a pad binding (`TagSibling`, per binding snapshot; logged once per
+  id `prompts: 0x18 has no pad binding in the pushed contexts: its input tag PING is shared with 0x17, bound to A ...`; how =
+  "tag sibling 0x17 (PING)"). For 0x18 'SYNC SHOT' (a 0x41 entry, unbound in context 0, bound to A only in input contexts 15 /
+  30; tag PING = 0x17's, A in context 0) -- an inference: that the game's widget names the button by the tag isn't proven. No
+  button = not shown (`prompts: 0x.. "verb" isn't shown: no pad button (why)`, once per id).
+- **The verb** (`ChooseVerb`, 2026-12-16 evening order): the entry's +0x20 override (the game's 'DRIVE', 'CLIMB', 'CLEARED HOT',
+  'SYNC SHOT' -- kept, also for 0x11), else 0x11's "Enter" / "Exit" by the vehicle phase, else `LocText(R+0x2C)` (plain or bank),
+  else the table's verb, else `kVerbs` (verb-only rows, apart from kPromptIds so the candidate / baseline rules don't change: 0x0D
+  Climb, 0x12 Exit, 0x13 Switch seat, 0x18 Sync shot, 0x1F Look behind, 0x26 Brake, 0x27 Handbrake, 0x2A / 0x2F Lights, 0x33 Order
+  assault, 0x5F Reload, 0x106 Leave, 0x120 Dive, 0x124 Stop, 0x183 Slide down, 0x1AA Refill water ...), else the first input
+  tag's name (`TagName`, cached; title case, '_' as a space), else "Use". Its source is logged with the prompt ("verb by ...").
   `LocText` = GRB.exe+12842F0's lookup read only (the game's loc function GRB.exe+13D7CC0 is never called: it allocates game
   strings): mgr `[GRB.exe+5A673A0]`, skipped while `[mgr+0xD0] != 0`; tables `[mgr+0x28]` (u16 count +0x32), T = Resolve; first
   pass: the FIRST table with U = Resolve(T+0x40) -- an id in U's sorted int array (+0x10, count +0x18 & 0x3FFFFFFF) has no text;
   second pass: S = Resolve(T+0x28) / Resolve(T+0x30), S+0x18 = 16-byte {wchar* text, int id at +8} sorted by id, count [S+0x20] &
-  0x0FFFFFFF, binary search. Not found = the compressed bank S+0x28 (decoder GRB.exe+1299160, NOT ported). Text into CP-1252 (other
-  scripts: the table's verb), [tags] / <markup> / {placeholders} / %s stripped. Cached per loc id (4096). The lock +0xA0 not taken.
+  0x0FFFFFFF, binary search. `[S+0x20] == 0`, or not found = **the compressed bank** of the same S (below), then the next S.
+  Text into CP-1252 (other scripts: the next fallback), [tags] / <markup> / {placeholders} / %s stripped. Cached per loc id
+  (4096). The lock +0xA0 not taken. (In the 19:29 session the plain arrays gave nothing for all 57 hint descriptors.)
+- **The compressed bank** (`BankText`, GRB.exe+1299160 ported read only, 2026-12-16 evening; analysis/pr_locdecode.txt): data =
+  `[S+0x28]`, int `[S+0x30]` (0 = none; taken as the byte size only when it covers the tables, else page checks only). All values
+  big-endian: u16 thr at 0, u16 n at 2; dictionary nodes k = 0..n-1 {u16 a, u16 b} at 4 + 4k; the block count u16 at 4n + 4;
+  12-byte blocks {u32 firstId, u32 textOff, u32 idxOff} at 4n + 6. The id's block = the last with (int)(id - firstId) >= 0, rel =
+  id - firstId < 0x10000. Index at idxOff: {u16 count, u16 end0, then {u16 rel_i, u16 end_i}}; rel 0 = text bytes [0, end0); else
+  lo = 0, hi = count, while hi - lo > 1: mid = (lo + hi) / 2, u16 #2mid+2 <= rel ? lo = mid : hi = mid; need lo < count and u16
+  #2lo+2 == rel; the string = [u16 #2lo+1, u16 #2lo+3). Byte codes over text + [start, end): b < thr: b; b == 0xFF: (b2 << 8) |
+  b3; else (b << 8) - thr * 0xFF + b2 (u16); then + 1. Expansion: node {a, b}: b != 0 = push a, follow b; b == 0 = emit the
+  character a, then pop (empty: the next byte code). Bounds: code < n (node n would be the block count -- OPEN: confirm on live
+  data), stack 1024, 128 characters (more: cut), 512 text bytes. The dictionary and block table cached per (S, data, size), at most
+  16 banks. Logs: `prompts: loc bank of S P: N dictionary nodes, B blocks (ids from F), thr T, ...` / `... : <why> -- its texts
+  aren't read`, the first 12 decoded `prompts: loc bank: id N -> 'text' (B bytes, C characters; S P)`.
 - `PadButtonHand`: undoes Update's mirror swap (A<->X, B<->Y, LS<->RS, LB<->RB when `gWeaponHand == 0 && kMirrorControls`), then
   the hand from kPadActions' default path (Touch / Index), or the WMR / Vive wand / Steam Frame layout table; LB -> left, RB ->
   right; the pseudo bits LT -> the off hand, RT -> the gun hand (Update's trigger rule; labels "LT" / "RT"). Labels A B X Y LS RS LB
@@ -6736,12 +6956,17 @@ under stereo's g_stateMutex as before), lock-free and validated; no game call, n
 - vrhud: up to 3 rows per hand on a 512 x 192 canvas (rows centred); a hold prompt: the glyph 21 px, a dim ring round it and the
   progress arc in amber (when known), "Hold: " in front of the verb unless the game's text starts with "hold"; dimmed = glyph and verb
   halfway to the plate. The content key carries hold / dim / progress in 5% steps.
-- **Open** (to settle with "Write prompt sources" + Prompt watch, one session): which 0x41 id, if any, is climb / vault (candidates
-  0x108 0x109 0x10A 0x10D 0x124; A's 0x10C is never added and is polled every frame -- NOT shown unless 0x41 lists it); whether
-  bindings use the pad code numbering above (the mapping check logs it); whether the verbs are in the plain arrays or only in the
-  compressed bank; the action-tag names; the styles 0x5C48631B / 0x5FC51A05; 0xD (asked near a vehicle; AddPrompt from
-  GRB.exe+3537700); which HUD element draws the world interactions; binding +0x80; whether a prompted id resolves to a lower,
-  blocked context's binding; whether 0x11 is asked every seated frame.
+- **Settled by the 19:29 session (2026-12-16 evening):** climb / vault = **0xD** (VAULTPARA, A), a 0x41 entry with the override
+  'CLIMB' (loc 23728, R+0x30 = 00 00 01 01 01 -- the only ctx-0x28 descriptor with +0x34 set; AddPrompt from GRB.exe+3537700;
+  asked too, but the asked path leaves it to 0x41); the old candidates 0x108 0x109 0x10A 0x10D 0x124 are not it (0x10C = SKYDIVE,
+  0x10D = PARA). The vehicle on foot = a 0x41 entry for 0x11 ('DRIVE', 'Trail TX', hold). 0x40 was ctx 0xA9 (empty) on foot. The
+  pad code numbering (above). The plain loc arrays held none of the prompt texts (the bank decoder followed). The input tags (469
+  actions named). The seat rule: 0x11 asked every seated frame. The baseline: the same 62 ids in all six dumps.
+- **Open**: whether the seated legend (0x40, hint ctx 0x2D) or 0x41 lists 0x11 / 0x12 (a seated "Exit": one dump seated as driver
+  and one as passenger); whether the bank's first decoded texts are right (the dictionary bound code < n; the language); whether
+  the game's widget names 0x18's button by the tag (the tag sibling); whether a low vault is 0xD with another override and what
+  R+0x34 = 1 means; the styles 0x5C48631B / 0x5FC51A05; which HUD element draws the world interactions; binding +0x80 (0xE0
+  everywhere); whether a prompted id resolves to a lower, blocked context's binding.
 
 **Ammo** (`AmmoFrame`; item and comp from NoteGun, fresh 150 ms, 1 s while a magazine is out)
 - `Dec(rec)` = GRB.exe+1A52020: byte pointers at rec+0 / 8 / 0x10 / 0x18 (re-read every time), key at +0x20; bit j of byte m is
@@ -6784,7 +7009,7 @@ weapon aim marker and did the write marker list" -- the log said `marker list NO
   | +0xD8 / +0xDC / +0xE0 | spin word (1 = held) / recursion depth / owner thread (TEB+0x48, -1 when free) |
   | +0xF0 | frame counter |
   | +0xF4 | "widgets 0-2 present" (GRB.exe+25C32C0); new markers are taken in only while it is set |
-  | +0x108 | handle record of the navigation target (in the sub-object at +0xF8) |
+  | +0x108 | handle record of the marker the CAMERA LOOKS AT (in the sub-object at +0xF8; 2026-12-16 evening: not the route -- see "Looked-at marker" below) |
 
 - The list holds EVERY registered marker, the world map's places included: thousands in the open world. The game grows it up
   to 0x3FFF (append GRB.exe+25F4620; a fatal path at 0x3FFF). It is DENSE: the per-frame update GRB.exe+25BAE60 (thunk
@@ -6800,18 +7025,35 @@ weapon aim marker and did the write marker list" -- the log said `marker list NO
 - Marker M: +0x10 float4 world position (z up); +0x78 desc (styles at desc+0x80 / +0x90 / +0xA0, getter +2A921E0; desc+0x1C the
   icon id, mirrored at M+0x114); +0xF0 owner handle; +0x114 icon; +0x181 + t*0x14 in-range byte per widget (+2ABA160; compass =
   M+0x195); +0x1D4 area radius, +0x1D8 / +0x1DC the game's 3D / horizontal distance; +0x1EC list index; +0x1F0 place index (kind
-  2: into [GRB.exe+5B5D5A8]+0x188, stride 0x40); +0x259 source kind (below); +0x25D area type (2 = area); +0x25F bit 0
-  registered, bit 1 ACTIVE (register sets it when desc+0xD4 is under the threshold, else later via +2ABA950; retire clears it;
-  the widget item loop +344BE90 drops the items of a marker without it), bit 7 frustum.
-- M+0x259 source kind (from the route set-up +25DBF90): 1 entity-owned (owner Resolve(M+0xF0)); 2 world-map place; 5 GUESS the
-  per-player ping slots (four made up front by GRB.exe+264D800 at obj+0x120, stride 0x40; +2AC3B90 skips them); 6 GUESS a
-  custom beacon (target position M+0x138, route mode 4); 10 disabled.
-- Navigation target: the update compares GRB.exe+2569D80([GRB.exe+5B5D5A8]) against the handle at mgr+0x108 and refreshes it.
-  The getter: if u8[wm+0x920] & 1, Resolve(wm+0x508), else Resolve(wm+0x88) when that is empty; otherwise, when
-  [GRB.exe+5B5D628] is set and its u32 +0x78 == 9, none, else Resolve(wm+0xA8). The HUD item callback GRB.exe+34614C0 gives
-  that marker its own style (hashes 0x537A4E4C / 0x5DB5349D). LIKELY the map beacon while one is placed, else the tracked
-  objective (open: the dump's NAV flag checks it). In hudsrc terms: `Resolve(mgr + 0x108)` -- p = [mgr+0x108], M = [p] while
-  `[p+0xC] < 0` (not `Resolve([mgr+0x108])`, one dereference too many).
+  2: into [GRB.exe+5B5D5A8]+0x188, stride 0x40); +0x259 source kind (below); +0x25C..+0x25E unknown (+0x25E 0x11 / 0x10 on
+  places, 0x1A on the beacon; the dump lists them); +0x25D area type (2 = area); +0x25F bit 0 registered, bit 1 ACTIVE
+  (register sets it when desc+0xD4 is under the threshold, else later via +2ABA950; retire clears it; the widget item loop
+  +344BE90 drops the items of a marker without it), bit 3 TRACKED (2026-12-16 evening: set only on the tracked mission's point
+  + area, moving with the menu's track presses; every other marker 03 / 83), bit 7 a view / frustum bit (set about -55..+55
+  deg ahead and the same behind, clear at the sides).
+- M+0x259 source kind (from the route set-up +25DBF90; 2026-12-16 evening, from the 19:29 session's 7 Erewhon dumps): 0
+  compass-only markers with no owner (icon 0x2C, on the surface: vehicles / helipad?); 1 entity-owned (owner Resolve(M+0xF0)):
+  people (icon 0x7 AI teammates / 0x1 players, NPCs; the marker 1.4-1.8 m above its owner), the aim PING (icon 0, world +
+  compass styles; its owner a spawned ping entity, vtable GRB.exe+46A1368, exactly at the marker; one ground sample), icon 0x2C
+  (owner vtable GRB.exe+46A6E50); 2 world-map place (~1215: icon 0x23, a couple 0x19); 4 hub services (icon 0x24, compass + map
+  styles only); 5 the MAP BEACON (LIKELY the per-player slots GRB.exe+264D800 makes, four at obj+0x120 stride 0x40, registered
+  only when placed; desc+0x08 0x40019701); 6 mission objective points + their areas (the area at the point's x / y, radius
+  30-175 m) -- the tracked one with M+0x25F bit 3; 7 other mission points (1-20 km); 10 disabled. (Was: 5 GUESS ping slots, 6
+  GUESS custom beacon -- both wrong.) desc+0x08 is a per-descriptor data id (0x40020890 / 93, 0x40020821 / 23 / 27 places,
+  0x40019701 the beacon): maybe a stable subtype id (not yet checked across launches).
+- Not category signals: the style id values (D / 4 / 8 on every marker; only 0xA9 = none means something), the item indices,
+  the desc pointers (heap). The compass in-range byte M+0x195 was 0 on every line of the Erewhon dumps but fired for 9-50
+  markers outside with the game's HUD on Full (19:53-20:21): it follows the game's own compass options.
+- **Looked-at marker** (was "Navigation target"; 2026-12-16 evening, sess1929 markers.md + verify.md): the update compares
+  GRB.exe+2569D80([GRB.exe+5B5D5A8]) against the handle at mgr+0x108 and refreshes it; the HUD item callback GRB.exe+34614C0
+  gives that marker its own style (hashes 0x537A4E4C / 0x5DB5349D). It is the marker the CAMERA LOOKS AT, not the route: null
+  with the tracked objective (flags 8B) behind the camera; the beacon when the camera was on it (within a ~15-20 deg cone); 33
+  changes in 3.5 min as the user looked around (15 beacon, 6 #1266, 1 #1274, 11 none); a person at 133 m during a prompt. The
+  second pass's "Waypoint" target mode followed it, so the arrow pointed wherever you last looked (and fell back to the nearest
+  marker, an AI teammate at 4 m). Now logged and dumped only (`LookedAtMarker`). The getter (if u8[wm+0x920] & 1,
+  Resolve(wm+0x508), else Resolve(wm+0x88) when that is empty; otherwise, when [GRB.exe+5B5D628] is set and its u32 +0x78 == 9,
+  none, else Resolve(wm+0xA8)) is the world map's focus, not traced further. In hudsrc terms: `Resolve(mgr + 0x108)` -- p =
+  [mgr+0x108], M = [p] while `[p+0xC] < 0` (not `Resolve([mgr+0x108])`, one dereference too many).
 - **The scan** (hudsrc.cpp `MarkerScanStep`, lock-free; the manager's lock is never taken): u32 +0xA8 read once (n = >> 16,
   cap = & 0x3FFF); rejected only when n > cap or n with no list. A pass starts 100 ms after the last one finished, only with the
   lock word +0xD8 free, and runs in slices: 0.25 ms of the game thread a frame (at least 64 entries), the budget growing by
@@ -6820,21 +7062,35 @@ weapon aim marker and did the write marker list" -- the log said `marker list NO
   array pointer; the end re-reads the array pointer. Only a moved array throws the pass away -- a changed count doesn't, because
   every entry is checked against its own index. Over 64 unreadable records or an unreadable pointer stops the pass.
 - **Per entry** (`CheckEntry`, all reads): the 0x38-byte record in one copy; `rec+0x34 == i`; `rec+0x08 != 0xA9 || rec+0x0C !=
-  0xA9` (a world or compass style; replaces the first build's desc+0x80 / +0x90 test); `[h+0xC] < 0`, M = [h]; `M+0x1EC == i`;
+  0xA9` (a world or compass style; replaces the first build's desc+0x80 / +0x90 test; NOT a filter for the map's places, which
+  carry styles D / 4 / 8 -- it rejected 0 entries in all 7 Erewhon dumps); `[h+0xC] < 0`, M = [h]; `M+0x1EC == i`;
   `(M+0x25F & 3) == 3` (the first build checked bit 0 only); `M+0x259 != 10`; M+0x10 finite, |x|, |y| < 30000, |z| < 10000, not
   all 0; the owner is not the local player. A candidate also carries desc / kind (desc+0x1C), source (M+0x259), the area radius
   and `onCompass` = `rec+0x0C != 0xA9 && rec+0x20 != -1 && M+0x195 != 0` (on the game's compass now: counted and shown, not a
   filter). Kept: the nearest 256 by horizontal distance from the camera snapshot GRB.exe+5B5D8A0 (the current target kept past
   the cap).
-- **Nav target** (`NavTarget`, at each pass's end and at once when a Waypoint target fails its re-check): Resolve(mgr+0x108),
-  id = M+0x1EC within the count, the list's record at id passes CheckEntry without the style filter and names the same M.
+- **Categories** (2026-12-16 evening, `MarkerCategory`; user: "there was 260+ markers ... We need a way to limit it to
+  categories"): from M+0x259, the icon (desc+0x1C, else M+0x114), M+0x25F bit 3 and the record's two style ids; first match
+  wins: no compass style (rec+0x0C == 0xA9) = never a target; source 5 Beacon; source 6 / 7 Objective with bit 3, else Mission;
+  source 1 icon 0 with a world style Ping, icon 0x7 / 0x1 Person, else Other; source 2 Place; source 4 Service; anything else
+  Other. Erewhon counts per dump: no compass 12 (40 in d7), Beacon 0-1, Objective 0-2 (point + area), Ping 0-1, Mission 56-58,
+  Person 13 (41), Place 1215, Service 10 (11), Other 9 (11). Only the categories on (`kVrHudMarkerCat`; default Objective,
+  Beacon, Ping) and, with `VrHudMarkersGameCompass`, only `onCompass` ones become `k.cands` (the compass in every mode and the
+  wrist Markers page); every candidate is counted per category. At the pass's end an area within 1 m (x / y) of a point of the
+  same category is dropped (the tracked point #1266 and its area #1267 share x / y). A tracked bit on another source than 6 / 7
+  is counted (an entity-owned objective would show there).
+- **Looked-at marker** (`LookedAtMarker` / `UpdateLookedAt`, at each pass's end, logged on change, never a target):
+  Resolve(mgr+0x108), id = M+0x1EC within the count, the list's record at id passes CheckEntry without the style filter and
+  names the same M.
 - **Revalidate** (every frame): follows the marker, not the saved index -- `[h] == M`, `[h+0xC] < 0`, id = M+0x1EC, 0 <= id <
   count, `[[list + 8*id]] == h`, `M+0x78 == desc`, `(M+0x25F & 3) == 3`, finite position; t.i = id. (The first build read
   list[t.i]: a compaction moved a newly placed marker -- at the list's end -- whenever any other marker went, and Picked
   silently switched.)
-- Target modes (`VrHudCompassPointsAt`): 2 Waypoint (default) = the nav target, else the Nearest rule; 0 Nearest = the first
-  candidate at least 2 m away, kept unless another is nearer by max(1 m, 5%); 1 Picked = kept while listed, Next / Previous wrap
-  through the candidates by distance (in Nearest / Waypoint the presses are only logged).
+- Target modes (`VrHudCompassMode`, 2026-12-16 evening; was `VrHudCompassPointsAt`), all over the categories on: 2 Priority
+  (default; was Waypoint) = a Ping, else the Beacon, else the tracked Objective -- the nearest of the best rank at least 2 m
+  away, the current target kept against another of the same rank -- else the Nearest rule; 0 Nearest = the first candidate at
+  least 2 m away, kept unless another is nearer by max(1 m, 5%); 1 Picked = kept while listed, Next / Previous wrap through the
+  candidates by distance (in Nearest / Priority the presses are only logged).
 - Cost estimate: one 0x38-byte copy per entry (~0.1 us, the pool is contiguous) plus ~8 scattered reads per styled entry (~1 us);
   each pass's time is logged.
 - Placement: `stereo::WorldToTracking` of the position and of position + world +Y (north, LIKELY; the dump's heading check
@@ -6844,6 +7100,54 @@ weapon aim marker and did the write marker list" -- the log said `marker list NO
 **HUD option rows** (`WriteHudOptions`): `[GRB.exe+5B5D628]` (vtable GRB.exe+4876A80) +0xC0, 168 rows x 0x40 bytes, appended
 numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte diff against the previous dump is logged (up to
 12 rows, 8 bytes each). Nothing is written to the game.
+
+**HUD option rows decoded (2026-12-16 evening; hudsrc.cpp `ReadGameHudRows`, `HudOptionWatch`; scratchpad sess1929
+hudoptions.md + verify.md).** User: "You can also check the game's interface settings, which lists out the hud elements
+available to off, dynamic, or always". Disassembly from `Scylla\GRB_dump.exe` (dumpbin, read only).
+- The three 19:49-19:51 dumps: 1 = Off in Erewhon (HUD context 0x20), 2 = Off outside (0x2A), 3 = Full outside. 1 and 2 are
+  byte-identical (the rows don't depend on the area or the HUD context). Off -> Full changes 55 rows: byte +0x00 00->01 on 52
+  (1, 4, 5, 23, 24, 26, 40, 43, 45, 50, 52, 70, 72, 78, 79, 81, 83, 90-92, 94, 97, 99-104, 108-110, 112-117, 123, 124, 129-132,
+  139, 144, 146, 147, 153, 158, 162-164) and +0x0C 1->0 on 141-143. 7 rows are hidden in both (32, 51, 95, 107, 118, 152, 154).
+- Row R = mgr + 0xC0 + R * 0x40 (the code: `((R+3)<<6)+mgr`); R = the game's HUD element id 0..0xA7 (0xA9 = none; the
+  setters' bound 0xA8). Constructor loop GRB.exe+25108BD..2510970. Fields (`kHudRow*` constants):
+  | Offset | Field | Code |
+  |---|---|---|
+  | +0x00 u8 | shown now | setter GRB.exe+25DC810 (compare-and-write; keeps row 32 = row 95 OR row 154 at +25DC85B); IsRowVisible GRB.exe+258E930 (115 call sites, 20 tail jumps) |
+  | +0x01 u8 | dynamic now | setter GRB.exe+25DC920 (also each matching HUD group component's +0x23 via GRB.exe+2B86710); getter GRB.exe+258EA50 |
+  | +0x02..03, +0x1A..1B | padding, never written (the random-looking bytes) | |
+  | +0x04 u32 | enum A hash: 0x5BFDEEE6 (0, default), 0x57E0569E, 0x57CD4CCD, 0x571081CF | index <-> hash GRB.exe+2B3D730 / +2B3D760; setter +25DC8F0, getter +256CC30; only row 32 non-default (ctor +2510B0B) |
+  | +0x08 u32 | enum B hash: 0x5FD5373A, 0x596654E0 (1, default), 0x55794360, 0x54D75741 | GRB.exe+2B3D970 / +2B3D9A0; setter +25DC9F0, getter +256CC70 |
+  | +0x0C u32 | 'extra' (rows 141-143's own option) | setter GRB.exe+25DCA20 |
+  | +0x10 u16[5] | per preset L 0..4: low byte shown, high byte dynamic | setter GRB.exe+25DCD10(mgr, L, row, word) |
+  | +0x1C u32[4] | per second-preset k enum B (k 3 = its custom slot) | setter GRB.exe+25DCD30 |
+  | +0x2C u32[5] | per preset 'extra' | setter GRB.exe+25DCD50 |
+  Each setter queues an event object on a change (vtable GRB.exe+487C650, row +0x18, bool +0x1C, GRB.exe+254BD40; or
+  GRB.exe+487C5F0, GRB.exe+254BCA0). Manager: +0x38 current preset L (ctor 0), +0x3C (2), +0x40 second preset (ctor 1),
+  +0x2B88 |= 1 when L = 4, +0x2B8A row 118's auto flag.
+- Presets: ApplyPreset GRB.exe+25DCB30(mgr, L) sets shown / dynamic from word[L] and +0x0C from extra[L] on every row but
+  32, 51, 95, 154, then stores L at +0x38. In the data Full = preset 0 and the user's "all off" = preset 4 = Custom (the
+  per-element handler GRB.exe+2D85910, vtable slot GRB.exe+4907E78, writes the preset-4 words only when the page's preset is 4:
+  +2D85D25). word[4] is 0 on 59 rows (the 52 option rows + the 7 always hidden). Presets nest: shown patterns 11111 (109 rows),
+  11110 (38), 11100 (10), 11000 (7), 10000 (4); no preset uses Dynamic. Presets 1-3 unnamed.
+- The menu's choice: shown = (choice != 2), dynamic = (choice == 1): 0 Always, 1 Dynamic, 2 Off (GRB.exe+2D85CB1..D18); the
+  game's settings snapshot reads mode = !shown ? Off : dynamic ? Dynamic : Always (GRB.exe+2D63BDC..C00).
+- Rows with their own logic (keep them out of any later hide): 32 (= 95 OR 154, style enums; GRB.exe+2D83D10 cases 3-5), 51 /
+  95 / 154 (options 7 / 6 / 5 of the class at [GRB.exe+56D8250], GRB.exe+2D859F7..2D85A88), 96 (GRB.exe+2D83D10 case 7), 118
+  (option 0 = automatic, [mgr+0x2B8A]; GRB.exe+2D9EBAB, +2DAFB7E). 107 / 152 hidden in Full though word[0] = 1: unresolved
+  (an option after the preset, or the threshold list GRB.exe+25DBB30 at [mgr+0x2BA0]).
+- Rows can't name themselves (no ids, no loc ids; the enum hashes are shared). Call-site groups (unverified): marker filter
+  predicates GRB.exe+343D260..343DC5C and the HUD item callbacks GRB.exe+3461xxx..3467xxx use 100-115, 118, 144-149, 109 / 110;
+  the prompt widget code GRB.exe+33EB0BC..33FC6E0 uses 24, 68, 139, 99, 95, 154. Row 40 = interaction prompts (hypothesis).
+- `ReadGameHudRows` (read only): `[GRB.exe+5B5D628]` -> manager, vtable checked, pages checked (`PagesReadable`), one 10.7 KB read
+  of the rows, +0x38 / +0x3C / +0x40. `WriteHudOptions` now adds a header (`preset [+0x38] L (Full / unnamed / Custom), [+0x3C],
+  second preset [+0x40]; now N Always, N Dynamic, N Off`), one decoded line per row (`row R: Always|Dynamic|Off presets AAAA-
+  (custom word 0001), enum A i, enum B i, extra v (per preset ...) [note]`), the byte diff with EVERY row in the file and the
+  decoded diff (`row 100 Off->Always (custom word 0000->0001)`, preset changes) -- all rows in the file, 12 in the log line.
+- HUD OPTION WATCH (`HudOptionWatch`, Diagnostics `HUD option watch (log)`, key `HudOptionWatch`, default off): from
+  hudsrc::Frame (HudScaleFrame: every frame, menus included), every 250 ms while on: read the rows, compare shown / dynamic,
+  the extra value, the per-preset extras, the five words, the enums and +0x38 / +0x40 with the last read, log the decoded
+  changes. 600 lines a session, 16 rows a line. Nothing hidden or written yet (a later hide would call the game's own setter
+  GRB.exe+25DC810 from the game thread, never ApplyPreset / SetPreset GRB.exe+25DCAF0 or the preset words).
 
 ### Panels (vrhud.cpp)
 - Pool `kPanels` = 8, fixed ids: 0 prompt left, 1 prompt right, 2 watch, 3 ammo, 4 test, 5-7 spare. Keys `bpvr.hud.<n>`, flag
@@ -6860,6 +7164,7 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
   | Watch | 256 x 256 | `VrHudWatchWidthCm` 6 cm | off-hand controller: right 4, up -1, back 13 cm; turn 90, tilt 0, roll 180 |
   | Ammo | 128 x 64 | `VrHudAmmoWidthCm` 4 cm | off-hand controller (Controller) or absolute (World), on the magazine frame |
   | Test | 512 x 256 | 10 cm | gun-hand controller: up 15 cm, back 2 cm, tilt 35 deg |
+  | Wrist screen (panel 5, 2026-12-16) | 512 x 384 | `VrHudWristWidthCm` 8 cm | off-hand controller: right -4, up -1, back 12 cm; turn -90, tilt 0, roll 90 (see "Wrist screen" below) |
 
 - Offsets are the right hand's, in OpenVR controller axes (+X right, +Y up, +Z back); R = RotY(turn) * RotX(-tilt) * RotZ(roll).
   "Mirror offsets on the left hand" negates right, turn and roll (S R S, a proper rotation).
@@ -6884,8 +7189,10 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
 | `VrHudAmmoAttach` | Count follows (Choice Controller / World) | 0 |
 | `VrHudAmmoReserve` | Show reserve | 0 |
 | `VrHudCompass` | Compass watch (off-hand wrist) | 1 |
-| `VrHudCompassPointsAt` | Compass target (Choice Nearest / Picked / Waypoint (the game's route); note `gCompassNote`). 2026-12-16 second pass: Waypoint appended and the default under this NEW key (was `VrHudCompassTarget`, default 0) | 2 |
+| `VrHudCompassMode` | Compass target (Choice Nearest / Picked / Priority (ping, beacon, objective); note `gCompassNote`). 2026-12-16 evening: value 2 is Priority (was Waypoint, the looked-at marker) and the default under this NEW key (was `VrHudCompassPointsAt`; before that `VrHudCompassTarget`) | 2 |
 | `VrHudCompassNext` / `Prev` | Next / Previous compass target (buttons -> `ConsumeCompassStep`) | -- |
+| `VrHudMarkersGameCompass` | Markers: only on the game's compass (`kVrHudMarkersGameCompass`; M+0x195 != 0, and a category on). 2026-12-16 evening; "VrHudMarkers" rows show with the compass or the wrist Markers page on | 0 |
+| `VrHudMarkersObjective` / `Beacon` / `Ping` / `Mission` / `Person` / `Place` / `Service` / `Other` | The category grid (4 wide, lit = used; `kVrHudMarkerCat[8]`, labels Objective / Beacon / Ping / Missions / People / Places / Services / Other) | 1 / 1 / 1 / 0 / 0 / 0 / 0 / 0 |
 | `VrHudWatchRightCm` / `UpCm` / `BackCm` | Watch right / up / back (`kVrHudWatchCm[3]`) | 4 / -1 / 13 |
 | `VrHudWatchYawDeg` / `TiltDeg` / `RollDeg` | Watch turn / tilt / dial roll | 90 / 0 / 180 |
 | `VrHudWatchWidthCm` | Watch width | 6 |
@@ -6915,17 +7222,26 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
   context set S after 10 s: added ...; dropped ...`, `prompt list 0x41 (ctx 0x28): +0x10D (loc N 'text', verb '...', object '...',
   hold H progress P, style S, flags .., R+0x30 .., secondary 0x..)`, `prompt list 0x41: -0x10D after N ms`, `prompt watch: asked
   candidate +0x16F (the fixed table | hint context 0x28, not in the baseline; loc N 'text')` / `-0x16F after N ms`, `prompts: shown X
-  "Pick up" (0x16F, from table | 0x41 | asked | 0x40, button by binding | table: game X)[, hold][, dimmed] on the left hand`,
+  "Pick up" (0x16F, from table | 0x41 | asked | 0x40, verb by override | vehicle phase | game text [(bank)] | table | verb table |
+  input tag | default, button by binding | table | tag sibling 0x17 (PING): game X)[, hold][, dimmed] on the left hand`,
   `prompts: 0x16F (asked) hidden after N ms`. Always (capped): `prompts: hint table P: context 0x28 has N descriptors for M action
   ids` / `prompts: hint table: <why> -- ...`, `prompts: property 0x41 readable (ctx 0x28, N entries)` / `not readable (<why>)` /
-  `skipped for 30 frames`, `prompts: button mapping verified: action 0x16F -> pad code 2 = X (context 0x..)` / `MISMATCH: ...`,
-  `prompts: vehicle seat: 0x11 asked in N of M frames (the first 2 s) -> ...`, `prompts: 0x.. "verb" isn't shown: no pad button
-  (why)` (once per id), `prompts: prompt sources dump N: ... -> bpvr_prompt_sources.txt`.
+  `skipped for 30 frames`, (2026-12-16 evening) `prompts: button mapping verified | differs from the default layout (rebound
+  controls?): N of M known actions bound as the default layout: 0x5F X 0x8 B ... -- logged only` (once), `prompts: 0x18 has no pad
+  binding in the pushed contexts: its input tag PING is shared with 0x17, bound to A ...` (once per id, 20), `prompts: loc bank of
+  S P: ...` / `prompts: loc bank: id N -> 'text' ...` (40 in all), `prompts: vehicle seat: 0x11 asked in N of M frames (the first
+  2 s) -> ...`, `prompts: 0x.. "verb" isn't shown: no pad button (why)` (once per id), `prompts: prompt sources dump N: ..., K
+  shown, mapping check ..., game text P plain / B bank / M missing -> bpvr_prompt_sources.txt`.
 - bpvr_prompt_sources.txt (game folder), one section per press: the input manager and its device (+0x630), the UI's device
-  ([GRB.exe+59651C8]+0x320, 1 = keyboard); the context set top-down; the button mapping's verdict and the known actions' bindings
-  (0x16F 0x100 0x11 0x103 0x1A9 0x10C 0x17C); the lists 0x41 / 0x40 entry by entry (action, loc id and text, secondary, R+0x30..+0x34,
-  hold, progress, style, flags, verb override, object, R); the asked ids, the baseline, the shown candidates, the seat rule; the hint
-  table, every context with its descriptors (id, loc id 'text', secondary, flags; at most 6000); the input tag names per action
+  ([GRB.exe+59651C8]+0x320, 1 = keyboard); the context set top-down; the mapping check's verdict and the known actions' bindings,
+  each with the button the prompts take (0x5F 0x16F 0x100 0x11 0x08 0x3B 0x1A9 0x10C 0x0D 0x02 0x04 0x103 0x71 0x184 0x17C 0x18
+  0x17); (2026-12-16 evening) **"shown now"**: each prompt the HUD shows (or would show, the HUD's prompts off) -- label, verb and
+  its source, id, source, the button's source, hold, dimmed, hand -- with Prompt watch off too; the lists 0x41 / 0x40 entry by entry
+  (action, loc id and text, secondary, R+0x30..+0x34, hold, progress, style, flags, verb override, object, R, the button and its
+  source, the secondary's); the game text block (found plain / bank / missing / excluded, then each loc table: T, the filter U,
+  each S's plain count [S+0x20] and bank [S+0x28] / [S+0x30], the bank's dictionary and blocks once decoded); the asked ids, the
+  baseline, the shown candidates, the seat rule; the hint table, every context with its descriptors (id, loc id 'text' [(bank)],
+  secondary, flags; at most 6000); the input tag names per action
   ([GRB.exe+5B5D6F8]+0x58 + id*0xC: {handle list, u16 count +0xA}, each variant's wchar* at T+0x28); every action bound in the
   pushed contexts with its pad button, context, device, codes, LB / RB swap, and the contexts binding it top-down.
 - Ammo: `ammo: weapon item P, component P`, `ammo: raw item+0x190..+0x240: ...`, `ammo: records (byte pointers, key) ...`, the
@@ -6934,25 +7250,35 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
   `vrhud: magazine rel x y z cm (mode m), spread X mm over 1 s`, `ammo: seat: predicted P (keep K / discard D), actual A after 500 ms
   (before B) -> keep | discard | ...`, `ammo: the game's load KEEPS / DISCARDS the old magazine's rounds ...`, `ammo: magazine 0 while
   the record has N in the gun: reserve-fed ...`; faults: `ammo: capacity call GRB.exe+214A890 FAULTED ...` (error).
-- Markers / compass (2026-12-16 second pass): `markers: scan: manager P, count N of capacity C (flags F, P pending); K checked,
-  passed: record a, index b, style c, handle d, M index e, active f, enabled g, position h, not the player's i = V candidates (O on
-  the game's compass now, 256 kept); nav target #i kind259 S kind 0x.. at X m | none (why); T ms over F frame(s), lock busy B/s, D
-  scans thrown away` (the first finished pass, then every 60 s; also `dump scan` with each dump), `markers: no scan has finished
-  for X s (N failed in a row): <why>` (after 10 s of failures, once a minute), `markers: nav target #i kind259 K desc P kind 0x..
-  icon 0x.. at X m[, on the game's compass] (M P)` / `markers: nav target none (why)` (each change), `markers: dump N written:
-  count N of capacity C, L listed with a world / compass style (K candidates), S without a style counted; nav target ... ->
-  bpvr_markers.txt`, `markers: heading check: hud X deg, camera atan2(x,y) Y deg (axis constant ...)`, `markers: distance check
-  #i: ours A m (horizontal H), game +0x1D8 B m (+0x1DC C)`, `markers: marker list NOT written: <why> (30 frames)`, `compass: target
-  -> #i kind 0x.. at N m (Nearest | Picked | Waypoint: no route, nearest ...)`, `compass: target -> waypoint #i kind 0x.. (+0x259 K)
-  at N m (the game's route ...)`, `compass: target #i (kind 0x..[, the waypoint]) gone (failed its re-check through the list);
-  picking again`.
+- Markers / compass (2026-12-16 second pass; categories + looked-at 2026-12-16 evening): `markers: scan: manager P, count N of
+  capacity C (flags F, P pending); K checked, passed: record a, index b, style c, handle d, M index e, active f, enabled g,
+  position h, not the player's i = V candidates (O on the game's compass now); categories (+ = on): Objective+ 1, Beacon+ 0,
+  Ping+ 0, Mission 57, Person 13, Place 1215, Service 10, Other 9, no compass style 12; U used (categories on[, on the game's
+  compass]), A areas dropped as their point's, K kept; tracked bit (+0x25F 0x08) on another source than 6 / 7: T; looked-at
+  marker (mgr+0x108) #i <cat> kind259 S kind 0x.. at X m | none (why); T ms over F frame(s), lock busy B/s, D scans thrown away`
+  (the first finished pass, then every 60 s; also `dump scan` with each dump), `markers: no scan has finished for X s (N failed
+  in a row): <why>` (after 10 s of failures, once a minute), `markers: looked-at marker (mgr+0x108) #i <cat> kind259 K desc P kind
+  0x.. icon 0x.. at X m[, on the game's compass] (M P)` / `markers: looked-at marker (mgr+0x108) none (why)` (each change, 200 a
+  session), `markers: dump N written: count N of capacity C, L listed with a world / compass style (K candidates), S without a
+  style counted; looked-at marker ... -> bpvr_markers.txt`, `markers: heading check: hud X deg, camera atan2(x,y) Y deg (axis
+  constant ...)`, `markers: distance check #i: ours A m (horizontal H), game +0x1D8 B m (+0x1DC C)`, `markers: marker list NOT
+  written: <why> (30 frames)`, `compass: target -> #i <cat> kind 0x.. (+0x259 K) at N m (Nearest | Picked | Priority: no ping /
+  beacon / objective, nearest ...)`, `compass: target -> #i <cat> kind 0x.. (+0x259 K) at N m (Priority ...)`, `compass: target
+  #i (<cat>, kind 0x..) gone (failed its re-check through the list); picking again`.
 - bpvr_markers.txt (game folder), one section per press: the manager line (count, capacity, the +0xA8 word, flags, pending,
-  list, the last pass's cost), the navigation target raw ([mgr+0x108] -> M, its +0x1EC, checked or why), the heading check, the
+  list, the last pass's cost), the looked-at marker raw ([mgr+0x108] -> M, its +0x1EC, checked or why), the heading check, the
   entries per reason and per filter passed, the records with a style / an item per widget type, then one line per entry with a
-  world or compass style (the nav target always; at most 3000): `#i [NAV] why | M | src +0x259 flags +0x25F icon +0x114 place
-  +0x1F0 | styles t0..t4 | items t0..t4 | in range +0x181 / +0x195 / +0x1A9 | kind desc | pos | distances | ON COMPASS | area |
-  owner`; raw desc / M bytes and strings for the first 100 candidates and the nav target; per source kind; per descriptor.
+  world or compass style (the looked-at one always; at most 3000): `#i [LOOKED-AT] why | M | src +0x259 flags +0x25F icon +0x114
+  place +0x1F0 | styles t0..t4 | items t0..t4 | in range +0x181 / +0x195 / +0x1A9 | kind desc | pos | distances | ON COMPASS |
+  area | owner | cat <category> | id <desc+0x08> | +0x25C <+0x25C +0x25D +0x25E>` (the last three on candidates; 2026-12-16
+  evening); raw desc / M bytes and strings for the first 100 candidates that are NOT world-map places (source 2) and the
+  looked-at one; per source kind; per category (candidates / on the game's compass, nearest; "(on)" = used); per descriptor.
 - HUD options: `hud options: dump N written (the first ...)`, `hud options: dump N vs N-1: K rows changed: row R +0xOO aa->bb ...`.
+  (2026-12-16 evening) `hud options: dump N written (the first ...): preset L (Full), A Always, D Dynamic, O Off`, `hud options:
+  dump N vs N-1: preset L (name), K rows changed; preset a (..) -> b (..); row R Off->Always (custom word 0000->0001) ...` (12
+  rows; all in the file); `hud options watch: on -- HUD manager P, preset [+0x38] L (name), second preset [+0x40] k; A Always, D
+  Dynamic, O Off of 168 rows`, `hud options watch: preset L (name), K rows changed; row R Off->Always (custom word 0000->0001);
+  ...` (600 a session), `hud options watch: the HUD manager isn't readable now (loading?)`.
 
 ### Test plan (one session; VR HUD is on by default)
 1. Session start. Expect `vrhud: VR HUD on`, `vrhud: started (device ok, up to 8 panels)`, `vrhud: panel 0 (prompt left) made`,
@@ -6968,10 +7294,14 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
 4. Prompt watch on (third pass). Press "Write input bindings" and "Write prompt sources" once on foot. Then a vaultable wall and
    a climbable ledge; a focus point (hold Y); a vehicle (enter as driver and as passenger, sit 3 s, exit); loot a body, pick up a
    weapon, open a crate and a door, carry a body and drop it; a turret if one is near. Expect `prompts: hint table ...`, `prompts:
-   property 0x41 readable ...`, `prompts: button mapping verified: action 0x16F -> pad code 2 = X`, `prompt list 0x41 (ctx 0x28):
-   +0x1A9 (...)` near the focus point, `prompts: shown Y "..." (0x1A9, from 0x41, ...)`, `prompts: shown X "Enter" (0x11, ...)` at the
-   vehicle, `prompts: vehicle seat: 0x11 asked in ...` 2 s after boarding, `prompt list 0x40 (ctx 0x37): ...` on a turret. Report
-   the game's own prompt text for each, which prompt list entry (if any) appears at the wall / ledge, and whether a panel flickers.
+   property 0x41 readable ...`, `prompts: button mapping verified: N of N known actions bound as the default layout ...` within a
+   second on foot, `prompts: loc bank of S ...` and the first `prompts: loc bank: id N -> '...'` lines (check the words and the
+   language), `prompt list 0x41 (ctx 0x28): +0x1A9 (...)` near the focus point, `prompts: shown Y "..." (0x1A9, from 0x41, ...)`,
+   `prompts: shown A "CLIMB" (0xD, from 0x41, verb by override ...)` at a ledge, `prompts: shown X "DRIVE" (0x11, ..., hold)` at the
+   vehicle, `prompts: vehicle seat: 0x11 asked in ...` 2 s after boarding; seated as driver the legend (RS Look behind, D-pad left
+   Lights, A Handbrake, B Switch seat, D-pad up Order assault, if "Control legends" is on) -- press "Write prompt sources" seated
+   as driver and as passenger (a seated "X Exit" / "B Exit"?); `prompt list 0x40 (ctx 0x37): ...` on a turret; reload / swim /
+   intel prompts with X / B and real verbs. Report the game's own prompt text for each and whether a panel flickers.
 5. Ammo watch on (Manual reload on). Five single shots; pull and reseat; a manual reload with a part-used magazine; an empty
    reload; the sidearm. Expect `ammo: item ... mag0 25 ch0 1 | rec ... (agrees) | cap 30 ...`, `ammo: capacity call +214A890 ->
    30`, `vrhud: magazine rel x y z cm (mode 1), spread X mm over 1 s` (a few mm while held), `ammo: seat: predicted 30 (keep .. /
@@ -6984,6 +7314,11 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
    and which kinds (desc+0x1C) are the waypoint / objective / tagged enemy? Switch to Picked and step with Next / Previous.
 7. Game HUD options. Press "Write HUD option rows", turn the game's compass option off, press it again. Expect `hud options: dump
    2 vs 1: 1 row changed: row R +0xOO 01->00`.
+   (2026-12-16 evening) Name the rows: "HUD option watch (log)" on; in the game's Interface settings (Custom, everything Off) set
+   each element to Always in list order, ~1 s each, then the first one to Dynamic; then step through each preset, closing the
+   menu each time. Expect one `hud options watch: preset 4 (Custom), N rows changed; row R Off->Always (custom word 0000->0001)`
+   per element (all at once at the menu's close = the game applies only on exit: one element per visit then) and `preset 4
+   (Custom) -> 0 (Full)` lines that name presets 1-3. Report the element names in list order (a photo of the list).
 8. Report any hitch when the panels redraw (the 5 s line's redraw / upload / lock maxima).
 
 ### Integration build (2026-12-16)
@@ -7015,7 +7350,8 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
   last one, the periodic one 2 s; a new-magazine edge is kept until a request is made. A published result for the same item +
   comp is restored at once after an item reset.
 - **Drawn magazine pose (F3):** ManualReloadFrame keeps per-call locals `shownMove` / `haveShown`, set wherever the drawn pose is
-  final (publishMove after its glide, placeInHand's raw hold, the flight block, the pouch block; moveToHand is never called).
+  final (publishMove after its glide, placeInHand's raw hold, the flight block, the pouch block; moveToHand is never called
+  -- removed 2026-12-17, "Manual reload cleanup").
   HudMagPublish publishes World mode's ml7 = shownMove * XfInv(moveInMag) (raw hold if nothing was drawn); Controller mode's rel
   is unchanged.
 - **Compass:** north from the camera point whenever WorldToTracking works (northValid), so the watch shows N with no target;
@@ -7030,7 +7366,8 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
   fade-out 60 ms (kAmmoFadeOutMs). vrinput::ServiceReport() runs the origins report on the worker after the frame's submit.
   slotview's CreateOverlay failure line names the VR HUD's overlays (up to 5).
 - **Open (low):** with more than 256 markers passing CheckMarker, the farthest can't be stepped to unless already picked. The
-  F3 comments mention moveToHand, which is never called (harmless).
+  F3 comments mention moveToHand, which is never called (harmless; the lambda and those mentions removed 2026-12-17,
+  "Manual reload cleanup").
 
 ### Compass / marker fix (2026-12-16 second pass; built, not deployed, untested)
 - Why the compass never had a target: in the whole 12-16 morning session no marker scan succeeded (no `markers: scan:` line;
@@ -7057,3 +7394,949 @@ numbered to bpvr_hud_options.txt with the option store pointer [+0x88]; the byte
 - Open: is Resolve(mgr+0x108) the beacon / the objective (step 2)? Which M+0x259 / desc+0x1C values are which kind? Is widget
   type 1 the top compass bar (the `ON COMPASS` flag assumes it)? The meaning of wm+0x920 bit 0 and the three world-map handles was
   not traced (reading mgr+0x108 avoids needing it).
+  - Answered 2026-12-16 evening (the 19:29 session's 7 dumps): mgr+0x108 is the LOOKED-AT marker, not the route; 5 = the map
+    beacon, 6 / 7 = missions (bit 3 = tracked), 1 = people / the ping, 2 places, 4 services. See below.
+
+### Marker categories + Priority target (2026-12-16 evening; built, not deployed, untested)
+User: "The wrist watch works, but there was 260+ markers, because in the settings there are markers for teammates, locations,
+enemies, discoverables, etc. We need a way to limit it to categories." Design: scratchpad sess1929 markers.md with verify.md's
+corrections.
+- hudsrc.cpp: `MarkerCat` / `MarkerCategory` / `CatName` / `CatWanted` (see "Categories" above); `Cand` gains `flags` (M+0x25F),
+  `cat`, `lookedAt` (was `nav`), `dup`; `ScanPass` / `MarkerState` count per category (`kCatSlots` = 8 + no compass style),
+  `used`, `trackedElsewhere`, `dups`; `MarkerScanStep` keeps only the categories on (and `onCompass` with "only on the game's
+  compass"), drops an area at its own point's x / y; `NavTarget` / `UpdateNav` -> `LookedAtMarker` / `UpdateLookedAt` (log
+  only; the Waypoint re-read in CompassFrame's target-gone path removed); `ChooseTarget` mode 2 = Priority (`PrioRank`: ping 0,
+  beacon 1, objective 2, else 3; >= 2 m; same rank keeps the current); labels "Beacon 1/3", "Other 0x2C 3/9" (the kind only for
+  Other) on the watch, the note and the log; `LogScan` / the report add the per-category counts; WriteMarkerList adds `| cat |
+  id desc+0x08 | +0x25C..+0x25E`, the per-category block, and the deep block for the first 100 non-place candidates.
+- vrhud.h `markers.m[]`: `nav` -> `cat`; vrhud.cpp MarkersPage labels by category ("Beacon", "Objective area", "Other 0x2C"),
+  "None in the categories on".
+- Settings: `VrHudCompassMode` (NEW key: the user's saved `VrHudCompassPointsAt=1` no longer keeps Picked; default 2 Priority);
+  `VrHudMarkersGameCompass` 0; the category grid `VrHudMarkers<Category>` (Objective, Beacon, Ping on).
+- Test: Priority on. In a hub, nothing placed: the watch says "no target" or names an Objective; the wrist Markers page lists
+  only Objective / Beacon / Ping (the scan line's "categories" shows the rest counted but off). Place a beacon: the arrow goes
+  to "Beacon 1/1". Ping (aim + A): "Ping 1/2" until it expires, then back to the beacon. Track / untrack a mission in the menu.
+  Turn on People: the AI teammates appear on the wrist page. Outside Erewhon, near an enemy camp: tag an enemy, a loot box, a
+  vehicle -- "Write marker list" after each; new kinds land in Other ("Other 0x.." names the icon) until named.
+- Open: enemies, loot, vehicles, animals and collectibles have no category yet (no dump outside Erewhon); is bit 3 only ever on
+  sources 6 / 7 (the scan line counts it elsewhere)?; a ping on an enemy and co-op players' pings / beacons are unverified; what
+  are the source-0 / icon-0x2C markers?; is desc+0x08 stable across launches?; should the Priority order be the user's choice?
+
+## Wrist screen (2026-12-16; built, not deployed, untested)
+
+User: "We should also add a screen also attached to the wrist that can display other hud elements, such as current items,
+mission objectives, etc on swappable pages of the screen. Maybe use a grip box to swap pages". Design: scratchpad
+trace2/wrist.md with verify.md's corrections. v1 ships the pages that need no new game data; items / objectives / health get two
+discovery dumps instead of empty pages.
+
+### Modules and flow
+- **vrhud.cpp** (HUD thread): panel `kWrist` = 5 (512 x 384, the pool's first spare). Placement `WristPanelOffset(offSide)` on
+  `devices[offSide]` (device-relative); look to show = the watch's rule (face normal within 40 deg of the eye, hidden past 55);
+  also hidden while the off hand's grip is held (`vrinput::GripDown(offSide)`: a palm-up handguard hold can turn the inner wrist
+  to the eyes while aiming). Pages built from the snapshot: `WeaponPage`, `StatusPage`, `MarkersPage`, `SlotsPage` (settings
+  only) -> `WristView` -> `DrawWrist` (title + a dot per page on, a rule, 6 rows of label 25 px / value 28 px bold, or compact: two
+  columns of 6 cells, 17 px label over 22 px value; row styles normal / dim (last seen) / target (amber + left bar); an optional
+  small arrow per row). Redrawn on a key of every row's text + style + arrow (10 deg steps) + border + flash. The page index:
+  `settings::kVrHudWristPage` (saved via `settings::SaveNow`), steps = `g_wristStep` (the grip) + `settings::ConsumeWristPageStep()`
+  (the dashboard), through the pages turned on; a 150 ms amber title flash on a change. `g_wristShownAt` stamped every loop the
+  panel's plan is visible (`WristShown()`: within 150 ms). Facing (Status, Markers) = atan2(f . east, f . north) with f the
+  headset's horizontal -Z, north = `snap.compass.north`, east = north x up.
+- **hudsrc.cpp** (game thread) `WristFrame(s, now, weapon, status, markers, report)` after AmmoFrame and CompassFrame, each block
+  while its page is ON and `live`. Frame now asks `AmmoFrame(wanted = ... || wristWeapon)` and `CompassFrame(wanted = ... ||
+  wristMarkers)`. No new game call: the weapon block copies `g_ammo` (item / recSlot / mag0 / ch0 / capacity / reserve / loaded /
+  reserveFed / data250); the slot records `comp + kSlotRecord[k]` +0x40 (u16 reserve) / +0x42 (u8 in the gun) of
+  `PlayerWeaponComp(localPlayer)` = [[e+0x90] + 8 * u16 [[e+0xA8]+0x46]] (FindGun's path, count +0x9A, no busy test) -- kept as
+  last seen (`g_slotSeen`, forgotten on a new component); status = `game::WristGameNow()` + `vehicle::CurrentPhase / CurrentType`
+  + the camera snapshot GRB.exe+5B5D8A0 + the HUD heading GRB.exe+55BAD98 (radians -> deg; the fallback when north is unknown);
+  north set by `NorthDir(cam)` (CompassFrame's northAt) when the compass didn't; markers = `g_mk.cands[0..5]` (nearest first) with
+  the compass target forced in as the last row when it isn't among them (2026-12-16 evening: only the categories on; `m.cat`),
+  distance / bearing (atan2(dx, dy), clockwise from world +Y) recomputed from the camera now.
+- **game.cpp**: `WristGameNow()` (public, after `InPresent`): realcrouch::g_gait (fresh 500 ms), g_ghGame[0] / [3], g_gameSight,
+  the new `g_attachModes[8]` + `g_attachModesTick` (stored in GunSystemsFrame where it already reads [[item+0xD8]+0x88], only when
+  the read succeeds), VisionMode(). `RealCrouchGaitFrame`'s gate OR'd with `kVrHud && kVrHudWrist && kVrHudWristPageOn[1] &&
+  kHeadBoneView && FirstPersonFeatures()` (the same read through the original slot, once a frame; RealCrouchIk stays behind
+  kRealCrouch). **BodySlotsFrame** page swap: before the per-hand loop the box from `vrhud::WristPanelOffset(off)` ->
+  `vrhud::OpenVrToRig` (point (a, b, c) -> (a, -c, b); rotation (x, y, z, w) -> (x, -z, y, w), the inverse of RigToOpenVr) on
+  `s.target[off].ctrlPos / ctrlRot`, centre pushed 1 cm out along the face normal (rig local -Y), size {width + 2 margin, depth,
+  height + 2 margin} (InGunBox: x the screen's right, y into it, z its up); live only with `vrhud::WristShown()`, "Page swap" on,
+  priority > 0, first person, the off controller's pose valid. On the GUN hand's press edge (canTake, side == s.weaponSide) in the
+  box with `kVrHudWristGrabPriority` > the slot's score and > the NVG grab's when also in the goggles' box: `s.slotHeld[side] =
+  kSlotWrist` (-3), `TakePress(kByWristScreen)` (PressTaker appended), logged. Release: <= tap time -> `vrhud::StepWristPage(+1)`;
+  >= `vrhud::kWristHoldMs` (600) with "Hold does: Previous page" -> -1; else nothing (logged). After the loop
+  `vrhud::NoteWristGrab(hover, held, holdReady)` (border: amber / green / blue). kSlotWrist < 0: no pad mask, no slotview box
+  (the overlay budget stays 114 + 6), slotKeeps keeps the arms like the NVG box. slotview's failure line now says "up to 6".
+- **vrhud.h**: `kWrist`, Snapshot `weapon` / `status` / `markers` (+ `kWristMarkers` = 6), `StepWristPage`, `WristShown`,
+  `NoteWristGrab`, `WristPanelOffset`, `kWristHoldMs`, inline `QuatMulHud` / `PanelOffsetPose` (PanelOffset's R as a quaternion:
+  qY(yaw) qX(-tilt) qZ(roll), the mirror negating right / yaw / roll) / `OpenVrToRig`.
+
+### Settings (Weapons column, "VR HUD", after "Show only when looked at"; default_settings.h VR HUD chunk)
+
+| Key | Label | Default |
+|---|---|---|
+| `VrHudWrist` | Wrist screen (off-hand inner wrist) (note `gVrHudWristNote`: "page 2/4 Status; shown" / why hidden) | 1 |
+| `VrHudWristPage` | Wrist screen page (Choice Weapon / Status / Markers / Slots -- APPEND ONLY) | 0 |
+| `VrHudWristNext` / `Prev` | Wrist screen: next / previous page (buttons -> `ConsumeWristPageStep`) | -- |
+| `VrHudWristPageWeapon` / `Status` / `Markers` / `Slots` | Page: ... (`kVrHudWristPageOn[4]`) | 1 / 1 / 1 / 1 |
+| `VrHudWristRightCm` / `UpCm` / `BackCm` | Wrist screen right / up / back (`kVrHudWristCm[3]`) | -4 / -1 / 12 |
+| `VrHudWristYawDeg` / `TiltDeg` / `RollDeg` | Wrist screen turn / tilt / roll | -90 / 0 / 90 |
+| `VrHudWristWidthCm` | Wrist screen width | 8 |
+| `VrHudWristLook` | Wrist screen only when looked at | 1 |
+| `VrHudWristGrab` | Page swap: quick grip on the screen | 1 |
+| `VrHudWristGrabTapSec` | Page swap: quick grip within (0.10-0.50: always below the 0.6 s hold) | 0.35 |
+| `VrHudWristGrabHold` | Page swap: a 0.6 s hold does (Choice Previous page / Nothing) | 0 |
+| `VrHudWristGrabMarginCm` / `DepthCm` | Page swap: box past the edges / box depth | 2 / 8 |
+| `VrHudWristGrabPriority` | Page swap: priority (slots 3-6, NVG 7) | 8 |
+
+EntryVisible: every `VrHudWrist*` row only with `kVrHudWrist`; the `VrHudWristGrab*` tuning rows only with `kVrHudWristGrab`.
+Diagnostics (Technical column, after WriteHudOptions): `WriteHudStore`, `WriteInventory` (buttons -> `ConsumeHudStoreButton` /
+`ConsumeInventoryButton`).
+
+### The pages' data
+- WEAPON: "Rounds" = mag0 (+1 when ch0 > 0) / capacity (? unknown), ", N left" = the record's reserve; reserve-fed guns: the
+  record's +0x42 "in the gun". "Sight" = attachment slot 4's mode (0 main, 3 no scope, else alternate) + item +0x9C raw. "Fire
+  mode / muzzle" = slots 6 / 2 raw (3 = none; values not mapped -- AttachActionFrame's watch logs the slot mode on each switch).
+  "Vision" = VisionMode. The other two slot records greyed (all three with no gun; none when no record matched the item). Slot
+  names by k: Primary / Sidearm / Secondary -- LIKELY (select ids 0x3E / 0x3F / 0x40 -> slot 0 / 1 / 2), unverified.
+- STATUS: on foot Stance (gait; First Person Head Bone only, else "-"), Speed (g_ghGame[3]), Aim (g_ghGame[0]: 2 Hip / 1 ADS /
+  0 Other), Facing (headset; "Heading (game)" fallback), Grid x, y, z (m, the camera snapshot); in a vehicle: Vehicle (type,
+  phase), Facing, Grid, Vision.
+- MARKERS: "kind 0x.." (+ "route" = nav, "area"), "NE 045, 340 m", the arrow = bearing - facing (10 deg steps); target row amber.
+- SLOTS (compact): slots with a priority > 0 and an action grouped by action (+ custom id), places paired "Stomach L+R"; the pouch
+  (with Manual reload), the NVG grab (Cycle vision / Goggles on / off), the attachment actions by type (or "Drag to move" with
+  Move attachments on), this screen's page swap.
+
+### Discovery dumps (hudsrc.cpp; read only, the game thread, written by AppendFileAsync, a diff logged against the last dump)
+- **Write HUD store** (`WriteHudStore`, bpvr_hud_store.txt): HudStore() (the manager's vtable checked) -> holders [store] +
+  id * 8 for id 0..0xFF (about 0xCD are the game's; later ids may be past its table), the holder's first 0x20 bytes, V = [holder],
+  V's vtable as GRB.exe+X, V's 0x40 bytes as qwords / floats / ints (+0x08..), ReadStr of V's pointer fields; per vtable the ids;
+  the diff: ids whose V moved (a new value set: the list setter allocates a new V) or whose dwords changed (as hex, float, int).
+  Writer bits (store+0xC & 0x7FF00000) delay it a frame, up to 30. Per verify: no name inside V; key the type by V's vtable.
+- **Write inventory** (`WriteInventory`, bpvr_inventory.txt): comp = PlayerWeaponComp; header + comp +0x000..+0x3F8; the item
+  list comp+0x24 (8-byte pointer at the odd offset) / u16 +0x2E (at most 160 listed), copied in one read with the lock +0x74 /
+  list / count re-read after (writer bits or a change: retried next frame, up to 30); per item the handle -> item, vtable, the
+  category getter vt+0xA0 DECODED FROM ITS CODE BYTES (`DecodeGetter`: B8 imm32 C3 / 33 C0 C3 / 8B 41 d8 C3 / 8B 81 d32 C3 /
+  0F B6|B7 41 d8 C3 -- never called) and vt+0x1D8's 16 bytes, +0x000..+0x1F8 as qwords, strings two pointer levels deep
+  (`ObjectStrings`, 8-aligned heap-like pointers only, 50 ms budget for the whole dump), the data object Resolve(item+0xA0) (its
+  vtable, 0x80 bytes, strings); the equipped-per-category table (byte +0x16D, u16 +0x182, [+0x178] + cat * 8, at most 32) with
+  the item index it names; the diff: items new / gone, kept items' changed qwords (8 shown), the category table.
+
+### Test (one session; VR HUD and the wrist screen are on by default)
+1. "VR HUD test content" on: the wrist screen shows on the off hand's palm side with a grey frame and "TEST look N deg". Check
+   that its text reads upright with the palm turned toward you (text up toward the fingers); if not, tune "Wrist screen roll"
+   (90 / -90 / 0 / 180) and "turn". Report the values that look right. Then test content off.
+2. In game, palm up: the screen shows (the note says "page 1/4 Weapon; shown"). Holding the gun: "Weapon: Primary" with
+   "Rounds 28+1 / 30, 120 left" etc. -- check the numbers against the game's HUD, and the slot name against the weapon you hold
+   (Primary / Sidearm / Secondary are a guess). Fire a few rounds, switch fire mode and the suppressor (attachment actions) and
+   note the "Fire mode / muzzle" numbers for each state.
+3. Tap the screen with the gun hand's grip (quick): the next page and an amber title flash; the log `wrist screen: right hand on
+   the screen ...` then `... let go after 0.2 s -> next page` and `vrhud: wrist screen page Weapon -> Status (+1)`. Hold 1 s and
+   let go: the previous page (the border turns blue past 0.6 s). Aim normally with both hands: the screen should stay hidden.
+4. Status: stand / crouch / prone, walk / run / sprint, aim; get in a vehicle. Facing should match the game's compass.
+5. Markers: with markers around, up to 6 rows; the compass target in amber; the arrows point where the markers are as you turn.
+6. Diagnostics: "Write HUD store" at full health, after a 6-8 m fall, after a bandage, after cycling items, after tracking
+   another quest, after the map; "Write inventory", use a bandage, again, cycle d-pad left / right, again. Send
+   bpvr_hud_store.txt, bpvr_inventory.txt and bpvr.log (`hud store: dump N vs N-1: ...`, `inventory: dump N written ...`).
+- Open: the screen's roll / turn defaults (step 1); the weapon slot names; the fire-mode / muzzle values; whether the gun hand
+  reaches the box comfortably (margin / depth); which HUD store ids hold health / injury (lead: float 0xAB) and the selected item
+  (0xA8, value offset by type); whether the item list is really comp+0x24 / +0x2E and which categories 2 / 3 are; item names.
+
+## Hands at the solve, solve rotation (2026-12-16)
+
+User: the gun "hitches and jump a cm or so" when the aim crosses straight ahead (static grip on or off), and moves "very
+choppy". Two workflow traces + a review (all code paths in game.cpp / stereo.cpp):
+- **Frame order:** the animation job (ApplyPoseEdits, point 6) runs BEFORE the frame callback; the callback reads the pose
+  (PlayerHeadPoint -> IkFrame builds s.target from g_worldHand / g_handRel of the PREVIOUS callback -> RebaseHandTargets on
+  the Head bone just read), and only then stereo samples the controllers (LatestHands -> SetHandTargets /
+  SetHandHeadOffsets). Image K = the pose solved before callback K with the eyes from callback K's head sample, so the
+  gun carried a controller sample 2 callbacks old (~70 ms at 28 fps).
+- **Stale rotation:** the solve used s.frameRot (the previous callback's entity rotation) for HeadBoneIk's capsule yaw,
+  root counter-turn dRoot, head delta and the hand targets, while the engine draws with the rotation of the frame being
+  drawn. The shooter-stance capsule holds ~7-10 deg off the head look, then catches up (near the middle of a sweep), so
+  the drawn body / hands / gun swung by the per-frame capsule step about the capsule while the decoupled view didn't.
+  Live check (11:30, "solve rotation" line): the solve's own read vs the drawn rotation 0.0 deg max; the old way up to
+  4.3 deg.
+- **Fix:** SolveRotationFrame (point 6, on foot, not in a scene) reads the entity rotation through EngineWorldTransform
+  (writer bits checked) -> g_solveRot (rejected if > 20 deg from s.frameRot); HeadBoneIk uses g_solveRot (also
+  g_hbFrameRotUsed, so stereo's rebase is identity). RefreshHandTargets (right before the arm IK): every valid target
+  re-expressed in g_solveRot's frame (conj(solve) * frameRot), then placed again from stereo::NewestHandRel (newest
+  LatestHeadAndHands sample, the callback's placement `place`, the eye offset turned by the headset's turn since the
+  callback: B * hmd_new * conj(hmd_K) * conj(B), B = headRot * conj(hmd_K)) on the Head bone as this solve posed it
+  (BoneModelOf chain walk), grab / ctrlPos / rot carried by dq = crNew * conj(ctrlRot). The off hand is not refreshed
+  while it carries a magazine (g_mrMagOut) or an attachment (s.attachHeld): those are placed at the callback from its
+  target. Settings kHandsNewestSample / kSolveFreshBodyTurn (Arm IK). Logs "hands at the solve (1 s)", "solve rotation
+  (1 s)".
+- **Left:** at 25-30 fps everything moving with the hands or the head steps at the game rate (rotation-only reprojection
+  on the Oculus driver; motion smoothing unsupported). Static grip calibration and the callback's grab tests still use
+  the callback's targets (mm-level).
+
+## Magazine pull, seat entry and seat neck (2026-12-16 evening; built + deployed 22:17)
+
+Status 2026-12-17 (user: "Works"; the 12-17 09:43-10:27 log, the only run of this build: 11 grabs, 10 pull / reseat cycles,
+10 magwell snaps reaching "the pulled magazine is at the hand's hold now"): WORKING -- the pull following the hand, the
+reseat arming, the magwell snap, and the seat entry spin (user: the driver-seat animation plays "with no additional
+spinning"). NOT exercised in that log: the click-back (the kPulling push-back below: 0 "pushed back in, it clicks into place"
+lines -- the 10 pull / reseat cycles were the kEmpty reseat path, "the pulled magazine reseated"; the user's "Works" may cover
+it, the log has no click-back event), the pouch snap's height fix and a full reload (0 let-go throws, 0 "game's reload asked",
+0 pouch grabs, 0 seats). The seat neck has only its reference-pose read logged.
+
+- **Pull (ManualReloadFrame kPulling):** the grab stores `grabHandInGun` = the hand in the gun root's frame. Each frame
+  `target = -dot(hand - (root.p + root.q * grabHandInGun), wellAxis)`: how far the HAND has moved down the magwell line,
+  not the magazine held rigidly off the wrist (a wrist tilt used to slide it). Stretch band kMagPullForceCm, default 0
+  under the new key MagPullStretchCm (was 1.5 cm). Click-back: `movedOut && pathS <= 2% travel && target < -max(band,
+  0.5 cm)` clears movedOut and keeps kPulling (no drop to kIdle, no re-grip). `!grip || broke` still go to kIdle.
+- **Reseat arm (heldGoingIn):** leftWell arms on `d > lockR || along < -(seatRange + 1 cm)`. Before, only d > lockR
+  (6 cm) armed it, so a magazine freed at 3 cm and pushed back stayed drawn seated (slideIn lockT = 1) but never seated
+  and was thrown + reloaded on release.
+- **Magwell snap (cameFree, kMagwellSnap < 2):** handInMag.p[2] = the gripped height (snap 1) or -kMagHoldCm[2] (snap
+  0); it used to be gripped + hold (doubled). The pouch snap got the same fix. snapFrom / snapTo are eased by
+  smoothstep((dist(asGripped, seatML) - pull) / range) while kEmpty && magInHand && !flying; done at f >= 1 (log
+  "the pulled magazine is at the hand's hold now").
+- **Seat entry spin (stereo.cpp seat frame):** the seat forward (kSeatFrom -> kSeat) and the zero-yaw turn (seatZ)
+  were two slerps, each taking its own way round (19:54 log: +177 and +95 left for a real 88 right). Now one slerp
+  from kSeatFrom to kSeat * zEnd, then the applied z turn taken back out: `k = Slerp(kSeatFrom, kSeat*zEnd, sm) *
+  conj(zq)`.
+- **SEAT NECK (HeadBoneIk, before WalkParents):** in a seat with BodyHandoffLevel() < 2, the neck's local rotation is
+  nlerped toward the reference pose's ([owner+0x1F0] bone s.neck, RefNeckLocalRot, cached per owner, retried every
+  0.5 s) by kSeatNeckAnimPct (default 0 = held). The view rotation already comes from the root (SeatHeadRotation), so
+  this changes only the Head bone's position = the eye anchor. The hold ramps in / out over kSeatTurnSeconds (review:
+  it switched in one frame at Boarding -> Seated, and SeatHeadSmooth restarts on that frame). Open: the rest pose may
+  drop the eyes on a leaning bike seat; if so, hold only the turn about the seat's up axis (dP = cur * conj(ref),
+  twist about the root's up in the chest frame).
+- **Review fixes (same build):** ExactLocalPose takes an optional PageCache and checks every hop; census Pieces reads
+  the resource id with a page check; play baselines slow to 5 min once the 40 summary lines are spent (logged once);
+  hudsrc BankFor keeps one entry per S up to 128 (oldest out one at a time), and the 12 decoded-text check lines
+  have their own counter.
+
+## Compass swipe + the swipe cycle (2026-12-17; built, deployed with the review fixes below, untested)
+
+User: "Compass works with priority, where aim pings, map beacons and guided mission markers appear on the compass. Please add a
+grip box to swipe though the markers just like our touch screen. It did initially pick up a marker to a item pickup in the world
+nearby, but after picking that up it hasn't done so again."
+
+### The box (game.cpp BodySlotsFrame; the wrist screen's page swap is the model)
+- `PanelGrabBox(oc, op, oq, wM, hM, marginCm, depthCm, center, q, sizeCm)` (after `kSlotCompass`): the wrist block's math moved
+  verbatim and now shared -- `vrhud::OpenVrToRig`, the 1 cm push (rig local -Y = out of the face), `QuatRotate(oc.ctrlRot)` +
+  `oc.ctrlPos`, `QuatMul` + `NormalizeQuat`, size {w + 2 margin, depth, h + 2 margin} cm (InGunBox axes: x the panel's right, y
+  into it, z its up). The wrist block now calls it.
+- The compass box: `vrhud::WatchPanelOffset(off)` (the watch's own placement formula, height = width) -> `PanelGrabBox` with
+  `VrHudCompassGrabMarginCm` (0-10) / `DepthCm` (2-30). Live only with VR HUD + compass + `VrHudCompassGrab` + priority > 0 +
+  `FirstPersonFeatures()` + the off controller's pose + `!s.twoHanded && !s.gripNow[off]` (the off hand free; `s.twoHanded` is only
+  ever true while the off grip is held, so the grip test alone covers the static grip too) + `vrhud::WatchShown()`.
+- The press (GUN hand only, `canTake`): `compassIn`, `compassTakes` = priority > the slot's score and > the NVG grab's when also in
+  the goggles' box. In both the wrist's and the watch's boxes: the higher priority, a tie the box whose centre is nearer the grab
+  point (`Dist3`); the loser logs nothing more (`lostToOther`). A box that lost to a slot / the NVG grab logs the REAL winner
+  (review fix: `winner` / `winnerPrio` computed once after the arbitration in the take order wrist -> compass -> NVG -> slot,
+  and `blocker` = what the box's priority didn't beat: the slot's score, else the NVG grab's; before, with the hand in both
+  boxes, the wrist's line could name the slot while the compass box took the press). Taken: `s.slotHeld[side] = kSlotCompass` (-4),
+  `TakePress(kByCompassSwipe)` (PressTaker appended). Release: <= the wrist's tap time ("Page swap: quick grip within", shared) ->
+  `hudsrc::SwipeCompass(+1)`; >= `vrhud::kWristHoldMs` (600) -> `SwipeCompass(-1)` (ignores the wrist's "Hold does" choice); else
+  nothing. After the loop `vrhud::NoteWatchGrab(hover, held, holdReady)` while the box is live or held. kSlotCompass < 0: no pad
+  mask, no slot view box (the overlay budget: 114 + 6 + 2 more boxes' 12 faces would pass SteamVR's 128), slotKeeps keeps the arms.
+
+### The swipe cycle (hudsrc.cpp, the game thread)
+- `SwipeCompass` -> `g_compassSwipe` (atomic); Frame: `step = ConsumeCompassStep() + g_compassSwipe.exchange(0)`, `via` "swipe" /
+  "dashboard" / "swipe + dashboard"; `CompassFrame(s, now, wanted, step, via, listButton, report)`. A step while the compass isn't
+  wanted is dropped (logged).
+- `MarkerState`: `cycle` (`CycleEntry` {h, M, desc, rank, dist}), `picked`, `pickMode`, `lastStepAt`. The cycle is [Auto, marker
+  1..n] in every mode. Order: `CycleRank` (PrioRank: Ping 0, Beacon 1, tracked Objective 2; else 3 + the category index), then the
+  distance at joining. `StepCycle`: fresh order (`SyncCycle(true)`) when empty or 15 s (`kCycleFreshMs`) since the last step, else
+  `SyncCycle(false)` (drop entries no longer candidates, insert new candidates where they sort); at = the shown target's place + 1
+  -- the pick's, or (review fix) Auto's own target's when Auto has one in the cycle; 0 otherwise; to = (at + step) mod (n + 1); from
+  Auto with a target a `to` of 0 goes on past Auto (`step > 0` -> 1, else n). Before, Auto was always place 0, so the first Next
+  re-picked cycle[0] -- under Priority almost always Auto's own target (the arrow didn't move, "Priority" -> "Picked"). to 0:
+  `picked = false`, `ChooseTarget(mode, "swipe: Auto")`; else the entry's candidate is the target, `picked = true`,
+  `pickMode = targetMode = mode`. Each finished scan with a non-empty cycle runs `SyncCycle(false)`. One marker: a step only
+  switches it between Auto and Picked.
+- A pick holds until: `Revalidate` fails ("gone"), it isn't a candidate after a scan (its category off / changed, off the game's
+  compass with that option, or gone -- `DropPick` says which), "Compass target" changes, or the marker manager changes. Then back
+  to Auto (`DropPick` logs, ChooseTarget runs on that path). Menus / the map (`!wanted`) keep a pick (`haveTarget` kept only when
+  picked); the first frame back re-checks it.
+- THE TARGET THROUGH A MISSED PASS (MarkerScanStep, before the sort): a compaction can move the target into a slot the pass has
+  already checked. A target not in `found` is followed by `Revalidate` (its own index), then that entry goes through `CheckEntry`
+  + the categories on + "only on the game's compass"; kept with the fresh reads when it passes (logged). Deviation from the plan's
+  "Revalidate passes": CheckEntry too, so a target the pass did see and filter out (category off, untracked, disabled, off the
+  game's compass) still leaves instead of being put back with its old category.
+- Labels: `s.compass.label` = the category (Other: + the kind) + " n/m" (its place in the cycle) when picked + " (area)". The note:
+  "Picked: ..." or the mode's Auto ("Priority: nearest" when Priority fell back to the nearest). Snapshot `compass.mode[24]` /
+  `compass.picked` (vrhud.h): "Picked" or the Auto name, set whenever the compass is wanted.
+- `kCompassTargetNames[1]` "Picked" -> "Nearest, held" (`ModeName(1)` the same; value and rule unchanged, the saved ini too).
+
+### Ping diagnostics (hudsrc.cpp `LogPingShapes`)
+- 12-17 09:43 log: #1283 "Ping" (82 m, there at the first scan after loading) went at 09:49:59.039, 0.7 s after the loot
+  interaction GRB.exe+4848008 started; #1284 (85 m) went at 09:50:19.055 with the gun pointer change after the weapon-pickup
+  interaction GRB.exe+4A3A428. The real aim ping #1314 appeared 0.2 s after an A press and lived at most 21 s. From 09:51:59 on
+  every scan shows Ping 0 -- no other item got a marker of this shape. MarkerCategory's fields (source 1, icon 0, world + compass
+  styles) can't tell them apart; the one real-ping dump record predates desc+0x08 / M+0x25C, and its owner vtable GRB.exe+46A1368
+  is also every map place's owner's. No discriminator proposed.
+- Now: each finished pass collects the Ping-shaped candidates (before the categories' filter, up to 32: `ScanPass::pings`);
+  `g_pingSeen` {M, desc, at, i, missed}. "appeared" (desc, desc+0x08 data id, kind, flags, M+0x25C..+0x25E, owner + vtable as
+  GRB.exe+X, distance, on the game's compass, "in the first pass: there at load"); "gone after X s" once missing from 2 finished
+  passes in a row. Cleared with the manager.
+
+### vrhud.cpp
+- `WatchShown()` (`g_watchShownAt`, stamped in the watch's visible branch only with an overlay handle, not failed, `hasContent`),
+  `NoteWatchGrab()` (`g_watchGrab` / `g_watchGrabAt`), `WatchPanelOffset()` (PanelOffsetPose of the watch's rows, mirrored like the
+  wrist; the watch loop now places the overlay with it: `FromPose(op, oq)`, the same R as PanelOffset).
+- `WatchView` gains `mode`, `picked`, `ring`. `DrawWatch`: the mode line (14 px; bold amber when picked) and, drawn last, the ring
+  (radius 120): 1 amber hover, 2 green held, 3 blue past the hold, 4 thin grey = the box live with "Show grip slots" on. The key
+  adds mode / picked / ring. The wrist screen's border gets the same state 4 (a 3 px grey frame). Mode line (review fix): it was at
+  cy-58..cy-36, BEFORE the opaque arrow, whose stem (radius 40-58, 7 px) crossed it with the target ahead. Now text box cy-38..cy-20
+  (inside the stem's inner end straight ahead; the distance's digits start ~cy-9), drawn AFTER the arrow on its own `PlateRound`
+  (text width + 12, max 136 px, cy-39..cy-18, radius 10): a diagonal arrow loses at most a corner under the plate.
+- SlotsPage: "Compass watch (gun hand)" / "Tap next, hold back" (the compact page's 12 cells can drop it).
+- The report line adds the compass mode / picked, the watch shown / hidden and the swipe box state.
+
+### Settings (Weapons column, "VR HUD", after "Previous compass target"; default_settings.h VR HUD chunk)
+
+| Key | Label | Default |
+|---|---|---|
+| `VrHudCompassGrab` | Compass swipe: quick grip on the watch ("gun hand: tap next, 0.6 s hold back") | 1 |
+| `VrHudCompassGrabMarginCm` | Compass swipe: box past the edges (0-10 cm) | 2 |
+| `VrHudCompassGrabDepthCm` | Compass swipe: box depth (2-30 cm, "through the watch") | 8 |
+| `VrHudCompassGrabPriority` | Compass swipe: priority (0-10; "slots 3-6, NVG 7, page swap 8"; 0 = off) | 8 |
+
+EntryVisible (before the VrHudCompass / VrHudWrist prefix rules): `VrHudWristGrabTapSec` (shared tap time; note now "= the next
+page / marker") with (wrist && its page swap) || (compass && its swipe); the `VrHudCompassGrab*` tuning rows only with the swipe
+on. `VrHudCompassNext` / `Prev` (same keys) notes: "the marker after the one shown (= the swipe)" / "the one before (= a hold on
+the watch)" (review fix; were "Auto, then each marker ..." / "back one ...").
+
+### Log lines (all capped)
+- game.cpp: `compass swipe: <hand> hand on the watch (let go within 0.35 s = next marker, after 0.6 s = previous)` (300); `compass
+  swipe: <hand> hand let go after X s -> next marker | previous marker | nothing (between a tap and a hold)` (300); `compass swipe:
+  ... in the watch's box, but the swipe's priority N is not above <slot>'s priority N | the NVG grab's priority N -- <the wrist
+  screen's page swap | the NVG grab | slot | nothing (no slot there)> (priority N) takes the press` (50; the wrist screen's line
+  the same shape, `the page swap's priority`, naming the compass swipe when it won); `grip boxes:
+  <hand> hand in both the wrist screen's and the compass watch's boxes -- <which> takes the press (priority W / C[, the nearer
+  box])` (50).
+- hudsrc.cpp: `compass: <via> next|previous -> #N <cat> kind 0xK at D m (picked j/n; Auto = <mode>)` and `-> Auto (<mode>)[ -- no
+  markers in the categories on]` (300); `compass: swipe order (n): Ping #1314 11 m, Beacon #1305 179 m, ...` (fresh order, up to 6;
+  100); `compass: picked #N <cat> (kind 0xK) gone (failed its re-check through the list) | left the candidates (its category is
+  off) | left the candidates (its category changed, or not on the game's compass) | dropped: Compass target changed -- back to Auto
+  (<mode>)` (200); `compass: no marker manager | the marker manager changed -- the pick #N <cat> dropped` (20); `compass: Next /
+  Previous (<via>) dropped -- the compass is off (menu / VR HUD off / not first person)` (10); `markers: the target #N <cat> was
+  missed by this pass (moved by a compaction) -- kept: it passes its re-check` (50); `markers: Ping-shaped marker #N appeared[ (in
+  the first pass: there at load)]: desc ... id ... kind ... flags ... +0x25C .. .. .., owner ... (vtable GRB.exe+X), D m, game's
+  compass 0|1 (M ...)` and `markers: Ping-shaped marker #N (M ...) gone after X s` (100 together).
+
+### Test
+1. Compass on, Priority. Look at the watch: the mode line says "Priority" just above the distance; walk toward the target (arrow
+   straight up) -- the line stays readable. With "Show grip slots" on, a thin grey ring = the swipe box is live (the wrist screen
+   gets a thin grey border the same way).
+2. Gun hand into the watch: the ring turns amber. A quick grip: "Picked" in amber and the marker AFTER the one Auto showed (Auto
+   on Ping 1/3 -> "Beacon 2/3": the arrow moves); the log `compass swipe: right hand on the watch ...`, `... let go after 0.2 s ->
+   next marker`, `compass: swipe order (3): ...`, `compass: swipe next -> #... (picked 2/3; Auto = Priority)`. Tap again: 3/3,
+   then back to Auto ("Priority"), then 1/3. A hold from Auto on 1/3: 3/3 (the one before, round past Auto).
+3. Hold 0.6 s (the ring turns green, then blue) and let go: back one. Between 0.35 and 0.6 s: nothing.
+4. Grip the handguard with the off hand: the ring goes away (the box isn't live). Same while the off hand holds a magazine.
+5. Pick a beacon, open the map / a menu, come back: still picked. Remove the beacon: `compass: picked ... gone ... -- back to Auto
+   (Priority)`. Pick a marker and change "Compass target": `dropped: Compass target changed`. Pick one and turn its category off:
+   `left the candidates (its category is off)`.
+6. Dashboard "Next / Previous compass target" in Priority: they step the same cycle (`compass: dashboard next -> ...`).
+7. Ping diagnostics: place an aim ping near a loot item / a weapon on the ground (one that gets a "Ping" marker) and press "Write
+   marker list" while both exist; send bpvr.log (`markers: Ping-shaped marker ... appeared / gone after`) and bpvr_markers.txt.
+- Open: should the compass hold follow the wrist's "Hold does" choice (now always previous)?; a separate, longer hold?; Picked ->
+  "Nearest, held" rename (display text only); should a menu reset a pick?; loot on the compass (a category once a dump names it)
+  vs keeping item markers out of Ping. (Resolved by the review fix: the first Next from Auto goes to the marker after Auto's.)
+
+## Scene double and the bokeh depth of field (2026-12-17; built, deployed with the review fixes below, untested)
+
+User (census v2 run, 12-17): the conversation body "that is not idle animated and part of the conversation does have a head, but it
+isn't wearing my headgear (cutscenes seem to always remove it) / There was not visible body under me / With third person off the camera
+stays in the same position as on ... the blur is gone"; a second NPC "never had any blur". Files: game.cpp (`scenedouble`, census
+fixes), game.h, stereo.cpp, nvg.cpp / nvg.h, hudeye.cpp / hudeye.h, postfx.cpp, settings.h / .cpp, default_settings.h,
+shaders/bokeh_copy.hlsl + build_bokeh_copy.cmd + bokeh_copy_ps.h. Evidence: bpvr.log 10:25-10:27 (four talks: NPC A and NPC B, third
+person on and off) and bpvr_prev.log (12-16 evening).
+
+### Evidence: the scene double
+- The real player entity never moves in a talk (00000247144A2180, censuses 2-7: -3870.62 3053.03 458.69); from 5.3 s in the game
+  hides one of its pieces. The eyes rode that frozen head (census: its model Head 0.04-0.25 m from the eyes' head point).
+- The double is a NEW character entity (vtable `GRB.exe+46A1368`) the game makes for the talk and frees after it; its pose owner's
+  `[owner+0x10]` = itself.
+  - A-on `0000024719AE49F0` (census 3, appeared between 0.3 s and 5.3 s): 1.9 m from the player, model pose 588 bones (the player 596),
+    21 mesh pieces, 20 of the player's 27 ids, 17 not the base body's; GONE after the scene. A-off `000002471F7132A0`: same shape and
+    spot. B-on: none at 0.3 / 5.3 s; at 10.3 s, in the theater part (theater 1 of 95 playing), `00000246CF10A190`: 518 bones, 16
+    non-base ids, 4.6 m. B-off `000002471F7AC800`: 588 bones, 17 non-base ids, 1.0 m.
+  - The NPC is swapped for a scene copy too (A: 464-bone `0000024795488360` -> `0000024719C08B20` / `0000024758F38D60`).
+  - NPCs share 0-3 non-base ids. "Bone count within 16" alone would miss B's 518-bone theater double: the test is 8+ non-base ids.
+
+### `scenedouble` (game.cpp, after `scenecensus`)
+- Settings: `kConversationSceneDouble` (key `ConversationSceneDouble`, Game effects, default 1, note `gSceneDoubleNote`: "looking
+  (search N; F whole-memory)" / "found, X m away" / "now: in its head" / "not found (40 searches)" / "not looking: nothing would use
+  it now" / "no scene now" / "off"). Runtime flags (no ini):
+  `gSceneDoubleEyes` (the eyes are in it, stereo.cpp), `gConvDoubleWanted` (third-person-off conversation page, held 0.5 s).
+- `Step(stereo)` = `SceneDoubleStep`, game thread, from HudScaleFrame after `SceneBodyCensusStep` (forward-declared there and in game.h).
+  Scene = the setting && (`gConversation` || `CutsceneOn()` || `gConvDoubleWanted`). At its start: a new generation (`g_gen`; older
+  results dropped), the state forgotten, the first search at +0.3 s. A worker's result is adopted when none is kept or it has more
+  non-base ids (the old one's pieces shown again first). `g_dropped` (16, oldest out): {entity, `searches` started when it was let
+  go}; a result for that address is refused only when `r.search <= searches` (review fix: it used to be refused for the rest of the
+  scene, silently, so a double the game re-made at the same address for the next theater part was never taken; a search begun
+  after the drop re-checked vtable / ids / pose owner / Head itself; the refusal logs once a scene).
+  Validation: the vtable every frame (page-checked); every 0.5 s `scenecensus::Pieces` >= 8 non-base ids of `meshhide::g_cur` and
+  within 12 m of the player; a failure lets it go (pieces shown again, or forgotten unwritten when the vtable is gone) and searches
+  at once (the back-off reset). At the scene's end: pieces shown again, everything forgotten.
+- SEARCHES (review fixes): only while a CONSUMER exists -- `stereo && (gConvDoubleWanted || (gSceneView && kSceneHeadView &&
+  UserViewProfile() != 0))` (the reviewer's formula without `stereo` on the first term: its only reader, UpdateEyesLocked, runs
+  only once stereo is set up); none = no search (a kept double is still validated), the note "not looking", one log line a scene
+  after 1 s. Due while none is kept (`nextSearchAt`) or the theater's playing count changed (read every 0.25 s; resets the
+  back-off); one at a time; 40 a scene. The worker posts `Done` {search, gen, found, full} with its result under `g_mutex` (read
+  together); at a search's end with no double kept `nextSearchAt = end + min(1000 << min(empty-1, 3), 8000)` ms -- 1, 2, 4, then
+  every 8 s (before: due 1 s after the last STARTED, so ~3 s whole-memory passes ran back to back, up to 40 a scene, also in flat
+  cutscenes and with the head view off). Whole-memory passes: `kFullCap` 4 a scene (`Job::allowFull`), then the hint regions only
+  (logged once a scene).
+- `Worker(Job)`: `ScanSorted({GRB.exe+46A1368})` over the hint regions (200000 hits), then, if nothing passed and `allowFull`, all
+  private RW memory (2000000 hits). HINTS (review fixes): `g_hints` = {address, AllocationBase} of the doubles adopted this session,
+  one per allocation (a newer one in the same allocation replaces it), 8, the oldest out; the job carries the player's address +
+  these, and the WORKER makes the regions afresh (`HintRegions`): `HintRegion(a)` needs a in committed private PAGE_READWRITE memory
+  now, then spans the whole allocation from `AllocationBase` to its last region (walked with VirtualQuery while `AllocationBase`
+  matches, `kHintWalk` 4096 regions) -- VirtualQuery(a)'s own region started at a's page, so a double allocated lower in the same
+  heap segment was missed and the search fell through to the whole-memory pass -- clipped to a 256 MB window round a inside the
+  allocation; overlapping regions merged. `ScanSorted`'s regions path now queries each region again as it reads it and reads only
+  its MEM_COMMIT / MEM_PRIVATE / exactly PAGE_READWRITE runs (as the whole-memory path; before it read the stored {base, size}
+  blind, so a region released and reused for a thread stack could have its PAGE_GUARD page consumed by the SEH read). The dropped
+  magazine's hint regions (`DropSearchThread`, `RegionOf`) go through the same path and get the same check. Each hit,
+  sorted / unique: not the player, 8-aligned, `pages.Ok(e, 0xB0)` and the vtable again; `EntPos` (link `[e+0x10]` and the block
+  page-checked) within 10 m; `scenecensus::Pieces(..., &pages)` >= 8 non-base ids; `ExactLocalPose(..., &pages)` owner with
+  `[owner+0x10] == e`; `scenecensus::ModelHead(owner, Crc32("Head"), ..., &pages)` with >= 100 bones. Best = most non-base ids, then
+  nearest. Posted under `g_mutex`.
+- `ReadChain`: `[owner+0x1F8]` (page-checked to +0x250, the skeleton to +0x78, the first bone), the records `[[pose+0x240]+0x70]`
+  (16 bytes each: parent = word 0, CRC32 name = words 6-7), the Head's ancestors (a root = parent 0xFFFF or >= itself, as
+  WalkParents), and the reference `[owner+0x1F0]`: the path's rotations composed from the root at `kRootBaseFacing` (as ExactHeadPoint).
+  No reference: the player's `g_headBoneRefRot` (logged). Re-read when the owner or the local pose pointer changes; a failure is
+  retried after 0.5 s.
+- `ReadHead` / `HeadView` = `SceneDoubleHeadView` (once a frame, `g_frame`): the path's 32-byte bones composed (pos + parent.q *
+  local.pos, parent.q * local.q); its frame = `EngineWorldTransform(ent)` (the node page-checked to +0x74, the block's writer bits
+  clear), else the block read directly; `MatrixQuat(rows, g_frameColumns)`. NOT `EntityRotation`: its "character transform" line
+  logs each change of entity, and the player's is read every frame too. World Head = `BoneWorld` with flag bit 26 cleared, rotation =
+  frame * (model q * conj(ref)). Torn-read guard: a jump over 0.5 m from its frame held up to 3 frames. A failed read while the same
+  double is kept gives the last good one for 0.25 s (a third-person-off scene view would otherwise end and take its straight-ahead
+  again). Once per double: its Head against its model pose's `[owner+0x200]` Head (the engine's placement) -- a check of the chain.
+- `HideStep(want)`: the double's components `[e+0x90]` / u16 `[e+0x9A]` 1..256, page-checked, vtable `GRB.exe+45E2BD0`, id
+  `[[c+0x38]+0x10]`; ids = `meshhide::g_pieces` with `want && headPath` (the player's profile's head pieces). Bit 0x04 at `+0x58`
+  set when clear (tracked in `g_hidden` as (comp, id)), cleared on ours otherwise; a component with another id: our bit off,
+  forgotten; one no longer in the list, or the entity not reading as the double: forgotten unwritten. `SceneDoubleHideNow()`:
+  stereo.cpp on the frame the eyes enter. The only game-memory write here; the same kind MeshHideStep makes on the player.
+  ENTRY FRAME, THIRD PERSON ON (review fix): MeshHideStep runs before UpdateEyesLocked, and with the temporary Third Person
+  profile in force it builds with head mode 0 until `gSceneHeadView` (raised in UpdateEyesLocked, the same frame the eyes enter)
+  makes it use the user set next frame -- so HideNow found no ids and the head showed for a frame. Now meshhide `Rebuild` keeps
+  `g_userHeadIds` (want && headPath, sorted) whenever it built with the user's own settings (`g_piecesUser = userSet ||
+  !gTemporaryProfile`; empty kept too: the user's head mode 0 hides nothing), and HideStep takes those while `!g_piecesUser` (one
+  such rebuild this session: `g_userHeadIdsOk`; else the current list, as before). The hidden line then adds "your own profile's,
+  kept from its last piece list". (The reviewer's other option, an "armed" frame before the eyes move, would delay the entry.)
+- Census fixes (`scenecensus`): `kDoubleIdsAny = 8, kDoubleBoneSlack = 16`; BODY `dbl` = 100+ bones && (8+ non-base ids || (bones
+  within 16 of the player's && 5+)); the pose-owner scan takes bone counts within 16 (was exact); both labels ` -- LIKELY A SCENE
+  DOUBLE of the player (B bones to its P; N of its non-base piece ids)`; `Snap::doubleEyes` -- with the eyes in the double, the
+  eyes' head point is its last Head (`scenedouble::LastHead`) and the header says "on the scene double's head".
+
+### stereo.cpp
+- FrameUpdate (after `g_convSceneHeld`): `gConvDoubleWanted` = the page 0x17 with third person off (held 0.5 s through its drops) &&
+  the setting && `FirstPersonFeatures()` && `UserViewProfile() != 0`.
+- UpdateEyesLocked SCENE VIEW: `dblConv = gConvDoubleWanted && !gSceneView`; `dblRead` = the setting && (gSceneView || dblConv) &&
+  `SceneDoubleHeadView`; `scene = gSceneView || (dblConv && dblRead)`. Head view when `(dblConv && dblRead) || (kSceneHeadView &&
+  UserViewProfile() != 0 && (dblRead || (haveHeadPoint && HeadBoneWorldView)))`, the double's head used when read; `inHead` = always
+  with dblConv, else the camera within kSceneHeadMeters (+0.5 to leave) of that head. A switch between the player's head and the
+  double's is a new head view (`headYaw`, `startHp` again). `gSceneDoubleEyes = headView && dblRead` (false outside a scene);
+  `SceneDoubleHideNow()` on the frame it rises.
+- HEAD BONE block: with `gSceneDoubleEyes && gConvDoubleWanted && !gSceneView` (`dblKeep`) anchor / headRot / headOffset are saved
+  before it and put back before `right / forward / up` -- it still runs for the real body (pose read, body IK, hands); the AER pair
+  already holds the scene-view values.
+
+### The blur: the game's bokeh DoF (nvg.cpp, hudeye.cpp)
+- SHADER NAMES: the ShaderId (DXBC checksum bytes 4..11, little-endian) of every container export `sg_<name>_ps` that has a
+  `g_<name>_ps_size` (nvg.cpp `ReadNamesRaw` / `ReadNamesFrom`, in TakePrintsFromFile while the file is mapped; ~2400). Ids:
+  `5944C1A4341D9F70` TextureMulColor_ps (cb_g_DirectDisplay, point sampler: a plain textured quad), `1F2C22C5C55F489F` BokehDOFWeight_ps,
+  `A8EEDDA39BA9728A` BokehBlur2_ps, `4DD4642564FC4987` TemporalAA_ColorBoxYCoCg(_Clamp)_ps, `E41C66E462632E51` PassThrough_ps /
+  Texture_ps, `BFC7637642ADE693` LightFlare_ps (full list: scratchpad wf4/conv/shader_ids.txt). API `ShaderIdName(id)`,
+  `ShaderName(ps)`, `ShaderNamesReady()`.
+- The bokeh: BokehDOFWeight (t0 t_DepthBuffer, t1 t_SourceTexture0, cb5 cb_g_DOF: colour * 16 * CoC, CoC = clamp(|P.x / depth + P.y|
+  * P.z, 0.075, 64)), BokehBlur1AB(_HQ) (two targets), BokehBlur2(_HQ) (t0 depth, t1, t2 -> (sum / weight) * 1/16, alpha 1/16). It
+  drew only in third-person talks (dlgcam GRB.exe+20E4FC0 / director GRB.exe+20E7A30 running): 12-16 19:43:57 BokehDOFWeight 1102
+  draws, 19:45:15 BokehBlur2 2742 draws, never in play; with third person off none. 12-17: A-on 19 passes (16 listed = A-off's
+  16; the 3 hidden by the 16-line cap = the bokeh by draw count), B-on's 6 hidden passes < 816 draws each (at most a short bokeh:
+  "never had any blur"). Neither postfx gate covers it (DofEnabled answered off by the game; the depth range blur never drew).
+- nvg.cpp `kBokehNames` {BokehDOFWeight, BokehBlur1AB, BokehBlur1AB_HQ, BokehBlur2, BokehBlur2_HQ} fingerprints + `Track()` (as the
+  blur shaders), `MatchBokeh` in HookedCreatePixelShader; `BokehStage(ps)` 1 / 2 / 3.
+- hudeye.cpp `BokehDraw<K>` from DrawDetour after the backdrop skip: links by resource across contexts (`bokehdof::g_links`, 8:
+  {target, the scene's SRV referenced, its resource, Present no.}, let go after 2 Presents at OnPresent): Weight RT0 -> its t1;
+  Blur1AB RT0 / RT1 -> its t1's scene; Blur2's scene = its t1's. Gate: in a conversation / cutscene `!kDepthRangeBlur`, else
+  `FirstPersonFeatures() && !kDepthOfField`. Blur2: blend on RT0 -> skipped; RT0 == the scene -> skipped (in place); same w / h,
+  1 sample -> `BokehCopyDraw`: the mod's copy PS (`g_bokehCopyPs`: Load at SV_Position, alpha 1/16 as BokehBlur2's) and the scene
+  at t0 via the originals, the game's draw args, the NVG cut wrap; the real PS (PSGetShader) and t0 put back; else left. The copy PS
+  is made once from the context's device. `RecentBokehReplaced()` (2 s) -> postfx `gDrbNote` "off; bokeh replaced".
+- SkipConversationBackdrop: a bokeh stage is never skipped or learnt there (its last pass's target would be left unwritten).
+
+### The backdrop learner (hudeye.cpp)
+- `Learnable(id)` = no engine name, or a name with Blur / Bokeh / DOF. Learning AND the "new to the baseline" skip need it; a known
+  id needs it to be skipped. `LoadBackdropIdsAsync` drops saved ids that aren't (waits up to 5 s for the names; saves the file).
+- Forget race: on 12-17 `5944C1A4341D9F70 drawn in gameplay -- forgotten` came at 10:25:24.104, 18 ms before `menu page 0x17 up`
+  (the conversation's first frame drew while `g_baseLearn` was still true) -- the same draw put it in `g_convBase`. Now a learnt id
+  is forgotten only after drawing in 30 separate Present frames of real play (`g_playChecked`: ps -> {id, last Present, frames});
+  every baseline insertion is kept with its time (`g_baseRecent`) and those of the last 1.5 s are dropped when a scene starts.
+- Summary: 40 pass lines (was 16), each with its name; `g_convPasses` 48 / 64 (was 24 / 40); after the list `conversation backdrop:
+  new since the last <kind>: <names>; gone: <names>`.
+
+### Log lines (all capped)
+- `scene double:` (80 a session): `a conversation|cutscene began -- looking for the player's stand-in`; `FOUND entity E (B bones, the
+  player P), N mesh pieces, S of the player's I ids (K not the base body's), D m from the player, its Head H m from the player's
+  head; T ms into the scene (hint-region|whole-memory pass, search N, M ms)`; `search N found the same entity E again`; `none yet
+  (search N: C entities within 10 m checked, best K non-base ids; hint regions + whole memory | hint regions | hint regions only:
+  the whole-memory cap, X MB of hint regions; M ms)` (searches 1, 6, 11, ...); `entity E replaces F` / `entity E (search N) not
+  taken`; `entity E (search N) not taken -- it was let go in this scene after that search began (a later search may take it
+  again)` (once a scene); `4 whole-memory passes in this conversation|cutscene -- the hint regions only from now (the player's and
+  N double(s)' memory)` (once a scene); `no search now -- nothing would use the double (stereo is off: a flat scene | no scene
+  view: ... | "Scenes: stay in your head when close" is off | your own view profile is Third Person)` (once a scene, after 1 s);
+  `entity E dropped (why) -- looking again`; `the reference pose's Head rotation read from its own reference
+  pose | NOT read ...: the player's used | NOT read (nor the player's)`; `its Head read through its own parents at ..., D m from its
+  model pose's Head [owner+0x200]`; `its head moved D m in a frame and stayed there: following it`; `N head piece(s) hidden on the
+  double (why; ...)` / `N head piece(s) shown again (why)` / `... forgotten unwritten`; `the scene ended -- entity E let go`; `40
+  searches in this conversation -- no more`.
+- `scene view:` `the eyes are on the scene double's head | on the player's head | back on the scene camera (scene camera D m from
+  the scene double's | the player's head, ...)`; `the eyes moved to the scene double's head (D m from the player's head; scene camera
+  C m from it, limit L m[ -- third person off: always in it])`; `the eyes moved back to the player's head (the scene double isn't
+  readable now)` (200 together); the 2 s `head at` line names the double's own frame or the player's frame source.
+- `depth of field (scenes):` `N of 5 bokeh shader fingerprints read`; `shader NAME made (P)`; `NAME draw 'D' N verts, RT0 ..., t1
+  ..., blend B -- linked ... | REPLACED by the sharp scene | skipped (...) | NOT replaced: ... (left) | left: ...` (once per pass per
+  scene, 40 a session); `that conversation|cutscene's bokeh: weight W, blur1 X, blur2 Y draws; R replaced (S skipped, L left; ...)`
+  (100); `the copy shader couldn't be made`.
+- `shader names: N engine pixel shaders named from the container file (K ids shared by more names)`.
+- `conversation backdrop:` `id X is NAME, an engine shader -- not a backdrop: dropped`; `N pass(es) first seen in the 1.5 s before
+  this scene dropped from the baseline (its lead-in)` (40); `shader id X (NAME) drawn in 30 frames of gameplay -- not the backdrop:
+  forgotten`; pass lines with `(NAME)`; `new since the last ...: ...; gone: ...`.
+
+### Decisions on the open questions
+1. The hide bit on the double: written (bit 0x04 at +0x58, only on components validated that frame, tracked and cleared again) --
+   heap data, the same write MeshHideStep makes on the player; without it the double's face / hair show from inside its head.
+2. The late double: an instant switch (no fade). A fade needs render-side work; the dialogue camera's own cuts are instant too.
+3. Coop: no "absent at the scene's start" requirement (a double made before the first search, 0.3 s in, would be missed). A
+   teammate with the same gear within 10 m could be taken; the most non-base ids wins, then the nearest. Watch the FOUND line.
+4. The bokeh layout: blend -> skip, in place -> skip, same size -> copy, else left and logged. Next if `NOT replaced: its target
+   isn't the scene's size`: a sampled (scaled) copy. If the blur stays while `REPLACED` is logged: the blur hunt diagnostic.
+5. A-on's 3 hidden passes are inferred to be the bokeh; the raised cap and the names in the next log confirm it.
+6. The gate reuses "1st person + scenes: depth blur" (DepthRangeBlur, default 0 unchanged: no new key).
+7. Third person off: gated only on the new setting, not on "Scenes: stay in your head when close" (that one is about the dialogue
+   camera's distance, which third person off doesn't have).
+8. TextureMulColor: no longer learnt or skipped as "new to the baseline" (`Learnable`). Earlier sessions skipped it; if a
+   conversation's UI element (bars, a fade) came back, that was it.
+9. Who adds the bokeh (a second DoF object or a cinematic adder; the shader set registered around GRB.exe+792970) is not traced;
+   the render-side replacement doesn't depend on it.
+- Plan deviations: the copy shader writes alpha 1/16 (BokehBlur2's constant alpha) rather than the scene's; the frame fallback
+  reads the block directly instead of `EntityRotation` (log spam); `SceneDoubleHeadView` holds the last good read 0.25 s;
+  SkipConversationBackdrop never skips a bokeh stage; a known id must be `Learnable` to be skipped.
+
+### Test
+1. Talk to NPC A and NPC B with "Conversations in third person" on, then off. Say where the eyes are (frozen head vs the stand-in's,
+   1-2 m apart), whether any face / hair shows from inside, and whether the blur is there.
+2. Send the `scene double`, `scene view`, `depth of field (scenes)`, `shader names` and `conversation backdrop` lines.
+3. If no `FOUND`: the `none yet` lines' "best K non-base ids" say how close it came. If `REPLACED` is logged and the blur stays, or
+   `NOT replaced`, say so (next: the blur hunt / a sampled copy).
+4. Review fixes: with third person on, the first frame in the double's head shows no face / hair (the `hidden on the double` line
+   says "your own profile's, kept ..." on that frame). A flat cutscene (Cutscenes = flat) logs `no search now -- ... stereo is off`
+   and no `none yet` lines. A talk without a double: the searches space out (1, 2, 4, 8 s after each end), at most 4 whole-memory
+   passes, then `the hint regions only from now`. A theater part that re-makes the double: FOUND again (no silent refusal), or the
+   once-a-scene `not taken -- it was let go ... after that search began` line followed by a later FOUND.
+
+## Manual reload cleanup (2026-12-17; built, deployed with the compass / scene double review-fix build)
+
+User: "clean up any old/unnecessary code surrounding magazine grips and reload while preserving exactly how it functions".
+Behaviour-preserving: no setting added or removed, no default changed, every state-transition log line kept (some lose
+their diagnostic tails). ManualReloadFrame 1511 -> 1378 lines, game.cpp 31820 -> 31293.
+
+Removed (dead):
+- `moveToHand` (the lambda in ManualReloadFrame; never called) and the comments naming it.
+- SKIP TO THE DROP's leftovers: `g_reloadFastUntil` (only ever stored 0), `g_reloadFastCalls`, `State::ffAt`; and
+  `g_reloadSeatAt` (stored at FINISH AT THE SEAT, never read).
+- The first dropped-magazine search's leftovers: `EntityOfComp` (no caller), `g_dropKnown`, `DropFind::full`.
+- `IkShared::holsterChestPos` (written at point 6, never read; `s.holsterChest` stays for its one-time log).
+
+Removed (settled diagnostics, logging / reads only):
+- RELOAD ACTION WATCH (`ReloadActionFrame` with "Reload trace (test)": ReloadActionScanThread's full-memory scans,
+  LearnReloadActionPath / ReloadActionByPath, `g_raFound` / `g_raPath` / `g_raCaught`, the +0x100..+0x17F change log).
+  ReloadActionFrame now only stores `g_raIds` (STACK CATCH, SigFindAction). Kept: kReloadActionVts, g_raPullAt,
+  g_raCaughtWin, g_mdVtCopy, IsReloadAction(Vt), LikelyHeap, LogReloadBoneRef (the CAUGHT line).
+- ANIMATION REQUESTS at the reload press (`SigOpenWindow("reload press")` in ReloadTraceOpen: up to 200 request lines + 40
+  stack walks per reload, no toggle). The other windows (ADS edges, boarding / leaving a seat, Record) stay; SigHit's
+  reload-animation drop has its own 1 s window from g_raPullAt.
+- WHO POSES THE GUN (InstallGunMagHook's component dump under Investigation traces); InstallGunMagHook lost its unused
+  playerEnt / playerOwner parameters.
+- The write-survival counters: the per-frame bone check (`r.checks` / `r.held` / `r.wrote`), `GunMagCounts` with
+  g_gunMag.applied / viaPlayer / failed / survived / lost, and the dropped magazine's `dropChecks` / `dropHeld`. Kept: the
+  followWorks test (gunHook), r.saved / r.written (restoreBone), dropWrote / dropWritten / dropFrames.
+- GAME RE-HIDE WATCH (the per-reload re-hide counters and their three log lines). Kept exactly: the shown piece's per-frame
+  `Read +0x58; if (f & 0x06) Write f & ~0x06`.
+
+Factored (same statements, same order, same mutex):
+- `stageTarget(inGun)`: the GUN MAGAZINE IN THE HAND target publish (SEATED HOLD, publishMove, the flight, the pouch).
+- `endFlight()`: `r.flying = false` + `g_gunMag.flying = false` (THE GAME DIDN'T RELOAD, the flight's end, the pouch grab
+  under its `if (r.flying)`).
+- `holdGrabOff(baseQ, gripped, snap)`: THE HOLD shared by THE MAGWELL SNAP and THE POUCH SNAP (the pouch's redundant `h`
+  went: it equalled gripped for snap 1).
+
+Comments: the MANUAL RELOAD header rewritten to the current flow (both paths: gunHook and the fallback); SKIP TO THE DROP's
+labels renamed THE GAME'S DROP (what gameDropSeen / noDropSeen / g_gameDropAt drive); g_mdAction's sources (the STACK CATCH
+and SigHit's reload-animation drop); ManualReloadFrame's stranded description moved onto it; the DroppedMag / ManualReload
+settings.h comments; the long narratives (GUN DROPOUT GRACE, GUN CHANGE CLEANUP, RELOAD ACTION ALIVE, HudMagPublish, THE
+GAME DIDN'T RELOAD, NO GAME DROP) condensed, their labels and the cited review ids (game-1 F5 / F6) kept.
+
+Kept on purpose: the "Reload trace (test)" row (the trace stubs outside first person, call logging, tracing the dropped
+magazine); the "Log body / ADS / shot / gun traces" row (its other traces, ATTACHMENT STATES included); the dropped-magazine
+fallback and its search (the first pull on a newly seen gun runs before the stage write is seen to hold); Magazine drop
+(MagDropHold) and the trace stubs it needs.
+
+## Head height vs head pitch (2026-12-17; built, not deployed, untested)
+
+User: looking around "seems to affect the height of my skeleton ... I'm fairly certain that it's just the head lowering when
+looking down or too high up, as side to side feels fine ... maybe a small 'head deadzone' that acts as a height deadzone?"
+Workflow wf5 (analyst + adversarial check). Findings: no double-counted pivot arc (eye = H_anim + place * (p_hmd - p_ref*):
+the rotated eye offset cancels while T_anim = I, i.e. HbAnim3* / HbAnim4* = 0); the vertical FOV is exact. The real cause
+is the REFERENCE: the standing eye height was measured on the raw headset z, which moves with pitch by the eye offset's arc
+dz = e_y sin(p) - e_z (1 - cos(p)) (+2.7 cm at 15 deg up, -3.1 at 15 deg down), and the auto estimator was a top-end tracker
+(rise tau 2 s, fall tau 60 s, |forward.z| < 0.26), so a look up ratcheted it up (log: 89.0 -> 89.5 -> 90.0 cm after one
+recenter; 373 of 497 "head bone ik" lines "down 1-3 cm"). View height = H_anim.z + e_z + (hmd.z - standing): every cm of
+bias lowers the view (it rides the Head bone) and drops the hips; a reference too low gives a target the hips can't rise to
+(a miss). Secondary: the Head bone's translation was one game frame late (the solve runs before the callback).
+
+### Fix A: pitch-free standing height (stereo.cpp; not a setting)
+- `ActiveEyeOffset()`: kHeadBoneEyeCm in FIRST PERSON HEAD BONE (HeadBonePivotDiff's e), else (0, kEyeForwardCm, kEyeUpCm)
+  (the other profiles' lean head point). `LevelEyeHeight(hmd) = hmd.z - (R_hmd e).z + e.z`.
+- The standing-height button (also pressed by every recenter through PressRecenterStanding) stores round(LevelEyeHeight)
+  and seeds the estimator (g_autoStandEst + g_autoStandReset). Log `head base: standing eye height set to %.1f cm (level
+  look; raw %.1f, pitch %+.0f)` (pitch = asin(forward.z) of the headset).
+- Auto estimator (kAutoStandingHeight): the 15 deg gate kept (the check: e != the real neck pivot at large pitch, so a wider
+  gate brings the bias back). Samples: LevelEyeHeight while |forward.z| < 0.26, hmd.z > 0.3, its speed (low-passed, tau
+  0.3 s) < 5 cm/s and not more than 5 cm under the estimate; averaged into 1 s bins; the estimate = the MEDIAN of the last
+  21 bins (even count: the mean of the middle two). The button seeds 3 bins with its value. Symmetric: one transient bin
+  can't move it either way. kStandingHeightCm starts moving when the rounded estimate differs by >= 1 cm and then steps
+  toward it by at most 0.5 cm per finished bin until it gets there (no height yet, 0: taken in one go); saves <= every
+  30 s, as before. Logs `auto standing height: %.1f cm (level look; the median of %d s of level, still looks: %.1f cm)`
+  (every 2 cm up and at the end of a move up) and every step down: `auto standing height: down a step, %.1f -> %.1f cm
+  (the median ...)` (<= 300 a session).
+- (2026-12-17 review) Was: bins excluded only past 15 cm under the estimate and kStandingHeightCm set to the median in one
+  step. A held 1-15 cm duck (11 of 21 still, level seconds) flipped the median to the duck and dropped the standing height
+  by the whole gap in one frame -- refPos.z down, the head target and the view up by it while the user hadn't moved (the
+  re-centre absorbs only steps under 3 cm, and is off by default). Now the button is the way to take a lower height.
+- gStandingNote: "headset now X cm, level look Y cm".
+
+### Fix C: the head's one frame of position lag (settings::kHbHeadPosLagFix "Head: remove one frame of position lag", on)
+Order per frame: solve k+1 (ApplyPoseEdits, point 6: HeadBoneIk, then RefreshHandTargets / arm IK) -> callback k+1
+(PlayerHeadPoint reads the Head bone back -> stereo anchor = headPos + Rotate(headRot, e)). The solve reached for
+SetHeadBoneIkTarget's dW from callback k.
+- Callback (stereo.cpp, end of the HEAD BONE BODY IK block): stores g_hbSent* = {dW sent, the head pivot hmd.pos - R_hmd e
+  (tracking), place, head.sequence, ok = the gate, tick}. Gate: setting && FirstPersonFeatures() && have && kHeadBoneIk &&
+  the anchor was built on the Head bone && hbKind != 2 && vehicle phase None && !gSceneView && !gTemporaryProfile.
+- Solve (game.cpp HeadBoneIk, right after reading g_hbIkDelta): `stereo::HeadIkNewest(delta, pivot, &pred, &newer)` = the sent
+  dW + Rotate(place_k, pivot(newest vr::LatestHead) - pivot_k), clamped to 5 cm (the pivot returned is the one the clamped
+  target stands for); false (target as sent, no view comp) when the last callback's gate was off or > 250 ms old. So the Head
+  bone, the head's meshes (goggles) and the hands placed on it at the solve (HANDS AT THE SOLVE: Head as posed + eyeOff +
+  newest controller offset) all follow the newest headset sample together.
+- The solve records `HeadBoneIkSolve` (game.h; g_hbSolve under g_hbIkMutex, `HeadBoneIkLastSolve(out, 100 ms)`): deltaUsed,
+  pivotUsed / pivotOk, predicted, newerSample, lagMove / lagMoveModel (the move HeadIkNewest gave the target: deltaUsed less
+  g_hbIkDelta, world and through g_solveRot into the model; 0 off foot or with the fix off), achieved (solved Head - H0, world
+  through g_solveRot), dModel (after REAL CROUCH), drop, leanDeg, miss, onFoot, tick.
+- HAND REBASE (2026-12-17 review): the hand offsets stereo gives (g_handRel = hand - (headPos + comp)) are measured against
+  the head as callback k SENT its target, but the Head bone callback k+1 reads carries that target moved on by solve k+1's
+  lagMove -- so rebasing onto g_headBonePos put the hands one frame of head-pivot movement ahead of their controllers.
+  PlayerHeadPoint now rebases onto g_headBonePos - Rotate(g_headBoneFrameRot, lagMoveModel) * w (w = the view comp's
+  clamp((1.5 cm - miss) / 1 cm, 0, 1): past the IK's reach the head didn't take the move) when the hands hang off the Head
+  bone (hbAnchor) and that solve had onFoot && pivotOk. That is H + sent_k, what rel_k was measured against.
+  g_rebaseHeadModel is NOT moved with it (verify pass, 2026-12-17): RebaseHandTargets' third argument keeps it on the
+  uncorrected g_headBonePos, because IkFrame's GRIP LAG grab points and HandsCenterYaw pair it with the NEXT callback's
+  g_handRel, which stereo measures from the uncorrected Head bone + hbLag (moving it put the off-hand magazine ~1 cm/frame
+  against the head's motion). Hands RefreshHandTargets re-places
+  are overwritten there anyway; the ones it skips -- the off hand while a magazine is out (g_mrMagOut) or an attachment is
+  held, every hand with kHandsNewestSample off or no fresh sample -- no longer swim with the head. Off: lagMove 0, identical.
+  Log `hand rebase (10 s): the head position lag fix's move taken off the Head bone in N frames, up to X cm` (<= 100).
+- Callback: comp = Rotate(place, pivot_now - pivotUsed) * w, w = clamp((1.5 cm - miss) / 1 cm, 0, 1), |comp| <= 5 cm; anchor
+  += comp (the residual between the solve's sample and this callback's). Only the head's OWN movement: reference moves
+  (Body Follows' take, TURN ABOUT THE HEAD, the safety net, a recenter, the height re-centre) keep their old one-frame timing.
+- The ARM IK and WORLD TO TRACKING blocks of the head-bone branch moved below the body IK block (they read the anchor; neither
+  reads anything the body IK block changes). Hand rel / g_handBasisEyeOff are taken against headPos + comp, so the next
+  rebase (the Head bone already carries the target) doesn't add it twice.
+- Off: no HeadIkNewest call, comp 0, headPos + 0.0 -- identical to before.
+- Log (Event, every 10 s while on, <= 180): `head position lag (10 s): the solve moved the head on by avg / max ... (a newer
+  headset sample in N of M frames); the view added avg ... (vertical ...), max ...; E eased (the IK missing its target), S
+  without a fresh solve`.
+
+### Slow height re-centre (settings::kHbHeightRecentreS "Head: slow height re-centre", s, 0 = off)
+- Not the user's dead zone: the wf5 check showed a dead zone on d.z also freezes the VIEW through small real vertical head
+  movement (the view rides the Head bone) -- a comfort risk. Instead the recentre creep's vertical twin: g_hbHeightCreep (m)
+  is added to the reference height (refPos.z = standing + creep; HeightRecentreOn() = setting > 0 && kHeadBoneView &&
+  FirstPersonFeatures(), else exactly 0). Updated in UpdateEyesLocked's AUTO STANDING HEIGHT block: on foot, kHeadBoneIk, not
+  a scene; when |HeadBonePivotDiff(hmd, ref + creep).z| < 3 cm and the level eye height's speed < 5 cm/s, creep += dz * (1 -
+  e^(-dt / S)); clamped +-10 cm; 0 at each recenter / standing-height button; an auto-estimator step under 3 cm is taken out
+  of the creep (reference continuous). Logs `head height re-centre: the reference height is %+.1f cm on the standing eye
+  height ...` (every 1 cm, <= 200), `... cleared by the recenter`, `... off -- ...`.
+
+### Head height check (log only)
+- g_hbHeightCheckUntil = now + 10 s at each recenter and standing-height button; in the head-bone branch, 5 Hz while it
+  runs, <= 600 lines a session: `head height check: pitch, headset (raw) cm, level look cm, reference cm (standing,
+  re-centre); model d xyz cm -> hips down, lean, miss; eyes %+.1f cm off the expected height (lag fix %+.1f cm)`, where
+  expected = H_anim.z + refEye.z + hmd.z - reference (H_anim.z = headPos.z - achieved.z). Same-frame samples to fit the
+  neck's real pivot (rho) before FIX D (a neck pivot share for the body IK, not built).
+
+### Settings rows (centre column, "Head bone IK", per profile; default_settings.h P0..P3)
+- `HbHeadPosLagFix` "Head: remove one frame of position lag" (Toggle, 1).
+- `HbHeightRecentreS` "Head: slow height re-centre" (Float 0-120 s, step 1, 0).
+
+### Test
+1. Recenter looking ~20 deg down: "standing eye height set to X (level look; raw Y, pitch -20)", X about a level recenter's.
+2. Stand straight, look up 10-15 deg for 10 s, then level: "head bone ik" z stays 0 +-1 cm with "down 0 cm" (before: -2..-3).
+3. Nod down 45 deg and hold 3 s, then up 45 deg and hold: no lasting drift; the check lines give the residual per pitch.
+4. A/B "Head: remove one frame of position lag" ducking / stepping: hands and gun stay on the controllers. During a manual
+   reload hold the new magazine still and lean in: the magazine stays put (also with "Hands from the newest controller pose"
+   off); "hand rebase (10 s)" lines.
+4b. Duck ~10 cm behind cover looking level for 15 s: no view jump; no "auto standing height: down a step" lines (the bins
+   are left out).
+5. Optional: re-centre at 20 s, stand slouched 2 cm for 30 s: "head height re-centre" lines, reference following.
+
+## AER image path and temporal effects (2026-12-17; built, not deployed, untested)
+
+User: "AER could use another look ... something visually feels off about it. Partially I noticed that Steam's foveation cuts
+in half horizontally. But some shaders seem to ghost a bit on head movement. I'd like to ensure all shaders are compatible
+with AER." Plan: wf5 analysis keys aerImage / aerTemp, with the adversarial check's corrections. Phases C (per-eye motion
+vectors through cb_g_Pass) and D (per-eye history stash) are NOT built.
+
+### 1. VRS on each eye's own axis (vrs.cpp; no new setting)
+- The "foveation cut" is the mod's own VRS: one surface centred on the image centre with the radius a fraction of the image
+  half-size. AER renders each eye's exact off-centre frustum, so the image centre was 15 deg outward / 13 deg down from the
+  eye's axis and the full-rate area reached ~17 deg nasal / ~20 deg up (two-view: +-37 deg).
+- Now `Choose(Axis*)` at every G-buffer bind (stereo frames only; false = no VRS): two-view -> the old centred axis (cx = cy
+  = sx = sy = 0.5, the same float operations: bit-identical surface). AER -> per eye: cx = -hl / (hr - hl), cy = vt / (vt -
+  vb) (from the top), sx = halfH / (hr - hl), sy = halfV / (vt - vb), halfH / halfV = the largest tangents of either eye
+  (vr::GetEyes, as stereo.cpp's centred frustum) -> the rings sit at the same angle from the eye's axis as in two views.
+  Quest 3: left 62.1% / 40.4%, right 37.9% / 40.4%; expected tile split ~35 / 37 / 28% (two-view unchanged 24 / 33 / 43%).
+- The eye: `taa::AerRenderEye()` (the scene renderer's sr+0x80 pose copy against NoteAerFrame's records -- the TAA's own
+  test, 478/478 agreement live) first; else the latest frame update's eye, found by the published frustum being EXACTLY that
+  eye's tangents (stereo.cpp: hl = tanLeft, hr = tanRight, vb = tanTop, vt = tanBottom in AER; a torn read matches
+  neither); else a union surface (both eyes' ellipses, the left eye's cy / scale; kind 3).
+- Surfaces cached (`g_surf[6]`, keyed by target size, axis, rings; LRU eviction releases the evicted view, as the single
+  surface was released on a size / ring change before). `Apply(c, view, on)`.
+- Logs: `variable-rate shading: surface for WxH (TWxTH tiles), centre X% / Y% (centred (two views) | left eye axis | right eye
+  axis | both eyes' axes): full rate ..., 2x2 ..., 4x4 ... of the tiles; view N` (<= 60); the 10 s line gains `(AER: left eye
+  axis N, right N, both eyes' axes N; the recorded frame's eye differed from the latest frame update's in N)`. Note: "...;
+  AER: each eye's own axis".
+
+### 2. AER pair position (stereo.cpp `AerPairStep`; setting `AerPairPosition`)
+- Mechanism (confirmed in code by the check): the right eye of a pair reuses the left frame's rotation and stamp, but its
+  position is this frame's eyes' centre (anchor + headOffset). Called in UpdateEyesLocked's job loop for every AER frame,
+  with anchor, headOffset and the eye vector Rotate(headRot, eyeLocal); covers the Head Bone branch and the other profiles
+  (the job loop is common).
+- Left frame: stores pair id, centre, player (entity +0x20, doubles). Right frame of the same pair (not gSceneView): d =
+  centreR - centreL, m = playerR - playerL, head / IK = d - m; stats only when |m| and |d| < 5 m.
+- Choice 0 "Own frame" (today). 1 "Head held (body moves)": pos = centreL + m + eyeVecR, only if the player was read and |d -
+  m| < 30 cm. Only `pos` changes -> WriteViewPose(viewPos = pos + lead) and stamp.camPos; SetEyeWorld, the hands, the IK,
+  HeadAnchor keep the real anchor. No option 2 (kAerHoldPairPosition, removed 2026-11-29, not offered again).
+- Log every 10 s (Event for 30 lines, then Detail, <= 1000): `alternating eye pairs (10 s): N pairs; the right eye X mm avg /
+  Y max off its IPD point (character movement A mm, head / IK B mm, vertical C mm); AER pair position: own frame | head held
+  in N pairs, own frame kept in M`. Note gAerPairNote.
+
+### 3. Temporal phase A diagnostics (aerconst.cpp; no behaviour change)
+- A1 census: `aerconst::ReadNames(base)` from nvg.cpp TakePrintsFromFile (the container file mapped as an image resource)
+  reads every `sg_<name>_ps` / `sg_<name>_cs` export whose name starts with one of 16 prefixes (TemporalAA_, SSBN_Compute,
+  SSBC_ComputeAO, SSLR_RaytraceTemporal, SSPIR_Apply, SSShadowMask, GIDynUpdateCamera, GIDynUpdateSample,
+  NV_GodRayTemporalFilter, VolumetricFog_Apply, ScreenCloudAndFog, CubemapCloudAndFog, DepthReproject, MotionBlur,
+  UpdateExposure, AnalyseHistogram): id = u64 at bytecode + 4, size; same bytecode under several names counted once.
+  `OnShaderMade` (nvg.cpp HookedCreatePixelShader / HookedCreateComputeShader, objects only) puts matching objects in a
+  1024-slot open-addressing table (lock-free reads; an address reused by another shader gets value -1). `OnShaderBound`
+  (hudeye.cpp PsDetour, culltrace.cpp CsShaderDetour -- always on) counts binds. Line every 30 s, and 5 s after each stereo
+  start / AER switch (the running window logged first as "before the switch"), <= 240: `temporal passes (S s, why; AER N
+  frames, two-view N, flat N): <name> binds (x a frame), ...; not run: <kinds> (never made)`.
+- A2 jitter (taa.cpp `BeforeUpdateMatrices`, game thread, right before GuardedUpdateMatrices): +0x95 / +0x97 and the counter
+  `[[GRB.exe+59B8318]+0xF0]+0x2C`; a 32-frame window at each stereo start (> 0.5 s gap) and each change of pattern / jitter
+  flag / AER: `TAA jitter (why): pattern P = name (jitter on|off)[ -- written for AER (the game's own G)]; the index counter
+  stepped by 1 in N of M frame updates (by 0 in a, more in b); AER: the left eye got even|odd|even and odd indices (even n,
+  odd n), the right eye ...` (<= 60).
+- A3 constants (aerconst.cpp `OnUpload`, from suntiles.cpp's hooks): `NoteViews` (stereo.cpp after UpdateMatrices) keeps a
+  12-entry ring {frame seq, view, eye, view+0xE0 position}. cb_g_Pass uploads (1312 bytes) are main-view ones when the
+  DOUBLE m_EyePositionPrecise (@0) is within 1 mm of a ring entry (not the float m_EyePosition @352: ~1 mm float precision
+  at km-scale coordinates -- the check). The first main-view upload per (seq, view) stores m_ViewProj @704 and
+  m_ViewNoTranslationProj @768. A sample (2 s after each stereo start / AER switch, then every 60 s, <= 60) compares the next
+  8 frames' m_PrevFrameViewProj @512 / m_PrevViewNoTranslationProj @576 with the last frame's (seq - 1) stores: equal /
+  jitter terms only (registers 0-1 differ, 2-3 equal: each register is one output component) / different / no last frame;
+  in AER also against the same eye's (seq - 2). cb_g_Frame (2128, recognised by 0.05 < m_DynamicResolutionRatio.x @1440
+  <= 1): fog TemporalJitter @992 and m_FrameAAJitter @1424 for 8 frames (new frame = m_CurrentTime @0 changed) with the fog
+  jitter's period (1 / 2 / 4). cb_g_TemporalAA_Constants (192): MaxViewDepthParams @160 (the motion-vector threshold x / z)
+  and SubPixelJitter @112 per run with the render eye. Lines `pass constants (...)`, `frame constants (...)`, `TAA constants
+  (...)`.
+
+### 4. Phase B AER-only toggles (dashboard "Alternating eye (AER)", all default off; off = nothing written)
+- `AerTaaNoMotion` "AER: TAA ignores motion vectors" (aerconst.cpp TaaUpload): cb_g_TemporalAA_Constants recognised by
+  FullResSize x FullResSizeInv = 1 and LowResSize x LowResSizeInv = 1 (@80 / 88 / 96 / 104, FullResSize >= 16); in AER
+  MaxViewDepthParams.x (@160) = 0 and, if .z (@168) is 0 or not finite, .z = 1 (0 / 0 = NaN would send every pixel down the
+  motion-vector branch). NOT NoMotionVector (@188: it zeroes the velocity = no reprojection at all).
+- `AerJitterPattern` "AER: jitter pattern" (Choice 0-8: 0 the game's, 1-4 Halton 4 / 8 / 16 / 32, 5 two, 6 four, 7 eight, 8
+  sixteen samples; taa.cpp): main view +0x95 written in BeforeUpdateMatrices (the projection, GRB.exe+605280) and in Hook8
+  right after the game's slot 8 (GRB.exe+3716630) rewrote it (SubPixelJitter, the getter GRB.exe+611D50) -- the two agree.
+  Only in AER, with "TAA history per eye" on and a TAA object hooked (else Hook8 can't re-apply it and the two would differ);
+  +0x97 untouched; the global counter untouched. Off again: the game's own pattern (captured in Hook8) written back once.
+  Hook8 now calls ViewOf once (as before) and uses it for both. Log every 10 s while written: `AER jitter pattern (10 s): P =
+  name written N times before UpdateMatrices and M after the TAA's setup (the game's own G)`.
+  (2026-12-17 review) BeforeUpdateMatrices runs only on stereo frames, so when stereo stopped (menu / back menu, a flat
+  cutscene, Stereo off, SteamVR lost) g_jitterView stayed set and Hook8 (the TAA keeps our vtable) went on writing the AER
+  pattern into the flat game's view (and into a new view made at the old address). Now BeforeUpdateMatrices stamps
+  g_jitterUseTick each frame it writes; Hook8 writes only while that is under 250 ms old, else it clears g_jitterView /
+  g_jitterWant (CAS) and stops -- the game's own setup gives the view its pattern back on the next frame. Log (20): `AER jitter
+  pattern: no stereo frame for N ms -- not written any more (the game's own setup restores its pattern)`.
+- `AerSsbnTemporal` "AER: bent-normal history off" (settings::kAerSsbnTemporalOff; aerconst.cpp BentUpload): cb_BentNormal
+  (320) recognised by DynamicResolutionRatio x Inv = 1 (@128 / 132), Size x TexelSize = 1 (@224 / 232, Size >= 8), CameraFar
+  > 0 (@260); in AER UseTemporalFilter (@292) = 0 when the game had it on.
+- 10 s line (Event for 30, then Detail, <= 1000; only when any of these buffers was written): `AER constants (10 s, mode):
+  TAA constants N written (R recognised, A in AER), motion vectors ignored in M; bent normals ... (the game's temporal filter
+  on in T), history off in H; pass constants N, main view M[ (none matched the views' positions: the closest X mm off)];
+  frame constants N (R recognised)`. Dashboard notes gAerTaaNote / gAerSsbnNote / gAerJitterNote.
+
+### Upload hooks (suntiles.cpp)
+- `CandidateSize(res)`: constant-buffer ByteWidth when it is 1280 (sun tiles) or `aerconst::Watches` (1312 / 2128 / 192 /
+  320), else 0. WRITE_DISCARD maps are kept per thread (up to 4 in flight; before: one, a second Map before the first's
+  Unmap dropped the first) and dispatched at Unmap; UpdateSubresource (no box) copies up to 2304 bytes, dispatches, passes
+  the copy. Present: `aerconst::OnPresent()` from suntiles::OnPresent.
+- Not seen if the game uploads these buffers another way (UpdateSubresource1, NO_OVERWRITE ring buffers): the 10 s line's
+  counts will show 0 then.
+
+### Test
+1. AER on, VRS on: the sharp area is centred in each eye and as wide as in two-view; the surface lines show the two axes.
+   If the cut remains with VRS off too, and also in two-view, it is the stream's foveation (Steam Link "Preferred Foveated
+   Sharpness" / Legacy quality).
+2. AER, First Person Head Bone: stand by a wall / door frame, turn and nod; hold the gun close. "AER pair position" Own frame
+   vs Head held; report the `alternating eye pairs` mm line for each.
+3. One minute two-view, one minute AER, in grass, inside a lit building and near water: report the `temporal passes`, `TAA
+   jitter`, `pass constants`, `frame constants`, `TAA constants` and `AER constants` lines.
+4. AER on, flip ONE of "AER: TAA ignores motion vectors", "AER: jitter pattern" (16 samples), "AER: bent-normal history off"
+   at a time, in the same three places, turning the head; report which removes the ghosting / interior noise.
+
+## AER HUD and world markers (2026-12-17; built, not deployed, untested)
+
+User: in AER "some elements of the hud don't IPD offset but some do. World markers do not"; earlier "AER Hud is not IPD offset
+and scales differently than regular stereo". Analysis: scratchpad wf5 out.txt `aerHud` + `check` (the checker's verdicts
+applied: F1 -- zeroing view +0x790's off-centre -- NOT done, +0x790 is copied into +0x900, which other passes read as the
+previous projection). Research for the marker fix: analysis/aerhud_mk1..3.txt, aerhud_vtD.txt, aerhud_consts*.txt (with
+hud_mk2 / mk6 / mk7, proj_builder, mk_fix6, hud_mk4).
+
+### Why normal stereo looks right
+Two views draw the HUD into ONE shared full-width UI target laid into both halves: no draw has an eye, nothing is shifted
+(the 2026-12-15 SHARED UI TARGET latch). The whole HUD and the markers have zero disparity (infinity); the two-view
+projection is centred (settings::ProjectionMode 0), so the game's marker projection is right in each eye.
+
+### The game's 3D marker update (all from the decompiles)
+- Marker manager `[GRB.exe+5B5D700]` +0xB0 + t*8 = handle of the widget of type t (5 types; 0 = 3D world markers). Registered
+  by the widget itself: GRB.exe+3446410 (`FUN_7ff61a906410`) makes a handle for the widget object (GRB.exe+213A80) and
+  GRB.exe+25C4DA0 stores it under the widget's type (widget +0x18) when the slot is empty.
+- Widget classes: vtable GRB.exe+4A0C7B8 (base) and GRB.exe+4A107A8 (subclass; deleting dtor GRB.exe+34166F0 writes D, then B,
+  frees 0x2B0); 61 slots each (the next class's table starts right after both); second interface at +0xE0 (vtable
+  GRB.exe+4A04B28: slot 0 item add GRB.exe+3469D60, slot 1 remove GRB.exe+346A110). Both tables' slot 53 (+0x1A8) =
+  GRB.exe+345F670; the generic widget GRB.exe+4A04948 has a stub there.
+- Per frame: slot 37 (+0x128) GRB.exe+344AF80 -> item loop GRB.exe+344BE90 (0x28-byte records, the array pointer as Ghidra
+  shows it at widget +0x116 -- unaligned, unverified -- u16 count +0x120; record [0] = the marker's handle) -> per marker
+  GRB.exe+345D960: fills a scratch item INSIDE the widget at +0x130 (+0x130 marker M, +0x138 the clip object, +0x140 the
+  style), sets item +0x74 / +0x78 (widget +0x1A4 / +0x1A8) to
+  [GRB.exe+58D1E00] (0, 0 in the dump), calls `this->vt[0x1A8](this, this + 0x130)`, then the clip's slot +0x90 (takes
+  the position).
+- GRB.exe+345F670 (widget, item): GetActiveCamera (GRB.exe+10C27F0) -> GRB.exe+612E50(view, world pos doubles, out) or, edge-
+  clamped, GRB.exe+6128D0 (rotates the direction to the clamp, then +612E50). +612E50: view matrix from the pose at view
+  +0x130 (GRB.exe+73F420) times the projection at view +0x790 (multiply GRB.exe+1C4600, row vectors), divides by w (|w| >
+  1e-5; returns 2 behind, 1 outside [-1, 1], 0 on screen). Then (a radial term from an object's +0x9F0..+0x9FC, only in game
+  modes 0x27 / 0x28) GRB.exe+B16320 -> stage units, `round(v * 10) * 0.1` (GRB.exe+455B94C = 10, GRB.exe+4570A94 = 0.1) ->
+  item +0x74 / +0x78.
+  Item +0x58 = the NDC vector's heading * 57.3 (GRB.exe+1C9190), +0x80 on-screen byte, +0x82 flags.
+- Projection block (builder GRB.exe+60BAE0; symmetric part GRB.exe+609E20): +0x20 (sx, 0, 0, 0), +0x30 (0, sy, 0, 0), +0x40
+  (offX, offY, zz, -1) [GRB.exe+454E000 = 0, -1], +0x00 doubles (0, 0, zt, 0). With view +0x48 / +0x4C non-zero the builder
+  writes them to +0x40 / +0x44 (stereo.cpp writes `(hr + hl) / (hr - hl)`, `(vt + vb) / (vt - vb)` there per AER eye). So
+  NDC = (sx * tan - offX, sy * tan - offY): a centred projection of the same span gives NDC + off.
+- GRB.exe+B16320: aspect = view +0xCC / +0xD0 (pixels; 16/9 = GRB.exe+45E534C without a camera), f = aspect * 0.5625
+  (GRB.exe+45E533C); f <= 1: y /= f, else x *= f; x = (x + 1) * 960, y = 540 - y * 540 (GRB.exe+46493DC / +46493D8: a 1920
+  x 1080 stage; in a tall AER eye the stage is the middle band, bpvr_ui.txt's "3840x2160 band at y 1080").
+- GetActiveCamera: camera manager `[GRB.exe+5A65B68]` mode +0x5C: 1 -> `[[GRB.exe+5A61578]+0x68]` (GRB.exe+2219C0) when that
+  global is set, 2 -> +0xE8, 3..5 -> +0x178, else `[GRB.exe+5A65B78]`.
+
+### AER marker fix (aermark.cpp; setting `AerMarkerFix` "AER: correct world markers per eye", on by default, untested live; turn off if markers look wrong in AER)
+- Default on (orchestrator's decision after the 2026-12-17 review asked for off): the task allowed on when the layout was
+  verified in the decompiles (slot 53, the item fields, the projection's off-centre convention and the stage conversion all
+  were), and AER markers are wrong without it. Still open live: the safe-zone question (Not done, below) and the state where
+  one eye's UI target isn't known yet (that eye's markers corrected but not shifted). The one-eye-closed test is the check.
+- A shadow vtable per class (taa.cpp's pattern): `g_table[2][1 + 64]` = the qword before each class table + 61 slots + 3
+  qwords, read from the image once (check: both slot 53 = GRB.exe+345F670 and all 61 inside the image, else off for the
+  session: `AER markers: the marker widget's class tables don't match this game build`); slot 53 -> `MarkerHook<K>`.
+- `aermark::Frame(g_setup)` from stereo.cpp HookSlot10 (the game's frame callback, game thread, stereo or not): with the setting
+  and settings::AerOn(), and stereo up, each registered widget (Resolve(mgr +0xB0 + t*8)) whose vtable is B or D, type field
+  == t and 0x2B0 bytes plainly readable gets `&g_table[K][1]` (every 15 frames; every frame while none is hooked). Setting or
+  AER off: each hooked widget still registered and still carrying ours gets the game's table back. A widget no longer
+  registered is forgotten without a write. Hooks stay through menus (inert there).
+- MarkerHook: pass-through unless `settings::kAerMarkerFix && hudeye::AerShifting()` (HUD per eye on, AER, a UI target known).
+  Else: item +0x74/+0x78 and the active camera's +0x790 +0x40/+0x44 read before the call; the game's slot called; position
+  unchanged -> kept (early return); camera / off-centre changed during the call -> left; else `x += (offX - 0.02 *
+  kHudOffsetX) * 960 * max(f, 1)`, `y -= (f <= 1 ? (offY + 0.02 * kHudOffsetY) / f : offY + 0.02 * kHudOffsetY) * 540`,
+  rounded to 0.1. The HUD per eye then shifts the draw by 2 * fracX_N = -off_N (+ 0.02 * kHudOffsetX, + the IPD term at
+  "HUD distance"): the marker lands on its target in eye N whichever eye's projection the game used (infinity depth).
+- Log: `AER markers: widget P (type T, class GRB.exe+X) hooked: ...` / `... has the game's own table back (why)` / `... no
+  longer registered: forgotten` (40 together); every 10 s while hooked and called (Event 30, then Detail): `AER markers (10
+  s): N marker updates through our slot, M moved (last off-centre ox oy -> sx sy stage units), K kept (no new position), L
+  left (the projection changed during the update), C without a camera; P passed straight through (the HUD per eye not
+  shifting)`; once (5): `AER markers: the game's active camera view P is not stereo's main view Q`. Note gAerMarkerNote.
+
+### HUD per eye in AER (hudeye.cpp)
+- F2 `HudAerDepth` "AER: HUD depth" (Choice 0 "HUD distance", 1 "Infinity (as normal stereo)", default 1; HUD group): in AER
+  target = 0 instead of +-ipd / 2 / dist. Also keeps the HUD's edge inside the other eye's frustum (tan 0.809 < 0.839). The
+  on/off line ends `distance D m` or `infinity (as two views)` and is logged again when the choice changes.
+- F3 non-indexed HUD layers: Analyse learns the scene lay-in pixel shaders (non-indexed 'D' / 'd', 3 or 6 vertices from 0,
+  whole-target viewport, into the UI target; only with no reticle-layer composite in the last 3 s, no conversation /
+  cutscene, t0 not a reticle layer; up to 8, kept for the session): `hud per eye: scene lay-in into the UI target: ps P (vs
+  V, 'D' 6 verts) -- in AER the only non-indexed draw there left alone`. In AER with something learnt, BeforeDraw shifts a
+  non-indexed draw into the UI target when its real t0 (PSGetShaderResources) is a reticle layer, or (ps not learnt) t0 is
+  DXGI 27-29 / 87 / 90 / 91 and not the UI target / back buffer / final image, no conversation / cutscene, not a bokeh or
+  lighting ps. First shift per ps logged (16): `hud per eye: AER: a non-indexed draw into the UI target shifted as a HUD
+  layer: ps P, t0 T (WxH fmt F[, the reticle layer])`. Nothing learnt: the old rule.
+  (2026-12-17 review) The order was: reticle layer first, then the learnt lay-in -- and reticlelayer::NoteComposite registers
+  ANY full-size RGBA8 t0 of a Draw(6) into the UI target seen while LT is held, so a config whose final post output (the
+  lay-in's t0) is full-size RGBA8 had the whole laid-in scene registered as a "layer" at the first LT press and shifted with
+  the HUD from then on. Now: (1) NonIndexedHudLayer returns false FIRST when s.ps is a learnt lay-in (IsLearntLayIn), and
+  when t0 is a known lay-in source; (2) THE LAY-IN'S SOURCES g_layInSrc[4] (identities only, oldest replaced, cleared by
+  FlushRtvCache): noted by Analyse (each learnt or known lay-in record's srvRes[0]; Analyse's quiet also needs LT not held
+  now) and by NoteComposite (a Draw(6) into the UI target with a learnt lay-in ps, LT not held, no layer composite in 3 s);
+  NoteComposite never registers a known lay-in source as a layer (`reticle layer: P not taken -- it is the scene's lay-in
+  source`, 6; `hud per eye: scene lay-in source N: P -- ...`, 12); (3) a non-layer t0 the UI target's size (w == rtW && h ==
+  rtH) is never shifted (as the check asked) -- only the registered reticle layer of that size is.
+- F4 UI target in AER: the ANALYSIS statics moved above the mode-change block; when the HUD comes up in the other mode than
+  the last search ran in: passes = min(passes, 17), nextTry = now + 1.5 s, the 5 s line +10 (`hud per eye: now M, the UI
+  target was found in M': looking for it again in 1.5 s`, 20). AER records 2 Presents per search (recordLeft; both eyes'
+  composites). A new pick with no second keeps the previous pick as g_uiTarget2 in AER when no RTV flush happened since it
+  was picked (g_rtGen / g_uiTargetGen) and it still took indexed draws in the recorded frames (alive, in use; `hud per eye:
+  AER: UI target P found, the previous one Q kept as the second`, 10).
+  Per-eye shifted counts: one eye 0 and the other > 0 over 5 s -> a new search (10 a session): `hud per eye: AER: only the
+  left|right eye's HUD was shifted (a / b) -- looking for the other eye's UI target`. 5 s line: `... N shifted (left a /
+  right b), ... F full-screen left alone, X non-indexed shifted (5 s)` (40, +10 per switch, 400 a session).
+- F5 (log only): UiEye's eye (Present's prediction) on the UI draws against (a) taa::AerRenderEye() -- the eye of the frame
+  being DRAWN, from the scene renderer's pose copy (view +0xA40 -> +0x80 matched to NoteAerFrame's per-eye positions; the
+  TAA's and VRS's own test), sampled on every 8th UI draw (a game-memory read + taa.cpp's lock) -- and (b) stereo::AerFrameEye()
+  (the LATEST frame callback's eye, set next to taa::SetAlternating; -1 when older than 250 ms), every UI draw. `hud per eye:
+  AER eye check (5 s): Present's prediction agreed with the frame being drawn (its renderer's pose copy) on A of N sampled UI
+  draws, with the latest frame callback on B of M` (30). (2026-12-17 review: (b) alone was the first version -- with the game
+  thread a frame ahead of the render thread the callback's eye is already the next frame's, so (b) reads ~0% while the
+  prediction is right.) The switch rule: move the shift onto the rendered frame's eye (taa::AerRenderEye) only once (a) reads
+  100%; if (a) reads ~0%, the prediction is inverted. (b) is context only (how often the game thread runs a frame ahead).
+- `hudeye::AerShifting()` = g_on && g_aerEye >= 0 && a UI target known (aermark's gate).
+
+### HUD size in AER (game.cpp HudScaleFrame, F6)
+- k (the averaged symmetric / exact span ratio) unchanged; when HudScale * k > 1 the HUD size row's note (gHudNote) reads
+  `AER: HUD size capped at 1.00 (wanted W; above 1/k can't match normal stereo)`; `hud scale: AER: HUD size capped ...` /
+  `... no longer capped` on each change (20).
+
+### Not done
+- F1 (centred +0x790 for the whole frame): rejected by the check (+0x900 previous-projection readers).
+- F7 (markers at infinity with the HUD at "HUD distance"): with the default depth (infinity) both match normal stereo.
+- Open: whether the marker movie is scaled by the HUD safe zone (then markers sit at HudScale x their angle in both modes).
+
+### Test
+1. AER, HUD up: compass / ammo at the same depth as two-view; compare "AER: HUD depth" both ways.
+2. Ping ~20 m ahead, one eye closed then the other: the marker on the spot in each eye; "AER: correct world markers per
+   eye" off -> off the spot (side and high), differently per eye. Again with a marker 30-40 deg to the side.
+3. ADS in AER: the game's reticle single and straight ahead (F3 line in the log).
+4. Toggle AER with the HUD up: a `now alternating eye ... looking for it again` line, then an analysis line, both per-eye
+   counts > 0.
+
+## OpenVR session lock for other modules (2026-12-17; built + deployed 16:55)
+
+- vr_runtime.cpp: a named mutex `Local\BPVR_OpenVR_<pid>` (SessionLockHandle, created before the first VR_Init) is held
+  around VR_InitInternal2 and both VR_ShutdownInternal calls (LockedShutdown: the early one after a missing IVRSystem /
+  IVRCompositor, and the session teardown). The wait is bounded (2 s; logged and gone ahead if another module holds it).
+- Why: the separate GRB AI Tuner mod (src\aimod, version.dll) shows its menu as its own SteamVR dashboard tab when this
+  mod has SteamVR running. openvr_api changes its init token only after its cleanup, so a shutdown in progress can't be
+  seen from outside; the AI Tuner takes this mutex (opened, never created) around each short batch of IVROverlay calls
+  and re-checks the session inside it, so its calls can't overlap our init or shutdown. Both sides wait with a timeout.

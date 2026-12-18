@@ -132,6 +132,11 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
 // player's pose for it (PlayerHeadPoint) -- false when this frame already did: a second read runs the frame callback twice.
 bool HeadBoneEye(uintptr_t entity, double eye[3], double headPos[3] = nullptr, bool readPose = true);
 bool HeadBoneWorldView(double pos[3], float rot[4]); // CUTSCENE HEAD VIEW: the Head bone, world, in view axes
+// SCENE DOUBLE (game.cpp scenedouble, settings::kConversationSceneDouble, 2026-12-17): the stand-in the game plays a
+// conversation on (it freezes the player and makes a double with the player's own pieces, no headgear). All game thread.
+bool SceneDoubleHeadView(double pos[3], float rot[4]); // its Head, world, in view axes (once a frame; false: none found / not readable)
+void SceneDoubleHideNow();                             // the eyes enter its head this frame: its head pieces hidden at once
+void SceneDoubleStep(bool stereo);                     // HudScaleFrame, every frame: the search, the checks, the head hide
 // SCENE HEAD FRAME (game.cpp SceneHeadFramePlace, 2026-12-15 batch 3): what placed the player's pose in the last read. In a
 // scene / conversation / cutscene: the engine's own world transform of the pose's entity (the attachment node when the player
 // is attached); in play: the entity's own +0x20 as before. Same thread as the pose read; false when none in the last 0.25 s.
@@ -154,6 +159,29 @@ bool HeadBoneAnimRotation(float q[4], float* bodyYaw = nullptr, bool* decoupled 
 bool HeadBoneFrameRotation(float q[4]); // (the character rotation this frame callback placed the Head bone with)
 bool HeadBoneBodyYaw(float* yaw); // HEAD DIRECTION: the chest's world yaw, when decoupled -- the game camera is steered there
 bool HeadBoneIkReach(float* metres); // BODY FOLLOWS (head bone): the head's horizontal reach in the body IK
+// HEAD POSITION LAG + HEAD HEIGHT CHECK (2026-12-17; stereo.cpp, settings::kHbHeadPosLagFix): what the last head bone solve
+// used and reached. The solve runs before the frame callback, so it used the target sent at the PREVIOUS callback -- moved on
+// by the headset's own movement since (stereo::HeadIkNewest) when the lag fix is on.
+struct HeadBoneIkSolve
+{
+    float deltaUsed[3] = {}; // the world head delta the solve used (SetHeadBoneIkTarget's, one callback old, + predicted)
+    float pivotUsed[3] = {}; // the headset's head pivot (tracking space) that delta stands for (pivotOk: the lag fix's)
+    bool pivotOk = false;
+    float predicted = 0.0f;  // m the solve moved the sent target on by (the newest headset sample)
+    bool newerSample = false; // the solve had a newer headset sample than the callback's
+    // (2026-12-17 review, HAND REBASE) the move HeadIkNewest gave the target: deltaUsed less the sent delta, world, and the same
+    // in the model's frame (through the solve's rotation; 0 off foot, where the solve zeroes the target). 0 with the fix off.
+    float lagMove[3] = {};
+    float lagMoveModel[3] = {};
+    float achieved[3] = {};  // the solved Head bone less the animated one, world (turned by the solve's rotation)
+    float dModel[3] = {};    // the target's offset in the model's frame (after REAL CROUCH; 0 in a seat)
+    float drop = 0.0f;       // m the hips dropped (negative = rose: REAL CROUCH)
+    float leanDeg = 0.0f;    // the spine's lean
+    float miss = 0.0f;       // m between the solved head and its target
+    bool onFoot = false;
+    unsigned long long tick = 0;
+};
+bool HeadBoneIkLastSolve(HeadBoneIkSolve* out, unsigned maxAgeMs = 100); // false when no solve finished in the last maxAgeMs
 void SetFollowStick(float stickX, float stickY); // BODY FOLLOWS (head bone): the walking input (game camera frame)
 // SKELETON TOOLS (2026-11-27): what the skeleton viewer (skelview.cpp) draws, published by the game thread each frame
 // while the viewer is on. Bones in the character's frame (model space: y forward, z up), from the pose the eyes
@@ -263,6 +291,19 @@ struct GameFocus
     bool available = false;   // a focus target is near (the module's +0x18 set; else 0x1A9 asked in the last 150 ms)
 };
 GameFocus GameFocusNow();
+// WRIST SCREEN (game.cpp, 2026-12-16; hudsrc.cpp WristFrame): what the game thread already knows, for the wrist screen's pages --
+// atomics, any thread, nothing new read. gait: the animation graph's stance int 0x8ACFFE95 (0 stand, 1 crouch, 2 prone) through
+// REAL CROUCH's read -- which also runs for the wrist's Status page in First Person Head Bone --, -1 when not read in the last
+// 0.5 s; aimStance (2 hip, 1 ADS, 0 other) / speedLevel (0 idle .. 3 sprint): the SHOOTER STANCE inputs as the game last pushed
+// them (-1 never); sight: the gun item's +0x9C (-1 no gun); attach[8] (attachOk: read in the last 0.25 s): the gun's attachment
+// slot modes [[item +0xD8] +0x88] (3 = none) as GunSystemsFrame reads them; vision: 0 off, 1 thermal, 2 night vision.
+struct WristGame
+{
+    int gait = -1, aimStance = -1, speedLevel = -1, sight = -1, vision = 0;
+    bool attachOk = false;
+    int attach[8] = {};
+};
+WristGame WristGameNow();
 // MOVEMENT FOLLOWS THE HEAD (game.cpp): the game camera's yaw (stereo.cpp, each frame); the left stick turned from it to
 // the head (XInput hook); the stick as sent (camera frame), for the body to face the way the player moves.
 void SetRawCameraYaw(float yaw);

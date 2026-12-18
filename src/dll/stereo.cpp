@@ -1,5 +1,6 @@
 #include "stereo.h"
 
+#include "aermark.h"
 #include "crashlog.h"
 #include "game.h"
 #include "hudsrc.h"
@@ -7,6 +8,7 @@
 #include "settings.h"
 #include "postfx.h"
 #include "taa.h"
+#include "aerconst.h"
 #include "vr_input.h"
 #include "vehicle.h"
 #include "perf.h"
@@ -41,6 +43,16 @@ double g_handBasisEyeOff[3] = {};
 Quat g_handBasisB{};
 Quat g_handBasisHmdRot{};
 unsigned long long g_handBasisTick = 0;
+// HEAD POSITION LAG (2026-12-17; settings::kHbHeadPosLagFix; HeadIkNewest): this frame callback's head target as sent, with the
+// headset's head pivot (tracking space) and the room -> world placement it was built with, so the pose solve can move the
+// target on by the headset's own movement since then (its newest sample). ok = the lag fix applies (on foot, not a seat / scene).
+std::mutex g_hbSentMutex;
+bool g_hbSentOk = false;
+float g_hbSentDelta[3] = {};
+Vec3 g_hbSentPivot{};
+Quat g_hbSentPlace{};
+uint64_t g_hbSentSeq = 0;
+unsigned long long g_hbSentTick = 0;
 Quat g_w2tPlace{};
 Vec3 g_w2tHmd{};
 double g_w2tOrigin[3] = {};
@@ -66,6 +78,9 @@ std::atomic<unsigned> g_backBufferW{0}, g_backBufferH{0};
 std::atomic<float> g_viewFrustum[2][4];
 std::atomic<bool> g_viewFrustumAer{false};
 std::atomic<unsigned long long> g_viewFrustumAt{0};
+// AER FRAME EYE (2026-12-17; AerFrameEye): the eye the latest callback set the main view up for (-1 not alternating), and when.
+std::atomic<int> g_aerFrameEye{-1};
+std::atomic<unsigned long long> g_aerFrameEyeAt{0};
 bool g_disabled = false; // an engine call faulted: stereo off for the session
 
 // Frame callback.
@@ -110,7 +125,8 @@ Quat g_refTilt{};
 // headset's own arc round the neck -- 2 * rho * sin(turn / 2), 16-22 cm at 180 deg -- turning in place leaned the body
 // and started Body Follows (log 19:41:41: a 134 deg head turn, the follow driven by it). The other profiles' lean has
 // measured against the recenter's fixed yaw since 2026-12-03. With a standing eye height (refPos.z is it) the reference's
-// height is a level look's, as that height is measured looking level. *refEye (optional): the reference's offset.
+// height is a level look's, as that height is measured looking level (since 2026-12-17 exactly: LevelEyeHeight below takes the
+// eye offset's pitch arc off every measurement of it). *refEye (optional): the reference's offset.
 Vec3 HeadBonePivotDiff(const Pose& hmd, const Vec3& refPos, Vec3* refEye = nullptr)
 {
     const Vec3 e = V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f);
@@ -121,6 +137,33 @@ Vec3 HeadBonePivotDiff(const Pose& hmd, const Vec3& refPos, Vec3* refEye = nullp
     if (refEye)
         *refEye = re;
     return pivotNow - (refPos - re);
+}
+
+// HEAD HEIGHT VS PITCH (2026-12-17; user: looking around "seems to affect the height of my skeleton ... the head lowering when
+// looking down or too high up"; wf5 head analysis + its check). The standing eye height was the RAW headset height, which
+// moves with pitch by the eye offset's arc round the head pivot (e_fwd sin(p) - e_up (1 - cos(p)): +2.7 cm at 15 deg up,
+// -3.1 cm at 15 deg down); the reference above takes it as a LEVEL look's, so every cm of bias put the hips -- and the view
+// riding the Head bone -- that cm low (or, too low a reference, a target the hips can't rise to). Now every measurement of it
+// (the button, each recenter, the auto estimate) is LevelEyeHeight: the headset's height less its eye offset turned with it,
+// plus the offset's own height -- the eye height the same head would have looking level. The offset is the active view's:
+// FIRST PERSON HEAD BONE's kHeadBoneEyeCm (as HeadBonePivotDiff), the other profiles' Eyes forward / above (their lean's
+// head point).
+Vec3 ActiveEyeOffset()
+{
+    if (settings::kHeadBoneView)
+        return V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f);
+    return V3(0.0f, settings::kEyeForwardCm * 0.01f, settings::kEyeUpCm * 0.01f);
+}
+float LevelEyeHeight(const Pose& hmd)
+{
+    const Vec3 e = ActiveEyeOffset();
+    return hmd.position.z - Rotate(hmd.rotation, e).z + e.z;
+}
+// SLOW HEIGHT RE-CENTRE (settings::kHbHeightRecentreS; UpdateEyesLocked): on, the reference height is the standing eye height +
+// g_hbHeightCreep. FIRST PERSON HEAD BONE only; with the setting at 0 nothing changes.
+bool HeightRecentreOn()
+{
+    return settings::kHbHeightRecentreS > 0.0f && settings::kHeadBoneView && settings::FirstPersonFeatures();
 }
 
 // BODY FOLLOWS EPISODES (2026-12-14 evening; the same investigation, log 19:23-20:25: 95 follows, some 35-47 s; after a
@@ -344,6 +387,11 @@ std::atomic<float> g_flatF{1.0f};
 // AUTO STANDING HEIGHT (UpdateEyesLocked): its estimate and last save, seeded by the standing-height button too.
 float g_autoStandEst = 0.0f;
 unsigned long long g_autoStandSave = 0;
+bool g_autoStandReset = false; // (HEAD HEIGHT VS PITCH: the button -- the estimate's bins start over from its value)
+// SLOW HEIGHT RE-CENTRE (settings::kHbHeightRecentreS, HeightRecentreOn): m added to the reference height; 0 at each recenter.
+float g_hbHeightCreep = 0.0f;
+// HEAD HEIGHT CHECK (2026-12-17): its 5 Hz lines run until this tick (10 s after each recenter / standing height button).
+unsigned long long g_hbHeightCheckUntil = 0;
 
 // RENDER-TIME POSITION PROBE (2026-12-14; settings EYE LEAD; user: the camera falls behind the body on the motorcycle,
 // drifts off the head while parachuting or running). At the first G-buffer pass recorded after each Present (a render
@@ -907,6 +955,112 @@ bool HeadAnchor(const Vec3& viewForward, double out[3])
 // camera's 47-degree frustum, not from our eyes. Widening that camera (camera manager [GRB.exe+5A65B68] +0x1B0, or the
 // multiplier [cm+0x70]+0x48) to 125 degrees left the terrain band unchanged, so the test (kWideGameCamera) was removed.
 
+// AER PAIR POSITION (settings::kAerPairPosition, 2026-12-17; wf5 aerImage fix 2 with its check). The two eyes of a pair are
+// rendered one game frame apart (17-35 ms) and submitted with ONE pose (the left frame's): the right eye reuses the left
+// frame's rotation, but its position is this frame's eyes' centre (anchor + head offset: the Head bone in First Person Head
+// Bone, the head point / game camera in the other profiles). Whatever the head point did between the two frames -- the head /
+// IK settling, the character walking -- is added to the IPD, and rotation-only reprojection can't take it out.
+//  - Measured (always, in AER): the right eye's centre against the left frame's (its "IPD point" -- the same eye offset turned
+//    with this frame's rotation applies to both), split into the character's own movement (player entity +0x20 between the two
+//    frames) and the rest (head / IK), the vertical part separately. Every 10 s (Event for the first 30 lines, then Detail).
+//  - "Head held (body moves)" (1): the right eye = the left frame's centre + the character's movement since + its own eye
+//    offset. Only the view position and stamp.camPos (the caller); the hands, the IK, SetEyeWorld and the head point stay on
+//    the real head. Not in a scene view (its camera can cut between the two frames), and not across a teleport (the character
+//    or the eyes over 5 m in one frame) or when the head / IK part is over 30 cm: the eye keeps its own frame then.
+//  (The old hold of the left frame's WHOLE anchor -- kAerHoldPairPosition -- was tested and removed 2026-11-29: the head mesh
+//  drifted from the right eye while moving. It is not offered again.)
+struct AerPairLeft
+{
+    uint64_t pair = 0;
+    bool valid = false, havePlayer = false;
+    double centre[3] = {}, player[3] = {};
+};
+AerPairLeft g_aerPairLeft;
+
+void AerPairStep(int eye, uint64_t pair, const double anchor[3], const Vec3& headOffset, const Vec3& eyeVec, double pos[3])
+{
+    static int pairs = 0, held = 0, kept = 0, lines = 0;
+    static double sumErr = 0.0, maxErr = 0.0, sumMove = 0.0, sumIk = 0.0, sumVert = 0.0;
+    static unsigned long long logAt = 0;
+    const double centre[3] = {anchor[0] + headOffset.x, anchor[1] + headOffset.y, anchor[2] + headOffset.z};
+    double player[3] = {};
+    const GateInputs gate = ReadGate();
+    const bool havePlayer = gate.localPlayer && ReadBytes(gate.localPlayer + 0x20, player, sizeof(player));
+    if (eye == 0)
+    {
+        g_aerPairLeft.pair = pair;
+        g_aerPairLeft.valid = !settings::gSceneView;
+        g_aerPairLeft.havePlayer = havePlayer;
+        memcpy(g_aerPairLeft.centre, centre, sizeof(centre));
+        memcpy(g_aerPairLeft.player, player, sizeof(player));
+    }
+    else if (g_aerPairLeft.valid && g_aerPairLeft.pair == pair && !settings::gSceneView)
+    {
+        const AerPairLeft& L = g_aerPairLeft;
+        const bool move = havePlayer && L.havePlayer;
+        double d[3], m[3], r[3];
+        for (int k = 0; k < 3; ++k)
+        {
+            d[k] = centre[k] - L.centre[k];
+            m[k] = move ? player[k] - L.player[k] : 0.0;
+            r[k] = d[k] - m[k];
+        }
+        const double err = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        const double mv = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+        const double ik = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        const bool sane = mv < 5.0 && err < 5.0; // (a teleport / respawn: not a pair to measure or hold)
+        if (sane)
+        {
+            ++pairs;
+            sumErr += err;
+            maxErr = std::fmax(maxErr, err);
+            sumMove += mv;
+            sumIk += ik;
+            sumVert += std::fabs(d[2]);
+        }
+        if (settings::kAerPairPosition == 1)
+        {
+            if (move && sane && ik < 0.3)
+            {
+                pos[0] = L.centre[0] + m[0] + eyeVec.x;
+                pos[1] = L.centre[1] + m[1] + eyeVec.y;
+                pos[2] = L.centre[2] + m[2] + eyeVec.z;
+                ++held;
+            }
+            else
+                ++kept;
+        }
+    }
+    const unsigned long long now = GetTickCount64();
+    if (!logAt)
+        logAt = now + 10000;
+    if (now < logAt)
+        return;
+    logAt = now + 10000;
+    if (pairs > 0 || held > 0 || kept > 0)
+    {
+        const double n = pairs > 0 ? pairs : 1;
+        if (lines < 1000)
+        {
+            ++lines;
+            char mode[96];
+            if (settings::kAerPairPosition == 1)
+                snprintf(mode, sizeof(mode), "head held in %d pairs, own frame kept in %d", held, kept);
+            else
+                snprintf(mode, sizeof(mode), "own frame");
+            BPVR_LOG_AT(lines <= 30 ? LogLevel::Event : LogLevel::Detail,
+                        "alternating eye pairs (10 s): %d pairs; the right eye %.1f mm avg / %.1f max off its IPD point (character movement %.1f mm, "
+                        "head / IK %.1f mm, vertical %.1f mm); AER pair position: %s%s",
+                        pairs, sumErr / n * 1000.0, maxErr * 1000.0, sumMove / n * 1000.0, sumIk / n * 1000.0, sumVert / n * 1000.0, mode,
+                        lines == 1000 ? " -- the last of these lines this session" : "");
+        }
+        snprintf(settings::gAerPairNote, sizeof(settings::gAerPairNote), "right eye %.1f mm off (head / IK %.1f mm)", sumErr / n * 1000.0,
+                 sumIk / n * 1000.0);
+    }
+    pairs = held = kept = 0;
+    sumErr = maxErr = sumMove = sumIk = sumVert = 0.0;
+}
+
 // Under g_stateMutex, stereo set up: both eyes' poses and the FOV.
 void UpdateEyesLocked()
 {
@@ -961,14 +1115,22 @@ void UpdateEyesLocked()
     // recenter taken slouched or crouched no longer shifts the eyes for the rest of the session.
     if (settings::ConsumeStandingHeightButton())
     {
-        settings::kStandingHeightCm = std::round(hmd.position.z * 200.0f) * 0.5f;
+        // (HEAD HEIGHT VS PITCH, 2026-12-17: the level-look eye height, not the raw headset height -- pressed looking 15 deg
+        // down it was ~3 cm low, and the view and the hips with it)
+        const float level = LevelEyeHeight(hmd);
+        settings::kStandingHeightCm = std::round(level * 200.0f) * 0.5f;
         // (2026-12-14, the review: the auto estimate below wasn't told, so in this same frame it replaced the button's value
         // with its own -- 103.5 cm at 16:25:03, wrong for ~10 s -- and saved the file a second time.)
-        g_autoStandEst = hmd.position.z;
+        g_autoStandEst = level;
+        g_autoStandReset = true;  // (its bins start over from this value)
+        g_hbHeightCreep = 0.0f;   // (SLOW HEIGHT RE-CENTRE: the height is taken again)
+        g_hbHeightCheckUntil = GetTickCount64() + 10000; // (HEAD HEIGHT CHECK)
         g_autoStandSave = GetTickCount64();
         settings::SaveNow();
-        BPVR_LOG("head base: standing eye height set to %.1f cm above the floor%s", settings::kStandingHeightCm,
-                 hmd.position.z < 0.6f ? " -- that's low for standing: the tracking space may be seated (its origin at the seated head)" : "");
+        const Vec3 hf0 = ForwardOf(hmd.rotation);
+        BPVR_LOG("head base: standing eye height set to %.1f cm (level look; raw %.1f, pitch %+.0f)%s", settings::kStandingHeightCm,
+                 hmd.position.z * 100.0f, std::asin(std::clamp(hf0.z, -1.0f, 1.0f)) * 57.2958f,
+                 level < 0.6f ? " -- that's low for standing: the tracking space may be seated (its origin at the seated head)" : "");
     }
     bool recentredNow = false; // (BODY FOLLOWS EPISODES: a follow ended by it says so)
     // (RECENTRE AT STEREO START, 2026-12-15: the press is read every frame -- behind `!g_haveRef ||` it stayed pending through
@@ -987,6 +1149,11 @@ void UpdateEyesLocked()
         ResetHeadNeutral(); // the head's animation neutral too (HEAD ROTATION FROM ANIMATION)
         ResetHeadBoneIkNeutral(); // (HEAD BONE BODY IK: the head's neutral against the headset)
         g_hbViewReset = true;     // (HEAD BONE VIEW)
+        // (SLOW HEIGHT RE-CENTRE: the recenter is the zero; HEAD HEIGHT CHECK: 10 s of 5 Hz lines from here)
+        if (g_hbHeightCreep != 0.0f)
+            BPVR_LOG("head height re-centre: cleared by the recenter (it was %+.1f cm)", g_hbHeightCreep * 100.0f);
+        g_hbHeightCreep = 0.0f;
+        g_hbHeightCheckUntil = GetTickCount64() + 10000;
     }
     // AUTO STANDING HEIGHT + RECENTRE CREEP (settings.h, 2026-12-10). dt from this frame to the last.
     {
@@ -998,32 +1165,107 @@ void UpdateEyesLocked()
         const float dt = lastQpc.QuadPart ? static_cast<float>(std::fmin(0.1, static_cast<double>(nowQpc.QuadPart - lastQpc.QuadPart) / qpcFreq.QuadPart)) : 0.0f;
         lastQpc = nowQpc;
         const Vec3 hf = ForwardOf(hmd.rotation);
-        // Standing height: the top end of the headset's height while looking within 15 deg of level.
+        // Standing height (HEAD HEIGHT VS PITCH, 2026-12-17; the wf5 check: keep the 15 deg gate, replace the tracker). The
+        // level-look eye height (LevelEyeHeight) while looking within 15 deg of level with the head still (that height moving
+        // under 5 cm/s, smoothed over 0.3 s), averaged into 1 s bins; the estimate = the MEDIAN of the last 21 bins, so one
+        // transient -- a look up, a stretch, a rise on the toes -- can't move it, in either direction. A bin more than 5 cm
+        // under the estimate (a duck, a crouch or a bend while looking level) is left out (review, below). The button seeds the bins with
+        // its own value, three times (about 3 s of weight). Was: the top end of the RAW headset height, rising to a higher
+        // one in ~2 s and sinking over ~60 s -- with the pitch arc in it, a look up within the gate raised it in seconds and
+        // it stayed up for minutes (the log's creep 89.0 -> 89.5 -> 90.0 cm after one recenter).
+        // (2026-12-17 review: a held duck or slouch of 1-15 cm counted as standing -- 11 of 21 still, level seconds ducked behind
+        // cover flipped the median to the duck, and the standing height dropped by the whole gap in one step: the view and hips
+        // jumped up while the user hadn't moved. Now a bin more than 5 cm under the estimate is left out (a held duck isn't
+        // standing; the button is the way to take a lower height), and the height APPLIED moves toward the median by at most
+        // 0.5 cm per finished bin -- gradual, so the slow re-centre always absorbs it -- and each step down is logged.)
         float& est = g_autoStandEst;
         unsigned long long& lastSave = g_autoStandSave;
         static float lastLogged = 0.0f;
-        if (settings::kAutoStandingHeight && dt > 0.0f && std::fabs(hf.z) < 0.26f && hmd.position.z > 0.3f)
+        static bool stepping = false; // (a move toward the median under way: it goes on in 0.5 cm steps until it gets there)
+        static int downLogs = 0;
+        constexpr int kStandBins = 21;
+        static float bins[kStandBins] = {};
+        static int binCount = 0, binNext = 0;
+        static float binSum = 0.0f, binTime = 0.0f, lastLevel = 0.0f, levelSpeed = 1.0f;
+        static bool haveLastLevel = false;
+        const float level = LevelEyeHeight(hmd);
+        if (dt > 0.0f)
         {
-            const float z = hmd.position.z;
-            if (est <= 0.0f)
-                est = z;
-            else if (z > est)
-                est += (z - est) * (1.0f - std::exp(-dt / 2.0f));
-            else if (est - z < 0.15f)
-                est += (z - est) * (1.0f - std::exp(-dt / 60.0f));
-            const float cm = std::round(est * 200.0f) * 0.5f;
-            if (std::fabs(cm - settings::kStandingHeightCm) >= 1.0f)
+            if (haveLastLevel)
+                levelSpeed += (std::fabs(level - lastLevel) / dt - levelSpeed) * (1.0f - std::exp(-dt / 0.3f));
+            lastLevel = level;
+            haveLastLevel = true;
+        }
+        if (g_autoStandReset)
+        {
+            g_autoStandReset = false;
+            stepping = false; // (the button took the height: no move under way)
+            binCount = binNext = 0;
+            binSum = binTime = 0.0f;
+            for (int i = 0; i < 3 && est > 0.3f; ++i)
             {
-                settings::kStandingHeightCm = cm;
-                if (std::fabs(cm - lastLogged) >= 2.0f)
+                bins[binNext] = est;
+                binNext = (binNext + 1) % kStandBins;
+                binCount = std::min(binCount + 1, kStandBins);
+            }
+        }
+        if (settings::kAutoStandingHeight && dt > 0.0f && std::fabs(hf.z) < 0.26f && hmd.position.z > 0.3f && levelSpeed < 0.05f &&
+            (est <= 0.0f || est - level < 0.05f))
+        {
+            binSum += level * dt;
+            binTime += dt;
+            if (binTime >= 1.0f)
+            {
+                bins[binNext] = binSum / binTime;
+                binNext = (binNext + 1) % kStandBins;
+                binCount = std::min(binCount + 1, kStandBins);
+                binSum = binTime = 0.0f;
+                float sorted[kStandBins];
+                std::copy(bins, bins + binCount, sorted);
+                std::sort(sorted, sorted + binCount);
+                est = binCount % 2 ? sorted[binCount / 2] : 0.5f * (sorted[binCount / 2 - 1] + sorted[binCount / 2]);
+                const float cm = std::round(est * 200.0f) * 0.5f;
+                const float gap = cm - settings::kStandingHeightCm;
+                // (a move starts at a 1 cm gap, as before, and then goes on in 0.5 cm steps until the median is reached)
+                if (std::fabs(gap) < 0.25f)
+                    stepping = false;
+                else if (std::fabs(gap) >= 1.0f)
+                    stepping = true;
+                if (stepping)
                 {
-                    lastLogged = cm;
-                    BPVR_LOG("auto standing height: %.1f cm", cm);
-                }
-                if (GetTickCount64() - lastSave > 30000)
-                {
-                    lastSave = GetTickCount64();
-                    settings::SaveNow();
+                    // REVIEW (2026-12-17): at most 0.5 cm per finished bin. No height yet (0): the median is taken as it is --
+                    // the height counted from the recenter spot until now, there is nothing to step from.
+                    const float applied = settings::kStandingHeightCm > 0.0f ? settings::kStandingHeightCm + std::clamp(gap, -0.5f, 0.5f) : cm;
+                    // (SLOW HEIGHT RE-CENTRE on: a small step here is taken out of the re-centre, so the reference height -- standing
+                    // + re-centre -- doesn't jump; the re-centre goes on following the head from there. Off: nothing.)
+                    const float step = (applied - settings::kStandingHeightCm) * 0.01f;
+                    if (HeightRecentreOn() && settings::kStandingHeightCm > 0.0f && std::fabs(step) < 0.03f)
+                        g_hbHeightCreep = std::clamp(g_hbHeightCreep - step, -0.10f, 0.10f);
+                    const float before = settings::kStandingHeightCm;
+                    settings::kStandingHeightCm = applied;
+                    if (std::fabs(applied - cm) < 0.25f)
+                        stepping = false;
+                    if (before > 0.0f && applied < before)
+                    {
+                        if (downLogs < 300)
+                        {
+                            ++downLogs;
+                            BPVR_LOG("auto standing height: down a step, %.1f -> %.1f cm (the median of %d s of level, still looks: %.1f cm)%s", before,
+                                     applied, binCount, cm, downLogs == 300 ? " -- the last of these lines this session" : "");
+                        }
+                        lastLogged = applied;
+                    }
+                    else if (std::fabs(applied - lastLogged) >= 2.0f || !stepping)
+                    {
+                        if (std::fabs(applied - lastLogged) >= 0.25f)
+                            BPVR_LOG("auto standing height: %.1f cm (level look; the median of %d s of level, still looks: %.1f cm)", applied, binCount, cm);
+                        lastLogged = applied;
+                    }
+                    if (GetTickCount64() - lastSave > 30000)
+                    {
+                        lastSave = GetTickCount64();
+                        settings::SaveNow();
+                    }
                 }
             }
         }
@@ -1054,12 +1296,50 @@ void UpdateEyesLocked()
                 g_refPos.y += move.y;
             }
         }
+        // SLOW HEIGHT RE-CENTRE (settings::kHbHeightRecentreS, 2026-12-17; FIRST PERSON HEAD BONE, on foot): the recentre creep's
+        // vertical twin. The user asked for a "head deadzone that acts as a height deadzone"; the wf5 check found a dead zone
+        // would also hold the VIEW still through small real head movement (it rides the Head bone): a comfort risk. Instead,
+        // while the head pivot's height (HeadBonePivotDiff's z: the level-look eye height less the reference) is within 3 cm
+        // and still (under 5 cm/s), the reference height follows it over kHbHeightRecentreS seconds -- a persistent small
+        // offset (standing a little lower than measured, the neck's own flex on a held look down) fades out, while every
+        // quick movement (a nod, a duck, a crouch) stays 1:1. At most 10 cm either way; 0 at each recenter; off = 0 exactly.
+        if (!HeightRecentreOn())
+        {
+            if (g_hbHeightCreep != 0.0f)
+                BPVR_LOG("head height re-centre: off -- the reference height is the standing eye height again (it was %+.1f cm)", g_hbHeightCreep * 100.0f);
+            g_hbHeightCreep = 0.0f;
+        }
+        else if (dt > 0.0f && g_haveRef && settings::kHeadBoneIk && vehicle::CurrentPhase() == vehicle::Phase::None && !settings::gSceneView)
+        {
+            Vec3 rp = g_refPos;
+            if (settings::kStandingHeightCm > 0.0f)
+                rp.z = settings::kStandingHeightCm * 0.01f;
+            rp.z += g_hbHeightCreep;
+            const float dz = HeadBonePivotDiff(hmd, rp).z;
+            if (std::fabs(dz) < 0.03f && levelSpeed < 0.05f)
+            {
+                g_hbHeightCreep = std::clamp(g_hbHeightCreep + dz * (1.0f - std::exp(-dt / settings::kHbHeightRecentreS)), -0.10f, 0.10f);
+                static float lastLoggedCreep = 0.0f;
+                static int creepLogs = 0;
+                if (std::fabs(g_hbHeightCreep - lastLoggedCreep) >= 0.01f && creepLogs < 200)
+                {
+                    ++creepLogs;
+                    lastLoggedCreep = g_hbHeightCreep;
+                    BPVR_LOG("head height re-centre: the reference height is %+.1f cm on the standing eye height (%.1f cm; follows a still head within 3 cm "
+                             "over %.0f s)%s",
+                             g_hbHeightCreep * 100.0f, settings::kStandingHeightCm, settings::kHbHeightRecentreS,
+                             creepLogs == 200 ? " -- the last of these lines" : "");
+                }
+            }
+        }
     }
     Vec3 refPos = g_refPos;
     if (settings::kStandingHeightCm > 0.0f)
         refPos.z = settings::kStandingHeightCm * 0.01f;
-    snprintf(settings::gStandingNote, sizeof(settings::gStandingNote), "headset now %.0f cm%s", hmd.position.z * 100.0f,
-             settings::kStandingHeightCm > 0.0f ? "" : "; 0 = recenter's");
+    if (HeightRecentreOn()) // (SLOW HEIGHT RE-CENTRE: FIRST PERSON HEAD BONE only; off, refPos is exactly as before)
+        refPos.z += g_hbHeightCreep;
+    snprintf(settings::gStandingNote, sizeof(settings::gStandingNote), "headset now %.0f cm, level look %.0f cm%s", hmd.position.z * 100.0f,
+             LevelEyeHeight(hmd) * 100.0f, settings::kStandingHeightCm > 0.0f ? "" : "; 0 = recenter's");
     const Vec3 zAxis = V3(0, 0, 1);
     const Quat undo = FromAxisAngle(zAxis, -g_refYaw);
     // TURN SMOOTHING (2026-11-29, user: stick turning "is just very jarring"; as in MOHW VR). The game's yaw changes in
@@ -1237,8 +1517,12 @@ void UpdateEyesLocked()
     const bool focusJustEnded = g_focus.endAt && focusNow - g_focus.endAt < 1000;
     // (THIRD PERSON, remade 2026-12-13, user: "use head look to aim(inputs still allowed)": always in that profile -- the game
     // camera, and with it the game's reticle aim, goes where the headset looks; the turn stick still turns the view.)
+    // (2026-12-16 evening, conversations.md side note: with "Conversations in third person" off neither gTemporaryProfile nor
+    // gSceneView is set, so the steer kept pushing the virtual right stick against the conversation's camera -- 19:44:40 "the
+    // game camera didn't move with the horizontal stick for 1.2 s: the game holds it" -- input into the conversation UI. Paused
+    // for the conversation page and its short drops in every profile now, as it already is for scenes.)
     const bool steering = (settings::kCameraFollowsHead || settings::kThirdPersonMode) && !settings::gTemporaryProfile && !settings::gSceneView && !steerHeld &&
-                          !focusFollow; // (a conversation / cutscene: the camera director's; FOCUS FOLLOW: paused)
+                          !focusFollow && !settings::gConversation; // (a conversation / cutscene: the camera director's; FOCUS FOLLOW: paused)
     // (2026-12-13 10:07:37: the conversation cut its camera 78 deg in a frame and W followed it -- user: the camera "stops at
     // wherever I press the talk button", then had to be turned back.) FIRST PERSON HEAD BONE on foot: a game camera jump
     // turns our view only when the player teleports too (over 2 m in a frame: respawn, fast travel), not for a scene's own
@@ -1916,7 +2200,17 @@ void UpdateEyesLocked()
         static bool wasScene = false;
         static float sceneYaw = 0.0f, sceneRef = 0.0f;
         static Vec3 scenePos;
-        const bool scene = settings::gSceneView;
+        // SCENE DOUBLE (settings::kConversationSceneDouble, 2026-12-17; game.cpp scenedouble): the game plays a conversation on a
+        // stand-in (your body and face, no headgear) and freezes your character where it stood. Once the stand-in is found its
+        // Head is the head below: in a scene view (third person on) it is measured against "Scenes: close = camera within"
+        // instead of your frozen head's; in a third-person-off conversation (gConvDoubleWanted) the eyes are always in it -- a
+        // scene of its own here (no dialogue camera), the head bone block below keeping the view it gives. Not found / not
+        // readable this frame: as before.
+        const bool dblConv = settings::gConvDoubleWanted && !settings::gSceneView;
+        double dblHp[3] = {};
+        float dblHq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        const bool dblRead = settings::kConversationSceneDouble && (settings::gSceneView || dblConv) && SceneDoubleHeadView(dblHp, dblHq);
+        const bool scene = settings::gSceneView || (dblConv && dblRead);
         if (scene)
         {
             if (!wasScene || sceneRef != g_refYaw) // (the scene's start, or a recenter during it)
@@ -1931,39 +2225,68 @@ void UpdateEyesLocked()
             // within kSceneHeadMeters (0.5 m more to leave) the eyes are on the head -- its position + the user's own eye
             // offset; the base rotation is the animated head's (kSceneHeadAnim) or the head's level facing taken when the
             // head view began; the headset's turn and movement since the scene began on top, as for the camera.
-            static bool inHead = false, wasInHead = false;
+            static bool inHead = false, wasInHead = false, wasDbl = false;
             static float headYaw = 0.0f;
             // (2026-12-15 batch 3: every scene starts outside the head. inHead / wasInHead were kept from the last scene: the 12-15
             // 19:55:57 conversation went into the head with no "on the player's head" line, and with head animation off it would
             // have kept the last scene's level facing headYaw. The head's position itself is read fresh every frame: game.cpp
             // SCENE HEAD FRAME places it with the engine's own world transform in scenes.)
             if (!wasScene)
-                inHead = wasInHead = false;
+                inHead = wasInHead = wasDbl = false;
             double hp[3] = {};
             float hq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
             float camDist = -1.0f;
             bool headView = false;
-            if (settings::kSceneHeadView && settings::UserViewProfile() != 0 && haveHeadPoint && HeadBoneWorldView(hp, hq))
+            // (SCENE DOUBLE: its head when read -- always in it with third person off; with third person on, as your own head is)
+            if ((dblConv && dblRead) ||
+                (settings::kSceneHeadView && settings::UserViewProfile() != 0 && (dblRead || (haveHeadPoint && HeadBoneWorldView(hp, hq)))))
             {
+                if (dblRead)
+                {
+                    memcpy(hp, dblHp, sizeof(hp));
+                    memcpy(hq, dblHq, sizeof(hq));
+                }
                 const double dx = cam.pos[0] - hp[0], dy = cam.pos[1] - hp[1], dz = cam.pos[2] - hp[2];
                 camDist = static_cast<float>(std::sqrt(dx * dx + dy * dy + dz * dz));
-                inHead = camDist <= settings::kSceneHeadMeters + (inHead ? 0.5f : 0.0f);
+                inHead = dblConv ? true : camDist <= settings::kSceneHeadMeters + (inHead ? 0.5f : 0.0f);
                 headView = inHead;
             }
             else
                 inHead = false;
+            const bool dblEyes = headView && dblRead;
+            // (a switch between your head and the double's is a new head view: its level facing and its start taken again)
+            const bool newHead = headView && (!wasInHead || dblEyes != wasDbl);
             {
                 static unsigned long long nextNote = 0;
                 const unsigned long long nowNote = GetTickCount64();
                 if (headView != wasInHead)
-                    BPVR_LOG("scene view: the eyes are %s (scene camera %.2f m from the player's head, limit %.1f m; head animation %s)",
-                             headView ? "on the player's head" : "back on the scene camera", camDist, settings::kSceneHeadMeters,
-                             settings::kSceneHeadAnim ? "turns the view" : "off");
+                    BPVR_LOG("scene view: the eyes are %s (scene camera %.2f m from %s head, limit %.1f m; head animation %s)",
+                             headView ? (dblEyes ? "on the scene double's head" : "on the player's head") : "back on the scene camera", camDist,
+                             dblRead ? "the scene double's" : "the player's", settings::kSceneHeadMeters, settings::kSceneHeadAnim ? "turns the view" : "off");
+                static int dblLogs = 0; // (SCENE DOUBLE's lines: 200 a session)
+                if (dblEyes && !wasDbl && dblLogs < 200)
+                {
+                    // (how far the stand-in's head is from your frozen one: the 12-17 doubles stood 1-5 m away)
+                    ++dblLogs;
+                    double php[3] = {};
+                    float phq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    const bool pOk = HeadBoneWorldView(php, phq);
+                    const double ex = hp[0] - php[0], ey = hp[1] - php[1], ez = hp[2] - php[2];
+                    BPVR_LOG("scene view: the eyes moved to the scene double's head (%.2f m from the player's head; scene camera %.2f m from it, limit %.1f m%s)",
+                             pOk ? std::sqrt(ex * ex + ey * ey + ez * ez) : -1.0, camDist, settings::kSceneHeadMeters,
+                             dblConv ? " -- third person off: always in it" : "");
+                }
+                else if (!dblEyes && wasDbl && headView && dblLogs < 200)
+                {
+                    ++dblLogs;
+                    BPVR_LOG("scene view: the eyes moved back to the player's head (the scene double isn't readable now)");
+                }
                 if (nowNote >= nextNote || headView != wasInHead)
                 {
                     nextNote = nowNote + 500;
                     if (camDist >= 0.0f)
-                        snprintf(settings::gSceneHeadNote, sizeof(settings::gSceneHeadNote), "now: camera %.1f m from your head%s", camDist, headView ? " (in your head)" : "");
+                        snprintf(settings::gSceneHeadNote, sizeof(settings::gSceneHeadNote), "now: camera %.1f m from %s head%s", camDist,
+                                 dblRead ? "the double's" : "your", headView ? " (in it)" : "");
                     else
                         snprintf(settings::gSceneHeadNote, sizeof(settings::gSceneHeadNote), "now: your head not found");
                 }
@@ -1972,7 +2295,7 @@ void UpdateEyesLocked()
             if (headView)
             {
                 const Quat hqQ = NormalizeQ(Q(hq[0], hq[1], hq[2], hq[3]));
-                if (!wasInHead)
+                if (newHead) // (SCENE DOUBLE: also when the eyes move between your head and the double's)
                     headYaw = YawOf(Rotate(hqQ, V3(0, 1, 0)));
                 const Quat base = settings::kSceneHeadAnim ? hqQ : FromAxisAngle(zAxis, headYaw);
                 const Quat unyaw = FromAxisAngle(zAxis, -sceneYaw);
@@ -1990,7 +2313,7 @@ void UpdateEyesLocked()
                     static unsigned long long nextHeadLog = 0;
                     static int headLogs = 0;
                     const unsigned long long nowHead = GetTickCount64();
-                    if (!wasInHead)
+                    if (newHead)
                     {
                         memcpy(startHp, hp, sizeof(startHp));
                         nextHeadLog = 0;
@@ -2004,14 +2327,25 @@ void UpdateEyesLocked()
                         };
                         SceneHeadFrame sf;
                         const bool sfOk = LastSceneHeadFrame(&sf);
-                        BPVR_LOG("scene view: head at %.2f %.2f %.2f (frame source %s), moved %.2f m since this head view began; scene camera %.2f m "
-                                 "from it; the entity's own +0x20 %.2f m from the frame, the pose header [owner+0x200] %.2f m (-1 = not read)",
-                                 hp[0], hp[1], hp[2], sfOk ? sf.source : "unknown (no fresh pose read)", dist(hp, startHp), camDist,
-                                 sfOk ? dist(sf.entityOwn, sf.frame) : -1.0, sfOk && sf.poseHeaderOk ? dist(sf.poseHeader, sf.frame) : -1.0);
+                        if (dblEyes) // (SCENE DOUBLE: its own frame -- the player's frame lines below are about your frozen body)
+                            BPVR_LOG("scene view: head at %.2f %.2f %.2f (the scene double's, placed with its own engine world transform), moved %.2f m since "
+                                     "this head view began; scene camera %.2f m from it%s",
+                                     hp[0], hp[1], hp[2], dist(hp, startHp), camDist, dblConv ? " (third person off)" : "");
+                        else
+                            BPVR_LOG("scene view: head at %.2f %.2f %.2f (the player's, frame source %s), moved %.2f m since this head view began; scene "
+                                     "camera %.2f m from it; the entity's own +0x20 %.2f m from the frame, the pose header [owner+0x200] %.2f m (-1 = not read)",
+                                     hp[0], hp[1], hp[2], sfOk ? sf.source : "unknown (no fresh pose read)", dist(hp, startHp), camDist,
+                                     sfOk ? dist(sf.entityOwn, sf.frame) : -1.0, sfOk && sf.poseHeaderOk ? dist(sf.poseHeader, sf.frame) : -1.0);
                     }
                 }
             }
             wasInHead = headView;
+            // SCENE DOUBLE: the eyes in it now (game.cpp hides its head pieces while they are; at once on the frame they enter --
+            // with third person on, from your own profile's last piece list: the temporary profile's has no head pieces yet).
+            settings::gSceneDoubleEyes = dblEyes;
+            if (dblEyes && !wasDbl)
+                SceneDoubleHideNow();
+            wasDbl = dblEyes;
             Vec3 r = cam.right, f = cam.forward, u = cam.up;
             if (!headView && Normalize(&r) && Normalize(&f) && Normalize(&u))
             {
@@ -2043,7 +2377,10 @@ void UpdateEyesLocked()
             }
         }
         if (!scene)
+        {
             settings::gSceneHeadView = false;
+            settings::gSceneDoubleEyes = false;
+        }
         wasScene = scene;
     }
     float stampHead[3][4];
@@ -2128,6 +2465,13 @@ void UpdateEyesLocked()
     // the camera to the head bone with an offset"): the eyes' centre is the Head bone + its offset (game.cpp HeadBoneEye),
     // nothing else -- no headset position, lean or eye-height terms; the view turns with the headset. Until the player's
     // pose is read, the game camera's position.
+    // (SCENE DOUBLE, third person off, 2026-12-17: the eyes are in the scene double's head -- the SCENE VIEW block above gave the
+    // view, and the alternating-eye pair already holds it. The block below still runs for your real body -- its pose read, the
+    // body IK, the hands -- and the view it builds from your frozen Head bone is put back to the double's after it.)
+    const bool dblKeep = settings::gSceneDoubleEyes && settings::gConvDoubleWanted && !settings::gSceneView;
+    double dblAnchor[3] = {anchor[0], anchor[1], anchor[2]};
+    const Quat dblRot = headRot;
+    const Vec3 dblOffset = headOffset;
     if (settings::kHeadBoneView)
     {
         static int lastHave = -1;
@@ -2156,6 +2500,7 @@ void UpdateEyesLocked()
         float aq[4], seatViewQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, hbBody = 0.0f, frameUsed[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         bool hbDec = false;
         int hbKind = 0; // (SEAT HEAD: 0 the animated head, 1 on foot decoupled, 2 the seat frame)
+        bool hbAnchored = false; // (HEAD POSITION LAG: the eyes = the Head bone read back + the view's eye offset, this frame)
         if (have && settings::kHeadBoneIk && HeadBoneAnimRotation(aq, &hbBody, &hbDec, &hbKind, seatViewQ, frameUsed))
         {
             // SEAT / BODY ROTATION ONE FRAME BEHIND (2026-12-14, the investigation of user: on the motorcycle the camera
@@ -2326,10 +2671,21 @@ void UpdateEyesLocked()
                     }
                     const float t = kSeatBlendAt && blendS > 0.0f ? std::fmin(1.0f, static_cast<float>(nowSeat - kSeatBlendAt) / (blendS * 1000.0f)) : 1.0f;
                     const float sm = t * t * (3.0f - 2.0f * t);
-                    k = t >= 1.0f ? kSeat : NormalizeQ(Slerp(kSeatFrom, kSeat, sm));
                     zApplied = zeroOn ? seatZ * sm : 0.0f;
                     if (zApplied != 0.0f)
                         zq = FromAxisAngle(zAxis, -zApplied);
+                    // (2026-12-16, user: "it seems I spin 360 to the left when entering a driver seat") The view frame k and the seat
+                    // zero zq turned in as two rotations over the same blend, each by its own shortest way -- k +177 deg (left) and the
+                    // zero +95 deg (left) at 19:54:01, 272 deg left where the net turn was 88 deg right. Now k * zq turns in as ONE
+                    // shortest rotation, and k is what is left of it after this frame's zq (k = kSeat at the end, as before).
+                    if (t >= 1.0f)
+                        k = kSeat;
+                    else
+                    {
+                        const Quat zEnd = zeroOn && seatZ != 0.0f ? FromAxisAngle(zAxis, -seatZ) : Q(0.0f, 0.0f, 0.0f, 1.0f);
+                        const Quat c = NormalizeQ(Slerp(kSeatFrom, NormalizeQ(Mul(kSeat, zEnd)), sm)); // k * zq: one short turn
+                        k = NormalizeQ(Mul(c, Conjugate(zq)));
+                    }
                 }
                 else
                 {
@@ -2405,66 +2761,11 @@ void UpdateEyesLocked()
             anchor[0] = headPos[0] + o.x;
             anchor[1] = headPos[1] + o.y;
             anchor[2] = headPos[2] + o.z;
+            hbAnchored = true;
         }
-        // ARM IK in this mode (2026-12-12, user: "add arm IK"): the controllers placed off the eyes' centre through the
-        // head's frame -- world = eyes + place * (controller - headset), place = A * K * undo -- so the hands sit where the
-        // controllers are in the view; rebased (game.cpp HAND REBASE) on the Head bone the game thread reads next.
-        if (have && (settings::ArmIkOn() || settings::WeaponToControllerOn()))
-        {
-            vr::HeadSample hands[2];
-            if (vr::LatestHands(hands))
-            {
-                bool valid[2] = {};
-                double pos[2][3] = {}, rel[2][3] = {};
-                float rot[2][4] = {};
-                for (int side = 0; side < 2; ++side)
-                {
-                    valid[side] = hands[side].valid;
-                    if (!valid[side])
-                        continue;
-                    const Pose c = PoseFromOpenVR(hands[side].m);
-                    float wl[3];
-                    WristInController(side, wl); // (WRIST AT THE CONTROLLER'S BASE: its base point, else the hand offsets)
-                    const Vec3 grip = c.position + RightOf(c.rotation) * wl[0] + ForwardOf(c.rotation) * wl[1] + UpOf(c.rotation) * wl[2];
-                    const Vec3 off = Rotate(place, grip - hmd.position);
-                    pos[side][0] = anchor[0] + off.x;
-                    pos[side][1] = anchor[1] + off.y;
-                    pos[side][2] = anchor[2] + off.z;
-                    for (int kk = 0; kk < 3; ++kk)
-                        rel[side][kk] = pos[side][kk] - headPos[kk];
-                    const Quat r = NormalizeQ(Mul(place, c.rotation));
-                    rot[side][0] = r.x;
-                    rot[side][1] = r.y;
-                    rot[side][2] = r.z;
-                    rot[side][3] = r.w;
-                }
-                SetHandTargets(valid, pos, rot);
-                SetHandHeadOffsets(valid, rel);
-                // HANDS AT THE SOLVE (2026-12-16): the placement above, for NewestHandRel at the next pose solve.
-                std::lock_guard<std::mutex> lock(g_handBasisMutex);
-                g_handBasisPlace = place;
-                for (int kk = 0; kk < 3; ++kk)
-                    g_handBasisEyeOff[kk] = anchor[kk] - headPos[kk];
-                g_handBasisB = NormalizeQ(Mul(headRot, Conjugate(hmd.rotation)));
-                g_handBasisHmdRot = hmd.rotation;
-                g_handBasisTick = GetTickCount64();
-            }
-        }
-        // WORLD TO TRACKING in this mode (2026-12-13, user: "none of the grip slots picked up my controller's presence";
-        // the weapon's boxes moved with the body / controllers): the slots view drew the boxes through the other profiles'
-        // mapping (the old head point, the game camera's yaw), while the hands -- and the grab point tested against the
-        // boxes -- are placed from the eyes at the Head bone with our yaw. The view's mapping is now the hands' own: its
-        // inverse, tracking = headset + conj(place) * (world - eyes).
-        if (have)
-        {
-            std::lock_guard<std::mutex> lock(g_w2tMutex);
-            g_w2tPlace = place;
-            g_w2tHmd = hmd.position;
-            for (int k = 0; k < 3; ++k)
-                g_w2tOrigin[k] = anchor[k];
-            g_w2tHavePlayer = ReadBytes(gate.localPlayer + 0x20, g_w2tPlayer, sizeof(g_w2tPlayer));
-            g_w2tTick = GetTickCount64();
-        }
+        // (HEAD POSITION LAG, 2026-12-17: ARM IK and WORLD TO TRACKING in this mode moved below the body IK -- they read the eyes'
+        // centre, which the lag fix moves once this frame's head target is known. Neither reads what the body IK changes.)
+        double hbLag[3] = {0.0, 0.0, 0.0}; // (HEAD POSITION LAG: added to the eyes' centre; the hands are rebased net of it)
         // HEAD BONE BODY IK (game.cpp HeadBoneIk): the headset's pivot -- its position less the eye offset turned with
         // it -- against the reference (the pivot at the recenter, at the standing eye height), so nodding / turning the head
         // doesn't move the body; into the world through the head's frame (place). And the headset's turn L in the head
@@ -2665,12 +2966,190 @@ void UpdateEyesLocked()
                          follow.on ? (userStick ? ", following (your stick)" : ", body following") : "", radius * 100.0f);
             else
                 snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "head bone: the body IK leans%s", settings::kPositionalMove == 2 ? "" : "; follow off");
+            // HEAD POSITION LAG (settings::kHbHeadPosLagFix "Head: remove one frame of position lag", on; 2026-12-17, wf5 head
+            // analysis point 4, confirmed by its check). The pose solve runs BEFORE this callback, so the Head bone read back above
+            // -- and the eyes riding it -- carried the head target sent at the PREVIOUS callback: every real head movement (a nod's
+            // pivot share, a duck, a step in the room) reached the view a game frame late (~35 ms at 29 fps). Two parts:
+            //  - at the solve (HeadIkNewest, game.cpp HeadBoneIk): the target sent here is moved on by the headset's own head-pivot
+            //    movement since, from its newest sample -- the Head bone, the head's meshes and the hands placed on it (HANDS AT
+            //    THE SOLVE) follow the headset of about this frame, together;
+            //  - here: the eyes add what is left -- the head pivot's movement from the one the solve's target stood for to this
+            //    frame's, turned into the world, at most 5 cm -- and only while the solve reached its target (all of it under a
+            //    0.5 cm miss, none past 1.5 cm: past the IK's reach the head doesn't follow, so the view mustn't either).
+            // On foot only (the solve zeroes the target in a seat), not in the seat frame, a scene or a temporary profile. The hands
+            // below are rebased on the Head bone + this, so they don't move twice. Reference moves (Body Follows' take, the turn
+            // about the head, a recenter, the safety net) keep their old timing. Off: the eyes exactly as before.
+            {
+                HeadBoneIkSolve used;
+                const bool lagOn = settings::kHbHeadPosLagFix && settings::FirstPersonFeatures() && have && settings::kHeadBoneIk && hbAnchored && hbKind != 2 &&
+                                   vehicle::CurrentPhase() == vehicle::Phase::None && !settings::gSceneView && !settings::gTemporaryProfile;
+                const Vec3 eHb = V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f);
+                const Vec3 pivotNow = hmd.position - Rotate(hmd.rotation, eHb);
+                {
+                    std::lock_guard<std::mutex> lock(g_hbSentMutex); // (for the next solve: HeadIkNewest)
+                    g_hbSentOk = lagOn;
+                    memcpy(g_hbSentDelta, dArr, sizeof(g_hbSentDelta));
+                    g_hbSentPivot = pivotNow;
+                    g_hbSentPlace = place;
+                    g_hbSentSeq = head.sequence;
+                    g_hbSentTick = GetTickCount64();
+                }
+                static float lagSum = 0.0f, lagMax = 0.0f, lagZSum = 0.0f, predSum = 0.0f, predMax = 0.0f;
+                static int lagFrames = 0, lagEased = 0, lagNoSolve = 0, lagNewer = 0, lagLogs = 0;
+                static unsigned long long lagLogAt = 0;
+                if (lagOn)
+                {
+                    if (HeadBoneIkLastSolve(&used) && used.onFoot && used.pivotOk)
+                    {
+                        const float w = std::clamp((0.015f - used.miss) / 0.01f, 0.0f, 1.0f);
+                        Vec3 c = Rotate(place, pivotNow - V3(used.pivotUsed[0], used.pivotUsed[1], used.pivotUsed[2])) * w;
+                        const float len = Length(c);
+                        if (len > 0.05f)
+                            c = c * (0.05f / len);
+                        hbLag[0] = c.x;
+                        hbLag[1] = c.y;
+                        hbLag[2] = c.z;
+                        for (int kk = 0; kk < 3; ++kk)
+                            anchor[kk] += hbLag[kk];
+                        const float applied = std::fmin(len, 0.05f);
+                        lagSum += applied;
+                        lagMax = std::fmax(lagMax, applied);
+                        lagZSum += std::fabs(c.z);
+                        predSum += used.predicted;
+                        predMax = std::fmax(predMax, used.predicted);
+                        ++lagFrames;
+                        if (w < 1.0f)
+                            ++lagEased;
+                        if (used.newerSample)
+                            ++lagNewer;
+                    }
+                    else
+                        ++lagNoSolve;
+                    const unsigned long long nowLag = GetTickCount64();
+                    if (!lagLogAt)
+                        lagLogAt = nowLag;
+                    else if (nowLag - lagLogAt >= 10000 && lagLogs < 180)
+                    {
+                        ++lagLogs;
+                        BPVR_LOG("head position lag (10 s): the solve moved the head on by avg %.2f / max %.2f cm (a newer headset sample in %d of %d frames); "
+                                 "the view added avg %.2f cm (vertical %.2f), max %.2f cm; %d eased (the IK missing its target), %d without a fresh solve%s",
+                                 lagFrames ? predSum / lagFrames * 100.0f : 0.0f, predMax * 100.0f, lagNewer, lagFrames,
+                                 lagFrames ? lagSum / lagFrames * 100.0f : 0.0f, lagFrames ? lagZSum / lagFrames * 100.0f : 0.0f, lagMax * 100.0f, lagEased,
+                                 lagNoSolve, lagLogs == 180 ? " -- the last of these lines this session" : "");
+                        lagLogAt = nowLag;
+                        lagSum = lagMax = lagZSum = predSum = predMax = 0.0f;
+                        lagFrames = lagEased = lagNoSolve = lagNewer = 0;
+                    }
+                }
+            }
+            // HEAD HEIGHT CHECK (2026-12-17; wf5 head analysis "diagnostic first"): 5 lines a second for 10 s after each recenter
+            // / standing height button, at most 600 a session -- the headset's own pitch and raw height, the level-look eye height
+            // and the reference (standing eye height + the slow re-centre), the last solve's model offset, hips drop, lean and
+            // miss, and the eyes' height against the 1:1 expectation: the animated head + the reference's eye offset height +
+            // (headset height - reference height). Same-frame samples to fit the neck's real pivot from.
+            {
+                static unsigned long long checkAt = 0;
+                static int checkLines = 0;
+                const unsigned long long nowChk = GetTickCount64();
+                if (hbAnchored && nowChk < g_hbHeightCheckUntil && nowChk - checkAt >= 200 && checkLines < 600)
+                {
+                    checkAt = nowChk;
+                    ++checkLines;
+                    const Vec3 hfc = ForwardOf(hmd.rotation);
+                    const float pitch = std::asin(std::clamp(hfc.z, -1.0f, 1.0f)) * 57.2958f;
+                    HeadBoneIkSolve sv;
+                    if (HeadBoneIkLastSolve(&sv))
+                    {
+                        const double animZ = headPos[2] - sv.achieved[2];
+                        const double eyeErr = anchor[2] - (animZ + refEye.z + hmd.position.z - refPos.z);
+                        BPVR_LOG("head height check: pitch %+.0f deg, headset %.1f cm, level look %.1f cm, reference %.1f cm (standing %.1f, re-centre %+.1f); "
+                                 "model d %+.1f %+.1f %+.1f cm -> hips down %.1f cm, lean %.0f deg, miss %.1f cm; eyes %+.1f cm off the expected height (lag fix "
+                                 "%+.1f cm)%s",
+                                 pitch, hmd.position.z * 100.0f, LevelEyeHeight(hmd) * 100.0f, refPos.z * 100.0f, settings::kStandingHeightCm,
+                                 HeightRecentreOn() ? g_hbHeightCreep * 100.0f : 0.0f, sv.dModel[0] * 100.0f, sv.dModel[1] * 100.0f, sv.dModel[2] * 100.0f,
+                                 sv.drop * 100.0f, sv.leanDeg, sv.miss * 100.0f, eyeErr * 100.0, hbLag[2] * 100.0,
+                                 checkLines == 600 ? " -- the last of these lines this session" : "");
+                    }
+                    else
+                        BPVR_LOG("head height check: pitch %+.0f deg, headset %.1f cm, level look %.1f cm, reference %.1f cm -- no head bone solve in the last "
+                                 "0.1 s%s",
+                                 pitch, hmd.position.z * 100.0f, LevelEyeHeight(hmd) * 100.0f, refPos.z * 100.0f,
+                                 checkLines == 600 ? " -- the last of these lines this session" : "");
+                }
+            }
+        }
+        // ARM IK in this mode (2026-12-12, user: "add arm IK"): the controllers placed off the eyes' centre through the
+        // head's frame -- world = eyes + place * (controller - headset), place = A * K * undo -- so the hands sit where the
+        // controllers are in the view; rebased (game.cpp HAND REBASE) on the Head bone the game thread reads next.
+        // (HEAD POSITION LAG, 2026-12-17: after the body IK now; the offsets from the Head bone are taken net of the lag fix --
+        // the next solve's Head bone already carries this frame's head target, so counting it again would move the hands twice.)
+        if (have && (settings::ArmIkOn() || settings::WeaponToControllerOn()))
+        {
+            vr::HeadSample hands[2];
+            if (vr::LatestHands(hands))
+            {
+                bool valid[2] = {};
+                double pos[2][3] = {}, rel[2][3] = {};
+                float rot[2][4] = {};
+                for (int side = 0; side < 2; ++side)
+                {
+                    valid[side] = hands[side].valid;
+                    if (!valid[side])
+                        continue;
+                    const Pose c = PoseFromOpenVR(hands[side].m);
+                    float wl[3];
+                    WristInController(side, wl); // (WRIST AT THE CONTROLLER'S BASE: its base point, else the hand offsets)
+                    const Vec3 grip = c.position + RightOf(c.rotation) * wl[0] + ForwardOf(c.rotation) * wl[1] + UpOf(c.rotation) * wl[2];
+                    const Vec3 off = Rotate(place, grip - hmd.position);
+                    pos[side][0] = anchor[0] + off.x;
+                    pos[side][1] = anchor[1] + off.y;
+                    pos[side][2] = anchor[2] + off.z;
+                    for (int kk = 0; kk < 3; ++kk)
+                        rel[side][kk] = pos[side][kk] - (headPos[kk] + hbLag[kk]);
+                    const Quat r = NormalizeQ(Mul(place, c.rotation));
+                    rot[side][0] = r.x;
+                    rot[side][1] = r.y;
+                    rot[side][2] = r.z;
+                    rot[side][3] = r.w;
+                }
+                SetHandTargets(valid, pos, rot);
+                SetHandHeadOffsets(valid, rel);
+                // HANDS AT THE SOLVE (2026-12-16): the placement above, for NewestHandRel at the next pose solve.
+                std::lock_guard<std::mutex> lock(g_handBasisMutex);
+                g_handBasisPlace = place;
+                for (int kk = 0; kk < 3; ++kk)
+                    g_handBasisEyeOff[kk] = anchor[kk] - (headPos[kk] + hbLag[kk]);
+                g_handBasisB = NormalizeQ(Mul(headRot, Conjugate(hmd.rotation)));
+                g_handBasisHmdRot = hmd.rotation;
+                g_handBasisTick = GetTickCount64();
+            }
+        }
+        // WORLD TO TRACKING in this mode (2026-12-13, user: "none of the grip slots picked up my controller's presence";
+        // the weapon's boxes moved with the body / controllers): the slots view drew the boxes through the other profiles'
+        // mapping (the old head point, the game camera's yaw), while the hands -- and the grab point tested against the
+        // boxes -- are placed from the eyes at the Head bone with our yaw. The view's mapping is now the hands' own: its
+        // inverse, tracking = headset + conj(place) * (world - eyes).
+        if (have)
+        {
+            std::lock_guard<std::mutex> lock(g_w2tMutex);
+            g_w2tPlace = place;
+            g_w2tHmd = hmd.position;
+            for (int k = 0; k < 3; ++k)
+                g_w2tOrigin[k] = anchor[k];
+            g_w2tHavePlayer = ReadBytes(gate.localPlayer + 0x20, g_w2tPlayer, sizeof(g_w2tPlayer));
+            g_w2tTick = GetTickCount64();
         }
         if (static_cast<int>(have) != lastHave)
         {
             lastHave = have;
             BPVR_LOG("first person head bone: %s", have ? "eyes at the Head bone" : "no player pose yet: eyes at the game camera");
         }
+    }
+    if (dblKeep) // (SCENE DOUBLE, third person off: the double's view, above)
+    {
+        memcpy(anchor, dblAnchor, sizeof(dblAnchor));
+        headRot = dblRot;
+        headOffset = dblOffset;
     }
     const Vec3 right = RightOf(headRot), forward = ForwardOf(headRot), up = UpOf(headRot);
     // ADS POSITION TRACE (game.cpp AdsPosTrace): the eyes' centre and the game camera, relative to the player.
@@ -2874,7 +3353,12 @@ void UpdateEyesLocked()
         // IPD offset (dashboard, mm): half to each eye, outward when positive.
         eyeLocal.x += (eyeLocal.x < 0.0f ? -0.0005f : 0.0005f) * settings::kIpdOffsetMm;
         const Vec3 off = headOffset + Rotate(headRot, eyeLocal);
-        const double pos[3] = {anchor[0] + off.x, anchor[1] + off.y, anchor[2] + off.z};
+        double pos[3] = {anchor[0] + off.x, anchor[1] + off.y, anchor[2] + off.z};
+        // AER PAIR POSITION (settings::kAerPairPosition): the right eye's offset from its IPD point measured, and with "Head held
+        // (body moves)" the right eye moved there -- the view and its stamp only; the hands, the IK and SetEyeWorld below keep the
+        // real head point (anchor).
+        if (aer)
+            AerPairStep(e, aerPair, anchor, headOffset, Rotate(headRot, eyeLocal), pos);
         const double viewPos[3] = {pos[0] + lead[0], pos[1] + lead[1], pos[2] + lead[2]}; // (EYE LEAD: the view only)
         WriteViewPose(target, viewPos, right, forward, up);
         if (target == g_main)
@@ -2921,6 +3405,8 @@ void UpdateEyesLocked()
         g_aerSkipping = false;
     }
     taa::SetAlternating(aer ? g_main : 0, aerEye); // TAA history per EYE when one view serves both
+    g_aerFrameEye.store(aer ? aerEye : -1, std::memory_order_relaxed); // (AER FRAME EYE: hudeye.cpp's AER eye check)
+    g_aerFrameEyeAt.store(GetTickCount64(), std::memory_order_relaxed);
     // TAA JITTER: "Anti-aliasing" off takes the jitter out too (view +0x97 in both views; the main view's own flag
     // comes back when AA is on again or stereo stops); on, the second view follows the main view's flag. (The jitter
     // workaround kTaaJitter -- off in one or both eyes -- was superseded by the per-eye TAA history and removed
@@ -2953,6 +3439,7 @@ void UpdateEyesLocked()
                 Write<unsigned char>(g_view2 + 0x97, 0);
         }
     }
+    taa::BeforeUpdateMatrices(g_main, aer, aerEye); // TAA JITTER: the log; "AER: jitter pattern" written for the projection (taa.cpp)
     if (!GuardedUpdateMatrices(g_main, g_view2))
     {
         BPVR_ERROR("stereo: UpdateMatrices faulted: stereo off for this session");
@@ -2962,6 +3449,7 @@ void UpdateEyesLocked()
     }
     if (aer)
         taa::NoteAerFrame(g_main, aerEye); // this eye's frame, for its TAA run (taa.cpp ALTERNATING EYE)
+    aerconst::NoteViews(g_main, g_view2, aer, aerEye); // the views' positions: the main view's pass constants recognised by them (aerconst.cpp)
     // RIGHT-EYE BLACKOUTS (2026-11-25, live: now and then, more while moving; nothing in the log). The engine's render
     // loop skips a view with a zero pixel size (+0xCC / +0xD0) or +0x92 set (GRB.exe+71CE30): counted per eye, logged
     // every 10 s when it happened.
@@ -3413,6 +3901,30 @@ void FrameUpdate()
                                                  : "off");
         settings::gSceneView = sceneView;
         g_convSceneHeld = sceneView && sceneIsConv; // (CONVERSATION UP held as long as the conversation's scene: the page drops between its parts)
+        // SCENE DOUBLE, THIRD PERSON OFF (settings::kConversationSceneDouble, 2026-12-17; game.cpp scenedouble): the conversation
+        // page with "Conversations in third person" off, held 0.5 s through the page's short drops between its parts -- the
+        // eyes go into the scene double's head (UpdateEyesLocked SCENE VIEW) once it is found. First-person profiles only.
+        {
+            static bool dblHeld = false;
+            static unsigned long long dblOffAt = 0;
+            if (page == kConversationPage && !settings::kConversationThirdPerson)
+            {
+                dblHeld = true;
+                dblOffAt = 0;
+            }
+            else if (dblHeld)
+            {
+                if (!dblOffAt)
+                    dblOffAt = nowConv + 500;
+                else if (nowConv >= dblOffAt)
+                {
+                    dblHeld = false;
+                    dblOffAt = 0;
+                }
+            }
+            settings::gConvDoubleWanted =
+                dblHeld && settings::kConversationSceneDouble && settings::FirstPersonFeatures() && settings::UserViewProfile() != 0;
+        }
     }
     const bool menuState = BackMenuOpen() || flatPage || (cutsceneNow && settings::kCutsceneView == 2); // (CUTSCENES: flat screen)
     static bool lastMenu = false;
@@ -3528,6 +4040,9 @@ bool HookSlot10(void* self)
     // held on entry here (std::mutex isn't recursive) and both are released by now. Never the Present path (hooks.cpp OnPresent
     // calls FrameUpdate directly, not this callback; GameCalls also checks game::InPresent). Idle: one atomic exchange.
     hudsrc::GameCalls();
+    // AER WORLD MARKERS (aermark.cpp, 2026-12-17): the marker widget's shadow vtable put on / taken off -- here, the game's own
+    // frame callback (the game thread), stereo or not, so the widget's vtable pointer is only ever written from this thread.
+    aermark::Frame(g_setup);
     return result;
 }
 
@@ -3918,6 +4433,56 @@ bool NewestHandRel(bool valid[2], double rel[2][3], float rot[2][4])
     return valid[0] || valid[1];
 }
 
+// HEAD POSITION LAG (2026-12-17; settings::kHbHeadPosLagFix; game.cpp HeadBoneIk). The pose solve runs BEFORE the frame
+// callback, so the head target it reaches for was built from the headset sample of the callback before -- the Head bone, the
+// head's meshes (goggles), the hands placed on it and the view riding it all trailed the headset's movement by a game frame.
+// Here the last callback's target is moved on by the headset's own head-pivot movement since (the NEWEST sample less that
+// callback's, turned by its room -> world placement; at most 5 cm), and the pivot it now stands for is returned, so the next
+// callback adds only what is left (the view's comp). Reference moves (Body Follows' take, the turn about the head, a
+// recenter) keep their own timing. Any thread; leaf lock.
+bool HeadIkNewest(float delta[3], float pivot[3], float* predicted, bool* newer)
+{
+    float sent[3];
+    Vec3 pivotK;
+    Quat place;
+    uint64_t seqK = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_hbSentMutex);
+        if (!g_hbSentOk || !g_hbSentTick || GetTickCount64() - g_hbSentTick > 250)
+            return false;
+        memcpy(sent, g_hbSentDelta, sizeof(sent));
+        pivotK = g_hbSentPivot;
+        place = g_hbSentPlace;
+        seqK = g_hbSentSeq;
+    }
+    Vec3 pivotNew = pivotK;
+    vr::HeadSample head;
+    if (vr::LatestHead(&head) && head.valid && head.sequence != seqK)
+    {
+        const Pose hmd = PoseFromOpenVR(head.m);
+        const Vec3 e = V3(settings::kHeadBoneEyeCm[0] * 0.01f, settings::kHeadBoneEyeCm[1] * 0.01f, settings::kHeadBoneEyeCm[2] * 0.01f);
+        pivotNew = hmd.position - Rotate(hmd.rotation, e);
+    }
+    Vec3 move = Rotate(place, pivotNew - pivotK);
+    const float len = Length(move);
+    if (len > 0.05f)
+    {
+        move = move * (0.05f / len);
+        pivotNew = pivotK + Rotate(Conjugate(place), move); // (the pivot the clamped target stands for)
+    }
+    delta[0] = sent[0] + move.x;
+    delta[1] = sent[1] + move.y;
+    delta[2] = sent[2] + move.z;
+    pivot[0] = pivotNew.x;
+    pivot[1] = pivotNew.y;
+    pivot[2] = pivotNew.z;
+    if (predicted)
+        *predicted = std::fmin(len, 0.05f);
+    if (newer)
+        *newer = head.sequence != seqK && head.valid;
+    return true;
+}
+
 } // namespace bpvr::stereo
 
 namespace bpvr::stereo {
@@ -3926,5 +4491,13 @@ bool Views(uintptr_t* main, uintptr_t* second)
     *main = g_setup ? g_main : 0;
     *second = g_setup ? g_view2 : 0;
     return *main && *second;
+}
+int AerFrameEye()
+{
+    const unsigned long long at = g_aerFrameEyeAt.load(std::memory_order_relaxed);
+    const unsigned long long now = GetTickCount64();
+    if (!at || now < at || now - at > 250)
+        return -1;
+    return g_aerFrameEye.load(std::memory_order_relaxed);
 }
 } // namespace bpvr::stereo

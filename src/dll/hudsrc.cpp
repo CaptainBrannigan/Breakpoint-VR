@@ -62,6 +62,18 @@ constexpr uintptr_t kHudMgrGlobal = 0x5B5D628;    // the HUD manager (vtable GRB
 constexpr uintptr_t kHudMgrVtable = 0x4876A80;
 constexpr uintptr_t kHudOptionRows = 0xC0;        // 168 per-element option rows of 0x40 bytes, up to +0x2AC0 (FUNCTION_MAP 12-04)
 constexpr int kHudOptionRowCount = 168, kHudOptionRowSize = 0x40;
+// A row's fields (2026-12-16 evening, hudoptions.md + verify.md: the constructor loop GRB.exe+25108BD and the game's own setters /
+// getters; row R = mgr + 0xC0 + R * 0x40, the row index = the game's HUD element id 0..0xA7):
+constexpr size_t kHudRowVisible = 0x00;     // u8 shown now (setter GRB.exe+25DC810, IsRowVisible GRB.exe+258E930)
+constexpr size_t kHudRowDynamic = 0x01;     // u8 dynamic now (setter GRB.exe+25DC920, getter GRB.exe+258EA50); +0x02..03 padding
+constexpr size_t kHudRowEnumA = 0x04;       // u32 enum hash, 4 values (index <-> hash GRB.exe+2B3D730 / +2B3D760)
+constexpr size_t kHudRowEnumB = 0x08;       // u32 enum hash, 4 values (GRB.exe+2B3D970 / +2B3D9A0)
+constexpr size_t kHudRowExtra = 0x0C;       // u32 'extra' (setter GRB.exe+25DCA20; rows 141-143's own option)
+constexpr size_t kHudRowPresetWords = 0x10; // u16[5] per preset L 0..4: low byte shown, high byte dynamic (ApplyPreset GRB.exe+25DCB30)
+constexpr size_t kHudRowPresetEnumB = 0x1C; // u32[4] per second-preset k enum B (k 3 = its custom slot); +0x1A..1B padding
+constexpr size_t kHudRowPresetExtra = 0x2C; // u32[5] per preset 'extra'
+constexpr uintptr_t kHudMgrPreset = 0x38;   // u32 the current preset L: 0 = Full, 4 = Custom (the per-element options' slot); 1-3 unnamed
+constexpr uintptr_t kHudMgrPreset2 = 0x40;  // u32 the second (enum B) preset
 constexpr uintptr_t kCamSnapshot = 0x5B5D8A0;     // the gameplay camera snapshot: position float4, right, forward (+0x20), up
 constexpr uintptr_t kHudHeading = 0x55BAD98;      // the HUD compass heading, radians
 constexpr uintptr_t kNorthAxis = 0x454DFF0;       // the direction -> heading function's constant axis (static data; logged)
@@ -158,13 +170,30 @@ void AppendFileAsync(std::string path, std::string text)
     }).detach();
 }
 
+// (review 2026-12-16 #3) [a, a + n) committed and plainly readable -- no PAGE_GUARD, no PAGE_NOACCESS -- checked before following a
+// pointer that may be junk: the SEH-guarded reads catch a guard-page fault, but that fault clears the guard of another thread's
+// stack, which then crashes when it grows (game.cpp PageCache's reason).
+bool PagesReadable(uintptr_t a, size_t n)
+{
+    const uintptr_t end = a + n;
+    for (uintptr_t p = a; p < end;)
+    {
+        MEMORY_BASIC_INFORMATION mbi = {};
+        if (!VirtualQuery(reinterpret_cast<const void*>(p), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+            !(mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            return false;
+        p = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    }
+    return true;
+}
+
 // A printable ASCII or UTF-16 string (>= 4 characters) at p (game.cpp ReadUiString's rule), for the marker list.
 bool ReadStr(uintptr_t p, char* out, size_t n)
 {
-    if (p < 0x10000 || p > 0x7FFFFFFFFFFFull || n < 8)
+    if (p < 0x10000 || p > 0x7FFFFFFFFFFFull || n < 8 || !PagesReadable(p, 16))
         return false;
     unsigned char b[64] = {};
-    size_t got = sizeof(b);
+    size_t got = PagesReadable(p, sizeof(b)) ? sizeof(b) : 16; // (16 checked above; 64 only if its pages are too)
     if (!ReadBytes(p, b, got))
     {
         got = 16;
@@ -233,11 +262,16 @@ MagShared g_mag;
 //     the binding walk can't say, the verb when the game's text can't be read.
 //  L. PROPERTY 0x40: the context control legend (turret / seat; GRB.exe+2AB9110 builds it from the hint table), behind its own
 //     row (kVrHudPromptLegends), lowest priority.
+// (2026-12-16 evening) the user wrote both dumps "for a vehicle 3 times and to climb 3 times, focus was already appearing": they
+// showed the climb is 0xD and the vehicle 0x11, both from property 0x41 with the game's own 'CLIMB' / 'DRIVE', that the pad code
+// numbering was wrong (and its MISMATCH verdict then hid every prompt without a table row), and that no loc text was read.
 // THE BUTTON per action: the game's own binding (PadForAction: the pushed layers top-down as GetBinding GRB.exe+12458A0 walks
-// them, device 0 = the pad) -> pad code -> XInput bit, checked at runtime against the ids whose button is known (a mismatch:
-// the table only, logged once). THE VERB: the entry's override (+0x20), else the game's text for the descriptor's loc id
-// (R+0x2C) from the loc tables' plain sorted arrays (GRB.exe+12842F0's lookup, read only -- the compressed bank GRB.exe+1299160
-// is not decoded, and the game's loc function is never called: it allocates game strings), else the table's verb, else "Use".
+// them, device 0 = the pad) -> pad code -> XInput bit, ALWAYS (2026-12-16 evening: the numbering is verified, and a mismatch
+// verdict no longer hides anything -- CheckMapping only logs); no binding: the table's button, else an input-tag sibling's binding,
+// else not shown (logged). THE VERB: the entry's override (+0x20: the game's 'DRIVE', 'CLIMB'), else 0x11's Enter / Exit by the
+// vehicle phase, else the game's text for the descriptor's loc id (R+0x2C) -- the loc tables' plain sorted arrays or their
+// compressed bank (GRB.exe+12842F0's lookup and GRB.exe+1299160's decoder, ported read only: the game's loc function is never
+// called, it allocates game strings) -- else the table's verb, the verb table (kVerbs), the input tag's name, "Use".
 struct PromptDef
 {
     uint16_t id, bit;
@@ -248,8 +282,10 @@ struct PromptDef
 const PromptDef kPromptIds[] = {
     {0x16F, 0x4000, "X", "Pick up", false},  // a weapon on the ground (X started the pick-up class GRB.exe+4A3A428)
     {0x100, 0x4000, "X", "Interact", false}, // loot / short pick-up (classes GRB.exe+4848008 / +4847B50)
-    {0x102, 0x4000, "X", "Use", false},      // while carrying
-    {0x104, 0x4000, "X", "Use", false},      // while carrying (likely the drop)
+    // (2026-12-16 evening, the session's input bindings: 0x102 = RELEASE on X, 0x104 = tag "Throw" on RS in context 0 -- the
+    // rows had both as X "Use"; the binding walk wins anyway, these are the fallback)
+    {0x102, 0x4000, "X", "Release", false},  // while carrying
+    {0x104, 0x0080, "RS", "Throw", false},   // while carrying
     {0x103, 0x0080, "RS", "Carry", true},    // a body near (hold the right stick)
     // (third pass) the vehicle: 0x11 is enter AND exit (verify: X with 0x11 on in the seat, "off the seat" 0.6 s later) -- the
     // verb by vehicle::CurrentPhase, and shown seated only if the game asks it only while an exit is possible (SeatRule). The
@@ -265,6 +301,30 @@ const PromptDef* TableRow(uint32_t id)
     for (const PromptDef& d : kPromptIds)
         if (d.id == id)
             return &d;
+    return nullptr;
+}
+// THE VERB TABLE (2026-12-16 evening; prompts.md 5): "LocText returned '' for every one of the 57 hint descriptors" in the 19:29
+// session, so every prompt without an override read "Use" (the driver legend's 0x1F / 0x2A / 0x27 / 0x13, reload, swim ...).
+// Verbs only -- kept apart from kPromptIds so the candidate and baseline rules (table rows are always candidates, never
+// baselined) don't change. After the game's text and the table's verb; before the input tag's name.
+struct VerbDef
+{
+    uint16_t id;
+    const char* verb;
+};
+const VerbDef kVerbs[] = {
+    {0x0D, "Climb"},       {0x0E, "Camouflage"},    {0x12, "Exit"},        {0x13, "Switch seat"}, {0x18, "Sync shot"},
+    {0x1F, "Look behind"}, {0x26, "Brake"},         {0x27, "Handbrake"},   {0x2A, "Lights"},      {0x2F, "Lights"},
+    {0x33, "Order assault"}, {0x52, "Cancel"},      {0x5E, "Cook"},        {0x5F, "Reload"},      {0x105, "Talk"},
+    {0x106, "Leave"},      {0x108, "Interrogate"},  {0x109, "Interrogate"}, {0x10A, "Takedown"},  {0x10D, "Parachute"},
+    {0x120, "Dive"},       {0x124, "Stop"},         {0x161, "Call for help"}, {0x183, "Slide down"}, {0x1AA, "Refill water"},
+    {0x256, "Deploy seat"},
+};
+const char* TableVerb(uint32_t id)
+{
+    for (const VerbDef& v : kVerbs)
+        if (v.id == id)
+            return v.verb;
     return nullptr;
 }
 // PROMPT WATCH: every id debounced the same way (asked within 250 ms), the "always asked" ids learnt per 10 s (asked in 90%
@@ -474,9 +534,33 @@ bool ReadDesc(uintptr_t p, Desc* d)
     return true;
 }
 
-// A game string (its string objects hold a bare wchar_t*; null or L"" = empty) into ANSI for GDI's DrawTextA: ASCII and Latin-1
-// kept (CP-1252), curly quotes straightened, control characters as spaces, anything else '?'. Read up to the page's end first
-// (a string near the end of a page), then the rest. False = not readable, or mostly not Latin (the caller's fallback then).
+// UTF-16 into ANSI for GDI's DrawTextA (up to len characters or a 0): ASCII and Latin-1 kept (CP-1252), curly quotes
+// straightened, control characters as spaces, anything else '?'. False = mostly not Latin (the caller's fallback then).
+// (2026-12-16 evening: ReadWide's loop on its own -- the loc bank decoder BankText hands its characters here too.)
+bool WideToAnsi(const wchar_t* w, size_t len, char* out, size_t n)
+{
+    size_t k = 0;
+    int bad = 0;
+    for (size_t i = 0; i < len && w[i] && k + 1 < n; ++i)
+    {
+        const unsigned c = static_cast<unsigned>(w[i]);
+        char o = '?';
+        if ((c >= 0x20 && c < 0x7F) || (c >= 0xA0 && c <= 0xFF))
+            o = static_cast<char>(c);
+        else if (c == 0x2018 || c == 0x2019)
+            o = '\'';
+        else if (c < 0x20)
+            o = ' ';
+        else
+            ++bad;
+        out[k++] = o;
+    }
+    out[k] = 0;
+    return !(k && bad * 2 > static_cast<int>(k));
+}
+
+// A game string (its string objects hold a bare wchar_t*; null or L"" = empty) into ANSI (WideToAnsi). Read up to the page's
+// end first (a string near the end of a page), then the rest. False = not readable, or mostly not Latin.
 bool ReadWide(uintptr_t p, char* out, size_t n)
 {
     out[0] = 0;
@@ -495,24 +579,7 @@ bool ReadWide(uintptr_t p, char* out, size_t n)
         ended = w[i] == 0;
     if (!ended && got < cap && ReadBytes(p + got * sizeof(wchar_t), w + got, (cap - got) * sizeof(wchar_t)))
         got = cap;
-    size_t k = 0;
-    int bad = 0;
-    for (size_t i = 0; i < got && w[i] && k + 1 < n; ++i)
-    {
-        const unsigned c = static_cast<unsigned>(w[i]);
-        char o = '?';
-        if ((c >= 0x20 && c < 0x7F) || (c >= 0xA0 && c <= 0xFF))
-            o = static_cast<char>(c);
-        else if (c == 0x2018 || c == 0x2019)
-            o = '\'';
-        else if (c < 0x20)
-            o = ' ';
-        else
-            ++bad;
-        out[k++] = o;
-    }
-    out[k] = 0;
-    return !(k && bad * 2 > static_cast<int>(k));
+    return WideToAnsi(w, got, out, n);
 }
 
 // The game's rich text made plain: [tags], <markup>, {placeholders} and %s / %d dropped, runs of spaces collapsed, trimmed.
@@ -561,18 +628,19 @@ void CleanText(char* s)
 // first table T with a filter U = Resolve(T+0x40) -- an id found in U's sorted int array (+0x10, count +0x18 & 0x3FFFFFFF) has no
 // text (the lookup returns false; verify: "a read-only port should copy the first pass's id filter too"). SECOND PASS: each
 // table's two sub-tables S = Resolve(T+0x28) / Resolve(T+0x30): S+0x18 = 16-byte records {wchar* text, int id at +8} sorted by
-// id, count [S+0x20] & 0x0FFFFFFF (binary search, one read a step). Not there = the compressed bank S+0x28, which the game
-// decodes (GRB.exe+1299160) and we don't (the next table is tried). The manager's lock (+0xA0) isn't taken: the tables change
-// only with the language. Cached per loc id.
+// id, count [S+0x20] & 0x0FFFFFFF (binary search, one read a step). [S+0x20] == 0, or not there = the compressed bank S+0x28
+// (decoder GRB.exe+1299160, ported read only below as BankText, 2026-12-16 evening); not there either = the next S. The
+// manager's lock (+0xA0) isn't taken: the tables change only with the language. Cached per loc id.
 struct LocEntry
 {
-    int status = 0; // 1 found, 0 not in the plain arrays, 2 excluded by the filter
+    int status = 0; // 1 found, 0 not in the plain arrays or the bank, 2 excluded by the filter
+    bool bank = false; // (found) decoded from the compressed bank
     std::string text;
 };
 struct LocState
 {
     std::map<uint32_t, LocEntry> cache;
-    int found = 0, missing = 0, excluded = 0;
+    int found = 0, foundBank = 0, missing = 0, excluded = 0; // (found = the plain arrays)
     const char* why = "not read yet";
 };
 LocState g_loc;
@@ -599,10 +667,300 @@ bool FindSorted(uintptr_t base, uint32_t count, size_t stride, size_t keyOff, in
     return true;
 }
 
-// 1 = found (*text, cleaned), 0 = no plain text (*excluded: the filter has it), -1 = the manager isn't readable now (not cached).
-int LocLookup(uint32_t id, std::string* text, bool* excluded, const char** why)
+// ---- THE COMPRESSED BANK (GRB.exe+1299160 ported, read only; 2026-12-16 evening) ----
+// prompts.md 5: in the 19:29 session "LocText returned '' for every one of the 57 hint descriptors" -- the game's lookup goes
+// straight to S's bank when [S+0x20] == 0 and falls through to it on a plain miss, and the first port never read it. The bank:
+// data = [S+0x28], int [S+0x30] (0 = none; taken as its byte size when it covers the header), every value BIG-ENDIAN: u16 thr at
+// 0, u16 n at 2; the dictionary nodes k = 0..n-1 {u16 a, u16 b} at 4 + 4k; the block count u16 at 4n + 4; 12-byte blocks {u32
+// firstId, u32 textOff, u32 idxOff} at 4n + 6. The id's block = the last with firstId <= id (the game's signed test), rel = id -
+// firstId < 0x10000. Its index at idxOff: {u16 count, u16 end0, then pairs {u16 rel_i, u16 end_i}}: rel 0 = the text bytes [0,
+// end0); else the game's binary search for rel_i == rel = [u16 #2i+1, u16 #2i+3). The text at textOff; a byte b < thr is code b,
+// b == 0xFF: (b2 << 8) | b3, else (b << 8) - thr * 0xFF + b2 (u16); then + 1. A code expands through the dictionary: node {a, b},
+// b != 0: push a, follow b; b == 0: emit the character a, then pop the next code (none left: the next byte code). BOUNDS: code < n
+// (node n would be the block count), a stack of 1024, 128 characters out (more: cut), 512 text bytes. All reads -- the pages
+// checked first, the pointers may be junk -- no game call, nothing written (anti-tamper safe); the dictionary and the block
+// table cached per (S, data, size).
+struct LocBank
+{
+    uintptr_t S = 0, data = 0;
+    int size = 0;
+    bool ok = false, sized = false; // sized: offsets also kept inside [S+0x30]
+    const char* why = "not read";
+    uint16_t thr = 0, n = 0;
+    std::vector<uint16_t> node;  // 2 per node: a, b (host order)
+    std::vector<uint32_t> block; // 3 per block: firstId, textOff, idxOff (host order)
+};
+std::vector<LocBank> g_banks;
+int g_bankLogs = 0; // (the first decoded strings, the load / failure lines: capped)
+
+uint16_t Be16(const uint8_t* p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
+uint32_t Be32(const uint8_t* p) { return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | uint32_t{p[3]}; }
+
+// The bank's bytes [off, off + len): inside its size when that covers the header, the pages checked, one SEH-guarded read.
+bool BankRead(const LocBank& k, uint64_t off, size_t len, void* out)
+{
+    if (!len || (k.sized && off + len > static_cast<uint64_t>(k.size)) || off > 0x7FFFFFFFull)
+        return false;
+    const uintptr_t a = k.data + static_cast<uintptr_t>(off);
+    return PagesReadable(a, len) && ReadBytes(a, out, len);
+}
+
+const LocBank& BankFor(uintptr_t S, uintptr_t data, int size)
+{
+    for (const LocBank& k : g_banks)
+        if (k.S == S && k.data == data && k.size == size)
+            return k;
+    // (2026-12-16 review) One entry per S (a language change or reload replaces only that S's entry), up to 128 = the walk's
+    // 64 tables x 2, oldest out one at a time. A 16-entry cap cleared all at once could thrash on every walk past bank 16.
+    g_banks.erase(std::remove_if(g_banks.begin(), g_banks.end(), [&](const LocBank& b) { return b.S == S; }), g_banks.end());
+    if (g_banks.size() >= 128)
+        g_banks.erase(g_banks.begin());
+    g_banks.emplace_back();
+    LocBank& k = g_banks.back();
+    k.S = S;
+    k.data = data;
+    k.size = size;
+    auto fail = [&](const char* w) -> const LocBank& {
+        k.why = w;
+        if (g_bankLogs++ < 40)
+            BPVR_LOG("prompts: loc bank of S %p (data %p, [S+0x30] %d): %s -- its texts aren't read", reinterpret_cast<void*>(S), reinterpret_cast<void*>(data), size, w);
+        return k;
+    };
+    uint8_t h[4] = {};
+    if (!BankRead(k, 0, 4, h))
+        return fail("its header isn't readable");
+    k.thr = Be16(h);
+    k.n = Be16(h + 2);
+    if (!k.n)
+        return fail("its dictionary is empty (n = 0)");
+    std::vector<uint8_t> raw(4u * k.n + 2);
+    if (!BankRead(k, 4, raw.size(), raw.data()))
+        return fail("its dictionary isn't readable");
+    const uint16_t blocks = Be16(raw.data() + 4u * k.n);
+    if (!blocks)
+        return fail("it has no blocks");
+    const uint64_t tableEnd = 4ull * k.n + 6 + 12ull * blocks;
+    k.sized = size > 0 && static_cast<uint64_t>(size) >= tableEnd;
+    std::vector<uint8_t> braw(12u * blocks);
+    if (!BankRead(k, 4ull * k.n + 6, braw.size(), braw.data()))
+        return fail("its block table isn't readable");
+    k.node.resize(2u * k.n);
+    for (uint32_t i = 0; i < 2u * k.n; ++i)
+        k.node[i] = Be16(raw.data() + 2u * i);
+    k.block.resize(3u * blocks);
+    for (uint32_t i = 0; i < 3u * blocks; ++i)
+        k.block[i] = Be32(braw.data() + 4u * i);
+    k.ok = true;
+    k.why = "ok";
+    if (g_bankLogs++ < 40)
+        BPVR_LOG("prompts: loc bank of S %p: %u dictionary nodes, %u blocks (ids from %u), thr %u, data %p, [S+0x30] %d%s", reinterpret_cast<void*>(S),
+                 static_cast<unsigned>(k.n), static_cast<unsigned>(blocks), k.block[0], static_cast<unsigned>(k.thr), reinterpret_cast<void*>(data), size,
+                 k.sized ? " bytes (covers its tables)" : " -- doesn't cover its tables: not taken as its size, page checks only");
+    return k;
+}
+
+// The bank text of loc id `id` in S: 1 = decoded (*text cleaned; *latin false = mostly not Latin), 0 = not in this bank (or S has
+// none), -1 = the bank isn't usable / readable.
+int BankText(uintptr_t S, int id, std::string* text, bool* latin, const char** why)
+{
+    *latin = true;
+    uintptr_t data = 0;
+    int size = 0;
+    if (!Read(S + 0x28, &data) || !Read(S + 0x30, &size))
+    {
+        *why = "S+0x28 isn't readable";
+        return -1;
+    }
+    if (!size) // (the game's own test: no bank)
+    {
+        *why = "S has no bank ([S+0x30] = 0)";
+        return 0;
+    }
+    if (data < 0x10000 || data > 0x7FFFFFFFFFFFull)
+    {
+        *why = "the bank's pointer isn't one";
+        return -1;
+    }
+    const LocBank& k = BankFor(S, data, size);
+    if (!k.ok)
+    {
+        *why = k.why;
+        return -1;
+    }
+    // THE BLOCK: the last whose first id <= id (the game breaks at (int)(id - firstId) < 0).
+    const uint32_t uid = static_cast<uint32_t>(id);
+    uint32_t first = 0, textOff = 0, idxOff = 0;
+    bool any = false;
+    for (size_t b = 0; b + 2 < k.block.size(); b += 3)
+    {
+        if (static_cast<int32_t>(uid - k.block[b]) < 0)
+            break;
+        first = k.block[b];
+        textOff = k.block[b + 1];
+        idxOff = k.block[b + 2];
+        any = true;
+    }
+    if (!any || uid - first >= 0x10000u)
+    {
+        *why = "not in the bank's blocks";
+        return 0;
+    }
+    const uint16_t rel = static_cast<uint16_t>(uid - first);
+    // THE INDEX: the string's byte range in the block's text.
+    uint8_t ih[4] = {};
+    if (!BankRead(k, idxOff, 4, ih))
+    {
+        *why = "the bank's index isn't readable";
+        return -1;
+    }
+    const uint16_t count = Be16(ih);
+    uint32_t start = 0, end = 0;
+    if (!rel)
+        end = Be16(ih + 2);
+    else
+    {
+        const uint64_t ixLen = 4ull * count + 4;
+        if ((k.sized && idxOff + ixLen > static_cast<uint64_t>(k.size)) || !PagesReadable(k.data + idxOff, static_cast<size_t>(ixLen)))
+        {
+            *why = "the bank's index isn't readable";
+            return -1;
+        }
+        auto u16At = [&](uint64_t byteOff, uint16_t* v) {
+            uint8_t b[2] = {};
+            if (!ReadBytes(k.data + idxOff + static_cast<uintptr_t>(byteOff), b, 2))
+                return false;
+            *v = Be16(b);
+            return true;
+        };
+        uint32_t lo = 0, hi = count; // (the game's search: rel_i at u16 #2i+2)
+        while (hi - lo > 1)
+        {
+            const uint32_t mid = (lo + hi) >> 1;
+            uint16_t v = 0;
+            if (!u16At(4ull * mid + 4, &v))
+            {
+                *why = "the bank's index isn't readable";
+                return -1;
+            }
+            if (v <= rel)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        uint16_t s = 0, r = 0, e = 0;
+        if (lo >= count)
+        {
+            *why = "not in the block's index";
+            return 0;
+        }
+        if (!u16At(4ull * lo + 2, &s) || !u16At(4ull * lo + 4, &r) || !u16At(4ull * lo + 6, &e))
+        {
+            *why = "the bank's index isn't readable";
+            return -1;
+        }
+        if (r != rel)
+        {
+            *why = "not in the block's index";
+            return 0;
+        }
+        start = s;
+        end = e;
+    }
+    text->clear();
+    if (end <= start) // (the game: an empty string, found)
+    {
+        *why = "ok (bank, empty)";
+        return 1;
+    }
+    // THE BYTE CODES (two bytes past the end read too, as the game does when a code straddles it; zeros if they aren't there)
+    const uint32_t len = std::min<uint32_t>(end - start, 512);
+    uint8_t buf[512 + 2] = {};
+    if (!BankRead(k, static_cast<uint64_t>(textOff) + start, len, buf))
+    {
+        *why = "the bank's text isn't readable";
+        return -1;
+    }
+    BankRead(k, static_cast<uint64_t>(textOff) + start + len, 2, buf + len);
+    wchar_t w[128] = {};
+    size_t nw = 0;
+    uint16_t stack[1024];
+    int sp = 0, steps = 0;
+    bool cut = false;
+    for (uint32_t p = 0; p < len && !cut;)
+    {
+        const uint8_t b = buf[p];
+        uint16_t code = b;
+        uint32_t next = p + 1;
+        if (b >= k.thr)
+        {
+            const uint8_t b2 = buf[p + 1];
+            next = p + 2;
+            if (b == 0xFF)
+            {
+                code = static_cast<uint16_t>(b2 * 0x100 + buf[p + 2]);
+                next = p + 3;
+            }
+            else
+                code = static_cast<uint16_t>(b * 0x100 - k.thr * 0xFF + b2);
+        }
+        code = static_cast<uint16_t>(code + 1);
+        for (;;)
+        {
+            uint16_t a = 0;
+            for (;;) // (follow b, pushing a, to a leaf)
+            {
+                if (code >= k.n || ++steps > 128 * 1024)
+                {
+                    *why = code >= k.n ? "a code past the dictionary (code >= n)" : "the expansion doesn't end";
+                    return -1;
+                }
+                a = k.node[2u * code];
+                const uint16_t nx = k.node[2u * code + 1];
+                if (!nx)
+                    break;
+                if (sp >= 1024)
+                {
+                    *why = "the expansion stack overflowed (1024)";
+                    return -1;
+                }
+                stack[sp++] = a;
+                code = nx;
+            }
+            if (nw + 1 >= sizeof(w) / sizeof(w[0]))
+            {
+                cut = true;
+                break;
+            }
+            w[nw++] = static_cast<wchar_t>(a);
+            if (!sp)
+                break;
+            code = stack[--sp];
+        }
+        p = next;
+    }
+    char out[128];
+    *latin = WideToAnsi(w, nw, out, sizeof(out));
+    CleanText(out);
+    *text = out;
+    *why = "ok (bank)";
+    // (2026-12-16 review) Its own counter: the load / failure lines no longer use up the decoder check's budget.
+    {
+        static int decoded = 0;
+        if (decoded++ < 12)
+        {
+            BPVR_LOG("prompts: loc bank: id %d -> '%s' (%u bytes, %zu characters%s%s; S %p) -- the first decoded texts, to check the language and the decoder", id,
+                     out, len, nw, cut ? ", CUT at 128" : "", *latin ? "" : ", mostly NOT Latin: not used", reinterpret_cast<void*>(S));
+        }
+    }
+    return 1;
+}
+
+// 1 = found (*text, cleaned; *bank: from the compressed bank), 0 = no text (*excluded: the filter has it), -1 = the manager isn't
+// readable now (not cached).
+int LocLookup(uint32_t id, std::string* text, bool* excluded, bool* bank, const char** why)
 {
     *excluded = false;
+    *bank = false;
     uintptr_t mgr = 0, tables = 0;
     uint16_t nt = 0;
     int busy = 0;
@@ -650,6 +1008,7 @@ int LocLookup(uint32_t id, std::string* text, bool* excluded, const char** why)
         }
         break; // (the game checks the first table with a filter only)
     }
+    const char* lastBank = "not in the tables' plain arrays, and no bank read"; // (the last bank's answer: the log's "why")
     for (int i = 0; i < nt; ++i)
     {
         const uintptr_t T = ResolveP(tl[i]);
@@ -662,35 +1021,54 @@ int LocLookup(uint32_t id, std::string* text, bool* excluded, const char** why)
             const uintptr_t S = Read(T + off, &sp) ? ResolveP(sp) : 0;
             if (!S || !Read(S + 0x18, &arr) || !Read(S + 0x20, &c))
                 continue;
-            c &= 0x0FFFFFFFu;
-            if (!c || c > 0x1000000u || arr < 0x10000 || !FindSorted(arr, c, 16, 8, key, &at))
-                continue;
-            char buf[96];
-            if (!Read(arr + 16 * static_cast<uintptr_t>(at), &p) || !ReadWide(p, buf, sizeof(buf)))
-                continue;
-            CleanText(buf);
-            *text = buf;
-            *why = "ok";
-            return 1;
+            // THE PLAIN ARRAY (the game: [S+0x20] != 0), then -- not there, or none -- THE BANK (2026-12-16 evening)
+            const uint32_t cm = c & 0x0FFFFFFFu;
+            if (c && cm && cm <= 0x1000000u && arr >= 0x10000 && FindSorted(arr, cm, 16, 8, key, &at))
+            {
+                char buf[96];
+                if (!Read(arr + 16 * static_cast<uintptr_t>(at), &p) || !ReadWide(p, buf, sizeof(buf)))
+                    continue; // (found, but not readable / not Latin: the next S, as before)
+                CleanText(buf);
+                *text = buf;
+                *why = "ok";
+                return 1;
+            }
+            bool latin = true;
+            const char* bw = "";
+            const int r = BankText(S, key, text, &latin, &bw);
+            if (r > 0 && latin)
+            {
+                *bank = true;
+                *why = bw;
+                return 1;
+            }
+            lastBank = r > 0 ? "decoded from a bank, but not Latin text" : bw;
         }
     }
-    *why = "not in the tables' plain arrays (the compressed bank isn't read)";
+    text->clear();
+    *why = lastBank;
     return 0;
 }
 
-// The game's text for loc id `id` ("" = none; cached -- a manager not readable yet isn't).
-const std::string& LocText(uint32_t id)
+// The game's text for loc id `id` ("" = none; cached -- a manager not readable yet isn't). *bank: it came from the compressed bank.
+const std::string& LocText(uint32_t id, bool* bank = nullptr)
 {
     static const std::string none;
+    if (bank)
+        *bank = false;
     if (!id)
         return none;
     const auto it = g_loc.cache.find(id);
     if (it != g_loc.cache.end())
+    {
+        if (bank)
+            *bank = it->second.bank;
         return it->second.text;
+    }
     std::string text;
-    bool excluded = false;
+    bool excluded = false, fromBank = false;
     const char* why = "";
-    const int r = LocLookup(id, &text, &excluded, &why);
+    const int r = LocLookup(id, &text, &excluded, &fromBank, &why);
     g_loc.why = why;
     if (r < 0)
         return none;
@@ -698,14 +1076,71 @@ const std::string& LocText(uint32_t id)
         g_loc.cache.clear();
     LocEntry& e = g_loc.cache[id];
     e.status = r > 0 ? 1 : excluded ? 2 : 0;
+    e.bank = r > 0 && fromBank;
     e.text = std::move(text);
-    if (r > 0)
+    if (r > 0 && fromBank)
+        ++g_loc.foundBank;
+    else if (r > 0)
         ++g_loc.found;
     else if (excluded)
         ++g_loc.excluded;
     else
         ++g_loc.missing;
+    if (bank)
+        *bank = e.bank;
     return e.text;
+}
+
+// The loc diagnostics (Write prompt sources; 2026-12-16 evening, prompts.md OPEN: "Did LocLookup fail at -1 ... or at 0 ...?"):
+// the counters, then each table's sub-tables S with their plain count [S+0x20] and bank (data [S+0x28], size [S+0x30]).
+void DescribeLoc(std::string& t)
+{
+    Addf(t, "game text (GRB.exe+12842F0's lookup, read only): %d found in the plain arrays, %d decoded from the compressed bank, %d missing, %d excluded by "
+            "the filter (last: %s); %zu loc ids cached, %zu banks cached\n",
+         g_loc.found, g_loc.foundBank, g_loc.missing, g_loc.excluded, g_loc.why, g_loc.cache.size(), g_banks.size());
+    uintptr_t mgr = 0, tables = 0;
+    uint16_t nt = 0;
+    int busy = 0;
+    if (!Read(Base() + kLocMgr, &mgr) || mgr < 0x10000 || !Read(mgr + 0x28, &tables) || !Read(mgr + 0x32, &nt))
+    {
+        t += "  loc manager [GRB.exe+5A673A0]: not readable\n";
+        return;
+    }
+    Read(mgr + 0xD0, &busy);
+    Addf(t, "  loc manager %p: busy +0xD0 = %d, %u tables at %p\n", reinterpret_cast<void*>(mgr), busy, static_cast<unsigned>(nt), reinterpret_cast<void*>(tables));
+    uintptr_t tl[64] = {};
+    if (!nt || nt > 64 || tables < 0x10000 || !ReadBytes(tables, tl, sizeof(uintptr_t) * nt))
+        return;
+    for (int i = 0; i < nt; ++i)
+    {
+        const uintptr_t T = ResolveP(tl[i]);
+        uintptr_t up = 0;
+        uint32_t uc = 0;
+        const uintptr_t U = T && Read(T + 0x40, &up) ? ResolveP(up) : 0;
+        if (U)
+            Read(U + 0x18, &uc);
+        Addf(t, "  table %d: T %p, filter U %p (%u ids)", i, reinterpret_cast<void*>(T), reinterpret_cast<void*>(U), uc & 0x3FFFFFFFu);
+        for (uintptr_t off : {uintptr_t{0x28}, uintptr_t{0x30}})
+        {
+            uintptr_t sp = 0, data = 0;
+            uint32_t c = 0;
+            int size = 0;
+            const uintptr_t S = T && Read(T + off, &sp) ? ResolveP(sp) : 0;
+            if (S)
+            {
+                Read(S + 0x20, &c);
+                Read(S + 0x28, &data);
+                Read(S + 0x30, &size);
+            }
+            Addf(t, " | S+0x%X %p: plain %u ([S+0x20] %08X), bank %p [S+0x30] %d", static_cast<unsigned>(off), reinterpret_cast<void*>(S), c & 0x0FFFFFFFu, c,
+                 reinterpret_cast<void*>(data), size);
+            for (const LocBank& k : g_banks)
+                if (k.S == S && k.data == data && k.size == size)
+                    Addf(t, " (%s: %u nodes, %zu blocks, thr %u%s)", k.why, static_cast<unsigned>(k.n), k.block.size() / 3, static_cast<unsigned>(k.thr),
+                         k.ok && !k.sized ? ", size not taken" : "");
+        }
+        t += "\n";
+    }
 }
 
 // ---- THE HINT TABLE (context 0x28) ----
@@ -897,12 +1332,16 @@ InputCtx g_ctxNow; // (this frame's read; Frame's thread only)
 // input whose device +0x14 is the binding's (device 3: the pad's 0) -> its pad codes at +0x38 (u16 count +0x42). Binding +0x80 =
 // the LB / RB swap flag: logged (the dump), not followed -- its meaning isn't seen yet.
 // THE PAD CODES (the pad name table GRB.exe+4569DC0: Button1-4, PadDown / Left / Up / Right, Select, Start, ShoulderLeft1 / 2,
-// ShoulderRight1 / 2, StickLeft / Right): 0 A, 1 B, 2 X, 3 Y, 4 D-pad down, 5 left, 6 up, 7 right, 8 Back, 9 Start, 10 LB, 11 LT,
-// 12 RB, 13 RT, 14 LS, 15 RS (the stick directions 0x28..0x2F: no button). That the bindings use this numbering is LIKELY, not
-// proven: CheckMapping tests it on the ids whose button the logs showed.
-const uint16_t kCodeBit[16] = {0x1000, 0x2000, 0x4000, 0x8000, 0x0002, 0x0004, 0x0001, 0x0008,
-                               0x0020, 0x0010, 0x0100, vrinput::kPadBitLT, 0x0200, vrinput::kPadBitRT, 0x0040, 0x0080};
-const char* const kCodeName[16] = {"A", "B", "X", "Y", "D-pad down", "D-pad left", "D-pad up", "D-pad right", "Back", "Start", "LB", "LT", "RB", "RT", "LS", "RS"};
+// ShoulderRight1 / 2, StickLeft / Right) -- VERIFIED 2026-12-16 evening on the 19:29 session's bpvr_input_bindings.txt (the first
+// guess, A B X Y / LB LT RB RT, made CheckMapping log "MISMATCH: action 0x100 is bound to pad code 1 (B) ... the logs saw X" and
+// hid every non-table prompt): Button1..4 = A X Y B (clockwise from the bottom), ShoulderLeft1 / 2 = LT / LB, ShoulderRight1 / 2 =
+// RT / RB. So 0 A (VAULTPARA 0x0D, SKYDIVE 0x10C), 1 X (RELOAD 0x5F, INTERACT 0x100 / 0x16F / 0x11), 2 Y (FOCUSCAMERA 0x1A9,
+// SWAPWEAPON 0x3B), 3 B (CROUCH 0x08, STOPCONVERSATION 0x106), 4 D-pad down, 5 left, 6 up, 7 right, 8 Back, 9 Start, 10 LT (AIM
+// 0x02), 11 LB (USESELECTED 0x4D..0x51), 12 RT (FIRE 0x04), 13 RB (SHOLDCAMERA 0x71), 14 LS, 15 RS; SOFTSKILL 0x184 = 11 + 13 =
+// LB+RB. The stick directions 0x28..0x2F: no button.
+const uint16_t kCodeBit[16] = {0x1000, 0x4000, 0x8000, 0x2000, 0x0002, 0x0004, 0x0001, 0x0008,
+                               0x0020, 0x0010, vrinput::kPadBitLT, 0x0100, vrinput::kPadBitRT, 0x0200, 0x0040, 0x0080};
+const char* const kCodeName[16] = {"A", "X", "Y", "B", "D-pad down", "D-pad left", "D-pad up", "D-pad right", "Back", "Start", "LT", "LB", "RT", "RB", "LS", "RS"};
 uint16_t CodeBit(uint32_t c) { return c < 16 ? kCodeBit[c] : 0; }
 const char* CodeName(uint32_t c) { return c < 16 ? kCodeName[c] : c >= 0x28 && c <= 0x2B ? "left stick" : c >= 0x2C && c <= 0x2F ? "right stick" : "?"; }
 bool ModifierCode(uint32_t c) { return c >= 10 && c <= 13; } // (a chord's shoulder / trigger: the other code is the button)
@@ -938,8 +1377,10 @@ struct BindSnap
     std::vector<BindCtx> ctx;
     std::vector<uint8_t> buf;
     uint32_t gen = 1;
-    int mapVerdict = 0; // 0 not checked yet, 1 verified (a known id matched, none mismatched), -1 mismatched: the table's buttons
-    uint32_t verifiedBy = 0;
+    // (2026-12-16 evening) the mapping check's verdict, LOGGED ONLY: 0 not checked yet, 1 most known ids match, -1 most don't
+    uint32_t mapMatch = 0, mapMiss = 0;
+    int mapVerdict = 0;
+    uint32_t verifiedBy = 0; // (verdict 1: the first matching id; verdict -1: the first differing one)
 };
 BindSnap g_bs;
 PadBind g_bind[kActionIds];
@@ -1057,78 +1498,227 @@ const PadBind& PadForAction(uint32_t id)
     return g_bind[id];
 }
 
-// THE MAPPING CHECK (every frame; PadForAction is cached per snapshot): the ids whose button the logs showed -- 0x16F / 0x100 X,
-// 0x103 RS, 0x1A9 Y -- judged only while the game polls them (asked this frame: the gameplay binding in force, not a menu's or a
-// vehicle's). Before any match, one bound to another button: the numbering isn't what was assumed (or the game's controls were
-// rebound) -- the table's buttons only for the session, logged once with the codes. One matching (none mismatching first):
-// verified, logged once; a mismatch after that is logged once and changes nothing (a match can't come from a wrong numbering).
+// ---- THE INPUT TAG NAMES (2026-12-16 evening: the prompt sources dump's reader, shared) ----
+// [GRB.exe+5B5D6F8]+0x58 + id * 0xC = {handle list, u16 count +0xA}; each variant T = Resolve, its name a wchar* at T+0x28 (0x11 =
+// INTERACT | EXITVEHICLE, 0x18 = PING, 0x1F = LOOKBEHIND ...). The verb's last fallback before "Use" (title case) and the tag
+// sibling's key. Up to `most` names into out[] ("" = that variant has none); the variant count, -1 = not readable now.
+constexpr uint32_t kTagIds = 0x26D;
+int ReadTagNames(uintptr_t db, uint32_t id, std::string* out, int most)
+{
+    for (int k = 0; k < most; ++k)
+        out[k].clear();
+    uint8_t rec[12] = {};
+    uintptr_t list = 0;
+    uint16_t cnt = 0;
+    if (!ReadBytes(db + 0x58 + 0xC * static_cast<uintptr_t>(id), rec, sizeof(rec)))
+        return -1;
+    memcpy(&list, rec, 8);
+    memcpy(&cnt, rec + 0xA, 2);
+    if (!cnt || cnt > 64 || list < 0x10000)
+        return 0;
+    if (!PagesReadable(list, 8u * static_cast<size_t>(std::min<int>(cnt, most))))
+        return -1;
+    for (int k = 0; k < cnt && k < most; ++k)
+    {
+        uintptr_t p = 0, np = 0;
+        char nm[64];
+        const uintptr_t Tv = Read(list + 8 * static_cast<uintptr_t>(k), &p) ? ResolveP(p) : 0;
+        if (Tv && Read(Tv + 0x28, &np) && np >= 0x10000 && PagesReadable(np, 2) && ReadWide(np, nm, sizeof(nm)) && nm[0])
+            out[k] = nm;
+    }
+    return cnt;
+}
+struct TagCache
+{
+    uintptr_t db = 0;
+    bool read[kTagIds] = {};
+    std::string name[kTagIds];
+};
+TagCache g_tags;
+
+// The action's first input tag name as the game has it ("" = none; not readable now = not cached). Game thread only.
+const std::string& TagName(uint32_t id)
+{
+    static const std::string none;
+    uintptr_t db = 0;
+    if (id >= kTagIds || !Read(Base() + kActionTagDb, &db) || db < 0x10000)
+        return none;
+    if (db != g_tags.db)
+    {
+        for (uint32_t i = 0; i < kTagIds; ++i)
+        {
+            g_tags.read[i] = false;
+            g_tags.name[i].clear();
+        }
+        g_tags.db = db;
+    }
+    if (!g_tags.read[id])
+    {
+        std::string n[1];
+        if (ReadTagNames(db, id, n, 1) < 0)
+            return none;
+        g_tags.name[id] = std::move(n[0]);
+        g_tags.read[id] = true;
+    }
+    return g_tags.name[id];
+}
+
+// The tag's name as a verb: title case, '_' as a space ("LOOKBEHIND" -> "Lookbehind", "VEHICLE_FORWARD" -> "Vehicle Forward").
+bool TagVerb(uint32_t id, char* out, size_t n)
+{
+    const std::string& t = TagName(id);
+    if (t.empty() || n < 2)
+        return false;
+    size_t k = 0;
+    bool word = true;
+    for (char c : t)
+    {
+        if (k + 1 >= n)
+            break;
+        if (c == '_' || c == ' ')
+        {
+            if (k && out[k - 1] != ' ')
+                out[k++] = ' ';
+            word = true;
+            continue;
+        }
+        if (word && c >= 'a' && c <= 'z')
+            c = static_cast<char>(c - 32);
+        else if (!word && c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c + 32);
+        out[k++] = c;
+        word = false;
+    }
+    while (k && out[k - 1] == ' ')
+        --k;
+    out[k] = 0;
+    return k > 0;
+}
+
+// THE TAG SIBLING (2026-12-16 evening; prompts.md OPEN): 0x18 'SYNC SHOT' is a real 0x41 entry with no pad binding in the pushed
+// context 0 -- bound only in input contexts 15 and 30, to A -- and its input tag PING is shared with 0x17, which context 0 binds
+// to A. So an id with no pad binding in the pushed contexts takes the binding of the first other id with the same first input
+// tag. An INFERENCE (that the game's widget names the button by the tag isn't proven): logged once per id, "tag sibling 0x.."
+// in the prompt lines and the dump. Cheap: the tag names are cached (all of them read once, on the first use), the answer per
+// binding snapshot.
+struct SibCache
+{
+    uint32_t gen = 0;
+    uint16_t sib = 0;
+    char how[48] = "";
+};
+SibCache g_sib[kActionIds];
+
+const PadBind* TagSibling(uint32_t id, const char** how)
+{
+    if (id >= static_cast<uint32_t>(kActionIds) || !g_bs.ok)
+        return nullptr;
+    SibCache& c = g_sib[id];
+    if (c.gen != g_bs.gen)
+    {
+        c.gen = g_bs.gen;
+        c.sib = 0;
+        const std::string tag = TagName(id);
+        for (uint32_t o = 0; o < kTagIds && !tag.empty() && !c.sib; ++o)
+        {
+            if (o == id || TagName(o) != tag)
+                continue;
+            const PadBind& p = PadForAction(o);
+            if (!p.found || !p.bit)
+                continue;
+            c.sib = static_cast<uint16_t>(o);
+            snprintf(c.how, sizeof(c.how), "tag sibling 0x%X (%s)", o, tag.c_str());
+            static bool logged[kActionIds] = {};
+            static int logs = 0;
+            if (!logged[id] && logs < 20)
+            {
+                logged[id] = true;
+                ++logs;
+                BPVR_LOG("prompts: 0x%X has no pad binding in the pushed contexts: its input tag %s is shared with 0x%X, bound to %s%s%s (context 0x%X) -- "
+                         "shown on that button (an inference: the game's widget may name the button by the tag)",
+                         id, tag.c_str(), o, p.modBit ? BitName(p.modBit) : "", p.modBit ? "+" : "", BitName(p.bit), p.ctxId);
+            }
+        }
+    }
+    if (!c.sib)
+        return nullptr;
+    *how = c.how;
+    return &PadForAction(c.sib);
+}
+
+// THE MAPPING CHECK (2026-12-16 evening: LOG ONLY). The numbering above is verified; this says once whether the game's bindings
+// agree with the default layout -- a majority over the known ids the game polls now (asked this frame: the gameplay binding in
+// force; on foot 0x02 / 0x04 / 0x08 / 0x3B / 0x5F / 0x10C are polled every frame, so it settles at once), single-code bindings
+// only, decided once 3 were seen. It never disables the binding walk: in the 19:29 session the old check's MISMATCH hid every
+// non-table prompt for the rest of it, and it would flag a player who rebinds in the game's menu (the walk follows rebinds).
 void CheckMapping(bool haveAsked)
 {
     BindSnap& b = g_bs;
-    if (b.mapVerdict < 0 || !b.ok || !haveAsked)
+    if (b.mapVerdict != 0 || !b.ok || !haveAsked)
         return;
     static const struct
     {
         uint16_t id, bit;
-    } kKnown[] = {{0x16F, 0x4000}, {0x100, 0x4000}, {0x103, 0x0080}, {0x1A9, 0x8000}};
+    } kKnown[] = {{0x5F, 0x4000},  {0x08, 0x2000},  {0x3B, 0x8000},  {0x10C, 0x1000}, {0x02, vrinput::kPadBitLT}, {0x04, vrinput::kPadBitRT},
+                  {0x16F, 0x4000}, {0x100, 0x4000}, {0x11, 0x4000},  {0x103, 0x0080}, {0x1A9, 0x8000},         {0x0D, 0x1000}};
+    int match = 0, miss = 0;
+    uint32_t mId = 0, xId = 0;
+    std::string seen;
     for (const auto& k : kKnown)
     {
         if (!((g_askedNow[k.id >> 5] >> (k.id & 31)) & 1u))
             continue;
         const PadBind& p = PadForAction(k.id);
-        if (!p.found || !p.nCodes)
+        if (!p.found || p.nCodes != 1)
             continue;
-        if (p.bit != k.bit || p.modBit)
+        if (p.bit == k.bit)
         {
-            if (b.mapVerdict > 0)
-            {
-                static bool logged = false;
-                if (!logged)
-                {
-                    logged = true;
-                    BPVR_LOG("prompts: action 0x%X is bound to pad code %u (%s) in context 0x%X, the logs saw %s -- the mapping stays verified (by 0x%X): "
-                             "a context-specific or rebound binding, shown as the game binds it",
-                             k.id, p.code[p.nCodes > 1 ? 1 : 0], CodeName(p.code[p.nCodes > 1 ? 1 : 0]), p.ctxId, BitName(k.bit), b.verifiedBy);
-                }
-                continue;
-            }
-            b.mapVerdict = -1;
-            BPVR_LOG("prompts: button mapping MISMATCH: action 0x%X is bound to pad code %u%s%s (%s) in context 0x%X, the logs saw %s -- the pad code "
-                     "numbering isn't what was assumed (or the game's controls were rebound): the prompts take the fixed table's buttons this session",
-                     k.id, p.code[0], p.nCodes > 1 ? " + " : "", p.nCodes > 1 ? std::to_string(p.code[1]).c_str() : "", CodeName(p.code[p.nCodes > 1 ? 1 : 0]),
-                     p.ctxId, BitName(k.bit));
-            return;
+            if (!match++)
+                mId = k.id;
+            Addf(seen, " 0x%X %s", k.id, CodeName(p.code[0]));
         }
-        if (!b.mapVerdict)
+        else
         {
-            b.mapVerdict = 1;
-            b.verifiedBy = k.id;
-            BPVR_LOG("prompts: button mapping verified: action 0x%X -> pad code %u = %s (context 0x%X), as the logs saw -- the prompts take the game's "
-                     "own bindings",
-                     k.id, p.code[0], CodeName(p.code[0]), p.ctxId);
+            if (!miss++)
+                xId = k.id;
+            Addf(seen, " 0x%X %s (default %s, context 0x%X)", k.id, CodeName(p.code[0]), BitName(k.bit), p.ctxId);
         }
     }
+    if (match + miss < 3)
+        return;
+    b.mapVerdict = match > miss ? 1 : -1;
+    b.verifiedBy = match > miss ? mId : xId;
+    b.mapMatch = static_cast<uint32_t>(match);
+    b.mapMiss = static_cast<uint32_t>(miss);
+    BPVR_LOG("prompts: button mapping %s: %d of %d known actions bound as the default layout:%s -- logged only: the prompts always take the game's own "
+             "bindings",
+             match > miss ? "verified" : "differs from the default layout (rebound controls?)", match, match + miss, seen.c_str());
 }
 
-// The button for action id: the binding walk (verified -- or not checked yet and the id has no table row), else the table's;
-// 0 = none. how: where it came from (logs).
+// The button for action id: the game's binding (always -- 2026-12-16 evening), else the table's, else an input-tag sibling's
+// binding (TagSibling); 0 = none, not shown (logged once per id). how: where it came from (logs, the dump).
 uint16_t ButtonFor(uint32_t id, uint16_t* modBit, const char** how)
 {
     *modBit = 0;
-    const PromptDef* row = TableRow(id);
     const PadBind& b = PadForAction(id);
-    if (g_bs.mapVerdict >= 0 && b.found && b.bit && (g_bs.mapVerdict > 0 || !row))
+    if (b.found && b.bit)
     {
         *modBit = b.modBit;
-        *how = g_bs.mapVerdict > 0 ? "binding" : "binding, mapping not checked yet";
+        *how = "binding";
         return b.bit;
     }
-    if (row)
+    if (const PromptDef* row = TableRow(id))
     {
         *how = "table";
         return row->bit;
     }
-    *how = g_bs.mapVerdict < 0 ? "the button mapping mismatched" : !g_bs.ok ? "no binding snapshot" : !b.found ? "no pad binding" : "its pad code is no button";
+    if (g_bs.ok && !b.found)
+        if (const PadBind* s = TagSibling(id, how))
+        {
+            *modBit = s->modBit;
+            return s->bit;
+        }
+    *how = !g_bs.ok ? "no binding snapshot" : !b.found ? "no pad binding" : "its pad code is no button";
     return 0;
 }
 
@@ -1611,7 +2201,8 @@ struct PromptOut
     bool hold = false, dim = false;
     float progress = -1.0f;
     uint8_t source = 0;
-    const char* how = "";
+    const char* how = "";     // the button's source (ButtonFor)
+    const char* verbHow = ""; // the verb's source (ChooseVerb; 2026-12-16 evening, for the logs and the dump)
 };
 struct PromptMerge
 {
@@ -1631,7 +2222,8 @@ void NoButton(uint32_t id, const char* verb, const char* why)
     }
 }
 
-bool AddOut(PromptMerge& m, uint32_t id, uint16_t bit, uint16_t modBit, const char* verb, bool hold, float progress, bool dim, uint8_t source, const char* how)
+bool AddOut(PromptMerge& m, uint32_t id, uint16_t bit, uint16_t modBit, const char* verb, const char* verbHow, bool hold, float progress, bool dim, uint8_t source,
+            const char* how)
 {
     if (!bit)
     {
@@ -1668,24 +2260,34 @@ bool AddOut(PromptMerge& m, uint32_t id, uint16_t bit, uint16_t modBit, const ch
     o.progress = progress;
     o.source = source;
     o.how = how;
+    o.verbHow = verbHow;
     return true;
 }
 
-// The verb: the entry's override, else the game's text for the loc id, else the table's, else "Use".
-const char* ChooseVerb(uint32_t id, const char* overrideText, uint32_t loc, char* out, size_t n)
+// THE VERB (2026-12-16 evening, prompts.md 4 / 5: the game's own override is kept -- it says hold X to 'DRIVE' the 'Trail TX'):
+// the entry's override, else vehicleVerb (0x11's Enter / Exit by the vehicle phase: the descriptor's text can't tell them
+// apart), else the game's text for the loc id (the plain arrays or the compressed bank), else the table's verb, the verb table
+// (kVerbs), the input tag's name, "Use". Returns where it came from.
+const char* ChooseVerb(uint32_t id, const char* overrideText, const char* vehicleVerb, uint32_t loc, char* out, size_t n)
 {
     if (overrideText && overrideText[0])
     {
         snprintf(out, n, "%s", overrideText);
         return "override";
     }
+    if (vehicleVerb && vehicleVerb[0])
+    {
+        snprintf(out, n, "%s", vehicleVerb);
+        return "vehicle phase";
+    }
     if (loc)
     {
-        const std::string& t = LocText(loc);
+        bool bank = false;
+        const std::string& t = LocText(loc, &bank);
         if (!t.empty())
         {
             snprintf(out, n, "%s", t.c_str());
-            return "game text";
+            return bank ? "game text (bank)" : "game text";
         }
     }
     if (const PromptDef* row = TableRow(id))
@@ -1693,6 +2295,13 @@ const char* ChooseVerb(uint32_t id, const char* overrideText, uint32_t loc, char
         snprintf(out, n, "%s", row->verb);
         return "table";
     }
+    if (const char* v = TableVerb(id))
+    {
+        snprintf(out, n, "%s", v);
+        return "verb table";
+    }
+    if (TagVerb(id, out, n))
+        return "input tag";
     snprintf(out, n, "Use");
     return "default";
 }
@@ -1706,16 +2315,18 @@ void AddList(PromptMerge& m, const StoreList& L, uint8_t source)
         const ListEntry& e = L.e[i];
         if (!e.d.R || e.d.action >= static_cast<uint32_t>(kActionIds))
             continue; // (logged by Prompt watch)
-        char verb[32];
-        ChooseVerb(e.d.action, e.verb, e.d.loc, verb, sizeof(verb));
+        const char* vehicleVerb = nullptr;
         if (e.d.action == kVehicleAction)
         {
-            // (a list the game shows itself: no seat rule -- "Enter" on foot, "Exit" seated, nothing while boarding / leaving)
+            // (a list the game shows itself: no seat rule -- nothing while boarding / leaving; the game's own override ('DRIVE')
+            // when it gives one, else "Enter" on foot, "Exit" seated -- 2026-12-16 evening, prompts.md 4)
             const vehicle::Phase ph = vehicle::CurrentPhase();
             if (ph != vehicle::Phase::None && ph != vehicle::Phase::Seated)
                 continue;
-            snprintf(verb, sizeof(verb), "%s", ph == vehicle::Phase::None ? "Enter" : "Exit");
+            vehicleVerb = ph == vehicle::Phase::None ? "Enter" : "Exit";
         }
+        char verb[32];
+        const char* verbHow = ChooseVerb(e.d.action, e.verb, vehicleVerb, e.d.loc, verb, sizeof(verb));
         const PromptDef* row = TableRow(e.d.action);
         const bool hold = e.hold || (row && row->hold);
         const float progress = e.hold ? e.progress : -1.0f;
@@ -1723,7 +2334,7 @@ void AddList(PromptMerge& m, const StoreList& L, uint8_t source)
         uint16_t mod = 0;
         const char* how = "";
         const uint16_t bit = ButtonFor(e.d.action, &mod, &how);
-        AddOut(m, e.d.action, bit, mod, verb, hold, progress, dim, source, how);
+        AddOut(m, e.d.action, bit, mod, verb, verbHow, hold, progress, dim, source, how);
         // THE SECONDARY ACTION (R+0x30 / +0x28; the widget GRB.exe+34041E0 shows both buttons): a second prompt, same verb.
         if (e.d.HasSecondary())
         {
@@ -1731,7 +2342,7 @@ void AddList(PromptMerge& m, const StoreList& L, uint8_t source)
             const char* how2 = "";
             const uint16_t bit2 = ButtonFor(e.d.secondary, &mod2, &how2);
             if (bit2 && bit2 != bit)
-                AddOut(m, e.d.secondary, bit2, mod2, verb, hold, progress, dim, source, how2);
+                AddOut(m, e.d.secondary, bit2, mod2, verb, verbHow, hold, progress, dim, source, how2);
         }
     }
 }
@@ -1741,20 +2352,20 @@ void AddAsked(PromptMerge& m, uint32_t id)
     if (!g_ask[id].shown)
         return;
     const Desc& d = g_hint.d[id];
-    char verb[32];
-    ChooseVerb(id, nullptr, d.R ? d.loc : 0, verb, sizeof(verb));
+    const char* vehicleVerb = nullptr;
     if (id == kVehicleAction)
     {
-        const char* v = VehicleVerb();
-        if (!v)
+        vehicleVerb = VehicleVerb();
+        if (!vehicleVerb)
             return;
-        snprintf(verb, sizeof(verb), "%s", v);
     }
+    char verb[32];
+    const char* verbHow = ChooseVerb(id, nullptr, vehicleVerb, d.R ? d.loc : 0, verb, sizeof(verb));
     const PromptDef* row = TableRow(id);
     uint16_t mod = 0;
     const char* how = "";
     const uint16_t bit = ButtonFor(id, &mod, &how);
-    AddOut(m, id, bit, mod, verb, row && row->hold, -1.0f, false, row && !d.R ? vrhud::kPromptSourceTable : vrhud::kPromptSourceAsked, how);
+    AddOut(m, id, bit, mod, verb, verbHow, row && row->hold, -1.0f, false, row && !d.R ? vrhud::kPromptSourceTable : vrhud::kPromptSourceAsked, how);
 }
 
 // (Prompt watch) the merged prompts' changes.
@@ -1787,8 +2398,8 @@ void LogShown(const PromptMerge& m, unsigned long long now)
             }
         const PromptOut& o = m.out[i];
         if (!seen && PromptLine(now))
-            BPVR_LOG("prompts: shown %s \"%s\" (0x%X, from %s, button by %s: game %s)%s%s on the %s hand", o.label, o.verb, o.id, kSourceNames[o.source & 3u], o.how,
-                     BitName(o.bit), o.hold ? ", hold" : "", o.dim ? ", dimmed" : "", o.hand == 0 ? "left" : "right");
+            BPVR_LOG("prompts: shown %s \"%s\" (0x%X, from %s, verb by %s, button by %s: game %s)%s%s on the %s hand", o.label, o.verb, o.id,
+                     kSourceNames[o.source & 3u], o.verbHow, o.how, BitName(o.bit), o.hold ? ", hold" : "", o.dim ? ", dimmed" : "", o.hand == 0 ? "left" : "right");
     }
     for (int i = 0; i < m.n; ++i)
     {
@@ -1798,7 +2409,7 @@ void LogShown(const PromptMerge& m, unsigned long long now)
     prevN = m.n;
 }
 
-void WritePromptSources(bool haveAsked, bool haveCtx);
+void WritePromptSources(bool haveAsked, bool haveCtx, const PromptMerge& m, bool hudPrompts);
 
 void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool report)
 {
@@ -1894,8 +2505,10 @@ void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool r
         g_listL.count = g_listL.seenN = 0;
     }
     AskedFrame(now, haveAsked, watch);
+    // THE MERGE -- also built for a dump or a report while the HUD's prompts are off (2026-12-16 evening: the dump's "shown now"
+    // block; prompts.md 6: "The dump cannot show what the HUD displayed" with Prompt watch off), but only published when wanted.
     PromptMerge m;
-    if (wanted)
+    if (wanted || dump || report)
     {
         AddList(m, g_listA, vrhud::kPromptSourceStore);
         for (const PromptDef& d : kPromptIds)
@@ -1905,6 +2518,9 @@ void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool r
                 AddAsked(m, id);
         if (settings::kVrHudPromptLegends)
             AddList(m, g_listL, vrhud::kPromptSourceLegend);
+    }
+    if (wanted)
+    {
         for (int k = 0; k < m.n; ++k)
         {
             const PromptOut& o = m.out[k];
@@ -1922,33 +2538,40 @@ void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool r
         }
     }
     if (watch)
-        LogShown(m, now);
+    {
+        static const PromptMerge kNone; // (the HUD's prompts off: nothing shown -- a dump frame's merge isn't logged as shown)
+        LogShown(wanted ? m : kNone, now);
+    }
     if (dump)
-        WritePromptSources(haveAsked, haveCtx);
+        WritePromptSources(haveAsked, haveCtx, m, wanted);
     if (report)
     {
         std::string shown;
         for (int k = 0; k < m.n; ++k)
             Addf(shown, " %s \"%s\" (0x%X, %s)", m.out[k].label, m.out[k].verb, m.out[k].id, kSourceNames[m.out[k].source & 3u]);
         BPVR_LOG("hudsrc report: prompts: input manager %p (%s); context set %016llX (%d contexts); hint table %s (%d ids); store 0x41 %s (%d entries), 0x40 %s "
-                 "(%d entries, ctx 0x%X); buttons: mapping %s, binding snapshot %s; game text: %d found, %d not in the plain arrays, %d excluded (last: %s)",
+                 "(%d entries, ctx 0x%X); buttons: mapping check %s (logged only), binding snapshot %s; game text: %d plain, %d from the bank, %d missing, %d "
+                 "excluded (last: %s)",
                  reinterpret_cast<void*>(g_inMgr), g_inWhy, static_cast<unsigned long long>(g_sig.cur), g_sig.nCtx, g_hint.why, g_hint.ids, g_listA.ok ? "ok" : g_listA.why,
                  g_listA.count, g_listL.ok ? "ok" : g_listL.why, g_listL.count, g_listL.ctx,
-                 g_bs.mapVerdict > 0 ? "verified" : g_bs.mapVerdict < 0 ? "MISMATCHED (the table's buttons)" : "not checked yet", g_bs.ok ? "ok" : "none", g_loc.found,
-                 g_loc.missing, g_loc.excluded, g_loc.why);
-        BPVR_LOG("hudsrc report: prompts: asked now: %s; vehicle phase %d (seat rule %d); shown:%s", haveAsked ? IdList(g_askedNow, 40).c_str() : "(not read)",
-                 static_cast<int>(vehicle::CurrentPhase()), g_seat.verdict, shown.empty() ? " none" : shown.c_str());
+                 g_bs.mapVerdict > 0 ? "verified" : g_bs.mapVerdict < 0 ? "differs from the default layout" : "not decided yet", g_bs.ok ? "ok" : "none", g_loc.found,
+                 g_loc.foundBank, g_loc.missing, g_loc.excluded, g_loc.why);
+        BPVR_LOG("hudsrc report: prompts: asked now: %s; vehicle phase %d (seat rule %d); %s:%s", haveAsked ? IdList(g_askedNow, 40).c_str() : "(not read)",
+                 static_cast<int>(vehicle::CurrentPhase()), g_seat.verdict, wanted ? "shown" : "the HUD's prompts are off; would show",
+                 shown.empty() ? " none" : shown.c_str());
     }
 }
 
 // ==== WRITE PROMPT SOURCES (Diagnostics; 2026-12-16 third pass) ====
 // A numbered section appended to bpvr_prompt_sources.txt (written on a thread of its own; collected here on the game thread -- a
 // button press, a few ms) -- what the prompts are built from, to settle prompts.md's open points in one session: the input
-// manager's device and the UI's; the context set top-down; the button mapping's check (the known ids); the lists 0x41 / 0x40
-// (each entry's descriptor, the game's text, hold, style, flags); the asked ids now, the baseline, the candidates, the seat rule;
-// the hint table (every context, each descriptor: id, loc id, secondary, flags +0x30..+0x34, the game's text when it is in the
-// plain arrays); the action -> input tag names ([GRB.exe+5B5D6F8]+0x58 + id * 0xC, the variants' T+0x28); every action bound
-// in the pushed contexts with its pad button (PadForAction) and the lower contexts that bind it too.
+// manager's device and the UI's; the context set top-down; the button mapping's check (the known ids, each with the button the
+// prompts take); (2026-12-16 evening) WHAT THE HUD SHOWS NOW (label, verb and its source, id, source, button and its source,
+// hold, hand -- with Prompt watch off too); the lists 0x41 / 0x40 (each entry's descriptor, the game's text, hold, style, flags,
+// and its button); the game text's sources (found plain / bank / missing, each loc table's S: plain count, bank size); the asked
+// ids now, the baseline, the candidates, the seat rule; the hint table (every context, each descriptor: id, loc id, the game's
+// text -- plain or bank --, secondary, flags +0x30..+0x34); the action -> input tag names; every action bound in the pushed
+// contexts with its pad button (PadForAction) and the lower contexts that bind it too.
 void DescribeBind(std::string& t, uint32_t id)
 {
     const PadBind& b = PadForAction(id);
@@ -1966,6 +2589,18 @@ void DescribeBind(std::string& t, uint32_t id)
     Addf(t, ", LB/RB swap %02X, binding %p)", b.swap, reinterpret_cast<void*>(b.binding));
 }
 
+// (2026-12-16 evening) the button ButtonFor resolves for id, as "LB+RB by binding" / "- (no pad binding)".
+void DescribeButton(std::string& t, uint32_t id)
+{
+    uint16_t mod = 0;
+    const char* how = "";
+    const uint16_t bit = id < static_cast<uint32_t>(kActionIds) ? ButtonFor(id, &mod, &how) : 0;
+    if (bit)
+        Addf(t, "%s%s%s by %s", mod ? BitName(mod) : "", mod ? "+" : "", BitName(bit), how);
+    else
+        Addf(t, "- (%s)", id < static_cast<uint32_t>(kActionIds) ? how : "id out of range");
+}
+
 void DumpList(std::string& t, const StoreList& L, const char* what)
 {
     Addf(t, "property %s: %s, ctx 0x%X, %d entr%s, value %p\n", what, L.ok ? "ok" : L.why, L.ctx, L.count, L.count == 1 ? "y" : "ies", reinterpret_cast<void*>(L.V));
@@ -1973,13 +2608,23 @@ void DumpList(std::string& t, const StoreList& L, const char* what)
     {
         const ListEntry& e = L.e[i];
         Addf(t, "  #%d: action 0x%X loc %u '%s' secondary 0x%X | R+0x30 %02X %02X %02X %02X %02X | hold %d progress %.2f style %08X flags %02X %02X %02X | verb '%s' "
-                "object '%s' | R %p\n",
+                "object '%s' | R %p | button ",
              i, e.d.action, e.d.loc, e.d.R ? LocText(e.d.loc).c_str() : "", e.d.secondary, e.d.flags[0], e.d.flags[1], e.d.flags[2], e.d.flags[3], e.d.flags[4],
              e.hold ? 1 : 0, e.progress, e.style, e.ef[0], e.ef[1], e.ef[2], e.verb, e.object, reinterpret_cast<void*>(e.d.R));
+        if (e.d.R)
+            DescribeButton(t, e.d.action);
+        else
+            t += "- (the descriptor doesn't resolve)";
+        if (e.d.R && e.d.HasSecondary())
+        {
+            t += " | secondary's button ";
+            DescribeButton(t, e.d.secondary);
+        }
+        t += "\n";
     }
 }
 
-void WritePromptSources(bool haveAsked, bool haveCtx)
+void WritePromptSources(bool haveAsked, bool haveCtx, const PromptMerge& m, bool hudPrompts)
 {
     static int dumps = 0;
     const int dump = ++dumps;
@@ -2008,20 +2653,40 @@ void WritePromptSources(bool haveAsked, bool haveCtx)
     }
     else
         t += "context set: not readable\n";
-    Addf(t, "button mapping (pad code -> XInput bit; the LIKELY numbering of the pad name table GRB.exe+4569DC0): %s",
-         g_bs.mapVerdict > 0 ? "verified" : g_bs.mapVerdict < 0 ? "MISMATCHED -- the fixed table's buttons" : "not checked yet (no known action bound)");
-    if (g_bs.mapVerdict > 0)
-        Addf(t, " (by action 0x%X)", g_bs.verifiedBy);
-    t += "\nthe known actions (logs: 0x16F / 0x100 / 0x11 X, 0x103 RS, 0x1A9 Y, 0x10C A, 0x17C d-pad):\n";
-    static const uint16_t kKnownIds[] = {0x16F, 0x100, 0x11, 0x103, 0x1A9, 0x10C, 0x17C};
+    // (2026-12-16 evening) the pad codes as verified on the 19:29 session's bindings: A X Y B, LT LB RT RB; the check only logs.
+    Addf(t, "button mapping (pad code -> XInput bit: 0 A, 1 X, 2 Y, 3 B, 10 LT, 11 LB, 12 RT, 13 RB -- verified 2026-12-16 on the input bindings): "
+            "the default-layout check (logged only, never changes a button) %s",
+         g_bs.mapVerdict > 0 ? "agrees" : g_bs.mapVerdict < 0 ? "DIFFERS (rebound controls?)" : "not decided yet (no known action asked yet)");
+    if (g_bs.mapVerdict)
+        Addf(t, " (%u of %u known actions as the default layout; first %s 0x%X)", g_bs.mapMatch, g_bs.mapMatch + g_bs.mapMiss,
+             g_bs.mapVerdict > 0 ? "matching" : "differing", g_bs.verifiedBy);
+    t += "\nthe known actions (default layout: 0x5F RELOAD / 0x16F / 0x100 / 0x11 X, 0x08 CROUCH B, 0x3B SWAPWEAPON / 0x1A9 FOCUS Y, 0x10C SKYDIVE / "
+         "0x0D VAULTPARA A, 0x02 AIM LT, 0x04 FIRE RT, 0x103 RS, 0x71 RB, 0x184 LB+RB, 0x17C d-pad; 0x18 SYNC SHOT has no binding in context 0, its tag "
+         "sibling 0x17 PING is A):\n";
+    static const uint16_t kKnownIds[] = {0x5F, 0x16F, 0x100, 0x11, 0x08, 0x3B, 0x1A9, 0x10C, 0x0D, 0x02, 0x04, 0x103, 0x71, 0x184, 0x17C, 0x18, 0x17};
     for (uint16_t id : kKnownIds)
     {
         t += "  ";
         DescribeBind(t, id);
+        t += " -> shown as ";
+        DescribeButton(t, id);
         t += "\n";
     }
+    // WHAT THE HUD SHOWS NOW (2026-12-16 evening; prompts.md 6: a dump records it even with Prompt watch off)
+    Addf(t, "shown now (%s; label \"verb\" (verb by) | id from source | button by | hold, dimmed | hand):\n",
+         hudPrompts ? "the VR HUD's prompt panels" : "the VR HUD's prompts are OFF -- what they would show");
+    for (int k = 0; k < m.n; ++k)
+    {
+        const PromptOut& o = m.out[k];
+        Addf(t, "  %s \"%s\" (verb by %s) | 0x%X from %s | button by %s (game %s) | hold %d%s%s | %s hand\n", o.label, o.verb, o.verbHow, o.id,
+             kSourceNames[o.source & 3u], o.how, BitName(o.bit), o.hold ? 1 : 0, o.progress >= 0.0f ? " (progress known)" : "", o.dim ? ", dimmed" : "",
+             o.hand == 0 ? "left" : "right");
+    }
+    if (!m.n)
+        t += "  none\n";
     DumpList(t, g_listA, "0x41 (the player-state prompts)");
     DumpList(t, g_listL, "0x40 (the control legend)");
+    DescribeLoc(t);
     Addf(t, "asked now (%s): %s\n", haveAsked ? "read" : "NOT read", haveAsked ? IdList(g_askedNow, 200).c_str() : "-");
     const Bits* base = g_sig.have ? BaselineFor(g_sig.cur) : nullptr;
     Addf(t, "baseline of the current context set (%d ids, never the fixed table's): %s\n", base ? base->Count() : 0, base ? IdList(base->w, 200).c_str() : "not learnt yet");
@@ -2065,8 +2730,10 @@ void WritePromptSources(bool haveAsked, bool haveCtx)
                     continue;
                 }
                 ++descs;
-                Addf(t, "  0x%03X loc %u '%s' secondary 0x%X flags %02X %02X %02X %02X %02X\n", d.action, d.loc, LocText(d.loc).c_str(), d.secondary, d.flags[0],
-                     d.flags[1], d.flags[2], d.flags[3], d.flags[4]);
+                bool bank = false;
+                const std::string& text = LocText(d.loc, &bank);
+                Addf(t, "  0x%03X loc %u '%s'%s secondary 0x%X flags %02X %02X %02X %02X %02X\n", d.action, d.loc, text.c_str(), bank ? " (bank)" : "", d.secondary,
+                     d.flags[0], d.flags[1], d.flags[2], d.flags[3], d.flags[4]);
             }
         }
     }
@@ -2076,26 +2743,16 @@ void WritePromptSources(bool haveAsked, bool haveCtx)
     if (Read(Base() + kActionTagDb, &db) && db >= 0x10000)
     {
         t += "input tags per action ([GRB.exe+5B5D6F8]+0x58 + id * 0xC: {handle list, u16 count +0xA}; each variant's name T+0x28):\n";
-        for (int id = 0; id < 0x26D; ++id)
+        for (uint32_t id = 0; id < kTagIds; ++id)
         {
-            uint8_t rec[12] = {};
-            uintptr_t list = 0;
-            uint16_t cnt = 0;
-            if (!ReadBytes(db + 0x58 + 0xC * static_cast<uintptr_t>(id), rec, sizeof(rec)))
-                continue;
-            memcpy(&list, rec, 8);
-            memcpy(&cnt, rec + 0xA, 2);
-            if (!cnt || cnt > 64 || list < 0x10000)
+            std::string variants[4];
+            const int cnt = ReadTagNames(db, id, variants, 4);
+            if (cnt <= 0)
                 continue;
             std::string names;
-            for (int k = 0; k < cnt && k < 4; ++k)
-            {
-                uintptr_t p = 0, np = 0;
-                char nm[64];
-                const uintptr_t Tv = Read(list + 8 * static_cast<uintptr_t>(k), &p) ? ResolveP(p) : 0;
-                if (Tv && Read(Tv + 0x28, &np) && ReadWide(np, nm, sizeof(nm)) && nm[0])
-                    Addf(names, "%s%s", names.empty() ? "" : " | ", nm);
-            }
+            for (const std::string& v : variants)
+                if (!v.empty())
+                    Addf(names, "%s%s", names.empty() ? "" : " | ", v.c_str());
             if (!names.empty())
             {
                 ++named;
@@ -2136,9 +2793,10 @@ void WritePromptSources(bool haveAsked, bool haveCtx)
         t += "bound actions: no binding snapshot (the input manager or its contexts aren't readable)\n";
     AppendFileAsync(ModuleFolder() + "bpvr_prompt_sources.txt", std::move(t));
     snprintf(settings::gPromptSourcesNote, sizeof(settings::gPromptSourcesNote), "dump %d: %d descriptors, %zu bound actions", dump, descs, bound);
-    BPVR_LOG("prompts: prompt sources dump %d: %d hint descriptors, %d actions with input tags, %zu bound actions, lists 0x41 %d / 0x40 %d entries, mapping %s "
-             "-> bpvr_prompt_sources.txt",
-             dump, descs, named, bound, g_listA.count, g_listL.count, g_bs.mapVerdict > 0 ? "verified" : g_bs.mapVerdict < 0 ? "MISMATCHED" : "not checked");
+    BPVR_LOG("prompts: prompt sources dump %d: %d hint descriptors, %d actions with input tags, %zu bound actions, lists 0x41 %d / 0x40 %d entries, %d shown, "
+             "mapping check %s, game text %d plain / %d bank / %d missing -> bpvr_prompt_sources.txt",
+             dump, descs, named, bound, g_listA.count, g_listL.count, m.n, g_bs.mapVerdict > 0 ? "agrees" : g_bs.mapVerdict < 0 ? "differs" : "not decided",
+             g_loc.found, g_loc.foundBank, g_loc.missing);
 }
 
 // ==== AMMO ====
@@ -2718,7 +3376,9 @@ enum MarkerWhy
     kWhyOk,
     kWhyRecord,   // its record isn't readable
     kWhyIndex,    // rec+0x34 isn't its index (moved by a compaction since its pointer was read)
-    kWhyNoStyle,  // no world (rec+0x08) and no compass (rec+0x0C) style: the map's places and the like
+    kWhyNoStyle,  // no world (rec+0x08) and no compass (rec+0x0C) style. (2026-12-16 evening, verify.md: NOT the map's places --
+                  // they carry styles D / 4 / 8 and pass; it rejected 0 entries in all 7 Erewhon dumps. A guard only; the
+                  // categories below sort the places out.)
     kWhyHandle,   // the handle doesn't resolve
     kWhyMIndex,   // M+0x1EC isn't its index
     kWhyInactive, // M+0x25F bit 0 (registered) and bit 1 (active) not both set
@@ -2732,19 +3392,83 @@ const char* const kWhyNames[kWhyCount] = {"ok", "record not readable", "rec+0x34
                                           "position not finite / out of bounds", "the player's own"};
 const char* const kPassNames[kWhyCount] = {"", "record", "index", "style", "handle", "M index", "active", "enabled", "position", "not the player's"};
 
+// MARKER CATEGORIES (2026-12-16 evening; user: "there was 260+ markers, because in the settings there are markers for
+// teammates, locations, enemies, discoverables, etc. We need a way to limit it to categories"; the 19:29 session's 7 dumps,
+// scratchpad sess1929 markers.md with verify.md's corrections). Read from M+0x259 (the source kind), the icon (desc+0x1C), M+0x25F
+// bit 3 and the record's two style ids -- no heap pointer, no style id VALUE (D / 4 / 8 on every marker), no item index, no
+// in-range byte. First match wins:
+//  - no compass style (rec+0x0C == 0xA9): never a target (the 0x36 world-only nameplates above people; 12-40 a dump);
+//  - Beacon: source 5 (the map beacon; the only marker added between the dumps either side of placing one; LIKELY the
+//    per-player slots GRB.exe+264D800 makes, registered only when placed);
+//  - Objective / Mission: source 6 / 7 (mission points + their areas) -- Objective with M+0x25F bit 3, which moved with the
+//    menu's track presses (#1274, then #1266 + its area #1267; every other marker 03 / 83), else Mission;
+//  - Ping: source 1, icon 0, a world style too (aim + A: the only such marker, added between the two dumps around it; a
+//    world-only "D - -" source-1 icon-0 marker exists, so the world style is part of the test; ONE ground sample, single player);
+//  - Person: source 1, icon 0x7 (the AI teammates, 2-6 m; others with nameplates) or 0x1 (Erewhon's players / NPCs);
+//  - Place: source 2 (the world map's ~1215 locations: icon 0x23, a couple 0x19);
+//  - Service: source 4 (icon 0x24, compass + map styles only: the hub's stations);
+//  - Other: anything else (Erewhon: icon 0x2C on the surface -- vehicles / helipad?; enemies, loot, vehicles and animals are not
+//    named yet: no dump outside Erewhon).
+// The order is settings.h kMarkerCatNames' (appended, never reordered); kCatNoCompass counts past the end.
+enum MarkerCat : uint8_t
+{
+    kCatObjective,
+    kCatBeacon,
+    kCatPing,
+    kCatMission,
+    kCatPerson,
+    kCatPlace,
+    kCatService,
+    kCatOther
+};
+static_assert(kCatOther + 1 == settings::kMarkerCats, "settings.h kMarkerCatNames follows MarkerCat");
+constexpr uint8_t kCatNoCompass = static_cast<uint8_t>(settings::kMarkerCats); // no compass style: never a target
+constexpr int kCatSlots = settings::kMarkerCats + 1;                           // (per-category counts: the categories + no compass)
+constexpr uint8_t kTrackedBit = 0x08;                                          // M+0x25F bit 3 = tracked
+uint8_t MarkerCategory(const MarkerRec& r, uint8_t source, uint32_t icon, bool iconRead, uint8_t flags)
+{
+    if (r.style[1] == kNoStyle)
+        return kCatNoCompass;
+    switch (source)
+    {
+    case 5:
+        return kCatBeacon;
+    case 6:
+    case 7:
+        return (flags & kTrackedBit) ? kCatObjective : kCatMission;
+    case 1:
+        if (!iconRead)
+            return kCatOther; // (an unread icon would read as 0: never a ping by default)
+        if (icon == 0 && r.style[0] != kNoStyle)
+            return kCatPing;
+        return icon == 0x7 || icon == 0x1 ? kCatPerson : kCatOther;
+    case 2:
+        return kCatPlace;
+    case 4:
+        return kCatService;
+    default:
+        return kCatOther;
+    }
+}
+const char* CatName(uint8_t c) { return c < settings::kMarkerCats ? settings::kMarkerCatNames[c] : "no compass style"; }
+// A category the user has on (settings.h kVrHudMarkerCat; read on the game thread, written by the dashboard: plain bools).
+bool CatWanted(uint8_t c) { return c < settings::kMarkerCats && settings::kVrHudMarkerCat[c]; }
+
 // One marker that passed every check: its list index (as of its last check), handle record, object M, descriptor (M+0x78),
 // owner (Resolve(M+0xF0)); kind = desc+0x1C (an icon / state id, stable across launches -- verify2 markers correction 4; M+0x114
-// mirrors it); source = M+0x259 (1 entity-owned, 2 a world-map place; GUESSES: 5 the ping slots, 6 a custom beacon); M+0x10
-// (world, z up); the horizontal distance from the camera snapshot (an area marker, +0x25D == 2: less its radius +0x1D4).
-// onCompass: on the game's compass now (a compass style, a compass item and the compass in-range byte M+0x195); nav: the game's
-// navigation target (NavTarget).
+// mirrors it); source = M+0x259 (2026-12-16 evening, the 19:29 dumps: 0 compass-only icon 0x2C, 1 entity-owned, 2 a world-map
+// place, 4 a hub service, 5 the map beacon, 6 / 7 mission points + areas; 10 disabled); flags = M+0x25F (bit 3 tracked); cat =
+// MarkerCategory; M+0x10 (world, z up); the horizontal distance from the camera snapshot (an area marker, +0x25D == 2: less its
+// radius +0x1D4). onCompass: on the game's compass now (a compass style, a compass item and the compass in-range byte M+0x195);
+// lookedAt: the marker the camera looks at (mgr+0x108, LookedAtMarker -- logged, never a target); dup: an area dropped at the
+// pass's end (its centre is its own point's).
 struct Cand
 {
     int i = -1;
     uintptr_t h = 0, M = 0, desc = 0, owner = 0;
     uint32_t kind = 0;
-    uint8_t source = 0;
-    bool onCompass = false, nav = false;
+    uint8_t source = 0, flags = 0, cat = kCatOther;
+    bool onCompass = false, lookedAt = false, dup = false;
     float pos[3] = {};
     float dist = 0.0f, dist3 = 0.0f;
     float gameDist3 = 0.0f, gameDistH = 0.0f, radius = 0.0f;
@@ -2766,22 +3490,41 @@ struct ScanPass
     uintptr_t list = 0;
     int next = 0, slices = 0, onCompass = 0;
     int why[kWhyCount] = {};
+    // (2026-12-16 evening) the candidates per category (kCatSlots: + no compass style), those used (a category on, and on the
+    // game's compass when "only on the game's compass" is on), the tracked bit (M+0x25F bit 3) on a source other than 6 / 7
+    // (counted only: an entity-owned objective would show up here -- markers.md OPEN), the areas dropped as their point's.
+    int cats[kCatSlots] = {};
+    int used = 0, trackedElsewhere = 0, dups = 0;
     unsigned long long startAt = 0;
     long long ticks = 0; // (QPC, every slice)
     std::vector<Cand> found;
+    // (2026-12-17, PING DIAGNOSTICS) the Ping-shaped candidates of this pass (at most 32), before the categories' filter.
+    std::vector<Cand> pings;
     uintptr_t chunk[kChunk] = {};
     int chunkAt = -1, chunkLen = 0;
+};
+// THE SWIPE CYCLE (2026-12-17; CompassFrame's StepCycle): one marker in the order the watch's swipe and the dashboard's Next /
+// Previous step through -- known by (h, M, desc) as RankOf does; rank = CycleRank (Ping 0, Beacon 1, tracked Objective 2, then 3
+// + the category index) and the distance it had when it joined the order (kept: nothing jumps while you swipe).
+struct CycleEntry
+{
+    uintptr_t h = 0, M = 0, desc = 0;
+    int rank = 0;
+    float dist = 0.0f;
 };
 struct MarkerState
 {
     uintptr_t mgr = 0;
     ScanPass pass;
-    std::vector<Cand> cands; // up to kMaxCands, nearest first (the current target always among them while it passes the scan)
+    std::vector<Cand> cands; // up to kMaxCands, nearest first, in the categories on (the current target always among them while
+                             // it passes the scan)
     // The last finished pass: the count, capacity and flags (+0xA8), pending handles (+0x1A), the candidates (valid, before the
-    // cap), the entries per filter, how many are on the game's compass, its cost.
+    // categories and the cap), the entries per filter, how many are on the game's compass, its cost; (2026-12-16 evening) the
+    // candidates per category, those in the categories on, the tracked bit elsewhere, the areas dropped (ScanPass).
     int entryCount = 0, valid = 0, pending = 0;
     uint32_t cap = 0, flags = 0;
     int whyCount[kWhyCount] = {}, onCompass = 0, slices = 0;
+    int catCount[kCatSlots] = {}, used = 0, trackedElsewhere = 0, dups = 0;
     double passMs = 0.0;
     unsigned long long scanAt = 0, okAt = 0;
     int failStreak = 0; // scans failed in a row (review L7: 3 quick retries, then the 100 ms cadence until one succeeds)
@@ -2793,14 +3536,35 @@ struct MarkerState
     bool haveTarget = false;
     Cand target;
     int targetMode = -1;
-    bool haveNav = false; // the game's navigation target, as of the last pass (or the last re-read)
-    Cand nav;
-    const char* navWhy = "not read yet";
-    uintptr_t navLoggedM = 1; // (the nav target last logged; 1 = none logged yet)
+    // THE SWIPE CYCLE (2026-12-17): the order (Auto is the place before its first entry), whether the target is a pick (it holds
+    // until it is gone, its category is turned off or "Compass target" changes -- then back to Auto), the mode it was picked in,
+    // and the last step (the order is taken afresh at a step 15 s after the last one).
+    std::vector<CycleEntry> cycle;
+    bool picked = false;
+    int pickMode = -1;
+    unsigned long long lastStepAt = 0;
+    uintptr_t pingMgr = 0; // (PING DIAGNOSTICS: the manager whose first finished pass was logged)
+    // The marker the camera looks at (mgr+0x108; 2026-12-16 evening: NOT the route -- logged and in the dump only, never a
+    // target), as of the last pass.
+    bool haveLook = false;
+    Cand look;
+    const char* lookWhy = "not read yet";
+    uintptr_t lookLoggedM = 1; // (the looked-at marker last logged; 1 = none logged yet)
     int listPending = 0;      // (Write marker list: frames left to retry a busy scan)
     unsigned long long scanLogAt = 0;
 };
 MarkerState g_mk;
+// COMPASS SWIPE (2026-12-17; SwipeCompass, game.cpp BodySlotsFrame -> Frame): the watch's steps not yet taken (+ next, - previous).
+std::atomic<int> g_compassSwipe{0};
+// PING DIAGNOSTICS (2026-12-17; LogPingShapes): the Ping-shaped markers seen -- M, desc, when first seen, its last index, the
+// finished passes in a row it was missing from (gone after 2: one compaction-missed pass isn't a goodbye).
+struct PingSeen
+{
+    uintptr_t M = 0, desc = 0;
+    unsigned long long at = 0;
+    int i = -1, missed = 0;
+};
+std::vector<PingSeen> g_pingSeen;
 
 constexpr int kMaxCands = 256; // (review F2: was 64 -- distant objectives fell out behind the near loot / tagged enemies)
 
@@ -2818,7 +3582,7 @@ bool PosOk(const float p[3])
 
 // One list entry against every filter (trace2 markers.md, verify markers 2), all reads, nothing written: its record in one
 // 0x38-byte copy; rec+0x34 == i; a world or compass style (styleNeeded -- one read for the whole record instead of the first
-// build's desc+0x80 / +0x90; off for the navigation target, whose end can be a world-map place); the handle; M+0x1EC == i;
+// build's desc+0x80 / +0x90; off for the looked-at marker's log line); the handle; M+0x1EC == i;
 // M+0x25F registered AND active (bit 1 = active: the HUD's item loop GRB.exe+344BE90 drops the items of a marker without it --
 // not "retired" as the first research read it; the first build checked bit 0 only); M+0x259 != 10; a sane position; not the
 // player's own. rec: the record as read (when it was readable).
@@ -2857,9 +3621,12 @@ MarkerWhy CheckEntry(uintptr_t entry, int i, uintptr_t player, const float cam[4
     c.source = source;
     if (!Read(M + 0x78, &c.desc))
         c.desc = 0;
-    if (c.desc >= 0x10000)
-        Read(c.desc + 0x1C, &c.kind);
+    bool iconRead = c.desc >= 0x10000 && Read(c.desc + 0x1C, &c.kind);
+    if (!iconRead)
+        iconRead = Read(M + 0x114, &c.kind); // (M+0x114 mirrors desc+0x1C)
     c.onCompass = r.style[1] != kNoStyle && r.item[1] != -1 && Read(M + 0x195, &inRange) && inRange != 0;
+    c.flags = flags;
+    c.cat = MarkerCategory(r, source, c.kind, iconRead, flags); // (2026-12-16 evening: the compass's categories)
     memcpy(c.pos, p, sizeof(p));
     const float dx = p[0] - cam[0], dy = p[1] - cam[1], dz = p[2] - cam[2];
     c.dist = std::sqrt(dx * dx + dy * dy);
@@ -2875,13 +3642,16 @@ MarkerWhy CheckEntry(uintptr_t entry, int i, uintptr_t player, const float cam[4
     return kWhyOk;
 }
 
-// THE GAME'S NAVIGATION TARGET (trace2 markers.md 4, verify markers 4): the manager's update refreshes a handle at mgr+0x108
-// every frame from GRB.exe+2569D80 (the world map's active route), and the HUD item callback GRB.exe+34614C0 gives that marker
-// a style of its own -- LIKELY the map beacon while one is placed, else the tracked objective (the dump's NAV flag checks it).
+// THE LOOKED-AT MARKER (mgr+0x108). The second pass read it as the game's navigation target (trace2 markers.md 4: refreshed
+// every frame from GRB.exe+2569D80, given a style of its own by the HUD item callback GRB.exe+34614C0) and made it the default
+// "Waypoint" target. WRONG (2026-12-16 evening, the 19:29 session's dumps + log, sess1929 markers.md / verify.md): it is the
+// marker the CAMERA LOOKS AT -- null with the tracked objective behind the user (flags 8B), the beacon when the camera was on it,
+// 33 changes in 3.5 min as the user looked around (a cone of ~15-20 deg), a person at 133 m during a prompt. So it is LOGGED
+// (its changes) and in the dump ("LOOKED-AT") only, never a target.
 // Resolve(mgr+0x108): p = [mgr+0x108], M = [p] while [p+0xC] < 0 (verify: not Resolve([mgr+0x108]), one dereference fewer);
 // then checked through the list like Revalidate (M+0x1EC within the count, the list's record at that index names the same M)
 // and against every filter but the style.
-bool NavTarget(uintptr_t mgr, uintptr_t player, const float cam[4], Cand* out, const char** why)
+bool LookedAtMarker(uintptr_t mgr, uintptr_t player, const float cam[4], Cand* out, const char** why)
 {
     const uintptr_t M = Resolve(mgr + 0x108);
     int id = -1;
@@ -2905,39 +3675,40 @@ bool NavTarget(uintptr_t mgr, uintptr_t player, const float cam[4], Cand* out, c
         *why = w != kWhyOk ? kWhyNames[w] : "the list's record names another marker";
         return false;
     }
-    c.nav = true;
+    c.lookedAt = true;
     *out = c;
     *why = "ok";
     return true;
 }
 
-// The nav target read again (at a pass's end; at once when the Waypoint target fails its re-check) and its change logged: the
-// index, M+0x259, the descriptor and its kind, M+0x114 (the icon), the distance.
-void UpdateNav(const float cam[4], uintptr_t player)
+// The looked-at marker read again at a pass's end and its change logged: the index, M+0x259, the category, the descriptor and
+// its kind, M+0x114 (the icon), the distance. (2026-12-16 evening: for the log only; 200 lines a session.)
+void UpdateLookedAt(const float cam[4], uintptr_t player)
 {
     MarkerState& k = g_mk;
-    Cand nav;
+    Cand look;
     const char* why = "no marker manager";
-    k.haveNav = k.mgr && NavTarget(k.mgr, player, cam, &nav, &why);
-    k.navWhy = why;
-    if (k.haveNav)
-        k.nav = nav;
-    const uintptr_t M = k.haveNav ? k.nav.M : 0;
-    if (M == k.navLoggedM)
+    k.haveLook = k.mgr && LookedAtMarker(k.mgr, player, cam, &look, &why);
+    k.lookWhy = why;
+    if (k.haveLook)
+        k.look = look;
+    const uintptr_t M = k.haveLook ? k.look.M : 0;
+    if (M == k.lookLoggedM)
         return;
-    k.navLoggedM = M;
+    k.lookLoggedM = M;
     static int logs = 0;
     if (logs++ >= 200)
         return;
-    if (k.haveNav)
+    if (k.haveLook)
     {
         uint32_t icon = 0;
         Read(M + 0x114, &icon);
-        BPVR_LOG("markers: nav target #%d kind259 %u desc %p kind 0x%X icon 0x%X at %.0f m%s%s (M %p)", k.nav.i, k.nav.source, reinterpret_cast<void*>(k.nav.desc),
-                 k.nav.kind, icon, k.nav.dist, k.nav.area ? " (area)" : "", k.nav.onCompass ? ", on the game's compass" : "", reinterpret_cast<void*>(M));
+        BPVR_LOG("markers: looked-at marker (mgr+0x108) #%d %s kind259 %u desc %p kind 0x%X icon 0x%X at %.0f m%s%s (M %p)", k.look.i, CatName(k.look.cat),
+                 k.look.source, reinterpret_cast<void*>(k.look.desc), k.look.kind, icon, k.look.dist, k.look.area ? " (area)" : "",
+                 k.look.onCompass ? ", on the game's compass" : "", reinterpret_cast<void*>(M));
     }
     else
-        BPVR_LOG("markers: nav target none (%s)", why);
+        BPVR_LOG("markers: looked-at marker (mgr+0x108) none (%s)", why);
 }
 
 // The entry pointer at index i (< n), through the pass's chunk (kChunk pointers a read; dropped at every slice -- a stale
@@ -2959,6 +3730,94 @@ bool EntryAt(ScanPass& p, int i, int n, uintptr_t* entry)
     return true;
 }
 
+// PING DIAGNOSTICS (2026-12-17; the 12-17 09:43 session: the compass's first target after loading, #1283 "Ping", was a loot
+// pickup and the second, #1284, a weapon on the ground -- both pass every field MarkerCategory reads as a ping, and the one dump
+// record of a real ping predates desc+0x08 / M+0x25C; lifetime was the only difference seen, 4+ min against at most 21 s). At a
+// finished pass, every Ping-shaped marker (the pass's p.pings, before the categories' filter, so with Ping off too): an
+// "appeared" line for a new one (desc, desc+0x08 the data id, kind, flags M+0x25F, M+0x25C..+0x25E, the owner and its vtable,
+// the distance, on the game's compass; "in the first pass" = there when the manager's first pass ran -- at load), a "gone after"
+// line once it has been missing from 2 finished passes in a row. Reads only (the descriptor and owner as CheckEntry left them;
+// Read is SEH-safe), 100 lines a session.
+void LogPingShapes(const std::vector<Cand>& pings, unsigned long long now, bool firstPass)
+{
+    static int logs = 0;
+    for (size_t j = 0; j < g_pingSeen.size();)
+    {
+        PingSeen& ps = g_pingSeen[j];
+        bool still = false;
+        for (const Cand& c : pings)
+            if (c.M == ps.M && c.desc == ps.desc)
+            {
+                still = true;
+                break;
+            }
+        if (still)
+        {
+            ps.missed = 0;
+            ++j;
+            continue;
+        }
+        if (++ps.missed < 2)
+        {
+            ++j;
+            continue;
+        }
+        if (logs < 100)
+        {
+            ++logs;
+            BPVR_LOG("markers: Ping-shaped marker #%d (M %p) gone after %.1f s", ps.i, reinterpret_cast<void*>(ps.M), static_cast<double>(Age(now, ps.at)) / 1000.0);
+        }
+        g_pingSeen.erase(g_pingSeen.begin() + static_cast<std::ptrdiff_t>(j));
+    }
+    for (const Cand& c : pings)
+    {
+        bool known = false;
+        for (PingSeen& ps : g_pingSeen)
+            if (ps.M == c.M && ps.desc == c.desc)
+            {
+                ps.i = c.i;
+                known = true;
+                break;
+            }
+        if (known || g_pingSeen.size() >= 64)
+            continue;
+        PingSeen ps;
+        ps.M = c.M;
+        ps.desc = c.desc;
+        ps.at = now;
+        ps.i = c.i;
+        g_pingSeen.push_back(ps);
+        if (logs >= 100)
+            continue;
+        ++logs;
+        uint32_t dataId = 0;
+        uint8_t m25c[3] = {};
+        uintptr_t ovt = 0;
+        const bool idOk = c.desc >= 0x10000 && Read(c.desc + 0x08, &dataId);
+        ReadBytes(c.M + 0x25C, m25c, sizeof(m25c));
+        char vt[40];
+        if (c.owner < 0x10000)
+            snprintf(vt, sizeof(vt), "no owner");
+        else if (!Read(c.owner, &ovt))
+            snprintf(vt, sizeof(vt), "not readable");
+        else if (InImage(ovt))
+            snprintf(vt, sizeof(vt), "GRB.exe+%llX", static_cast<unsigned long long>(ovt - Base()));
+        else
+            snprintf(vt, sizeof(vt), "%p", reinterpret_cast<void*>(ovt));
+        char id[12];
+        if (idOk)
+            snprintf(id, sizeof(id), "%08X", dataId);
+        else
+            snprintf(id, sizeof(id), "?");
+        BPVR_LOG("markers: Ping-shaped marker #%d appeared%s: desc %p id %s kind 0x%X flags %02X +0x25C %02X %02X %02X, owner %p (vtable %s), %.0f m, "
+                 "game's compass %d (M %p)",
+                 c.i, firstPass ? " (in the first pass: there at load)" : "", reinterpret_cast<void*>(c.desc), id, c.kind, c.flags, m25c[0], m25c[1], m25c[2],
+                 reinterpret_cast<void*>(c.owner), vt, c.dist, c.onCompass ? 1 : 0, reinterpret_cast<void*>(c.M));
+    }
+}
+
+bool Revalidate(Cand& t, float pos[3]); // (below: the target's re-check through the list; MarkerScanStep's missed-pass check)
+
 // THE SCAN, one slice (lock-free; the manager's lock is never taken): 1 = a pass finished (k.cands replaced), 0 = running /
 // this frame's slice waits for the lock, -1 = failed (k.why). mgr = [GRB.exe+5B5D700]; the count and capacity read together
 // (u32 +0xA8: count = >> 16, capacity = & 0x3FFF) and only a count over the capacity or no list rejected; a pass starts only
@@ -2979,19 +3838,31 @@ int MarkerScanStep(unsigned long long now, bool full)
     uint32_t lock = 0, cw = 0;
     if (!p.active)
         k.scanAt = now; // (every start, failed or not: the retry cadence counts from here)
+    // (2026-12-17) a pick ends with its manager: logged once, the swipe order and the ping log's memory cleared.
+    auto dropManager = [&](const char* why) {
+        static int logs = 0;
+        if (k.picked && logs++ < 20)
+            BPVR_LOG("compass: %s -- the pick #%d %s dropped", why, k.target.i, CatName(k.target.cat));
+        k.picked = false;
+        k.cycle.clear();
+        g_pingSeen.clear();
+        k.pingMgr = 0; // (the next finished pass is "the first": there at load)
+    };
     if (!Read(Base() + kMarkerMgrGlobal, &mgr) || mgr < 0x10000)
     {
+        dropManager("no marker manager");
         k.mgr = 0;
         k.cands.clear();
         k.haveTarget = false;
-        k.haveNav = false;
+        k.haveLook = false;
         return fail("no marker manager", false);
     }
     if (mgr != k.mgr)
     {
+        dropManager("the marker manager changed");
         k.cands.clear();
         k.haveTarget = false;
-        k.haveNav = false;
+        k.haveLook = false;
         k.mgr = mgr;
         p.active = false;
         k.scanAt = now;
@@ -3020,9 +3891,12 @@ int MarkerScanStep(unsigned long long now, bool full)
         p.slices = 0;
         p.onCompass = 0;
         memset(p.why, 0, sizeof(p.why));
+        memset(p.cats, 0, sizeof(p.cats));
+        p.used = p.trackedElsewhere = p.dups = 0;
         p.startAt = now;
         p.ticks = 0;
         p.found.clear();
+        p.pings.clear();
         uint16_t pending = 0;
         Read(mgr + 0x1A, &pending);
         k.pending = pending;
@@ -3065,6 +3939,17 @@ int MarkerScanStep(unsigned long long now, bool full)
         if (w == kWhyOk)
         {
             p.onCompass += c.onCompass ? 1 : 0;
+            // MARKER CATEGORIES (2026-12-16 evening; user: "We need a way to limit it to categories"): every candidate counted
+            // in its category; only those in a category on (and, with "only on the game's compass", on it now) kept -- the
+            // compass (every mode) and the wrist Markers page use k.cands alone.
+            ++p.cats[c.cat < kCatSlots ? c.cat : kCatNoCompass];
+            if (c.cat == kCatPing && p.pings.size() < 32)
+                p.pings.push_back(c); // (PING DIAGNOSTICS, 2026-12-17: before the categories' filter)
+            if ((c.flags & kTrackedBit) && c.source != 6 && c.source != 7)
+                ++p.trackedElsewhere;
+            if (!CatWanted(c.cat) || (settings::kVrHudMarkersGameCompass && !c.onCompass))
+                continue;
+            ++p.used;
             p.found.push_back(c);
         }
         else if (w == kWhyRecord && p.why[kWhyRecord] > 64)
@@ -3073,21 +3958,73 @@ int MarkerScanStep(unsigned long long now, bool full)
     p.ticks += perf::Now() - t0;
     if (p.next < count)
         return 0;
-    // THE END: the array pointer once more (a reallocation throws the pass away -- a changed count doesn't); the nav target;
-    // the cap; published.
+    // THE END: the array pointer once more (a reallocation throws the pass away -- a changed count doesn't); the looked-at
+    // marker (logged only); the areas that are their point's; the cap; published.
     uintptr_t list2 = 0;
     if (!Read(mgr + 0xA0, &list2) || list2 != p.list)
         return fail("the list moved during the scan (thrown away)", true);
     p.active = false;
-    UpdateNav(cam, player);
+    UpdateLookedAt(cam, player);
+    // PING DIAGNOSTICS (2026-12-17): the Ping-shaped markers that came and went (the manager's first finished pass: there at load).
+    const bool firstPass = k.pingMgr != mgr;
+    k.pingMgr = mgr;
+    LogPingShapes(p.pings, now, firstPass);
     std::vector<Cand>& found = p.found;
     for (Cand& c : found)
-        c.nav = k.haveNav && c.M == k.nav.M;
+        c.lookedAt = k.haveLook && c.M == k.look.M;
+    // AN AREA SHARING ITS CENTRE WITH ITS OWN POINT (2026-12-16 evening; markers.md: the tracked #1266 and its search area #1267
+    // share x / y, as the 23 mission points and their areas do): the area dropped -- an area within 1 m (x / y) of a point of
+    // the same category. (Only areas loop over the list: a few dozen at most.)
+    bool anyDup = false;
+    for (Cand& a : found)
+    {
+        if (!a.area)
+            continue;
+        for (const Cand& b : found)
+            if (!b.area && b.cat == a.cat && std::fabs(b.pos[0] - a.pos[0]) < 1.0f && std::fabs(b.pos[1] - a.pos[1]) < 1.0f)
+            {
+                a.dup = anyDup = true;
+                ++p.dups;
+                break;
+            }
+    }
+    if (anyDup)
+        found.erase(std::remove_if(found.begin(), found.end(), [](const Cand& c) { return c.dup; }), found.end());
+    // THE TARGET THROUGH A MISSED PASS (2026-12-17): a compaction can move the target from the unchecked end into a slot the pass
+    // has already checked, so this pass never saw it -- before, that flipped Priority's kept target, and now it would drop a
+    // swiped pick ("left the candidates"). A target not in `found`: followed by its own index (Revalidate), then that entry put
+    // through every filter of the pass (CheckEntry, the categories on, "only on the game's compass") -- kept with this pass's
+    // reads when it passes. One the pass did see and filter out fails the same filters here, so it still leaves (category off,
+    // untracked, disabled ...); one that is gone fails Revalidate.
+    if (k.haveTarget)
+    {
+        bool inFound = false;
+        for (const Cand& c : found)
+            if (c.h == k.target.h && c.M == k.target.M && c.desc == k.target.desc)
+            {
+                inFound = true;
+                break;
+            }
+        Cand t = k.target;
+        float tpos[3] = {};
+        uintptr_t entry = 0;
+        Cand c;
+        if (!inFound && Revalidate(t, tpos) && Read(p.list + 8 * static_cast<uintptr_t>(t.i), &entry) &&
+            CheckEntry(entry, t.i, player, cam, true, &c) == kWhyOk && c.h == t.h && c.M == t.M && c.desc == t.desc && CatWanted(c.cat) &&
+            (!settings::kVrHudMarkersGameCompass || c.onCompass))
+        {
+            c.lookedAt = k.haveLook && c.M == k.look.M;
+            found.push_back(c);
+            static int missedLogs = 0;
+            if (missedLogs++ < 50)
+                BPVR_LOG("markers: the target #%d %s was missed by this pass (moved by a compaction) -- kept: it passes its re-check", c.i, CatName(c.cat));
+        }
+    }
     std::sort(found.begin(), found.end(), [](const Cand& a, const Cand& b) { return a.dist < b.dist; });
-    // THE CAP (review F2): the nearest kMaxCands -- but the current target (Picked or Nearest; haveTarget = it passed its last
-    // re-check through the list) is never cut: past the cap it takes the last place, after the nearest kMaxCands - 1 (still in
-    // distance order, so Next / Previous still step by distance), and is not swapped for the nearest by PickTarget. (One that
-    // fails this scan's own checks is gone as before.)
+    // THE CAP (review F2): the nearest kMaxCands -- but the current target (a pick or the mode's Auto; haveTarget = it passed its
+    // last re-check through the list) is never cut: past the cap it takes the last place, after the nearest kMaxCands - 1 (still
+    // in distance order; Next / Previous step the swipe cycle, 2026-12-17), and is not swapped for the nearest by PickTarget. (One
+    // that fails this scan's own checks is gone as before.)
     if (found.size() > static_cast<size_t>(kMaxCands))
     {
         size_t t = found.size();
@@ -3115,6 +4052,10 @@ int MarkerScanStep(unsigned long long now, bool full)
     memcpy(k.whyCount, p.why, sizeof(k.whyCount));
     k.valid = p.why[kWhyOk];
     k.onCompass = p.onCompass;
+    memcpy(k.catCount, p.cats, sizeof(k.catCount));
+    k.used = p.used;
+    k.trackedElsewhere = p.trackedElsewhere;
+    k.dups = p.dups;
     k.slices = p.slices;
     k.passMs = perf::ToMs(p.ticks);
     k.okAt = now;
@@ -3123,9 +4064,23 @@ int MarkerScanStep(unsigned long long now, bool full)
     return 1;
 }
 
+// Per-category counts as text (2026-12-16 evening): "Objective+ 1, Beacon+ 0, ..., no compass style 12" (+ = a category on).
+void CatCountsText(char* out, size_t size, const int counts[kCatSlots])
+{
+    size_t at = 0;
+    out[0] = 0;
+    for (int c = 0; c < kCatSlots && at < size; ++c)
+    {
+        const int wrote = snprintf(out + at, size - at, "%s%s%s %d", c ? ", " : "", CatName(static_cast<uint8_t>(c)),
+                                   CatWanted(static_cast<uint8_t>(c)) ? "+" : "", counts[c]);
+        at += wrote > 0 ? static_cast<size_t>(wrote) : 0;
+    }
+}
+
 // The scan line (the first finished pass, then every 60 s; the marker list): the count and capacity (the first build never
 // logged them -- the open world's thousands are why its 1024 cap failed every scan), how many entries passed each filter, the
-// candidates (how many on the game's compass now, how many kept), the nav target, the pass's cost.
+// candidates (how many on the game's compass now, how many kept), the looked-at marker, the pass's cost; (2026-12-16 evening)
+// the candidates per category, those used, the tracked bit elsewhere, the areas dropped as their point's.
 void LogScan(const char* what)
 {
     const MarkerState& k = g_mk;
@@ -3141,15 +4096,19 @@ void LogScan(const char* what)
         const int wrote = snprintf(passed + at, sizeof(passed) - at, "%s%s %d", w > 1 ? ", " : "", kPassNames[w], left);
         at += wrote > 0 ? static_cast<size_t>(wrote) : 0;
     }
-    char nav[112];
-    if (k.haveNav)
-        snprintf(nav, sizeof(nav), "#%d kind259 %u kind 0x%X at %.0f m", k.nav.i, k.nav.source, k.nav.kind, k.nav.dist);
+    char look[112];
+    if (k.haveLook)
+        snprintf(look, sizeof(look), "#%d %s kind259 %u kind 0x%X at %.0f m", k.look.i, CatName(k.look.cat), k.look.source, k.look.kind, k.look.dist);
     else
-        snprintf(nav, sizeof(nav), "none (%s)", k.navWhy);
+        snprintf(look, sizeof(look), "none (%s)", k.lookWhy);
+    char cats[320];
+    CatCountsText(cats, sizeof(cats), k.catCount);
     BPVR_LOG("markers: %s: manager %p, count %d of capacity %u (flags %u, %d pending); %d checked, passed: %s = %d candidates (%d on the game's "
-             "compass now, %d kept); nav target %s; %.2f ms over %d frame(s), lock busy %d/s, %d scans thrown away",
-             what, reinterpret_cast<void*>(k.mgr), k.entryCount, k.cap, k.flags, k.pending, checked, passed, k.valid, k.onCompass,
-             static_cast<int>(k.cands.size()), nav, k.passMs, k.slices, k.busyLastSec, k.discarded);
+             "compass now); categories (+ = on): %s; %d used (categories on%s), %d areas dropped as their point's, %d kept; tracked bit (+0x25F 0x08) "
+             "on another source than 6 / 7: %d; looked-at marker (mgr+0x108) %s; %.2f ms over %d frame(s), lock busy %d/s, %d scans thrown away",
+             what, reinterpret_cast<void*>(k.mgr), k.entryCount, k.cap, k.flags, k.pending, checked, passed, k.valid, k.onCompass, cats, k.used,
+             settings::kVrHudMarkersGameCompass ? ", on the game's compass" : "", k.dups, static_cast<int>(k.cands.size()), k.trackedElsewhere, look,
+             k.passMs, k.slices, k.busyLastSec, k.discarded);
 }
 
 int RankOf(const Cand& t)
@@ -3183,11 +4142,15 @@ bool Revalidate(Cand& t, float pos[3])
            std::fabs(pos[2]) < 10000.0f;
 }
 
-// The compass target modes (settings kCompassTargetNames; values appended, never reordered): 0 Nearest, 1 Picked, 2 Waypoint.
-const char* ModeName(int mode) { return mode == 1 ? "Picked" : mode == 2 ? "Waypoint" : "Nearest"; }
+// The compass target modes (settings kCompassTargetNames; values appended, never reordered): 0 Nearest, 1 Nearest, held (was
+// "Picked" until 2026-12-17: picking is the swipe's now, in every mode), 2 Priority (2026-12-16 evening; was Waypoint, the
+// looked-at marker mgr+0x108).
+const char* ModeName(int mode) { return mode == 1 ? "Nearest, held" : mode == 2 ? "Priority" : "Nearest"; }
 
-// Nearest: the nearest candidate at least 2 m away (one closer turns the arrow around), kept until another is nearer by
-// max(1 m, 5%). Picked: the target stays while it is in the list; else the nearest. (Waypoint with no route: the Nearest rule.)
+// THE MODE'S AUTO (2026-12-17: what the compass points at while nothing is picked by the swipe / Next / Previous). Nearest: the
+// nearest candidate at least 2 m away (one closer turns the arrow around), kept until another is nearer by max(1 m, 5%).
+// Nearest, held (mode 1): the target stays while it is in the list; else the nearest. (Priority with no ping / beacon /
+// tracked objective: the Nearest rule.) Every mode picks from k.cands: the categories on only.
 void PickTarget(int mode, const char* why)
 {
     MarkerState& k = g_mk;
@@ -3222,33 +4185,53 @@ void PickTarget(int mode, const char* why)
     {
         static int logs = 0;
         if (logs++ < 300)
-            BPVR_LOG("compass: target -> #%d kind 0x%X at %.0f m (%s%s%s)", k.target.i, k.target.kind, k.target.dist,
-                     mode == 2 ? "Waypoint: no route, nearest" : ModeName(mode), why ? ", " : "", why ? why : "");
+            BPVR_LOG("compass: target -> #%d %s kind 0x%X (+0x259 %u) at %.0f m (%s%s%s)", k.target.i, CatName(k.target.cat), k.target.kind,
+                     k.target.source, k.target.dist, mode == 2 ? "Priority: no ping / beacon / objective, nearest" : ModeName(mode), why ? ", " : "",
+                     why ? why : "");
     }
     k.targetMode = mode;
 }
 
-// WAYPOINT (2026-12-16 second pass, the default; user: "Compass points north but never at any hud markers"): the game's
-// navigation target while there is one (k.haveNav: the last pass's read, or the re-read when the target went), else the
-// Nearest rule (PickTarget).
+// PRIORITY (2026-12-16 evening, the default; replaces Waypoint -- mgr+0x108 was the looked-at marker, not the route; user:
+// "We need a way to limit it to categories"): a ping (it lives under a minute), else the map beacon, else the tracked
+// objective -- the nearest of the best rank at least 2 m away (PickTarget's rule: one at your feet turns the arrow around); the
+// current target kept against another of the same rank (no flipping between two beacons / objectives); none of them (or each
+// under 2 m): the Nearest rule over the categories on (PickTarget). The order is a judgment call (markers.md OPEN).
+int PrioRank(const Cand& c) { return c.cat == kCatPing ? 0 : c.cat == kCatBeacon ? 1 : c.cat == kCatObjective ? 2 : 3; }
+
 void ChooseTarget(int mode, const char* why)
 {
     MarkerState& k = g_mk;
-    if (mode != 2 || !k.haveNav)
+    if (mode != 2)
     {
         PickTarget(mode, why);
         return;
     }
-    const bool changed = !k.haveTarget || !k.target.nav || k.target.M != k.nav.M || k.target.h != k.nav.h || k.targetMode != mode;
-    k.target = k.nav;
+    int best = -1;
+    for (size_t i = 0; i < k.cands.size(); ++i) // (nearest first: the first of a rank is its nearest)
+    {
+        const Cand& c = k.cands[i];
+        if (PrioRank(c) < 3 && c.dist >= 2.0f && (best < 0 || PrioRank(c) < PrioRank(k.cands[best])))
+            best = static_cast<int>(i);
+    }
+    if (best < 0)
+    {
+        PickTarget(mode, why);
+        return;
+    }
+    const int cur = k.haveTarget ? RankOf(k.target) : -1;
+    if (cur >= 0 && k.cands[cur].dist >= 2.0f && PrioRank(k.cands[cur]) <= PrioRank(k.cands[best]))
+        best = cur;
+    const bool changed = cur != best || k.targetMode != mode; // (cur -1 = no target before)
+    k.target = k.cands[best];
     k.haveTarget = true;
     k.targetMode = mode;
     if (changed)
     {
         static int logs = 0;
         if (logs++ < 300)
-            BPVR_LOG("compass: target -> waypoint #%d kind 0x%X (+0x259 %u) at %.0f m (the game's route%s%s)", k.target.i, k.target.kind, k.target.source,
-                     k.target.dist, why ? ", " : "", why ? why : "");
+            BPVR_LOG("compass: target -> #%d %s kind 0x%X (+0x259 %u) at %.0f m (Priority%s%s)", k.target.i, CatName(k.target.cat), k.target.kind,
+                     k.target.source, k.target.dist, why ? ", " : "", why ? why : "");
     }
 }
 
@@ -3258,11 +4241,140 @@ void SetCompassNote(const char* text)
         snprintf(settings::gCompassNote, sizeof(settings::gCompassNote), "%s", text);
 }
 
-void WriteMarkerList(unsigned long long now);
-
-void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int step, bool listButton, bool report)
+// ==== THE SWIPE CYCLE (2026-12-17; user: "Please add a grip box to swipe though the markers just like our touch screen") ====
+// The watch's swipe (game.cpp BodySlotsFrame -> SwipeCompass) and the dashboard's Next / Previous step one cycle, in EVERY
+// mode: [Auto, marker 1 .. n]. Auto = the "Compass target" mode's own rule (ChooseTarget); a marker = a pick (k.picked), held
+// until it is gone (Revalidate fails), its category is turned off or the mode is changed -- then back to Auto, logged. The order:
+// CycleRank, then the distance each had when it joined (CycleEntry); taken afresh at the first step after kCycleFreshMs without
+// one, otherwise each finished scan only drops the markers that are gone and inserts new ones where they sort (SyncCycle), so
+// nothing jumps under the user's fingers.
+constexpr unsigned long long kCycleFreshMs = 15000;
+// Ping 0, Beacon 1, tracked Objective 2 (PrioRank), then 3 + the category's index (Mission, Person, Place, Service, Other).
+int CycleRank(const Cand& c)
+{
+    const int p = PrioRank(c);
+    return p < 3 ? p : 3 + static_cast<int>(c.cat);
+}
+// An order entry's candidate now (-1: not a candidate any more), and a marker's place in the order (-1: not in it).
+int CandIndex(const CycleEntry& e)
+{
+    for (size_t i = 0; i < g_mk.cands.size(); ++i)
+        if (g_mk.cands[i].h == e.h && g_mk.cands[i].M == e.M && g_mk.cands[i].desc == e.desc)
+            return static_cast<int>(i);
+    return -1;
+}
+int CycleIndexOf(const Cand& t)
+{
+    for (size_t j = 0; j < g_mk.cycle.size(); ++j)
+        if (g_mk.cycle[j].h == t.h && g_mk.cycle[j].M == t.M && g_mk.cycle[j].desc == t.desc)
+            return static_cast<int>(j);
+    return -1;
+}
+// The pick ends (logged): no target until the caller's ChooseTarget -- the mode's Auto.
+void DropPick(int mode, const char* why)
 {
     MarkerState& k = g_mk;
+    static int logs = 0;
+    if (logs++ < 200)
+        BPVR_LOG("compass: picked #%d %s (kind 0x%X) %s -- back to Auto (%s)", k.target.i, CatName(k.target.cat), k.target.kind, why, ModeName(mode));
+    k.picked = false;
+    k.haveTarget = false;
+}
+// The order brought up to date with k.cands: fresh = taken anew (CycleRank, then the distance now); otherwise the entries no
+// longer candidates dropped and the new candidates inserted where they sort, the others left where they are. n <= kMaxCands.
+void SyncCycle(bool fresh)
+{
+    MarkerState& k = g_mk;
+    if (fresh)
+        k.cycle.clear();
+    else
+        k.cycle.erase(std::remove_if(k.cycle.begin(), k.cycle.end(), [](const CycleEntry& e) { return CandIndex(e) < 0; }), k.cycle.end());
+    for (const Cand& c : k.cands)
+    {
+        if (CycleIndexOf(c) >= 0)
+            continue;
+        CycleEntry e;
+        e.h = c.h;
+        e.M = c.M;
+        e.desc = c.desc;
+        e.rank = CycleRank(c);
+        e.dist = c.dist;
+        auto at = k.cycle.begin();
+        while (at != k.cycle.end() && (at->rank < e.rank || (at->rank == e.rank && at->dist <= e.dist)))
+            ++at;
+        k.cycle.insert(at, e);
+    }
+}
+// One step (+ next, - previous; several presses in a frame add up) from where the compass is now: Auto = place 0, a pick = its
+// place in the order + 1. via: "swipe", "dashboard", "swipe + dashboard" (the log). (2026-12-17 review: from Auto with a target
+// the step starts at Auto's target's place -- Next is the marker after the one the arrow shows, Previous the one before -- and a
+// step that would land on Auto again goes on past it: before, the first Next from Auto re-picked cycle[0], almost always Auto's
+// own target under Priority, so the arrow didn't move and only "Priority" turned into "Picked".)
+void StepCycle(int step, int mode, const char* via, unsigned long long now)
+{
+    MarkerState& k = g_mk;
+    const bool fresh = k.cycle.empty() || !k.lastStepAt || Age(now, k.lastStepAt) >= kCycleFreshMs;
+    SyncCycle(fresh);
+    k.lastStepAt = now;
+    const int n = static_cast<int>(k.cycle.size());
+    int at = 0;
+    const int shownAt = k.haveTarget ? CycleIndexOf(k.target) : -1; // (the marker the arrow shows: a pick's or Auto's)
+    const bool fromAuto = !k.picked;
+    if (k.haveTarget && shownAt >= 0)
+        at = shownAt + 1;
+    const int places = n + 1;
+    int to = ((at + step) % places + places) % places;
+    if (fromAuto && to == 0 && n > 0 && at > 0)
+        to = step > 0 ? 1 : n; // (leaving Auto: not back onto Auto -- round to the first / last marker)
+    const char* dir = step > 0 ? "next" : "previous";
+    static int orderLogs = 0, stepLogs = 0;
+    if (fresh && orderLogs < 100)
+    {
+        ++orderLogs;
+        char list[320] = "";
+        size_t used = 0;
+        for (int j = 0; j < n && j < 6 && used < sizeof(list); ++j)
+        {
+            const int ci = CandIndex(k.cycle[j]);
+            const Cand* c = ci >= 0 ? &k.cands[ci] : nullptr;
+            const int wrote = snprintf(list + used, sizeof(list) - used, "%s%s #%d %.0f m", j ? ", " : "", c ? CatName(c->cat) : "?", c ? c->i : -1,
+                                       k.cycle[j].dist);
+            used += wrote > 0 ? static_cast<size_t>(wrote) : 0;
+        }
+        BPVR_LOG("compass: swipe order (%d): %s%s", n, n ? list : "none (no markers in the categories on)", n > 6 ? ", ..." : "");
+    }
+    if (to == 0)
+    {
+        k.picked = false;
+        k.haveTarget = false;
+        ChooseTarget(mode, "swipe: Auto");
+        if (stepLogs++ < 300)
+            BPVR_LOG("compass: %s %s -> Auto (%s)%s", via, dir, ModeName(mode), n ? "" : " -- no markers in the categories on");
+        return;
+    }
+    const int ci = CandIndex(k.cycle[to - 1]);
+    if (ci < 0) // (SyncCycle just dropped every entry that isn't a candidate: a guard)
+        return;
+    k.target = k.cands[ci];
+    k.haveTarget = k.picked = true;
+    k.pickMode = k.targetMode = mode;
+    if (stepLogs++ < 300)
+        BPVR_LOG("compass: %s %s -> #%d %s kind 0x%X at %.0f m (picked %d/%d; Auto = %s)", via, dir, k.target.i, CatName(k.target.cat), k.target.kind,
+                 k.target.dist, to, n, ModeName(mode));
+}
+
+void WriteMarkerList(unsigned long long now);
+
+// step: the swipe's and the dashboard's Next (+) / Previous (-) since the last frame (via names who: the log).
+void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int step, const char* via, bool listButton, bool report)
+{
+    MarkerState& k = g_mk;
+    if (step && !wanted)
+    {
+        static int droppedLogs = 0;
+        if (droppedLogs++ < 10)
+            BPVR_LOG("compass: Next / Previous (%s) dropped -- the compass is off (menu / VR HUD off / not first person)", via);
+    }
     if (listButton)
         k.listPending = 30; // (a busy scan retried for up to 30 frames)
     // Lock busy per second (the scan line).
@@ -3274,7 +4386,10 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
     }
     if (!wanted && !k.listPending && !report)
     {
-        k.haveTarget = false;
+        // (2026-12-17) a pick survives a menu or the map: Revalidate checks it on the first frame back (a failure is "gone":
+        // back to Auto).
+        if (!k.picked)
+            k.haveTarget = false;
         k.targetMode = -1;
         k.pass.active = false; // (a pass left half-way starts again when the compass is wanted)
         k.failStreak = 0;
@@ -3326,26 +4441,32 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
     const int mode = settings::kVrHudCompassTarget >= 0 && settings::kVrHudCompassTarget <= 2 ? settings::kVrHudCompassTarget : 2;
     if (wanted)
     {
-        if (scanned || k.targetMode != mode)
+        // THE PICK (2026-12-17, THE SWIPE CYCLE): a mode change ends it; a finished scan refreshes it from the candidates -- or,
+        // when it isn't one any more (MarkerScanStep keeps a target a pass merely missed), ends it: its category turned off, or
+        // it is gone.
+        if (k.picked && mode != k.pickMode)
+            DropPick(mode, "dropped: Compass target changed");
+        else if (k.picked && scanned)
+        {
+            const int r = RankOf(k.target);
+            if (r >= 0)
+                k.target = k.cands[r];
+            else
+            {
+                Cand t = k.target;
+                float tpos[3] = {};
+                DropPick(mode, !CatWanted(k.target.cat) ? "left the candidates (its category is off)"
+                               : !Revalidate(t, tpos)   ? "gone (failed its re-check through the list)"
+                                                        : "left the candidates (its category changed, or not on the game's compass)");
+            }
+        }
+        if (scanned && !k.cycle.empty())
+            SyncCycle(false);
+        if (!k.picked && (scanned || k.targetMode != mode))
             ChooseTarget(mode, k.targetMode != mode && k.targetMode >= 0 ? "mode changed" : nullptr);
-        // NEXT / PREVIOUS (Picked): through the candidates by distance (Next = farther), wrapping.
-        if (step != 0 && mode == 1 && !k.cands.empty())
-        {
-            const int n = static_cast<int>(k.cands.size());
-            int r = k.haveTarget ? RankOf(k.target) : -1;
-            r = r < 0 ? 0 : ((r + step) % n + n) % n;
-            k.target = k.cands[r];
-            k.haveTarget = true;
-            static int logs = 0;
-            if (logs++ < 300)
-                BPVR_LOG("compass: target -> #%d kind 0x%X at %.0f m (Picked, %s)", k.target.i, k.target.kind, k.target.dist, step > 0 ? "Next" : "Previous");
-        }
-        else if (step != 0 && mode != 1)
-        {
-            static int logs = 0;
-            if (logs++ < 20)
-                BPVR_LOG("compass: Next / Previous pressed with the target on %s: set Compass target to Picked to step", ModeName(mode));
-        }
+        // NEXT / PREVIOUS (the watch's swipe, the dashboard's buttons): one step round [Auto, marker 1..n], in every mode.
+        if (step)
+            StepCycle(step, mode, via, now);
     }
     // EVERY FRAME: the target through the list, its position, into tracking space.
     float pos[3] = {};
@@ -3355,23 +4476,20 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
         targetOk = Revalidate(k.target, pos);
         if (!targetOk)
         {
-            static int logs = 0;
-            if (logs++ < 200)
-                BPVR_LOG("compass: target #%d (kind 0x%X%s) gone (failed its re-check through the list); picking again", k.target.i, k.target.kind,
-                         k.target.nav ? ", the waypoint" : "");
+            if (k.picked)
+                DropPick(mode, "gone (failed its re-check through the list)"); // (2026-12-17: a pick -> back to Auto)
+            else
+            {
+                static int logs = 0;
+                if (logs++ < 200)
+                    BPVR_LOG("compass: target #%d (%s, kind 0x%X) gone (failed its re-check through the list); picking again", k.target.i,
+                             CatName(k.target.cat), k.target.kind);
+            }
             const int r = RankOf(k.target);
             if (r >= 0)
                 k.cands.erase(k.cands.begin() + r);
             k.haveTarget = false;
-            if (mode == 2)
-            {
-                // (Waypoint: the route's target read again at once -- a new beacon replaces the old one between passes)
-                float c4[4] = {};
-                if (ReadCamera(c4))
-                    UpdateNav(c4, game::ReadGate().localPlayer);
-                else
-                    k.haveNav = false;
-            }
+            // (2026-12-16 evening: Waypoint's re-read of mgr+0x108 here removed -- it was the looked-at marker, not the route)
             ChooseTarget(mode, "the last one went");
             targetOk = k.haveTarget && Revalidate(k.target, pos);
         }
@@ -3396,6 +4514,8 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
     if (haveCam)
         northAt(cam);
     char note[96];
+    // (2026-12-17) what the watch's mode line says on Auto: the mode, or Priority with none of its three -- the nearest.
+    const char* autoName = wanted && targetOk && mode == 2 && PrioRank(k.target) == 3 ? "Priority: nearest" : ModeName(mode);
     if (wanted && targetOk)
     {
         float dist = k.target.dist;
@@ -3408,67 +4528,78 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
         }
         const double w[3] = {pos[0], pos[1], pos[2]};
         float tp[3], tq[4];
-        const int rank = RankOf(k.target);
         // (no camera snapshot: north from the target's point instead, as before -- a target always comes with north)
         if (stereo::WorldToTracking(w, noTurn, tp, tq) && (s.compass.northValid || northAt(pos)))
         {
             s.compass.valid = true;
             vrhud::RigToOpenVrVec(tp, s.compass.target);
             s.compass.distM = dist;
-            // (Waypoint: the route's target named as such; in Nearest / Picked a candidate that is also the route's says so)
-            if (k.target.nav && mode == 2)
-            {
-                snprintf(s.compass.label, sizeof(s.compass.label), "Waypoint - kind 0x%X%s", k.target.kind, k.target.area ? " (area)" : "");
-                snprintf(note, sizeof(note), "Waypoint: the game's route, kind 0x%X (+0x259 %u), %.0f m", k.target.kind, k.target.source, dist);
-            }
+            // LABELS (2026-12-16 evening; user: "We need a way to limit it to categories"): the category's name; the game's raw
+            // kind number only for Other, still unnamed ("Other 0x2C"). (2026-12-17, THE SWIPE CYCLE) a pick adds its place in
+            // the swipe order ("Ping 2/5"); Auto has no number (the mode line above it on the watch names the mode).
+            char what[40];
+            if (k.target.cat == kCatOther)
+                snprintf(what, sizeof(what), "%s 0x%X", CatName(k.target.cat), k.target.kind);
             else
+                snprintf(what, sizeof(what), "%s", CatName(k.target.cat));
+            char place[24] = "";
+            if (k.picked)
             {
-                if (k.target.nav)
-                    snprintf(s.compass.label, sizeof(s.compass.label), "Marker %d/%d - waypoint", rank >= 0 ? rank + 1 : 0, static_cast<int>(k.cands.size()));
-                else
-                    snprintf(s.compass.label, sizeof(s.compass.label), "Marker %d/%d - kind 0x%X%s", rank >= 0 ? rank + 1 : 0, static_cast<int>(k.cands.size()),
-                             k.target.kind, k.target.area ? " (area)" : "");
-                snprintf(note, sizeof(note), "%s: marker %d/%d, kind 0x%X, %.0f m", mode == 2 ? "No route, nearest" : ModeName(mode), rank >= 0 ? rank + 1 : 0,
-                         static_cast<int>(k.cands.size()), k.target.kind, dist);
+                const int j = CycleIndexOf(k.target);
+                snprintf(place, sizeof(place), " %d/%d", j >= 0 ? j + 1 : 0, static_cast<int>(k.cycle.size()));
             }
+            snprintf(s.compass.label, sizeof(s.compass.label), "%s%s%s", what, place, k.target.area ? " (area)" : "");
+            snprintf(note, sizeof(note), "%s: %s%s%s, %.0f m", k.picked ? "Picked" : autoName, what, place, k.target.area ? " (area)" : "", dist);
         }
         else
-            snprintf(note, sizeof(note), "%s: %s at %.0f m (no tracking placement: stereo not running)", ModeName(mode), k.target.nav ? "the route's target" : "a marker",
-                     dist);
+            snprintf(note, sizeof(note), "%s: %s at %.0f m (no tracking placement: stereo not running)", k.picked ? "Picked" : ModeName(mode),
+                     CatName(k.target.cat), dist);
     }
     else if (!k.mgr || !k.okAt)
         snprintf(note, sizeof(note), "%s", k.why);
     else if (k.cands.empty())
-        snprintf(note, sizeof(note), "no markers (%d in the list, none passed)", k.entryCount);
+        snprintf(note, sizeof(note), "no markers in the categories on (%d candidates, %d in the list)", k.valid, k.entryCount);
     else
-        snprintf(note, sizeof(note), "%s", mode == 1 ? "Picked: Next / Previous" : mode == 2 ? "the game's route; else the nearest" : "nearest marker");
+        snprintf(note, sizeof(note), "%s", mode == 1 ? "Nearest, held" : mode == 2 ? "ping, beacon, objective; else the nearest" : "nearest marker");
     if (wanted)
+    {
         SetCompassNote(note);
+        // (2026-12-17) the watch's mode line: "Picked" (amber) while a swiped marker is the target, else the mode's Auto.
+        s.compass.picked = k.picked && targetOk;
+        snprintf(s.compass.mode, sizeof(s.compass.mode), "%s", s.compass.picked ? "Picked" : autoName);
+    }
     if (report)
     {
-        char nav[112];
-        if (k.haveNav)
-            snprintf(nav, sizeof(nav), "#%d kind259 %u kind 0x%X at %.0f m", k.nav.i, k.nav.source, k.nav.kind, k.nav.dist);
+        char look[112];
+        if (k.haveLook)
+            snprintf(look, sizeof(look), "#%d %s kind259 %u kind 0x%X at %.0f m", k.look.i, CatName(k.look.cat), k.look.source, k.look.kind, k.look.dist);
         else
-            snprintf(nav, sizeof(nav), "none (%s)", k.navWhy);
-        BPVR_LOG("hudsrc report: markers: manager %p (%s), count %d of capacity %u, %d candidates (%d kept, %d on the game's compass), last pass %.2f ms over %d "
-                 "frame(s), lock busy %d/s, %d scans thrown away (%d failed in a row); nav target %s; target %s #%d kind 0x%X%s (%s); compass %s, north %s",
-                 reinterpret_cast<void*>(k.mgr), k.why, k.entryCount, k.cap, k.valid, static_cast<int>(k.cands.size()), k.onCompass, k.passMs, k.slices,
-                 k.busyLastSec, k.discarded, k.failStreak, nav, k.haveTarget ? "" : "none", k.haveTarget ? k.target.i : -1, k.target.kind,
-                 k.haveTarget && k.target.nav ? " (the route's)" : "", ModeName(mode), s.compass.valid ? note : "not valid", s.compass.northValid ? "valid" : "none");
+            snprintf(look, sizeof(look), "none (%s)", k.lookWhy);
+        char cats[320];
+        CatCountsText(cats, sizeof(cats), k.catCount);
+        BPVR_LOG("hudsrc report: markers: manager %p (%s), count %d of capacity %u, %d candidates (%d used, %d kept, %d on the game's compass), last pass "
+                 "%.2f ms over %d frame(s), lock busy %d/s, %d scans thrown away (%d failed in a row); categories (+ = on): %s; looked-at marker %s; "
+                 "target %s #%d %s kind 0x%X (%s; picked %s, cycle %d); compass %s, north %s",
+                 reinterpret_cast<void*>(k.mgr), k.why, k.entryCount, k.cap, k.valid, k.used, static_cast<int>(k.cands.size()), k.onCompass, k.passMs,
+                 k.slices, k.busyLastSec, k.discarded, k.failStreak, cats, look, k.haveTarget ? "" : "none", k.haveTarget ? k.target.i : -1,
+                 CatName(k.target.cat), k.target.kind, ModeName(mode), k.picked ? "yes" : "no", static_cast<int>(k.cycle.size()),
+                 s.compass.valid ? note : "not valid", s.compass.northValid ? "valid" : "none");
     }
 }
 
 // WRITE MARKER LIST (Diagnostics; 2026-12-16 second pass for the open world's thousands -- the first build's list was never
 // written: its scan never got past the 1024 cap): a numbered section appended to bpvr_markers.txt in the game folder (written
 // on a thread of its own). It runs right after a finished pass (the lock was free), on the game thread: one walk of the whole
-// list (a button press; a few ms for thousands). The manager (count, capacity, flags, pending), the navigation target (raw
-// and checked), the heading check; the entries per reason (the map's places -- no world / compass style -- are counted, not
-// listed) and the records with a style / an item per widget type; then one line per entry WITH a world or compass style (the
-// nav target always), at most kListMax: NAV, why, M+0x259 (source kind), M+0x25F (flags), M+0x114 (icon), M+0x1F0 (place
-// index), the record's styles and item indices, the in-range bytes M+0x181 / +0x195 / +0x1A9 (world / compass / map), the
-// kind, position, distances and owner; raw desc / M bytes and strings for the first kDeepLive candidates and the nav target;
-// summaries per source kind and per descriptor. Names the kinds (objective, beacon, aim ping, tagged enemy) by comparing dumps.
+// list (a button press; a few ms for thousands). The manager (count, capacity, flags, pending), the looked-at marker mgr+0x108
+// (raw and checked; 2026-12-16 evening: NOT the route -- see LookedAtMarker), the heading check; the entries per reason (those
+// with neither a world nor a compass style are counted, not listed -- NOT the map's places, which carry styles; none in the
+// Erewhon dumps) and the records with a style / an item per widget type; then one line per entry WITH a world or compass style
+// (the looked-at one always), at most kListMax: LOOKED-AT, why, M+0x259 (source kind), M+0x25F (flags), M+0x114 (icon),
+// M+0x1F0 (place index), the record's styles and item indices, the in-range bytes M+0x181 / +0x195 / +0x1A9 (world / compass /
+// map), the kind, position, distances and owner; (2026-12-16 evening) for a candidate its category, desc+0x08 (a per-descriptor
+// data id, LIKELY stable across launches: 0x40019701 the beacon) and M+0x25C..+0x25E; raw desc / M bytes and strings for the
+// first kDeepLive candidates that are NOT world-map places (the first 100 by index were all places) and the looked-at one;
+// summaries per source kind, per category and per descriptor. Names the kinds (enemy, loot, vehicle ...) by comparing dumps.
 void WriteMarkerList(unsigned long long now)
 {
     static int dumps = 0;
@@ -3504,13 +4635,13 @@ void WriteMarkerList(unsigned long long now)
             ++badChunks;
         }
     }
-    // The nav target raw: p = [mgr+0x108], M = Resolve(mgr+0x108), its index M+0x1EC.
-    uintptr_t navP = 0;
-    Read(mgr + 0x108, &navP);
-    const uintptr_t navM = Resolve(mgr + 0x108);
-    int navIdx = -1;
-    if (navM >= 0x10000)
-        Read(navM + 0x1EC, &navIdx);
+    // The looked-at marker raw: p = [mgr+0x108], M = Resolve(mgr+0x108), its index M+0x1EC.
+    uintptr_t lookP = 0;
+    Read(mgr + 0x108, &lookP);
+    const uintptr_t lookM = Resolve(mgr + 0x108);
+    int lookIdx = -1;
+    if (lookM >= 0x10000)
+        Read(lookM + 0x1EC, &lookIdx);
     struct Kind
     {
         int count = 0;
@@ -3524,9 +4655,16 @@ void WriteMarkerList(unsigned long long now)
         float nearest = 1e9f;
     };
     std::map<int, Source> sources; // per M+0x259 (listed entries)
+    // (2026-12-16 evening) per category (candidates; kCatSlots: + no compass style): count, on the game's compass, nearest.
+    struct CatSum
+    {
+        int cands = 0, onCompass = 0;
+        float nearest = 1e9f;
+    };
+    CatSum catSums[kCatSlots] = {};
     int whyCount[kWhyCount] = {}, withStyle[kWidgetTypes] = {}, withItem[kWidgetTypes] = {};
     int listed = 0, unlisted = 0, cands = 0, deep = 0, deepSkipped = 0;
-    bool navListed = false;
+    bool lookListed = false;
     constexpr int kListMax = 3000, kDeepLive = 100;
     std::string lines;
     for (int i = 0; i < n; ++i)
@@ -3543,16 +4681,16 @@ void WriteMarkerList(unsigned long long now)
                 withItem[ty] += r.item[ty] != -1 ? 1 : 0;
             }
         uintptr_t M = 0;
-        const bool isNav = own && i == navIdx && r.h >= 0x10000 && Read(r.h, &M) && M == navM;
-        if (!(own && (r.style[0] != kNoStyle || r.style[1] != kNoStyle)) && !isNav)
-            continue; // (counted only: the map's places and the like)
-        if (listed >= kListMax && !isNav)
+        const bool isLook = own && i == lookIdx && r.h >= 0x10000 && Read(r.h, &M) && M == lookM;
+        if (!(own && (r.style[0] != kNoStyle || r.style[1] != kNoStyle)) && !isLook)
+            continue; // (counted only: neither a world nor a compass style -- not the map's places, which carry both)
+        if (listed >= kListMax && !isLook)
         {
             ++unlisted;
             continue;
         }
         ++listed;
-        navListed = navListed || isNav;
+        lookListed = lookListed || isLook;
         if (!M && (r.h < 0x10000 || !Read(r.h, &M)))
             M = 0;
         uint8_t source = 0, flags = 0, inRange[3] = {};
@@ -3588,7 +4726,7 @@ void WriteMarkerList(unsigned long long now)
                 Addf(items, "%s%d", ty ? " " : "", r.item[ty]);
         }
         Addf(lines, "#%d%s %s | M %p | src %u flags %02X icon 0x%X place %d | styles %s | items %s | in range %02X %02X %02X | kind 0x%X desc %p | %.1f %.1f %.1f",
-             i, isNav ? " NAV" : "", w == kWhyOk ? "ok" : kWhyNames[w], reinterpret_cast<void*>(M), source, flags, icon, place, styles.c_str(), items.c_str(),
+             i, isLook ? " LOOKED-AT" : "", w == kWhyOk ? "ok" : kWhyNames[w], reinterpret_cast<void*>(M), source, flags, icon, place, styles.c_str(), items.c_str(),
              inRange[0], inRange[1], inRange[2], kind, reinterpret_cast<void*>(desc), pos[0], pos[1], pos[2]);
         Source& so = sources[source];
         ++so.listed;
@@ -3610,21 +4748,41 @@ void WriteMarkerList(unsigned long long now)
                 Addf(lines, " (vtable GRB.exe+%llX, at %.1f %.1f %.1f)", static_cast<unsigned long long>(ovt - Base()), opos[0], opos[1], opos[2]);
             else if (c.owner)
                 lines += " (not readable)";
+            // (2026-12-16 evening, markers.md "dump improvements": the category, desc+0x08 -- a per-descriptor data id that may
+            // split the places and name enemy / loot types without a heap pointer -- and M+0x25C..+0x25E: +0x25E was 0x11 / 0x10 on
+            // places, 0x1A on the beacon)
+            uint32_t dataId = 0;
+            uint8_t m25c[3] = {};
+            const bool idOk = c.desc >= 0x10000 && Read(c.desc + 0x08, &dataId);
+            const bool m25cOk = ReadBytes(c.M + 0x25C, m25c, sizeof(m25c));
+            Addf(lines, " | cat %s", CatName(c.cat));
+            if (idOk)
+                Addf(lines, " | id %08X", dataId);
+            else
+                lines += " | id ?";
+            if (m25cOk)
+                Addf(lines, " | +0x25C %02X %02X %02X", m25c[0], m25c[1], m25c[2]);
+            CatSum& cs = catSums[c.cat < kCatSlots ? c.cat : kCatNoCompass];
+            ++cs.cands;
+            cs.onCompass += c.onCompass ? 1 : 0;
+            cs.nearest = std::min(cs.nearest, c.dist);
             Kind& kd = kinds[c.desc];
             ++kd.count;
             kd.nearest = std::min(kd.nearest, c.dist);
             kd.kind = c.kind;
         }
         lines += "\n";
-        // DEEP, for the first kDeepLive candidates and the nav target only (review N1: up to ~500 guarded reads each, on the game
-        // thread under stereo's lock): raw desc+0x00..+0x40, M+0x180..+0x1D3 and +0x258..+0x25F; strings in the desc (two
-        // levels) and its style pointers desc+0x80..+0xA8 (one level), at most 6.
-        if (!isNav && (w != kWhyOk || deep >= kDeepLive))
+        // DEEP, for the first kDeepLive candidates that are NOT world-map places (2026-12-16 evening: the first 100 by index were
+        // all source-2 places, so nothing deep existed for people, services, the ping or the objectives) and the looked-at one
+        // (review N1: up to ~500 guarded reads each, on the game thread under stereo's lock): raw desc+0x00..+0x40,
+        // M+0x180..+0x1D3 and +0x258..+0x25F; strings in the desc (two levels) and its style pointers desc+0x80..+0xA8 (one
+        // level), at most 6.
+        if (!isLook && (w != kWhyOk || c.source == 2 || deep >= kDeepLive))
         {
             deepSkipped += w == kWhyOk ? 1 : 0;
             continue;
         }
-        if (!isNav)
+        if (!isLook)
             ++deep;
         if (M < 0x10000)
             continue;
@@ -3697,8 +4855,9 @@ void WriteMarkerList(unsigned long long now)
             "the last pass %.2f ms over %d frame(s), lock busy %d/s, %d scans thrown away\n",
          dump, st.wHour, st.wMinute, st.wSecond, reinterpret_cast<void*>(mgr), n, cw & 0x3FFFu, cw, (cw >> 14) & 3u, k.pending, reinterpret_cast<void*>(list),
          badChunks ? " (SOME POINTER CHUNKS UNREADABLE)" : "", k.passMs, k.slices, k.busyLastSec, k.discarded);
-    Addf(t, "navigation target [mgr+0x108] %p -> M %p (its +0x1EC %d): %s%s\n", reinterpret_cast<void*>(navP), reinterpret_cast<void*>(navM), navIdx,
-         k.haveNav ? "passes the checks" : k.navWhy, navM >= 0x10000 && !navListed ? " -- NOT at its index in the list" : "");
+    Addf(t, "looked-at marker [mgr+0x108] (the marker the camera looks at -- NOT the route; never a target) %p -> M %p (its +0x1EC %d): %s%s\n",
+         reinterpret_cast<void*>(lookP), reinterpret_cast<void*>(lookM), lookIdx, k.haveLook ? "passes the checks" : k.lookWhy,
+         lookM >= 0x10000 && !lookListed ? " -- NOT at its index in the list" : "");
     Addf(t, "camera snapshot %.1f %.1f %.1f, forward %.3f %.3f %.3f; HUD heading [GRB.exe+55BAD98] %.1f deg, camera atan2(x, y) %.1f deg; "
             "axis constant [GRB.exe+454DFF0] %.3f %.3f %.3f %.3f; local player %p\n",
          cam[0], cam[1], cam[2], fwd[0], fwd[1], fwd[2], heading * 57.29578f, camDeg, north[0], north[1], north[2], north[3], reinterpret_cast<void*>(player));
@@ -3715,33 +4874,41 @@ void WriteMarkerList(unsigned long long now)
     t += "\nrecords with a style / an item per widget type (0 world markers, 1 compass, 2 world map):";
     for (int ty = 0; ty < kWidgetTypes; ++ty)
         Addf(t, "%s %d: %d / %d", ty ? "," : "", ty, withStyle[ty], withItem[ty]);
-    Addf(t, "\nlisted: the %d entries with a world or compass style (%d candidates)%s", listed, cands, navListed ? ", the NAV one among them" : "");
+    Addf(t, "\nlisted: the %d entries with a world or compass style (%d candidates)%s", listed, cands, lookListed ? ", the LOOKED-AT one among them" : "");
     if (unlisted)
         Addf(t, " -- %d more with a style NOT listed (over %d)", unlisted, kListMax);
-    t += "\ncolumns: #index [NAV] why | M | src +0x259, flags +0x25F, icon +0x114, place +0x1F0 | styles rec+0x08 + t*4 (t 0-4, - = none) | items rec+0x1C + "
-         "t*4 | in range +0x181 / +0x195 / +0x1A9 | kind desc+0x1C, desc | pos | ours horizontal / 3D vs the game's +0x1DC / +0x1D8 | ON COMPASS | area radius "
-         "+0x1D4 | owner\n";
+    t += "\ncolumns: #index [LOOKED-AT] why | M | src +0x259, flags +0x25F, icon +0x114, place +0x1F0 | styles rec+0x08 + t*4 (t 0-4, - = none) | items "
+         "rec+0x1C + t*4 | in range +0x181 / +0x195 / +0x1A9 | kind desc+0x1C, desc | pos | ours horizontal / 3D vs the game's +0x1DC / +0x1D8 | ON COMPASS | "
+         "area radius +0x1D4 | owner | cat (category) | id desc+0x08 | +0x25C +0x25D +0x25E\n";
     t += lines;
     if (deepSkipped)
-        Addf(t, "(raw bytes / strings only for the first %d candidates and the nav target: %d more without)\n", kDeepLive, deepSkipped);
+        Addf(t, "(raw bytes / strings only for the first %d candidates that are not world-map places (+0x259 2) and the looked-at one: %d more without)\n",
+             kDeepLive, deepSkipped);
     t += "per source kind +0x259 (listed / candidates / on the game's compass, nearest candidate):\n";
     for (const auto& kv : sources)
         Addf(t, "  %d: %d / %d / %d, nearest %.1f m\n", kv.first, kv.second.listed, kv.second.cands, kv.second.onCompass, kv.second.cands ? kv.second.nearest : 0.0f);
+    // (2026-12-16 evening) per category: what the compass and the wrist page may use ("on" = in the categories lit).
+    Addf(t, "per category (candidates / on the game's compass, nearest; \"on\" = used%s):\n",
+         settings::kVrHudMarkersGameCompass ? ", and only those on the game's compass" : "");
+    for (int ci = 0; ci < kCatSlots; ++ci)
+        Addf(t, "  %s%s: %d / %d, nearest %.1f m\n", CatName(static_cast<uint8_t>(ci)), CatWanted(static_cast<uint8_t>(ci)) ? " (on)" : "", catSums[ci].cands,
+             catSums[ci].onCompass, catSums[ci].cands ? catSums[ci].nearest : 0.0f);
     Addf(t, "per descriptor (%zu, candidates):\n", kinds.size());
     for (const auto& kv : kinds)
         Addf(t, "  desc %p kind 0x%X: %d marker(s), nearest %.1f m\n", reinterpret_cast<void*>(kv.first), kv.second.kind, kv.second.count, kv.second.nearest);
     if (k.haveTarget)
-        Addf(t, "compass target: #%d kind 0x%X%s (%s)\n", k.target.i, k.target.kind, k.target.nav ? ", the game's route" : "", ModeName(settings::kVrHudCompassTarget));
+        Addf(t, "compass target: #%d %s kind 0x%X (%s%s)\n", k.target.i, CatName(k.target.cat), k.target.kind, ModeName(settings::kVrHudCompassTarget),
+             k.picked ? ", picked" : "");
     AppendFileAsync(ModuleFolder() + "bpvr_markers.txt", std::move(t));
     LogScan("dump scan");
-    char navText[112];
-    if (k.haveNav)
-        snprintf(navText, sizeof(navText), "#%d kind259 %u kind 0x%X at %.0f m", k.nav.i, k.nav.source, k.nav.kind, k.nav.dist);
+    char lookText[112];
+    if (k.haveLook)
+        snprintf(lookText, sizeof(lookText), "#%d %s kind259 %u kind 0x%X at %.0f m", k.look.i, CatName(k.look.cat), k.look.source, k.look.kind, k.look.dist);
     else
-        snprintf(navText, sizeof(navText), "none (%s)", k.navWhy);
-    BPVR_LOG("markers: dump %d written: count %d of capacity %u, %d listed with a world / compass style (%d candidates), %d without a style counted; nav target "
-             "%s -> bpvr_markers.txt",
-             dump, n, cw & 0x3FFFu, listed + unlisted, cands, whyCount[kWhyNoStyle], navText);
+        snprintf(lookText, sizeof(lookText), "none (%s)", k.lookWhy);
+    BPVR_LOG("markers: dump %d written: count %d of capacity %u, %d listed with a world / compass style (%d candidates), %d without a style counted; "
+             "looked-at marker %s -> bpvr_markers.txt",
+             dump, n, cw & 0x3FFFu, listed + unlisted, cands, whyCount[kWhyNoStyle], lookText);
     BPVR_LOG("markers: heading check: hud %.1f deg, camera atan2(x,y) %.1f deg (axis constant %.3f %.3f %.3f)", heading * 57.29578f, camDeg, north[0], north[1],
              north[2]);
     for (size_t i = 0; i < k.cands.size() && i < 3; ++i)
@@ -3752,29 +4919,857 @@ void WriteMarkerList(unsigned long long now)
     (void)now;
 }
 
+// ==== WRIST SCREEN (2026-12-16; settings.h kVrHudWrist, vrhud.h Snapshot weapon / status / markers) ====
+// User: "We should also add a screen also attached to the wrist that can display other hud elements, such as current items,
+// mission objectives, etc on swappable pages of the screen" (research scratchpad trace2/wrist.md with verify.md). The pages that
+// can ship with what is read today; each block is filled while its page is ON (not only shown) and `live`, so a page has data the
+// moment it is flipped to. NOTHING NEW IS CALLED: the weapon block is AmmoFrame's state (Frame asks AmmoFrame for it while the
+// Weapon page is on -- the same reads, and its capacity call once per weapon through GameCalls), the sight / attachment modes /
+// stance / speed / aim / vision are game.cpp's atomics (game::WristGameNow), the vehicle vehicle.h's, the markers the compass
+// scan's candidates (Frame runs the scan while the Markers page is on). The other weapon slots' records come from the player's
+// own weapon component (FindGun's path, without its busy test), so a holstered gun's still read.
+
+// The player's weapon / inventory component: [[entity+0x90] + 8 * u16 [[entity+0xA8]+0x46]] (GRB.exe+20A70D0; game.cpp FindGun's
+// path, the component count u16 +0x9A checked). It is also the inventory (wrist.md: GetInventory GRB.exe+214A000 returns it).
+uintptr_t PlayerWeaponComp(uintptr_t entity)
+{
+    uintptr_t desc = 0, comps = 0, comp = 0;
+    unsigned short idx = 0xFFFF, count = 0;
+    if (!entity || !Read(entity + 0xA8, &desc) || desc < 0x10000 || !Read(desc + 0x46, &idx) || idx == 0xFFFF || !Read(entity + 0x90, &comps) ||
+        comps < 0x10000 || !Read(entity + 0x9A, &count) || idx >= count || !Read(comps + 8 * static_cast<uintptr_t>(idx), &comp) || comp < 0x10000)
+        return 0;
+    return comp;
+}
+
+// The other weapon slots: each slot record's rounds in the gun (u8 +0x42) and reserve (u16 +0x40) as last read -- plain values,
+// refreshed by the game on a shot or a reserve write (verify2 correction 8: one can lag after an equip). A new component forgets
+// them.
+struct SlotSeen
+{
+    bool seen = false;
+    int loaded = 0, reserve = 0;
+};
+SlotSeen g_slotSeen[3];
+uintptr_t g_slotSeenComp = 0;
+
+// The game world's north (world +Y, LIKELY -- the compass's) as a tracking-space direction (OpenVR axes) at a world point: the
+// same as CompassFrame's northAt, for the Status / Markers pages' facing when the compass watch is off.
+bool NorthDir(const float at[3], float out[3])
+{
+    const float noTurn[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    const double p0[3] = {at[0], at[1], at[2]}, p1[3] = {at[0], at[1] + 1.0, at[2]};
+    float a[3], aq[4], b[3], bq[4];
+    if (!stereo::WorldToTracking(p0, noTurn, a, aq) || !stereo::WorldToTracking(p1, noTurn, b, bq))
+        return false;
+    const float northRig[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    vrhud::RigToOpenVrVec(northRig, out);
+    return true;
+}
+
+// After AmmoFrame and CompassFrame (Frame): the three blocks.
+void WristFrame(vrhud::Snapshot& s, unsigned long long now, bool weapon, bool status, bool markers, bool report)
+{
+    if (!weapon && !status && !markers && !report)
+        return;
+    const game::WristGame g = game::WristGameNow();
+    s.status.vision = g.vision; // (the Weapon page shows it too)
+    // WEAPON: AmmoFrame's item (valid = a gun noted this frame), its counts / record / capacity; the sight and the attachment
+    // slot modes from game.cpp (GunSystemsFrame's reads); the three slot records.
+    if (weapon || report)
+    {
+        const AmmoState& a = g_ammo;
+        auto& w = s.weapon;
+        w.valid = a.item != 0;
+        w.slot = a.recSlot;
+        w.countsOk = a.countsOk;
+        w.mag = a.mag0;
+        w.chamber = a.ch0;
+        w.capacity = a.capacity;
+        w.reserve = a.reserve;
+        w.loaded = a.loaded;
+        w.reserveFed = a.reserveFed;
+        w.boltPump = a.dataKnown && a.data250 != 0;
+        w.sight = w.valid ? g.sight : -1;
+        w.attachOk = w.valid && g.attachOk;
+        memcpy(w.attach, g.attach, sizeof(w.attach));
+        const uintptr_t comp = PlayerWeaponComp(game::ReadGate().localPlayer);
+        if (comp != g_slotSeenComp)
+        {
+            for (SlotSeen& o : g_slotSeen)
+                o = SlotSeen{};
+            g_slotSeenComp = comp;
+        }
+        if (comp)
+            for (int k = 0; k < 3; ++k)
+            {
+                uint16_t r = 0;
+                uint8_t l = 0;
+                if (Read(comp + kSlotRecord[k] + 0x40, &r) && Read(comp + kSlotRecord[k] + 0x42, &l) && r <= 9999)
+                {
+                    g_slotSeen[k].seen = true;
+                    g_slotSeen[k].loaded = l;
+                    g_slotSeen[k].reserve = r;
+                }
+            }
+        for (int k = 0; k < 3; ++k)
+        {
+            w.others[k].seen = g_slotSeen[k].seen;
+            w.others[k].loaded = g_slotSeen[k].loaded;
+            w.others[k].reserve = g_slotSeen[k].reserve;
+        }
+    }
+    // STATUS: the stance (fresh: REAL CROUCH's read, which game.cpp also runs for this page), speed / aim (the game's last push),
+    // the vehicle, the camera's world position and the game's compass heading.
+    float cam[4] = {};
+    const bool haveCam = (status || markers || report) && ReadCamera(cam);
+    if (status || report)
+    {
+        auto& st = s.status;
+        st.stance = g.gait;
+        st.speed = g.speedLevel;
+        st.aim = g.aimStance;
+        st.vehiclePhase = static_cast<int>(vehicle::CurrentPhase());
+        st.vehicleType = static_cast<int>(vehicle::CurrentType());
+        st.camValid = haveCam;
+        if (haveCam)
+            memcpy(st.pos, cam, sizeof(st.pos));
+        float h = 0.0f;
+        st.hudHeadingValid = Read(Base() + kHudHeading, &h) && std::isfinite(h);
+        st.hudHeadingDeg = st.hudHeadingValid ? h * 57.29578f : 0.0f;
+    }
+    // NORTH for the pages' facing (vrhud: the headset against it) when the compass didn't set it.
+    if ((status || markers) && haveCam && !s.compass.northValid && NorthDir(cam, s.compass.north))
+        s.compass.northValid = true;
+    // MARKERS: the nearest candidates (k.cands is nearest first; 2026-12-16 evening: the categories on only) with the compass
+    // target among them -- the last row when it isn't one of the nearest -- distance and bearing from the camera now.
+    if (markers || report)
+    {
+        const MarkerState& k = g_mk;
+        auto& mk = s.markers;
+        mk.scanOk = k.mgr && k.okAt;
+        mk.total = static_cast<int>(k.cands.size());
+        const Cand* rows[vrhud::kWristMarkers] = {};
+        int n = 0;
+        for (size_t i = 0; i < k.cands.size() && n < vrhud::kWristMarkers; ++i)
+            rows[n++] = &k.cands[i];
+        if (k.haveTarget)
+        {
+            bool in = false;
+            for (int r = 0; r < n && !in; ++r)
+                in = rows[r]->h == k.target.h && rows[r]->M == k.target.M && rows[r]->desc == k.target.desc;
+            if (!in)
+            {
+                if (n == vrhud::kWristMarkers)
+                    --n;
+                rows[n++] = &k.target;
+            }
+        }
+        mk.n = n;
+        for (int r = 0; r < n; ++r)
+        {
+            const Cand& c = *rows[r];
+            auto& m = mk.m[r];
+            m.kind = c.kind;
+            m.source = c.source;
+            m.cat = c.cat; // (2026-12-16 evening: the page names the category; was the looked-at "nav" flag)
+            m.onCompass = c.onCompass;
+            m.area = c.area;
+            m.target = k.haveTarget && c.h == k.target.h && c.M == k.target.M && c.desc == k.target.desc;
+            m.dist = c.dist;
+            m.bearingDeg = 0.0f;
+            if (haveCam)
+            {
+                const float dx = c.pos[0] - cam[0], dy = c.pos[1] - cam[1];
+                m.dist = std::sqrt(dx * dx + dy * dy);
+                if (c.area)
+                    m.dist = std::max(0.0f, m.dist - c.radius);
+                m.bearingDeg = std::atan2(dx, dy) * 57.29578f; // (clockwise from world +Y, north)
+            }
+        }
+    }
+    if (report)
+        BPVR_LOG("hudsrc report: wrist: pages weapon %d status %d markers %d; weapon %s slot %d (component %p, records %d/%d %d/%d %d/%d), sight %d, attachment "
+                 "modes %s [%d %d %d %d %d %d %d %d]; stance %d speed %d aim %d vision %d, vehicle phase %d type %d; markers %s, %d rows of %d; north %s",
+                 weapon ? 1 : 0, status ? 1 : 0, markers ? 1 : 0, s.weapon.valid ? "valid" : "none", s.weapon.slot, reinterpret_cast<void*>(g_slotSeenComp),
+                 g_slotSeen[0].seen ? g_slotSeen[0].loaded : -1, g_slotSeen[0].seen ? g_slotSeen[0].reserve : -1, g_slotSeen[1].seen ? g_slotSeen[1].loaded : -1,
+                 g_slotSeen[1].seen ? g_slotSeen[1].reserve : -1, g_slotSeen[2].seen ? g_slotSeen[2].loaded : -1, g_slotSeen[2].seen ? g_slotSeen[2].reserve : -1,
+                 g.sight, g.attachOk ? "read" : "unread", g.attach[0], g.attach[1], g.attach[2], g.attach[3], g.attach[4], g.attach[5], g.attach[6], g.attach[7],
+                 g.gait, g.speedLevel, g.aimStance, g.vision, s.status.vehiclePhase, s.status.vehicleType, s.markers.scanOk ? "scanned" : "not scanned",
+                 s.markers.n, s.markers.total, s.compass.northValid ? "valid" : "none");
+    (void)now;
+}
+
+// ==== WRITE HUD STORE (Diagnostics; 2026-12-16, wrist screen discovery) ====
+// wrist.md "HUD data store as the generic source" with verify.md's correction (its record model was a different heap variable
+// type): the store [[GRB.exe+5B5D628]+0x88] (HudStore: the manager's vtable checked) holds one HOLDER per property id at [store] +
+// id * 8 (the holder's +8: its notification list); the value V = [holder]. V's layout follows its type, told by its VTABLE (the
+// list type GRB.exe+48DC478: +8 ctx, +0x10 the entries, u32 +0x18 count >> 16; its setter allocates a NEW V per set, so V's
+// address changes with each set); no name inside V. Per id 0..0xFF (about 0xCD are the game's; the ones past its table are
+// whatever follows it): the holder with its first 0x20 bytes, V, V's vtable as GRB.exe+X, V's first 0x40 bytes as qwords, floats
+// and ints, the strings V's pointers lead to; per vtable the ids that have it; a diff against the previous dump (the ids whose V
+// moved or whose bytes changed, dword by dword). READ ONLY and lock-free: a writer active (store+0xC & 0x7FF00000) delays it a
+// frame (up to 30); a value swapped during the walk is only a stale line. User session (wrist.md): dump at full health; fall
+// 6-8 m and dump; bandage and dump; cycle the items and dump; track another quest and dump; open and close the map and dump.
+constexpr int kStoreIds = 0x100;
+struct StoreRow
+{
+    bool holderOk = false, vOk = false;
+    uintptr_t holder = 0, V = 0, vt = 0;
+    uint8_t hb[0x20] = {};
+    uint8_t vb[0x40] = {};
+};
+
+// 1 written, 0 a writer is active (try again next frame), -1 failed (logged).
+int WriteHudStore()
+{
+    static std::vector<StoreRow> prev;
+    static int dumps = 0;
+    const char* why = "";
+    const uintptr_t store = HudStore(&why);
+    uint32_t lock = 0;
+    uintptr_t slots = 0;
+    if (!store || !Read(store + 0xC, &lock) || !Read(store, &slots) || slots < 0x10000)
+    {
+        BPVR_LOG("hud store: NOT written: %s (store %p, slots %p)", store ? "the store isn't readable" : why, reinterpret_cast<void*>(store),
+                 reinterpret_cast<void*>(slots));
+        return -1;
+    }
+    if (lock & 0x7FF00000u)
+        return 0;
+    std::vector<StoreRow> rows(kStoreIds);
+    std::vector<uintptr_t> holders(kStoreIds, 0);
+    ReadBytes(slots, holders.data(), sizeof(uintptr_t) * kStoreIds); // (whole when it can; else per id below)
+    for (int id = 0; id < kStoreIds; ++id)
+    {
+        StoreRow& r = rows[id];
+        uintptr_t h = holders[id];
+        if (!h)
+            Read(slots + 8 * static_cast<uintptr_t>(id), &h);
+        if (h < 0x10000 || !PagesReadable(h, sizeof(r.hb)) || !ReadBytes(h, r.hb, sizeof(r.hb))) // (review #3: a page check first)
+            continue;
+        r.holderOk = true;
+        r.holder = h;
+        memcpy(&r.V, r.hb, sizeof(r.V));
+        if (r.V >= 0x10000 && PagesReadable(r.V, sizeof(r.vb)) && ReadBytes(r.V, r.vb, sizeof(r.vb)))
+        {
+            r.vOk = true;
+            memcpy(&r.vt, r.vb, sizeof(r.vt));
+        }
+    }
+    const int dump = ++dumps;
+    std::string t;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    Addf(t, "\n=== HUD data store, dump %d (%02d:%02d:%02d): HUD manager [GRB.exe+5B5D628] +0x88 = store %p, holders [store] = %p, lock word %08X; "
+            "ids 0x00..0x%02X (V = [holder]; V's type = its vtable)\n",
+         dump, st.wHour, st.wMinute, st.wSecond, reinterpret_cast<void*>(store), reinterpret_cast<void*>(slots), lock, kStoreIds - 1);
+    std::map<uintptr_t, std::string> byVt;
+    for (int id = 0; id < kStoreIds; ++id)
+    {
+        const StoreRow& r = rows[id];
+        if (!r.holderOk)
+        {
+            Addf(t, "id 0x%02X: holder not readable\n", id);
+            continue;
+        }
+        char vt[48];
+        if (!r.vOk)
+            snprintf(vt, sizeof(vt), "V not readable");
+        else if (InImage(r.vt))
+            snprintf(vt, sizeof(vt), "V vtable GRB.exe+%llX", static_cast<unsigned long long>(r.vt - Base()));
+        else
+            snprintf(vt, sizeof(vt), "V +0 %llX (not in GRB.exe)", static_cast<unsigned long long>(r.vt));
+        uint64_t hq[4];
+        memcpy(hq, r.hb, sizeof(hq));
+        Addf(t, "id 0x%02X: holder %p (%llX %llX %llX %llX), V %p, %s\n", id, reinterpret_cast<void*>(r.holder), static_cast<unsigned long long>(hq[0]),
+             static_cast<unsigned long long>(hq[1]), static_cast<unsigned long long>(hq[2]), static_cast<unsigned long long>(hq[3]), reinterpret_cast<void*>(r.V), vt);
+        if (!r.vOk)
+            continue;
+        if (InImage(r.vt))
+        {
+            char idText[8];
+            snprintf(idText, sizeof(idText), " 0x%02X", id);
+            byVt[r.vt] += idText;
+        }
+        uint64_t q[8];
+        float f[16];
+        int32_t d[16];
+        memcpy(q, r.vb, sizeof(q));
+        memcpy(f, r.vb, sizeof(f));
+        memcpy(d, r.vb, sizeof(d));
+        Addf(t, "   V qwords:");
+        for (int k = 0; k < 8; ++k)
+            Addf(t, " +%02X %llX", k * 8, static_cast<unsigned long long>(q[k]));
+        Addf(t, "\n   V floats (+0x08..):");
+        for (int k = 2; k < 16; ++k)
+            Addf(t, " %.4g", f[k]);
+        Addf(t, "\n   V ints (+0x08..):");
+        for (int k = 2; k < 16; ++k)
+            Addf(t, " %d", d[k]);
+        t += "\n";
+        std::string strs;
+        for (int k = 1; k < 8; ++k)
+        {
+            char s[48];
+            if (q[k] >= 0x10000 && q[k] < 0x7FF000000000ull && !(q[k] & 7) && !InImage(static_cast<uintptr_t>(q[k])) && ReadStr(static_cast<uintptr_t>(q[k]), s, sizeof(s)))
+                Addf(strs, " +%02X -> '%s'", k * 8, s);
+        }
+        if (!strs.empty())
+            Addf(t, "   strings:%s\n", strs.c_str());
+    }
+    t += "per V vtable (the value types):\n";
+    for (const auto& v : byVt)
+        Addf(t, "  GRB.exe+%llX:%s\n", static_cast<unsigned long long>(v.first - Base()), v.second.c_str());
+    // THE DIFF: per id, V moved (a new value set) and / or V's dwords changed (+0x08.., as float and int).
+    if (prev.size() == rows.size())
+    {
+        int changed = 0;
+        std::string logList;
+        for (int id = 0; id < kStoreIds; ++id)
+        {
+            const StoreRow &a = prev[id], &b = rows[id];
+            if (a.holderOk != b.holderOk || a.vOk != b.vOk)
+            {
+                ++changed;
+                Addf(t, "diff id 0x%02X: readable %d/%d -> %d/%d\n", id, a.holderOk, a.vOk, b.holderOk, b.vOk);
+                continue;
+            }
+            if (!b.vOk)
+                continue;
+            std::string bytes;
+            int nd = 0;
+            for (int k = 2; k < 16; ++k)
+            {
+                uint32_t x = 0, y = 0;
+                memcpy(&x, a.vb + 4 * k, 4);
+                memcpy(&y, b.vb + 4 * k, 4);
+                if (x == y)
+                    continue;
+                float fx = 0.0f, fy = 0.0f;
+                memcpy(&fx, &x, 4);
+                memcpy(&fy, &y, 4);
+                if (nd++ < 6)
+                    Addf(bytes, " +%02X %08X->%08X (%.4g->%.4g, %d->%d)", 4 * k, x, y, fx, fy, static_cast<int32_t>(x), static_cast<int32_t>(y));
+            }
+            if (!nd && a.V == b.V)
+                continue;
+            ++changed;
+            Addf(t, "diff id 0x%02X:%s%s%s\n", id, a.V != b.V ? " V moved (set)" : "", bytes.c_str(), nd > 6 ? " ..." : "");
+            if (changed <= 16)
+                Addf(logList, "%s0x%02X%s", logList.empty() ? "" : " ", id, a.V != b.V ? "*" : "");
+        }
+        Addf(t, "diff vs dump %d: %d id(s) changed\n", dump - 1, changed);
+        BPVR_LOG("hud store: dump %d vs %d: %d id(s) changed%s%s (* = a new value set) -> bpvr_hud_store.txt", dump, dump - 1, changed, changed ? ": " : "",
+                 logList.c_str());
+    }
+    else
+        BPVR_LOG("hud store: dump %d written -> bpvr_hud_store.txt (the first: the next press logs what changed)", dump);
+    prev = rows;
+    AppendFileAsync(ModuleFolder() + "bpvr_hud_store.txt", std::move(t));
+    return 1;
+}
+
+// ==== WRITE INVENTORY (Diagnostics; 2026-12-16, wrist screen discovery) ====
+// wrist.md "Quick items: the inventory IS the weapon component" (static reading of GRB.exe+214A000 / +214C500 / +214C2F0 /
+// +214A1C0; verify: plausible): comp = PlayerWeaponComp; the item list at comp+0x24 (an 8-byte pointer at that odd offset, as
+// decompiled) with its u16 count at +0x2E -- each entry a handle, item = [h] while [h+0xC] < 0; the category getter item vt+0xA0
+// (8 = none) -- DECODED FROM ITS CODE BYTES, never called (read only, as the mod reads GetStance's call bytes): "B8 imm32 C3" a
+// constant, "33 C0 C3" zero, "8B 41 d8 C3" / "8B 81 d32 C3" an int field, "0F B6 / 0F B7 41 d8 C3" a byte / word field; the
+// d-pad cycles' test vt+0x1D8 (its bytes); the equipped item per category = byte comp+0x16D != 0 && cat < u16 comp+0x182 ->
+// h = [[comp+0x178] + cat * 8]; the lock comp+0x74 (readers low 20 bits, a writer 0x7FF00000). Per item: handle, vtable GRB.exe+X,
+// the category, vt+0x1D8, +0x00..+0x1F8 as qwords, the strings two pointer levels deep, and the data object Resolve(item+0xA0)
+// (what the HUD's selected-item property 0xA8 points at) with its own qwords and strings. Lock-free: a writer active delays it a
+// frame (up to 30); the list's pointer / count / lock re-read after the copy. Diff against the previous dump: items added /
+// gone, each kept item's changed qwords, the category table. User session: dump; use a bandage; dump; cycle d-pad left / right;
+// dump -- names the categories, the count field and any name string.
+constexpr int kInvMaxItems = 160, kInvItemBytes = 0x200;
+struct InvItem
+{
+    uintptr_t h = 0, item = 0, vt = 0, data = 0;
+    uint8_t b[kInvItemBytes] = {};
+    bool ok = false;
+};
+
+// A getter's code bytes decoded (read only): its value for this object when it is a constant or a plain field read.
+bool DecodeGetter(const uint8_t* c, uintptr_t obj, char* out, size_t n, long long* value)
+{
+    auto field = [&](uint32_t off, int size, const char* what) {
+        uint32_t v32 = 0;
+        uint16_t v16 = 0;
+        uint8_t v8 = 0;
+        bool ok = false;
+        if (size == 4)
+            ok = Read(obj + off, &v32);
+        else if (size == 2 && (ok = Read(obj + off, &v16)))
+            v32 = v16;
+        else if (size == 1 && (ok = Read(obj + off, &v8)))
+            v32 = v8;
+        *value = ok ? static_cast<long long>(static_cast<int32_t>(v32)) : -1;
+        snprintf(out, n, "%s +0x%X = %s", what, off, ok ? std::to_string(*value).c_str() : "?");
+        return ok;
+    };
+    if (c[0] == 0xB8 && c[5] == 0xC3)
+    {
+        int32_t imm = 0;
+        memcpy(&imm, c + 1, 4);
+        *value = imm;
+        snprintf(out, n, "constant %d", imm);
+        return true;
+    }
+    if (c[0] == 0x33 && c[1] == 0xC0 && c[2] == 0xC3)
+    {
+        *value = 0;
+        snprintf(out, n, "constant 0");
+        return true;
+    }
+    if (c[0] == 0x8B && c[1] == 0x41 && c[3] == 0xC3)
+        return field(c[2], 4, "int field");
+    if (c[0] == 0x8B && c[1] == 0x81 && c[6] == 0xC3)
+    {
+        uint32_t d = 0;
+        memcpy(&d, c + 2, 4);
+        return field(d, 4, "int field");
+    }
+    if (c[0] == 0x0F && (c[1] == 0xB6 || c[1] == 0xB7) && c[2] == 0x41 && c[4] == 0xC3)
+        return field(c[3], c[1] == 0xB6 ? 1 : 2, c[1] == 0xB6 ? "byte field" : "word field");
+    *value = -1;
+    snprintf(out, n, "not decoded");
+    return false;
+}
+
+// The 16 code bytes of a vtable slot's function (read only), as hex; fn = the function (0: not inside GRB.exe).
+std::string CodeBytes(uintptr_t vt, uintptr_t slot, uint8_t code[16], uintptr_t* fn)
+{
+    *fn = 0;
+    memset(code, 0, 16);
+    uintptr_t f = 0;
+    if (!InImage(vt) || !Read(vt + slot, &f) || !InImage(f) || !ReadBytes(f, code, 16))
+        return "not readable";
+    *fn = f;
+    std::string s;
+    Addf(s, "GRB.exe+%llX [", static_cast<unsigned long long>(f - Base()));
+    for (int k = 0; k < 16; ++k)
+        Addf(s, "%s%02X", k ? " " : "", code[k]);
+    s += "]";
+    return s;
+}
+
+// The strings an object's qwords lead to, two pointer levels deep (level 2: the first 0x40 bytes behind each level-1 pointer),
+// within a time budget (a pointer-like value that isn't mapped faults once per probe: SEH, but not free).
+void ObjectStrings(std::string& t, const uint8_t* bytes, int size, long long since)
+{
+    std::string line;
+    int found = 0;
+    auto ptrLike = [](uint64_t p) { return p >= 0x10000 && p < 0x7FF000000000ull && !(p & 7) && !InImage(static_cast<uintptr_t>(p)); };
+    for (int o = 0; o + 8 <= size && found < 24; o += 8)
+    {
+        uint64_t p = 0;
+        memcpy(&p, bytes + o, 8);
+        if (!ptrLike(p))
+            continue;
+        if (perf::ToMs(perf::Now() - since) > 50.0) // (50 ms for every probe of the dump together)
+        {
+            line += " (cut short: the time budget)";
+            break;
+        }
+        char s[48];
+        if (ReadStr(static_cast<uintptr_t>(p), s, sizeof(s)))
+        {
+            Addf(line, " +%X -> '%s';", o, s);
+            ++found;
+            continue;
+        }
+        uint64_t q[8];
+        if (!PagesReadable(static_cast<uintptr_t>(p), sizeof(q)) || !ReadBytes(static_cast<uintptr_t>(p), q, sizeof(q)))
+            continue;
+        for (int k = 0; k < 8 && found < 24; ++k)
+            if (ptrLike(q[k]) && ReadStr(static_cast<uintptr_t>(q[k]), s, sizeof(s)))
+            {
+                Addf(line, " +%X -> +%X -> '%s';", o, k * 8, s);
+                ++found;
+            }
+    }
+    if (!line.empty())
+        t += "   strings:" + line + "\n"; // (not Addf: up to 24 strings run past its 768-character buffer)
+}
+
+void QwordLines(std::string& t, const uint8_t* b, int size, const char* indent)
+{
+    for (int o = 0; o < size; o += 0x20)
+    {
+        Addf(t, "%s+%03X:", indent, o);
+        for (int k = 0; k < 4 && o + 8 * k + 8 <= size; ++k)
+        {
+            uint64_t q = 0;
+            memcpy(&q, b + o + 8 * k, 8);
+            Addf(t, " %016llX", static_cast<unsigned long long>(q));
+        }
+        t += "\n";
+    }
+}
+
+// 1 written, 0 a writer is active / the list moved (try again next frame), -1 failed (logged).
+int WriteInventory()
+{
+    static std::map<uintptr_t, std::vector<uint8_t>> prevItems;
+    static std::vector<uintptr_t> prevCats;
+    static int dumps = 0;
+    const uintptr_t entity = game::ReadGate().localPlayer;
+    const uintptr_t comp = PlayerWeaponComp(entity);
+    uint32_t lock = 0, lock2 = 0;
+    uintptr_t arr = 0, arr2 = 0, compVt = 0;
+    uint16_t count = 0, count2 = 0;
+    if (!comp || !Read(comp, &compVt) || !Read(comp + 0x74, &lock) || !Read(comp + 0x24, &arr) || !Read(comp + 0x2E, &count))
+    {
+        BPVR_LOG("inventory: NOT written: no weapon / inventory component (player %p, component %p)", reinterpret_cast<void*>(entity), reinterpret_cast<void*>(comp));
+        return -1;
+    }
+    if (lock & 0x7FF00000u)
+        return 0;
+    const int n = std::min<int>(count, kInvMaxItems);
+    std::vector<uintptr_t> handles(static_cast<size_t>(n), 0);
+    if (n && (arr < 0x10000 || !ReadBytes(arr, handles.data(), sizeof(uintptr_t) * static_cast<size_t>(n))))
+    {
+        BPVR_LOG("inventory: NOT written: the item list isn't readable (component %p, list +0x24 %p, count +0x2E %u)", reinterpret_cast<void*>(comp),
+                 reinterpret_cast<void*>(arr), count);
+        return -1;
+    }
+    if (!Read(comp + 0x74, &lock2) || (lock2 & 0x7FF00000u) || !Read(comp + 0x24, &arr2) || arr2 != arr || !Read(comp + 0x2E, &count2) || count2 != count)
+        return 0;
+    // The items (their bytes now; the strings after, within the budget).
+    std::vector<InvItem> items(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i)
+    {
+        InvItem& it = items[i];
+        it.h = handles[i];
+        int tag = 0;
+        if (it.h < 0x10000 || !Read(it.h + 0xC, &tag) || tag >= 0 || !Read(it.h, &it.item) || it.item < 0x10000 || !ReadBytes(it.item, it.b, sizeof(it.b)))
+            continue;
+        it.ok = true;
+        memcpy(&it.vt, it.b, sizeof(it.vt));
+        it.data = Resolve(it.item + 0xA0);
+    }
+    // The equipped item per category (comp+0x158's table).
+    uint8_t catOn = 0;
+    uint16_t catCount = 0;
+    uintptr_t catArr = 0;
+    std::vector<uintptr_t> cats;
+    if (Read(comp + 0x16D, &catOn) && Read(comp + 0x182, &catCount) && Read(comp + 0x178, &catArr) && catOn && catArr >= 0x10000)
+        for (int c = 0; c < std::min<int>(catCount, 32); ++c)
+        {
+            uintptr_t h = 0, item = 0;
+            int tag = 0;
+            if (Read(catArr + 8 * static_cast<uintptr_t>(c), &h) && h >= 0x10000 && Read(h + 0xC, &tag) && tag < 0)
+                Read(h, &item);
+            cats.push_back(item);
+        }
+    const int dump = ++dumps;
+    const long long probesFrom = perf::Now(); // (ObjectStrings: 50 ms for every string probe of this dump)
+    std::string t;
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    Addf(t, "\n=== Inventory, dump %d (%02d:%02d:%02d): player %p, weapon / inventory component %p (vtable %s%llX), lock +0x74 %08X, item list +0x24 %p, "
+            "count +0x2E %u%s\n",
+         dump, st.wHour, st.wMinute, st.wSecond, reinterpret_cast<void*>(entity), reinterpret_cast<void*>(comp), InImage(compVt) ? "GRB.exe+" : "",
+         static_cast<unsigned long long>(InImage(compVt) ? compVt - Base() : compVt), lock, reinterpret_cast<void*>(arr), count,
+         count > kInvMaxItems ? " (only the first 160 listed)" : "");
+    {
+        std::vector<uint8_t> cb(0x400);
+        if (ReadBytes(comp, cb.data(), cb.size()))
+        {
+            t += "component +0x000..+0x3F8:\n";
+            QwordLines(t, cb.data(), static_cast<int>(cb.size()), "  ");
+        }
+    }
+    Addf(t, "equipped per category (byte +0x16D %u, u16 +0x182 %u, table +0x178 %p):", catOn, catCount, reinterpret_cast<void*>(catArr));
+    for (size_t c = 0; c < cats.size(); ++c)
+    {
+        int at = -1;
+        for (int i = 0; i < n && at < 0; ++i)
+            if (items[i].ok && items[i].item == cats[c])
+                at = i;
+        Addf(t, " [%zu] %p%s", c, reinterpret_cast<void*>(cats[c]), at >= 0 ? (" = item #" + std::to_string(at)).c_str() : "");
+    }
+    t += "\n";
+    for (int i = 0; i < n; ++i)
+    {
+        const InvItem& it = items[i];
+        if (!it.ok)
+        {
+            Addf(t, "item #%d: handle %p doesn't resolve\n", i, reinterpret_cast<void*>(it.h));
+            continue;
+        }
+        uint8_t code[16];
+        uintptr_t fn = 0;
+        const std::string catBytes = CodeBytes(it.vt, 0xA0, code, &fn);
+        char cat[64] = "not readable";
+        long long catValue = -1;
+        if (fn)
+            DecodeGetter(code, it.item, cat, sizeof(cat), &catValue);
+        uint8_t code2[16];
+        uintptr_t fn2 = 0;
+        const std::string d8Bytes = CodeBytes(it.vt, 0x1D8, code2, &fn2);
+        int equippedAs = -1;
+        for (size_t c = 0; c < cats.size() && equippedAs < 0; ++c)
+            if (cats[c] == it.item)
+                equippedAs = static_cast<int>(c);
+        Addf(t, "item #%d: handle %p -> %p, vtable %s%llX%s; category (vt+0xA0) %s -> %s; vt+0x1D8 %s\n", i, reinterpret_cast<void*>(it.h),
+             reinterpret_cast<void*>(it.item), InImage(it.vt) ? "GRB.exe+" : "", static_cast<unsigned long long>(InImage(it.vt) ? it.vt - Base() : it.vt),
+             equippedAs >= 0 ? (", EQUIPPED as category " + std::to_string(equippedAs)).c_str() : "", catBytes.c_str(), cat, d8Bytes.c_str());
+        QwordLines(t, it.b, kInvItemBytes, "   ");
+        ObjectStrings(t, it.b, kInvItemBytes, probesFrom);
+        if (it.data)
+        {
+            uint8_t db[0x80] = {};
+            uintptr_t dvt = 0;
+            if (ReadBytes(it.data, db, sizeof(db)))
+            {
+                memcpy(&dvt, db, sizeof(dvt));
+                Addf(t, "   data Resolve(+0xA0) %p, vtable %s%llX:\n", reinterpret_cast<void*>(it.data), InImage(dvt) ? "GRB.exe+" : "",
+                     static_cast<unsigned long long>(InImage(dvt) ? dvt - Base() : dvt));
+                QwordLines(t, db, sizeof(db), "     ");
+                ObjectStrings(t, db, sizeof(db), probesFrom);
+            }
+        }
+    }
+    // THE DIFF: items added / gone, each kept item's changed qwords (up to 8), the category table.
+    std::string logLine;
+    if (dumps > 1)
+    {
+        int added = 0, gone = 0, changed = 0;
+        std::map<uintptr_t, bool> now;
+        for (const InvItem& it : items)
+            if (it.ok)
+                now[it.item] = true;
+        for (const auto& p : prevItems)
+            if (!now.count(p.first))
+            {
+                ++gone;
+                Addf(t, "diff: item %p gone\n", reinterpret_cast<void*>(p.first));
+            }
+        for (int i = 0; i < n; ++i)
+        {
+            const InvItem& it = items[i];
+            if (!it.ok)
+                continue;
+            const auto p = prevItems.find(it.item);
+            if (p == prevItems.end())
+            {
+                ++added;
+                Addf(t, "diff: item #%d %p new\n", i, reinterpret_cast<void*>(it.item));
+                continue;
+            }
+            std::string q;
+            int nq = 0;
+            for (int o = 0; o < kInvItemBytes; o += 8)
+            {
+                uint64_t a = 0, b = 0;
+                memcpy(&a, p->second.data() + o, 8);
+                memcpy(&b, it.b + o, 8);
+                if (a != b && nq++ < 8)
+                    Addf(q, " +%03X %llX->%llX", o, static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
+            }
+            if (nq)
+            {
+                ++changed;
+                Addf(t, "diff: item #%d %p:%s%s\n", i, reinterpret_cast<void*>(it.item), q.c_str(), nq > 8 ? " ..." : "");
+            }
+        }
+        if (cats != prevCats)
+            t += "diff: the equipped-per-category table changed\n";
+        Addf(t, "diff vs dump %d: %d new, %d gone, %d changed%s\n", dump - 1, added, gone, changed, cats != prevCats ? ", the category table changed" : "");
+        Addf(logLine, "; vs dump %d: %d new, %d gone, %d changed%s", dump - 1, added, gone, changed, cats != prevCats ? ", the category table changed" : "");
+    }
+    BPVR_LOG("inventory: dump %d written: component %p, %u items (list %p), %zu categories%s -> bpvr_inventory.txt", dump, reinterpret_cast<void*>(comp), count,
+             reinterpret_cast<void*>(arr), cats.size(), logLine.c_str());
+    prevItems.clear();
+    for (const InvItem& it : items)
+        if (it.ok)
+            prevItems[it.item].assign(it.b, it.b + kInvItemBytes);
+    prevCats = cats;
+    AppendFileAsync(ModuleFolder() + "bpvr_inventory.txt", std::move(t));
+    return 1;
+}
+
+// ==== GAME HUD OPTION ROWS (2026-12-16 evening; hudoptions.md with verify.md's corrections) ====
+// User: "You can also check the game's interface settings, which lists out the hud elements available to off, dynamic, or
+// always". The 19:49-19:51 dumps (Off in Erewhon, Off outside, Full outside), decoded against the game's own setters and getters:
+// a row's byte +0x00 is its element's "shown" now and +0x01 its "dynamic" -- the menu's 3-way choice is shown = (choice != Off),
+// dynamic = (choice == Dynamic), as the game's own settings snapshot reads it (GRB.exe+2D63BDC) -- and the five preset words +0x10
+// hold what each preset sets (ApplyPreset GRB.exe+25DCB30; 0 = Full, 4 = Custom: the slot the per-element options write; presets
+// 1-3 unnamed yet; no preset uses Dynamic). Rows 32 / 51 / 95 / 154 are skipped by ApplyPreset (their own options and game
+// state). The row index IS the game's HUD element id (it can't name itself: no ids, no loc text in a row), so the names come
+// from the user test: "HUD option watch (log)" while switching the Interface elements one at a time.
+// READ ONLY: nothing is hidden, nothing is written (a later "hide the game's <element>" would call the game's own setter).
+struct GameHudRow
+{
+    uint8_t vis = 0, dyn = 0;                 // +0x00 / +0x01: now
+    uint32_t enumA = 0, enumB = 0, extra = 0; // +0x04 / +0x08 / +0x0C
+    uint16_t word[5] = {};                    // +0x10: per preset L 0..4, low byte shown, high byte dynamic
+    uint32_t presetExtra[5] = {};             // +0x2C: per preset 'extra'
+};
+struct GameHudOptions
+{
+    uintptr_t mgr = 0;
+    uint32_t preset = 0, mid = 0, preset2 = 0; // [mgr+0x38] the current preset, [+0x3C] (2 at construction), [+0x40] the second preset
+    GameHudRow rows[kHudOptionRowCount];
+};
+
+// The HUD manager's rows, decoded; raw (optional) = the 168 x 0x40 bytes as read. False: no manager now (loading) -- its
+// vtable checked, its pages checked before the 10.7 KB read.
+bool ReadGameHudRows(GameHudOptions* out, std::vector<uint8_t>* raw = nullptr)
+{
+    uintptr_t hm = 0, vt = 0;
+    std::vector<uint8_t> local;
+    std::vector<uint8_t>& b = raw ? *raw : local;
+    b.resize(static_cast<size_t>(kHudOptionRowCount) * kHudOptionRowSize);
+    if (!Read(Base() + kHudMgrGlobal, &hm) || hm < 0x10000 || (hm & 7) || !PagesReadable(hm, kHudOptionRows + b.size()) || !Read(hm, &vt) ||
+        vt != Base() + kHudMgrVtable || !ReadBytes(hm + kHudOptionRows, b.data(), b.size()))
+        return false;
+    out->mgr = hm;
+    out->preset = out->mid = out->preset2 = 0xFFFFFFFFu;
+    Read(hm + kHudMgrPreset, &out->preset);
+    Read(hm + 0x3C, &out->mid);
+    Read(hm + kHudMgrPreset2, &out->preset2);
+    for (int r = 0; r < kHudOptionRowCount; ++r)
+    {
+        const uint8_t* p = b.data() + static_cast<size_t>(r) * kHudOptionRowSize;
+        GameHudRow& g = out->rows[r];
+        g.vis = p[kHudRowVisible];
+        g.dyn = p[kHudRowDynamic];
+        memcpy(&g.enumA, p + kHudRowEnumA, sizeof(g.enumA));
+        memcpy(&g.enumB, p + kHudRowEnumB, sizeof(g.enumB));
+        memcpy(&g.extra, p + kHudRowExtra, sizeof(g.extra));
+        memcpy(g.word, p + kHudRowPresetWords, sizeof(g.word));
+        memcpy(g.presetExtra, p + kHudRowPresetExtra, sizeof(g.presetExtra));
+    }
+    return true;
+}
+
+// The menu's words for a row's state, as the game's settings snapshot decides them: not shown = Off, else dynamic = Dynamic.
+const char* HudMode(uint8_t vis, uint8_t dyn) { return !vis ? "Off" : dyn ? "Dynamic" : "Always"; }
+char HudModeChar(uint16_t word) { return !(word & 0xFF) ? '-' : (word >> 8) ? 'D' : 'A'; }
+const char* HudPresetName(uint32_t L) { return L == 0 ? "Full" : L == 4 ? "Custom" : L <= 3 ? "unnamed" : "?"; }
+// The enum hashes' index (the game's index <-> hash tables GRB.exe+2B3D730 / +2B3D970), -1 = not one of them.
+int HudEnumIndex(uint32_t h, bool b)
+{
+    static const uint32_t kA[4] = {0x5BFDEEE6u, 0x57E0569Eu, 0x57CD4CCDu, 0x571081CFu}; // index 0 = the default
+    static const uint32_t kB[4] = {0x5FD5373Au, 0x596654E0u, 0x55794360u, 0x54D75741u}; // index 1 = the default
+    for (int i = 0; i < 4; ++i)
+        if ((b ? kB : kA)[i] == h)
+            return i;
+    return -1;
+}
+std::string HudEnumText(uint32_t h, bool b)
+{
+    const int i = HudEnumIndex(h, b);
+    char s[16];
+    if (i >= 0)
+        snprintf(s, sizeof(s), "%d", i);
+    else
+        snprintf(s, sizeof(s), "?%08X", h);
+    return s;
+}
+// What the decoder knows of a row beyond its fields (hudoptions.md; the rows that carry their own logic).
+const char* HudRowNote(int r)
+{
+    switch (r)
+    {
+    case 32: return " [not in the presets; = row 95 OR row 154 (GRB.exe+25DC85B), style enums]";
+    case 51:
+    case 95:
+    case 154: return " [not in the presets: its own option / game state]";
+    case 96: return " [its own option]";
+    case 118: return " [option 0 = automatic (game state)]";
+    case 141:
+    case 142:
+    case 143: return " [its option is the extra value]";
+    }
+    return "";
+}
+// One row decoded: "row 100: Off     presets AAAA- (custom word 0000), enum A 0, enum B 1, extra 0 (per preset 0 0 0 0 0)".
+std::string HudRowLine(int r, const GameHudRow& g)
+{
+    char pat[6];
+    for (int L = 0; L < 5; ++L)
+        pat[L] = HudModeChar(g.word[L]);
+    pat[5] = 0;
+    std::string s;
+    Addf(s, "row %3d: %-7s presets %s (custom word %04X), enum A %s, enum B %s, extra %u (per preset %u %u %u %u %u)%s", r, HudMode(g.vis, g.dyn), pat, g.word[4],
+         HudEnumText(g.enumA, false).c_str(), HudEnumText(g.enumB, true).c_str(), g.extra, g.presetExtra[0], g.presetExtra[1], g.presetExtra[2],
+         g.presetExtra[3], g.presetExtra[4], HudRowNote(r));
+    return s;
+}
+// One row's change between two reads, decoded ("" = none): "row 100 Off->Always (custom word 0000->0001)".
+std::string HudRowChange(int r, const GameHudRow& a, const GameHudRow& b)
+{
+    std::string s;
+    if (a.vis != b.vis || a.dyn != b.dyn)
+        Addf(s, " %s->%s", HudMode(a.vis, a.dyn), HudMode(b.vis, b.dyn));
+    for (int L = 0; L < 5; ++L)
+        if (a.word[L] != b.word[L])
+        {
+            if (L == 4)
+                Addf(s, " (custom word %04X->%04X)", a.word[L], b.word[L]);
+            else
+                Addf(s, " (preset %d word %04X->%04X)", L, a.word[L], b.word[L]);
+        }
+    if (a.extra != b.extra)
+        Addf(s, " extra %u->%u", a.extra, b.extra);
+    if (memcmp(a.presetExtra, b.presetExtra, sizeof(a.presetExtra)) != 0)
+        Addf(s, " (per-preset extra %u %u %u %u %u)", b.presetExtra[0], b.presetExtra[1], b.presetExtra[2], b.presetExtra[3], b.presetExtra[4]);
+    if (a.enumA != b.enumA)
+        Addf(s, " enum A %s->%s", HudEnumText(a.enumA, false).c_str(), HudEnumText(b.enumA, false).c_str());
+    if (a.enumB != b.enumB)
+        Addf(s, " enum B %s->%s", HudEnumText(a.enumB, true).c_str(), HudEnumText(b.enumB, true).c_str());
+    if (s.empty())
+        return s;
+    char head[16];
+    snprintf(head, sizeof(head), "row %d", r);
+    return head + s;
+}
+void HudModeCounts(const GameHudOptions& o, int* always, int* dynamic, int* off)
+{
+    *always = *dynamic = *off = 0;
+    for (const GameHudRow& g : o.rows)
+        ++*(!g.vis ? off : g.dyn ? dynamic : always);
+}
+
 // ==== WRITE HUD OPTION ROWS (Diagnostics) ====
 // A numbered dump of the HUD manager's 168 per-element option rows ([GRB.exe+5B5D628]+0xC0, 0x40 bytes each) appended to
 // bpvr_hud_options.txt, and the diff against the previous dump logged: turn one of the game's HUD options off between two
 // dumps -> its row (for a later "Hide the game's <element>" that flips the game's own option; nothing is written now).
+// (2026-12-16 evening, hudoptions.md) Each dump also has one decoded line per row (Always / Dynamic / Off now, the five presets'
+// pattern, the custom word, the enums, the extra value) under a header with the presets [+0x38] / [+0x3C] / [+0x40], and the
+// diff decoded too: every changed row in the file (the 19:51 dump's raw diff stopped at 12 rows), up to 12 in the log line.
 void WriteHudOptions()
 {
     static std::vector<uint8_t> prev;
+    static GameHudOptions prevDec, cur; // (static: ~8 KB each, kept off the game thread's stack; the game thread only)
     static int dumps = 0;
-    uintptr_t hm = 0, vt = 0, store = 0;
-    std::vector<uint8_t> rows(static_cast<size_t>(kHudOptionRowCount) * kHudOptionRowSize);
-    if (!Read(Base() + kHudMgrGlobal, &hm) || hm < 0x10000 || !Read(hm, &vt) || vt != Base() + kHudMgrVtable || !ReadBytes(hm + kHudOptionRows, rows.data(), rows.size()))
+    uintptr_t store = 0;
+    std::vector<uint8_t> rows;
+    if (!ReadGameHudRows(&cur, &rows))
     {
+        uintptr_t hm = 0, vt = 0;
+        if (Read(Base() + kHudMgrGlobal, &hm) && hm >= 0x10000 && PagesReadable(hm, 8))
+            Read(hm, &vt);
         BPVR_LOG("hud options: NOT written: the HUD manager [GRB.exe+5B5D628] %p isn't readable (vtable %p, expected GRB.exe+4876A80)", reinterpret_cast<void*>(hm),
                  reinterpret_cast<void*>(vt));
         return;
     }
+    const uintptr_t hm = cur.mgr;
     Read(hm + 0x88, &store);
     const int dump = ++dumps;
     std::string t;
     SYSTEMTIME st;
     GetLocalTime(&st);
+    int nA = 0, nD = 0, nO = 0;
+    HudModeCounts(cur, &nA, &nD, &nO);
     Addf(t, "\n=== HUD option rows, dump %d (%02d:%02d:%02d): HUD manager %p +0xC0, %d rows x 0x%X bytes; option store [+0x88] %p\n", dump, st.wHour, st.wMinute,
          st.wSecond, reinterpret_cast<void*>(hm), kHudOptionRowCount, kHudOptionRowSize, reinterpret_cast<void*>(store));
+    Addf(t, "preset [+0x38] %u (%s), [+0x3C] %u, second preset [+0x40] %u; now %d Always, %d Dynamic, %d Off\n", cur.preset, HudPresetName(cur.preset), cur.mid,
+         cur.preset2, nA, nD, nO);
     for (int r = 0; r < kHudOptionRowCount; ++r)
     {
         Addf(t, "row %3d (+0x%04X):", r, static_cast<unsigned>(kHudOptionRows + r * kHudOptionRowSize));
@@ -3782,6 +5777,9 @@ void WriteHudOptions()
             Addf(t, "%s%02X", (b % 8) ? " " : "  ", rows[static_cast<size_t>(r) * kHudOptionRowSize + b]);
         t += "\n";
     }
+    t += "decoded (now: Always / Dynamic / Off; presets 0-4 = Full, 1, 2, 3, Custom: A Always, D Dynamic, - Off; enum = index, ?hash = unknown):\n";
+    for (int r = 0; r < kHudOptionRowCount; ++r)
+        t += HudRowLine(r, cur.rows[r]) + "\n";
     if (prev.size() == rows.size())
     {
         int changedRows = 0;
@@ -3804,17 +5802,113 @@ void WriteHudOptions()
             ++changedRows;
             if (nb > 8)
                 Addf(bytes, " (+%d more)", nb - 8);
-            if (changedRows <= 12)
-                Addf(detail, "%srow %d%s", detail.empty() ? "" : "; ", r, bytes.c_str());
+            Addf(detail, "%srow %d%s", detail.empty() ? "" : "; ", r, bytes.c_str()); // (every row in the file)
         }
-        Addf(t, "diff vs dump %d: %d row(s) changed%s%s\n", dump - 1, changedRows, changedRows ? ": " : "", detail.c_str());
-        BPVR_LOG("hud options: dump %d vs %d: %d row%s changed%s%s", dump, dump - 1, changedRows, changedRows == 1 ? "" : "s", changedRows ? ": " : "",
-                 detail.c_str());
+        Addf(t, "diff vs dump %d (bytes): %d row(s) changed", dump - 1, changedRows);
+        t += changedRows ? ": " + detail + "\n" : std::string("\n");
+        // The decoded diff: the preset, then each row's change.
+        std::string dec, logDec;
+        int decRows = 0;
+        if (cur.preset != prevDec.preset)
+            Addf(dec, "; preset %u (%s) -> %u (%s)", prevDec.preset, HudPresetName(prevDec.preset), cur.preset, HudPresetName(cur.preset));
+        if (cur.preset2 != prevDec.preset2)
+            Addf(dec, "; second preset [+0x40] %u -> %u", prevDec.preset2, cur.preset2);
+        logDec = dec;
+        for (int r = 0; r < kHudOptionRowCount; ++r)
+        {
+            const std::string c = HudRowChange(r, prevDec.rows[r], cur.rows[r]);
+            if (c.empty())
+                continue;
+            dec += "; " + c;
+            if (decRows++ < 12)
+                logDec += "; " + c;
+        }
+        if (decRows > 12)
+            Addf(logDec, "; +%d more row(s) in bpvr_hud_options.txt", decRows - 12);
+        Addf(t, "diff vs dump %d (decoded): %d row(s)%s\n", dump - 1, decRows, dec.c_str());
+        if (logDec.size() > 1800)
+            logDec = logDec.substr(0, 1800) + " ...";
+        BPVR_LOG("hud options: dump %d vs %d: preset %u (%s), %d row%s changed%s", dump, dump - 1, cur.preset, HudPresetName(cur.preset), decRows, decRows == 1 ? "" : "s",
+                 logDec.c_str());
     }
     else
-        BPVR_LOG("hud options: dump %d written (the first: the next press logs what changed)", dump);
+        BPVR_LOG("hud options: dump %d written (the first: the next press logs what changed): preset %u (%s), %d Always, %d Dynamic, %d Off", dump, cur.preset,
+                 HudPresetName(cur.preset), nA, nD, nO);
     prev = rows;
+    prevDec = cur;
     AppendFileAsync(ModuleFolder() + "bpvr_hud_options.txt", std::move(t));
+}
+
+// ==== HUD OPTION WATCH (settings::kHudOptionWatch, Diagnostics; 2026-12-16 evening, hudoptions.md (c)) ====
+// So the user can name the rows: every 250 ms while on -- menus included (Frame runs behind the back menu and on menu pages:
+// "hud scale: off, back menu open") -- the rows are read and compared with the last read: shown / dynamic (as Always / Dynamic /
+// Off), the extra value, the five preset words, the enums and the presets [mgr+0x38] / [+0x40]. Each change is logged decoded:
+// "hud options watch: preset 4 (Custom); row 100 Off->Always (custom word 0000->0001)". Switching the Interface elements one at a
+// time then gives one line per element (unless the game applies them only when the page closes: then all at once). Read only;
+// 600 lines a session, 16 rows a line.
+void HudOptionWatch(unsigned long long now)
+{
+    static bool have = false, failLogged = false;
+    static unsigned long long nextAt = 0;
+    static int lines = 0;
+    static GameHudOptions prev, cur; // (static: ~8 KB each; the game thread only)
+    if (!settings::kHudOptionWatch)
+    {
+        have = failLogged = false;
+        return;
+    }
+    if (now < nextAt)
+        return;
+    nextAt = now + 250;
+    if (!ReadGameHudRows(&cur))
+    {
+        if (!failLogged && lines < 600)
+        {
+            failLogged = true;
+            ++lines;
+            BPVR_LOG("hud options watch: the HUD manager isn't readable now (loading?) -- watching on");
+        }
+        return;
+    }
+    failLogged = false;
+    if (!have)
+    {
+        have = true;
+        prev = cur;
+        int nA = 0, nD = 0, nO = 0;
+        HudModeCounts(cur, &nA, &nD, &nO);
+        if (lines++ < 600)
+            BPVR_LOG("hud options watch: on -- HUD manager %p, preset [+0x38] %u (%s), second preset [+0x40] %u; %d Always, %d Dynamic, %d Off of %d rows "
+                     "(each change from now is logged)",
+                     reinterpret_cast<void*>(cur.mgr), cur.preset, HudPresetName(cur.preset), cur.preset2, nA, nD, nO, kHudOptionRowCount);
+        return;
+    }
+    std::string d;
+    int n = 0;
+    if (cur.mgr != prev.mgr)
+        Addf(d, "; a new HUD manager %p (was %p)", reinterpret_cast<void*>(cur.mgr), reinterpret_cast<void*>(prev.mgr));
+    if (cur.preset != prev.preset)
+        Addf(d, "; preset %u (%s) -> %u (%s)", prev.preset, HudPresetName(prev.preset), cur.preset, HudPresetName(cur.preset));
+    if (cur.preset2 != prev.preset2)
+        Addf(d, "; second preset [+0x40] %u -> %u", prev.preset2, cur.preset2);
+    for (int r = 0; r < kHudOptionRowCount; ++r)
+    {
+        const std::string c = HudRowChange(r, prev.rows[r], cur.rows[r]);
+        if (c.empty())
+            continue;
+        if (n++ < 16)
+            d += "; " + c;
+    }
+    if (n > 16)
+        Addf(d, "; +%d more row(s) (press Write HUD option rows for all)", n - 16);
+    prev = cur;
+    if (d.empty() || lines >= 600)
+        return;
+    ++lines;
+    if (d.size() > 1800)
+        d = d.substr(0, 1800) + " ...";
+    BPVR_LOG("hud options watch: preset %u (%s), %d row%s changed%s%s", cur.preset, HudPresetName(cur.preset), n, n == 1 ? "" : "s", d.c_str(),
+             lines == 600 ? " (the watch's last line this session)" : "");
 }
 
 } // namespace
@@ -3900,13 +5994,38 @@ void Frame(bool stereo, bool inGame)
         BPVR_LOG("hudsrc report: frame %llu: stereo %d, in game %d, first person %d, VR HUD %s; prompts %s, ammo %s (manual reload %s), compass %s", g_frame,
                  stereo ? 1 : 0, inGame ? 1 : 0, settings::FirstPersonFeatures() ? 1 : 0, settings::kVrHud ? "on" : "off", settings::kVrHudPrompts ? "on" : "off",
                  settings::kVrHudAmmo == 1 ? "on" : "off", settings::kManualReload ? "on" : "off", settings::kVrHudCompass ? "on" : "off");
+    // WRIST SCREEN (2026-12-16): each page's reads while that page is on (vrhud shows it when looked at): the Weapon page asks
+    // AmmoFrame for the gun's state, the Markers page runs the compass scan; WristFrame fills the three blocks after them.
+    const bool wrist = live && settings::kVrHudWrist;
+    const bool wristWeapon = wrist && settings::kVrHudWristPageOn[0], wristStatus = wrist && settings::kVrHudWristPageOn[1],
+               wristMarkers = wrist && settings::kVrHudWristPageOn[2];
     PromptFrame(s, now, live && settings::kVrHudPrompts, report);
-    AmmoFrame(s, now, live && settings::kVrHudAmmo == 1 && settings::kManualReload, report);
-    const int step = settings::ConsumeCompassStep();
+    AmmoFrame(s, now, live && ((settings::kVrHudAmmo == 1 && settings::kManualReload) || wristWeapon), report);
+    // (2026-12-17) the dashboard's Next / Previous and the watch's swipe: one path (THE SWIPE CYCLE).
+    const int buttons = settings::ConsumeCompassStep();
+    const int swipe = g_compassSwipe.exchange(0, std::memory_order_relaxed);
     const bool listButton = settings::ConsumeMarkerListButton();
-    CompassFrame(s, now, live && settings::kVrHudCompass, step, listButton, report);
+    CompassFrame(s, now, live && (settings::kVrHudCompass || wristMarkers), buttons + swipe,
+                 swipe && buttons ? "swipe + dashboard" : swipe ? "swipe" : "dashboard", listButton, report);
+    WristFrame(s, now, wristWeapon, wristStatus, wristMarkers, report);
     if (settings::ConsumeHudOptionsButton())
         WriteHudOptions();
+    HudOptionWatch(now); // (HUD OPTION WATCH, 2026-12-16 evening: off = one setting read; every 250 ms while on, menus included)
+    // WRIST SCREEN DISCOVERY (Diagnostics): the HUD store and inventory dumps -- a writer holding the store's / the component's
+    // lock delays one a frame, for up to 30 frames.
+    static int storePending = 0, inventoryPending = 0;
+    if (settings::ConsumeHudStoreButton())
+        storePending = 30;
+    if (settings::ConsumeInventoryButton())
+        inventoryPending = 30;
+    if (storePending && WriteHudStore() != 0)
+        storePending = 0;
+    else if (storePending && --storePending == 0)
+        BPVR_LOG("hud store: NOT written: a writer held the store for 30 frames");
+    if (inventoryPending && WriteInventory() != 0)
+        inventoryPending = 0;
+    else if (inventoryPending && --inventoryPending == 0)
+        BPVR_LOG("inventory: NOT written: the item list was busy for 30 frames");
     vrhud::Publish(s);
 }
 
@@ -3936,5 +6055,11 @@ void GameCalls()
 }
 
 void RequestReport() { g_reportWanted.store(true); }
+
+void SwipeCompass(int delta)
+{
+    if (delta)
+        g_compassSwipe.fetch_add(delta > 0 ? 1 : -1, std::memory_order_relaxed);
+}
 
 } // namespace bpvr::hudsrc

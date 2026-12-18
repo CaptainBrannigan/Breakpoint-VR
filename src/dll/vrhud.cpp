@@ -19,6 +19,7 @@
 #include "log.h"
 #include "perf.h"
 #include "settings.h"
+#include "vehicle.h"
 #include "vr_input.h"
 #include "vr_runtime.h"
 
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -68,10 +70,23 @@ struct Spec
     int w, h;
 };
 // (2026-12-16 third pass: the prompt panels 512 x 192 for 3 rows -- the rows centred, so 1 or 2 sit where they did)
+// (2026-12-16 wrist screen: panel 5, 512 x 384 -- a title bar and 6 rows of 26-30 px text)
 const Spec kSpecs[kPanels] = {
     {"prompt left", 512, 192}, {"prompt right", 512, 192}, {"watch", 256, 256}, {"ammo", 128, 64}, {"test", 512, 256},
-    {"spare 5", 0, 0},         {"spare 6", 0, 0},          {"spare 7", 0, 0},
+    {"wrist", 512, 384},       {"spare 6", 0, 0},          {"spare 7", 0, 0},
 };
+
+// WRIST SCREEN (2026-12-16) <-> game.cpp BodySlotsFrame (atomics; vrhud.h): the page steps the gun hand's grip asks for, when this
+// thread last had the screen up, and the grab's state for the border (0 none, 1 hover, 2 held, 3 held past the hold) with its tick.
+std::atomic<int> g_wristStep{0};
+std::atomic<unsigned long long> g_wristShownAt{0};
+std::atomic<int> g_wristGrab{0};
+std::atomic<unsigned long long> g_wristGrabAt{0};
+// COMPASS SWIPE (2026-12-17) <-> game.cpp BodySlotsFrame (atomics; vrhud.h): when this thread last had the watch up with a
+// picture in SteamVR, and the swipe box's state for the ring (0 none, 1 hover, 2 held, 3 held past the hold) with its tick.
+std::atomic<unsigned long long> g_watchShownAt{0};
+std::atomic<int> g_watchGrab{0};
+std::atomic<unsigned long long> g_watchGrabAt{0};
 
 // ---- THE TRANSFORM MATH (one place, 2026-12-16) ----
 // OpenVR's own axes throughout: a controller's frame is +X right, +Y up, +Z back (toward the wrist; -Z is where it points);
@@ -628,6 +643,12 @@ struct WatchView
     float arrowDeg = 0.0f, northDeg = 0.0f, lookDeg = 0.0f;
     char dist[16] = "";
     char label[40] = "";
+    // (2026-12-17, COMPASS SWIPE) the mode line ("Picked" amber when picked, else the mode's Auto; empty = none) and the ring
+    // round the face: 0 none, 1 the gun hand in the swipe box (amber), 2 holding (green), 3 held past the hold (blue), 4 the
+    // box live with "Show grip slots" on (thin grey).
+    char mode[24] = "";
+    bool picked = false;
+    int ring = 0;
 };
 
 // WATCH (256 x 256): a round plate, the rose (ring, N / E / S / W at the world's north as the face sees it -- dimmed when
@@ -677,6 +698,16 @@ void DrawWatch(Canvas& c, const WatchView& v)
         c.FillPoly(tri, 3, kAmber, true); // (opaque, review L3)
         c.Line(cx + dx * 40.0f, cy + dy * 40.0f, cx + dx * base, cy + dy * base, 7.0f, kAmber, true);
     }
+    // (2026-12-17, COMPASS SWIPE) the mode line: "Picked" bold amber while a swiped marker is the target, else the mode's Auto
+    // ("Priority"). (Review: it sat at cy-58..cy-36, right across the arrow's stem when the target is ahead -- the common case.)
+    // Now just above the distance, inside the stem's inner end (radius 40: y 88 when ahead), and drawn AFTER the arrow on its own
+    // small plate, so a diagonal arrow can't cover it either (at most a corner of the arrow goes under the plate).
+    if (v.mode[0])
+    {
+        const float half = std::min(68.0f, 0.5f * c.TextWidth(v.mode, 14, v.picked) + 6.0f);
+        c.PlateRound(cx - half, cy - 39.0f, cx + half, cy - 18.0f, 10.0f);
+        c.Text(v.mode, cx - 68.0f, cy - 38.0f, cx + 68.0f, cy - 20.0f, 14, v.picked, v.picked ? kAmber : kSoft, DT_CENTER);
+    }
     if (v.test)
     {
         char line[48];
@@ -684,6 +715,10 @@ void DrawWatch(Canvas& c, const WatchView& v)
         c.Text(line, 30.0f, 64.0f, 226.0f, 84.0f, 14, false, kSoft, DT_CENTER);
         c.Frame(kFrameGrey, 2.0f);
     }
+    // (2026-12-17, COMPASS SWIPE) the ring round the face, drawn last: the gun hand's grab on the swipe box (game.cpp
+    // BodySlotsFrame) -- amber in the box, green holding (the wrist screen's held colour), blue past the hold; thin grey = live.
+    if (v.ring >= 1 && v.ring <= 4)
+        c.Ring(cx, cy, 120.0f, v.ring == 4 ? 2.5f : 6.0f, v.ring == 1 ? kAmber : v.ring == 2 ? RGB(70, 230, 90) : v.ring == 3 ? kPredicted : kFrameGrey);
 }
 
 // AMMO (128 x 64): the count big (a predicted count light blue), "+1" for a chambered round, the reserve small beside it.
@@ -727,6 +762,368 @@ void DrawTest(Canvas& c, const std::vector<std::string>& lines)
     float y = 12.0f;
     for (size_t k = 0; k < lines.size() && y <= 230.0f; ++k, y += 30.0f)
         c.Text(lines[k].c_str(), 168.0f, y, 504.0f, y + 30.0f, 19, k == 0, kWhite, DT_LEFT);
+}
+
+// ---- THE WRIST SCREEN (2026-12-16; settings.h kVrHudWrist; research scratchpad trace2/wrist.md with verify.md) ----
+// A row: the label left, the value right. style: normal, dim (greyed: a last-seen value), target (amber with a bar at the left
+// edge: the compass's target). arrow: a small arrow before the label, turned arrowDeg clockwise from the screen's up (Markers: the
+// marker's direction from where the headset faces -- up = ahead).
+enum : uint8_t
+{
+    kRowNormal,
+    kRowDim,
+    kRowTarget,
+};
+struct WristRow
+{
+    char label[32] = "";
+    char value[40] = "";
+    uint8_t style = kRowNormal;
+    bool arrow = false;
+    int arrowDeg = 0;
+};
+constexpr int kWristRowsMax = 12; // 6 a page; the compact Slots page two columns of 6
+struct WristView
+{
+    char title[40] = "";
+    int pageAt = 0, pageCount = 0; // the dots: this page among the pages turned on
+    WristRow rows[kWristRowsMax];
+    int n = 0;
+    bool compact = false; // two columns of small label over value (the Slots page)
+    int border = 0;       // the gun hand's grab: 0 none, 1 in the box (amber), 2 holding (green), 3 held past the hold (blue),
+                          // 4 the box live with "Show grip slots" on (thin grey; 2026-12-17)
+    bool flash = false;   // the title amber for 150 ms after a page change
+    bool test = false;
+    int lookDeg = -1;
+    void Add(const char* label, const char* value, uint8_t style = kRowNormal)
+    {
+        if (n >= kWristRowsMax)
+            return;
+        WristRow& r = rows[n++];
+        snprintf(r.label, sizeof(r.label), "%s", label ? label : "");
+        snprintf(r.value, sizeof(r.value), "%s", value ? value : "");
+        r.style = style;
+        r.arrow = false;
+        r.arrowDeg = 0;
+    }
+};
+const COLORREF kWristDim = RGB(118, 124, 134), kWristHeld = RGB(70, 230, 90);
+
+// WRIST (512 x 384): a rounded plate; the title (the page's name) left and a dot per page turned on right (this one filled), a
+// rule under them; then up to 6 rows -- the label 25 px left, the value 28 px bold right -- or, compact, two columns of 6 cells
+// (a 17 px label over a 22 px bold value). The border shows the gun hand's grab (game.cpp BodySlotsFrame).
+void DrawWrist(Canvas& c, const WristView& v)
+{
+    c.Clear();
+    const float W = static_cast<float>(c.W()), H = static_cast<float>(c.H());
+    c.PlateRound(2.0f, 2.0f, W - 2.0f, H - 2.0f, 22.0f);
+    c.Text(v.title, 22.0f, 8.0f, W - 40.0f - 22.0f * static_cast<float>(v.pageCount), 60.0f, 30, true, v.flash ? kAmber : kWhite, DT_LEFT);
+    for (int d = 0; d < v.pageCount; ++d)
+    {
+        const float cx = W - 30.0f - 22.0f * static_cast<float>(v.pageCount - 1 - d), cy = 34.0f;
+        if (d == v.pageAt)
+            c.FillCircle(cx, cy, 7.0f, v.flash ? kAmber : kWhite, true);
+        else
+            c.Ring(cx, cy, 6.0f, 2.0f, kWristDim);
+    }
+    c.Line(16.0f, 64.0f, W - 16.0f, 64.0f, 2.0f, kDimGrey);
+    const float top = 70.0f, rowH = (H - 8.0f - top) / 6.0f;
+    auto arrow = [&](float cx, float cy, float r, int deg, COLORREF col) {
+        const float a = static_cast<float>(deg) * kDeg;
+        const float dx = std::sin(a), dy = -std::cos(a), px = std::cos(a), py = std::sin(a);
+        const float tri[6] = {cx + dx * r, cy + dy * r, cx - dx * r * 0.7f + px * r * 0.75f, cy - dy * r * 0.7f + py * r * 0.75f,
+                              cx - dx * r * 0.7f - px * r * 0.75f, cy - dy * r * 0.7f - py * r * 0.75f};
+        c.FillPoly(tri, 3, col, true);
+    };
+    for (int i = 0; i < v.n && i < (v.compact ? kWristRowsMax : 6); ++i)
+    {
+        const WristRow& r = v.rows[i];
+        const COLORREF lc = r.style == kRowDim ? kWristDim : kSoft;
+        const COLORREF vc = r.style == kRowDim ? kWristDim : r.style == kRowTarget ? kAmber : kWhite;
+        if (v.compact)
+        {
+            const int col = i / 6, row = i % 6;
+            const float x0 = col ? W * 0.5f + 6.0f : 18.0f, x1 = col ? W - 18.0f : W * 0.5f - 6.0f, y = top + rowH * static_cast<float>(row);
+            c.Text(r.label, x0, y + 2.0f, x1, y + 22.0f, 17, false, lc, DT_LEFT);
+            c.Text(r.value, x0, y + 20.0f, x1, y + rowH - 2.0f, 22, true, vc, DT_LEFT);
+            continue;
+        }
+        const float y = top + rowH * static_cast<float>(i);
+        if (r.style == kRowTarget)
+            c.Line(10.0f, y + 9.0f, 10.0f, y + rowH - 9.0f, 5.0f, kAmber, true);
+        float lx = 22.0f;
+        if (r.arrow)
+        {
+            arrow(38.0f, y + rowH * 0.5f, 13.0f, r.arrowDeg, vc);
+            lx = 60.0f;
+        }
+        c.Text(r.label, lx, y, 300.0f, y + rowH, 25, false, lc, DT_LEFT);
+        c.Text(r.value, 170.0f, y, W - 22.0f, y + rowH, 28, true, vc, DT_RIGHT);
+    }
+    if (v.border == 4)
+        c.Frame(kFrameGrey, 3.0f); // (2026-12-17: the box live, "Show grip slots" on)
+    else if (v.border)
+        c.Frame(v.border == 1 ? kAmber : v.border == 2 ? kWristHeld : kPredicted, 6.0f);
+    if (v.test)
+    {
+        char line[48];
+        snprintf(line, sizeof(line), "TEST  look %d deg", v.lookDeg);
+        c.Text(line, 200.0f, H - 30.0f, W - 22.0f, H - 6.0f, 15, false, kSoft, DT_RIGHT);
+        if (!v.border)
+            c.Frame(kFrameGrey, 2.0f);
+    }
+}
+
+// Degrees into 0..360, and its 8-point compass name.
+float Wrap360(float d)
+{
+    d = std::fmod(d, 360.0f);
+    return d < 0.0f ? d + 360.0f : d;
+}
+const char* CardinalOf(float deg)
+{
+    static const char* const kNames[8] = {"N", "NE", "E", "SE", "S", "SW", "W", "NW"};
+    return kNames[static_cast<int>(Wrap360(deg + 22.5f) / 45.0f) & 7];
+}
+void FormatDist(char* out, size_t n, float m)
+{
+    if (m >= 1000.0f)
+        snprintf(out, n, "%.1f km", m / 1000.0f);
+    else
+        snprintf(out, n, "%.0f m", m);
+}
+
+// The pages (values appended, never reordered: settings.h kVrHudWristPageNames). Built from the snapshot here (no game memory).
+enum WristPage
+{
+    kPageWeapon,
+    kPageStatus,
+    kPageMarkers,
+    kPageSlots,
+};
+const char* const kVisionText[3] = {"Off", "Thermal", "Night vision"};
+// The weapon component's slot records (hudsrc kSlotRecord 0 / 1 / 2): LIKELY primary / sidearm / secondary (the select ids 0x3E /
+// 0x3F / 0x40 pick slot 0 / 1 / 2) -- unverified (wrist.md: Ammo watch on, hold each weapon, read "rec slot k").
+const char* const kWeaponSlotText[3] = {"Primary", "Sidearm", "Secondary"};
+
+void WeaponPage(const Snapshot& s, WristView& v)
+{
+    const auto& w = s.weapon;
+    char value[40];
+    if (!w.valid)
+    {
+        snprintf(v.title, sizeof(v.title), "Weapon");
+        v.Add("No weapon in the hands", "", kRowDim);
+    }
+    else
+    {
+        snprintf(v.title, sizeof(v.title), "Weapon: %s", w.slot >= 0 && w.slot < 3 ? kWeaponSlotText[w.slot] : "in the hands");
+        // ROUNDS: magazine (+1 chambered) / capacity, the reserve after it; a reserve-fed gun (magazine stays 0): the record's
+        // rounds in the gun.
+        char cap[12], res[20];
+        snprintf(cap, sizeof(cap), w.capacity > 0 ? "%d" : "?", w.capacity);
+        if (w.reserve >= 0)
+            snprintf(res, sizeof(res), ", %d left", w.reserve);
+        else
+            res[0] = 0;
+        if (w.reserveFed && w.loaded >= 0)
+            snprintf(value, sizeof(value), "%d in the gun%s", w.loaded, res);
+        else if (w.countsOk)
+            snprintf(value, sizeof(value), "%d%s / %s%s", w.mag, w.chamber > 0 ? "+1" : "", cap, res);
+        else
+            snprintf(value, sizeof(value), "-%s", res);
+        v.Add("Rounds", value);
+        // SIGHT: the scope slot's mode (OPTIC ALTERNATE: 0 the base set, else the alternate; 3 = no attachment in the slot) and
+        // the item's sight +0x9C, raw.
+        const int scope = w.attachOk ? w.attach[4] : -1;
+        if (scope < 0)
+            snprintf(value, sizeof(value), "sight %d", w.sight);
+        else if (scope == 3)
+            snprintf(value, sizeof(value), "no scope (sight %d)", w.sight);
+        else
+            snprintf(value, sizeof(value), "%s %d (sight %d)", scope == 0 ? "main" : "alternate", scope, w.sight);
+        v.Add("Sight", value);
+        // FIRE MODE / MUZZLE: attachment slots 6 / 2 as the game's raw numbers (3 = none) until a test maps them.
+        if (w.attachOk)
+            snprintf(value, sizeof(value), "%d / %d (raw)", w.attach[6], w.attach[2]);
+        else
+            snprintf(value, sizeof(value), "- / -");
+        v.Add("Fire mode / muzzle", value);
+    }
+    v.Add("Vision", kVisionText[s.status.vision >= 0 && s.status.vision <= 2 ? s.status.vision : 0]);
+    // THE OTHER SLOTS, greyed: their rounds in the gun / reserve as last read -- all three with no gun; the two others with the
+    // gun's record matched; with a gun whose record isn't matched (one of the three may be the gun itself, e.g. right after an
+    // equip) the first two seen, so the page stays within its 6 rows (review 2026-12-16 #2 / #5).
+    int others = 0;
+    for (int k = 0; k < 3; ++k)
+    {
+        if (w.valid && w.slot >= 0 && k == w.slot)
+            continue;
+        if (!w.others[k].seen)
+            continue;
+        if (w.valid && w.slot < 0 && others >= 2)
+            break;
+        snprintf(value, sizeof(value), "%d in, %d left", w.others[k].loaded, w.others[k].reserve);
+        v.Add(kWeaponSlotText[k], value, kRowDim);
+        ++others;
+    }
+}
+
+// facingDeg: where the headset faces (world degrees clockwise from north), < -999 = not known.
+void StatusPage(const Snapshot& s, WristView& v, float facingDeg)
+{
+    const auto& st = s.status;
+    snprintf(v.title, sizeof(v.title), "Status");
+    char value[40];
+    const bool inVehicle = st.vehiclePhase != 0;
+    if (inVehicle)
+    {
+        static const char* const kPhase[4] = {"", "boarding", "seated", "leaving"};
+        const char* type = vehicle::TypeName(static_cast<vehicle::Type>(st.vehicleType)); // (a name table, no game memory)
+        snprintf(value, sizeof(value), "%s, %s", type && *type ? type : "?", kPhase[std::clamp(st.vehiclePhase, 0, 3)]);
+        value[0] = static_cast<char>(toupper(static_cast<unsigned char>(value[0])));
+        v.Add("Vehicle", value);
+    }
+    else
+    {
+        static const char* const kStance[3] = {"Standing", "Crouched", "Prone"};
+        static const char* const kSpeed[4] = {"Idle", "Walk", "Run", "Sprint"};
+        v.Add("Stance", st.stance >= 0 && st.stance <= 2 ? kStance[st.stance] : "-");
+        v.Add("Speed", st.speed >= 0 && st.speed <= 3 ? kSpeed[st.speed] : "-");
+        v.Add("Aim", st.aim == 1 ? "ADS" : st.aim == 2 ? "Hip" : st.aim == 0 ? "Other" : "-");
+    }
+    if (facingDeg > -999.0f)
+    {
+        const float f = Wrap360(facingDeg);
+        snprintf(value, sizeof(value), "%03d %s", static_cast<int>(f + 0.5f) % 360, CardinalOf(f));
+        v.Add("Facing", value);
+    }
+    else if (st.hudHeadingValid)
+    {
+        const float f = Wrap360(st.hudHeadingDeg);
+        snprintf(value, sizeof(value), "%03d %s", static_cast<int>(f + 0.5f) % 360, CardinalOf(f));
+        v.Add("Heading (game)", value);
+    }
+    else
+        v.Add("Facing", "-");
+    if (st.camValid)
+        snprintf(value, sizeof(value), "%.0f, %.0f, %.0f", st.pos[0], st.pos[1], st.pos[2]);
+    else
+        snprintf(value, sizeof(value), "-");
+    v.Add("Grid x, y, z (m)", value);
+    if (inVehicle)
+        v.Add("Vision", kVisionText[st.vision >= 0 && st.vision <= 2 ? st.vision : 0]);
+}
+
+void MarkersPage(const Snapshot& s, WristView& v, float facingDeg)
+{
+    const auto& mk = s.markers;
+    snprintf(v.title, sizeof(v.title), "Markers (%d)", mk.total);
+    if (!mk.scanOk)
+    {
+        v.Add("Scanning the markers ...", "", kRowDim);
+        return;
+    }
+    if (mk.n <= 0)
+    {
+        v.Add("None in the categories on", "", kRowDim); // (2026-12-16 evening: VR HUD's "Markers" category grid)
+        return;
+    }
+    for (int i = 0; i < mk.n && i < kWristMarkers; ++i)
+    {
+        const auto& m = mk.m[i];
+        char label[32], value[40], dist[16];
+        // (2026-12-16 evening; user: "We need a way to limit it to categories": the category's name -- the game's raw kind
+        // number only for Other, still unnamed; " route" dropped: mgr+0x108 was the looked-at marker, not the route)
+        const char* cn = m.cat < settings::kMarkerCats ? settings::kMarkerCatNames[m.cat] : "?";
+        if (m.cat == settings::kMarkerCats - 1)
+            snprintf(label, sizeof(label), "%s 0x%X%s", cn, m.kind, m.area ? " area" : "");
+        else
+            snprintf(label, sizeof(label), "%s%s", cn, m.area ? " area" : "");
+        FormatDist(dist, sizeof(dist), m.dist);
+        const float b = Wrap360(m.bearingDeg);
+        snprintf(value, sizeof(value), "%s %03d, %s", CardinalOf(b), static_cast<int>(b + 0.5f) % 360, dist);
+        v.Add(label, value, m.target ? kRowTarget : kRowNormal);
+        if (facingDeg > -999.0f)
+        {
+            // (10 deg steps: a head turn redraws the page every 10 deg, not every frame)
+            WristRow& r = v.rows[v.n - 1];
+            r.arrow = true;
+            r.arrowDeg = static_cast<int>(std::lround(Wrap360(m.bearingDeg - facingDeg) / 10.0f)) * 10 % 360;
+        }
+    }
+}
+
+// SLOTS: the mod's own grip slots -- each action and where it is (a left / right pair as "L+R"), the pouch, the NVG grab, the
+// attachment actions, this screen's page swap and (2026-12-17) the compass watch's swipe. Settings only.
+void SlotsPage(WristView& v)
+{
+    snprintf(v.title, sizeof(v.title), "Grip slots");
+    v.compact = true;
+    // The slots' places, short: pairs (left, right) and their part's name.
+    static const struct
+    {
+        int l, r;
+        const char* part;
+    } kPairs[] = {{0, 1, "Stomach"}, {2, 3, "Chest"}, {4, 5, "Hip"}, {6, 7, "Shoulder"}, {9, 10, "Hip rear"}};
+    bool done[settings::kSlotCount] = {};
+    for (int i = 0; i < settings::kSlotCount && v.n < kWristRowsMax; ++i)
+    {
+        if (done[i] || i == settings::kSlotPouch || settings::kSlotPriority[i] <= 0)
+            continue;
+        const int a = std::clamp(settings::kSlotAction[i], 0, settings::kSlotActionCount - 1);
+        if (a == 0)
+            continue;
+        // Every slot with this same action (and custom id): one cell, its places listed.
+        std::string where;
+        for (const auto& p : kPairs)
+        {
+            auto same = [&](int j) {
+                return !done[j] && settings::kSlotPriority[j] > 0 && std::clamp(settings::kSlotAction[j], 0, settings::kSlotActionCount - 1) == a &&
+                       (a != settings::kSlotActionCustom || settings::kSlotGameId[j] == settings::kSlotGameId[i]);
+            };
+            const bool l = same(p.l), r = same(p.r);
+            if (!l && !r)
+                continue;
+            if (!where.empty())
+                where += ", ";
+            where += std::string(p.part) + (l && r ? " L+R" : l ? " L" : " R");
+            if (l)
+                done[p.l] = true;
+            if (r)
+                done[p.r] = true;
+        }
+        char action[40];
+        if (a == settings::kSlotActionCustom)
+            snprintf(action, sizeof(action), "Game action 0x%03X", static_cast<unsigned>(settings::kSlotGameId[i]));
+        else
+            snprintf(action, sizeof(action), "%s", settings::kSlotActionNames[a]);
+        v.Add(where.c_str(), action);
+    }
+    if (settings::kManualReload)
+        v.Add("Magazine pouch", "New magazine");
+    if (settings::kNvgGrab)
+        v.Add("Goggles: quick grip", settings::kNvgGrabMode == 1 ? "Cycle vision" : "Goggles on / off");
+    if (settings::kAttachMove)
+        v.Add("Attachments (off hand)", "Drag to move");
+    else
+        for (int a = 0; a < settings::kAttachCount; ++a)
+        {
+            const int act = settings::kAttachAction[a];
+            if (act <= 0 || act >= settings::kAttachChoiceCount)
+                continue;
+            const char* name = settings::kAttachActionNames.names[act];
+            if (!name || !*name)
+                continue;
+            char label[32];
+            snprintf(label, sizeof(label), "%s (off hand)", settings::kAttachNames[a]);
+            v.Add(label, name);
+        }
+    if (settings::kVrHudWristGrab && settings::kVrHudWristGrabPriority > 0)
+        v.Add("This screen (gun hand)", settings::kVrHudWristGrabHold == 0 ? "Tap next, hold back" : "Tap: next page");
+    // (2026-12-17) the compass watch's swipe. (The compact page holds 12 cells: with a full slot list this one is left out.)
+    if (settings::kVrHudCompass && settings::kVrHudCompassGrab && settings::kVrHudCompassGrabPriority > 0)
+        v.Add("Compass watch (gun hand)", "Tap next, hold back");
 }
 
 // ---- THE PANELS ----
@@ -981,10 +1378,26 @@ void Report(const PanelState* panels, const Plan* plans, int made, int failed, b
     for (const Prompt& p : s.prompt)
         prompts += p.valid ? 1 : 0;
     BPVR_LOG("vrhud report: snapshot %llu ms old: stereo %d, in game %d, first person %d, %d prompts, ammo %s (%d / %d%s%s), magazine %s mode %d "
-             "(world %s), compass target %s (%.0f m), north %s",
+             "(world %s), compass target %s (%.0f m; mode \"%s\"%s), north %s; watch %s, swipe box state %d",
              snapAge, s.stereo ? 1 : 0, s.inGame ? 1 : 0, settings::FirstPersonFeatures() ? 1 : 0, prompts, s.ammo.valid ? "valid" : "none", s.ammo.count,
              s.ammo.reserve, s.ammo.predicted ? ", predicted" : "", s.ammo.plusOne ? ", +1" : "", s.mag.valid ? "valid" : "none", s.mag.mode,
-             s.mag.worldValid ? "valid" : "none", s.compass.valid ? "valid" : "none", s.compass.distM, s.compass.northValid ? "valid" : "none");
+             s.mag.worldValid ? "valid" : "none", s.compass.valid ? "valid" : "none", s.compass.distM, s.compass.mode, s.compass.picked ? ", picked" : "",
+             s.compass.northValid ? "valid" : "none", WatchShown() ? "shown" : "hidden", g_watchGrab.load(std::memory_order_relaxed));
+    // (WRIST SCREEN, 2026-12-16) its pages' data as published, and the page / grab state.
+    const unsigned long long shownAt = g_wristShownAt.load(std::memory_order_relaxed);
+    const auto& w = s.weapon;
+    BPVR_LOG("vrhud report: wrist screen %s, page %d (pages on %d%d%d%d), %s, grab state %d; weapon %s slot %d, mag %d ch %d (%s), capacity %d, reserve %d, "
+             "loaded %d%s, sight %d, attach %s [%d %d %d %d %d %d %d %d], others %d/%d %d/%d %d/%d; status stance %d speed %d aim %d vision %d, vehicle "
+             "phase %d type %d, camera %s; markers %s, %d rows of %d",
+             settings::kVrHudWrist ? "on" : "off", settings::kVrHudWristPage, settings::kVrHudWristPageOn[0] ? 1 : 0, settings::kVrHudWristPageOn[1] ? 1 : 0,
+             settings::kVrHudWristPageOn[2] ? 1 : 0, settings::kVrHudWristPageOn[3] ? 1 : 0,
+             shownAt && GetTickCount64() - shownAt <= 150 ? "shown" : "hidden", g_wristGrab.load(std::memory_order_relaxed), w.valid ? "valid" : "none", w.slot,
+             w.mag, w.chamber, w.countsOk ? "read" : "unread", w.capacity, w.reserve, w.loaded, w.reserveFed ? " RESERVE-FED" : "", w.sight,
+             w.attachOk ? "read" : "unread", w.attach[0], w.attach[1], w.attach[2], w.attach[3], w.attach[4], w.attach[5], w.attach[6], w.attach[7],
+             w.others[0].seen ? w.others[0].loaded : -1, w.others[0].seen ? w.others[0].reserve : -1, w.others[1].seen ? w.others[1].loaded : -1,
+             w.others[1].seen ? w.others[1].reserve : -1, w.others[2].seen ? w.others[2].loaded : -1, w.others[2].seen ? w.others[2].reserve : -1,
+             s.status.stance, s.status.speed, s.status.aim, s.status.vision, s.status.vehiclePhase, s.status.vehicleType, s.status.camValid ? "valid" : "none",
+             s.markers.scanOk ? "scanned" : "not scanned", s.markers.n, s.markers.total);
 }
 
 void ThreadProc()
@@ -1216,13 +1629,15 @@ void ThreadProc()
             pl.exist = settings::kVrHudCompass || test;
             if (pl.exist)
             {
-                const Xf offset = PanelOffset(settings::kVrHudWatchCm[0] * 0.01f, settings::kVrHudWatchCm[1] * 0.01f, settings::kVrHudWatchCm[2] * 0.01f,
-                                              settings::kVrHudWatchYawDeg, settings::kVrHudWatchTiltDeg, settings::kVrHudWatchRollDeg,
-                                              offSide == 0 && mirrorLeft);
+                // (2026-12-17) WatchPanelOffset: the one formula game.cpp's swipe box is built from too (PanelOffset's R =
+                // RotY * RotX(-tilt) * RotZ = PanelOffsetPose's quaternion, as the wrist screen already does).
+                float op[3], oq[4], wM = 0.06f, hM = 0.06f;
+                WatchPanelOffset(offSide, op, oq, &wM, &hM);
+                const Xf offset = FromPose(op, oq);
                 pl.device = devices[offSide];
                 pl.place = ValidDevice(pl.device);
                 pl.xf = ToHmd(offset);
-                pl.widthM = std::max(0.01f, settings::kVrHudWatchWidthCm * 0.01f);
+                pl.widthM = wM;
                 WatchView v;
                 v.test = test;
                 bool haveFace = hands[offSide].valid;
@@ -1286,6 +1701,22 @@ void ThreadProc()
                         memcpy(north, snap.compass.north, sizeof(north));
                         haveNorth = true;
                     }
+                    // (2026-12-17, COMPASS SWIPE) the mode line: "Picked" or the mode's Auto (test content: none)
+                    memcpy(v.mode, snap.compass.mode, sizeof(v.mode));
+                    v.mode[sizeof(v.mode) - 1] = 0;
+                    v.picked = snap.compass.picked;
+                }
+                // THE RING (2026-12-17, COMPASS SWIPE): the gun hand's grab on the swipe box (BodySlotsFrame, while 150 ms fresh --
+                // it stamps only while the box is live); a live box with no hand in it: a thin grey ring with "Show grip slots" on
+                // (the slot view can't draw this box: the overlay budget).
+                {
+                    const unsigned long long gAt = g_watchGrabAt.load(std::memory_order_relaxed);
+                    if (gAt && gAt + 150 >= now)
+                    {
+                        v.ring = g_watchGrab.load(std::memory_order_relaxed);
+                        if (v.ring == 0 && settings::kShowBodySlots)
+                            v.ring = 4;
+                    }
                 }
                 if (haveFace)
                 {
@@ -1317,8 +1748,9 @@ void ThreadProc()
                     // (1 m), the dim / look state or the label changes -- at most once a loop (~30 Hz).
                     // (Review L8: test content redraws this up to ~30 Hz in menus too, against the worker's OverlayMutex: diagnostics only.)
                     char keyBuf[160];
-                    snprintf(keyBuf, sizeof(keyBuf), "W|%d%d%d%d%d%d|%s|%s|%d", v.test ? 1 : 0, v.dim ? 1 : 0, v.hasTarget ? 1 : 0, v.hasArrow ? 1 : 0,
-                             v.hasNorth ? 1 : 0, v.looked ? 1 : 0, v.dist, v.label, test ? static_cast<int>(v.lookDeg / 5.0f) : 0);
+                    snprintf(keyBuf, sizeof(keyBuf), "W|%d%d%d%d%d%d|%s|%s|%d|%s|%d%d", v.test ? 1 : 0, v.dim ? 1 : 0, v.hasTarget ? 1 : 0, v.hasArrow ? 1 : 0,
+                             v.hasNorth ? 1 : 0, v.looked ? 1 : 0, v.dist, v.label, test ? static_cast<int>(v.lookDeg / 5.0f) : 0, v.mode, v.picked ? 1 : 0,
+                             v.ring);
                     const bool turned = (v.hasArrow && AngleDiffDeg(v.arrowDeg, p.drawnArrow) >= 2.0f) || (v.hasNorth && AngleDiffDeg(v.northDeg, p.drawnNorth) >= 2.0f);
                     if (turned)
                         p.key.clear(); // (forces the redraw)
@@ -1329,8 +1761,179 @@ void ThreadProc()
                         p.drawnArrow = v.hasArrow ? v.arrowDeg : 1e9f;
                         p.drawnNorth = v.hasNorth ? v.northDeg : 1e9f;
                     }
+                    // (2026-12-17, COMPASS SWIPE; the wrist screen's review #1 rule) the swipe box only while SteamVR really has the
+                    // watch: an overlay that couldn't be made or has no picture yet must not arm an invisible box for the gun hand.
+                    if (p.handle != ::vr::k_ulOverlayHandleInvalid && !p.failed && p.hasContent)
+                        g_watchShownAt.store(now, std::memory_order_relaxed);
                 }
             }
+        }
+
+        // THE WRIST SCREEN (2026-12-16; settings.h kVrHudWrist): the off hand's inner wrist, its pages, the watch's look to show.
+        // The gun hand's quick grip in its box (game.cpp BodySlotsFrame, only while this stamps it shown) and the dashboard's
+        // Next / Previous step the pages.
+        int wristPage = -1;
+        bool wristLooked = false;
+        float wristLookDeg = -1.0f;
+        {
+            const int i = kWrist;
+            Plan& pl = plans[i];
+            PanelState& p = panels[i];
+            constexpr int N = settings::kVrHudWristPages;
+            static unsigned long long flashAt = 0;
+            static int pageLogs = 0;
+            pl.exist = settings::kVrHudWrist || test;
+            // THE PAGE: the saved one, else the next one turned on after it (-1: none on). The steps (the grip's, the dashboard's) go
+            // through the pages turned on; the result is saved (SaveNow: the settings' own writer thread) and the title flashes.
+            const int steps = g_wristStep.exchange(0) + settings::ConsumeWristPageStep();
+            auto nextOn = [&](int from, int dir) {
+                for (int k = 1; k <= N; ++k)
+                {
+                    const int q = ((from + dir * k) % N + N) % N;
+                    if (settings::kVrHudWristPageOn[q])
+                        return q;
+                }
+                return -1;
+            };
+            int page = std::clamp(settings::kVrHudWristPage, 0, N - 1);
+            if (!settings::kVrHudWristPageOn[page])
+                page = nextOn(page, 1);
+            if (steps != 0 && page >= 0)
+            {
+                const int from = page;
+                for (int k = 0; k < std::abs(steps) && k < N; ++k)
+                    page = nextOn(page, steps > 0 ? 1 : -1);
+                if (page >= 0 && page != settings::kVrHudWristPage)
+                {
+                    settings::kVrHudWristPage = page;
+                    settings::SaveNow();
+                }
+                flashAt = now;
+                if (pageLogs++ < 200)
+                    BPVR_LOG("vrhud: wrist screen page %s -> %s (%+d)", settings::kVrHudWristPageNames[from], page >= 0 ? settings::kVrHudWristPageNames[page] : "none",
+                             steps);
+            }
+            wristPage = page;
+            if (pl.exist)
+            {
+                float op[3], oq[4], wM = 0.08f, hM = 0.06f;
+                WristPanelOffset(offSide, op, oq, &wM, &hM);
+                const Xf offset = FromPose(op, oq);
+                pl.device = devices[offSide];
+                pl.place = ValidDevice(pl.device);
+                pl.xf = ToHmd(offset);
+                pl.widthM = std::max(0.01f, wM);
+                // LOOK TO SHOW (the watch's rule): shown within 40 deg of facing the eyes, hidden past 55 (no pose: hidden).
+                const bool haveFace = hands[offSide].valid;
+                if (haveFace && haveHead)
+                {
+                    const Xf face = Compose(FromHmd(hands[offSide].m), offset);
+                    float faceN[3];
+                    Column(face, 2, faceN);
+                    float toEye[3] = {head.m[0][3] - face.t[0], head.m[1][3] - face.t[1], head.m[2][3] - face.t[2]};
+                    const float len = std::sqrt(Dot3(toEye, toEye));
+                    if (len > 1e-4f)
+                        wristLookDeg = std::acos(std::clamp(Dot3(toEye, faceN) / len, -1.0f, 1.0f)) / kDeg;
+                }
+                if (wristLookDeg < 0.0f)
+                    p.looked = false;
+                else if (wristLookDeg <= kLookShowDeg)
+                    p.looked = true;
+                else if (wristLookDeg > kLookHideDeg)
+                    p.looked = false;
+                wristLooked = p.looked;
+                // FACING (Status, Markers): the headset's forward (tracking -Z of the head) against the game world's north
+                // (compass.north, tracking space; hudsrc sets it for these pages too): clockwise from north, as a compass reads.
+                float facingDeg = -1000.0f;
+                if (haveHead && fresh && snap.compass.northValid)
+                {
+                    const float n[3] = {snap.compass.north[0], 0.0f, snap.compass.north[2]};
+                    const float f[3] = {-head.m[0][2], 0.0f, -head.m[2][2]};
+                    const float e[3] = {-n[2], 0.0f, n[0]}; // (east = north x up)
+                    if (Dot3(n, n) > 1e-8f && Dot3(f, f) > 1e-8f)
+                        facingDeg = std::atan2(Dot3(f, e), Dot3(f, n)) / kDeg;
+                }
+                // (not while the off hand's grip is held: a palm-up hold on the handguard can turn the inner wrist to the eyes while
+                // aiming, and a held magazine has its own count)
+                pl.visible = page >= 0 && ValidDevice(pl.device) && haveFace && (test || gameOk) && (test || !settings::kVrHudWristLook || p.looked) &&
+                             (test || !vrinput::GripDown(offSide));
+                if (pl.visible)
+                {
+                    WristView v;
+                    v.test = test;
+                    v.lookDeg = wristLookDeg < 0.0f ? -1 : static_cast<int>(wristLookDeg / 5.0f) * 5;
+                    for (int q = 0; q < N; ++q)
+                        if (settings::kVrHudWristPageOn[q])
+                        {
+                            if (q == page)
+                                v.pageAt = v.pageCount;
+                            ++v.pageCount;
+                        }
+                    switch (page)
+                    {
+                    case kPageWeapon: WeaponPage(snap, v); break;
+                    case kPageStatus:
+                        // (the facing in 5 deg steps: a head turn redraws the page every 5 deg, not every frame)
+                        StatusPage(snap, v, facingDeg > -999.0f ? std::round(facingDeg / 5.0f) * 5.0f : facingDeg);
+                        break;
+                    case kPageMarkers: MarkersPage(snap, v, facingDeg); break;
+                    default: SlotsPage(v); break;
+                    }
+                    // THE BORDER: the gun hand's grab (BodySlotsFrame, while 150 ms fresh -- it stamps only while the box is live); the
+                    // title's flash after a page change. (2026-12-17, as the compass watch's ring) a live box with no hand in it: a thin
+                    // grey border with "Show grip slots" on.
+                    const unsigned long long grabAt = g_wristGrabAt.load(std::memory_order_relaxed);
+                    if (grabAt && grabAt + 150 >= now)
+                    {
+                        v.border = g_wristGrab.load(std::memory_order_relaxed);
+                        if (v.border == 0 && settings::kShowBodySlots)
+                            v.border = 4;
+                    }
+                    v.flash = flashAt && flashAt + 150 > now;
+                    std::string key = "R|";
+                    char head8[64];
+                    snprintf(head8, sizeof(head8), "%s|%d/%d|%d%d%d%d|%d|", v.title, v.pageAt, v.pageCount, v.compact ? 1 : 0, v.border, v.flash ? 1 : 0,
+                             v.test ? 1 : 0, v.test ? v.lookDeg : 0);
+                    key += head8;
+                    for (int r = 0; r < v.n; ++r)
+                    {
+                        char extra[24];
+                        snprintf(extra, sizeof(extra), "|%d%d%d|", v.rows[r].style, v.rows[r].arrow ? 1 : 0, v.rows[r].arrowDeg);
+                        key += std::string(v.rows[r].label) + "=" + v.rows[r].value + extra;
+                    }
+                    redraw(i, key, [&](Canvas& c) { DrawWrist(c, v); });
+                    // (review 2026-12-16 #1) the page-swap box only while SteamVR really has the screen: an overlay that couldn't be
+                    // made (the overlay limit) or has no picture yet must not arm an invisible box that takes the gun hand's grips
+                    if (p.handle != ::vr::k_ulOverlayHandleInvalid && !p.failed && p.hasContent)
+                        g_wristShownAt.store(now, std::memory_order_relaxed);
+                }
+            }
+            // The row's note: the page and whether it shows (why not).
+            char note[96];
+            if (!settings::kVrHudWrist && !test)
+                snprintf(note, sizeof(note), "off");
+            else if (page < 0)
+                snprintf(note, sizeof(note), "no page turned on");
+            else
+            {
+                const char* why = plans[i].visible       ? "shown"
+                                  : !fresh               ? "hidden: no game data"
+                                  : !gameOk              ? "hidden: not in game / first person"
+                                  : !hands[offSide].valid ? "hidden: off-hand controller not tracked"
+                                  : vrinput::GripDown(offSide) ? "hidden: the off hand grips"
+                                                         : "hidden: not looked at";
+                int at = 0, count = 0;
+                for (int q = 0; q < N; ++q)
+                    if (settings::kVrHudWristPageOn[q])
+                    {
+                        if (q == page)
+                            at = count;
+                        ++count;
+                    }
+                snprintf(note, sizeof(note), "page %d/%d %s; %s", at + 1, count, settings::kVrHudWristPageNames[page], why);
+            }
+            if (strncmp(settings::gVrHudWristNote, note, sizeof(settings::gVrHudWristNote)) != 0)
+                snprintf(settings::gVrHudWristNote, sizeof(settings::gVrHudWristNote), "%s", note);
         }
 
         // AMMO: on the magazine pulled out (or a new one) in the off hand.
@@ -1425,6 +2028,9 @@ void ThreadProc()
                     lines.emplace_back(line);
                     snprintf(line, sizeof(line), "watch: look %d deg (%s)", watchLookDeg < 0.0f ? -1 : static_cast<int>(watchLookDeg / 5.0f) * 5,
                              panels[kWatch].looked ? "shown" : "hidden");
+                    lines.emplace_back(line);
+                    snprintf(line, sizeof(line), "wrist: %s, look %d deg (%s)", wristPage >= 0 ? settings::kVrHudWristPageNames[wristPage] : "no page",
+                             wristLookDeg < 0.0f ? -1 : static_cast<int>(wristLookDeg / 5.0f) * 5, wristLooked ? "shown" : "hidden");
                     lines.emplace_back(line);
                     snprintf(line, sizeof(line), "loop %.0f us avg, %.0f max; %d redraws / 5 s", timing.lastAvgUs, timing.lastMaxUs, timing.lastRedraws);
                     lines.emplace_back(line);
@@ -1723,6 +2329,60 @@ void Stop()
     g_system = nullptr;
     g_compositor = nullptr;
     SetNote("-");
+}
+
+// ---- WRIST SCREEN (2026-12-16): game.cpp BodySlotsFrame's side (atomics only) ----
+void StepWristPage(int delta)
+{
+    if (delta)
+        g_wristStep.fetch_add(delta > 0 ? 1 : -1, std::memory_order_relaxed);
+}
+
+bool WristShown()
+{
+    const unsigned long long at = g_wristShownAt.load(std::memory_order_relaxed);
+    return at && at + 150 >= GetTickCount64();
+}
+
+void NoteWristGrab(bool hover, bool held, bool holdReady)
+{
+    g_wristGrab.store(held ? (holdReady ? 3 : 2) : hover ? 1 : 0, std::memory_order_relaxed);
+    g_wristGrabAt.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
+void WristPanelOffset(int side, float pos[3], float rot[4], float* widthM, float* heightM)
+{
+    PanelOffsetPose(settings::kVrHudWristCm[0] * 0.01f, settings::kVrHudWristCm[1] * 0.01f, settings::kVrHudWristCm[2] * 0.01f, settings::kVrHudWristYawDeg,
+                    settings::kVrHudWristTiltDeg, settings::kVrHudWristRollDeg, side == 0 && settings::kVrHudMirrorLeft, pos, rot);
+    const float w = std::max(0.01f, settings::kVrHudWristWidthCm * 0.01f);
+    if (widthM)
+        *widthM = w;
+    if (heightM)
+        *heightM = w * static_cast<float>(kSpecs[kWrist].h) / static_cast<float>(kSpecs[kWrist].w); // (the canvas's aspect: SteamVR keeps it)
+}
+
+// ---- COMPASS SWIPE (2026-12-17): game.cpp BodySlotsFrame's side (atomics only) ----
+bool WatchShown()
+{
+    const unsigned long long at = g_watchShownAt.load(std::memory_order_relaxed);
+    return at && at + 150 >= GetTickCount64();
+}
+
+void NoteWatchGrab(bool hover, bool held, bool holdReady)
+{
+    g_watchGrab.store(held ? (holdReady ? 3 : 2) : hover ? 1 : 0, std::memory_order_relaxed);
+    g_watchGrabAt.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
+void WatchPanelOffset(int side, float pos[3], float rot[4], float* widthM, float* heightM)
+{
+    PanelOffsetPose(settings::kVrHudWatchCm[0] * 0.01f, settings::kVrHudWatchCm[1] * 0.01f, settings::kVrHudWatchCm[2] * 0.01f, settings::kVrHudWatchYawDeg,
+                    settings::kVrHudWatchTiltDeg, settings::kVrHudWatchRollDeg, side == 0 && settings::kVrHudMirrorLeft, pos, rot);
+    const float w = std::max(0.01f, settings::kVrHudWatchWidthCm * 0.01f);
+    if (widthM)
+        *widthM = w;
+    if (heightM)
+        *heightM = w * static_cast<float>(kSpecs[kWatch].h) / static_cast<float>(kSpecs[kWatch].w); // (256 x 256: the height is the width)
 }
 
 } // namespace bpvr::vrhud

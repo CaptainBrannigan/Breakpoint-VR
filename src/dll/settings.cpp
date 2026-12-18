@@ -38,6 +38,9 @@ std::atomic<bool> g_markerListButton{false};     // (VR HUD: write marker list, 
 std::atomic<bool> g_hudOptionsButton{false};     // (VR HUD: write HUD option rows, hudsrc.cpp)
 std::atomic<bool> g_promptSourcesButton{false};  // (VR HUD: write prompt sources, hudsrc.cpp; 2026-12-16 third pass)
 std::atomic<int> g_compassStep{0};               // (VR HUD: compass Next +1 / Previous -1, hudsrc.cpp)
+std::atomic<int> g_wristPageStep{0};             // (WRIST SCREEN: Next page +1 / Previous page -1, vrhud.cpp; 2026-12-16)
+std::atomic<bool> g_hudStoreButton{false};       // (WRIST SCREEN DISCOVERY: write HUD store, hudsrc.cpp)
+std::atomic<bool> g_inventoryButton{false};      // (WRIST SCREEN DISCOVERY: write inventory, hudsrc.cpp)
 std::atomic<bool> g_meshListButton{false};
 std::atomic<bool> g_uiListButton{false};
 std::atomic<bool> g_uiScanButton{false};
@@ -78,6 +81,9 @@ const Entry kEntries[] = {
     {"HudOffsetY", "HUD", "HUD offset down", Column::Technical, Kind::Float, &kHudOffsetY, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = up"},
     {"HudPerEye", "HUD", "HUD placed per eye", Column::Technical, Kind::Toggle, &kHudPerEye, 0, 1, 1, 0, "", gHudPerEyeNote},
     {"HudDistanceM", "HUD", "HUD distance", Column::Technical, Kind::Float, &kHudDistanceM, 0.5f, 10.0f, 0.1f, 1, "m", "how far it looks"},
+    // AER HUD DEPTH (settings.h kHudAerDepth, hudeye.cpp; 2026-12-17)
+    {"HudAerDepth", "HUD", "AER: HUD depth", Column::Technical, Kind::Choice, &kHudAerDepth, 0, 1, 1, 0, "", "normal stereo: infinity", 0, 10,
+     kHudAerDepthNames},
     {"WriteUiList", "HUD", "Write UI list (bpvr_ui.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "every UI entry"},
     {"FindUiPlayers", "HUD", "Find UI players (memory scan)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gUiScanNote},
     {"NvgLensCut", "Night vision", "Lens holes in the goggles", Column::Technical, Kind::Toggle, &kNvgLensCut, 0, 1, 1, 0, "", gNvgCutNote},
@@ -136,6 +142,9 @@ const Entry kEntries[] = {
     // HEADGEAR TRACE (settings.h kHeadgearTrace; 2026-12-15 batch 2): logging only, off by default.
     {"HeadgearTrace", "Diagnostics", "Headgear trace (log)", Column::Technical, Kind::Toggle, &kHeadgearTrace, 0, 1, 1, 0, "",
      "finds the game's headgear apply"},
+    // SCENE BODY CENSUS (settings.h kSceneBodyCensus; 2026-12-16, the second body in conversations): logging only, off by default.
+    {"SceneBodyCensus", "Diagnostics", "Scene body census (log)", Column::Technical, Kind::Toggle, &kSceneBodyCensus, 0, 1, 1, 0, "",
+     "bodies near you in talks / cutscenes; ~3 s scans"},
     // VR HUD DIAGNOSTICS (settings.h; vrhud.cpp / hudsrc.cpp, 2026-12-16): off by default / buttons.
     {"VrHudTest", "Diagnostics", "VR HUD test content", Column::Technical, Kind::Toggle, &kVrHudTest, 0, 1, 1, 0, "",
      "every panel + axes, no game data; VR HUD on"},
@@ -152,6 +161,14 @@ const Entry kEntries[] = {
      gPromptSourcesNote},
     {"WriteHudOptions", "Diagnostics", "Write HUD option rows (bpvr_hud_options.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0,
      "", "then one game HUD option off, again"},
+    // HUD OPTION WATCH (settings.h kHudOptionWatch; 2026-12-16 evening, naming the game's HUD rows): logging only, off by default.
+    {"HudOptionWatch", "Diagnostics", "HUD option watch (log)", Column::Technical, Kind::Toggle, &kHudOptionWatch, 0, 1, 1, 0, "",
+     "switch Interface elements one at a time"},
+    // WRIST SCREEN DISCOVERY (settings.h, hudsrc.cpp; 2026-12-16): the dumps that name the items / objectives / health data.
+    {"WriteHudStore", "Diagnostics", "Write HUD store (bpvr_hud_store.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "full health, hurt, bandaged: one each"},
+    {"WriteInventory", "Diagnostics", "Write inventory (bpvr_inventory.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "then use / cycle an item, again"},
     // Fixes for the game's own bugs that two-view runs into.
     {"ProjectorCrashFix", "Bug fixes", "Stereo Headlight Null Skip", Column::Technical, Kind::Toggle, &kProjectorCrashFix, 0, 1, 1, 0, "", gProjectorFixNote},
     {"ThermalBothEyes", "Bug fixes", "Thermal vision in both eyes", Column::Technical, Kind::Toggle, &kThermalBothEyes, 0, 1, 1, 0, "",
@@ -168,6 +185,18 @@ const Entry kEntries[] = {
      0, "", "no eye ghosting"},
     {"SunTileFix", "Alternating eye (AER)", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
      "", "fixes light leak"},
+    // AER PAIR POSITION + AER TEMPORAL TESTS (settings.h; stereo.cpp, aerconst.cpp, taa.cpp; 2026-12-17): AER only, off by default.
+    {"AerPairPosition", "Alternating eye (AER)", "AER pair position", Column::Technical, Kind::Choice, &kAerPairPosition, 0, 1, 1, 0, "", gAerPairNote, 0, 10,
+     kAerPairPositionNames},
+    {"AerTaaNoMotion", "Alternating eye (AER)", "AER: TAA ignores motion vectors", Column::Technical, Kind::Toggle, &kAerTaaNoMotion, 0, 1, 1, 0, "",
+     gAerTaaNote},
+    {"AerJitterPattern", "Alternating eye (AER)", "AER: jitter pattern", Column::Technical, Kind::Choice, &kAerJitterPattern, 0, 8, 1, 0, "", gAerJitterNote, 0,
+     10, kAerJitterPatternNames},
+    {"AerSsbnTemporal", "Alternating eye (AER)", "AER: bent-normal history off", Column::Technical, Kind::Toggle, &kAerSsbnTemporalOff, 0, 1, 1, 0, "",
+     gAerSsbnNote},
+    // AER WORLD MARKERS (settings.h kAerMarkerFix, aermark.cpp; 2026-12-17)
+    {"AerMarkerFix", "Alternating eye (AER)", "AER: correct world markers per eye", Column::Technical, Kind::Toggle, &kAerMarkerFix, 0, 1, 1, 0, "",
+     gAerMarkerNote},
     {"AntiAliasing", "Game effects", "Anti-aliasing", Column::Technical, Kind::Toggle, &kAntiAliasing, 0, 1, 1, 0, "", "off: + jitter"},
     {"Smaa", "Game effects", "SMAA (use with AA off)", Column::Technical, Kind::Toggle, &kSmaa, 0, 1, 1, 0, "", "post-process, per eye"},
     {"VrSharpen", "Game effects", "VR sharpening", Column::Technical, Kind::Float, &kVrSharpen, 0.0f, 1.0f, 0.05f, 2, "", "0 off; after the game's AA"},
@@ -195,6 +224,9 @@ const Entry kEntries[] = {
      "of your head; past it, the scene camera"},
     {"SceneHeadAnim", "Game effects", "Scenes: head animation turns the view", Column::Technical, Kind::Toggle, &kSceneHeadAnim, 0, 1, 1, 0, "",
      "off = the head's position only"},
+    // SCENE DOUBLE (settings.h, 2026-12-17): the eyes in the stand-in the game plays a conversation on.
+    {"ConversationSceneDouble", "Game effects", "Conversations: view from the scene double", Column::Technical, Kind::Toggle, &kConversationSceneDouble, 0, 1, 1,
+     0, "", gSceneDoubleNote},
     {"GlobalIllumination", "Game effects", "Global illumination", Column::Technical, Kind::Toggle, &kGlobalIllumination, 0, 1, 1, 0, "",
      "not in the menu"},
     {"VolumetricFog", "Game effects", "Volumetric fog", Column::Technical, Kind::Toggle, &kVolumetricFog, 0, 1, 1, 0, "", "menu can't"},
@@ -248,6 +280,12 @@ const Entry kEntries[] = {
     {"HbMaxHipShiftCm", "Head bone IK", "Hips shift at most", Column::Body, Kind::Float, &kHbMaxHipShiftCm, 0.0f, 80.0f, 1.0f, 0, "cm",
      "sideways / forward"},
     {"HbMaxCrouchCm", "Head bone IK", "Hips drop at most", Column::Body, Kind::Float, &kHbMaxCrouchCm, 0.0f, 120.0f, 1.0f, 0, "cm", "crouching"},
+    // HEAD HEIGHT VS PITCH (settings.h, 2026-12-17): the Head bone's one frame of position lag (on; A/B) and the slow vertical
+    // re-centre (0 = off). Per profile, shown in First Person Head Bone (this group).
+    {"HbHeadPosLagFix", "Head bone IK", "Head: remove one frame of position lag", Column::Body, Kind::Toggle, &kHbHeadPosLagFix, 0, 1, 1, 0, "",
+     "view uses this frame's head move"},
+    {"HbHeightRecentreS", "Head bone IK", "Head: slow height re-centre", Column::Body, Kind::Float, &kHbHeightRecentreS, 0.0f, 120.0f, 1.0f, 0, "s",
+     "0 = off; try 20; within 3 cm, still"},
     // REAL CROUCH (settings.h kRealCrouch; game.cpp REAL CROUCH, 2026-12-15 batch 2): your real crouch taps the game's crouch.
     // The note is its live status; it needs a standing eye height (> 0). Its tuning rows only while it is on (EntryVisible).
     {"RealCrouch", "Head bone IK", "Real crouch crouches the game", Column::Body, Kind::Toggle, &kRealCrouch, 0, 1, 1, 0, "", gRealCrouchNote},
@@ -294,7 +332,7 @@ const Entry kEntries[] = {
     {"StandingHeightCm", "", "Standing eye height", Column::Body, Kind::Float, &kStandingHeightCm, 0.0f, 230.0f, 0.5f, 1, "cm",
      gStandingNote},
     {"AutoStandingHeight", "", "Measure standing height automatically", Column::Body, Kind::Toggle, &kAutoStandingHeight, 0, 1, 1, 0, "",
-     "top of the headset height, looking level"},
+     "median of your level looks"},
     {"RecentreCreepS", "", "Recentre drift over", Column::Body, Kind::Float, &kRecentreCreepS, 0.0f, 60.0f, 1.0f, 0, "s",
      "within the lean dead zone; 0 = off"},
     {"ViewAnchor", "", "View anchor (head pinned)", Column::Body, Kind::Toggle, &kViewAnchor, 0, 1, 1, 0, "",
@@ -394,6 +432,8 @@ const Entry kEntries[] = {
      "0 = at once"},
     {"SeatViewPitchDeg", "Hand-off to the game", "Seat: view pitch", Column::Body, Kind::Float, &kSeatViewPitchDeg, -30.0f, 30.0f, 1.0f, 0, "deg",
      "negative = down"},
+    {"SeatNeckAnimPct", "Hand-off to the game", "Seat: neck animation", Column::Body, Kind::Float, &kSeatNeckAnimPct, 0.0f, 100.0f, 10.0f, 0, "%",
+     "0 = held to the chest"},
     {"BoardingSeconds", "Hand-off to the game", "Boarding lasts", Column::Body, Kind::Float, &kBoardingSeconds, 0.0f, 8.0f, 0.25f, 2, "s", "after the seat attach"},
     // Body mesh hide (game.cpp MESH HIDE): all at once (as in ADS), or each piece.
     {"HideBodyAll", "Hide body meshes", "Hide the whole body (as in ADS)", Column::Body, Kind::Toggle, &kHideBodyAll, 0, 1, 1, 0, "", gMeshNote},
@@ -583,6 +623,8 @@ const Entry kEntries[] = {
     {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},
     {"OpticSight", "Optic profile", "Sight", Column::Weapons, Kind::Choice, &kOpticSight, 0, 2, 1, 0, "", nullptr, 0, 10, kOpticSightNames},
     {"OpticMag", "Optic profile", "Magnification", Column::Weapons, Kind::Float, &kOpticMag, 1.0f, 12.0f, 0.5f, 1, "x", "magnified only"},
+    {"OpticNoLod0", "Optic profile", "Keep the full optic (never LOD 0)", Column::Weapons, Kind::Toggle, &kOpticNoLod0, 0, 1, 1, 0, "",
+     "if its LOD 0 hides too much"},
     {"OpticLensRight", "Optic profile", "Window right", Column::Weapons, Kind::Float, &kOpticLensCm[0], -10, 10, 0.1f, 1, "cm", "from wb-Scope"},
     {"OpticLensForward", "Optic profile", "Window forward", Column::Weapons, Kind::Float, &kOpticLensCm[1], -30, 30, 0.25f, 2, "cm", nullptr},
     {"OpticLensUp", "Optic profile", "Window up", Column::Weapons, Kind::Float, &kOpticLensCm[2], -5, 15, 0.1f, 1, "cm", nullptr},
@@ -616,7 +658,7 @@ const Entry kEntries[] = {
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},
     {"MagPullCm", "Reload", "Travel to clear the magwell", Column::Weapons, Kind::Float, &kMagPullCm, 3.0f, 30.0f, 0.5f, 1, "cm", "then free in the hand"},
-    {"MagPullForceCm", "Reload", "Pull force (stretch first)", Column::Weapons, Kind::Float, &kMagPullForceCm, 0.0f, 10.0f, 0.5f, 1, "cm",
+    {"MagPullStretchCm", "Reload", "Pull force (stretch first)", Column::Weapons, Kind::Float, &kMagPullForceCm, 0.0f, 10.0f, 0.5f, 1, "cm",
      "before it moves"},
     {"MagGripBreakCm", "Reload", "Grip lets go beyond", Column::Weapons, Kind::Float, &kMagGripBreakCm, 5.0f, 60.0f, 1.0f, 0, "cm", "off the line"},
     {"MagAimRightCm", "Reload", "Magwell aim point right", Column::Weapons, Kind::Float, &kMagAimCm[0], -30.0f, 30.0f, 0.5f, 1, "cm", "from the seat"},
@@ -627,6 +669,8 @@ const Entry kEntries[] = {
     {"MagSeatRangeCm", "Reload", "Seats within", Column::Weapons, Kind::Float, &kMagSeatRangeCm, 0.5f, 10.0f, 0.5f, 1, "cm", "below the seat"},
     {"PouchMagShown", "Reload", "Show the magazine on the pouch", Column::Weapons, Kind::Toggle, &kPouchMagShown, 0, 1, 1, 0, "", "all guns; off = it shows once taken"},
     {"PouchSnap", "Reload", "Pouch magazine snaps to the hand", Column::Weapons, Kind::Choice, &kPouchSnap, 0, 2, 1, 0, "", "the hold = the 'Magazine in hand' rows", 0, 1,
+     kPouchSnapNames},
+    {"MagwellSnap", "Reload", "Gun magazine snaps to the hand", Column::Weapons, Kind::Choice, &kMagwellSnap, 0, 2, 1, 0, "", "once out of the magwell", 0, 1,
      kPouchSnapNames},
     {"MagHoldRightCm", "Reload", "Magazine in hand right", Column::Weapons, Kind::Float, &kMagHoldCm[0], -15.0f, 15.0f, 0.5f, 1, "cm", nullptr},
     {"MagHoldForwardCm", "Reload", "Magazine in hand forward", Column::Weapons, Kind::Float, &kMagHoldCm[1], -15.0f, 15.0f, 0.5f, 1, "cm", nullptr},
@@ -661,10 +705,37 @@ const Entry kEntries[] = {
      "points at a world marker"},
     // COMPASS TARGET (2026-12-16 second pass): "Waypoint (the game's route)" appended and the default, under a NEW key (the
     // first build's "VrHudCompassTarget=0" no longer applies). The "VrHudCompass" prefix keeps EntryVisible's rule.
-    {"VrHudCompassPointsAt", "VR HUD", "Compass target", Column::Weapons, Kind::Choice, &kVrHudCompassTarget, 0, 2, 1, 0, "", gCompassNote, 0, 1,
+    // (2026-12-16 evening: value 2 is "Priority" -- mgr+0x108 was the looked-at marker, not the route -- and the default under
+    // a NEW key again, "VrHudCompassMode": the saved "VrHudCompassPointsAt=1" (Picked) no longer applies.)
+    {"VrHudCompassMode", "VR HUD", "Compass target", Column::Weapons, Kind::Choice, &kVrHudCompassTarget, 0, 2, 1, 0, "", gCompassNote, 0, 1,
      kCompassTargetNames},
-    {"VrHudCompassNext", "VR HUD", "Next compass target", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "Picked: farther"},
-    {"VrHudCompassPrev", "VR HUD", "Previous compass target", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "Picked: nearer"},
+    // (2026-12-17, THE SWIPE CYCLE) Next / Previous step round [Auto, marker 1..n] in every mode -- the watch's swipe's path; from
+    // Auto they start at the marker it shows (review: the first Next used to re-pick Auto's own target).
+    {"VrHudCompassNext", "VR HUD", "Next compass target", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "the marker after the one shown (= the swipe)"},
+    {"VrHudCompassPrev", "VR HUD", "Previous compass target", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "the one before (= a hold on the watch)"},
+    // COMPASS SWIPE (settings.h, 2026-12-17): the gun hand's quick grip on the watch; its tuning rows only with it on (EntryVisible:
+    // the "VrHudCompassGrab" prefix). The quick-grip time is the wrist screen's "Page swap: quick grip within" (shared).
+    {"VrHudCompassGrab", "VR HUD", "Compass swipe: quick grip on the watch", Column::Weapons, Kind::Toggle, &kVrHudCompassGrab, 0, 1, 1, 0, "",
+     "gun hand: tap next, 0.6 s hold back"},
+    {"VrHudCompassGrabMarginCm", "VR HUD", "Compass swipe: box past the edges", Column::Weapons, Kind::Float, &kVrHudCompassGrabMarginCm, 0.0f, 10.0f, 0.5f,
+     1, "cm", nullptr},
+    {"VrHudCompassGrabDepthCm", "VR HUD", "Compass swipe: box depth", Column::Weapons, Kind::Float, &kVrHudCompassGrabDepthCm, 2.0f, 30.0f, 0.5f, 1, "cm",
+     "through the watch"},
+    {"VrHudCompassGrabPriority", "VR HUD", "Compass swipe: priority", Column::Weapons, Kind::Int, &kVrHudCompassGrabPriority, 0, 10, 1, 0, "",
+     "slots 3-6, NVG 7, page swap 8"},
+    // MARKER CATEGORIES (settings.h kMarkerCatNames, 2026-12-16 evening; user: "there was 260+ markers ... We need a way to
+    // limit it to categories"): what the compass and the wrist Markers page may use -- a grid of 4, lit = used (the array's
+    // order, appended, never reordered). The "VrHudMarkers" prefix: shown with the compass or the Markers page on.
+    {"VrHudMarkersGameCompass", "VR HUD", "Markers: only on the game's compass", Column::Weapons, Kind::Toggle, &kVrHudMarkersGameCompass, 0, 1, 1, 0, "",
+     "and in a category lit below"},
+    {"VrHudMarkersObjective", "VR HUD", "Objective", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[0], 0, 1, 1, 0, "", nullptr, 4},
+    {"VrHudMarkersBeacon", "VR HUD", "Beacon", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[1], 0, 1, 1, 0, "", nullptr, 4},
+    {"VrHudMarkersPing", "VR HUD", "Ping", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[2], 0, 1, 1, 0, "", nullptr, 4},
+    {"VrHudMarkersMission", "VR HUD", "Missions", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[3], 0, 1, 1, 0, "", nullptr, 4},
+    {"VrHudMarkersPerson", "VR HUD", "People", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[4], 0, 1, 1, 0, "", nullptr, 4},
+    {"VrHudMarkersPlace", "VR HUD", "Places", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[5], 0, 1, 1, 0, "", nullptr, 4},
+    {"VrHudMarkersService", "VR HUD", "Services", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[6], 0, 1, 1, 0, "", nullptr, 4},
+    {"VrHudMarkersOther", "VR HUD", "Other", Column::Weapons, Kind::Toggle, &kVrHudMarkerCat[7], 0, 1, 1, 0, "", nullptr, 4},
     {"VrHudWatchRightCm", "VR HUD", "Watch right", Column::Weapons, Kind::Float, &kVrHudWatchCm[0], -20.0f, 20.0f, 0.5f, 1, "cm",
      "right hand's; mirrored on the left"},
     {"VrHudWatchUpCm", "VR HUD", "Watch up", Column::Weapons, Kind::Float, &kVrHudWatchCm[1], -20.0f, 20.0f, 0.5f, 1, "cm", nullptr},
@@ -677,6 +748,45 @@ const Entry kEntries[] = {
     {"VrHudWatchWidthCm", "VR HUD", "Watch width", Column::Weapons, Kind::Float, &kVrHudWatchWidthCm, 2.0f, 20.0f, 0.5f, 1, "cm", nullptr},
     {"VrHudWatchLook", "VR HUD", "Show only when looked at", Column::Weapons, Kind::Toggle, &kVrHudWatchLook, 0, 1, 1, 0, "",
      "face within 40 deg of your eyes"},
+    // WRIST SCREEN (settings.h, 2026-12-16): its rows only while it is on ("VrHudWrist" prefix, EntryVisible); the grab's tuning
+    // rows only with "Page swap" on. The page choice's values are appended, never reordered.
+    {"VrHudWrist", "VR HUD", "Wrist screen (off-hand inner wrist)", Column::Weapons, Kind::Toggle, &kVrHudWrist, 0, 1, 1, 0, "", gVrHudWristNote},
+    {"VrHudWristPage", "VR HUD", "Wrist screen page", Column::Weapons, Kind::Choice, &kVrHudWristPage, 0, kVrHudWristPages - 1, 1, 0, "",
+     "or a quick grip on it (gun hand)", 0, 1, kVrHudWristPageNames},
+    {"VrHudWristNext", "VR HUD", "Wrist screen: next page", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "skips pages turned off"},
+    {"VrHudWristPrev", "VR HUD", "Wrist screen: previous page", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", nullptr},
+    {"VrHudWristPageWeapon", "VR HUD", "Page: Weapon", Column::Weapons, Kind::Toggle, &kVrHudWristPageOn[0], 0, 1, 1, 0, "",
+     "rounds, sight, fire mode, vision"},
+    {"VrHudWristPageStatus", "VR HUD", "Page: Status", Column::Weapons, Kind::Toggle, &kVrHudWristPageOn[1], 0, 1, 1, 0, "",
+     "stance, vehicle, facing, grid"},
+    {"VrHudWristPageMarkers", "VR HUD", "Page: Markers", Column::Weapons, Kind::Toggle, &kVrHudWristPageOn[2], 0, 1, 1, 0, "",
+     "the nearest markers; runs the compass scan"},
+    {"VrHudWristPageSlots", "VR HUD", "Page: Slots", Column::Weapons, Kind::Toggle, &kVrHudWristPageOn[3], 0, 1, 1, 0, "",
+     "the grip slots' actions"},
+    {"VrHudWristRightCm", "VR HUD", "Wrist screen right", Column::Weapons, Kind::Float, &kVrHudWristCm[0], -20.0f, 20.0f, 0.5f, 1, "cm",
+     "right hand's; mirrored on the left"},
+    {"VrHudWristUpCm", "VR HUD", "Wrist screen up", Column::Weapons, Kind::Float, &kVrHudWristCm[1], -20.0f, 20.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudWristBackCm", "VR HUD", "Wrist screen back", Column::Weapons, Kind::Float, &kVrHudWristCm[2], -20.0f, 40.0f, 0.5f, 1, "cm", "toward the elbow"},
+    {"VrHudWristYawDeg", "VR HUD", "Wrist screen turn", Column::Weapons, Kind::Float, &kVrHudWristYawDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+     "-90 = the palm side"},
+    {"VrHudWristTiltDeg", "VR HUD", "Wrist screen tilt", Column::Weapons, Kind::Float, &kVrHudWristTiltDeg, -90.0f, 90.0f, 5.0f, 0, "deg", nullptr},
+    {"VrHudWristRollDeg", "VR HUD", "Wrist screen roll", Column::Weapons, Kind::Float, &kVrHudWristRollDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+     "90 = text up toward the fingers"},
+    {"VrHudWristWidthCm", "VR HUD", "Wrist screen width", Column::Weapons, Kind::Float, &kVrHudWristWidthCm, 3.0f, 25.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudWristLook", "VR HUD", "Wrist screen only when looked at", Column::Weapons, Kind::Toggle, &kVrHudWristLook, 0, 1, 1, 0, "",
+     "face within 40 deg of your eyes"},
+    {"VrHudWristGrab", "VR HUD", "Page swap: quick grip on the screen", Column::Weapons, Kind::Toggle, &kVrHudWristGrab, 0, 1, 1, 0, "",
+     "gun hand, only while it shows"},
+    {"VrHudWristGrabTapSec", "VR HUD", "Page swap: quick grip within", Column::Weapons, Kind::Float, &kVrHudWristGrabTapSec, 0.10f, 0.50f, 0.05f, 2,
+     "s", "= the next page / marker"},
+    {"VrHudWristGrabHold", "VR HUD", "Page swap: a 0.6 s hold does", Column::Weapons, Kind::Choice, &kVrHudWristGrabHold, 0, 1, 1, 0, "",
+     "on letting go", 0, 1, kVrHudWristGrabHoldNames},
+    {"VrHudWristGrabMarginCm", "VR HUD", "Page swap: box past the edges", Column::Weapons, Kind::Float, &kVrHudWristGrabMarginCm, 0.0f, 10.0f, 0.5f, 1,
+     "cm", nullptr},
+    {"VrHudWristGrabDepthCm", "VR HUD", "Page swap: box depth", Column::Weapons, Kind::Float, &kVrHudWristGrabDepthCm, 2.0f, 30.0f, 0.5f, 1, "cm",
+     "through the screen"},
+    {"VrHudWristGrabPriority", "VR HUD", "Page swap: priority", Column::Weapons, Kind::Int, &kVrHudWristGrabPriority, 0, 10, 1, 0, "",
+     "slots 3-6, NVG 7; higher wins"},
     {"VrHudMirrorLeft", "VR HUD", "Mirror offsets on the left hand", Column::Weapons, Kind::Toggle, &kVrHudMirrorLeft, 0, 1, 1, 0, "",
      "right, turn and roll negated"},
     {"ThumbrestBumpers", "Controls", "Thumbrest double tap = LB / RB", Column::Weapons, Kind::Toggle, &kThumbrestBumpers, 0, 1, 1, 0,
@@ -1395,12 +1505,24 @@ bool EntryVisible(int i)
     {
         if (!kVrHud)
             return false;
+        // COMPASS SWIPE (2026-12-17): the quick-grip time is shared by the wrist screen's page swap and the compass swipe -- shown
+        // with either on; the swipe's tuning rows only with it on. (Before the VrHudCompass / VrHudWrist prefix rules below.)
+        if (strcmp(e.key, "VrHudWristGrabTapSec") == 0)
+            return (kVrHudWrist && kVrHudWristGrab) || (kVrHudCompass && kVrHudCompassGrab);
+        if (strncmp(e.key, "VrHudCompassGrab", 16) == 0 && strcmp(e.key, "VrHudCompassGrab") != 0)
+            return kVrHudCompass && kVrHudCompassGrab;
         if (strncmp(e.key, "VrHudPrompt", 11) == 0 && strcmp(e.key, "VrHudPrompts") != 0)
             return kVrHudPrompts;
         if (strncmp(e.key, "VrHudAmmo", 9) == 0 && strcmp(e.key, "VrHudAmmo") != 0)
             return kVrHudAmmo != 0;
         if ((strncmp(e.key, "VrHudCompass", 12) == 0 && strcmp(e.key, "VrHudCompass") != 0) || strncmp(e.key, "VrHudWatch", 10) == 0)
             return kVrHudCompass;
+        // MARKER CATEGORIES (2026-12-16 evening): with the compass or the wrist screen's Markers page (both use them).
+        if (strncmp(e.key, "VrHudMarkers", 12) == 0)
+            return kVrHudCompass || (kVrHudWrist && kVrHudWristPageOn[2]);
+        // WRIST SCREEN (2026-12-16): its rows only while it is on; the page swap's tuning rows only with "Page swap" on.
+        if (strncmp(e.key, "VrHudWrist", 10) == 0 && strcmp(e.key, "VrHudWrist") != 0)
+            return kVrHudWrist && (strncmp(e.key, "VrHudWristGrab", 14) != 0 || strcmp(e.key, "VrHudWristGrab") == 0 || kVrHudWristGrab);
         return true;
     }
     if (e.column != Column::Body)
@@ -1414,7 +1536,7 @@ bool EntryVisible(int i)
         return false;
     // SEAT ZERO (2026-12-15 batch 3): FIRST PERSON HEAD BONE's seat frame only (stereo.cpp SEAT FORWARD) -- before the GlobalBodyRow
     // rules below, which would show it everywhere.
-    if (p != 3 && (is("SeatZeroYaw") || is("SeatTurnSeconds") || is("SeatViewPitchDeg")))
+    if (p != 3 && (is("SeatZeroYaw") || is("SeatTurnSeconds") || is("SeatViewPitchDeg") || is("SeatNeckAnimPct")))
         return false;
     // HEAD MESH HIDE (settings.h, 2026-12-15 review): its rows in the first-person profiles only (Third Person: Off, masked);
     // "Unsure pieces" with "Hide head, keep accessories"; the selector rows with the Head setting on -- drawn = the dashboard
@@ -1511,6 +1633,15 @@ void Adjust(int i, int steps)
             g_compassStep.fetch_add(1);
         if (strcmp(e.key, "VrHudCompassPrev") == 0)
             g_compassStep.fetch_sub(1);
+        // WRIST SCREEN (2026-12-16): the page steps (vrhud.cpp's thread), the discovery dumps (hudsrc.cpp, game thread).
+        if (strcmp(e.key, "VrHudWristNext") == 0)
+            g_wristPageStep.fetch_add(1);
+        if (strcmp(e.key, "VrHudWristPrev") == 0)
+            g_wristPageStep.fetch_sub(1);
+        if (strcmp(e.key, "WriteHudStore") == 0)
+            g_hudStoreButton.store(true);
+        if (strcmp(e.key, "WriteInventory") == 0)
+            g_inventoryButton.store(true);
         if (strcmp(e.key, "NvgReset") == 0)
         {
             {
@@ -2034,6 +2165,9 @@ bool ConsumeMarkerListButton() { return g_markerListButton.exchange(false); }
 bool ConsumeHudOptionsButton() { return g_hudOptionsButton.exchange(false); }
 bool ConsumePromptSourcesButton() { return g_promptSourcesButton.exchange(false); } // (2026-12-16 third pass)
 int ConsumeCompassStep() { return g_compassStep.exchange(0); }
+int ConsumeWristPageStep() { return g_wristPageStep.exchange(0); } // (WRIST SCREEN, 2026-12-16)
+bool ConsumeHudStoreButton() { return g_hudStoreButton.exchange(false); }
+bool ConsumeInventoryButton() { return g_inventoryButton.exchange(false); }
 // SLOT GAME ACTIONS (settings.h): each slot's custom id in hex for its row's note (the logs all use hex).
 void RefreshSlotGameIdNotes()
 {

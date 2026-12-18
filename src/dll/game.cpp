@@ -12,6 +12,7 @@
 #include "perf.h"
 #include "viewsteer.h"
 #include "vr_input.h"
+#include "vrhud.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -1179,13 +1180,17 @@ void CountRefresh(uintptr_t global)
 // pose holds is settled live.) Only memory reads: no game calls, no pool. A one-time BONE DUMP goes to the log for
 // naming the bones offline (skeleton header, the 16-byte bone records, the rig's IK table and bone-ID list).
 
-uintptr_t ExactLocalPose(uintptr_t entity, uintptr_t* ownerOut, uintptr_t* compOut)
+// (2026-12-16 review) pages: when given (census scan hits, which may be stale), every hop is page-checked first, so a guarded
+// read never strips a PAGE_GUARD bit.
+uintptr_t ExactLocalPose(uintptr_t entity, uintptr_t* ownerOut, uintptr_t* compOut, PageCache* pages = nullptr)
 {
     uintptr_t comps = 0, table = 0, comp = 0, owner = 0, local = 0;
     unsigned short count = 0, index = 0xFFFF;
-    if (!Read(entity + 0x90, &comps) || !comps || !Read(entity + 0x9A, &count) || !Read(entity + 0xA8, &table) || !table ||
-        !Read(table + 0x10, &index) || index == 0xFFFF || index >= count || !Read(comps + 8 * static_cast<uintptr_t>(index), &comp) ||
-        !comp || !Read(comp + 0xF0, &owner) || !owner || !Read(owner + 0x1F8, &local))
+    auto ok = [&](uintptr_t a, size_t sz) { return !pages || pages->Ok(a, sz); };
+    if (!ok(entity + 0x90, 0x20) || !Read(entity + 0x90, &comps) || !comps || !Read(entity + 0x9A, &count) || !Read(entity + 0xA8, &table) ||
+        !table || !ok(table + 0x10, 2) || !Read(table + 0x10, &index) || index == 0xFFFF || index >= count ||
+        !ok(comps + 8 * static_cast<uintptr_t>(index), 8) || !Read(comps + 8 * static_cast<uintptr_t>(index), &comp) || !comp ||
+        !ok(comp + 0xF0, 8) || !Read(comp + 0xF0, &owner) || !owner || !ok(owner + 0x1F8, 8) || !Read(owner + 0x1F8, &local))
         return 0;
     *ownerOut = owner;
     *compOut = comp;
@@ -2141,7 +2146,7 @@ struct IkShared
     float crouchDrop = 0.0f;                    // CROUCH IK: the head drop the body made this frame (m)
     float leanShift[3] = {};                    // LEAN + CROUCH IK: how far they moved the head this frame (character frame, m)
     bool chestValid = false;
-    float chestPos[3] = {}, bodyFwd[3] = {0, 1, 0}, bodyUp[3] = {0, 0, 1}, holsterChestPos[3] = {};
+    float chestPos[3] = {}, bodyFwd[3] = {0, 1, 0}, bodyUp[3] = {0, 0, 1};
     // BODY SLOTS (settings.h): each box's centre in the character's frame and the boxes' rotation (the body's facing), from the
     // last stage; the slot each hand holds (-1 none).
     float slotCenter[settings::kSlotCount][3] = {};
@@ -4217,6 +4222,13 @@ struct Ours
 uintptr_t g_entity = 0;      // the player entity everything below belongs to
 std::vector<Cur> g_cur;      // its mesh pieces, read this frame
 std::vector<Piece> g_pieces; // the decisions (rebuilt on a change)
+// (SCENE DOUBLE head hide, 2026-12-17 review) the head piece ids the USER's own profile hides (want && headPath, sorted) from the
+// last Rebuild made with the user's own settings (no temporary profile in force, or the cutscene head view's user set) -- while a
+// temporary profile's rebuild is in force (Third Person: head mode 0, no head pieces) the scene double's hide takes these, so its
+// head is hidden on the very frame the eyes enter (gSceneHeadView, and with it the user set, only rises later that frame).
+std::vector<uint64_t> g_userHeadIds;
+bool g_userHeadIdsOk = false; // (one such rebuild this session)
+bool g_piecesUser = false;    // g_pieces was built with the user's own settings
 std::vector<Ours> g_ours;    // the pieces whose hide bit WE set
 uint64_t g_setSig = 0, g_cfgSig = 0, g_logSig = 0;
 long long g_skelSig = -1;
@@ -4629,6 +4641,18 @@ void Rebuild(bool userSet, int headMode)
             }
         }
         g_pieces.push_back(p);
+    }
+    // (SCENE DOUBLE head hide: the user's own head piece ids, kept for a temporary profile's frames -- g_userHeadIds above)
+    g_piecesUser = userSet || !gTemporaryProfile;
+    if (g_piecesUser)
+    {
+        g_userHeadIds.clear();
+        for (const Piece& p : g_pieces)
+            if (p.want && p.headPath)
+                g_userHeadIds.push_back(p.id);
+        std::sort(g_userHeadIds.begin(), g_userHeadIds.end());
+        g_userHeadIds.erase(std::unique(g_userHeadIds.begin(), g_userHeadIds.end()), g_userHeadIds.end());
+        g_userHeadIdsOk = true;
     }
     PublishHeadPieces();
     LogListing(headMode);
@@ -5342,23 +5366,38 @@ bool GunBoneInGunFrame(uintptr_t gunEnt, uint32_t hash, Xf* out, int* index)
 // ==== MANUAL RELOAD (2026-12-02, user: "bring over ... the manual reloading. Breakpoint, during reload and the
 // magazine is dropped, actually instantiates a magazine mesh ... I would like to reuse that system"; "pull new
 // magazines from the existing chest rigs rather than thin air") ====
-// The off hand's grip at the gun's magazine (its skeleton's wb-Magazine, found by hash: every weapon that has one)
-// takes it; it slides down the magwell line and past kMagPullCm is free in the hand (2026-12-03, MOHW's path). Brought
-// back it reseats with no reload; let go anywhere else it drops, and only then is the game's own reload started (a tap
-// of X on the VR pad; its animation is never requested: ANIMATION REQUESTS). Firing is blocked until a magazine is
-// seated: the off hand's grip in the pouch zone (ahead of / below Spine2) takes one -- the gun's magazine bone
-// (wb-Magazine's top ancestor under the gun's body, bone 10 on the rifle) is moved to the hand, the piece shown,
-// snapped by kPouchSnap -- and slid in along the magwell line it seats (kMagLockRangeCm / kMagSeatRangeCm), the
-// reload action finished there. Let go on the way = dropped (take another).
-// The magazine PIECE (for hiding): learned from the game's own reloads -- the gun's only mesh piece that sets bit
+// The flow (ManualReloadFrame; MOHW's path, 2026-12-03). The magazine is the gun skeleton's wb-Magazine (found by hash:
+// every weapon that has one); the bone moved is its top ancestor under the gun's body (bone 10 on the rifle).
+//  - GRAB: the off hand's grip in the magazine box (WEAPON PROFILES, on the magazine's seated place). Firing is blocked
+//    from here until the magazine is back in or a new one is seated.
+//  - PULL: it slides down the magwell line with the hand (kMagPullForceCm stretch; 0 = exactly with the hand) and past
+//    kMagPullCm is free in the hand (also let go / pulled away past halfway); let go earlier it stays in; pushed back
+//    after moving out it clicks in, still held.
+//  - IN THE HAND: THE MAGWELL SNAP (kMagwellSnap) eases it into the hand's hold as it clears the magwell. Brought back to
+//    the magwell it reseats with no reload (user: "reseat a magazine that isn't empty, rather than be forced to toss
+//    it"). Let go anywhere else it flies from the hand (MAGAZINE FLIGHT, Throw strength) and the game's reload is asked
+//    for (a tap of X on the VR pad).
+//  - POUCH: once the old one is gone the gun's piece rests on the pouch slot (POUCH MAGAZINE); the off hand's grip in the
+//    pouch slot's box takes it, snapped by kPouchSnap (THE POUCH SNAP). Slid in along the magwell line it seats
+//    (kMagRangeCm / kMagLockRangeCm / kMagSeatRangeCm); let go on the way = dropped (take another).
+//  - SEAT: SEATED HOLD (2.5 s at the seated place), and FINISH AT THE SEAT ends the reload action (the ammo refill; user:
+//    the new magazine "can't be seated before the reload finishes").
+// Two paths, by whether our write of the moved bone holds at the gun's / the player's stages (gunHook, GUN MAGAZINE IN
+// THE HAND): with it the gun's own piece rides the hand and the reload is asked at the let-go (a reseat needs none);
+// without it (the fallback, e.g. a pull on a newly seen gun before the write is seen to hold) the reload is asked at once
+// when the magazine comes free, the piece is hidden and the game's dropped magazine is searched for (DROPPED MAGAZINE,
+// DroppedMag). With No game reload animation (kReloadAnimBlock; user: "stop the animation from happening not fight it")
+// the reload's animation request is dropped when its action is found. THE GAME DIDN'T RELOAD puts the magazine back
+// when no reload starts.
+// The magazine PIECE (hidden / shown): learned from the game's own reloads -- the gun's only mesh piece that sets bit
 // 0x02 for ~0.3 s (live 12:07 / 12:11 / 13:40 / 13:59: piece 2, resource id 0x181B2D0A1EA, A1 -> A3 -> A1) -- kept
-// in bpvr_magazines.txt by resource id.
+// in bpvr_magazines.txt by resource id; else picked by its bone list (MAGAZINE PIECE FROM ITS BONES).
 uint64_t MeshResourceId(uintptr_t comp);
 constexpr uint32_t kHashMagazine = 0xB1EAD5FE; // wb-Magazine (CRC32; wb-Magwell 0x1F27D31F is bone 12 on the rifle)
 std::atomic<bool> g_reloadBlockFire{false};
 std::atomic<unsigned long long> g_reloadPressUntil{0};
 // MAGAZINE DROP HOLD (MagDropFrame): ManualReloadFrame says whether the off hand has the pulled magazine (and which hand
-// is the off one); the STACK CATCH gives this pull's reload action.
+// is the off one); the STACK CATCH (or the reload animation drop, SigHit) gives this pull's reload action.
 std::atomic<bool> g_mdWantHold{false};
 std::atomic<int> g_mdOff{0};
 std::atomic<uintptr_t> g_mdAction{0};
@@ -5375,17 +5414,15 @@ std::atomic<bool> g_reloadSeatPending{false};
 // so it spawned the old magazine from the hand and hid the piece (now the new magazine). Set at a pouch grab before the
 // game's drop: MagDropFrame cancels that drop (+0x154 = 8) when it comes. Cleared at each pull.
 std::atomic<bool> g_mdCancelDrop{false};
-std::atomic<unsigned long long> g_reloadSeatAt{0};
 bool IsReloadAction(uintptr_t o);
-// RELOAD ACTION ALIVE (2026-12-15, review game-1 F5). g_mdAction (the STACK CATCH's reload action) is kept from the
-// catch to the next reload press, and FINISH AT THE SEAT called the game's own finish on it (or wrote its timer) checked
-// only by its vtable -- which a freed action may still hold (ours, g_mdVtCopy, included). A gameplay action lives in its
-// ACTION MANAGER (FUNCTION_MAP "Play animation search": action +0x38 = the manager, vtable GRB.exe+48CE330; its update
-// walks +0x20 (u16 count +0x2A) and the lists +0x78 / +0x88 / +0x98 (pointer, u16 count +0xA)); live 12-14 19:27-19:59
-// (action watch) the held reload action stayed in those lists from the catch to the seat and left them one frame
-// after it. So: 1 = listed in its manager now; 0 = not found there (or +0x38 doesn't read as a manager); -1 = not a
-// reload action any more (freed / reused). The caller treats 0 as gone only for an action it saw listed before, so a
-// layout this misreads falls back to the vtable test alone (the behaviour before). Reads only.
+// RELOAD ACTION ALIVE (2026-12-15, review game-1 F5): is g_mdAction (kept from its catch to the next reload press) still
+// a live action? FINISH AT THE SEAT calls its finish (or writes its timer), and a vtable test alone passes a freed action
+// (ours, g_mdVtCopy, included). A gameplay action lives in its ACTION MANAGER (FUNCTION_MAP "Play animation search":
+// action +0x38 = the manager, vtable GRB.exe+48CE330; its update walks +0x20 (u16 count +0x2A) and the lists +0x78 /
+// +0x88 / +0x98 (pointer, u16 count +0xA)); live 12-14 19:27-19:59 the held reload action stayed in those lists from the
+// catch to the seat and left them one frame after it. 1 = listed in its manager now; 0 = not found there (or +0x38
+// doesn't read as a manager); -1 = not a reload action any more (freed / reused). The caller treats 0 as gone only for an
+// action it saw listed before, so a misread layout falls back to the vtable test alone. Reads only.
 int ReloadActionListed(uintptr_t act)
 {
     if (!act || !IsReloadAction(act))
@@ -5412,9 +5449,6 @@ int ReloadActionListed(uintptr_t act)
     return 0;
 }
 extern std::atomic<uintptr_t> g_sigBlockedAction; // NO GAME RELOAD ANIMATION, below
-// SKIP TO THE DROP: removed 2026-12-03 (user: no animation speedups; the reload animation is not requested at all now).
-std::atomic<unsigned long long> g_reloadFastUntil{0};
-std::atomic<long long> g_reloadFastCalls{0};
 std::vector<uint64_t> g_magIds;
 
 // HAND HISTORY (2026-12-03, user: the released magazine "falls from my hand, but does not use my hand's velocity"): the
@@ -5508,11 +5542,6 @@ struct GunMagEdit
     int bone = -1;
     bool want = false;
     float target[7] = {}; // the moved bone in the gun's model frame: position, rotation
-    long long applied[kEditPoints] = {}, failed = 0;
-    // Live 10:35 (user: no visual difference): "no animation component on the gun entity" -- the gun's pose isn't
-    // updated by a component of its own (maybe inside the player's animation), so the target is also applied after
-    // each of the PLAYER's points. The frame callback checks whether the last write survived (lastLocal).
-    long long viaPlayer[kEditPoints] = {};
     // MAGAZINE FLIGHT (ManualReloadFrame -> MagDropFrame): after the let-go the gun's piece flies on (gravity) until the
     // game's drop spawns the real one at it; the drop takes this velocity / spin (per 1/90 s), and once it is released
     // the flight stops advancing so the drop's (bone - +0x100) / dt is exactly it.
@@ -5520,45 +5549,20 @@ struct GunMagEdit
     float flightVel[3] = {}, flightStep[4] = {0, 0, 0, 1};
     std::vector<int> restBones;    // MAGAZINE FROZEN IN THE HAND: the moved bone's subtree, and its locals at rest
     std::vector<float> restLocals; // (8 floats per bone)
+    // Live 10:35 (user: no visual difference): "no animation component on the gun entity" -- the gun's pose isn't
+    // updated by a component of its own (maybe inside the player's animation), so the target is also applied after
+    // each of the PLAYER's points. The frame callback checks whether the last write survived (lastLocal).
     float lastLocal[8] = {};
     bool haveLast = false;
     int lastPoint = -1;
     bool lastViaPlayer = false;
-    long long survived = 0, lost = 0;
 };
 GunMagEdit g_gunMag;
 std::atomic<uintptr_t> g_gunAnimComp{0};
 // The gun's piece follows our writes (ManualReloadFrame's survival check): the drop is then made from the gun's own
 // magazine bone (where the visible magazine is), not retargeted to the hand's Prop bone.
 std::atomic<bool> g_gunMagFollows{false};
-bool InstallGunMagHook(uintptr_t gunEnt, uintptr_t owner, uintptr_t playerEnt, uintptr_t playerOwner); // after the player's hooks (InstallEvalHook)
-
-// "(gun's / player's <point> N, ...; N failed; survived N of M)" since the last call, then reset.
-std::string GunMagCounts()
-{
-    std::lock_guard<std::mutex> lock(g_gunMag.m);
-    std::string out = "(";
-    bool any = false;
-    for (int p = 0; p < kEditPoints; ++p)
-        for (int via = 0; via < 2; ++via)
-        {
-            long long& n = via ? g_gunMag.viaPlayer[p] : g_gunMag.applied[p];
-            if (!n)
-                continue;
-            char b[96];
-            snprintf(b, sizeof(b), "%s%s %s %lld", any ? ", " : "", via ? "player's" : "gun's", kEditPointNames[p], n);
-            out += b;
-            any = true;
-            n = 0;
-        }
-    char b[160];
-    snprintf(b, sizeof(b), "%s%lld failed; the last write survived to the frame callback in %lld of %lld frames)", any ? "; " : "none ran; ",
-             g_gunMag.failed, g_gunMag.survived, g_gunMag.survived + g_gunMag.lost);
-    out += b;
-    g_gunMag.failed = 0;
-    g_gunMag.survived = g_gunMag.lost = 0;
-    return out;
-}
+bool InstallGunMagHook(uintptr_t gunEnt, uintptr_t owner); // after the player's hooks (InstallEvalHook)
 
 void LoadMagIds()
 {
@@ -5940,22 +5944,19 @@ uintptr_t MagPieceByBones(uintptr_t gunEnt, int magBone, int moveBone, char* why
 
 // DROPPED MAGAZINE (2026-12-02, user, live 17:23-17:24: "a moment later an animation spits a magazine from near the
 // well to the ground where it stays visible. Can we intercept that mesh?"). The game's reload spawns a magazine
-// entity of its own; its mesh component (vtable GRB.exe+45E2BD0) should share the gun's magazine piece's resource
-// ([piece+0x38]). A background search for that resource pointer finds the new component (one the baseline -- taken
-// when the gun is first seen -- doesn't have; first in the memory regions of the gun's own components, then
-// everywhere), then its entity (component list +0x90, count +0x9A). settings::kDroppedMag 1: the entity's transform
-// block (EntityTransform: rotation rows +0x40 / +0x50 / +0x60, position doubles +0x20) is written each frame to keep
-// it in the off hand until the grip is let go; 2: hidden (+0x58 bit 0x02).
+// entity of its own. A background search (DropSearchThread, below) finds it by its entity signature against a
+// baseline of the entities already there (DropBaselineThread, taken once per magazine mesh resource [piece+0x38]); the
+// first idea, a new component sharing the gun magazine piece's resource, found nothing (live 18:06, below).
+// settings::kDroppedMag 1: the entity's transform block (EntityTransform: rotation rows +0x40 / +0x50 / +0x60, position
+// doubles +0x20) is written each frame to keep it in the off hand until the grip is let go; 2: hidden (+0x58 bit 0x02).
 struct DropFind
 {
     uintptr_t comp = 0, entity = 0;
     unsigned long long ms = 0;
-    bool full = false;
 };
 std::atomic<bool> g_dropBaselineRunning{false};
 std::atomic<unsigned long long> g_dropSearchId{0};
 std::mutex g_dropMutex;
-std::vector<uintptr_t> g_dropKnown; // components with the magazine's resource that aren't the new one (under g_dropMutex)
 uintptr_t g_dropBaselineRes = 0;
 DropFind g_dropFound;
 unsigned long long g_dropFoundId = 0;
@@ -5970,7 +5971,10 @@ bool RegionOf(uintptr_t a, Region* out)
     return true;
 }
 
-// Every 8-aligned qword equal to one of `values` (sorted), in `regions` or (nullptr) all private read-write memory.
+// Every 8-aligned qword equal to one of `values` (sorted), in `regions` or (nullptr) all private read-write memory. (2026-12-17
+// review: a region is queried again right before it is scanned and only its committed private exactly-PAGE_READWRITE runs are
+// read, as the whole-memory pass takes them -- a remembered region released and reused since, e.g. for a thread's stack with its
+// PAGE_GUARD page, is never read blind. Both users: the scene double's hint regions and the dropped magazine's.)
 void ScanSorted(const std::vector<uint64_t>& values, const std::vector<Region>* regions, std::vector<uintptr_t>& hits, size_t maxHits)
 {
     if (values.empty())
@@ -5995,8 +5999,27 @@ void ScanSorted(const std::vector<uint64_t>& values, const std::vector<Region>* 
         }
     };
     if (regions)
+    {
         for (const Region& r : *regions)
-            scan(r.first, r.second);
+        {
+            const uintptr_t end = r.first + r.second;
+            uintptr_t at = r.first;
+            MEMORY_BASIC_INFORMATION mbi{};
+            while (at < end && hits.size() < maxHits && VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi)) == sizeof(mbi))
+            {
+                const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress), runEnd = base + mbi.RegionSize;
+                if (runEnd <= at)
+                    break;
+                if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_READWRITE && base != reinterpret_cast<uintptr_t>(buffer))
+                {
+                    const uintptr_t from = std::max(at, base), to = std::min(end, runEnd);
+                    if (to > from)
+                        scan(from, static_cast<size_t>(to - from));
+                }
+                at = runEnd;
+            }
+        }
+    }
     else
     {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -6027,51 +6050,6 @@ bool EntityHolds(uintptr_t e, uintptr_t comp)
             return true;
     }
     return false;
-}
-
-// The entity whose component list holds `comp`: a pointer in the component (or one level further), else a search for
-// the list (`scan`: the component's address in memory, then a [entity+0x90] pointing at the start of that list).
-uintptr_t EntityOfComp(uintptr_t comp, bool scan, const char** how)
-{
-    for (uintptr_t off = 0x8; off < 0x60; off += 8)
-    {
-        uintptr_t p = 0;
-        if (!Read(comp + off, &p) || !p)
-            continue;
-        if (EntityHolds(p, comp))
-        {
-            *how = "a pointer in the component";
-            return p;
-        }
-        for (uintptr_t o2 = 0; o2 < 0x40; o2 += 8)
-        {
-            uintptr_t q = 0;
-            if (Read(p + o2, &q) && EntityHolds(q, comp))
-            {
-                *how = "two pointers from the component";
-                return q;
-            }
-        }
-    }
-    if (!scan)
-        return 0;
-    std::vector<uintptr_t> hits;
-    ScanSorted({comp}, nullptr, hits, 32);
-    std::vector<uint64_t> bases;
-    for (uintptr_t h : hits)
-        for (uintptr_t i = 0; i < 256; ++i)
-            bases.push_back(h - 8 * i);
-    std::sort(bases.begin(), bases.end());
-    bases.erase(std::unique(bases.begin(), bases.end()), bases.end());
-    std::vector<uintptr_t> lists;
-    ScanSorted(bases, nullptr, lists, 256);
-    for (uintptr_t l : lists)
-        if (EntityHolds(l - 0x90, comp))
-        {
-            *how = "a search for its component list";
-            return l - 0x90;
-        }
-    return 0;
 }
 
 // Live 18:06-18:08 (17:59 build): no new component shared the gun magazine's mesh after 5 reloads -- the dropped
@@ -6170,7 +6148,7 @@ void DropSearchThread(unsigned long long id, uintptr_t gunEnt, std::vector<Regio
         Region rg;
         if (RegionOf(e, &rg) && rg.second <= 0x10000000 && std::find(g_dropHintRegions.begin(), g_dropHintRegions.end(), rg) == g_dropHintRegions.end())
             g_dropHintRegions.push_back(rg);
-        g_dropFound = {mesh, e, GetTickCount64() - t0, full};
+        g_dropFound = {mesh, e, GetTickCount64() - t0};
         g_dropFoundId = id;
     };
     auto candidate = [&](uintptr_t e, uintptr_t* mesh, double* dist) {
@@ -6332,8 +6310,6 @@ float Dist3(const float a[3], const float b[3])
     return std::sqrt(x * x + y * y + z * z);
 }
 
-// Called from the frame function's GUN GRIP block (g_ikMutex held). Returns true while it has the off hand (the
-// two-handed grip doesn't take that press).
 // BODY SLOTS (settings.h): which slot a hand at p (character frame) would take -- inside its box, the highest priority x
 // active (0 never); -1 none. Active: something there to grab -- the pouch only while the gun waits for a magazine
 // (MANUAL RELOAD's kEmpty); the others always for now (their weapons / gear aren't traced yet).
@@ -6525,7 +6501,10 @@ void PouchCentre(const IkShared& s, float out[3])
 // attachments" on, MANUAL RELOAD's magazine / pouch, the two-handed grip or the pistol-grip hand switch, an attachment's action;
 // (BodySlotsFrame, either hand) the NVG grab -- a hold past its tap time falls through to the slot under the hand -- then the
 // body slots. Before batch 3 BodySlotsFrame skipped only the two-handed grip's hand: a magazine grab or an attachment drag in a
-// stomach / chest box also took that slot.
+// stomach / chest box also took that slot. (2026-12-16) The wrist screen's page swap: BodySlotsFrame, the gun hand only, before the
+// NVG grab when its priority is higher (appended: the values are only logged by name). (2026-12-17) The compass watch's swipe
+// sits where the wrist's page swap does: BodySlotsFrame, the gun hand only, before the NVG grab when its priority is higher --
+// and with the hand in both boxes, one of the two by priority (a tie: the nearer box).
 enum PressTaker
 {
     kByNone = 0,
@@ -6536,9 +6515,11 @@ enum PressTaker
     kByAttachAction,
     kByNvgGrab,
     kBySlot,
+    kByWristScreen,
+    kByCompassSwipe,
 };
 const char* const kPressTakerNames[] = {"nothing", "an attachment's drag", "the magazine / pouch", "the two-handed grip", "the pistol grip (hand switch)",
-                                        "an attachment's action", "the NVG grab", "a grip slot"};
+                                        "an attachment's action", "the NVG grab", "a grip slot", "the wrist screen's page swap", "the compass watch's swipe"};
 void TakePress(IkShared& s, int side, int by)
 {
     if (side < 0 || side > 1 || s.pressTaken[side])
@@ -6554,6 +6535,36 @@ const char* PressTakerName(int by) { return by >= 0 && by < static_cast<int>(siz
 // the vision taps: NvgGrabFrame (GameFrame, the game thread, outside g_ikMutex). s.slotHeld[side] = kSlotNvg while a hand is on
 // the goggles (no pad mask; the gun-hand rule and the slot view ignore it).
 constexpr int kSlotNvg = -2;
+// WRIST SCREEN (2026-12-16; settings.h kVrHudWrist, vrhud.h): s.slotHeld[gun hand] = kSlotWrist while the gun hand grips the
+// screen's page-swap box -- like kSlotNvg: no pad mask, no slot view box (the overlay budget), slotKeeps treats it as held.
+constexpr int kSlotWrist = -3;
+// COMPASS SWIPE (2026-12-17; settings.h kVrHudCompassGrab, hudsrc.h SwipeCompass): s.slotHeld[gun hand] = kSlotCompass while the
+// gun hand grips the compass watch's box -- as kSlotWrist: no pad mask, no slot view box (the overlay budget), slotKeeps treats
+// it as held.
+constexpr int kSlotCompass = -4;
+// A GRAB BOX ON AN OFF-HAND PANEL (the wrist screen's page swap 2026-12-16, the compass watch's swipe 2026-12-17): the panel's
+// offset op / oq in the off controller's own frame (OpenVR axes; vrhud::WristPanelOffset / WatchPanelOffset -- the one formula
+// vrhud places the overlay with) on that controller's own pose oc.ctrlPos / ctrlRot (its tracking origin, character frame, rig
+// axes) -- OpenVR -> rig axes, its centre 1 cm out of the face, its size the panel's plus the margin each way by the depth (box
+// axes: x the panel's right, y into the panel, z its up; InGunBox).
+void PanelGrabBox(const IkHand& oc, const float op[3], const float oq[4], float wM, float hM, float marginCm, float depthCm, float center[3], float q[4],
+                  float sizeCm[3])
+{
+    float pr[3], qr[4], out[3], d[3];
+    vrhud::OpenVrToRig(op, oq, pr, qr);
+    const float push[3] = {0.0f, -0.01f, 0.0f}; // (rig local -Y = OpenVR local +Z: out of the face, toward the eyes)
+    QuatRotate(qr, push, out);
+    for (int k = 0; k < 3; ++k)
+        pr[k] += out[k];
+    QuatRotate(oc.ctrlRot, pr, d);
+    for (int k = 0; k < 3; ++k)
+        center[k] = oc.ctrlPos[k] + d[k];
+    QuatMul(oc.ctrlRot, qr, q);
+    NormalizeQuat(q);
+    sizeCm[0] = wM * 100.0f + 2.0f * marginCm;
+    sizeCm[1] = depthCm;
+    sizeCm[2] = hM * 100.0f + 2.0f * marginCm;
+}
 // BodySlotsFrame -> NvgGrabFrame: a quick grip (0x80000000 | hand << 16 | held ms), when; the pad path's d-pad right until
 // (SlotPadButtons); the last tap (the view's "held" for 0.3 s).
 std::atomic<uint32_t> g_nvgGrabAsk{0};
@@ -6679,6 +6690,46 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             }
         }
     };
+    // WRIST SCREEN (2026-12-16; settings.h kVrHudWrist, research scratchpad trace2/wrist.md "Page swap"): the page-swap box on the
+    // off hand's screen, built from vrhud::WristPanelOffset (the one formula vrhud places the overlay with) on the off controller's
+    // own pose (s.target[off].ctrlPos / ctrlRot: its tracking origin, character frame, rig axes) -- OpenVR -> rig axes, its centre
+    // 1 cm out of the face, its size the screen's plus the margin each way by the depth (box axes: x the screen's right, y into
+    // the screen, z its up). Live only while vrhud shows the screen (vrhud::WristShown: stamped within 150 ms) with "Page swap" on;
+    // only the GUN hand takes it (the screen rides the other forearm). Its press: below, before the NVG grab.
+    const int wristOff = 1 - s.weaponSide;
+    bool wristValid = false;
+    float wristCenter[3] = {}, wristQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, wristSizeCm[3] = {};
+    static unsigned long long wristPressAt[2] = {};
+    if (settings::kVrHud && settings::kVrHudWrist && settings::kVrHudWristGrab && settings::kVrHudWristGrabPriority > 0 && settings::FirstPersonFeatures() &&
+        wristOff >= 0 && wristOff <= 1 && s.target[wristOff].ctrlValid && vrhud::WristShown())
+    {
+        float op[3], oq[4];
+        float wM = 0.08f, hM = 0.06f;
+        vrhud::WristPanelOffset(wristOff, op, oq, &wM, &hM);
+        PanelGrabBox(s.target[wristOff], op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
+                     std::clamp(settings::kVrHudWristGrabDepthCm, 2.0f, 30.0f), wristCenter, wristQ, wristSizeCm);
+        wristValid = true;
+    }
+    // COMPASS SWIPE (2026-12-17; settings.h kVrHudCompassGrab, user: "add a grip box to swipe though the markers just like our touch
+    // screen"): the watch's box, built as the wrist screen's (PanelGrabBox on vrhud::WatchPanelOffset: the watch's size plus the
+    // margin each way, by the depth, its centre 1 cm out of the face). Live only while vrhud shows the watch (vrhud::WatchShown:
+    // stamped within 150 ms, only with SteamVR holding its picture) and the off hand is free (no grip held, not two-handed: the
+    // watch rides that forearm); only the GUN hand takes it. A release within "Page swap: quick grip within" (shared) = the next
+    // marker, after 0.6 s (vrhud::kWristHoldMs) = the previous one (hudsrc::SwipeCompass), in between nothing.
+    bool compassValid = false;
+    float compassCenter[3] = {}, compassQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, compassSizeCm[3] = {};
+    static unsigned long long compassPressAt[2] = {};
+    if (settings::kVrHud && settings::kVrHudCompass && settings::kVrHudCompassGrab && settings::kVrHudCompassGrabPriority > 0 && settings::FirstPersonFeatures() &&
+        wristOff >= 0 && wristOff <= 1 && s.target[wristOff].ctrlValid && !s.twoHanded && !s.gripNow[wristOff] && vrhud::WatchShown())
+    {
+        float op[3], oq[4];
+        float wM = 0.06f, hM = 0.06f;
+        vrhud::WatchPanelOffset(wristOff, op, oq, &wM, &hM);
+        PanelGrabBox(s.target[wristOff], op, oq, wM, hM, std::clamp(settings::kVrHudCompassGrabMarginCm, 0.0f, 10.0f),
+                     std::clamp(settings::kVrHudCompassGrabDepthCm, 2.0f, 30.0f), compassCenter, compassQ, compassSizeCm);
+        compassValid = true;
+    }
+    const unsigned long long wristTapMs = static_cast<unsigned long long>(std::clamp(settings::kVrHudWristGrabTapSec, 0.10f, 0.50f) * 1000.0f);
     for (int side = 0; side < 2; ++side)
     {
         // (PRESS ARBITRATION: the gun block's snapshot of this frame's grips -- one read for every grip user)
@@ -6720,7 +6771,96 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                                    InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[side].grab);
             const bool nvgIn = canTake && !inGunGrip && s.nvgValid && InGunBox(s.nvgCenter, s.nvgQ, settings::kNvgGrabSizeCm, s.target[side].grab);
             const int slotScore = i >= 0 ? settings::kSlotPriority[i] : 0;
-            if (nvgIn && settings::kNvgGrabPriority > 0 && settings::kNvgGrabPriority > slotScore)
+            // WRIST SCREEN (2026-12-16): the GUN hand in the screen's box (only while it shows) with a priority above the slot it
+            // would take and -- when also in the goggles' box -- the NVG grab's: the screen has the press. Let go within "Quick grip
+            // within" = the next page, after 0.6 s or more = "Hold does" (the previous page), in between nothing; no fall-through
+            // to a slot (the box rides the other forearm).
+            const bool wristIn = canTake && side == s.weaponSide && wristValid && InGunBox(wristCenter, wristQ, wristSizeCm, s.target[side].grab);
+            const int wristPrio = settings::kVrHudWristGrabPriority;
+            bool wristTakes = wristIn && wristPrio > slotScore && (!nvgIn || settings::kNvgGrabPriority <= 0 || wristPrio > settings::kNvgGrabPriority);
+            // COMPASS SWIPE (2026-12-17): the GUN hand in the watch's box (only while it shows, the off hand free) by the same rule;
+            // in both boxes (the two faces point opposite ways, so only in a 150 ms "shown" tail or with "only when looked at"
+            // off) the higher priority takes the press, a tie the box whose centre is nearer the hand.
+            const bool compassIn = canTake && side == s.weaponSide && compassValid && InGunBox(compassCenter, compassQ, compassSizeCm, s.target[side].grab);
+            const int compassPrio = settings::kVrHudCompassGrabPriority;
+            bool compassTakes = compassIn && compassPrio > slotScore && (!nvgIn || settings::kNvgGrabPriority <= 0 || compassPrio > settings::kNvgGrabPriority);
+            bool lostToOther = false;
+            if (wristTakes && compassTakes)
+            {
+                const bool tie = compassPrio == wristPrio;
+                const bool compassWins = !tie ? compassPrio > wristPrio
+                                              : Dist3(compassCenter, s.target[side].grab) < Dist3(wristCenter, s.target[side].grab);
+                if (compassWins)
+                    wristTakes = false;
+                else
+                    compassTakes = false;
+                lostToOther = true;
+                static int bothLogs = 0;
+                if (bothLogs++ < 50)
+                    BPVR_LOG("grip boxes: %s hand in both the wrist screen's and the compass watch's boxes -- %s takes the press (priority %d / %d%s)",
+                             side ? "right" : "left", compassWins ? "the compass swipe" : "the wrist screen's page swap", wristPrio, compassPrio,
+                             tie ? ", the nearer box" : "");
+            }
+            // (2026-12-17 review) the press's REAL winner, for both "lost" lines -- the other panel's box can take it while this one
+            // lost to a slot (wrist 3, compass 8, Left chest 5: the compass swipe has it, not Left chest), in the order below.
+            const bool nvgWins = !wristTakes && !compassTakes && nvgIn && settings::kNvgGrabPriority > 0 && settings::kNvgGrabPriority > slotScore;
+            const char* winner = wristTakes     ? "the wrist screen's page swap"
+                                 : compassTakes ? "the compass swipe"
+                                 : nvgWins      ? "the NVG grab"
+                                 : i >= 0       ? settings::kSlotNames[i]
+                                                : "nothing (no slot there)";
+            const int winnerPrio = wristTakes ? wristPrio : compassTakes ? compassPrio : nvgWins ? settings::kNvgGrabPriority : slotScore;
+            // (what this box's priority didn't beat: the slot under the hand, else the NVG grab's when also in the goggles' box)
+            auto blocker = [&](int prio, char* out, size_t n) {
+                if (prio <= slotScore)
+                    snprintf(out, n, "%s's priority %d", i >= 0 ? settings::kSlotNames[i] : "no slot", slotScore);
+                else
+                    snprintf(out, n, "the NVG grab's priority %d", settings::kNvgGrabPriority);
+            };
+            if (wristIn && !wristTakes && !lostToOther)
+            {
+                static int wristLostLogs = 0;
+                if (wristLostLogs++ < 50)
+                {
+                    char by[64];
+                    blocker(wristPrio, by, sizeof(by));
+                    BPVR_LOG("wrist screen: %s hand in the page-swap box, but the page swap's priority %d is not above %s -- %s (priority %d) takes the press",
+                             side ? "right" : "left", wristPrio, by, winner, winnerPrio);
+                }
+            }
+            if (compassIn && !compassTakes && !lostToOther)
+            {
+                static int compassLostLogs = 0;
+                if (compassLostLogs++ < 50)
+                {
+                    char by[64];
+                    blocker(compassPrio, by, sizeof(by));
+                    BPVR_LOG("compass swipe: %s hand in the watch's box, but the swipe's priority %d is not above %s -- %s (priority %d) takes the press",
+                             side ? "right" : "left", compassPrio, by, winner, winnerPrio);
+                }
+            }
+            if (wristTakes)
+            {
+                s.slotHeld[side] = kSlotWrist;
+                wristPressAt[side] = nowTick;
+                TakePress(s, side, kByWristScreen);
+                static int wristLogs = 0;
+                if (wristLogs++ < 300)
+                    BPVR_LOG("wrist screen: %s hand on the screen (page %s; let go within %.2f s = next page, after %.1f s = %s)", side ? "right" : "left",
+                             settings::kVrHudWristPageNames[std::clamp(settings::kVrHudWristPage, 0, settings::kVrHudWristPages - 1)], wristTapMs / 1000.0,
+                             vrhud::kWristHoldMs / 1000.0, settings::kVrHudWristGrabHold == 0 ? "previous page" : "nothing");
+            }
+            else if (compassTakes)
+            {
+                s.slotHeld[side] = kSlotCompass;
+                compassPressAt[side] = nowTick;
+                TakePress(s, side, kByCompassSwipe);
+                static int compassLogs = 0;
+                if (compassLogs++ < 300)
+                    BPVR_LOG("compass swipe: %s hand on the watch (let go within %.2f s = next marker, after %.1f s = previous)", side ? "right" : "left",
+                             wristTapMs / 1000.0, vrhud::kWristHoldMs / 1000.0);
+            }
+            else if (nvgIn && settings::kNvgGrabPriority > 0 && settings::kNvgGrabPriority > slotScore)
             {
                 s.slotHeld[side] = kSlotNvg;
                 nvgPressAt[side] = nowTick;
@@ -6785,6 +6925,48 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                 }
                 nvgFall[side] = -1;
             }
+            if (s.slotHeld[side] == kSlotWrist)
+            {
+                // WRIST SCREEN (2026-12-16): let go -- a quick grip = the next page, a hold of 0.6 s or more = "Hold does" (the
+                // previous page / nothing), in between nothing (vrhud steps the pages: an atomic, its thread saves the page).
+                const unsigned long long held = nowTick - wristPressAt[side];
+                const char* did = "nothing (between a tap and a hold)";
+                if (held <= wristTapMs)
+                {
+                    vrhud::StepWristPage(+1);
+                    did = "next page";
+                }
+                else if (held >= vrhud::kWristHoldMs && settings::kVrHudWristGrabHold == 0)
+                {
+                    vrhud::StepWristPage(-1);
+                    did = "previous page";
+                }
+                else if (held >= vrhud::kWristHoldMs)
+                    did = "nothing (Hold does: Nothing)";
+                static int wristRelLogs = 0;
+                if (wristRelLogs++ < 300)
+                    BPVR_LOG("wrist screen: %s hand let go after %.2f s -> %s", side ? "right" : "left", held / 1000.0, did);
+            }
+            if (s.slotHeld[side] == kSlotCompass)
+            {
+                // COMPASS SWIPE (2026-12-17): let go -- a quick grip = the next marker, a hold of 0.6 s or more = the previous one,
+                // in between nothing (hudsrc steps the compass's cycle on the game thread's next Frame: an atomic).
+                const unsigned long long held = nowTick - compassPressAt[side];
+                const char* did = "nothing (between a tap and a hold)";
+                if (held <= wristTapMs)
+                {
+                    hudsrc::SwipeCompass(+1);
+                    did = "next marker";
+                }
+                else if (held >= vrhud::kWristHoldMs)
+                {
+                    hudsrc::SwipeCompass(-1);
+                    did = "previous marker";
+                }
+                static int compassRelLogs = 0;
+                if (compassRelLogs++ < 300)
+                    BPVR_LOG("compass swipe: %s hand let go after %.2f s -> %s", side ? "right" : "left", held / 1000.0, did);
+            }
             s.slotHeld[side] = -1;
         }
         was[side] = grip;
@@ -6802,6 +6984,21 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     }
     g_slotPadMask.store(mask, std::memory_order_relaxed);
     g_slotHoldTick.store(GetTickCount64(), std::memory_order_relaxed);
+    // WRIST SCREEN (2026-12-16): the border's state for vrhud -- the gun hand in the box (amber), holding it (green), held past the
+    // 0.6 s hold with "Hold does: Previous page" (blue: let go now).
+    if (s.weaponSide == 0 || s.weaponSide == 1)
+    {
+        const int gs = s.weaponSide;
+        const bool held = s.slotHeld[gs] == kSlotWrist;
+        const bool hover = wristValid && s.target[gs].valid && InGunBox(wristCenter, wristQ, wristSizeCm, s.target[gs].grab);
+        if (wristValid || held)
+            vrhud::NoteWristGrab(hover, held, held && nowTick - wristPressAt[gs] >= vrhud::kWristHoldMs && settings::kVrHudWristGrabHold == 0);
+        // COMPASS SWIPE (2026-12-17): the watch's ring the same way (amber in the box, green holding, blue past the 0.6 s hold).
+        const bool cHeld = s.slotHeld[gs] == kSlotCompass;
+        const bool cHover = compassValid && s.target[gs].valid && InGunBox(compassCenter, compassQ, compassSizeCm, s.target[gs].grab);
+        if (compassValid || cHeld)
+            vrhud::NoteWatchGrab(cHover, cHeld, cHeld && nowTick - compassPressAt[gs] >= vrhud::kWristHoldMs);
+    }
     const bool slotsView = settings::kShowBodySlots && s.slotValid;
     // (MOVABLE ATTACHMENTS: their boxes show whenever the edit mode is on, even with the grip slot view off; ATTACHMENT ACTIONS,
     // batch 3: the action boxes with the grip slot view on.)
@@ -6901,6 +7098,8 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     slotview::Publish(boxes);
 }
 
+// MANUAL RELOAD's frame. Called from IkFrame's gun grip block (g_ikMutex held), after MOVABLE ATTACHMENTS. Returns true
+// while it has the off hand: that hand's press is the magazine's (the two-handed grip doesn't take it).
 bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed)
 {
     enum
@@ -6919,22 +7118,20 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         uint32_t moveHash = 0;
         Xf restMag, restMove, magInMove, grabOff;
         bool haveRest = false, haveGrab = false;
-        float saved[8] = {}, wrote[8] = {};
+        float saved[8] = {};
         bool haveSaved = false, written = false;
         uintptr_t piece = 0;
         int boneTries = 0; // (MAGAZINE PIECE FROM ITS BONES: the retries)
         unsigned long long boneNextAt = 0;
         bool hiding = false;
-        long long checks = 0, held = 0;
         // DROPPED MAGAZINE: the game's own, found after the pull; in the off hand while the grip stays down.
         bool magInHand = false;
-        // SKIP TO THE DROP: until the game hides the piece itself (bit 0x02: its reload dropped the magazine) ours is
+        // THE GAME'S DROP: until the game hides the piece itself (bit 0x02: its reload dropped the magazine) ours is
         // bit 0x04, so the game's 0x02 stays readable.
         uint32_t hideBits = 0;
         bool gameDropSeen = true;
         bool noDropSeen = false; // the 3 s watch ended without the game's hide (no reload: THE GAME DIDN'T RELOAD)
         unsigned long long pullAt = 0;
-        long long ffAt = 0;
         unsigned long long searchId = 0;
         uintptr_t dropComp = 0, dropEnt = 0, dropRes = 0;
         uintptr_t newEnt = 0, newComp = 0; // the dropped magazine shown as the new one from the pouches
@@ -6942,7 +7139,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         Xf dropOff;
         bool dropWritten = false;
         double dropWrote[3] = {};
-        long long dropChecks = 0, dropHeld = 0, dropFrames = 0;
+        long long dropFrames = 0;
         // MAGAZINE FLIGHT: the gun's piece after the let-go, in the world, until the game's drop replaces it.
         bool flying = false;
         unsigned long long flyAt = 0;
@@ -6950,10 +7147,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         float flyRot[4] = {0, 0, 0, 1}, flyVel[3] = {}, flyStep[4] = {0, 0, 0, 1};
         int frozenFrames = 0;
         unsigned long long flyLandedAt = 0; // (NO GAME DROP) the first floor clamp of this flight, 0 = still in the air
-        // GAME RE-HIDE WATCH (2026-12-14 evening): the game's own bit 0x02 on the piece while ours shows it -- per reload
-        // (reset at the reload press): logged once in the flight, once while the hand / the pouch shows it.
-        bool reHideFlightLogged = false, reHideShownLogged = false;
-        long long reHideFrames = 0, reHideOf = 0;
         // POUCH MAGAZINE: the gun's piece resting on the pouch (its moved bone, character frame) once the old one is gone.
         bool onPouch = false;
         Xf pouchMove;
@@ -6970,6 +7163,11 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         bool leftWell = false;
         bool haveGunGrab = false;
         float gunGrabQ[4] = {0, 0, 0, 1};
+        float grabHandInGun[3] = {}; // (2026-12-16 evening) the hand at the grab, in the gun's frame: the pull follows its movement
+        // THE MAGWELL SNAP's ease (2026-12-16 evening): from the grip as taken on the gun to the hold, by how far the magazine is from
+        // the magwell -- on the line it stays as gripped, past the magazine range it sits at the hold.
+        bool snapPending = false;
+        Xf snapFrom, snapTo;
         bool blending = false;
         unsigned long long blendAt = 0;
         Xf blendFromGun;
@@ -6996,7 +7194,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             g_mrMagOutTick.store(GetTickCount64(), std::memory_order_relaxed);
         }
     } mdPublish{r, off};
-    // GUN MAGAZINE IN THE HAND: the gun's last-stage write follows the hand only in the frames moveToHand ran.
+    // GUN MAGAZINE IN THE HAND: the gun's last-stage write follows the hand only in the frames that set the stage target
+    // (publishMove, the flight, the pouch, the seated hold).
     bool magFollow = false;
     struct GunMagPublish
     {
@@ -7010,13 +7209,29 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             }
         }
     } gunMagPublish{magFollow};
-    // GUN DROPOUT GRACE (2026-12-15, review game-1 F6). IkFrame passes gunEnt 0 whenever FindGun fails or the gun isn't
-    // on the in-hand bone (GunInHand) -- also for a few frames of a vault / climb / stumble that moves it off the hand.
-    // That reset a reload in progress (the pulled magazine snapped back in) and returned before g_reloadSeatPending was
-    // updated, so the reload action's finish stayed held until the gun came back and was then released: a refill the
-    // user never seated. Now a reload in progress waits up to 1 s for the same gun: nothing of ours is written meanwhile
-    // (the magazine bone isn't driven: magFollow stays false), firing stays blocked, the finish stays held. Past 1 s, or
-    // another gun, the reset below runs as before (and now also releases the held finish and cleans the old gun's piece).
+    // GUN MAGAZINE IN THE HAND: this frame's target for the moved bone (in the gun's frame), applied at the gun's own
+    // stages and the player's.
+    auto stageTarget = [&](const Xf& inGun) {
+        {
+            std::lock_guard<std::mutex> lock(g_gunMag.m);
+            g_gunMag.bone = r.moveBone;
+            memcpy(g_gunMag.target, inGun.p, sizeof(inGun.p));
+            memcpy(g_gunMag.target + 3, inGun.q, sizeof(inGun.q));
+            g_gunMag.want = true;
+        }
+        magFollow = true;
+    };
+    // MAGAZINE FLIGHT: ended (ours, and MagDropFrame's view of it).
+    auto endFlight = [&]() {
+        r.flying = false;
+        std::lock_guard<std::mutex> lock(g_gunMag.m);
+        g_gunMag.flying = false;
+    };
+    // GUN DROPOUT GRACE (2026-12-15, review game-1 F6): IkFrame passes gunEnt 0 whenever FindGun fails or the gun isn't
+    // on the in-hand bone (GunInHand) -- also for a few frames of a vault / climb / stumble. A reload in progress waits up
+    // to 1 s for the same gun: nothing of ours is written meanwhile (magFollow stays false), firing stays blocked, the
+    // reload action's finish stays held (an immediate reset had released it once the gun came back: a refill never
+    // seated). Past 1 s, or another gun, the reset below runs (it releases the held finish and cleans the old gun's piece).
     {
         static unsigned long long goneSince = 0;
         if (!gunEnt && r.gun && r.st != kIdle && settings::kManualReload && settings::FirstPersonFeatures())
@@ -7073,10 +7288,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             for (int k = 0; k < 8; ++k)
                 diff += std::fabs(cur[k] - last[k]);
             const bool kept = diff < 1e-4f;
-            {
-                std::lock_guard<std::mutex> lock(g_gunMag.m);
-                ++(kept ? g_gunMag.survived : g_gunMag.lost);
-            }
             if (kept && !followWorks)
             {
                 followWorks = true;
@@ -7128,13 +7339,12 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     {
         if (r.st != kIdle)
         {
-            // GUN CHANGE CLEANUP (2026-12-15, review game-1 F6): the old gun's magazine piece was shown again only while
-            // the gun cache still named the old gun. When the cache had already moved to the new gun (a swap while
-            // IkFrame wasn't running, or the new gun arriving within the dropout grace above) our hide bits stayed on
-            // the old gun's piece for good -- that rifle drawn again without a magazine. Now: shown again whenever the
+            // GUN CHANGE CLEANUP (2026-12-15, review game-1 F6): the old gun's magazine piece is shown again whenever the
             // old gun is still alive (GUN ALIVE's handle test with its item, recorded while it was the cached gun; a
-            // holstered gun is, a rebuilt one isn't) and the piece is still one of its mesh pieces. Without a recorded
-            // item, the old rule (the cache still names it) with the piece check. restoreBone checks the gun itself.
+            // holstered gun is, a rebuilt one isn't) and the piece is still one of its mesh pieces -- also when the gun
+            // cache has already moved to the new gun (a swap while IkFrame wasn't running, or within the dropout grace),
+            // where our hide bits once stayed on: that rifle drawn again without a magazine. Without a recorded item:
+            // only while the cache still names it. restoreBone checks the gun itself.
             const bool cached = g_gunCachedGun == r.gun;
             if (cached)
                 restoreBone();
@@ -7163,7 +7373,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         g_reloadBlockFire.store(false);
         g_reloadSeatPending.store(false); // (GUN DROPOUT GRACE, 2026-12-15 review: the held finish released with the reset, not
                                           //  only once a gun is back in the hand -- the magazine is back in the gun as of now)
-        g_reloadFastUntil.store(0);
         if (!on)
         {
             setNote(" (off)");
@@ -7179,19 +7388,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         r.gunOwnerSlot = g_gunCachedOwnerSlot;
     }
     MagLearnFrame(gunEnt, r.st != kIdle);
-    // Did our last write of the magazine bone survive to this callback (= nothing rewrote it in between)?
-    if (r.written && r.moveBone > 0)
-    {
-        uintptr_t pose = 0, bones = 0;
-        float cur[8];
-        if (Read(g_gunCachedOwner + 0x1F8, &pose) && pose && Read(pose + kPoseBones, &bones) && bones &&
-            ReadBytes(bones + 0x20 * static_cast<uintptr_t>(r.moveBone), cur, sizeof(cur)))
-        {
-            ++r.checks;
-            if (!memcmp(cur, r.wrote, sizeof(cur)))
-                ++r.held;
-        }
-    }
     Xf mag;
     int magIdx = -1;
     if (!GunBoneInGunFrame(gunEnt, kHashMagazine, &mag, &magIdx))
@@ -7287,7 +7483,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             ReloadTraceDropped(f.entity); // RELOAD TRACE: its first calls
             r.dropOff = Xf{};
             r.dropWritten = false;
-            r.dropChecks = r.dropHeld = r.dropFrames = 0;
+            r.dropFrames = 0;
             if (haveLearnedOff)
                 r.dropOff = learnedOff;
             if (settings::kDroppedMag == 1)
@@ -7373,23 +7569,15 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     }
     // SEATED HOLD: the magazine kept seated (its rest place in the gun) while the game's reload animation finishes.
     if (gunHook && r.st == kIdle && now < r.seatHoldUntil && r.haveRest)
-    {
-        std::lock_guard<std::mutex> lock(g_gunMag.m);
-        g_gunMag.bone = r.moveBone;
-        memcpy(g_gunMag.target, r.restMove.p, sizeof(r.restMove.p));
-        memcpy(g_gunMag.target + 3, r.restMove.q, sizeof(r.restMove.q));
-        g_gunMag.want = true;
-        magFollow = true;
-    }
+        stageTarget(r.restMove); // (in the gun's frame already)
     const bool usable = r.haveRest && s.gunRootValid && s.gunDriveBone >= 0 && s.target[off].valid;
     g_reloadBlockFire.store(r.st != kIdle);
     g_reloadSeatPending.store(gunHook && (r.st == kEmpty || r.st == kHolding));
     // RELOAD ACTION ALIVE (2026-12-15, review game-1 F5): this reload's caught action (askReload clears g_mdAction, so
     // any set after reloadAsked is this reload's), each frame until the seat. Seen in its manager's lists once and gone
-    // since -- or no longer a reload action at all -- = the game ended or cancelled the reload (an interrupting move, a
-    // hit reaction): g_mdAction is forgotten, so FINISH AT THE SEAT never calls the game's finish / writes the timer
-    // through a freed action, and THE GAME DIDN'T RELOAD below puts the magazine back in the gun (firing unblocked)
-    // instead of waiting for a seat that refills nothing. Held at the seat (kHolding), the seat just logs it.
+    // since, or no longer a reload action = the game ended or cancelled the reload (an interrupting move, a hit
+    // reaction): g_mdAction is forgotten (FINISH AT THE SEAT never touches a freed action) and THE GAME DIDN'T RELOAD
+    // puts the magazine back in the gun, firing unblocked. Held at the seat (kHolding), the seat just logs it.
     if ((r.st == kEmpty || r.st == kHolding) && r.reloadAsked && !r.actGone)
     {
         const uintptr_t act = g_mdAction.load();
@@ -7409,8 +7597,11 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                          kStateName[r.st], r.st == kEmpty ? " -- the magazine goes back in the gun" : " -- the seat won't refill");
         }
     }
-    // SKIP TO THE DROP: the game's own hide of the piece (bit 0x02, ours is 0x04 until then) = its reload dropped the
-    // magazine: the extra animation steps stop there.
+    // THE GAME'S DROP (the SKIP TO THE DROP watch before 2026-12-03): the game's own hide of the piece (bit 0x02, ours is
+    // 0x04 until then) = its reload dropped the magazine; nothing by 3 s after the reload press = no drop. gameDropSeen
+    // picks our hide bits (0x04 before the game's drop, 0x06 after); noDropSeen drives THE GAME DIDN'T RELOAD with
+    // Magazine drop (MagDropHold) 0; g_gameDropAt times the drop search's whole-memory pass; a pouch grab before it (gunHook)
+    // cancels the drop (EARLY POUCH GRAB).
     if (r.st == kEmpty && !r.gameDropSeen)
     {
         uint32_t f = 0;
@@ -7419,15 +7610,14 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         {
             r.gameDropSeen = true;
             r.noDropSeen = !seen;
-            g_reloadFastUntil.store(0);
             g_gameDropAt.store(now); // DROPPED MAGAZINE: the search's whole-memory pass goes after this
             BPVR_LOG("manual reload: %s %llu ms after the reload press",
                      seen ? "the game's reload dropped its magazine (hid the piece)" : "no magazine drop seen by the game's hide", now - r.pullAt);
         }
     }
-    // Hidden from the pull until seated (the gun's magazine bone can't be moved to the hand: live 17:24 our write held
-    // in 0 frames, so showing it while holding a new one put it back in the gun). The game may show it again; ours
-    // each frame.
+    // The fallback (no gunHook): hidden from the pull until seated (our write of the gun's magazine bone at the frame
+    // callback held in 0 frames, live 17:24, so showing it while holding a new one put it back in the gun). The game may
+    // show it again; ours each frame.
     // GUN MAGAZINE IN THE HAND (gunHook): shown while the hand has it (pulled, or from the pouches) -- also against the
     // game's own hide (bit 0x02, its drop) for the new one; hidden only while the hand is empty.
     // (2026-12-14, user: "a toggle hide for magazines in the pouch, for all guns": settings::kPouchMagShown off = the
@@ -7439,26 +7629,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     if (shownInHand && (r.st == kHolding || pouchShown) && r.piece)
     {
         uint32_t f = 0;
-        if (Read(r.piece + 0x58, &f))
-        {
-            // GAME RE-HIDE WATCH (2026-12-14 evening; pouch-mag review: "something other than the drop step set bit 0x02"
-            // at 20:16:43.526, and two takes were let go 0.6-1.0 s after the take): our clear above leaves no 0x02 of
-            // ours, so one found here was set by the game since the last frame. Counted per reload, the first logged.
-            ++r.reHideOf;
-            if (f & 0x02u)
-            {
-                ++r.reHideFrames;
-                if (!r.reHideShownLogged)
-                {
-                    r.reHideShownLogged = true;
-                    BPVR_LOG("magazine piece: the game set bit 0x02 (hidden) while %s showed it, %llu ms after the reload press (flags %08X; cleared "
-                             "again each frame)",
-                             r.st == kHolding ? "the hand" : "the pouch", r.reloadAsked ? now - r.pullAt : 0ull, f);
-                }
-            }
-            if (f & 0x06u)
-                Write(r.piece + 0x58, f & ~0x06u);
-        }
+        if (Read(r.piece + 0x58, &f) && (f & 0x06u))
+            Write(r.piece + 0x58, f & ~0x06u);
     }
     if (!usable)
     {
@@ -7470,50 +7642,43 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     const float* grabP = s.target[off].grab; // GRAB POINT: the grabs test from it (the hand itself stays the wrist target)
     const Xf magHome = XfMul(root, r.restMag); // the magazine's place, character frame
     // VR HUD (review F3): the moved bone's pose (character frame) as last actually written this frame -- after publishMove's
-    // glide / slideIn / the pull path, moveToHand, the flight, the pouch, or a dropped magazine placed in the hand -- so "Count
+    // glide / slideIn / the pull path, the flight, the pouch, or a dropped magazine placed in the hand -- so "Count
     // follows: World" rides the magazine as drawn (HudMagPublish below). Declared before HudMagPublish (it outlives it).
     Xf shownMove;
     bool haveShown = false;
-    auto moveToHand = [&](float* pulledOut) {
-        const Xf moveModel = XfMul(hand, r.grabOff);
-        shownMove = moveModel;
-        haveShown = true;
-        const Xf inGun = XfMul(XfInv(root), moveModel);
-        if (!r.haveSaved)
-        {
-            uintptr_t pose = 0, bones = 0;
-            if (Read(g_gunCachedOwner + 0x1F8, &pose) && pose && Read(pose + kPoseBones, &bones) && bones &&
-                ReadBytes(bones + 0x20 * static_cast<uintptr_t>(r.moveBone), r.saved, sizeof(r.saved)))
-                r.haveSaved = true;
-        }
-        r.written = GunWriteBone(r.moveBone, &inGun, nullptr, r.wrote) || r.written;
-        {
-            std::lock_guard<std::mutex> lock(g_gunMag.m); // GUN MAGAZINE IN THE HAND: again at the gun's own stages
-            g_gunMag.bone = r.moveBone;
-            memcpy(g_gunMag.target, inGun.p, sizeof(inGun.p));
-            memcpy(g_gunMag.target + 3, inGun.q, sizeof(inGun.q));
-            g_gunMag.want = true;
-        }
-        magFollow = true;
-        const Xf magModel = XfMul(moveModel, r.magInMove);
-        *pulledOut = Dist3(magModel.p, magHome.p);
-    };
     // FROM MOHW (2026-12-03). The magazine's own frame ("mag-local", MOHW's): the gun's axes at the magazine's seat point
     // (wb-Magazine at rest); the moved bone in it. The magwell line: from the seat toward the aim point (the way in).
     const Xf magLocalInGun = XfOf(r.restMag.p, Xf{}.q);
     const Xf moveInMag = XfMul(XfInv(magLocalInGun), r.restMove);
     const Xf seatML = XfMul(root, magLocalInGun); // seated, character frame
-    // VR HUD (hudsrc.cpp, 2026-12-16): the magazine for the count on its top, on every way out from here (scope exit; the ways out
-    // above publish nothing -- hudsrc drops a magazine not noted for 150 ms). Mode 1 = the old one out of the gun (pulled past
-    // the start of the travel, or free in the hand), 2 = a new one from the pouch in the hand, 0 = none (in the gun, on the
-    // pouch, flying) -- only while the gun's piece follows the hand (magFollow). The frame: the gun's axes at the magazine's top
-    // as the hand holds it, hand * grab offset * inv(moved bone in the magazine frame) (research correction 3: the gun-axes frame,
-    // not the bone's own rotation); in the off-hand controller's frame (both in the character frame: constant while held) and in
-    // the character frame (Count follows: World, IkFrame's MagazineWorld). Pure math; hudsrc's lock is a leaf.
-    // (review F3) The World frame is the magazine AS DRAWN: shownMove (the last moved-bone pose written this frame, above) *
-    // inv(moved bone in the magazine frame) -- so it follows the pull path's lag, the slide-in's turn onto the magwell line and
-    // the 160 ms glides; the raw held pose only when nothing was written this frame. The Controller frame (rel) stays the raw
-    // hold: rigid to the controller by design.
+    // THE HOLD (THE MAGWELL SNAP and THE POUCH SNAP below): the grab offset (hand -> the moved bone) with the magazine in
+    // the hand at the hold -- turned as `baseQ` (mag-local -> the hand) and then by the hold's degrees, the hand on its
+    // centre line moved by the hold's cm. Mirrored for the right hand (LEFT-HAND SWITCHING). snap 1: the hand at `gripped`
+    // up the magazine instead of the hold's height (2026-12-16 evening fix, user: it "doubles the offset from my hand to
+    // the tip") -- gripped IS the hand's place up the magazine, not an offset from the hold: the hold's own height counted
+    // on top of it put the hand 15 cm too low.
+    auto holdGrabOff = [&](const float baseQ[4], float gripped, int snap) {
+        const float holdMir = s.weaponSide == 0 ? -1.0f : 1.0f;
+        float off[4], q[4];
+        QEuler(settings::kMagHoldDeg[0], holdMir * settings::kMagHoldDeg[1], holdMir * settings::kMagHoldDeg[2], off); // about the magazine's right, up, forward
+        QuatMul(baseQ, off, q);
+        NormalizeQuat(q);
+        Xf handInMag;
+        handInMag.p[0] = -holdMir * settings::kMagHoldCm[0] * 0.01f;
+        handInMag.p[1] = -settings::kMagHoldCm[1] * 0.01f;
+        handInMag.p[2] = snap == 1 ? gripped : -settings::kMagHoldCm[2] * 0.01f;
+        QConj(q, handInMag.q);
+        return XfMul(XfInv(handInMag), moveInMag);
+    };
+    // VR HUD (hudsrc.cpp, 2026-12-16): the magazine for the count on its top, noted on every way out from here (scope exit;
+    // the ways out above note nothing -- hudsrc drops a magazine not noted for 150 ms). Mode 1 = the old one out of the gun
+    // (pulled past the start of the travel, or free in the hand), 2 = a new one from the pouch in the hand, 0 = none (in the
+    // gun, on the pouch, flying) -- only while the gun's piece follows the hand (magFollow). The frame is the gun's axes at
+    // the magazine's top, not the bone's own rotation. Controller frame (rel): the raw hold, hand * grab offset * inv(moved
+    // bone in the magazine frame), in the off-hand controller's frame -- rigid to the controller by design. World frame
+    // (Count follows: World, IkFrame's MagazineWorld; review F3): the magazine AS DRAWN, shownMove * inv(moved bone in the
+    // magazine frame), so it follows the pull path, the slide-in and the 160 ms glides; the raw hold only when nothing was
+    // written this frame. Pure math; hudsrc's lock is a leaf.
     struct HudMagPublish
     {
         const State& r;
@@ -7588,15 +7753,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                 ReadBytes(bones + 0x20 * static_cast<uintptr_t>(r.moveBone), r.saved, sizeof(r.saved)))
                 r.haveSaved = true;
         }
-        r.written = GunWriteBone(r.moveBone, &inGun, nullptr, r.wrote) || r.written;
-        {
-            std::lock_guard<std::mutex> lock(g_gunMag.m);
-            g_gunMag.bone = r.moveBone;
-            memcpy(g_gunMag.target, inGun.p, sizeof(inGun.p));
-            memcpy(g_gunMag.target + 3, inGun.q, sizeof(inGun.q));
-            g_gunMag.want = true;
-        }
-        magFollow = true;
+        r.written = GunWriteBone(r.moveBone, &inGun, nullptr, nullptr) || r.written;
+        stageTarget(inGun);
     };
     auto startBlend = [&](const Xf& fromModel) {
         r.blendFromGun = XfMul(XfInv(root), fromModel);
@@ -7653,7 +7811,10 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         publishMove(XfMul(shown, moveInMag));
         *dOut = d;
         const float lockR = settings::kMagLockRangeCm * 0.01f;
-        if (d > lockR)
+        // (2026-12-16 review) Also armed by distance down the magwell line, 1 cm past the seat range: a
+        // magazine pulled just free (3 cm) and pushed straight back stayed inside lockR, never armed, was
+        // drawn seated, and was thrown + reloaded on release.
+        if (d > lockR || along < -(settings::kMagSeatRangeCm * 0.01f + 0.01f))
             r.leftWell = true;
         return r.leftWell && d <= lockR && along >= -settings::kMagSeatRangeCm * 0.01f;
     };
@@ -7663,8 +7824,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         r.pullAt = now;
         r.gameDropSeen = !r.piece; // without the piece there's no hide to watch
         r.noDropSeen = false;
-        r.reHideFlightLogged = r.reHideShownLogged = false; // (GAME RE-HIDE WATCH: per reload)
-        r.reHideFrames = r.reHideOf = 0;
         r.actListed = 0; // (RELOAD ACTION ALIVE: per reload)
         r.actGone = false;
         g_reloadPressUntil.store(now + 150);
@@ -7676,15 +7835,9 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     // magazine would (hand * grab offset * the magazine bone in the moved bone * the mesh's offset from that bone).
     auto placeInHand = [&](uintptr_t ent) {
         const uintptr_t t = EntityTransform(ent);
-        double player[3], cur[3];
+        double player[3];
         if (!t || !ReadBytes(s.entity + 0x20, player, sizeof(player)))
             return;
-        if (r.dropWritten && ReadBytes(t + 0x20, cur, sizeof(cur)))
-        {
-            ++r.dropChecks;
-            if (!memcmp(cur, r.dropWrote, sizeof(cur)))
-                ++r.dropHeld;
-        }
         Xf w;
         memcpy(w.q, s.frameRot, sizeof(w.q));
         const Xf target = XfMul(w, XfMul(XfMul(XfMul(hand, r.grabOff), r.magInMove), r.dropOff));
@@ -7731,6 +7884,39 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     GunBoxCentre(magHome.p, root.q, settings::kMagBoxOffCm, s.gunBoxCenter[0]);
     memcpy(s.gunBoxQ[0], root.q, sizeof(s.gunBoxQ[0]));
     s.gunBoxTick[0] = GetTickCount64();
+    // THE MAGWELL SNAP's ease (2026-12-16 evening): the pulled magazine, while it is in the hand (not thrown, stowed or seated),
+    // goes from as gripped on the gun to the hold over the magazine range past the pull's travel -- measured on the magazine as
+    // gripped, so the magwell's own pull to its line (slideIn) and the hold never fight; done once fully past it.
+    if (r.snapPending)
+    {
+        if (r.st != kEmpty || !r.magInHand || r.flying)
+            r.snapPending = false;
+        else
+        {
+            const Xf asGripped = XfMul(XfMul(hand, r.snapFrom), XfInv(moveInMag));
+            const float pull = settings::kMagPullCm * 0.01f, range = std::max(settings::kMagRangeCm * 0.01f, 0.02f);
+            float f = std::clamp((Dist3(asGripped.p, seatML.p) - pull) / range, 0.0f, 1.0f);
+            f = f * f * (3.0f - 2.0f * f);
+            Xf g;
+            for (int k = 0; k < 3; ++k)
+                g.p[k] = r.snapFrom.p[k] + (r.snapTo.p[k] - r.snapFrom.p[k]) * f;
+            float to[4];
+            memcpy(to, r.snapTo.q, sizeof(to));
+            if (r.snapFrom.q[0] * to[0] + r.snapFrom.q[1] * to[1] + r.snapFrom.q[2] * to[2] + r.snapFrom.q[3] * to[3] < 0.0f)
+                for (float& x : to)
+                    x = -x;
+            for (int k = 0; k < 4; ++k)
+                g.q[k] = r.snapFrom.q[k] + (to[k] - r.snapFrom.q[k]) * f;
+            NormalizeQuat(g.q);
+            r.grabOff = g;
+            if (f >= 1.0f)
+            {
+                r.grabOff = r.snapTo;
+                r.snapPending = false;
+                BPVR_LOG("manual reload: the pulled magazine is at the hand's hold now (clear of the magwell)");
+            }
+        }
+    }
     switch (r.st)
     {
     case kIdle:
@@ -7739,9 +7925,9 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         if (pressed && InGunBox(s.gunBoxCenter[0], s.gunBoxQ[0], settings::kMagBoxSizeCm, grabP)) // (WEAPON PROFILES: the magazine box)
         {
             r.grabOff = XfMul(XfInv(hand), XfMul(root, r.restMove));
+            memcpy(r.grabHandInGun, XfMul(XfInv(root), hand).p, sizeof(r.grabHandInGun));
             r.haveGrab = true;
             r.st = kPulling;
-            r.checks = r.held = 0;
             r.pathS = 0.0f;
             r.movedOut = false;
             r.blending = false;
@@ -7764,9 +7950,14 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         // after moving out, it clicks in again.
         const float travel = std::max(settings::kMagPullCm * 0.01f, 0.01f), band = settings::kMagPullForceCm * 0.01f;
         const Xf heldML = XfMul(XfMul(hand, r.grabOff), XfInv(moveInMag));
-        float rel[3];
+        // (2026-12-16 evening, user: "it should follow my hand out and stay relative in height exactly from my hand") How far the
+        // HAND has moved down the magwell line since the grab (its grab place carried with the gun), not the magazine held rigidly
+        // off the wrist -- a wrist tilt no longer slides it along the line; with no stretch (kMagPullForceCm 0, the new default) the
+        // magazine moves exactly with the hand.
+        float handThen[3], rel[3];
+        QuatRotate(root.q, r.grabHandInGun, handThen);
         for (int k = 0; k < 3; ++k)
-            rel[k] = heldML.p[k] - seatML.p[k];
+            rel[k] = hand.p[k] - (root.p[k] + handThen[k]);
         const float target = -(rel[0] * wellAxis[0] + rel[1] * wellAxis[1] + rel[2] * wellAxis[2]);
         if (target > r.pathS + band)
             r.pathS = target - band;
@@ -7789,6 +7980,23 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             r.st = kEmpty;
             r.magInHand = true;
             r.leftWell = false;
+            // THE MAGWELL SNAP (settings::kMagwellSnap, 2026-12-16): out of the magwell, the gun's magazine glides into the hand
+            // like a pouch one (THE POUCH SNAP below: the turn as gripped on the gun, then the hold's degrees; the hand on its
+            // centre line moved by the hold's cm) -- at the hold (0) or at the height up the magazine the hand gripped it (1,
+            // the default); 2 = as grabbed (the free grab). The glide below runs from the magwell line to it.
+            if (const int snap = std::clamp(settings::kMagwellSnap, 0, 2); snap < 2 && r.haveGunGrab)
+            {
+                const Xf grabbedML = XfMul(r.grabOff, XfInv(moveInMag)); // mag-local -> the hand, as gripped on the gun
+                const float gripped = XfInv(grabbedML).p[2];             // how far up the magazine the hand is
+                // (2026-12-16 evening, user: "While they are still in the mag well they should still point to the attach point ... but
+                // once clear they can use the magazine in hand offset") not at once: eased in by the distance from the magwell (below)
+                r.snapFrom = r.grabOff;
+                r.snapTo = holdGrabOff(r.gunGrabQ, gripped, snap);
+                r.snapPending = true;
+                BPVR_LOG("manual reload: the gun's magazine out of the magwell, easing into the hand's hold as it leaves (%s; the hand %.1f cm "
+                         "below the magazine's top)",
+                         snap == 1 ? "at the grip's height" : "at the hold", -gripped * 100.0f);
+            }
             startBlend(pathMove);
             if (gunHook)
             {
@@ -7804,18 +8012,25 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                 askReload("the magazine came out (no piece on the hand)");
                 startDropSearch(); // DROPPED MAGAZINE: the one the game's reload is about to spawn
             }
-            BPVR_LOG("manual reload: magazine out of the magwell (%.1f cm, %s): free in the hand; the bone write held in %lld of %lld frames",
-                     r.pathS * 100.0f, r.pathS >= travel ? "pulled clear" : !grip ? "let go past halfway" : "the hand pulled away past halfway", r.held,
-                     r.checks);
+            BPVR_LOG("manual reload: magazine out of the magwell (%.1f cm, %s): free in the hand", r.pathS * 100.0f,
+                     r.pathS >= travel ? "pulled clear" : !grip ? "let go past halfway" : "the hand pulled away past halfway");
             break;
         }
-        if (!grip || broke || (r.movedOut && r.pathS <= 0.02f * travel))
+        if (!grip || broke)
         {
             restoreBone();
             r.st = kIdle;
-            BPVR_LOG("manual reload: %s (%.1f cm out): the magazine stays in", !grip ? "let go of the magazine at the gun" : broke ? "the hand pulled away" : "pushed back in, it clicks into place",
+            BPVR_LOG("manual reload: %s (%.1f cm out): the magazine stays in", !grip ? "let go of the magazine at the gun" : "the hand pulled away",
                      r.pathS * 100.0f);
             break;
+        }
+        // (2026-12-16 review) With no stretch band (the new default) a 0.6 cm tug and a return to the grab point used to
+        // click it in and drop the grab (re-grip needed). Now it needs a real push past the grab point and the grab stays:
+        // the magazine draws seated and a later pull takes it out without re-gripping.
+        if (r.movedOut && r.pathS <= 0.02f * travel && target < -std::max(band, 0.005f))
+        {
+            r.movedOut = false;
+            BPVR_LOG("manual reload: pushed back in, it clicks into place (still held: pull again to take it out)");
         }
         publishMove(pathMove);
         break;
@@ -7824,18 +8039,13 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     {
         g_pouchWantTick.store(GetTickCount64(), std::memory_order_relaxed); // (BODY SLOTS: the pouch is active)
         // THE GAME DIDN'T RELOAD (live 10:36:05 / 10:36:12, user: a grab and release right after seating gave no reload
-        // sound or HUD and the magazine never came back; the chest still gave one): with a full magazine the game ignores
-        // the reload press, so there was no reload action and no drop. No action caught by 1.5 s after the pull (with the
-        // drop hold: its STACK CATCH finds it at ~170-250 ms) -- or, without it, no drop seen by 3 s -- puts the magazine
-        // back in the gun, as before the grab.
-        // (2026-12-15 review F5: also once this reload's action is gone -- RELOAD ACTION ALIVE above.)
+        // sound or HUD and the magazine never came back): with a full magazine the game ignores the reload press -- no
+        // reload action, no drop. No action by 1.5 s after the press (with the drop hold: the STACK CATCH finds it at
+        // ~170-250 ms), or without the drop hold no drop seen by 3 s, or this reload's action gone (RELOAD ACTION ALIVE,
+        // review F5) = the magazine back in the gun, as before the grab.
         if (r.reloadAsked && (r.actGone || (settings::kMagDropHold > 0 ? (now - r.pullAt > 1500 && !g_mdAction.load()) : r.noDropSeen)))
         {
-            r.flying = false; // (MAGAZINE FLIGHT)
-            {
-                std::lock_guard<std::mutex> lock(g_gunMag.m);
-                g_gunMag.flying = false;
-            }
+            endFlight(); // (MAGAZINE FLIGHT)
             restoreBone();
             applyHide(false);
             r.st = kIdle;
@@ -7843,7 +8053,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             r.noDropSeen = false;
             r.reloadAsked = false;
             g_reloadBlockFire.store(false);
-            g_reloadFastUntil.store(0);
             BPVR_LOG("manual reload: %s %llu ms after the pull: the magazine is back in the gun",
                      r.actGone ? "the game's reload action ended before a seat" : "the game didn't start a reload (full magazine?)", now - r.pullAt);
             break;
@@ -7852,12 +8061,11 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         // drop is released (MagDropFrame froze it) it holds still for two frames -- the drop step spawns the real one
         // here and hides the piece -- then ours ends (hidden). 4 s at most.
         // NO GAME DROP (2026-12-14 evening; user: the pouch magazine only showed after a delay, "even though it was
-        // hidden"): with the reload's animation dropped (settings::kReloadAnimBlock: this reload's action is the one
-        // whose request was dropped -- g_mdAction is cleared at each reload press, so a match is this reload's) the game's
-        // drop never comes (+0x154 stays 8: the animation's event arms it), so every flight ran to the 4 s cap -- and the
-        // pouch shows the same single piece only once the flight is over. Then the flight ends 150 ms after the magazine
-        // first lands, or 2 s after the let-go (a strong throw is still in the air at 1 s; log 19:41-20:16: 8.5-17.8 m/s
-        // with Throw strength 3); the pouch takes the piece in the same call.
+        // hidden"): with the reload's animation dropped (settings::kReloadAnimBlock, and this reload's action is the one
+        // whose request was dropped -- g_mdAction is cleared at each reload press) the game's drop never comes (+0x154
+        // stays 8: the animation's event arms it), and the pouch shows the same single piece only once the flight is over.
+        // So the flight ends 150 ms after the magazine first lands, or 2 s after the let-go (a strong throw is still in
+        // the air at 1 s: 8.5-17.8 m/s with Throw strength 3); the pouch takes the piece in the same call.
         if (r.flying)
         {
             bool frozen = false;
@@ -7874,25 +8082,9 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             const bool noGameDrop = settings::kReloadAnimBlock && act && act == g_sigBlockedAction.load() && IsReloadAction(act);
             const bool landedEnd = noGameDrop && r.flyLandedAt && now - r.flyLandedAt > 150;
             const bool noDropEnd = noGameDrop && (landedEnd || now - r.flyAt > 2000);
-            // GAME RE-HIDE WATCH: our flight never sets 0x02 (and only clears our own bits), so a 0x02 now is the game's --
-            // the flying magazine is invisible from then on.
-            if (!r.reHideFlightLogged && r.piece)
-            {
-                uint32_t f = 0;
-                if (Read(r.piece + 0x58, &f) && (f & 0x02u) && !(r.hideBits & 0x02u))
-                {
-                    r.reHideFlightLogged = true;
-                    BPVR_LOG("magazine piece: the game set bit 0x02 (hidden) during the flight, %llu ms after the let-go (flags %08X; drop %s)", now - r.flyAt, f,
-                             noGameDrop ? "none: the animation was dropped" : "possible");
-                }
-            }
             if ((frozen && ++r.frozenFrames > 2) || now - r.flyAt > 4000 || noDropEnd)
             {
-                r.flying = false;
-                {
-                    std::lock_guard<std::mutex> lock(g_gunMag.m);
-                    g_gunMag.flying = false;
-                }
+                endFlight();
                 applyHide(true);
                 BPVR_LOG("gun magazine in the hand: the flight ended after %llu ms (%s)", now - r.flyAt,
                          frozen && r.frozenFrames > 2 ? "the game's drop took over"
@@ -7935,14 +8127,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                 const Xf inGun = XfMul(XfInv(root), XfOf(cp, cq));
                 shownMove = XfOf(cp, cq); // (VR HUD, review F3: the drawn pose -- a pouch grab this frame publishes from here)
                 haveShown = true;
-                {
-                    std::lock_guard<std::mutex> lock(g_gunMag.m);
-                    g_gunMag.bone = r.moveBone;
-                    memcpy(g_gunMag.target, inGun.p, sizeof(inGun.p));
-                    memcpy(g_gunMag.target + 3, inGun.q, sizeof(inGun.q));
-                    g_gunMag.want = true;
-                }
-                magFollow = true;
+                stageTarget(inGun);
             }
         }
         // POUCH MAGAZINE (2026-12-03, user: "get a magazine visible on the pouch rather than only in hand"): once the old
@@ -8005,14 +8190,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             const Xf inGun = XfMul(XfInv(root), r.pouchMove);
             shownMove = r.pouchMove; // (VR HUD, review F3: the drawn pose -- a pouch grab this frame publishes from here)
             haveShown = true;
-            {
-                std::lock_guard<std::mutex> lock(g_gunMag.m);
-                g_gunMag.bone = r.moveBone;
-                memcpy(g_gunMag.target, inGun.p, sizeof(inGun.p));
-                memcpy(g_gunMag.target + 3, inGun.q, sizeof(inGun.q));
-                g_gunMag.want = true;
-            }
-            magFollow = true;
+            stageTarget(inGun);
             r.onPouch = true;
             static unsigned long long logged = 0;
             if (now - logged > 5000)
@@ -8030,16 +8208,14 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             {
                 r.magInHand = false;
                 if (r.dropEnt)
-                    BPVR_LOG("dropped magazine: let go after %lld frames in the hand (our write still there at the next frame in %lld of %lld)",
-                             r.dropFrames, r.dropHeld, r.dropChecks);
+                    BPVR_LOG("dropped magazine: let go after %lld frames in the hand", r.dropFrames);
                 if (r.standEnt)
                 {
                     // MAGAZINE DROP HOLD: the stand-in goes (hidden, still in the pool); the game's drop now comes from the hand.
                     uint32_t fl = 0;
                     if (Read(r.standComp + 0x58, &fl))
                         Write(r.standComp + 0x58, fl | 2u);
-                    BPVR_LOG("magazine drop hold: let go; the stand-in hidden after %lld frames in the hand (our write still there in %lld of %lld)",
-                             r.dropFrames, r.dropHeld, r.dropChecks);
+                    BPVR_LOG("magazine drop hold: let go; the stand-in hidden after %lld frames in the hand", r.dropFrames);
                     r.standEnt = r.standComp = 0;
                 }
                 if (gunHook)
@@ -8072,9 +8248,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                         memcpy(g_gunMag.flightVel, r.flyVel, sizeof(r.flyVel));
                         memcpy(g_gunMag.flightStep, r.flyStep, sizeof(r.flyStep));
                     }
-                    BPVR_LOG("gun magazine in the hand: let go of the pulled magazine (%s, %.2f m/s); it flies until the game's drop; on the hand at the gun's stages %s",
-                             moving ? "the hand's motion" : "no hand motion", std::sqrt(r.flyVel[0] * r.flyVel[0] + r.flyVel[1] * r.flyVel[1] + r.flyVel[2] * r.flyVel[2]),
-                             GunMagCounts().c_str());
+                    BPVR_LOG("gun magazine in the hand: let go of the pulled magazine (%s, %.2f m/s); it flies until the game's drop",
+                             moving ? "the hand's motion" : "no hand motion", std::sqrt(r.flyVel[0] * r.flyVel[0] + r.flyVel[1] * r.flyVel[1] + r.flyVel[2] * r.flyVel[2]));
                 }
                 if (settings::kMagDropHold > 0 && !r.dropEnt && !gunHook)
                     startDropSearch(); // the held drop spawns now
@@ -8126,7 +8301,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                         if (Read(r.standComp + 0x58, &fl) && (fl & 2u))
                             Write(r.standComp + 0x58, fl & ~2u);
                         r.dropWritten = false;
-                        r.dropChecks = r.dropHeld = r.dropFrames = 0;
+                        r.dropFrames = 0;
                         BPVR_LOG("magazine drop hold: an earlier dropped magazine (%p) in the hand until the drop (%zu known)", reinterpret_cast<void*>(r.standEnt),
                                  pool.size());
                     }
@@ -8166,23 +8341,11 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             // For the gun's own piece on the hand and for a dropped magazine shown as the new one alike (both are placed
             // from r.grabOff).
             const int snap = std::clamp(settings::kPouchSnap, 0, 2);
-            const float holdMir = s.weaponSide == 0 ? -1.0f : 1.0f; // (LEFT-HAND SWITCHING: the right hand holds it -- mirrored)
             if (snap < 2)
             {
                 const Xf grabbedML = XfMul(XfInv(hand), XfMul(grabbedMove, XfInv(moveInMag))); // mag-local -> the hand, as grabbed
-                float base[4], off[4], q[4];
-                memcpy(base, r.haveGunGrab ? r.gunGrabQ : grabbedML.q, sizeof(base));
-                QEuler(settings::kMagHoldDeg[0], holdMir * settings::kMagHoldDeg[1], holdMir * settings::kMagHoldDeg[2], off); // about the magazine's right, up, forward
-                QuatMul(base, off, q);
-                NormalizeQuat(q);
                 const float gripped = XfInv(grabbedML).p[2]; // how far up the magazine the hand is, as grabbed
-                const float h = snap == 1 ? gripped : 0.0f;
-                Xf handInMag;
-                handInMag.p[0] = -holdMir * settings::kMagHoldCm[0] * 0.01f;
-                handInMag.p[1] = -settings::kMagHoldCm[1] * 0.01f;
-                handInMag.p[2] = h - settings::kMagHoldCm[2] * 0.01f;
-                QConj(q, handInMag.q);
-                r.grabOff = XfMul(XfInv(handInMag), moveInMag);
+                r.grabOff = holdGrabOff(r.haveGunGrab ? r.gunGrabQ : grabbedML.q, gripped, snap); // (THE HOLD, above: as the magwell snap)
                 startBlend(grabbedMove);
                 BPVR_LOG("manual reload: pouch magazine snapped into the hand (%s; turn from %s; gripped %.1f cm up the magazine; %s)",
                          snap == 1 ? "at the grip's height" : "at the hold", r.haveGunGrab ? "the last gun grab" : "the grab", gripped * 100.0f,
@@ -8191,14 +8354,9 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             r.leftWell = false;
             r.onPouch = false;
             r.st = kHolding;
-            r.checks = r.held = 0;
             consumed = true;
             if (r.flying) // MAGAZINE FLIGHT: the piece is the new magazine now (the drop, if still to come, spawns at the hand)
-            {
-                r.flying = false;
-                std::lock_guard<std::mutex> lock(g_gunMag.m);
-                g_gunMag.flying = false;
-            }
+                endFlight();
             // The new magazine shown: a dropped magazine from an earlier reload (else this reload's), from wherever it is.
             r.newEnt = r.newComp = 0;
             if (gunHook)
@@ -8215,7 +8373,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                         break;
                     }
                 r.dropWritten = false;
-                r.dropChecks = r.dropHeld = r.dropFrames = 0;
+                r.dropFrames = 0;
                 if (r.newEnt)
                 {
                     uint32_t fl = 0;
@@ -8242,8 +8400,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             restoreBone();
             r.st = kEmpty;
             applyHide(true);
-            BPVR_LOG("manual reload: dropped the new magazine (the bone write held in %lld of %lld frames; the shown one %lld of %lld)%s%s", r.held, r.checks,
-                     r.dropHeld, r.dropChecks, gunHook ? "; on the hand at the gun's stages " : "", gunHook ? GunMagCounts().c_str() : "");
+            BPVR_LOG("manual reload: dropped the new magazine");
             r.newEnt = r.newComp = 0; // it falls where it is (still in the pool)
             break;
         }
@@ -8265,8 +8422,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                     Write(r.newComp + 0x58, fl | 2u);
                 const uintptr_t gone = r.newEnt;
                 pool.erase(std::remove_if(pool.begin(), pool.end(), [gone](const std::pair<uintptr_t, uintptr_t>& m) { return m.first == gone; }), pool.end());
-                BPVR_LOG("dropped magazine: the shown one seated and hidden (in the hand %lld frames, our write still there in %lld of %lld)", r.dropFrames,
-                         r.dropHeld, r.dropChecks);
+                BPVR_LOG("dropped magazine: the shown one seated and hidden (in the hand %lld frames)", r.dropFrames);
             }
             r.newEnt = r.newComp = 0;
             restoreBone();
@@ -8297,7 +8453,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                     Read(act + 0x56, &before);
                     reinterpret_cast<void (*)(uintptr_t)>(finish)(act);
                     Read(act + 0x56, &after);
-                    g_reloadSeatAt.store(now);
                     BPVR_LOG("finish at the seat: the reload action %p finished by its own finish GRB.exe+%llX (+0x56 %u -> %u; its animation %s)",
                              reinterpret_cast<void*>(act), static_cast<unsigned long long>(finish - Base()), before, after,
                              act == g_sigBlockedAction.load() ? "dropped" : "NOT dropped");
@@ -8306,7 +8461,6 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                 {
                     const float done = -1.0f;
                     Write(act + 0x148, done);
-                    g_reloadSeatAt.store(now);
                     BPVR_LOG("finish at the seat: the reload action %p ends now (its timer read %.2f s, drop armed %u)", reinterpret_cast<void*>(act), timer, armed);
                 }
                 else if (live || !(caught || r.actGone)) // (a gone one was logged above)
@@ -8316,11 +8470,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             r.reloadAsked = false;
             r.blending = false;
             g_reloadBlockFire.store(false);
-            BPVR_LOG("manual reload: magazine seated (%.1f cm); the bone write held in %lld of %lld frames%s%s", away * 100.0f, r.held, r.checks,
-                     gunHook ? "; on the hand at the gun's stages " : "", gunHook ? GunMagCounts().c_str() : "");
-            if (r.reHideFrames) // (GAME RE-HIDE WATCH: this reload's count)
-                BPVR_LOG("magazine piece: the game had re-set bit 0x02 in %lld of %lld frames while the hand / the pouch showed it this reload", r.reHideFrames,
-                         r.reHideOf);
+            BPVR_LOG("manual reload: magazine seated (%.1f cm)", away * 100.0f);
         }
         break;
     }
@@ -8738,6 +8888,9 @@ void InstallAimTargetHook(uintptr_t item)
 
 std::atomic<int> g_gameSight{-1}; // the gun item's +0x9C, the game's sight in use (the reticle capture's flip trigger)
 std::atomic<int> g_scopeMode{-1}; // OPTIC ALTERNATE: the scope attachment's mode, [[gun item +0xD8]] +0x88 + 4 * 4 (-1 = none)
+// WRIST SCREEN (2026-12-16, WristGameNow): all 8 attachment slot modes GunSystemsFrame reads each frame (3 = none) and when.
+std::atomic<int> g_attachModes[8]{};
+std::atomic<unsigned long long> g_attachModesTick{0};
 // Each frame after the engine has placed the gun (the frame callback): the muzzle and the barrel axis in the world,
 // from the gun's frame = the bone it hangs from (live: the gun's node sits exactly on it, identity local), in our pose
 // at the callback. (10:17 build: read from the gun entity's 3x4 in the player's row / column layout, the barrel came
@@ -11372,38 +11525,21 @@ void NvgStateSearchFrame(uintptr_t entity)
 
 
 
-// RELOAD ACTION WATCH (2026-12-02, user: magazine in the hand from the pull, the game's drop only on release, a new
-// magazine from the pouch whose insert starts the real reload -- bolt lock / charging handle later; FUNCTION_MAP
-// "RELOAD TRACE result"). The reload action (vtables GRB.exe+484E0F8 / +4A38CA8, update slot +0xC0 = GRB.exe+22FDB90)
-// runs the magazine drop step GRB.exe+22D4AB0: +0x154 the attachment slot (8 = done), +0x15c armed, +0x15e drop
-// phase, +0x120 owner handle, +0x128 drop data, +0x130 the magazine's BONE REFERENCE (+0 an animated owner's handle,
-// +8 a dword, +0xC the bone index, +0xE the skeleton generation [owner+0xC40]; read through [owner+0x200]),
-// +0x100 / +0x110 its previous position / rotation (the throw velocity). This build only WATCHES: the actions are found
-// by a memory scan (at each weapon change; at a pull when the last ones lost their vtable), each one's handles are
-// logged against the player's weapon component / item / gun entity / player entity, and from the pull for 3 s every
-// change of its dwords +0x100..+0x17F is logged with the bone reference resolved (the player's or the gun's owner; the
-// bone's name hash).
+// THE RELOAD ACTION (2026-12-02; FUNCTION_MAP "RELOAD TRACE result"). The reload action (vtables GRB.exe+484E0F8 /
+// +4A38CA8, update slot +0xC0 = GRB.exe+22FDB90) runs the magazine drop step GRB.exe+22D4AB0: +0x154 the attachment
+// slot (8 = done), +0x15C armed, +0x15E drop phase, +0x120 owner handle, +0x128 drop data, +0x130 the magazine's BONE
+// REFERENCE (+0 an animated owner's handle, +8 a dword, +0xC the bone index, +0xE the skeleton generation
+// [owner+0xC40]; read through [owner+0x200]), +0x100 / +0x110 its previous position / rotation (the throw velocity),
+// +0x148 its timer. MagDropFrame and FINISH AT THE SEAT rely on these. The action itself comes from the STACK CATCH
+// (below) or the reload animation drop (SigHit). (The RELOAD ACTION WATCH that found it by memory scans / a learned
+// path and logged these fields was removed 2026-12-17: FUNCTION_MAP "Manual reload cleanup".)
 constexpr uintptr_t kReloadActionVts[] = {0x484E0F8, 0x4A38CA8};
-std::atomic<bool> g_raScanRunning{false};
-std::mutex g_raMutex;
-std::vector<uintptr_t> g_raFound; // under g_raMutex
 std::atomic<unsigned long long> g_raPullAt{0};
-// The path to the player's reload action learned from a scan (live 20:41: a NEW action every reload, the scan found it
-// 1.2-1.5 s after the pull, after the drop at ~830 ms, with the bone reference already cleared): which of the ids
-// (0 weapon component, 1 item, 2 gun entity, 3 player entity) points at it, at which offset, directly (off2 < 0) or
-// through one more pointer. Each frame from the pull the block it is in is searched for a reload action.
-struct RaPath
-{
-    int id = -1;
-    int off1 = -1, off2 = -1;
-};
-RaPath g_raPath; // under g_raMutex
 // STACK CATCH (live 21:05-21:06: every scan at the pull ran 1.3-2.2 s after it and found none of the player's -- the
 // action lives only through the reload). Within the trace window from the pull, the trace stubs (RELOAD TRACE below)
 // look on the calling thread's stack, once per calling site, for a pointer to a reload action whose handles are the
-// player's: the drop step's calls into the gun hold it in their callers' frames. The game thread then learns the path.
+// player's: the drop step's calls into the gun hold it in their callers' frames. It becomes g_mdAction.
 std::atomic<uintptr_t> g_raIds[4];                // the player's weapon component, item, gun entity, entity (game thread)
-std::atomic<uintptr_t> g_raCaught{0};             // a caught action, for the game thread
 std::atomic<unsigned long long> g_raCaughtWin{0}; // the window it was caught in
 
 std::atomic<uintptr_t> g_mdVtCopy{0}; // MAGAZINE DROP HOLD: the action's vtable copy (finish held), [1..] as installed
@@ -11422,139 +11558,6 @@ bool IsReloadAction(uintptr_t o)
 bool LikelyHeap(uint64_t q)
 {
     return q > 0x1000000 && q < 0x7FF000000000ull && !(q & 7) && (q < Base() || q >= Base() + 0x30000000);
-}
-
-// Where the ids point at `a` (directly in their first 0x2000 bytes, or one pointer from their first 0x800 into that
-// object's first 0x800): logged, the first kept.
-void LearnReloadActionPath(const std::array<uintptr_t, 4>& ids, uintptr_t a)
-{
-    static const char* idNames[4] = {"weapon component", "weapon item", "gun entity", "player entity"};
-    RaPath first;
-    int hits = 0;
-    std::vector<uint64_t> buf(0x2000 / 8), inner(0x800 / 8);
-    for (int i = 0; i < 4; ++i)
-    {
-        if (!ids[i] || !ReadBytes(ids[i], buf.data(), buf.size() * 8))
-            continue;
-        for (size_t k = 0; k < buf.size(); ++k)
-            if (buf[k] == a)
-            {
-                if (hits++ < 12)
-                    BPVR_LOG("reload action path: %s +0x%zX -> the action", idNames[i], k * 8);
-                if (first.id < 0)
-                    first = {i, static_cast<int>(k * 8), -1};
-            }
-        for (size_t k = 0; k < 0x800 / 8; ++k)
-        {
-            if (!LikelyHeap(buf[k]) || !ReadBytes(static_cast<uintptr_t>(buf[k]), inner.data(), inner.size() * 8))
-                continue;
-            for (size_t j = 0; j < inner.size(); ++j)
-                if (inner[j] == a)
-                {
-                    if (hits++ < 12)
-                        BPVR_LOG("reload action path: %s +0x%zX -> +0x%zX -> the action", idNames[i], k * 8, j * 8);
-                        if (first.id < 0)
-                            first = {i, static_cast<int>(k * 8), static_cast<int>(j * 8)};
-                }
-        }
-    }
-    if (!hits)
-        BPVR_LOG("reload action path: nothing in the first 0x2000 bytes of the ids (or one pointer on) points at %p", reinterpret_cast<void*>(a));
-    if (first.id >= 0)
-    {
-        std::lock_guard<std::mutex> lock(g_raMutex);
-        g_raPath = first;
-    }
-}
-
-// The reload action by the learned path, 0 if none there.
-uintptr_t ReloadActionByPath(const std::array<uintptr_t, 4>& ids)
-{
-    RaPath p;
-    {
-        std::lock_guard<std::mutex> lock(g_raMutex);
-        p = g_raPath;
-    }
-    if (p.id < 0 || !ids[p.id])
-        return 0;
-    if (p.off2 < 0)
-    {
-        uintptr_t a = 0;
-        if (Read(ids[p.id] + p.off1, &a) && IsReloadAction(a))
-            return a;
-        // The same object, anywhere in the block (a list?)
-        std::vector<uint64_t> buf(0x2000 / 8);
-        if (ReadBytes(ids[p.id], buf.data(), buf.size() * 8))
-            for (uint64_t q : buf)
-                if (LikelyHeap(q) && IsReloadAction(static_cast<uintptr_t>(q)))
-                    return static_cast<uintptr_t>(q);
-        return 0;
-    }
-    uintptr_t block = 0;
-    if (!Read(ids[p.id] + p.off1, &block) || !LikelyHeap(block))
-        return 0;
-    uintptr_t a = 0;
-    if (Read(block + p.off2, &a) && IsReloadAction(a))
-        return a;
-    std::vector<uint64_t> inner(0x800 / 8);
-    if (ReadBytes(block, inner.data(), inner.size() * 8))
-        for (uint64_t q : inner)
-            if (LikelyHeap(q) && IsReloadAction(static_cast<uintptr_t>(q)))
-                return static_cast<uintptr_t>(q);
-    return 0;
-}
-
-void ReloadActionScanThread(std::array<uintptr_t, 4> ids, const char* why)
-{
-    static const char* idNames[4] = {"the weapon component", "the weapon item", "the gun entity", "the player entity"};
-    std::vector<uint64_t> vts;
-    for (uintptr_t v : kReloadActionVts)
-        vts.push_back(Base() + v);
-    std::vector<uintptr_t> all, mine;
-    const unsigned long long t0 = GetTickCount64();
-    ScanQwords(vts, [&](uintptr_t obj) {
-        if (all.size() < 256)
-            all.push_back(obj);
-    });
-    auto which = [&](uintptr_t h) -> const char* {
-        for (int i = 0; i < 4; ++i)
-            if (h && h == ids[i])
-                return idNames[i];
-        return nullptr;
-    };
-    int logged = 0;
-    for (uintptr_t obj : all)
-    {
-        uintptr_t vt = 0;
-        Read(obj, &vt);
-        const uintptr_t h120 = ResolveHandle(obj + 0x120), hD8 = ResolveHandle(obj + 0xD8), h188 = h120 ? ResolveHandle(h120 + 0x188) : 0;
-        const char* m = which(h120);
-        if (!m)
-            m = which(h188);
-        if (!m)
-            m = which(hD8);
-        uint32_t slot = 0;
-        uint8_t fl[4] = {};
-        Read(obj + 0x154, &slot);
-        ReadBytes(obj + 0x15C, fl, sizeof(fl));
-        if (m)
-            mine.push_back(obj);
-        if (m || logged < 6)
-        {
-            ++logged;
-            BPVR_LOG("reload action scan: %p (vtable GRB.exe+%llX): +0x120 -> %p (its +0x188 -> %p), +0xD8 -> %p%s%s; slot +0x154 = %u, +0x15C.. %02X %02X %02X %02X",
-                     reinterpret_cast<void*>(obj), static_cast<unsigned long long>(vt - Base()), reinterpret_cast<void*>(h120), reinterpret_cast<void*>(h188),
-                     reinterpret_cast<void*>(hD8), m ? ": THE PLAYER'S, by " : "", m ? m : "", slot, fl[0], fl[1], fl[2], fl[3]);
-        }
-    }
-    BPVR_LOG("reload action scan (%s): %zu reload actions, %zu the player's (%llu ms)", why, all.size(), mine.size(), GetTickCount64() - t0);
-    if (!mine.empty())
-        LearnReloadActionPath(ids, mine.front());
-    {
-        std::lock_guard<std::mutex> lock(g_raMutex);
-        g_raFound = mine;
-    }
-    g_raScanRunning.store(false);
 }
 
 // The +0x130 bone reference: whose owner, which bone.
@@ -11598,131 +11601,15 @@ void LogReloadBoneRef(uintptr_t obj, unsigned long long ms, uintptr_t gunEnt)
              reinterpret_cast<void*>(obj), ms, reinterpret_cast<void*>(o), whose, idx, n, hash, parent, d8, gen, ownerGen);
 }
 
+// The player's ids, stored every frame for the STACK CATCH and SigFindAction. (The RELOAD ACTION WATCH that also ran
+// here with "Reload trace (test)" -- RELOAD ACTION WATCH GATED, 2026-12-15 "review" game-2 F1: full-memory scans, path
+// learning, the action's +0x100..+0x17F changes for 3 s after each pull, a result nothing used -- was removed
+// 2026-12-17; the STACK CATCH has the action at ~+160 ms.)
 void ReloadActionFrame(uintptr_t item, uintptr_t comp, uintptr_t gunEnt, uintptr_t entity)
 {
-    static uintptr_t lastComp = 0;
-    static unsigned long long lastPull = 0;
-    const unsigned long long now = GetTickCount64(), pull = g_raPullAt.load();
     const std::array<uintptr_t, 4> ids = {comp, item, gunEnt, entity};
     for (int k = 0; k < 4; ++k)
         g_raIds[k].store(ids[k], std::memory_order_relaxed); // STACK CATCH
-    // RELOAD ACTION WATCH GATED (2026-12-15, "review" game-2 F1): a leftover diagnostic with no setting. lastComp was set
-    // even to 0 -- FindGun reports no gun while the weapon component is switching (+0x3C0) -- so every weapon switch looked
-    // like a "weapon change", and each pull with none known (the last reload's action freed) another: a full-memory scan
-    // (ScanQwords) each time, 31 in the 19:21-20:25 log, 1.3-3.4 s each (69 s in all), none finding the player's action,
-    // and nothing used the result -- the STACK CATCH (the trace stubs) has the action at ~+160 ms, which is what MAGAZINE
-    // DROP HOLD / FINISH AT THE SEAT use (g_mdAction). Now the watch (its log, scans, path learning -- up to ~2 MB read on
-    // the game thread at each catch -- and per-frame reads) runs only with "Reload trace (test)" (settings::kReloadTrace,
-    // default off); the ids above, which the stack catch and SigFindAction need, are stored every frame regardless. With
-    // it on, a weapon change is a non-zero component unlike the last non-zero one, and a pull never scans (the stack
-    // catch supplies the action).
-    if (!settings::kReloadTrace)
-    {
-        if (comp)
-            lastComp = comp;
-        lastPull = pull;
-        g_raCaught.store(0, std::memory_order_relaxed); // (nothing learns from it: not left for later)
-        return;
-    }
-    const char* why = nullptr;
-    if (comp && comp != lastComp)
-    {
-        why = "weapon change";
-        lastComp = comp;
-    }
-    std::vector<uintptr_t> objs;
-    {
-        std::lock_guard<std::mutex> lock(g_raMutex);
-        objs = g_raFound;
-    }
-    static std::vector<uintptr_t> watched;
-    static std::vector<std::array<uint32_t, 32>> lastVals;
-    static int changes = 0;
-    if (pull != lastPull)
-    {
-        lastPull = pull;
-        watched.clear();
-        lastVals.clear();
-        changes = 0;
-        // Still reload actions?
-        objs.erase(std::remove_if(objs.begin(), objs.end(),
-                                  [](uintptr_t o) {
-                                      uintptr_t vt = 0;
-                                      return !Read(o, &vt) || !IsReloadActionVt(vt);
-                                  }),
-                   objs.end());
-        {
-            std::lock_guard<std::mutex> lock(g_raMutex);
-            g_raFound = objs;
-        }
-        BPVR_LOG("reload action: the pull, %zu known reload action%s of the player's%s", objs.size(), objs.size() == 1 ? "" : "s",
-                 objs.empty() ? " (no scan: the stack catch brings this reload's)" : "");
-    }
-    if (why && !g_raScanRunning.exchange(true))
-        std::thread(ReloadActionScanThread, ids, why).detach();
-    if (!pull || now - pull > 3000)
-        return;
-    // STACK CATCH (the trace stubs): watched from here, and where the ids point at it learned for the next reload.
-    if (const uintptr_t c = g_raCaught.exchange(0))
-    {
-        if (std::find(objs.begin(), objs.end(), c) == objs.end())
-            objs.push_back(c);
-        {
-            std::lock_guard<std::mutex> lock(g_raMutex);
-            if (std::find(g_raFound.begin(), g_raFound.end(), c) == g_raFound.end())
-                g_raFound.push_back(c);
-        }
-        BPVR_LOG("reload action: %p caught by the trace stubs, %llu ms after the pull; learning its path", reinterpret_cast<void*>(c), now - pull);
-        LearnReloadActionPath(ids, c);
-    }
-    if (const uintptr_t a = ReloadActionByPath(ids); a && std::find(objs.begin(), objs.end(), a) == objs.end())
-    {
-        objs.push_back(a);
-        {
-            std::lock_guard<std::mutex> lock(g_raMutex);
-            if (std::find(g_raFound.begin(), g_raFound.end(), a) == g_raFound.end())
-                g_raFound.push_back(a);
-        }
-        BPVR_LOG("reload action: %p by the learned path, %llu ms after the pull", reinterpret_cast<void*>(a), now - pull);
-    }
-    for (uintptr_t o : objs)
-    {
-        std::array<uint32_t, 32> cur{};
-        if (!ReadBytes(o + 0x100, cur.data(), sizeof(cur)))
-            continue;
-        const auto it = std::find(watched.begin(), watched.end(), o);
-        if (it == watched.end())
-        {
-            watched.push_back(o);
-            lastVals.push_back(cur);
-            char hex[32 * 9 + 8];
-            size_t used = 0;
-            for (int k = 0; k < 32; ++k)
-                used += snprintf(hex + used, sizeof(hex) - used, "%08X ", cur[k]);
-            BPVR_LOG("reload action %p +%llu ms: +0x100.. %s", reinterpret_cast<void*>(o), now - pull, hex);
-            LogReloadBoneRef(o, now - pull, gunEnt);
-            continue;
-        }
-        auto& last = lastVals[static_cast<size_t>(it - watched.begin())];
-        bool fields = false;
-        for (int k = 0; k < 32; ++k)
-        {
-            if (cur[k] == last[k])
-                continue;
-            fields |= k * 4 == 0x54 || k * 4 == 0x5C;
-            if (changes++ < 150)
-            {
-                float a, b;
-                memcpy(&a, &last[k], 4);
-                memcpy(&b, &cur[k], 4);
-                BPVR_LOG("reload action %p +%llu ms: +0x%03X %08X -> %08X (%g -> %g)", reinterpret_cast<void*>(o), now - pull, 0x100 + k * 4, last[k], cur[k], a,
-                         b);
-            }
-        }
-        if (fields)
-            LogReloadBoneRef(o, now - pull, gunEnt); // the slot / armed / drop phase changed
-        last = cur;
-    }
 }
 
 
@@ -12004,7 +11891,6 @@ void MagDropFrame()
         retargeted = true;
         if (mode == 2 && !g_gunMagFollows.load()) // (the gun's piece follows: it drops from the gun's magazine bone, where it is)
             MdRetarget(a, owner, ownerHandle, bone, hash);
-        g_reloadFastUntil.store(0); // SKIP TO THE DROP: the drop is pending, the rest of the reload at its own pace
     }
     const bool hold = g_mdWantHold.load();
     alignas(16) float pos[4] = {}, rot[4] = {};
@@ -12142,7 +12028,7 @@ bool RtSafeQword(uintptr_t a, uintptr_t* v)
     }
 }
 
-// STACK CATCH (RELOAD ACTION WATCH above): once per calling site per window, this thread's stack above us.
+// STACK CATCH (THE RELOAD ACTION above): once per calling site per window, this thread's stack above us.
 void RtStackCatch(uintptr_t ret, unsigned long long w, unsigned long long now)
 {
     size_t i = static_cast<size_t>(((ret >> 2) * 0x9E3779B97F4A7C15ull) >> 54);
@@ -12199,7 +12085,6 @@ void RtStackCatch(uintptr_t ret, unsigned long long w, unsigned long long now)
             }
             if (g_raCaughtWin.exchange(w) == w)
                 return;
-            g_raCaught.store(c);
             g_mdAction.store(c); // MAGAZINE DROP HOLD
             uint32_t v[32] = {};
             ReadBytes(c + 0x100, v, sizeof(v));
@@ -12235,9 +12120,8 @@ void SigOpenWindow(const char* label, unsigned ms = 1500); // ANIMATION REQUESTS
 
 void ReloadTraceOpen()
 {
-    g_raPullAt.store(GetTickCount64()); // RELOAD ACTION WATCH (above)
-    SigOpenWindow("reload press");      // ANIMATION REQUESTS: what the reload asks for
-    g_mdAction.store(0);                // MAGAZINE DROP HOLD: this pull's comes from the STACK CATCH
+    g_raPullAt.store(GetTickCount64()); // the reload press: SigHit's 1 s reload-animation window reads it
+    g_mdAction.store(0);                // MAGAZINE DROP HOLD: this pull's comes from the STACK CATCH or the reload animation drop (SigHit)
     // (2026-12-14 evening, NO GAME DROP: "this reload's animation was dropped" = g_mdAction == g_sigBlockedAction, so the
     // last reload's is forgotten here -- a reload action at the same address whose request wasn't dropped can't match.)
     g_sigBlockedAction.store(0);
@@ -12556,8 +12440,9 @@ uintptr_t ResolveHandle(uintptr_t at);
 // the action found the request goes on (the animation plays, the old drop path).
 //
 // ADS REQUESTS (2026-12-03, user: "find the actual function and control it from there"): for the first 12 LT / ADS
-// edges, and for the reload press, every distinct request (kind, id, caller) in the next 1.5 s is logged once, then again
-// whenever its value changes, with the stack for the first ones: who asks for the ADS stance.
+// edges, every distinct request (kind, id, caller) in the next 1.5 s is logged once, then again whenever its value
+// changes, with the stack for the first ones: who asks for the ADS stance. (The reload press opened one too until the
+// 2026-12-17 cleanup: FUNCTION_MAP "Manual reload cleanup".)
 //
 // ADS STANCE INPUTS (2026-12-03, from the ADS request log; the "no game ADS animation" drop and its per-input mask were
 // REMOVED in v0.75 -- dropping all four locked movement, and the user found the hip / ADS shooter stance the same, so
@@ -13410,7 +13295,11 @@ void ActionWatchGameContext(char* out, size_t n)
 void RealCrouchGaitFrame(uintptr_t obj)
 {
     using namespace realcrouch;
-    if (!(settings::kRealCrouch && settings::kHeadBoneView && settings::kHeadBoneIk && settings::FirstPersonFeatures()))
+    // (WRIST SCREEN, 2026-12-16: also for the wrist screen's Status page in First Person Head Bone -- the same read through the
+    // original slot, once a frame; wrist.md "Stance, movement, aim". RealCrouchIk's own use stays behind kRealCrouch.)
+    const bool wristStatus = settings::kVrHud && settings::kVrHudWrist && settings::kVrHudWristPageOn[1] && settings::kHeadBoneView &&
+                             settings::FirstPersonFeatures();
+    if (!(settings::kRealCrouch && settings::kHeadBoneView && settings::kHeadBoneIk && settings::FirstPersonFeatures()) && !wristStatus)
         return;
     const uintptr_t cell = g_sigOrigCell[3];
     static int logs = 0;
@@ -15293,7 +15182,18 @@ void ScopeGlassFrame(uintptr_t gunEnt)
     float cur = 0.0f;
     if (!Read(opticMesh + 0x180, &cur))
         return;
-    if (want != 0.0f) // (2026-12-07: below the game's too, and negative -- the picker adds a margin to the threshold, so 0.01 still cleared far out)
+    if (settings::kOpticNoLod0) // KEEP THE FULL OPTIC (2026-12-16, per optic): the game's hip value (0, never reached), ADS too
+    {
+        if (cur != 0.0f)
+        {
+            Write(opticMesh + 0x180, 0.0f);
+            if (wroteMesh != opticMesh || wrote != 0.0f)
+                BPVR_LOG("scope glass: optic LOD 0 distance %g -> 0 (Keep the full optic: its LOD 0 model never shows)", cur);
+            wroteMesh = opticMesh;
+            wrote = 0.0f;
+        }
+    }
+    else if (want != 0.0f) // (2026-12-07: below the game's too, and negative -- the picker adds a margin to the threshold, so 0.01 still cleared far out)
     {
         if (cur != want)
         {
@@ -16567,7 +16467,7 @@ float UseArmsShare(const IkShared& s)
             if (slot == -1)
                 return false;
             if (slot < 0 || slot >= settings::kSlotCount)
-                return true; // (the NVG box: kSlotNvg)
+                return true; // (the NVG box kSlotNvg; the wrist screen's page swap kSlotWrist, 2026-12-16; the compass swipe kSlotCompass, 2026-12-17)
             bool hold = false;
             const int id = SlotGameId(slot, &hold);
             if ((id >= 0x1E0 && id <= 0x1E8) || id == 0x44 || id == 0x42 || id == 0x43)
@@ -16667,6 +16567,8 @@ std::atomic<unsigned long long> g_hbRebaseAt{0};
 // (BODY FOLLOWS in this mode, 2026-12-14: how far the head can go sideways before the IK stops it -- the spine's lean + the hips' shift, m.)
 std::atomic<float> g_hbReach{0.0f};
 std::atomic<unsigned long long> g_hbReachTick{0};
+// HEAD POSITION LAG + HEAD HEIGHT CHECK (2026-12-17; HeadBoneIkLastSolve): the last solve's input and result, under g_hbIkMutex.
+HeadBoneIkSolve g_hbSolve;
 } // namespace
 
 } // namespace (HEAD BONE BODY IK: these two are called from stereo.cpp)
@@ -16705,6 +16607,15 @@ bool HeadBoneIkReach(float* metres)
     if (GetTickCount64() - g_hbReachTick.load(std::memory_order_relaxed) > 500)
         return false;
     *metres = g_hbReach.load(std::memory_order_relaxed);
+    return true;
+}
+// HEAD POSITION LAG + HEAD HEIGHT CHECK (2026-12-17; stereo.cpp): the last head bone solve's input and result.
+bool HeadBoneIkLastSolve(HeadBoneIkSolve* out, unsigned maxAgeMs)
+{
+    std::lock_guard<std::mutex> lock(g_hbIkMutex);
+    if (!g_hbSolve.tick || GetTickCount64() - g_hbSolve.tick > maxAgeMs)
+        return false;
+    *out = g_hbSolve;
     return true;
 }
 bool HeadBoneBodyYaw(float* yaw)
@@ -17569,6 +17480,45 @@ void RealCrouchAfterSolve(float w, float targetZ, float headZ, float drop, float
     }
 }
 
+// SEAT NECK (HeadBoneIk): the neck's local rotation in the skeleton's reference pose [owner+0x1F0] -- read once per skeleton, tried
+// again every 0.5 s until it reads (a new body's first frames).
+bool RefNeckLocalRot(const IkShared& s, int n, float out[4])
+{
+    static uintptr_t owner = 0;
+    static int count = 0;
+    static bool have = false;
+    static unsigned long long retryAt = 0;
+    static float q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (s.neck < 0 || s.neck >= n)
+        return false;
+    if (owner != s.owner || count != n)
+    {
+        owner = s.owner;
+        count = n;
+        have = false;
+        retryAt = 0;
+    }
+    const unsigned long long now = GetTickCount64();
+    if (!have && now >= retryAt)
+    {
+        retryAt = now + 500;
+        uintptr_t rp = 0;
+        PoseHeader rh;
+        float b[8];
+        if (Read(s.owner + 0x1F0, &rp) && rp && ReadExactPose(rp, &rh) && rh.count == n && rh.Global() &&
+            ReadBytes(rh.bones + 0x20 * static_cast<uintptr_t>(s.neck), b, sizeof(b)) && std::isfinite(b[4] + b[5] + b[6] + b[7]))
+        {
+            memcpy(q, b + 4, sizeof(q));
+            NormalizeQuat(q);
+            have = true;
+            BPVR_LOG("seat neck: the reference neck rotation read (%.3f %.3f %.3f %.3f)", q[0], q[1], q[2], q[3]);
+        }
+    }
+    if (have)
+        memcpy(out, q, sizeof(q));
+    return have;
+}
+
 void HeadBoneIk(IkShared& s)
 {
     float delta[3], hq[4];
@@ -17580,6 +17530,25 @@ void HeadBoneIk(IkShared& s)
         memcpy(delta, g_hbIkDelta, sizeof(delta));
         memcpy(hq, g_hbIkRot, sizeof(hq));
         reset = g_hbIkReset;
+    }
+    // HEAD POSITION LAG (settings::kHbHeadPosLagFix, 2026-12-17; stereo.cpp HeadIkNewest): this solve runs before the frame
+    // callback, so the target above was built from the previous callback's headset sample. Moved on by the headset's own
+    // head-pivot movement since (its newest sample; at most 5 cm), the Head bone, the head's meshes and the hands placed on it
+    // (HANDS AT THE SOLVE, below) follow the headset of about this frame; the view adds what is left (stereo.cpp). Off, or the
+    // last callback didn't apply it (a seat, a scene): the target exactly as sent.
+    float pivotUsed[3] = {}, predicted = 0.0f;
+    float lagMove[3] = {}; // (the world move given to the target here: the hand rebase takes it back off -- HeadBoneLagMove)
+    bool pivotOk = false, newerSample = false;
+    if (settings::kHbHeadPosLagFix && settings::FirstPersonFeatures())
+    {
+        float nd[3];
+        if (stereo::HeadIkNewest(nd, pivotUsed, &predicted, &newerSample))
+        {
+            for (int k = 0; k < 3; ++k)
+                lagMove[k] = nd[k] - delta[k];
+            memcpy(delta, nd, sizeof(delta));
+            pivotOk = true;
+        }
     }
     const int n = static_cast<int>(s.parents.size());
     auto valid = [&](int b) { return b >= 0 && b < n; };
@@ -17725,6 +17694,42 @@ void HeadBoneIk(IkShared& s)
             }
         }
     }
+    // SEAT NECK (settings::kSeatNeckAnimPct, 2026-12-16 evening; user: "would zeroing out the neck bone animation (but keeping the
+    // root bone effect on it) stop the animated look around, and keep the head facing the forward of the vehicle when turning?"):
+    // in a seat with the hand-off below Everything the view's turn is already the seat frame + the headset, and the head bone's
+    // rotation is ours -- but the eyes ride the head on the neck, so the seated animation's look-around (the neck turning into a
+    // turn) still swung them sideways. The neck's animated local rotation is blended toward its reference pose under the chest
+    // (0 = held there); the root, hips and spine keep the game's animation.
+    // (2026-12-16 review) Ramped in and out over kSeatTurnSeconds instead of switching in one frame at Boarding -> Seated and
+    // Seated -> Leaving (the eye point jumped by the neck's animated offset there; seat head smoothing restarts on that frame).
+    static float neckHold = 0.0f;
+    static double neckT = 0.0;
+    {
+        const double tn = NowSeconds();
+        const float dt = static_cast<float>(std::clamp(tn - neckT, 0.0, 0.1));
+        neckT = tn;
+        const bool want = !onFoot && BodyHandoffLevel() < 2 && settings::kSeatNeckAnimPct < 99.5f;
+        const float step = settings::kSeatTurnSeconds > 0.01f ? dt / settings::kSeatTurnSeconds : 1.0f;
+        neckHold = want ? std::min(1.0f, neckHold + step) : std::max(0.0f, neckHold - step);
+    }
+    if (!onFoot && neckHold > 0.0f && s.neck >= 0 && s.neck < n)
+    {
+        float ref[4];
+        if (RefNeckLocalRot(s, n, ref))
+        {
+            const float pct = std::clamp(settings::kSeatNeckAnimPct * 0.01f, 0.0f, 1.0f);
+            const float w = 1.0f - neckHold * (1.0f - pct);
+            const float* cur = &raw[8 * static_cast<size_t>(s.neck) + 4];
+            if (ref[0] * cur[0] + ref[1] * cur[1] + ref[2] * cur[2] + ref[3] * cur[3] < 0.0f)
+                for (float& x : ref)
+                    x = -x;
+            float q[4];
+            for (int k = 0; k < 4; ++k)
+                q[k] = ref[k] + (cur[k] - ref[k]) * w;
+            NormalizeQuat(q);
+            WriteLocalRot(h.bones, raw, s.neck, q);
+        }
+    }
     WalkParents(s.parents, raw, &model);
     auto M = [&](int b) { return &model[8 * static_cast<size_t>(b)]; };
     // inputs in the model's frame
@@ -17732,8 +17737,14 @@ void HeadBoneIk(IkShared& s)
     QConj(g_solveRot, inv); // (SOLVE ROTATION)
     QuatRotate(inv, delta, d);
     QuatMul(inv, hq, hm);
+    float lagMoveModel[3];
+    QuatRotate(inv, lagMove, lagMoveModel); // (HEAD POSITION LAG: the part of d HeadIkNewest added)
     if (!onFoot)
+    {
         d[0] = d[1] = d[2] = 0.0f; // (vehicles: arms only -- no body IK in a seat)
+        lagMove[0] = lagMove[1] = lagMove[2] = 0.0f;
+        lagMoveModel[0] = lagMoveModel[1] = lagMoveModel[2] = 0.0f;
+    }
     if (valid(s.hips))
     {
         memcpy(g_hipsModel, M(s.hips), sizeof(g_hipsModel)); // (HandsCenterYaw's origin)
@@ -18001,6 +18012,34 @@ void HeadBoneIk(IkShared& s)
                 WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b), m, 3 * sizeof(float));
                 WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, m + 4, 4 * sizeof(float));
             }
+    }
+    // HEAD POSITION LAG + HEAD HEIGHT CHECK (2026-12-17; stereo.cpp, HeadBoneIkLastSolve): what this solve used -- the world
+    // delta (sent at the previous frame callback, moved on by HeadIkNewest) and the headset pivot it stands for -- and what it
+    // reached: the head's move from the animated head (world, through the solve's rotation), the miss, the hips' drop and the
+    // lean. The view adds the pivot's movement from pivotUsed to its own sample (settings::kHbHeadPosLagFix) while the miss is
+    // small.
+    {
+        const float* Hs = M(s.head);
+        const float mv[3] = {Hs[0] - H0[0], Hs[1] - H0[1], Hs[2] - H0[2]};
+        float mw[3];
+        QuatRotate(g_solveRot, mv, mw);
+        HeadBoneIkSolve r;
+        memcpy(r.deltaUsed, delta, sizeof(r.deltaUsed));
+        memcpy(r.pivotUsed, pivotUsed, sizeof(r.pivotUsed));
+        r.pivotOk = pivotOk;
+        r.predicted = predicted;
+        r.newerSample = newerSample;
+        memcpy(r.lagMove, lagMove, sizeof(r.lagMove));
+        memcpy(r.lagMoveModel, lagMoveModel, sizeof(r.lagMoveModel));
+        memcpy(r.achieved, mw, sizeof(r.achieved));
+        memcpy(r.dModel, d, sizeof(r.dModel));
+        r.drop = drop;
+        r.leanDeg = 2.0f * std::acos(std::fmin(1.0f, std::fabs(leanQ[3]))) * 57.2958f;
+        r.miss = std::sqrt((Hs[0] - T[0]) * (Hs[0] - T[0]) + (Hs[1] - T[1]) * (Hs[1] - T[1]) + (Hs[2] - T[2]) * (Hs[2] - T[2]));
+        r.onFoot = onFoot;
+        r.tick = GetTickCount64();
+        std::lock_guard<std::mutex> lock(g_hbIkMutex);
+        g_hbSolve = r;
     }
     static unsigned long long nextLog = 0;
     if (GetTickCount64() >= nextLog)
@@ -19776,8 +19815,6 @@ void ApplyPoseEdits(int point)
                     s.bodyFwd[k] = fwd[k] / fl;
                     s.bodyUp[k] = up[k];
                     s.chestPos[k] = at(s.spine2)[k];
-                    if (s.holsterChest >= 0 && s.holsterChest < h.count)
-                        s.holsterChestPos[k] = at(s.holsterChest)[k];
                 }
                 s.chestValid = true;
             }
@@ -21458,11 +21495,7 @@ void GunMagApply(int point, bool viaPlayer)
     local.resize(static_cast<size_t>(n) * 8);
     if (b >= n || !Read(owner + 0x1F8, &pose) || !pose || !Read(pose + kPoseBones, &bones) || !bones ||
         !ReadBytes(bones, local.data(), local.size() * sizeof(float)))
-    {
-        std::lock_guard<std::mutex> lock(g_gunMag.m);
-        ++g_gunMag.failed;
         return;
-    }
     WalkParents(parents, local, &model);
     const int p = parents[b];
     const Xf par = p < n ? XfOf(&model[8 * static_cast<size_t>(p)], &model[8 * static_cast<size_t>(p) + 4]) : Xf{};
@@ -21504,14 +21537,11 @@ void GunMagApply(int point, bool viaPlayer)
     std::lock_guard<std::mutex> lock(g_gunMag.m);
     if (ok)
     {
-        ++(viaPlayer ? g_gunMag.viaPlayer : g_gunMag.applied)[point];
         memcpy(g_gunMag.lastLocal, l, sizeof(g_gunMag.lastLocal));
         g_gunMag.haveLast = true;
         g_gunMag.lastPoint = point;
         g_gunMag.lastViaPlayer = viaPlayer;
     }
-    else
-        ++g_gunMag.failed;
 }
 
 // MOVABLE ATTACHMENTS (2026-12-14, v0.1; settings.h kAttachMove). The attachment slots' sockets, by bone name CRC32 in
@@ -21829,7 +21859,7 @@ uintptr_t FindClipComponent(uintptr_t entity, uintptr_t owner)
 // GUN MAGAZINE IN THE HAND: the gun entity's animation component (the engine's getter GRB.exe+1192620: index
 // [[entity+0xA8]+0x10] into the components [entity+0x90]; its [+0xF0] = the gun's animated owner) gets the player's
 // component vtable copy when it is the same class. Re-checked each frame (cheap); logged once per gun.
-bool InstallGunMagHook(uintptr_t gunEnt, uintptr_t owner, uintptr_t playerEnt, uintptr_t playerOwner)
+bool InstallGunMagHook(uintptr_t gunEnt, uintptr_t owner)
 {
     static uintptr_t loggedGun = 0;
     if (!gunEnt || !owner || !g_compHook.orig)
@@ -21873,60 +21903,11 @@ bool InstallGunMagHook(uintptr_t gunEnt, uintptr_t owner, uintptr_t playerEnt, u
     if (gunEnt != loggedGun)
     {
         loggedGun = gunEnt;
+        // (WHO POSES THE GUN, the component dump that followed a failed install with Investigation traces on, was removed
+        // 2026-12-17: the magazine is applied after the player's stages, and that works.)
         if (why)
-        {
             BPVR_LOG("gun magazine in the hand: gun %p: %s (vtable GRB.exe+%llX): applied after the player's stages instead", reinterpret_cast<void*>(gunEnt), why,
                      vt ? static_cast<unsigned long long>(vt - Base()) : 0ull);
-            // WHO POSES THE GUN (diagnostic): every component of the gun and of the player, and the player's animation
-            // owner / component / graph, that holds the gun's animated owner in its first 0x800 bytes.
-            auto holds = [&](uintptr_t obj, char* out, size_t cap) {
-                size_t used = 0;
-                out[0] = 0;
-                uintptr_t q[0x100];
-                if (!obj || !ReadBytes(obj, q, sizeof(q)))
-                    return;
-                for (int i = 0; i < 0x100 && used + 8 < cap; ++i)
-                    if (q[i] == owner)
-                        used += snprintf(out + used, cap - used, " +0x%X", i * 8);
-            };
-            auto listEntity = [&](uintptr_t ent, const char* who) {
-                uintptr_t cl = 0;
-                unsigned short cn = 0;
-                if (!ent || !Read(ent + 0x90, &cl) || !cl || !Read(ent + 0x9A, &cn))
-                    return;
-                uintptr_t tab = 0;
-                unsigned short idx = 0xFFFF;
-                if (Read(ent + 0xA8, &tab) && tab)
-                    Read(tab + 0x10, &idx);
-                BPVR_LOG("who poses the gun: %s entity %p, %u components (animation component index %u)", who, reinterpret_cast<void*>(ent), cn, idx);
-                for (unsigned i = 0; i < cn && i < 128; ++i)
-                {
-                    uintptr_t c = 0, cv = 0;
-                    if (!Read(cl + 8 * static_cast<uintptr_t>(i), &c) || !c || !ReadVt(c, &cv))
-                        continue;
-                    char at[256];
-                    holds(c, at, sizeof(at));
-                    BPVR_LOG("who poses the gun:   [%u] %p vtable GRB.exe+%llX%s%s", i, reinterpret_cast<void*>(c),
-                             cv >= Base() ? static_cast<unsigned long long>(cv - Base()) : 0ull, *at ? "; holds the gun's owner at" : "", at);
-                }
-            };
-            // (2026-12-15 review game-3 S4-4: behind INVESTIGATION TRACES, default off -- the gun never has an animation
-            // component of the player's class, so this ran at EVERY gun change: ~1,750 lines a session.)
-            if (settings::kInvestigationTraces)
-            {
-                listEntity(gunEnt, "gun");
-                const uintptr_t pEnt = playerEnt, pOwner = playerOwner, pComp = g_compHook.object.load(), pGraph = g_graphHook.object.load();
-                listEntity(pEnt, "player");
-                const std::pair<uintptr_t, const char*> more[] = {{pOwner, "the player's animation owner"}, {pComp, "the player's animation component"},
-                                                                  {pGraph, "the player's graph"}};
-                for (const auto& [obj, name] : more)
-                {
-                    char at[256];
-                    holds(obj, at, sizeof(at));
-                    BPVR_LOG("who poses the gun: %s %p %s%s", name, reinterpret_cast<void*>(obj), *at ? "holds the gun's owner at" : "doesn't hold the gun's owner", at);
-                }
-            }
-        }
         else
             BPVR_LOG("gun magazine in the hand: gun %p: animation component %p (owner %p) hooked with the player's component vtable copy", reinterpret_cast<void*>(gunEnt),
                      reinterpret_cast<void*>(comp), reinterpret_cast<void*>(owner));
@@ -21999,7 +21980,7 @@ bool InstallEvalHook(uintptr_t comp, uintptr_t entity, uintptr_t owner)
             g_liveGunOwner.store(o, std::memory_order_release);
         }
     }
-    InstallGunMagHook(gunLive ? g_gunCachedGun : 0, gunLive ? g_gunCachedOwner : 0, entity, owner); // GUN MAGAZINE IN THE HAND: the gun's, once the player's copy exists
+    InstallGunMagHook(gunLive ? g_gunCachedGun : 0, gunLive ? g_gunCachedOwner : 0); // GUN MAGAZINE IN THE HAND: the gun's, once the player's copy exists
     if (owner != loggedOwner)
     {
         loggedOwner = owner;
@@ -22853,8 +22834,13 @@ void GunSystemsFrame(uintptr_t entity, bool haveGun, const GunPath& gun, bool gu
         const uintptr_t st = ResolveHandle(gun.item + 0xD8);
         {
             uint32_t modes[8] = {};
-            if (st)
-                ReadBytes(st + 0x88, modes, sizeof(modes));
+            if (st && ReadBytes(st + 0x88, modes, sizeof(modes)))
+            {
+                // (WRIST SCREEN, 2026-12-16: the 8 modes for its Weapon page -- WristGameNow; fire mode = slot 6, muzzle = 2)
+                for (int k = 0; k < 8; ++k)
+                    g_attachModes[k].store(static_cast<int>(modes[k]), std::memory_order_relaxed);
+                g_attachModesTick.store(GetTickCount64(), std::memory_order_relaxed);
+            }
             ReticleReaderFrame(gun.ent, g_gameSight.load(), static_cast<int>(modes[4]));
         }
     }
@@ -22878,7 +22864,7 @@ void GunSystemsFrame(uintptr_t entity, bool haveGun, const GunPath& gun, bool gu
     FireGateFrame(haveGun ? gun.item : 0, entity, haveGun ? gun.comp : 0);
     ScopeGlassFrame(haveGun ? gun.ent : 0); // SCOPE GLASS
     ReloadTraceFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // RELOAD TRACE
-    ReloadActionFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // RELOAD ACTION WATCH
+    ReloadActionFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // the player's ids: STACK CATCH / SigFindAction
     // TOGGLE WATCH (magazine piece, ADS high-res). (2026-12-15 review game-1 F9: logging only -- it re-read ~200 objects a frame
     // under g_ikMutex and logged bursts of ~1,250 lines; now behind the Diagnostics toggle "Watch flag flips + fire trace",
     // default off. Turned on, its first frame clears the watch list so it is built fresh: no diff against values from long ago.)
@@ -25992,9 +25978,14 @@ bool g_headBoneRefOk = false;
 // own readers wait on); while a writer holds it, the last good read (0.1 s), else the old frame. The caller's player position
 // becomes that frame too (IkFrame, the hand rebase: the same origin as the bones). Outside scenes nothing changes (the seat /
 // vehicle paths were tuned on +0x20); with LogInvestigationTraces an attached player in play is logged. Game thread.
-const char* const kSceneFrameSources[5] = {"the entity's own +0x20 (play)", "the engine's world transform: the entity's block (not attached)",
+// (2026-12-16, conversations trace: every scene line of the 12-16 log had the link set with its node = the entity itself --
+// "link [entity+0x10] 0000022509E12BF0 (state 0, parent handle = the null handle), node 000002250A29DE60" = the player -- the
+// frame 0.00 m from the entity's own +0x20, yet the label said "attachment node", read as the 12-15 attachment theory. The
+// player's [ent+0x10] is a SELF node (state 0): source 5 says so; 2 is only a node that is another object.)
+const char* const kSceneFrameSources[6] = {"the entity's own +0x20 (play)", "the engine's world transform: the entity's block (not attached)",
                                            "the engine's world transform: the attachment node [[entity+0x10]]",
-                                           "the last good world transform (block busy)", "the entity's own +0x20 (world transform unreadable)"};
+                                           "the last good world transform (block busy)", "the entity's own +0x20 (world transform unreadable)",
+                                           "the engine's world transform: the entity's own block (self node: [[entity+0x10]] = the entity)"};
 SceneHeadFrame g_sceneHeadFrame; // (the last read's: LastSceneHeadFrame)
 unsigned long long g_sceneHeadFrameAt = 0;
 
@@ -26080,7 +26071,7 @@ void SceneHeadFramePlace(uintptr_t entity, uintptr_t owner, uintptr_t local, dou
                 continue;
             }
             got = true;
-            src = l ? 2 : 1;
+            src = !l ? 1 : n == ent ? 5 : 2; // (2026-12-16: a self node is the entity's own block, not an attachment)
             memcpy(player, pos, sizeof(pos));
             memcpy(q, wq, sizeof(wq));
             *framed = true;
@@ -26133,13 +26124,14 @@ void SceneHeadFramePlace(uintptr_t entity, uintptr_t owner, uintptr_t local, dou
                     Read(link, &node);
                 }
                 BPVR_LOG("scene head frame: %s -- %s; frame %.2f %.2f %.2f, the entity's own +0x20 %.2f %.2f %.2f (%.2f m apart); pose entity "
-                         "[owner+0x10] %p%s; link [entity+0x10] %p (state %d, parent handle %p), node %p; [owner+0x200] header %.2f m from the "
+                         "[owner+0x10] %p%s; link [entity+0x10] %p (state %d, parent handle %p), node %p%s; [owner+0x200] header %.2f m from the "
                          "frame%s",
                          scene ? "in a scene / conversation" : "play", kSceneFrameSources[src], f.frame[0], f.frame[1], f.frame[2], f.entityOwn[0],
                          f.entityOwn[1], f.entityOwn[2], SfDist(f.frame, f.entityOwn), reinterpret_cast<void*>(poseEnt),
                          poseEnt == entity ? " (the player)" : poseEnt ? " (NOT the player entity)" : " (unread)", reinterpret_cast<void*>(link), state,
-                         reinterpret_cast<void*>(parent), reinterpret_cast<void*>(node), f.poseHeaderOk ? SfDist(f.poseHeader, f.frame) : -1.0,
-                         f.poseHeaderOk ? "" : " (not read)");
+                         reinterpret_cast<void*>(parent), reinterpret_cast<void*>(node),
+                         !link ? "" : node == entity ? " (the entity itself: a self node, not an attachment)" : " (another object: an attachment)",
+                         f.poseHeaderOk ? SfDist(f.poseHeader, f.frame) : -1.0, f.poseHeaderOk ? "" : " (not read)");
             }
             lastKey = key;
         }
@@ -26602,7 +26594,11 @@ void SetHandHeadOffsets(const bool valid[2], const double rel[2][3])
     g_handRelTick = GetTickCount64();
 }
 
-void RebaseHandTargets(const double head[3], const double player[3])
+// modelHead (2026-12-17 verify): the point g_rebaseHeadModel takes, when it differs from the hands' rebase point. IkFrame's
+// GRIP LAG path and HandsCenterYaw pair g_rebaseHeadModel with the NEXT callback's g_handRel, which stereo measures from the
+// uncorrected Head bone (+ its own view comp) -- so it must stay on the uncorrected Head bone even when the hands go onto
+// the Head bone less the head position lag fix's move. nullptr = head.
+void RebaseHandTargets(const double head[3], const double player[3], const double* modelHead = nullptr)
 {
     const unsigned long long now = GetTickCount64();
     if (!g_handRelTick || now - g_handRelTick > 250)
@@ -26616,7 +26612,8 @@ void RebaseHandTargets(const double head[3], const double player[3])
         float inv[4];
         QConj(s.frameRot, inv);
         {
-            const float hr[3] = {static_cast<float>(head[0] - player[0]), static_cast<float>(head[1] - player[1]), static_cast<float>(head[2] - player[2])};
+            const double* mh = modelHead ? modelHead : head;
+            const float hr[3] = {static_cast<float>(mh[0] - player[0]), static_cast<float>(mh[1] - player[1]), static_cast<float>(mh[2] - player[2])};
             QuatRotate(inv, hr, g_rebaseHeadModel);
             g_rebaseHeadTick = now;
         }
@@ -26741,6 +26738,24 @@ unsigned short SlotPadButtons()
 bool AttachHoldsLt() { return GetTickCount64() < g_attachLtUntil.load(std::memory_order_relaxed); }
 void SetInPresent(bool in) { t_inPresent = in; } // SLOT GAME ACTIONS (hooks.cpp OnPresent: a FrameUpdate driven from there queues none)
 bool InPresent() { return t_inPresent; }          // (VR HUD, hudsrc.cpp: no capacity / weapon data call from there either)
+// WRIST SCREEN (game.h, 2026-12-16; hudsrc.cpp WristFrame): the atomics the game thread already keeps, read together.
+WristGame WristGameNow()
+{
+    WristGame w;
+    const unsigned long long now = GetTickCount64();
+    const unsigned long long gaitAt = realcrouch::g_gaitTick.load(std::memory_order_relaxed);
+    const int gait = realcrouch::g_gait.load(std::memory_order_relaxed);
+    w.gait = gait >= 0 && gait <= 2 && gaitAt && (gaitAt >= now || now - gaitAt <= 500) ? gait : -1;
+    w.aimStance = g_ghGame[0].load(std::memory_order_relaxed);
+    w.speedLevel = g_ghGame[3].load(std::memory_order_relaxed);
+    w.sight = g_gameSight.load(std::memory_order_relaxed);
+    const unsigned long long modesAt = g_attachModesTick.load(std::memory_order_relaxed);
+    w.attachOk = modesAt && (modesAt >= now || now - modesAt <= 250);
+    for (int k = 0; k < 8; ++k)
+        w.attach[k] = g_attachModes[k].load(std::memory_order_relaxed);
+    w.vision = VisionMode();
+    return w;
+}
 
 bool ManualReloadPad(bool* pressReload)
 {
@@ -27063,6 +27078,9 @@ void MeshHideAfterSetup()
     MeshHideStep(true);
 }
 
+void SceneBodyCensusStep(); // SCENE BODY CENSUS (below, after the cutscene detection; Diagnostics, off = one setting read)
+void SceneDoubleStep(bool stereo); // SCENE DOUBLE (below, after the census; game.h)
+
 void HudScaleFrame(bool stereo)
 {
     // (2026-12-04: the HUD below is applied in and out of stereo -- it is shown (laid out) right as a menu closes, before stereo is back.)
@@ -27072,6 +27090,8 @@ void HudScaleFrame(bool stereo)
     // again while it isn't.
     MeshHideStep(stereo);
     hgtrace::Step(); // HEADGEAR TRACE (2026-12-15 batch 2, Diagnostics; off = one setting read): the player's components traced
+    SceneBodyCensusStep(); // SCENE BODY CENSUS (2026-12-16, Diagnostics): after the mesh hide, whose piece list it copies
+    SceneDoubleStep(stereo); // SCENE DOUBLE (2026-12-17): the conversation's stand-in -- found, kept, its head pieces hidden (game.h)
     GameFrame(); // GAME FRAME (2026-12-15 review game-3 S4-2): the game systems on the frames no pose read reaches them
     struct Movie
     {
@@ -27116,6 +27136,9 @@ void HudScaleFrame(bool stereo)
     // Quest 3 -- the same fraction of the picture is a smaller angle there. In AER the size is scaled up by the ratio of
     // the two frustums (both axes averaged), so the HUD covers the same angle in both modes.
     float s = std::fmin(1.0f, std::fmax(0.3f, settings::kHudScale));
+    // (2026-12-17, wf5 aerHud F6) The AER size is capped at 1.00 (the whole screen): above 1 / k "HUD size" can't match normal
+    // stereo in AER any more -- said in the HUD size row's note (and logged when it starts / stops).
+    float aerWanted = 0.0f, aerCapAt = 0.0f;
     if (settings::AerOn())
     {
         vr::EyeInfo eyes[2];
@@ -27127,9 +27150,29 @@ void HudScaleFrame(bool stereo)
             if (spanH > 0.1f && spanV > 0.1f)
             {
                 const float k = 0.5f * (symH / spanH + symV / spanV);
-                s = std::fmin(1.0f, s * std::fmax(1.0f, std::fmin(1.6f, k)));
+                const float kk = std::fmax(1.0f, std::fmin(1.6f, k));
+                if (s * kk > 1.0005f)
+                {
+                    aerWanted = s * kk;
+                    aerCapAt = 1.0f / kk;
+                }
+                s = std::fmin(1.0f, s * kk);
             }
         }
+    }
+    {
+        static bool wasCapped = false;
+        static int capLogs = 0;
+        const bool capped = aerWanted > 0.0f;
+        if (capped != wasCapped && capLogs < 20)
+        {
+            ++capLogs;
+            if (capped)
+                BPVR_LOG("hud scale: AER: HUD size capped at 1.00 (wanted %.2f; a HUD size above %.2f can't match normal stereo)", aerWanted, aerCapAt);
+            else
+                BPVR_LOG("hud scale: AER: HUD size no longer capped");
+        }
+        wasCapped = capped;
     }
     const float ox = std::fmin(50.0f, std::fmax(-50.0f, settings::kHudOffsetX)) * 0.01f;
     const float oy = std::fmin(50.0f, std::fmax(-50.0f, settings::kHudOffsetY)) * 0.01f;
@@ -28102,7 +28145,11 @@ void HudScaleFrame(bool stereo)
     }
     lastCount = count;
     movies.erase(std::remove_if(movies.begin(), movies.end(), [](const Movie& m) { return !m.seen; }), movies.end());
-    snprintf(settings::gHudNote, sizeof(settings::gHudNote), "%d UI entries, %d live, %d changed", active, live, changed);
+    if (aerWanted > 0.0f) // (F6, above)
+        snprintf(settings::gHudNote, sizeof(settings::gHudNote), "AER: HUD size capped at 1.00 (wanted %.2f; above %.2f can't match normal stereo)",
+                 aerWanted, aerCapAt);
+    else
+        snprintf(settings::gHudNote, sizeof(settings::gHudNote), "%d UI entries, %d live, %d changed", active, live, changed);
 }
 
 void SetEyeTrace(const double eyeRel[3], const double camRel[3])
@@ -29107,7 +29154,47 @@ bool PlayerHeadPoint(uintptr_t entity, int bone, double out[3], const char** sou
         // so they go back onto the Head bone, not this head point: the gap between the two was a fixed world offset on
         // both hands and the grab point; user: "the offset from the controllers doesn't make any sense", the grip box missed.)
         const bool hbAnchor = settings::kHeadBoneView && g_headBoneAt && GetTickCount64() - g_headBoneAt < 250;
-        RebaseHandTargets(hbAnchor ? g_headBonePos : out, player); // HAND REBASE: the hands onto this head point
+        // (2026-12-17 review, HEAD POSITION LAG): the solve that placed this Head bone moved its target on by the headset's
+        // newest sample (HeadIkNewest), but the hand offsets stereo gave were measured from the head as it sent that target --
+        // so the hands go onto the Head bone LESS that move (eased out with the IK's miss, as the view's own comp is), else
+        // every hand not re-placed at the solve (the off hand while a magazine is out or an attachment held; both with "Hands
+        // from the newest controller pose" off) swam with the head by a frame of its movement. Fix off: the move is 0.
+        double hbBase[3];
+        memcpy(hbBase, g_headBonePos, sizeof(hbBase));
+        if (hbAnchor)
+        {
+            HeadBoneIkSolve sv;
+            static float lagMax = 0.0f;
+            static int lagUsed = 0, lagLogs = 0;
+            static unsigned long long lagLogAt = 0;
+            if (HeadBoneIkLastSolve(&sv) && sv.onFoot && sv.pivotOk)
+            {
+                const float w = std::clamp((0.015f - sv.miss) / 0.01f, 0.0f, 1.0f);
+                float mw[3];
+                QuatRotate(g_headBoneFrameRot, sv.lagMoveModel, mw); // (through the rotation this Head bone was placed with)
+                for (int k = 0; k < 3; ++k)
+                    hbBase[k] -= static_cast<double>(mw[k] * w);
+                lagMax = std::fmax(lagMax, std::sqrt(mw[0] * mw[0] + mw[1] * mw[1] + mw[2] * mw[2]) * w);
+                ++lagUsed;
+            }
+            const unsigned long long nowLag = GetTickCount64();
+            if (!lagLogAt)
+                lagLogAt = nowLag;
+            else if (nowLag - lagLogAt >= 10000)
+            {
+                if (lagUsed && lagLogs < 100)
+                {
+                    ++lagLogs;
+                    BPVR_LOG("hand rebase (10 s): the head position lag fix's move taken off the Head bone in %d frames, up to %.2f cm%s", lagUsed,
+                             lagMax * 100.0f, lagLogs == 100 ? " -- the last of these lines this session" : "");
+                }
+                lagLogAt = nowLag;
+                lagMax = 0.0f;
+                lagUsed = 0;
+            }
+        }
+        // (g_rebaseHeadModel stays on the uncorrected Head bone: see RebaseHandTargets' modelHead.)
+        RebaseHandTargets(hbAnchor ? hbBase : out, player, hbAnchor ? g_headBonePos : nullptr); // HAND REBASE: the hands onto this head point
         if (hbAnchor)
             g_hbRebaseAt = GetTickCount64(); // (HANDS AT THE SOLVE: the hands hang off the Head bone)
         return true;
@@ -29636,6 +29723,1744 @@ bool CutsceneUpdate(bool worldUp)
 }
 bool CutsceneOn() { return g_cutsceneOn.load(std::memory_order_relaxed); }
 bool PlayingInWorld() { return g_playingInWorld.load(std::memory_order_relaxed); }
+
+// SCENE BODY CENSUS (settings::kSceneBodyCensus, 2026-12-16; user: "some conversations move the player mesh to a different
+// position ... It moves the one that doesn't have idle animations away. The skeleton head we attach to has idle animations
+// playing"). The 12-16 log shows the eyes rode the real player entity, unmoved: the pose's [owner+0x10] = the player, its
+// [entity+0x10] a self node, the head moving 0.04-0.11 m over 28 s, one pose owner all session. So the moved body is ANOTHER
+// one. Leads (conversations trace, none traced yet): some talks are staged as theater scenes (12-15: a theater player added,
+// 1 playing), and the game has casting / spawning code (TheaterCasting, "Spawned Cinematic Entity ID:%s",
+// AcquireActorWithSkeleton, CloneSkeletonPose). A copy of the player built from the same character would carry the player's
+// mesh piece ids. Logging only, nothing written:
+//  - WHEN: 1.5 s after a conversation (settings::gConversation) or a cutscene begins, every 5 s while it lasts (8 a scene),
+//    and once 2 s after it ends (for comparison). One scan at a time; a census due while one runs waits 0.5 s.
+//  - THE GAME THREAD copies: the player entity, its position, its mesh piece ids (meshhide g_cur, read this frame), its pose
+//    owner, its own pieces' flags +0x58 OR / AND with the bits WE set left out (mesh hide 0x04, the mesh hide test's) -- does
+//    the game hide the real player? -- the eyes' Head point, and the theater (its playing player and scene).
+//  - A WORKER THREAD scans memory for the character vtable GRB.exe+46A1368 (~3 s, as the dropped magazine's baseline) and logs
+//    every such entity within 30 m, nearest first (24 a census): position, distance, its mesh pieces and how many of the
+//    player's ids they share, their flags OR / AND, its pose owner and [owner+0x10], the bone count of its model pose
+//    [owner+0x200], its Head bone's world position (header origin + header rotation * model bone: the engine's own reader
+//    GRB.exe+A9FCE0) and how far the entity and its head moved since the last census. "LIKELY A SCENE DOUBLE": the player's
+//    bone count and 20 or more of the player's piece ids.
+//  - 200 lines a session.
+// CENSUS V2 (2026-12-16 evening; conversations.md (1) with verify.md's corrections; user, the 19:45 run: "With third person off
+// my head still landed in the spot where I started the conversation as my body moved away"). The first census could not have
+// seen a body that walked off: all 168 entity lines of the 19:45-19:46 run were the player's own gear within 1.5 m (the 24
+// nearest; "365 more within 30 m not listed"), g_last kept only those 24, and the first census came 1.5 s in. About 5-7
+// entities existed near the player only during the talks, none listed. Now (logging only, nothing written):
+//  - WHEN: a PLAY BASELINE once when the toggle goes on and every 30 s outside scenes while in play (PlayingInWorld) -- one
+//    summary line each (40 a session apart from the rest); 0.3 s after a conversation / cutscene begins (was 1.5 s: the
+//    stand-in's starting place), every 5 s while it lasts (8 a scene), once 2 s after it ends.
+//  - ONE memory pass for two vtables: the character entity GRB.exe+46A1368 and the pose owner GRB.exe+4645E28.
+//  - BODIES FIRST: the entities within 100 m whose model pose has 100+ bones, sorted by the player's NON-BASE piece ids they
+//    share (the base body's 165C84C88F5, 165C84C8910, 165C84ED8A6, 131AC088EB8 are every character's), then by distance. In
+//    the in-scene censuses after the first, only the bodies new or moved over 0.5 m (and doubles); the rest counted.
+//  - THE PLAYER'S GEAR (within 2 m, under 100 bones, none of the player's ids) collapsed into one summary line.
+//  - THEN the other entities NEW or MOVED over 0.5 m since the reference: the play baseline for a scene's first census ("since
+//    play"), the last census otherwise; 12 a census.
+//  - POSE OWNERS (the second scan): owners with the player's bone count that are not its own and not a listed entity's, placed
+//    by their Head from the model pose header (ModelHead), with [owner+0x10], its class and its pieces -- a posed stand-in of
+//    any entity class. 6 a census; every pointer page-checked (the hits may be stale, or not objects at all).
+//  - EVERY in-range entity (and such pose owner) is kept (g_last, g_play, g_sceneSeen): the census 2 s after the scene lists
+//    those seen in it that are GONE, with their in-scene details (scene-only ones first; 16).
+//  - "LIKELY A SCENE DOUBLE": the player's bone count and 5 or more of its non-base piece ids (was 20 of all).
+//  - 600 lines a session.
+namespace scenecensus {
+enum Kind
+{
+    kPlay = 0,  // the play baseline (outside scenes, in play)
+    kScene = 1, // in a conversation / cutscene
+    kAfter = 2, // 2 s after it
+};
+struct Snap
+{
+    uintptr_t player = 0, owner = 0;
+    double pos[3] = {};
+    std::vector<uint64_t> ids; // sorted
+    int number = 0, pieces = 0, gameHidden = 0, oursLeftOut = 0, page = 0;
+    int kind = kScene;
+    bool firstInScene = false, reset = false; // (reset: the toggle went on -- the worker forgets the maps below)
+    unsigned long long sceneMs = 0;           // (in a scene: how long since it began -- a running play baseline can delay the 0.3 s one)
+    uint16_t flagsOr = 0, flagsAnd = 0;
+    double eyeHead[3] = {};
+    bool eyeHeadFresh = false, conv = false, cut = false, headView = false;
+    bool doubleEyes = false; // (2026-12-17, SCENE DOUBLE: the eyes in the double's head -- eyeHead is its head then)
+    uint32_t headHash = 0;
+    const char* when = "";
+    cutscene::Theater theater;
+};
+// One entity (or pose owner) as a census saw it.
+struct Info
+{
+    double pos[3] = {};  // the entity's +0x20 (a pose owner: its Head)
+    double head[3] = {}; // its model pose's Head (headOk)
+    double dist = 0.0;   // from the player
+    int pieces = 0, shared = 0, sharedNonBase = 0, bones = 0;
+    uintptr_t owner = 0, poseEnt = 0, entVt = 0; // (entVt: a pose owner's [owner+0x10]'s vtable)
+    uint16_t fOr = 0, fAnd = 0;
+    bool headOk = false;
+};
+std::atomic<bool> g_running{false};
+std::atomic<int> g_lines{0}, g_playLines{0};
+constexpr int kLineCap = 600, kPlayLineCap = 40;
+constexpr double kRangeM = 100.0, kGearM = 2.0, kMovedM = 0.5;
+constexpr int kBodyBones = 100, kDoubleIds = 5;
+// (2026-12-17, the 12-17 log: the real doubles had 588 / 518 bones to the player's 596 and 16-17 non-base ids, NPCs 0-3 -- the
+// old test, the player's exact bone count, never fired) A double: 8+ non-base ids, or a bone count within 16 and 5+ of them.
+constexpr int kDoubleIdsAny = 8, kDoubleBoneSlack = 16;
+constexpr uint64_t kBaseIds[4] = {0x131AC088EB8ull, 0x165C84C88F5ull, 0x165C84C8910ull, 0x165C84ED8A6ull}; // (sorted)
+// The worker's (one at a time: g_running): entity -> as the last census / the last play baseline / this scene's censuses saw
+// it; the same for the second scan's pose owners.
+std::map<uintptr_t, Info> g_last, g_play, g_sceneSeen;
+std::map<uintptr_t, Info> g_lastOwners, g_playOwners, g_sceneOwners;
+bool g_havePlay = false;
+
+bool Line() { return g_lines.fetch_add(1, std::memory_order_relaxed) < kLineCap; }
+bool PlayLine() { return g_playLines.fetch_add(1, std::memory_order_relaxed) < kPlayLineCap; }
+
+double Dist(const double a[3], const double b[3])
+{
+    const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// The model pose [owner+0x200]'s bone count only (0: none) -- the pose owner scan's cheap first test, every pointer
+// page-checked (a hit may be stale or no object).
+int ModelBones(uintptr_t owner, PageCache& pages)
+{
+    uintptr_t mp = 0, skel = 0;
+    unsigned short n = 0;
+    if (!pages.Ok(owner + 0x200, 8) || !Read(owner + 0x200, &mp) || !mp || (mp & 7) || !pages.Ok(mp + 0x240, 8) || !Read(mp + 0x240, &skel) || !skel ||
+        (skel & 7) || !pages.Ok(skel + 0x62, 2) || !Read(skel + 0x62, &n))
+        return 0;
+    return n;
+}
+
+// The model pose [owner+0x200]: its bone count, and its Head bone's world position (false: no model pose, or no Head).
+// pages (census v2): every pointer page-checked before it is followed.
+bool ModelHead(uintptr_t owner, uint32_t headHash, int* bones, double head[3], PageCache* pages = nullptr)
+{
+    uintptr_t mp = 0, skel = 0, recs = 0;
+    PoseHeader mh{};
+    *bones = 0;
+    if (!owner || (pages && !pages->Ok(owner + 0x200, 8)) || !Read(owner + 0x200, &mp) || !mp || (mp & 7))
+        return false;
+    if (pages)
+    {
+        // (what ReadExactPose follows: the header to +0x250, the skeleton, the first bone)
+        uintptr_t sk = 0, bn = 0;
+        if (!pages->Ok(mp, 0x250) || !Read(mp + 0x240, &sk) || !sk || (sk & 7) || !pages->Ok(sk, 0x78) || !Read(mp + kPoseBones, &bn) || !bn ||
+            !pages->Ok(bn, 32))
+            return false;
+    }
+    if (!ReadExactPose(mp, &mh))
+        return false;
+    *bones = mh.count;
+    if (mh.Global() || !Read(mp + 0x240, &skel) || !skel || !Read(skel + 0x70, &recs) || !recs) // (bit 26 = parent-relative: not a model pose)
+        return false;
+    if (pages && (!pages->Ok(recs, static_cast<size_t>(mh.count) * 16) || !pages->Ok(mh.bones, static_cast<size_t>(mh.count) * 32)))
+        return false;
+    std::vector<uint16_t> rec(static_cast<size_t>(mh.count) * 8);
+    if (!ReadBytes(recs, rec.data(), rec.size() * sizeof(uint16_t)))
+        return false;
+    for (int b = 0; b < mh.count; ++b)
+    {
+        const size_t r = 8 * static_cast<size_t>(b);
+        if ((rec[r + 6] | (static_cast<uint32_t>(rec[r + 7]) << 16)) != headHash)
+            continue;
+        float bone[8];
+        if (!ReadBytes(mh.bones + 32 * static_cast<uintptr_t>(b), bone, sizeof(bone)))
+            return false;
+        BoneWorld(mh, bone, head);
+        return std::isfinite(head[0]) && std::isfinite(head[1]) && std::isfinite(head[2]);
+    }
+    return false;
+}
+
+// An entity's mesh pieces (vtable GRB.exe+45E2BD0 in [e+0x90] / u16 [e+0x9A]): their count, the player's ids they share (all
+// / not the base body's), their flags +0x58 OR / AND. False: no component list (1..256). Pages checked when given.
+bool Pieces(uintptr_t e, const std::vector<uint64_t>& ids, Info* in, PageCache* pages)
+{
+    uintptr_t list = 0;
+    unsigned short count = 0;
+    if (!e || (e & 7) || (pages && !pages->Ok(e + 0x90, 0x10)) || !Read(e + 0x90, &list) || !list || (list & 7) || !Read(e + 0x9A, &count) || !count ||
+        count > 256 || (pages && !pages->Ok(list, count * sizeof(uintptr_t))))
+        return false;
+    uintptr_t ptrs[256];
+    if (!ReadBytes(list, ptrs, count * sizeof(uintptr_t)))
+        return false;
+    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    in->pieces = in->shared = in->sharedNonBase = 0;
+    in->fOr = 0;
+    in->fAnd = 0xFFFF;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        uintptr_t vt = 0;
+        const uintptr_t c = ptrs[i];
+        if (!c || (c & 7) || (pages && !pages->Ok(c, 0x60)) || !ReadVt(c, &vt) || vt != meshVt)
+            continue;
+        ++in->pieces;
+        // (2026-12-16 review) With pages, the resource hop is page-checked too (MeshResourceId reads it unchecked).
+        uint64_t id = 0;
+        if (pages)
+        {
+            uintptr_t res = 0;
+            if (Read(c + 0x38, &res) && res && !(res & 7) && pages->Ok(res + 0x10, 8))
+                Read(res + 0x10, &id);
+        }
+        else
+            id = MeshResourceId(c);
+        if (id && std::binary_search(ids.begin(), ids.end(), id))
+        {
+            ++in->shared;
+            if (!std::binary_search(std::begin(kBaseIds), std::end(kBaseIds), id))
+                ++in->sharedNonBase;
+        }
+        uint16_t fl = 0;
+        Read(c + 0x58, &fl);
+        in->fOr |= fl;
+        in->fAnd &= fl;
+    }
+    if (!in->pieces)
+        in->fAnd = 0;
+    return true;
+}
+
+void Worker(Snap s)
+{
+    const unsigned long long t0 = GetTickCount64();
+    if (s.reset)
+    {
+        g_last.clear();
+        g_play.clear();
+        g_sceneSeen.clear();
+        g_lastOwners.clear();
+        g_playOwners.clear();
+        g_sceneOwners.clear();
+        g_havePlay = false;
+    }
+    PageCache pages;
+    // ONE PASS for both vtables (census v2): the character entities and the pose owners, told apart by the qword at the hit.
+    const uintptr_t entVt = Base() + kEntityVt, ownerVt = Base() + 0x4645E28;
+    std::vector<uintptr_t> hits, ents, owners;
+    ScanSorted({std::min<uint64_t>(entVt, ownerVt), std::max<uint64_t>(entVt, ownerVt)}, nullptr, hits, 4000000);
+    for (uintptr_t h : hits)
+    {
+        uint64_t q = 0;
+        if ((h & 7) || !Read(h, &q))
+            continue;
+        if (q == entVt)
+            ents.push_back(h);
+        else if (q == ownerVt)
+            owners.push_back(h);
+    }
+    std::sort(ents.begin(), ents.end());
+    ents.erase(std::unique(ents.begin(), ents.end()), ents.end());
+    std::sort(owners.begin(), owners.end());
+    owners.erase(std::unique(owners.begin(), owners.end()), owners.end());
+    // The player's own model-pose head, against the eyes' head point (the formula's check on a body we know).
+    int playerBones = 0;
+    double playerHead[3] = {};
+    const bool playerHeadOk = ModelHead(s.owner, s.headHash, &playerBones, playerHead);
+    // EVERY entity within 100 m (census v2): position, pieces, pose owner, model pose bones and Head.
+    std::map<uintptr_t, Info> now;
+    size_t within30 = 0;
+    for (uintptr_t e : ents)
+    {
+        if (e == s.player)
+            continue;
+        uintptr_t link = 0;
+        if (!Read(e + 0x10, &link) || (link && ((link & 7) || !pages.Ok(link, 8)))) // (EntityTransform follows it)
+            continue;
+        const uintptr_t t = EntityTransform(e);
+        Info in;
+        if (!t || (t & 7) || !pages.Ok(t + 0x20, 0x18) || !ReadBytes(t + 0x20, in.pos, sizeof(in.pos)) || !std::isfinite(in.pos[0] + in.pos[1] + in.pos[2]) ||
+            (in.dist = Dist(in.pos, s.pos)) > kRangeM || !Pieces(e, s.ids, &in, &pages))
+            continue;
+        if (in.dist <= 30.0)
+            ++within30;
+        uintptr_t comp = 0;
+        ExactLocalPose(e, &in.owner, &comp, &pages);
+        if (in.owner && pages.Ok(in.owner + 0x10, 8))
+            Read(in.owner + 0x10, &in.poseEnt);
+        in.headOk = ModelHead(in.owner, s.headHash, &in.bones, in.head, &pages);
+        now[e] = in;
+    }
+    // THE SECOND SCAN: pose owners with the player's bone count, not its own, within 100 m (by their Head); those that are a
+    // scanned entity's own owner are counted only (that entity is listed).
+    std::set<uintptr_t> entityOwners;
+    for (const auto& p : now)
+        if (p.second.owner)
+            entityOwners.insert(p.second.owner);
+    std::map<uintptr_t, Info> nowOwners;
+    int sameBones = 0;
+    if (playerBones > 0)
+        for (uintptr_t o : owners)
+        {
+            if (o == s.owner || std::abs(ModelBones(o, pages) - playerBones) > kDoubleBoneSlack) // (2026-12-17: within 16, not exact)
+                continue;
+            Info in;
+            in.owner = o;
+            in.headOk = ModelHead(o, s.headHash, &in.bones, in.head, &pages);
+            if (!in.headOk)
+                continue; // (no world Head: nothing to place it by)
+            memcpy(in.pos, in.head, sizeof(in.pos));
+            if ((in.dist = Dist(in.pos, s.pos)) > kRangeM)
+                continue;
+            ++sameBones;
+            if (entityOwners.count(o))
+                continue;
+            if (pages.Ok(o + 0x10, 8) && Read(o + 0x10, &in.poseEnt) && in.poseEnt && !(in.poseEnt & 7) && pages.Ok(in.poseEnt, 0xA0))
+            {
+                ReadVt(in.poseEnt, &in.entVt);
+                Pieces(in.poseEnt, s.ids, &in, &pages);
+            }
+            nowOwners[o] = in;
+        }
+    // PLAY BASELINE: one summary line; kept as the reference for the next scene's first census.
+    size_t bodyCount = 0;
+    for (const auto& p : now)
+        if (p.second.bones >= kBodyBones)
+            ++bodyCount;
+    if (s.kind == kPlay)
+    {
+        if (PlayLine())
+            BPVR_LOG("scene body census %d (%s; every 30 s outside scenes): %zu character entities in memory, %zu within 100 m (%zu within 30 m), %zu bodies "
+                     "(100+ bones); %d pose owner(s) with the player's %d bones besides its own within 100 m, %zu of them not a scanned entity's (%llu ms)",
+                     s.number, s.when, ents.size(), now.size(), within30, bodyCount, sameBones, playerBones, nowOwners.size(), GetTickCount64() - t0);
+        g_play = now;
+        g_playOwners = nowOwners;
+        g_havePlay = true;
+        g_last.swap(now);
+        g_lastOwners.swap(nowOwners);
+        g_running.store(false);
+        return;
+    }
+    // THE REFERENCE: the play baseline for a scene's first census, the last census otherwise.
+    const bool sincePlay = s.kind == kScene && s.firstInScene && g_havePlay;
+    const std::map<uintptr_t, Info>& ref = sincePlay ? g_play : g_last;
+    const std::map<uintptr_t, Info>& refOwners = sincePlay ? g_playOwners : g_lastOwners;
+    const char* refName = sincePlay ? "since play" : "since the last census";
+    const bool haveRef = sincePlay || !g_last.empty();
+    auto movedOf = [](uintptr_t key, const Info& in, const std::map<uintptr_t, Info>& r, double* m, double* hm) {
+        const auto it = r.find(key);
+        if (it == r.end())
+            return false; // (new)
+        *m = Dist(in.pos, it->second.pos);
+        *hm = in.headOk && it->second.headOk ? Dist(in.head, it->second.head) : -1.0;
+        return true;
+    };
+    char into[64] = "";
+    if (s.kind == kScene)
+        snprintf(into, sizeof(into), "; taken %llu ms into the scene", s.sceneMs);
+    if (Line())
+        BPVR_LOG("scene body census %d (%s; %s%s): %zu character entities in memory, %zu within 100 m (%zu within 30 m) of the player, %zu bodies (100+ bones), "
+                 "%d pose owner(s) with its bones besides its own (%llu ms%s); compared %s%s; theater %d of %d players playing (first %p, scene %p vt GRB.exe+%llX, "
+                 "time %lld); menu page %X, the eyes %s",
+                 s.number, s.when, s.conv ? "conversation" : s.cut ? "cutscene" : "after the scene", s.conv && s.cut ? " + cutscene" : "", ents.size(), now.size(),
+                 within30, bodyCount, sameBones, GetTickCount64() - t0, into, refName, haveRef ? "" : " (nothing earlier: all new)", s.theater.playing,
+                 s.theater.players, reinterpret_cast<void*>(s.theater.first), reinterpret_cast<void*>(s.theater.scene),
+                 static_cast<unsigned long long>(s.theater.sceneVt), s.theater.time, static_cast<unsigned>(s.page),
+                 s.doubleEyes ? "on the scene double's head" : s.headView ? "on the player's head" : "not on the head");
+    if (Line())
+        BPVR_LOG("scene body census %d: the player %p at %.2f %.2f %.2f, %d mesh pieces, the game's own flags OR %04X AND %04X (%d of ours left out), "
+                 "%d hidden by the game (0x02 / 0x04); pose owner %p, model pose %d bones, its Head %s %.2f %.2f %.2f (%.2f m from the eyes' head point%s)",
+                 s.number, reinterpret_cast<void*>(s.player), s.pos[0], s.pos[1], s.pos[2], s.pieces, s.flagsOr, s.flagsAnd, s.oursLeftOut, s.gameHidden,
+                 reinterpret_cast<void*>(s.owner), playerBones, playerHeadOk ? "at" : "NOT read, at", playerHead[0], playerHead[1], playerHead[2],
+                 playerHeadOk && s.eyeHeadFresh ? Dist(playerHead, s.eyeHead) : -1.0, s.eyeHeadFresh ? "" : "; no fresh eyes' head point: -1");
+    // Sort the in-range entities: bodies, the player's gear (collapsed), the rest (listed when new / moved).
+    struct Row
+    {
+        uintptr_t key;
+        const Info* in;
+    };
+    std::vector<Row> bodies, others;
+    int gear = 0, gearPose = 0, gearPieces = 0, gearNew = 0;
+    double gearFar = 0.0, gearMoved = 0.0;
+    for (const auto& p : now)
+    {
+        const Info& in = p.second;
+        double m = 0.0, hm = 0.0;
+        if (in.bones >= kBodyBones)
+            bodies.push_back({p.first, &in});
+        else if (in.dist <= kGearM && in.shared == 0)
+        {
+            ++gear;
+            gearPieces += in.pieces;
+            gearPose += in.owner ? 1 : 0;
+            gearFar = std::max(gearFar, in.dist);
+            if (movedOf(p.first, in, ref, &m, &hm))
+                gearMoved = std::max(gearMoved, m);
+            else
+                ++gearNew;
+        }
+        else if (haveRef && (!movedOf(p.first, in, ref, &m, &hm) || m > kMovedM))
+            others.push_back({p.first, &in});
+    }
+    auto byIds = [](const Row& a, const Row& b) {
+        return a.in->sharedNonBase != b.in->sharedNonBase ? a.in->sharedNonBase > b.in->sharedNonBase : a.in->dist < b.in->dist;
+    };
+    std::sort(bodies.begin(), bodies.end(), byIds);
+    std::sort(others.begin(), others.end(), [](const Row& a, const Row& b) { return a.in->dist < b.in->dist; });
+    auto movedText = [&](const Row& r, const std::map<uintptr_t, Info>& rm, char* out, size_t n) {
+        double m = 0.0, hm = 0.0;
+        if (!haveRef)
+            snprintf(out, n, "nothing earlier to compare");
+        else if (movedOf(r.key, *r.in, rm, &m, &hm))
+            snprintf(out, n, "%s %.2f m, its head %.2f m %s", m > kMovedM ? "MOVED" : "moved", m, hm, refName);
+        else
+            snprintf(out, n, "NEW %s", refName);
+    };
+    // BODIES (100+ bones), the player's non-base ids first. After a scene's first census only the new / moved ones (and doubles).
+    const bool allBodies = s.kind == kAfter || s.firstInScene;
+    int bodyListed = 0, bodyQuiet = 0, bodyCapped = 0;
+    for (const Row& b : bodies)
+    {
+        const Info& in = *b.in;
+        double m = 0.0, hm = 0.0;
+        const bool known = haveRef && movedOf(b.key, in, ref, &m, &hm);
+        const bool dbl = in.bones >= kBodyBones && (in.sharedNonBase >= kDoubleIdsAny ||
+                                                    (playerBones && std::abs(in.bones - playerBones) <= kDoubleBoneSlack && in.sharedNonBase >= kDoubleIds));
+        char dblText[128] = "";
+        if (dbl)
+            snprintf(dblText, sizeof(dblText), " -- LIKELY A SCENE DOUBLE of the player (%d bones to its %d; %d of its non-base piece ids)", in.bones, playerBones,
+                     in.sharedNonBase);
+        if (!allBodies && known && m <= kMovedM && !dbl)
+        {
+            ++bodyQuiet;
+            continue;
+        }
+        if (bodyListed >= 10)
+        {
+            ++bodyCapped;
+            continue;
+        }
+        ++bodyListed;
+        char moved[112];
+        movedText(b, ref, moved, sizeof(moved));
+        if (Line())
+            BPVR_LOG("scene body census %d:   BODY entity %p at %.2f %.2f %.2f, %.1f m from the player (%+.2f %+.2f %+.2f); model pose %d bones, Head %s %.2f %.2f "
+                     "%.2f (%.2f m from the eyes' head point); %d mesh pieces, %d of the player's %zu ids (%d not the base body's), flags OR %04X AND %04X; pose "
+                     "owner %p ([owner+0x10] %p%s); %s%s",
+                     s.number, reinterpret_cast<void*>(b.key), in.pos[0], in.pos[1], in.pos[2], in.dist, in.pos[0] - s.pos[0], in.pos[1] - s.pos[1],
+                     in.pos[2] - s.pos[2], in.bones, in.headOk ? "at" : "not read, at", in.head[0], in.head[1], in.head[2],
+                     in.headOk && s.eyeHeadFresh ? Dist(in.head, s.eyeHead) : -1.0, in.pieces, in.shared, s.ids.size(), in.sharedNonBase, in.fOr, in.fAnd,
+                     reinterpret_cast<void*>(in.owner), reinterpret_cast<void*>(in.poseEnt),
+                     in.poseEnt == b.key ? " = itself" : in.poseEnt == s.player ? " = THE PLAYER" : "", moved, dblText);
+    }
+    if ((bodyQuiet || bodyCapped) && Line())
+        BPVR_LOG("scene body census %d: %d more bod%s within 100 m not listed (%d unmoved %s, %d past the first 10)", s.number, bodyQuiet + bodyCapped,
+                 bodyQuiet + bodyCapped == 1 ? "y" : "ies", bodyQuiet, refName, bodyCapped);
+    // THE PLAYER'S GEAR, one line.
+    if (gear && Line())
+        BPVR_LOG("scene body census %d: the player's gear: %d entit%s within 2 m (under 100 bones, none of the player's ids; %d with a pose), %d mesh pieces, "
+                 "the farthest %.2f m; moved up to %.2f m %s, %d new",
+                 s.number, gear, gear == 1 ? "y" : "ies", gearPose, gearPieces, gearFar, gearMoved, refName, gearNew);
+    // THE REST: new or moved over 0.5 m since the reference.
+    int otherListed = 0;
+    for (const Row& o : others)
+    {
+        if (otherListed >= 12)
+            break;
+        ++otherListed;
+        const Info& in = *o.in;
+        char moved[112];
+        movedText(o, ref, moved, sizeof(moved));
+        if (Line())
+            BPVR_LOG("scene body census %d:   %s: entity %p at %.2f %.2f %.2f, %.1f m from the player (%+.2f %+.2f %+.2f); %d mesh pieces, %d of the player's "
+                     "ids (%d not the base body's), flags OR %04X AND %04X; pose owner %p ([owner+0x10] %p), %d bones",
+                     s.number, moved, reinterpret_cast<void*>(o.key), in.pos[0], in.pos[1], in.pos[2], in.dist, in.pos[0] - s.pos[0], in.pos[1] - s.pos[1],
+                     in.pos[2] - s.pos[2], in.pieces, in.shared, in.sharedNonBase, in.fOr, in.fAnd, reinterpret_cast<void*>(in.owner),
+                     reinterpret_cast<void*>(in.poseEnt), in.bones);
+    }
+    if (others.size() > static_cast<size_t>(otherListed) && Line())
+        BPVR_LOG("scene body census %d: %zu more entities new or moved over 0.5 m %s within 100 m not listed", s.number, others.size() - otherListed, refName);
+    // THE SECOND SCAN's pose owners (not a scanned entity's own): a posed stand-in of any class.
+    std::vector<Row> poses;
+    for (const auto& p : nowOwners)
+        poses.push_back({p.first, &p.second});
+    std::sort(poses.begin(), poses.end(), byIds);
+    int poseListed = 0;
+    for (const Row& p : poses)
+    {
+        if (poseListed >= 6)
+            break;
+        ++poseListed;
+        const Info& in = *p.in;
+        char moved[112];
+        movedText(p, refOwners, moved, sizeof(moved));
+        const bool dbl = in.sharedNonBase >= kDoubleIds; // (its bones are within kDoubleBoneSlack of the player's: the scan's filter)
+        char dblText[128] = "";
+        if (dbl)
+            snprintf(dblText, sizeof(dblText), " -- LIKELY A SCENE DOUBLE of the player (%d bones to its %d; %d of its non-base piece ids)", in.bones, playerBones,
+                     in.sharedNonBase);
+        const bool vtIn = in.entVt >= Base() && in.entVt < Base() + 0x8000000;
+        if (Line())
+            BPVR_LOG("scene body census %d:   POSE OWNER %p with %d bones (the player's within 16; not a scanned entity's): Head at %.2f %.2f %.2f, %.1f m from the player "
+                     "(%+.2f %+.2f %+.2f), %.2f m from the eyes' head point; [owner+0x10] %p (vt %s%llX%s): %d mesh pieces, %d of the player's ids (%d not the "
+                     "base body's); %s%s",
+                     s.number, reinterpret_cast<void*>(p.key), in.bones, in.pos[0], in.pos[1], in.pos[2], in.dist, in.pos[0] - s.pos[0], in.pos[1] - s.pos[1],
+                     in.pos[2] - s.pos[2], s.eyeHeadFresh ? Dist(in.head, s.eyeHead) : -1.0, reinterpret_cast<void*>(in.poseEnt), vtIn ? "GRB.exe+" : "",
+                     static_cast<unsigned long long>(vtIn ? in.entVt - Base() : in.entVt), in.poseEnt == s.player ? ", THE PLAYER" : "", in.pieces, in.shared,
+                     in.sharedNonBase, moved, dblText);
+    }
+    if (poses.size() > static_cast<size_t>(poseListed) && Line())
+        BPVR_LOG("scene body census %d: %zu more such pose owner(s) not listed", s.number, poses.size() - poseListed);
+    if (s.kind == kAfter)
+    {
+        // GONE AFTER THE SCENE: seen in this scene's censuses, not now -- with the details the scene saw (scene-only first,
+        // then bodies, then by distance).
+        struct Gone
+        {
+            uintptr_t key;
+            const Info* in;
+            bool owner, sceneOnly;
+        };
+        std::vector<Gone> gone;
+        for (const auto& p : g_sceneSeen)
+            if (!now.count(p.first))
+                gone.push_back({p.first, &p.second, false, g_havePlay && !g_play.count(p.first)});
+        for (const auto& p : g_sceneOwners)
+            if (!nowOwners.count(p.first) && !entityOwners.count(p.first))
+                gone.push_back({p.first, &p.second, true, g_havePlay && !g_playOwners.count(p.first)});
+        std::sort(gone.begin(), gone.end(), [](const Gone& a, const Gone& b) {
+            if (a.sceneOnly != b.sceneOnly)
+                return a.sceneOnly;
+            const bool ab = a.in->bones >= kBodyBones, bb = b.in->bones >= kBodyBones;
+            return ab != bb ? ab : a.in->dist < b.in->dist;
+        });
+        int goneListed = 0;
+        for (const Gone& g : gone)
+        {
+            if (goneListed >= 16)
+                break;
+            ++goneListed;
+            const Info& in = *g.in;
+            if (Line())
+                BPVR_LOG("scene body census %d:   GONE after the scene: %s %p (%s), in the scene at %.2f %.2f %.2f, %.1f m from the player; %d bones, %d mesh "
+                         "pieces, %d of the player's ids (%d not the base body's); pose owner %p ([owner+0x10] %p)",
+                         s.number, g.owner ? "pose owner" : "entity", reinterpret_cast<void*>(g.key),
+                         g.sceneOnly ? "scene only: not in the play baseline" : g_havePlay ? "in the play baseline too" : "no play baseline", in.pos[0], in.pos[1],
+                         in.pos[2], in.dist, in.bones, in.pieces, in.shared, in.sharedNonBase, reinterpret_cast<void*>(in.owner),
+                         reinterpret_cast<void*>(in.poseEnt));
+        }
+        if (Line())
+            BPVR_LOG("scene body census %d: %zu entit%s / pose owner(s) seen in the scene are gone (%d listed)", s.number, gone.size(), gone.size() == 1 ? "y" : "ies",
+                     goneListed);
+        g_sceneSeen.clear();
+        g_sceneOwners.clear();
+    }
+    else
+    {
+        // (this scene's: every census of it adds what it saw, the latest details kept)
+        if (s.firstInScene)
+        {
+            g_sceneSeen.clear();
+            g_sceneOwners.clear();
+        }
+        for (const auto& p : now)
+            g_sceneSeen[p.first] = p.second;
+        for (const auto& p : nowOwners)
+            g_sceneOwners[p.first] = p.second;
+    }
+    g_last.swap(now);
+    g_lastOwners.swap(nowOwners);
+    g_running.store(false);
+}
+} // namespace scenecensus
+
+// SCENE DOUBLE (settings::kConversationSceneDouble, 2026-12-17; user, census v2 run: "body that is not idle animated and part
+// of the conversation does have a head, but it isn't wearing my headgear (cutscenes seem to always remove it) / There was not
+// visible body under me / With third person off the camera stays in the same position as on"). The 12-17 census (bpvr.log
+// 10:25-10:27: NPC A and NPC B, each with third person on and off) names the stand-in:
+//  - THE REAL BODY FREEZES: the player entity 00000247144A2180 never moved (censuses 2-7: -3870.62 3053.03 458.69), one of its
+//    pieces hidden by the game from 5.3 s in. The eyes rode its head (0.04-0.25 m from the eyes' head point).
+//  - THE DOUBLE: a NEW character entity (vtable GRB.exe+46A1368) the game makes for the talk and frees after it, its pose owner's
+//    [owner+0x10] = itself. A-on 0000024719AE49F0 (census 3, between 0.3 s and 5.3 s in): 1.9 m from the player, model pose 588
+//    bones (the player 596), 21 mesh pieces, 20 of the player's 27 ids, 17 not the base body's. A-off 000002471F7132A0: the same
+//    shape and spot. B-on: none at 0.3 s or 5.3 s; at 10.3 s, in the theater part (theater 1 of 95 playing), 00000246CF10A190:
+//    518 bones, 16 non-base ids, 4.6 m. B-off 000002471F7AC800: 588 bones, 17 non-base ids, 1.0 m. NPCs share 0-3 non-base ids.
+// So, in a conversation or a cutscene (and a third-person-off conversation: gConvDoubleWanted), a WORKER looks for the double
+// -- the census's scan for the character vtable, the hint regions first (the player's and every double's so far), then all
+// memory -- until found (40 searches a scene), and again when the theater's playing count changes. (2026-12-17 review: only
+// while something reads it -- stereo up and a third-person-off conversation, or a scene view with the Scenes head view on and a
+// first-person profile of your own; after an empty search the next in 1, 2, 4, then every 8 s from its end; 4 whole-memory
+// passes a scene, then the hint regions only; a hint region = the hint's whole allocation from its base, made afresh by the
+// worker, each run queried again as it is read.) A double: not
+// the player, within 10 m, 8+ of the player's NON-BASE mesh piece ids, a pose owner whose [owner+0x10] is itself, a model pose
+// of 100+ bones with a Head; the most non-base ids, then the nearest. Every pointer from a scan hit is page-checked first. The
+// GAME THREAD keeps it while its vtable holds (every frame) and, every 0.5 s, 8+ non-base ids within 12 m; else it is let go
+// and looked for again. SceneDoubleHeadView: its Head from its local pose [owner+0x1F8] (only the Head's ancestors, composed
+// as WalkParents does), placed with its engine world transform (EngineWorldTransform, read only), against its own reference
+// pose [owner+0x1F0] (the base facing on the root, as ExactHeadPoint does for the player) -- the eyes' head point and view
+// axes, as HeadBoneWorldView is for the player. While the eyes are in it, the head pieces the player's profile hides
+// (meshhide g_pieces: want && headPath, by piece id; while a temporary profile's list is in force, the user's own from its last
+// list -- meshhide g_userHeadIds) are hidden on it: bit 0x04 at +0x58 on its validated mesh components --
+// the only write, the same one MeshHideStep makes on the player -- tracked (component, id) and cleared again when the eyes
+// leave, the scene ends or the double is let go; a component no longer in its list (or the entity gone) is forgotten
+// unwritten. No game code called. Never found: the player's own head, as before.
+namespace scenedouble {
+constexpr double kNearM = 10.0;              // a search looks this far from the player
+constexpr double kKeepM = 12.0;              // a double found is kept while this close
+constexpr int kMinIds = 8;                   // of the player's non-base piece ids (the doubles had 16-17, NPCs 0-3)
+constexpr int kMinBones = 100;               // a body (the doubles: 588, 518)
+constexpr int kSearchCap = 40;               // searches a scene
+constexpr int kFullCap = 4;                  // whole-memory passes a scene (2026-12-17 review; then the hint regions only)
+constexpr unsigned long long kBackoffMaxMs = 8000; // after an empty search the next in 1, 2, 4, then every 8 s (from its end)
+constexpr int kLineCap = 80;                 // log lines a session
+constexpr int kMaxHints = 8;                 // doubles' addresses whose memory is searched first (one per allocation)
+constexpr size_t kMaxHintBytes = 0x10000000; // (256 MB of an allocation around the address at most)
+constexpr int kHintWalk = 4096;              // regions walked through one allocation at most
+// What a search found.
+struct Found
+{
+    uintptr_t ent = 0, owner = 0;
+    int bones = 0, pieces = 0, shared = 0, sharedNonBase = 0;
+    double dist = 0.0;         // from the player
+    unsigned long long ms = 0; // into the scene when found
+    bool full = false;         // by the whole-memory pass (not the hint regions)
+    int search = 0;
+    unsigned gen = 0;          // the scene it was looked for in
+};
+// What a finished search did (2026-12-17 review: the game thread's back-off and whole-memory count), posted with the result.
+struct Done
+{
+    int search = 0;
+    unsigned gen = 0;
+    bool found = false, full = false; // full: the whole-memory pass ran
+};
+// The worker's: one search at a time (g_running), its result posted under g_mutex.
+std::mutex g_mutex;
+Found g_result;
+bool g_resultNew = false;
+Done g_done;
+bool g_doneNew = false;
+std::atomic<bool> g_running{false};
+std::atomic<int> g_lines{0};
+bool Line() { return g_lines.fetch_add(1, std::memory_order_relaxed) < kLineCap; }
+// The game thread's.
+struct Chain
+{
+    uintptr_t owner = 0, local = 0;
+    int count = 0, head = -1;
+    std::vector<uint16_t> path;                // the Head's ancestors, the root first, the Head last
+    float ref[4] = {0.0f, 0.0f, 0.0f, 1.0f};   // the Head's model rotation in the reference pose (base facing on the root)
+    bool refOk = false;
+};
+Found g_cur;                          // the double now (ent 0: none)
+Chain g_chain;                        // its Head's chain (owner 0: not read)
+unsigned long long g_chainRetryAt = 0;
+// (2026-12-17 review) where the doubles this session were found: the address and its allocation base (one per allocation, the
+// newest kept; kMaxHints). The WORKER turns each into a region afresh before scanning it (HintRegion), so a freed allocation is
+// never scanned from a stale {base, size}.
+struct Hint
+{
+    uintptr_t at = 0, alloc = 0;
+};
+std::vector<Hint> g_hints;
+std::vector<meshhide::Ours> g_hidden; // its pieces whose hide bit WE set
+// Doubles let go in this scene, with the searches started by then (2026-12-17 review: only a result from a search that started
+// before the drop is refused for that address -- a later search re-checked everything, so a double the game made again at the
+// same address is taken).
+struct Dropped
+{
+    uintptr_t ent = 0;
+    int searches = 0;
+};
+std::vector<Dropped> g_dropped;
+unsigned g_gen = 0;                   // scenes so far (a result for an older one is dropped)
+unsigned long long g_frame = 0;       // Step calls (the head view is read once a frame)
+double g_lastHead[3] = {};            // the last head read (the census's eyes' head point)
+unsigned long long g_lastHeadAt = 0;
+bool g_headLogged = false;            // (the one-time check of its Head against its model pose, per double)
+size_t g_loggedHidden = 0;            // (g_hidden's size at the last hide / show line)
+
+double Dist(const double a[3], const double b[3]) { return scenecensus::Dist(a, b); }
+
+// Every page of [a, a + n) readable (PageCache::Ok(a, n) checks only the two ends).
+bool PagesOk(PageCache& pages, uintptr_t a, size_t n)
+{
+    if (!n)
+        return pages.Ok(a);
+    for (uintptr_t x = a & ~static_cast<uintptr_t>(0xFFF); x < a + n; x += 0x1000)
+        if (!pages.Ok(x < a ? a : x))
+            return false;
+    return true;
+}
+
+// A hint region (WORKER, 2026-12-17 review): `a` must be in committed private read-write memory now; the region is the whole
+// ALLOCATION holding it -- from its AllocationBase to its last region (kHintWalk at most), so a double allocated below the
+// one found there is covered too (VirtualQuery(a)'s own region began at a's page) -- 256 MB of it around `a` at most. Only its
+// committed private PAGE_READWRITE runs are read (ScanSorted queries each run again right before reading it).
+bool HintRegion(uintptr_t a, Region* out)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!a || VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
+        mbi.Protect != PAGE_READWRITE || !mbi.AllocationBase)
+        return false;
+    const uintptr_t alloc = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    uintptr_t end = alloc;
+    for (int n = 0; n < kHintWalk; ++n)
+    {
+        MEMORY_BASIC_INFORMATION m{};
+        if (VirtualQuery(reinterpret_cast<void*>(end), &m, sizeof(m)) != sizeof(m) || m.AllocationBase != mbi.AllocationBase || m.State == MEM_FREE)
+            break;
+        const uintptr_t next = reinterpret_cast<uintptr_t>(m.BaseAddress) + m.RegionSize;
+        if (next <= end)
+            break;
+        end = next;
+    }
+    const uintptr_t page = a & ~static_cast<uintptr_t>(0xFFF);
+    if (end <= page)
+        end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize; // (the walk stopped short: a's own region at least)
+    uintptr_t lo = alloc, hi = end;
+    if (hi - lo > kMaxHintBytes)
+    {
+        // (a bigger allocation: the 256 MB window round a, kept inside it)
+        lo = page - std::min<uintptr_t>(page - alloc, kMaxHintBytes / 2);
+        hi = std::min<uintptr_t>(end, lo + kMaxHintBytes);
+        lo = std::max<uintptr_t>(alloc, hi - kMaxHintBytes);
+    }
+    *out = {lo, static_cast<size_t>(hi - lo)};
+    return true;
+}
+
+// The hint regions of these addresses, overlapping ones merged (sorted by base).
+std::vector<Region> HintRegions(const std::vector<uintptr_t>& at)
+{
+    std::vector<Region> rs;
+    for (uintptr_t a : at)
+    {
+        Region rg;
+        if (HintRegion(a, &rg))
+            rs.push_back(rg);
+    }
+    std::sort(rs.begin(), rs.end());
+    std::vector<Region> merged;
+    for (const Region& r : rs)
+    {
+        if (!merged.empty() && r.first <= merged.back().first + merged.back().second)
+        {
+            const uintptr_t e = std::max<uintptr_t>(merged.back().first + merged.back().second, r.first + r.second);
+            merged.back().second = static_cast<size_t>(e - merged.back().first);
+        }
+        else
+            merged.push_back(r);
+    }
+    return merged;
+}
+
+// (game thread, on adopting a double) its address kept as a hint: one per allocation (a newer double in the same one replaces it).
+void AddHint(uintptr_t a)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!a || VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.State != MEM_COMMIT)
+        return;
+    const uintptr_t alloc = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    g_hints.erase(std::remove_if(g_hints.begin(), g_hints.end(), [&](const Hint& h) { return h.alloc == alloc || h.at == a; }), g_hints.end());
+    if (static_cast<int>(g_hints.size()) >= kMaxHints)
+        g_hints.erase(g_hints.begin()); // (the oldest)
+    g_hints.push_back({a, alloc});
+}
+
+// An entity's position (its transform block's +0x20), every hop page-checked.
+bool EntPos(uintptr_t e, PageCache& pages, double out[3])
+{
+    uintptr_t link = 0;
+    if (!e || (e & 7) || !pages.Ok(e + 0x10, 8) || !Read(e + 0x10, &link) || (link && ((link & 7) || !pages.Ok(link, 8))))
+        return false;
+    const uintptr_t t = EntityTransform(e);
+    return t && !(t & 7) && pages.Ok(t + 0x20, 0x18) && ReadBytes(t + 0x20, out, 3 * sizeof(double)) && std::isfinite(out[0] + out[1] + out[2]);
+}
+
+// The player's mesh piece ids this frame (meshhide g_cur, read by MeshHideStep), sorted and unique.
+std::vector<uint64_t> PlayerIds()
+{
+    std::vector<uint64_t> ids;
+    ids.reserve(meshhide::g_cur.size());
+    for (const meshhide::Cur& c : meshhide::g_cur)
+        ids.push_back(c.id);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+struct Job
+{
+    uintptr_t player = 0, playerOwner = 0, current = 0;
+    double pos[3] = {}, playerHead[3] = {};
+    bool playerHeadOk = false;
+    std::vector<uint64_t> ids;   // the player's piece ids, sorted
+    std::vector<uintptr_t> hints; // the player's address and the doubles' so far (their regions made by the worker: HintRegions)
+    bool allowFull = true;        // the whole-memory pass may run (kFullCap a scene)
+    int search = 0;
+    unsigned gen = 0;
+    unsigned long long sceneMs = 0;
+};
+
+void Worker(Job j)
+{
+    const unsigned long long t0 = GetTickCount64();
+    PageCache pages;
+    const uintptr_t entVt = Base() + kEntityVt;
+    const uint32_t headHash = Crc32("Head");
+    Found best;
+    double bestHead[3] = {};
+    bool have = false, full = false;
+    size_t nearCount = 0;
+    int bestIds = 0;
+    auto consider = [&](std::vector<uintptr_t>& hits) {
+        std::sort(hits.begin(), hits.end());
+        hits.erase(std::unique(hits.begin(), hits.end()), hits.end());
+        for (uintptr_t e : hits)
+        {
+            uintptr_t vt = 0;
+            if (e == j.player || (e & 7) || !pages.Ok(e, 0xB0) || !ReadVt(e, &vt) || vt != entVt) // (still the class: the scan ran a while)
+                continue;
+            double p[3] = {};
+            if (!EntPos(e, pages, p))
+                continue;
+            const double d = Dist(p, j.pos);
+            if (!(d <= kNearM))
+                continue;
+            ++nearCount;
+            scenecensus::Info in;
+            if (!scenecensus::Pieces(e, j.ids, &in, &pages))
+                continue;
+            bestIds = std::max(bestIds, in.sharedNonBase);
+            if (in.sharedNonBase < kMinIds)
+                continue;
+            uintptr_t owner = 0, comp = 0, poseEnt = 0;
+            if (!ExactLocalPose(e, &owner, &comp, &pages) || !owner || (owner & 7) || !pages.Ok(owner + 0x10, 8) || !Read(owner + 0x10, &poseEnt) ||
+                poseEnt != e)
+                continue;
+            int bones = 0;
+            double head[3] = {};
+            if (!scenecensus::ModelHead(owner, headHash, &bones, head, &pages) || bones < kMinBones)
+                continue;
+            if (have && (in.sharedNonBase < best.sharedNonBase || (in.sharedNonBase == best.sharedNonBase && d >= best.dist)))
+                continue;
+            have = true;
+            best.ent = e;
+            best.owner = owner;
+            best.bones = bones;
+            best.pieces = in.pieces;
+            best.shared = in.shared;
+            best.sharedNonBase = in.sharedNonBase;
+            best.dist = d;
+            memcpy(bestHead, head, sizeof(bestHead));
+        }
+    };
+    std::vector<uintptr_t> hits;
+    size_t hintBytes = 0;
+    {
+        // (the fast pass: the allocations where the player and the doubles so far live, each queried afresh now)
+        const std::vector<Region> regions = HintRegions(j.hints);
+        for (const Region& r : regions)
+            hintBytes += r.second;
+        if (!regions.empty())
+        {
+            ScanSorted({entVt}, &regions, hits, 200000);
+            consider(hits);
+        }
+    }
+    if (!have && j.allowFull)
+    {
+        hits.clear();
+        nearCount = 0;
+        full = true;
+        ScanSorted({entVt}, nullptr, hits, 2000000); // (all private read-write memory, ~2-3.5 s)
+        consider(hits);
+    }
+    const unsigned long long took = GetTickCount64() - t0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (have)
+        {
+            best.ms = j.sceneMs + took;
+            best.full = full;
+            best.search = j.search;
+            best.gen = j.gen;
+            g_result = best;
+            g_resultNew = true;
+        }
+        g_done.search = j.search;
+        g_done.gen = j.gen;
+        g_done.found = have;
+        g_done.full = full;
+        g_doneNew = true;
+    }
+    if (have && best.ent == j.current)
+    {
+        if (Line())
+            BPVR_LOG("scene double: search %d found the same entity %p again (%d non-base ids, %.2f m; %llu ms)", j.search, reinterpret_cast<void*>(best.ent),
+                     best.sharedNonBase, best.dist, took);
+    }
+    else if (have)
+    {
+        const int playerBones = scenecensus::ModelBones(j.playerOwner, pages);
+        if (Line())
+            BPVR_LOG("scene double: FOUND entity %p (%d bones, the player %d), %d mesh pieces, %d of the player's %zu ids (%d not the base body's), %.2f m from "
+                     "the player, its Head %.2f m from the player's head; %llu ms into the scene (%s pass, search %d, %llu ms)",
+                     reinterpret_cast<void*>(best.ent), best.bones, playerBones, best.pieces, best.shared, j.ids.size(), best.sharedNonBase, best.dist,
+                     j.playerHeadOk ? Dist(bestHead, j.playerHead) : -1.0, best.ms, full ? "whole-memory" : "hint-region", j.search, took);
+    }
+    else if (j.search % 5 == 1 && Line())
+        BPVR_LOG("scene double: none yet (search %d: %zu entities within 10 m checked, best %d non-base ids; %s, %zu MB of hint regions; %llu ms)", j.search,
+                 nearCount, bestIds, full ? "hint regions + whole memory" : j.allowFull ? "hint regions" : "hint regions only: the whole-memory cap",
+                 hintBytes >> 20, took);
+    g_running.store(false);
+}
+
+// The double's Head chain: its local pose [owner+0x1F8], its skeleton's records ([[pose+0x240]+0x70]: parent = word 0, the
+// name's CRC32 = words 6-7), the Head's ancestors, and the Head's model rotation in its reference pose [owner+0x1F0] with the
+// root at the skeleton's base facing (kRootBaseFacing; as ExactHeadPoint reads the player's). Every pointer page-checked.
+// Without its own reference pose the player's (g_headBoneRefRot: the same skeleton family) is used, logged. False: not
+// readable now (tried again in 0.5 s).
+bool ReadChain(uintptr_t ent, PageCache& pages, Chain* out)
+{
+    Chain c;
+    uintptr_t comp = 0, skel = 0, recs = 0, bn = 0;
+    c.local = ExactLocalPose(ent, &c.owner, &comp, &pages);
+    PoseHeader lh;
+    if (!c.local || (c.local & 7) || !c.owner || (c.owner & 7) || !pages.Ok(c.local, 0x250) || !Read(c.local + 0x240, &skel) || !skel || (skel & 7) ||
+        !pages.Ok(skel, 0x78) || !Read(c.local + kPoseBones, &bn) || !bn || !pages.Ok(bn, 32) || !ReadExactPose(c.local, &lh) || !Read(skel + 0x70, &recs) ||
+        !recs || (recs & 1) || !PagesOk(pages, recs, static_cast<size_t>(lh.count) * 16))
+        return false;
+    c.count = lh.count;
+    std::vector<uint16_t> rec(static_cast<size_t>(c.count) * 8);
+    if (!ReadBytes(recs, rec.data(), rec.size() * sizeof(uint16_t)))
+        return false;
+    const uint32_t want = Crc32("Head");
+    for (int b = 0; b < c.count && c.head < 0; ++b)
+        if ((rec[8 * static_cast<size_t>(b) + 6] | (static_cast<uint32_t>(rec[8 * static_cast<size_t>(b) + 7]) << 16)) == want)
+            c.head = b;
+    if (c.head < 0)
+        return false;
+    for (int b = c.head, steps = 0; steps <= c.count; ++steps)
+    {
+        c.path.push_back(static_cast<uint16_t>(b));
+        const uint16_t p = rec[8 * static_cast<size_t>(b)];
+        if (p == 0xFFFF || p >= b)
+            break; // (a root: as stored, as WalkParents takes it)
+        b = p;
+    }
+    std::reverse(c.path.begin(), c.path.end());
+    // THE REFERENCE: only the path's bones, the root at the base facing (position 0: only the rotation is used).
+    uintptr_t rp = 0, rsk = 0, rbn = 0;
+    PoseHeader rh;
+    if (pages.Ok(c.owner + 0x1F0, 8) && Read(c.owner + 0x1F0, &rp) && rp && !(rp & 7) && pages.Ok(rp, 0x250) && Read(rp + 0x240, &rsk) && rsk && !(rsk & 7) &&
+        pages.Ok(rsk, 0x78) && Read(rp + kPoseBones, &rbn) && rbn && pages.Ok(rbn, 32) && ReadExactPose(rp, &rh) && rh.count == c.count &&
+        pages.Ok(rh.bones, static_cast<size_t>(c.count) * 32))
+    {
+        float q[4] = {0.0f, 0.0f, std::sin(0.5f * kRootBaseFacing), std::cos(0.5f * kRootBaseFacing)};
+        bool ok = true;
+        for (size_t k = 1; k < c.path.size() && ok; ++k)
+        {
+            float b[8];
+            const uintptr_t at = rh.bones + 32 * static_cast<uintptr_t>(c.path[k]);
+            ok = pages.Ok(at, sizeof(b)) && ReadBytes(at, b, sizeof(b));
+            if (ok)
+            {
+                float n[4];
+                QuatMul(q, b + 4, n);
+                memcpy(q, n, sizeof(q));
+            }
+        }
+        if (ok)
+        {
+            NormalizeQuat(q);
+            if (std::isfinite(q[0] + q[1] + q[2] + q[3]))
+            {
+                memcpy(c.ref, q, sizeof(c.ref));
+                c.refOk = true;
+            }
+        }
+    }
+    const char* how = "read from its own reference pose";
+    if (!c.refOk && g_headBoneRefOk)
+    {
+        memcpy(c.ref, g_headBoneRefRot, sizeof(c.ref));
+        c.refOk = true;
+        how = "NOT read from its own reference pose: the player's used";
+    }
+    else if (!c.refOk)
+        how = "NOT read (nor the player's): no head view from it yet, tried again in 0.5 s";
+    static uintptr_t loggedOwner = 0;
+    static bool loggedOk = false;
+    if ((c.owner != loggedOwner || c.refOk != loggedOk) && Line())
+        BPVR_LOG("scene double: the reference pose's Head rotation %s (%.3f %.3f %.3f %.3f; entity %p, pose owner %p, %d bones, Head %d, %zu bone(s) from its root)",
+                 how, c.ref[0], c.ref[1], c.ref[2], c.ref[3], reinterpret_cast<void*>(ent), reinterpret_cast<void*>(c.owner), c.count, c.head, c.path.size());
+    loggedOwner = c.owner;
+    loggedOk = c.refOk;
+    *out = c;
+    return c.refOk;
+}
+
+// The double's Head, world position and rotation in view axes (+Y forward, +Z up) -- HeadBoneWorldView's for the player.
+bool ReadHead(double pos[3], float rot[4])
+{
+    const uintptr_t ent = g_cur.ent;
+    if (!settings::kConversationSceneDouble || !ent)
+        return false;
+    PageCache pages;
+    uintptr_t vt = 0, owner = 0, comp = 0;
+    if (!pages.Ok(ent, 0xB0) || !ReadVt(ent, &vt) || vt != Base() + kEntityVt)
+        return false;
+    const uintptr_t local = ExactLocalPose(ent, &owner, &comp, &pages);
+    if (!local)
+        return false;
+    const unsigned long long now = GetTickCount64();
+    if (owner != g_chain.owner || local != g_chain.local)
+    {
+        if (now < g_chainRetryAt)
+            return false;
+        Chain c;
+        if (!ReadChain(ent, pages, &c))
+        {
+            g_chain = Chain{};
+            g_chainRetryAt = now + 500;
+            return false;
+        }
+        g_chain = c;
+    }
+    const Chain& c = g_chain;
+    // The Head's model transform this frame: only its ancestors' 32-byte bones, composed as WalkParents does.
+    uintptr_t skel = 0, bn = 0;
+    PoseHeader lh;
+    if (!pages.Ok(local, 0x250) || !Read(local + 0x240, &skel) || !skel || (skel & 7) || !pages.Ok(skel, 0x78) || !Read(local + kPoseBones, &bn) || !bn ||
+        !pages.Ok(bn, static_cast<size_t>(c.count) * 32) || !ReadExactPose(local, &lh) || lh.count != c.count || lh.bones != bn)
+        return false;
+    float m[8] = {};
+    for (size_t k = 0; k < c.path.size(); ++k)
+    {
+        float b[8];
+        const uintptr_t at = lh.bones + 32 * static_cast<uintptr_t>(c.path[k]);
+        if (!pages.Ok(at, sizeof(b)) || !ReadBytes(at, b, sizeof(b))) // (each bone's own page: Ok(range) checks only its ends)
+            return false;
+        if (k == 0)
+        {
+            memcpy(m, b, sizeof(m)); // (the root: as stored)
+            continue;
+        }
+        float r[3], q[4];
+        QuatRotate(m + 4, b, r);
+        QuatMul(m + 4, b + 4, q);
+        m[0] += r[0];
+        m[1] += r[1];
+        m[2] += r[2];
+        memcpy(m + 4, q, sizeof(q));
+    }
+    // ITS FRAME: the engine's world transform of the double (its [owner+0x10] is itself), read between the block's writer bits;
+    // while a writer holds it, the block read directly (the torn-read guard below catches a bad one). (Not EntityRotation: its
+    // "character transform" line logs each change of entity, and the player's is read every frame too.)
+    double fpos[3] = {};
+    float rows[12] = {}, fq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool framed = false;
+    {
+        uintptr_t link = 0, node = 0, l = 0, n = 0;
+        const bool linkOk = pages.Ok(ent + 0x10, 8) && Read(ent + 0x10, &link) &&
+                            (!link || (!(link & 7) && pages.Ok(link, 8) && Read(link, &node) && node >= 0x10000 && !(node & 7)));
+        const uintptr_t t = link ? node : ent;
+        if (linkOk && pages.Ok(t + 0x20, 0x54))
+        {
+            framed = EngineWorldTransform(ent, fpos, rows, &l, &n) && n == t && MatrixQuat(rows, g_frameColumns, fq);
+            if (!framed)
+                framed = ReadBytes(t + 0x20, fpos, sizeof(fpos)) && ReadBytes(t + 0x40, rows, sizeof(rows)) && std::isfinite(fpos[0] + fpos[1] + fpos[2]) &&
+                         MatrixQuat(rows, g_frameColumns, fq);
+        }
+    }
+    if (!framed)
+        return false;
+    PoseHeader mh = lh;
+    mh.flags &= ~(1u << 26); // (origin + rotation * model bone)
+    memcpy(mh.origin, fpos, sizeof(mh.origin));
+    memcpy(mh.rot, fq, sizeof(mh.rot));
+    BoneWorld(mh, m, pos);
+    const float conjRef[4] = {-c.ref[0], -c.ref[1], -c.ref[2], c.ref[3]};
+    float turn[4];
+    QuatMul(m + 4, conjRef, turn);
+    QuatMul(fq, turn, rot);
+    NormalizeQuat(rot);
+    if (!std::isfinite(pos[0] + pos[1] + pos[2]) || !std::isfinite(rot[0] + rot[1] + rot[2] + rot[3]))
+        return false;
+    // TORN-READ GUARD (as HeadAnchor's): the head jumping over 0.5 m from its frame in one frame is held for up to 3 frames.
+    {
+        static uintptr_t guardEnt = 0;
+        static double lastRel[3] = {};
+        static float lastRot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        static unsigned long long lastGood = 0;
+        static int held = 0;
+        if (guardEnt != ent)
+        {
+            guardEnt = ent;
+            lastGood = 0;
+            held = 0;
+        }
+        const double rel[3] = {pos[0] - fpos[0], pos[1] - fpos[1], pos[2] - fpos[2]};
+        const bool recent = lastGood && now - lastGood < 500;
+        const double jump = Dist(rel, lastRel);
+        if (recent && jump > 0.5 && held < 3)
+        {
+            ++held;
+            for (int k = 0; k < 3; ++k)
+                pos[k] = fpos[k] + lastRel[k];
+            memcpy(rot, lastRot, sizeof(lastRot));
+        }
+        else
+        {
+            if (held >= 3 && Line())
+                BPVR_LOG("scene double: its head moved %.2f m in a frame and stayed there: following it", jump);
+            held = 0;
+            memcpy(lastRel, rel, sizeof(lastRel));
+            memcpy(lastRot, rot, sizeof(lastRot));
+            lastGood = now;
+        }
+    }
+    memcpy(g_lastHead, pos, sizeof(g_lastHead));
+    g_lastHeadAt = now;
+    if (!g_headLogged)
+    {
+        // (once per double: the Head as composed here against the engine's own placement of its model pose [owner+0x200] --
+        // the census's ModelHead -- so a wrong frame or chain shows in the log)
+        g_headLogged = true;
+        int mb = 0;
+        double mhh[3] = {};
+        const bool mok = scenecensus::ModelHead(c.owner, Crc32("Head"), &mb, mhh, &pages);
+        if (Line())
+            BPVR_LOG("scene double: its Head read through its own parents at %.2f %.2f %.2f (%zu bone(s) from its root), %.2f m from its model pose's Head "
+                     "[owner+0x200] (-1 = not read); its frame at %.2f %.2f %.2f",
+                     pos[0], pos[1], pos[2], c.path.size(), mok ? Dist(pos, mhh) : -1.0, fpos[0], fpos[1], fpos[2]);
+    }
+    return true;
+}
+
+// Once a frame (Step counts the frames): the same answer for every caller in it. A read that fails while the same double is
+// kept gives the last good one for up to 0.25 s (a busy block, a pose being rebuilt): the eyes don't drop to the frozen
+// head for a frame -- in a third-person-off conversation that would end the scene view and take its straight-ahead again.
+bool HeadView(double pos[3], float rot[4])
+{
+    static unsigned long long cacheFrame = ~0ull, goodAt = 0;
+    static bool cacheOk = false;
+    static uintptr_t goodEnt = 0;
+    static double cachePos[3] = {}, goodPos[3] = {};
+    static float cacheRot[4] = {0.0f, 0.0f, 0.0f, 1.0f}, goodRot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (cacheFrame != g_frame)
+    {
+        cacheFrame = g_frame;
+        cacheOk = ReadHead(cachePos, cacheRot);
+        const unsigned long long now = GetTickCount64();
+        if (cacheOk)
+        {
+            goodEnt = g_cur.ent;
+            goodAt = now;
+            memcpy(goodPos, cachePos, sizeof(goodPos));
+            memcpy(goodRot, cacheRot, sizeof(goodRot));
+        }
+        else if (g_cur.ent && g_cur.ent == goodEnt && goodAt && now - goodAt < 250 && settings::kConversationSceneDouble)
+        {
+            cacheOk = true;
+            memcpy(cachePos, goodPos, sizeof(cachePos));
+            memcpy(cacheRot, goodRot, sizeof(cacheRot));
+        }
+    }
+    if (cacheOk)
+    {
+        memcpy(pos, cachePos, sizeof(cachePos));
+        memcpy(rot, cacheRot, sizeof(cacheRot));
+    }
+    return cacheOk;
+}
+
+bool LastHead(double out[3], unsigned long long now)
+{
+    if (!g_lastHeadAt || now - g_lastHeadAt > 500)
+        return false;
+    memcpy(out, g_lastHead, sizeof(g_lastHead));
+    return true;
+}
+
+// The head hide on the double: `want` = the eyes are in its head (stereo up). Its mesh components are read as the census's
+// Pieces reads them (page-checked: [e+0x90] / u16 [e+0x9A] 1..256, vtable GRB.exe+45E2BD0, id [[c+0x38]+0x10]); a piece
+// whose id the player's profile hides on its own head (want && headPath) gets bit 0x04 at +0x58 if clear (ours, tracked);
+// otherwise our bit comes off. A component that carries another id now: our bit off, forgotten; one no longer in its list,
+// or the entity not reading as the double: forgotten unwritten (it may be freed).
+void HideStep(bool want, const char* why)
+{
+    const uintptr_t e = g_cur.ent;
+    if (!e)
+    {
+        g_hidden.clear();
+        return;
+    }
+    if (!want && g_hidden.empty())
+        return; // (nothing of ours on it: no reads)
+    PageCache pages;
+    uintptr_t vt = 0, list = 0;
+    unsigned short count = 0;
+    uintptr_t ptrs[256];
+    if (!pages.Ok(e, 0xB0) || !ReadVt(e, &vt) || vt != Base() + kEntityVt || !Read(e + 0x90, &list) || !list || (list & 7) || !Read(e + 0x9A, &count) ||
+        !count || count > 256 || !pages.Ok(list, count * sizeof(uintptr_t)) || !ReadBytes(list, ptrs, count * sizeof(uintptr_t)))
+    {
+        if (!g_hidden.empty() && Line())
+            BPVR_LOG("scene double: %zu hidden piece(s) forgotten unwritten -- entity %p no longer reads as the double (%s)", g_hidden.size(),
+                     reinterpret_cast<void*>(e), why);
+        g_hidden.clear();
+        g_loggedHidden = 0;
+        return;
+    }
+    std::vector<uint64_t> ids;
+    // (2026-12-17 review) while a temporary profile's piece list is in force (third person on: head mode 0 until the head view's
+    // user set is rebuilt next frame) the user's own head piece ids from their last rebuild -- the entry frame hides them too
+    const bool userCache = want && !meshhide::g_piecesUser && meshhide::g_userHeadIdsOk;
+    if (userCache)
+        ids = meshhide::g_userHeadIds;
+    else if (want)
+    {
+        for (const meshhide::Piece& p : meshhide::g_pieces)
+            if (p.want && p.headPath)
+                ids.push_back(p.id);
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    }
+    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    std::vector<uintptr_t> seen;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        const uintptr_t c = ptrs[i];
+        uintptr_t cvt = 0, res = 0;
+        uint64_t id = 0;
+        uint16_t fl = 0;
+        if (!c || (c & 7) || !pages.Ok(c, 0x60) || !ReadVt(c, &cvt) || cvt != meshVt || !Read(c + 0x38, &res) || !res || (res & 7) || !pages.Ok(res + 0x10, 8) ||
+            !Read(res + 0x10, &id) || !Read(c + 0x58, &fl))
+            continue;
+        seen.push_back(c);
+        size_t mine = g_hidden.size();
+        for (size_t k = 0; k < g_hidden.size(); ++k)
+            if (g_hidden[k].comp == c)
+            {
+                mine = k;
+                break;
+            }
+        if (mine < g_hidden.size() && g_hidden[mine].id != id)
+        {
+            // (the game put another piece on this component: our bit off, forgotten)
+            if (fl & 4u)
+            {
+                fl = static_cast<uint16_t>(fl & ~4u);
+                Write(c + 0x58, fl);
+            }
+            g_hidden.erase(g_hidden.begin() + static_cast<ptrdiff_t>(mine));
+            mine = g_hidden.size();
+        }
+        const bool hide = want && std::binary_search(ids.begin(), ids.end(), id);
+        if (hide)
+        {
+            if (!(fl & 4u))
+            {
+                Write(c + 0x58, static_cast<uint16_t>(fl | 4u));
+                if (mine == g_hidden.size())
+                    g_hidden.push_back({c, id});
+            }
+        }
+        else if (mine < g_hidden.size())
+        {
+            if (fl & 4u)
+                Write(c + 0x58, static_cast<uint16_t>(fl & ~4u));
+            g_hidden.erase(g_hidden.begin() + static_cast<ptrdiff_t>(mine));
+        }
+    }
+    g_hidden.erase(std::remove_if(g_hidden.begin(), g_hidden.end(),
+                                  [&](const meshhide::Ours& o) { return std::find(seen.begin(), seen.end(), o.comp) == seen.end(); }),
+                   g_hidden.end());
+    if (g_hidden.size() != g_loggedHidden)
+    {
+        if (Line())
+        {
+            if (g_hidden.size() > g_loggedHidden)
+                BPVR_LOG("scene double: %zu head piece(s) hidden on the double (%s; %zu of its %zu mesh component(s) ours, the player's profile hides %zu head "
+                         "piece id(s)%s)",
+                         g_hidden.size() - g_loggedHidden, why, g_hidden.size(), seen.size(), ids.size(),
+                         userCache ? " -- your own profile's, kept from its last piece list: a temporary profile is in force" : "");
+            else
+                BPVR_LOG("scene double: %zu head piece(s) shown again (%s)", g_loggedHidden - g_hidden.size(), why);
+        }
+        g_loggedHidden = g_hidden.size();
+    }
+}
+
+void HideNow()
+{
+    if (g_cur.ent)
+        HideStep(true, "the eyes entered its head");
+}
+
+void Forget()
+{
+    g_cur = Found{};
+    g_chain = Chain{};
+    g_chainRetryAt = 0;
+    g_hidden.clear(); // (shown again by HideStep(false) first wherever the double still reads as one)
+    g_loggedHidden = 0;
+    g_headLogged = false;
+}
+
+// Game thread, every frame (HudScaleFrame, after the census; stereo = stereo is up).
+void Step(bool stereo)
+{
+    ++g_frame;
+    static bool was = false;
+    static unsigned long long sceneAt = 0, nextSearchAt = 0, nextCheckAt = 0, nextTheaterAt = 0, nextNoteAt = 0;
+    static int searches = 0, lastPlaying = -1;
+    static bool theaterSearch = false;
+    // (2026-12-17 review) per scene: empty searches in a row (the back-off), whole-memory passes (kFullCap), the once-a-scene lines
+    static int emptyStreak = 0, fullPasses = 0;
+    static bool fullCapLogged = false, dropRejectLogged = false, idleLogged = false;
+    const unsigned long long now = GetTickCount64();
+    const bool cut = CutsceneOn();
+    const bool scene = settings::kConversationSceneDouble && (settings::gConversation || cut || settings::gConvDoubleWanted);
+    if (!scene)
+    {
+        if (was)
+        {
+            HideStep(false, settings::kConversationSceneDouble ? "the scene ended" : "turned off");
+            if (g_cur.ent && Line())
+                BPVR_LOG("scene double: %s -- entity %p let go", settings::kConversationSceneDouble ? "the scene ended" : "turned off",
+                         reinterpret_cast<void*>(g_cur.ent));
+            Forget();
+            g_dropped.clear();
+        }
+        was = false;
+        settings::gSceneDoubleEyes = false; // (stereo.cpp sets it again in a scene)
+        if (now >= nextNoteAt)
+        {
+            nextNoteAt = now + 500;
+            snprintf(settings::gSceneDoubleNote, sizeof(settings::gSceneDoubleNote), "%s", settings::kConversationSceneDouble ? "no scene now" : "off");
+        }
+        return;
+    }
+    if (!was)
+    {
+        // A scene began: nothing kept from the last one (its pieces were shown again at its end).
+        was = true;
+        ++g_gen;
+        Forget();
+        g_dropped.clear();
+        sceneAt = now;
+        nextSearchAt = now + 300; // (the census: the stand-in appears 0.3-5 s in)
+        nextCheckAt = 0;
+        searches = 0;
+        emptyStreak = fullPasses = 0;
+        fullCapLogged = dropRejectLogged = idleLogged = false;
+        theaterSearch = false;
+        lastPlaying = cutscene::ReadTheater().playing;
+        nextTheaterAt = now + 250;
+        if (Line())
+            BPVR_LOG("scene double: a %s began -- looking for the player's stand-in", cut ? "cutscene" : "conversation");
+    }
+    // A worker's result for this scene: taken when there is none yet, or it has more of the player's non-base ids.
+    {
+        Found r;
+        Done d;
+        bool fresh = false, done = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex); // (the result and its search's end posted together)
+            if (g_resultNew)
+            {
+                r = g_result;
+                g_resultNew = false;
+                fresh = true;
+            }
+            if (g_doneNew)
+            {
+                d = g_done;
+                g_doneNew = false;
+                done = true;
+            }
+        }
+        // (2026-12-17 review) an address let go in this scene is refused only from a search that began before it was let go: a
+        // later search checked it afresh (vtable, 8+ ids, its own pose owner, a Head), so a double the game made again at the
+        // same address -- the next theater part's -- is taken.
+        bool droppedBefore = false;
+        for (const Dropped& x : g_dropped)
+            droppedBefore = droppedBefore || (x.ent == r.ent && r.search <= x.searches);
+        if (fresh && r.gen == g_gen && r.ent && r.ent != g_cur.ent && droppedBefore)
+        {
+            if (!dropRejectLogged && Line())
+                BPVR_LOG("scene double: entity %p (search %d) not taken -- it was let go in this scene after that search began (a later search may take "
+                         "it again)",
+                         reinterpret_cast<void*>(r.ent), r.search);
+            dropRejectLogged = true;
+        }
+        else if (fresh && r.gen == g_gen && r.ent && r.ent != g_cur.ent)
+        {
+            if (!g_cur.ent || r.sharedNonBase > g_cur.sharedNonBase)
+            {
+                if (g_cur.ent)
+                {
+                    HideStep(false, "another double replaces it");
+                    if (Line())
+                        BPVR_LOG("scene double: entity %p replaces %p (%d non-base ids to its %d)", reinterpret_cast<void*>(r.ent),
+                                 reinterpret_cast<void*>(g_cur.ent), r.sharedNonBase, g_cur.sharedNonBase);
+                }
+                Forget();
+                g_cur = r;
+                nextCheckAt = now + 500;
+                AddHint(r.ent);
+            }
+            else if (Line())
+                BPVR_LOG("scene double: entity %p (search %d) not taken -- %d non-base ids to the current %p's %d", reinterpret_cast<void*>(r.ent), r.search,
+                         r.sharedNonBase, reinterpret_cast<void*>(g_cur.ent), g_cur.sharedNonBase);
+        }
+        // THE SEARCH'S END (2026-12-17 review): its whole-memory pass counted (kFullCap a scene); with no double kept after it the
+        // next one BACKS OFF -- 1, 2, 4, then every 8 s from this end (before, the next was due 1 s after the last one STARTED, so
+        // ~3 s whole-memory passes ran back to back, up to 40 a scene).
+        if (done && d.gen == g_gen)
+        {
+            if (d.full)
+                ++fullPasses;
+            if (g_cur.ent)
+                emptyStreak = 0;
+            else
+            {
+                ++emptyStreak;
+                nextSearchAt = now + std::min<unsigned long long>(1000ull << std::min(emptyStreak - 1, 3), kBackoffMaxMs);
+            }
+        }
+    }
+    // VALIDATION: the vtable every frame; every 0.5 s 8+ of the player's non-base ids within 12 m.
+    if (g_cur.ent)
+    {
+        PageCache pages;
+        uintptr_t vt = 0;
+        const char* why = nullptr;
+        bool readable = true;
+        if (!pages.Ok(g_cur.ent, 0xB0) || !ReadVt(g_cur.ent, &vt) || vt != Base() + kEntityVt)
+        {
+            why = "no longer a character entity";
+            readable = false;
+        }
+        else if (now >= nextCheckAt)
+        {
+            nextCheckAt = now + 500;
+            const std::vector<uint64_t> ids = PlayerIds();
+            const uintptr_t player = meshhide::g_entity;
+            if (!ids.empty())
+            {
+                scenecensus::Info in;
+                double p[3] = {}, pp[3] = {};
+                if (!scenecensus::Pieces(g_cur.ent, ids, &in, &pages) || in.sharedNonBase < kMinIds)
+                    why = "its pieces are no longer the player's";
+                else if (EntPos(g_cur.ent, pages, p) && player && EntPos(player, pages, pp))
+                {
+                    g_cur.dist = Dist(p, pp);
+                    if (g_cur.dist > kKeepM)
+                        why = "more than 12 m from the player";
+                }
+            }
+        }
+        if (why)
+        {
+            if (readable)
+                HideStep(false, why);
+            else
+            {
+                if (!g_hidden.empty() && Line())
+                    BPVR_LOG("scene double: %zu hidden piece(s) forgotten unwritten (entity %p %s)", g_hidden.size(), reinterpret_cast<void*>(g_cur.ent), why);
+                g_hidden.clear();
+            }
+            if (Line())
+                BPVR_LOG("scene double: entity %p dropped (%s) -- looking again", reinterpret_cast<void*>(g_cur.ent), why);
+            // (with the searches begun by now: a result of one of them is refused for this address, a later one's taken)
+            bool known = false;
+            for (Dropped& x : g_dropped)
+                if (x.ent == g_cur.ent)
+                {
+                    x.searches = searches;
+                    known = true;
+                }
+            if (!known)
+            {
+                if (g_dropped.size() >= 16)
+                    g_dropped.erase(g_dropped.begin()); // (the oldest)
+                g_dropped.push_back({g_cur.ent, searches});
+            }
+            Forget();
+            settings::gSceneDoubleEyes = false;
+            nextSearchAt = now;
+            emptyStreak = 0;
+        }
+    }
+    // THE THEATER: its playing count changed -- another search (B-on's double came only with the theater part).
+    if (now >= nextTheaterAt)
+    {
+        nextTheaterAt = now + 250;
+        const int playing = cutscene::ReadTheater().playing;
+        if (playing != lastPlaying)
+        {
+            lastPlaying = playing;
+            theaterSearch = true;
+            emptyStreak = 0; // (a new part: the back-off starts again)
+        }
+    }
+    // THE CONSUMER (2026-12-17 review): a search only while something will read the double -- UpdateEyesLocked's SCENE VIEW,
+    // which runs only with stereo up: a third-person-off conversation (gConvDoubleWanted), or a scene view (a third-person
+    // conversation, a stereo cutscene) with "Scenes: stay in your head when close" on and a first-person profile of your own. A
+    // flat cutscene, or that option off: no search (a double already kept is still checked and let go as before).
+    const bool consumer = stereo && (settings::gConvDoubleWanted ||
+                                     (settings::gSceneView && settings::kSceneHeadView && settings::UserViewProfile() != 0));
+    // SEARCHES: while none is kept (1 s, then the back-off after each empty one; one at a time), and the theater's.
+    const bool wouldSearch = (!g_cur.ent && now >= nextSearchAt) || theaterSearch;
+    {
+        // (logged once a scene, after 1 s without a consumer: a scene view comes up a few frames after the conversation)
+        static unsigned long long idleSince = 0;
+        if (consumer || !wouldSearch)
+            idleSince = 0;
+        else if (!idleSince)
+            idleSince = now;
+        if (idleSince && now - idleSince >= 1000 && !idleLogged && searches < kSearchCap)
+        {
+            idleLogged = true;
+            if (Line())
+                BPVR_LOG("scene double: no search now -- nothing would use the double (%s)",
+                         !stereo                                   ? "stereo is off: a flat scene"
+                         : !settings::gSceneView                   ? "no scene view: not a third-person conversation or a stereo cutscene"
+                         : !settings::kSceneHeadView               ? "\"Scenes: stay in your head when close\" is off"
+                                                                   : "your own view profile is Third Person");
+        }
+    }
+    const bool due = consumer && wouldSearch;
+    if (due && searches >= kSearchCap)
+    {
+        if (searches == kSearchCap)
+        {
+            ++searches; // (the line once a scene)
+            if (Line())
+                BPVR_LOG("scene double: %d searches in this %s -- no more (%s)", kSearchCap, cut ? "cutscene" : "conversation",
+                         g_cur.ent ? "a double is kept" : "none found: the player's own head");
+        }
+        theaterSearch = false;
+    }
+    else if (due && !g_running.load())
+    {
+        Job j;
+        PageCache pages;
+        const uintptr_t player = meshhide::g_entity;
+        uintptr_t pvt = 0;
+        j.ids = PlayerIds();
+        if (!player || !ReadVt(player, &pvt) || pvt != Base() + kEntityVt || !EntPos(player, pages, j.pos) || j.ids.empty())
+            nextSearchAt = now + 1000; // (no player body now)
+        else
+        {
+            j.player = player;
+            uintptr_t comp = 0;
+            ExactLocalPose(player, &j.playerOwner, &comp);
+            j.playerHeadOk = g_headBoneAt && now - g_headBoneAt < 500;
+            memcpy(j.playerHead, g_headBonePos, sizeof(j.playerHead));
+            // (the hint addresses: the worker makes their regions afresh -- HintRegions, from each allocation's base)
+            j.hints.push_back(player);
+            for (const Hint& h : g_hints)
+                j.hints.push_back(h.at);
+            j.allowFull = fullPasses < kFullCap;
+            if (!j.allowFull && !fullCapLogged)
+            {
+                fullCapLogged = true;
+                if (Line())
+                    BPVR_LOG("scene double: %d whole-memory passes in this %s -- the hint regions only from now (the player's and %zu double(s)' memory)",
+                             kFullCap, cut ? "cutscene" : "conversation", g_hints.size());
+            }
+            j.current = g_cur.ent;
+            j.search = ++searches;
+            j.gen = g_gen;
+            j.sceneMs = now - sceneAt;
+            nextSearchAt = now + 1000;
+            theaterSearch = false;
+            g_running.store(true);
+            std::thread(Worker, std::move(j)).detach();
+        }
+    }
+    // THE HEAD HIDE on it while the eyes are inside (stereo up).
+    const bool eyes = settings::gSceneDoubleEyes && g_cur.ent != 0;
+    HideStep(stereo && eyes, eyes ? (stereo ? "the eyes are in its head" : "stereo is off") : "the eyes left its head");
+    if (now >= nextNoteAt)
+    {
+        nextNoteAt = now + 500;
+        if (eyes)
+            snprintf(settings::gSceneDoubleNote, sizeof(settings::gSceneDoubleNote), "now: in its head (%.1f m from you)", g_cur.dist);
+        else if (g_cur.ent)
+            snprintf(settings::gSceneDoubleNote, sizeof(settings::gSceneDoubleNote), "found, %.1f m away", g_cur.dist);
+        else if (searches >= kSearchCap)
+            snprintf(settings::gSceneDoubleNote, sizeof(settings::gSceneDoubleNote), "not found (%d searches)", kSearchCap);
+        else if (!consumer)
+            snprintf(settings::gSceneDoubleNote, sizeof(settings::gSceneDoubleNote), "not looking: nothing would use it now");
+        else
+            snprintf(settings::gSceneDoubleNote, sizeof(settings::gSceneDoubleNote), "looking (search %d; %d whole-memory)", searches, fullPasses);
+    }
+}
+} // namespace scenedouble
+
+// SCENE DOUBLE (above): game.h's entry points. All on the game thread.
+void SceneDoubleStep(bool stereo)
+{
+    scenedouble::Step(stereo);
+}
+bool SceneDoubleHeadView(double pos[3], float rot[4])
+{
+    return scenedouble::HeadView(pos, rot);
+}
+void SceneDoubleHideNow()
+{
+    scenedouble::HideNow();
+}
+
+// Game thread (HudScaleFrame, after MeshHideStep: its piece list is this frame's).
+void SceneBodyCensusStep()
+{
+    using namespace scenecensus;
+    static bool was = false, on = false, reset = false;
+    static unsigned long long nextAt = 0, endAt = 0, playAt = 0, sceneAt = 0;
+    static int inScene = 0, number = 0;
+    if (!settings::kSceneBodyCensus)
+    {
+        was = on = false;
+        endAt = 0;
+        return;
+    }
+    const unsigned long long now = GetTickCount64();
+    if (!on)
+    {
+        // (census v2: the toggle went on -- the worker forgets the last session's maps; a play baseline at once when in play)
+        on = true;
+        reset = true;
+        playAt = now;
+    }
+    const bool conv = settings::gConversation, cut = CutsceneOn();
+    const bool scene = conv || cut;
+    if (scene && !was)
+    {
+        nextAt = now + 300; // (census v2: was 1.5 s -- the stand-in's starting place)
+        sceneAt = now;
+        inScene = 0;
+        endAt = 0;
+    }
+    else if (!scene && was)
+    {
+        endAt = now + 2000;
+        playAt = now + 30000; // (the next play baseline 30 s after the scene)
+    }
+    was = scene;
+    int kind = -1;
+    const char* when = nullptr;
+    if (scene && inScene < 8 && now >= nextAt)
+    {
+        kind = kScene;
+        when = inScene == 0 ? "0.3 s into the scene" : "in the scene, every 5 s";
+    }
+    else if (!scene && endAt && now >= endAt)
+    {
+        kind = kAfter;
+        when = "2 s after the scene";
+    }
+    else if (!scene && !endAt && now >= playAt)
+    {
+        kind = kPlay;
+        when = "play baseline";
+    }
+    if (kind < 0 || g_lines.load(std::memory_order_relaxed) >= kLineCap)
+        return;
+    unsigned long long& due = kind == kScene ? nextAt : kind == kAfter ? endAt : playAt;
+    if (kind == kPlay && !PlayingInWorld())
+    {
+        due = now + 1000; // (a play baseline only in play: no menu page, no loading, no cutscene)
+        return;
+    }
+    if (g_running.load())
+    {
+        due = now + 500; // (the last scan is still running)
+        return;
+    }
+    Snap s;
+    const uintptr_t e = meshhide::g_entity;
+    uintptr_t vt = 0;
+    if (!e || !ReadVt(e, &vt) || vt != Base() + kEntityVt)
+    {
+        due = now + 1000; // (no player body now)
+        return;
+    }
+    s.firstInScene = kind == kScene && inScene == 0;
+    if (kind == kScene)
+    {
+        nextAt = now + 5000;
+        ++inScene;
+    }
+    else if (kind == kAfter)
+        endAt = 0;
+    else
+    {
+        // (2026-12-16 review) Past the summary-line cap the ~3 s whole-memory baselines slow to one per 5 min (they still
+        // refresh the "since play" reference) instead of running every 30 s for as long as the saved toggle stays on.
+        const bool spent = g_playLines.load(std::memory_order_relaxed) >= kPlayLineCap;
+        static bool spentLogged = false;
+        if (spent && !spentLogged)
+        {
+            spentLogged = true;
+            BPVR_LOG("scene body census: still on -- play baselines every 5 min from now (~3 s memory scans); turn the toggle off when done");
+        }
+        playAt = now + (spent ? 300000 : 30000);
+    }
+    s.kind = kind;
+    s.sceneMs = kind == kScene ? now - sceneAt : 0;
+    s.reset = reset;
+    reset = false;
+    s.player = e;
+    s.number = ++number;
+    s.when = when;
+    s.conv = conv;
+    s.cut = cut;
+    s.page = MenuPageId();
+    s.headView = settings::gSceneHeadView;
+    s.doubleEyes = settings::gSceneDoubleEyes; // (SCENE DOUBLE: the eyes' head point is the double's, below)
+    s.headHash = Crc32("Head");
+    if (const uintptr_t t = EntityTransform(e))
+        ReadBytes(t + 0x20, s.pos, sizeof(s.pos));
+    uintptr_t comp = 0;
+    ExactLocalPose(e, &s.owner, &comp);
+    // The player's pieces and their flags as the GAME has them: the hide bit 0x04 we set and the mesh hide test's bits undone.
+    s.flagsAnd = 0xFFFF;
+    for (const meshhide::Cur& c : meshhide::g_cur)
+    {
+        s.ids.push_back(c.id);
+        uint16_t fl = 0;
+        if (!Read(c.comp + 0x58, &fl))
+            continue;
+        ++s.pieces;
+        for (const meshhide::Ours& o : meshhide::g_ours)
+            if (o.comp == c.comp && o.id == c.id && (fl & 0x04u))
+            {
+                fl = static_cast<uint16_t>(fl & ~0x04u);
+                ++s.oursLeftOut;
+            }
+        for (const meshhide::Test& t : meshhide::g_test)
+            if (t.comp == c.comp && t.id == c.id)
+                fl = static_cast<uint16_t>((fl & ~t.set) | t.cleared);
+        s.flagsOr |= fl;
+        s.flagsAnd &= fl;
+        if (fl & 0x06u)
+            ++s.gameHidden;
+    }
+    if (!s.pieces)
+        s.flagsAnd = 0;
+    std::sort(s.ids.begin(), s.ids.end());
+    s.ids.erase(std::unique(s.ids.begin(), s.ids.end()), s.ids.end());
+    s.eyeHeadFresh = g_headBoneAt && now - g_headBoneAt < 500;
+    memcpy(s.eyeHead, g_headBonePos, sizeof(s.eyeHead));
+    if (s.doubleEyes)
+        s.eyeHeadFresh = scenedouble::LastHead(s.eyeHead, now); // (the eyes are in the scene double's head: its Head, as last read)
+    s.theater = cutscene::ReadTheater();
+    g_running.store(true);
+    std::thread(Worker, std::move(s)).detach();
+}
 
 
 const char* MenuPageName(int id)

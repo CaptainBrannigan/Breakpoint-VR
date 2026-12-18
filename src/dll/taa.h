@@ -18,4 +18,12 @@ void SetAlternating(uintptr_t view, int eye);
 // Game thread, alternating eye, right after the callback's UpdateMatrices: records the eye's frame (rendered position,
 // current and previous-render blocks) for its TAA run (taa.cpp ALTERNATING EYE).
 void NoteAerFrame(uintptr_t view, int eye);
+
+// TAA JITTER (2026-12-17): game thread, every stereo frame right before UpdateMatrices -- the jitter log (pattern, the index
+// counter's step, which counter parity each AER eye gets) and, with settings::kAerJitterPattern in AER, the main view's pattern.
+void BeforeUpdateMatrices(uintptr_t mainView, bool aer, int eye);
+
+// Any thread (vrs.cpp's G-buffer binds, aerconst.cpp): the eye the alternating view's frame being recorded now was rendered
+// as -- from the scene renderer's copy of its pose (the TAA's own test) -- or -1 (not alternating / not recognised).
+int AerRenderEye();
 } // namespace bpvr::taa

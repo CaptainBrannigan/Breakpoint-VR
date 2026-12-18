@@ -2,6 +2,7 @@
 // VARIABLE-RATE SHADING (vrs.cpp, 2026-12-14; user: "add the variable rate shader as a toggle feature to see if it adds
 // performance"). NVIDIA's DX11 variable pixel shading rate (NVAPI, Turing and newer) on the game's G-buffer pass only:
 // full rate in the middle of each eye, 2x2 then 4x4 towards the edges (settings::kVrs, kVrsFullPct, kVrsHalfPct).
+// (2026-12-17) In AER each eye's surface is centred on that eye's own axis, its rings at the same angles as in two views.
 
 struct ID3D11DeviceContext;
 struct ID3D11RenderTargetView;

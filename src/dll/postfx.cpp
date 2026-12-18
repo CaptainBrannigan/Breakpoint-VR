@@ -1,6 +1,7 @@
 #include "postfx.h"
 
 #include "game.h"
+#include "hudeye.h"
 #include "log.h"
 #include "settings.h"
 
@@ -125,11 +126,14 @@ std::atomic<uintptr_t> g_drbObjects[kMaxObjects] = {};
 std::atomic<bool> g_drbScanning{false};
 unsigned long long g_drbLastScan = 0;
 std::atomic<long long> g_drbBlocked{0}, g_drbAsked{0};
+std::atomic<long long> g_drbAskedInScene{0}; // (2026-12-16: asks while a conversation / cutscene was up, for the window's line)
 
 uintptr_t DrbEnabled(uintptr_t self, uintptr_t ctx)
 {
     const uintptr_t game = g_origDrbEnabled(self, ctx);
     ++g_drbAsked;
+    if (bpvr::game::CutsceneOn() || settings::gConversation)
+        ++g_drbAskedInScene;
     if ((game & 0xFF) && !settings::kDepthRangeBlur && (settings::FirstPersonFeatures() || bpvr::game::CutsceneOn() || settings::gConversation)) // (first person; cutscenes and conversations whatever the profile)
     {
         ++g_drbBlocked;
@@ -153,31 +157,45 @@ bool DrbShadowReady()
 }
 
 // Background thread: objects whose first qword is the class vtable (or our copy).
-void DrbScan()
+// (2026-12-16, conversations trace "blur path 1": the one scan of the 12-16 session found 3 and hooked 1. The match had no
+// structural check and the scan read its own thread's stack, where the `vt` / `shadow` values live across the loop -- a hit
+// holding `shadow` can never be hooked. Now: this thread's stack is skipped, and a hit counts as the effect when it is LINKED
+// to a post-process owner (vtable GRB.exe+4A57B40, which keeps the DoF at +0xA0): inside the owner's first 0x800 bytes or
+// pointed to from them. The owners are collected by the same pass. If no hit is linked (the owner's layout for this effect is
+// not traced), every hit outside the stack is hooked as before, and the log says so.)
+constexpr uintptr_t kPostOwnerVtable = 0x4A57B40;
+constexpr int kMaxHits = 16, kMaxOwners = 8;
+constexpr size_t kOwnerSpan = 0x800;
+// The pass (no C++ objects here: __try). Hits and owners outside [skipLo, skipHi) (this thread's stack).
+int DrbScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t ownerVt, uintptr_t skipLo, uintptr_t skipHi, uintptr_t hits[kMaxHits], uintptr_t owners[kMaxOwners],
+                   int* ownerCount, unsigned long long* scannedOut, int* stackSkipped)
 {
-    const unsigned long long t0 = GetTickCount64();
-    const uintptr_t vt = Base() + kDrbVtable, shadow = reinterpret_cast<uintptr_t>(&g_drbShadow[1]);
-    uintptr_t found[kMaxObjects] = {};
-    int count = 0;
+    int count = 0, nOwners = 0;
     unsigned long long scanned = 0;
     MEMORY_BASIC_INFORMATION mbi;
-    for (uintptr_t a = 0x10000; a < 0x7FFFFFFF0000ull && count < kMaxObjects;)
+    for (uintptr_t a = 0x10000; a < 0x7FFFFFFF0000ull && count < kMaxHits;)
     {
         if (!VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)))
             break;
         const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress), size = mbi.RegionSize;
         const DWORD prot = mbi.Protect & 0xFF;
-        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) &&
-            (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE))
+        if (base < skipHi && base + size > skipLo)
+            ++*stackSkipped; // (this thread's own stack)
+        else if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) &&
+                 (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE))
         {
             scanned += size;
             __try
             {
                 const uintptr_t* q = reinterpret_cast<const uintptr_t*>(base);
                 const size_t n = size / sizeof(uintptr_t);
-                for (size_t i = 0; i < n && count < kMaxObjects; ++i)
+                for (size_t i = 0; i < n && count < kMaxHits; ++i)
+                {
                     if (q[i] == vt || q[i] == shadow)
-                        found[count++] = base + i * 8;
+                        hits[count++] = base + i * 8;
+                    else if (q[i] == ownerVt && nOwners < kMaxOwners)
+                        owners[nOwners++] = base + i * 8;
+                }
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
@@ -185,18 +203,67 @@ void DrbScan()
         }
         a = base + size;
     }
-    int hooked = 0;
+    *ownerCount = nOwners;
+    *scannedOut = scanned;
+    return count;
+}
+
+// LINKED: the hit lies inside an owner's first kOwnerSpan bytes (embedded) or one of those qwords points at it.
+bool DrbLinked(uintptr_t hit, const uintptr_t* owners, int nOwners)
+{
+    static uintptr_t block[kOwnerSpan / sizeof(uintptr_t)];
+    for (int o = 0; o < nOwners; ++o)
+    {
+        if (hit > owners[o] && hit < owners[o] + kOwnerSpan)
+            return true;
+        if (!ReadBytes(owners[o], block, sizeof(block)))
+            continue;
+        for (uintptr_t q : block)
+            if (q == hit)
+                return true;
+    }
+    return false;
+}
+
+void DrbScan()
+{
+    const unsigned long long t0 = GetTickCount64();
+    const uintptr_t vt = Base() + kDrbVtable, shadow = reinterpret_cast<uintptr_t>(&g_drbShadow[1]);
+    ULONG_PTR stackLo = 0, stackHi = 0;
+    GetCurrentThreadStackLimits(&stackLo, &stackHi);
+    uintptr_t hits[kMaxHits] = {}, owners[kMaxOwners] = {};
+    int nOwners = 0, stackSkipped = 0;
+    unsigned long long scanned = 0;
+    const int nHits = DrbScanRegions(vt, shadow, Base() + kPostOwnerVtable, stackLo, stackHi, hits, owners, &nOwners, &scanned, &stackSkipped);
+    // The effect objects: the linked hits; none linked -> every hit (the behaviour before), said in the log.
+    bool linked[kMaxHits] = {};
+    int nLinked = 0;
+    for (int i = 0; i < nHits; ++i)
+    {
+        linked[i] = DrbLinked(hits[i], owners, nOwners);
+        nLinked += linked[i] ? 1 : 0;
+    }
+    uintptr_t found[kMaxObjects] = {};
+    int count = 0;
+    for (int i = 0; i < nHits && count < kMaxObjects; ++i)
+        if (linked[i] || !nLinked)
+            found[count++] = hits[i];
+    int hooked = 0, already = 0;
     for (int i = 0; i < count; ++i)
     {
         g_drbObjects[i].store(found[i]);
         uintptr_t v = 0;
         if (Read(found[i], &v) && v == vt && Write(found[i], shadow))
             ++hooked;
+        else if (v == shadow)
+            ++already;
     }
     for (int i = count; i < kMaxObjects; ++i)
         g_drbObjects[i].store(0);
-    BPVR_LOG("depth range blur: %d effect object(s) found, %d hooked (%.1f GB scanned in %llu ms)", count, hooked, scanned / 1073741824.0,
-             GetTickCount64() - t0);
+    BPVR_LOG("depth range blur: %d hit(s) of the class vtable, %d post-process owner(s), %d hit(s) linked to one -> %d effect object(s)%s: %d hooked, %d "
+             "already ours (%.1f GB scanned in %llu ms; this thread's stack skipped%s)",
+             nHits, nOwners, nLinked, count, nLinked ? "" : " (none linked: every hit taken, as before)", hooked, already, scanned / 1073741824.0,
+             GetTickCount64() - t0, stackSkipped ? "" : " -- not met");
     g_drbScanning.store(false);
 }
 
@@ -223,15 +290,23 @@ void DrbFrame()
         g_drbScanning.store(true);
         std::thread(DrbScan).detach();
     }
-    snprintf(settings::gDrbNote, sizeof(settings::gDrbNote), "%s",
-             settings::kDepthRangeBlur ? "game's blur" : hooked ? "off (pass dropped)" : "looking for it");
+    // (2026-12-17, DEPTH OF FIELD IN SCENES: hudeye.cpp's bokeh replacement goes by this setting in scenes too)
+    const bool bokeh = !settings::kDepthRangeBlur && bpvr::hudeye::RecentBokehReplaced();
+    snprintf(settings::gDrbNote, sizeof(settings::gDrbNote), "%s%s",
+             settings::kDepthRangeBlur ? "game's blur" : hooked ? (bokeh ? "off" : "off (pass dropped)") : "looking for it", bokeh ? "; bokeh replaced" : "");
     static unsigned long long nextLog = 0;
     if (hooked && now >= nextLog)
     {
         nextLog = now + 30000;
-        const long long asked = g_drbAsked.exchange(0), blocked = g_drbBlocked.exchange(0);
+        const long long asked = g_drbAsked.exchange(0), blocked = g_drbBlocked.exchange(0), inScene = g_drbAskedInScene.exchange(0);
         if (blocked)
-            BPVR_LOG("depth range blur: asked %lld times in 30 s, %lld dropped", asked, blocked);
+            BPVR_LOG("depth range blur: asked %lld times in 30 s, %lld dropped (%lld of the asks in a conversation / cutscene)", asked, blocked, inScene);
+        // (2026-12-16, conversations trace: with "dropped" 0 nothing was logged, so a window could not show the game's answer --
+        // asked and never wanting the blur looked the same as never asked. Every window at detail level now, as the DoF's.)
+        else if (asked)
+            BPVR_DETAIL("depth range blur: asked %lld times in 30 s, 0 dropped -- the game never wanted it on (%lld of the asks in a conversation / "
+                        "cutscene; setting %s)",
+                        asked, inScene, settings::kDepthRangeBlur ? "on" : "off");
         // (2026-12-13: 3 objects found, 1 hooked and never asked -- not the one in use. Not asked in 30 s: look again, hooking
         // every object with the class's vtable.)
         if (!asked && !settings::kDepthRangeBlur && !g_drbScanning.load() && now - g_drbLastScan > 120000) // (a 4 s scan: every 2 min at most)

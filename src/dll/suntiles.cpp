@@ -1,5 +1,6 @@
 #include "suntiles.h"
 
+#include "aerconst.h"
 #include "culltrace.h"
 
 #include "log.h"
@@ -37,22 +38,36 @@ constexpr UINT kConstantsSize = 1280;
 // old cache by resource pointer kept a freed address's answer, so a tile-constants buffer created at an address that
 // had held another resource was never caught again (live 2026-12-03: nothing seen all session, after the render size
 // changed twice while loading). GetType / GetDesc are plain accessors.
-int KindOf(ID3D11Resource* res)
+// (2026-12-17, AER CONSTANTS) Also the sizes aerconst.cpp watches (the pass / frame / TAA / bent-normal constants): the
+// candidate's size, 0 = not a candidate.
+UINT CandidateSize(ID3D11Resource* res)
 {
     D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
     res->GetType(&dim);
     if (dim != D3D11_RESOURCE_DIMENSION_BUFFER)
-        return 2;
+        return 0;
     D3D11_BUFFER_DESC d{};
     static_cast<ID3D11Buffer*>(res)->GetDesc(&d);
-    return d.ByteWidth == kConstantsSize && (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? 1 : 2;
+    if (!(d.BindFlags & D3D11_BIND_CONSTANT_BUFFER))
+        return 0;
+    return d.ByteWidth == kConstantsSize || aerconst::Watches(d.ByteWidth) ? d.ByteWidth : 0;
 }
+constexpr UINT kMaxCopy = 2304; // (the largest watched size, cb_g_Frame's 2128, rounded up)
 
-bool IsCandidate(ID3D11Resource* res) { return KindOf(res) == 1; }
+// The maps under way on this thread (a context's Map and Unmap come from the thread using it). (2026-12-17) Up to four at
+// once: with more constant buffers watched, a second Map before the first's Unmap would otherwise drop the first.
+struct PendingMap
+{
+    ID3D11Resource* res;
+    void* data;
+    UINT size;
+};
+constexpr int kPending = 4;
+thread_local PendingMap t_maps[kPending] = {};
+thread_local int t_mapCount = 0;
 
-// The map under way on this thread (a context's Map and Unmap come from the thread using it).
-thread_local ID3D11Resource* t_mapped = nullptr;
-thread_local void* t_data = nullptr;
+// The written data of a candidate on its way to the GPU: the sun tile constants here, the rest to aerconst.cpp.
+void Dispatch(void* data, UINT size, bool viaUpdate);
 
 // This 10 s window (any thread).
 std::atomic<long long> g_seen{0}, g_viaUpdate{0}, g_centred{0}, g_eye{0}, g_neither{0}, g_corrected{0}, g_noFrustum{0};
@@ -140,16 +155,29 @@ MapFn g_deferredMap = nullptr;
 UnmapFn g_unmap[2] = {};
 UpdateFn g_update[2] = {};
 
+void Dispatch(void* data, UINT size, bool viaUpdate)
+{
+    if (size == kConstantsSize)
+        Process(data, viaUpdate);
+    else
+        aerconst::OnUpload(size, data); // (AER CONSTANTS)
+}
+
 template <int K> void STDMETHODCALLTYPE UnmapDetour(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub)
 {
     culltrace::BeforeUnmap(res); // (CULLING TRACE: the discard map's data, while a trace runs)
-    if (res && res == t_mapped && t_data)
-        Process(t_data, false);
-    if (res == t_mapped)
-    {
-        t_mapped = nullptr;
-        t_data = nullptr;
-    }
+    if (res && t_mapCount > 0)
+        for (int i = t_mapCount - 1; i >= 0; --i)
+            if (t_maps[i].res == res)
+            {
+                const PendingMap m = t_maps[i];
+                for (int j = i; j + 1 < t_mapCount; ++j)
+                    t_maps[j] = t_maps[j + 1];
+                --t_mapCount;
+                if (m.data)
+                    Dispatch(m.data, m.size, false);
+                break;
+            }
     g_unmap[K](c, res, sub);
 }
 
@@ -158,14 +186,15 @@ void STDMETHODCALLTYPE UpdateDetour(ID3D11DeviceContext* c, ID3D11Resource* dst,
                                     UINT rowPitch, UINT depthPitch)
 {
     culltrace::BeforeUpdate(dst, box, src); // (CULLING TRACE)
-    if (dst && src && !box && IsCandidate(dst))
-    {
-        alignas(16) unsigned char copy[kConstantsSize];
-        memcpy(copy, src, kConstantsSize);
-        Process(copy, true);
-        g_update[K](c, dst, sub, box, copy, rowPitch, depthPitch);
-        return;
-    }
+    if (dst && src && !box)
+        if (const UINT size = CandidateSize(dst); size && size <= kMaxCopy)
+        {
+            alignas(16) unsigned char copy[kMaxCopy];
+            memcpy(copy, src, size);
+            Dispatch(copy, size, true);
+            g_update[K](c, dst, sub, box, copy, rowPitch, depthPitch);
+            return;
+        }
     g_update[K](c, dst, sub, box, src, rowPitch, depthPitch);
 }
 
@@ -192,10 +221,25 @@ bool Hook(void* target, void* detour, void** original, const char* what)
 void AfterMap(ID3D11Resource* res, D3D11_MAP type, HRESULT hr, const D3D11_MAPPED_SUBRESOURCE* out)
 {
     culltrace::AfterMap(res, type, hr, out); // (CULLING TRACE)
-    if (type != D3D11_MAP_WRITE_DISCARD || FAILED(hr) || !res || !out || !out->pData || !IsCandidate(res))
+    if (type != D3D11_MAP_WRITE_DISCARD || FAILED(hr) || !res || !out || !out->pData)
         return;
-    t_mapped = res;
-    t_data = out->pData;
+    const UINT size = CandidateSize(res);
+    if (!size)
+        return;
+    for (int i = 0; i < t_mapCount; ++i)
+        if (t_maps[i].res == res) // (mapped again before its Unmap: the newer data)
+        {
+            t_maps[i].data = out->pData;
+            t_maps[i].size = size;
+            return;
+        }
+    if (t_mapCount == kPending) // (full: the oldest dropped)
+    {
+        for (int j = 0; j + 1 < kPending; ++j)
+            t_maps[j] = t_maps[j + 1];
+        --t_mapCount;
+    }
+    t_maps[t_mapCount++] = PendingMap{res, out->pData, size};
 }
 
 void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
@@ -222,6 +266,7 @@ void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
 
 void OnPresent()
 {
+    aerconst::OnPresent(); // (AER CONSTANTS: the census, samples, 10 s counts and the AER test notes)
     static unsigned long long next = 0, nextNone = 0;
     const unsigned long long now = GetTickCount64();
     if (!next)

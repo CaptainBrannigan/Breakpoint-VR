@@ -10,8 +10,8 @@
 //    GDI into its own D3D11 textures and hands them to SteamVR. No game memory. Every IVROverlay call is on this thread,
 //    under dashboard::OverlayMutex() and only around the calls (once a loop); drawing and uploads are outside every lock.
 //
-// PANELS: a fixed pool of 8 overlays ("bpvr.hud.<n>"), made only for enabled panels while VR HUD is on (up to 5 used: two
-// prompts, the watch, the ammo, the test panel), all destroyed when it is off. THE OVERLAY BUDGET: SteamVR's 128 are for the
+// PANELS: a fixed pool of 8 overlays ("bpvr.hud.<n>"), made only for enabled panels while VR HUD is on (up to 6 used: two
+// prompts, the watch, the ammo, the test panel and -- 2026-12-16 -- the wrist screen), all destroyed when it is off. THE OVERLAY BUDGET: SteamVR's 128 are for the
 // whole system and the grip-slot view uses up to 114 of them, so whichever of the two is made LAST is the one that fails:
 //  - VR HUD on first (its panels are made on its first loop) and "Show grip slots" turned on later (the usual order, VR HUD
 //    is on by default): the grip-slot view's faces fail -- its log line says the VR HUD panels use overlays too and that
@@ -25,6 +25,7 @@
 // RigToOpenVr / RigToOpenVrVec below -- a pose's rotation conjugated by the basis, so a converted frame is the same
 // physical frame, written in OpenVR's convention.
 
+#include <cmath>
 #include <cstdint>
 
 namespace vr {
@@ -36,7 +37,7 @@ class IVRCompositor;
 namespace bpvr::vrhud {
 
 constexpr int kPanels = 8;
-// The pool's fixed ids (5-7 spare).
+// The pool's fixed ids (6-7 spare).
 enum Panel
 {
     kPromptLeft,
@@ -44,6 +45,7 @@ enum Panel
     kWatch,
     kAmmo,
     kTest,
+    kWrist, // (2026-12-16) the wrist screen: the off hand's inner wrist, pages
 };
 
 // One button prompt: game action id `id`, offered by the game now (hudsrc.cpp's sources), done by the pad button `padBit` (an
@@ -106,7 +108,8 @@ struct Snapshot
         float trk[3], trkRot[4];
     } mag;
     // The compass. valid: a target exists -- target: its position in SteamVR tracking space (OpenVR axes, m); distM: the
-    // distance shown; label: the line under it ("Marker 3/12 - kind 0x1A").
+    // distance shown; label: the line under it (the category, "Beacon"; Other with the kind, "Other 0x2C"; a pick adds its place
+    // in the swipe order, "Ping 2/5" -- 2026-12-17).
     // northValid: north is set -- the game world's north (world +Y) as a direction in tracking space (only its horizontal part
     // is used). hudsrc sets it whenever it can compute north (from the camera position), INDEPENDENTLY of valid: with no
     // target the watch still shows the rose and N ("no target" in the middle), so north can be checked. (vrhud also takes
@@ -117,14 +120,151 @@ struct Snapshot
         float target[3], north[3], distM;
         char label[40];
         bool northValid;
+        // (2026-12-17, THE SWIPE CYCLE) the watch's mode line: "Picked" with picked set (a marker the swipe / Next / Previous
+        // chose, drawn amber), else the "Compass target" mode's Auto ("Priority", "Priority: nearest", "Nearest", "Nearest,
+        // held"); set whenever the compass runs, target or not.
+        char mode[24];
+        bool picked;
     } compass;
+    // ---- THE WRIST SCREEN's pages (2026-12-16; hudsrc.cpp WristFrame fills each block while its page is on -- not only shown --
+    // so a page has data the moment it is flipped to; vrhud.cpp formats them). Raw game numbers stay raw (labelled) until mapped.
+    // weapon: the gun in the hands (AmmoFrame's item; valid = one this frame). slot: the weapon component's slot record holding it
+    //   (0 / 1 / 2 -- LIKELY primary / sidearm / secondary; -1 none matched). countsOk: magazine / chamber decoded (GRB.exe+1A52020's
+    //   way); capacity: the game's getter (-1 unknown; asked once per weapon); reserve (-1 unknown); loaded: the record's rounds in
+    //   the gun (+0x42); reserveFed: a gun whose magazine stays 0 (loaded shown instead); boltPump: weapon data +0x250 set.
+    //   sight: the item's +0x9C (-1 none); attach[8] (attachOk: read in the last 0.25 s): the attachment slot modes
+    //   [[item+0xD8]+0x88] (3 = none; slot 4 the scope, 2 the muzzle, 6 the trigger / fire mode, 7 the underbarrel -- what the
+    //   other values mean is not mapped). others[k]: each slot record's rounds in the gun / reserve as last read (seen: read at
+    //   least once this session; a record can lag after an equip -- verify2 correction 8).
+    struct
+    {
+        bool valid;
+        int slot;
+        bool countsOk;
+        int mag, chamber, capacity, reserve, loaded;
+        bool reserveFed, boltPump;
+        int sight;
+        bool attachOk;
+        int attach[8];
+        struct
+        {
+            bool seen;
+            int loaded, reserve;
+        } others[3];
+    } weapon;
+    // status: stance 0 standing / 1 crouched / 2 prone (the animation graph's int 0x8ACFFE95 through REAL CROUCH's read, -1 = not
+    //   read in the last 0.5 s: First Person Head Bone only); speed 0 idle .. 3 sprint and aim 2 hip / 1 ADS / 0 other (the game's
+    //   last push of those graph inputs, -1 never); vision 0 off / 1 thermal / 2 night vision; vehiclePhase / vehicleType
+    //   (vehicle::Phase / Type as ints); camValid / pos: the game camera's world position (m, z up); hudHeadingValid / Deg: the
+    //   game's own compass heading (GRB.exe+55BAD98) -- the game camera's, not the headset's (vrhud computes "Facing" from the
+    //   headset and compass.north when north is valid).
+    struct
+    {
+        int stance, speed, aim, vision;
+        int vehiclePhase, vehicleType;
+        bool camValid;
+        float pos[3];
+        bool hudHeadingValid;
+        float hudHeadingDeg;
+    } status;
+    // markers: the compass scan's nearest candidates in the categories on (horizontal distance from the camera, nearest first),
+    //   the compass target always among them (the last row when it isn't one of the nearest). kind = desc+0x1C, source =
+    //   M+0x259 (raw); cat: settings::kMarkerCatNames' index (hudsrc.cpp MarkerCategory; 2026-12-16 evening -- replaces the
+    //   "nav" flag: mgr+0x108 was the looked-at marker, not the route); dist (m); bearingDeg: world degrees clockwise from north
+    //   (world +Y, LIKELY -- the watch's N); target: the compass's; onCompass: on the game's own compass now; area: an area
+    //   marker (dist to its edge). scanOk: a scan has finished; total: the candidates kept.
+    struct
+    {
+        bool scanOk;
+        int n, total;
+        struct
+        {
+            uint32_t kind;
+            uint8_t source, cat;
+            float dist, bearingDeg;
+            bool target, onCompass, area;
+        } m[6];
+    } markers;
 };
+constexpr int kWristMarkers = 6; // (Snapshot::markers.m)
 
 void Publish(const Snapshot& snapshot); // game thread: a copy under a leaf mutex (no IVROverlay call, no GDI, no allocation)
 // VR worker thread, after VR_Init (after slotview::Start); compositor: the tracking space for "Count follows: World" (absolute
 // transforms), may be null (standing then).
 void Start(::vr::IVROverlay* overlay, ::vr::IVRSystem* system, ::vr::IVRCompositor* compositor = nullptr);
 void Stop(); // VR worker, before VR_Shutdown (before slotview::Stop): waits for the thread, destroys every panel
+
+// WRIST SCREEN (2026-12-16): game.cpp BodySlotsFrame's page-swap box <-> this thread. All atomics: no lock, any thread.
+void StepWristPage(int delta);   // the gun hand's grip on the screen let go: +1 the next page, -1 the previous
+bool WristShown();               // the screen is up (stamped by the HUD thread every loop it is; fresh within 150 ms)
+// The gun hand in the box (hover, the border amber), holding it (held, green), held past the 0.6 s hold (holdReady, blue: let go
+// for "Hold does"). Stamped each IkFrame; vrhud takes it while 150 ms fresh.
+void NoteWristGrab(bool hover, bool held, bool holdReady);
+// The wrist screen's offset in the off-hand controller's own frame now (OpenVR axes: +X right, +Y up, +Z back; metres,
+// quaternion x, y, z, w) and its size (m) -- the settings, mirrored when side is the left hand and "Mirror offsets on the left
+// hand" is on. THE ONE FORMULA both threads use: vrhud places the overlay with it, game.cpp builds the grab box from it.
+void WristPanelOffset(int side, float pos[3], float rot[4], float* widthM, float* heightM);
+constexpr unsigned long long kWristHoldMs = 600; // a hold this long, then let go = "Hold does" (and the compass swipe's previous)
+
+// COMPASS SWIPE (2026-12-17; settings.h kVrHudCompassGrab): game.cpp BodySlotsFrame's watch box <-> this thread, as the wrist
+// screen's. All atomics: no lock, any thread.
+bool WatchShown(); // the watch is up with a picture in SteamVR (stamped by the HUD thread every loop it is; fresh within 150 ms)
+// The gun hand in the watch's box (hover: the ring amber), holding it (held, green), held past the 0.6 s hold (holdReady, blue:
+// let go for the previous marker). Stamped each IkFrame while the box is live; vrhud takes it while 150 ms fresh (and with
+// "Show grip slots" on draws a thin grey ring while the box is live and the hand is not in it).
+void NoteWatchGrab(bool hover, bool held, bool holdReady);
+// The watch's offset in the off-hand controller's own frame now (OpenVR axes, as WristPanelOffset) and its size (m; height =
+// width: the watch's canvas is square) -- THE ONE FORMULA: vrhud places the watch with it, game.cpp builds the swipe box from it.
+void WatchPanelOffset(int side, float pos[3], float rot[4], float* widthM, float* heightM);
+
+// A panel offset as a pose (OpenVR axes, the controller's frame), authored for the right hand: right / up / back (m), turn about
+// +Y, tilt about the turned +X (+ = the top toward you), roll about the normal -- vrhud.cpp PanelOffset's R = RotY(yaw) *
+// RotX(-tilt) * RotZ(roll) as a quaternion; the mirror negates right, turn and roll.
+inline void QuatMulHud(const float a[4], const float b[4], float out[4])
+{
+    const float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    const float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    const float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    const float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+    out[0] = x;
+    out[1] = y;
+    out[2] = z;
+    out[3] = w;
+}
+inline void PanelOffsetPose(float right, float up, float back, float yawDeg, float tiltDeg, float rollDeg, bool mirror, float pos[3], float rot[4])
+{
+    if (mirror)
+    {
+        right = -right;
+        yawDeg = -yawDeg;
+        rollDeg = -rollDeg;
+    }
+    constexpr float kHalfDeg = 3.14159265f / 360.0f; // (degrees -> half the angle in radians)
+    const float qy[4] = {0.0f, std::sin(yawDeg * kHalfDeg), 0.0f, std::cos(yawDeg * kHalfDeg)};
+    const float qx[4] = {std::sin(-tiltDeg * kHalfDeg), 0.0f, 0.0f, std::cos(-tiltDeg * kHalfDeg)};
+    const float qz[4] = {0.0f, 0.0f, std::sin(rollDeg * kHalfDeg), std::cos(rollDeg * kHalfDeg)};
+    float t[4];
+    QuatMulHud(qy, qx, t);
+    QuatMulHud(t, qz, rot);
+    pos[0] = right;
+    pos[1] = up;
+    pos[2] = back;
+}
+
+// OPENVR -> RIG (the inverse of RigToOpenVr): a point (a, b, c) -> (a, -c, b); a rotation (x, y, z, w) -> (x, -z, y, w) -- the same
+// physical frame written in rig axes (game.cpp's controller poses: x right, y forward, z up).
+inline void OpenVrToRig(const float pos[3], const float rot[4], float outPos[3], float outRot[4])
+{
+    const float a = pos[0], b = pos[1], c = pos[2];
+    outPos[0] = a;
+    outPos[1] = -c;
+    outPos[2] = b;
+    const float x = rot[0], y = rot[1], z = rot[2], w = rot[3];
+    outRot[0] = x;
+    outRot[1] = -z;
+    outRot[2] = y;
+    outRot[3] = w;
+}
 
 // RIG -> OPENVR (for the game thread). rig (x right, y forward, z up) -> OpenVR (x, z, -y): C = -90 degrees about X.
 // A direction or point: (x, z, -y). A rotation: qC * q * conj(qC), qC = (-sqrt(1/2), 0, 0, sqrt(1/2)) -- so the local axes

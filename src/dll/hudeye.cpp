@@ -1,4 +1,5 @@
 #include "hudeye.h"
+#include "aerconst.h"
 #include "culltrace.h"
 #include "game.h"
 #include "nvgcut.h"
@@ -8,6 +9,7 @@
 #include "log.h"
 #include "settings.h"
 #include "stereo.h"
+#include "taa.h"
 #include "vr_runtime.h"
 #include "vr_input.h"
 
@@ -17,11 +19,14 @@
 #include <d3d11.h>
 #include <dxgi1_4.h>
 
+#include "shaders/bokeh_copy_ps.h" // g_bokehCopyPs (fxc /Fh, shaders/build_bokeh_copy.cmd; after the Windows types)
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -165,6 +170,76 @@ std::atomic<unsigned> g_seq{0};
 
 // Counters for the 5 s log.
 std::atomic<long long> g_shifted{0}, g_skippedFull{0}, g_uiDraws{0}, g_uiNoEye{0};
+// AER HUD (2026-12-17; wf5 aerHud F3-F5 with its check). Per eye: the HUD draws shifted (F4: one eye's UI target unknown shows as
+// 0 against the other's count); the non-indexed HUD layers shifted (F3); the frame-callback eye against Present's prediction on
+// the UI draws (F5, a log-only check).
+std::atomic<long long> g_shiftedEye[2] = {}, g_shiftedNonIdx{0}, g_eyeChecked{0}, g_eyeAgreed{0};
+// (2026-12-17 review, F5) and against taa::AerRenderEye() -- the eye of the frame being DRAWN (the scene renderer's pose copy,
+// the TAA's and VRS's own test); the frame callback's eye can already be the next frame's when the UI draws come. Sampled on
+// every 8th UI draw (it reads game memory and takes taa.cpp's lock).
+std::atomic<long long> g_eyeRenderChecked{0}, g_eyeRenderAgreed{0};
+// F3: the scene's lay-in pixel shader(s) -- the non-indexed full-screen draws into the UI target in a frame recorded with no
+// reticle layer up and no conversation / cutscene (Analyse). In AER the only non-indexed draws into the UI target left alone.
+constexpr int kLayInMax = 8;
+std::atomic<void*> g_layInPs[kLayInMax] = {};
+std::atomic<int> g_layInCount{0};
+bool IsLearntLayIn(const void* ps)
+{
+    if (!ps)
+        return false;
+    const int learnt = std::min(g_layInCount.load(std::memory_order_acquire), kLayInMax);
+    for (int k = 0; k < learnt; ++k)
+        if (g_layInPs[k].load(std::memory_order_relaxed) == ps)
+            return true;
+    return false;
+}
+// (2026-12-17 review, F3) THE LAY-IN'S SOURCES: the t0 of the learnt lay-in draws -- the scene's final post output laid into the
+// UI target -- noted from quiet frames (no reticle layer composited in 3 s, LT not held; Analyse and NoteComposite), as
+// identities only (never dereferenced). reticlelayer::NoteComposite refuses to take one for a reticle layer (a full-size RGBA8
+// post output composited while LT was held was registered as one, and F3 then shifted the whole laid-in scene with the HUD),
+// and NonIndexedHudLayer never shifts a draw reading one. Cleared at an RTV flush (the game re-makes its targets then).
+constexpr int kLayInSrcMax = 4;
+std::atomic<ID3D11Resource*> g_layInSrc[kLayInSrcMax] = {};
+std::atomic<unsigned long long> g_layInSrcTick[kLayInSrcMax] = {};
+bool IsLayInSource(const ID3D11Resource* r)
+{
+    if (r)
+        for (int k = 0; k < kLayInSrcMax; ++k)
+            if (g_layInSrc[k].load(std::memory_order_relaxed) == r)
+                return true;
+    return false;
+}
+void NoteLayInSource(ID3D11Resource* r)
+{
+    if (!r)
+        return;
+    const unsigned long long now = GetTickCount64();
+    int slot = 0;
+    unsigned long long oldest = ~0ull;
+    for (int k = 0; k < kLayInSrcMax; ++k)
+    {
+        if (g_layInSrc[k].load(std::memory_order_relaxed) == r)
+        {
+            g_layInSrcTick[k].store(now, std::memory_order_relaxed);
+            return;
+        }
+        const unsigned long long tk = g_layInSrc[k].load(std::memory_order_relaxed) ? g_layInSrcTick[k].load(std::memory_order_relaxed) : 0;
+        if (tk < oldest)
+        {
+            oldest = tk;
+            slot = k;
+        }
+    }
+    g_layInSrc[slot].store(r, std::memory_order_relaxed);
+    g_layInSrcTick[slot].store(now, std::memory_order_relaxed);
+    static std::atomic<int> logs{0};
+    if (logs.fetch_add(1, std::memory_order_relaxed) < 12)
+        BPVR_LOG("hud per eye: scene lay-in source %d: %p -- never taken for a reticle layer, never shifted in AER", slot, static_cast<void*>(r));
+}
+// F4: the render-target generation (FlushRtvCache moves it on: the game re-creates its targets when stereo / AER flips) and
+// the one the UI target was picked in -- a previous pick is kept as the second target only within the same generation.
+std::atomic<unsigned> g_rtGen{0};
+unsigned g_uiTargetGen = ~0u; // (Present thread only: Analyse)
 
 Ctx& Get(ID3D11DeviceContext* c)
 {
@@ -243,6 +318,9 @@ void FlushRtvCache()
 {
     for (RtvInfo& r : g_rtvs)
         r.rtv.store(nullptr, std::memory_order_release);
+    g_rtGen.fetch_add(1, std::memory_order_relaxed); // (F4: targets picked before this aren't kept as a second UI target)
+    for (int k = 0; k < kLayInSrcMax; ++k) // (F3 review: the lay-in's sources are re-made with the targets)
+        g_layInSrc[k].store(nullptr, std::memory_order_relaxed);
 }
 
 namespace reticlelayer {
@@ -365,10 +443,28 @@ void NoteComposite(Ctx& s, char kind, unsigned count)
         r->Release();
         return;
     }
-    // a new one: only while LT is held -- a full-size RGBA8 texture laid over the final image
     vrinput::PadState pad;
+    const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+    // (2026-12-17 review, F3) the scene's lay-in -- a learnt lay-in shader in a quiet frame -- notes its source; a known lay-in
+    // source is never registered as a layer (it can be a full-size RGBA8 texture too, composited while LT is held).
+    const unsigned long long lastComp = g_lastComposite.load(std::memory_order_relaxed);
+    if (!lt && IsLearntLayIn(s.ps) && now >= lastComp && now - lastComp >= 3000)
+    {
+        NoteLayInSource(r);
+        r->Release();
+        return;
+    }
+    if (IsLayInSource(r))
+    {
+        static std::atomic<int> refused{0};
+        if (lt && refused.fetch_add(1, std::memory_order_relaxed) < 6)
+            BPVR_LOG("reticle layer: %p not taken -- it is the scene's lay-in source (ps %p)", static_cast<void*>(r), s.ps);
+        r->Release();
+        return;
+    }
+    // a new one: only while LT is held -- a full-size RGBA8 texture laid over the final image
     ID3D11Texture2D* t = nullptr;
-    if (vrinput::GetPad(&pad) && pad.leftTrigger > 100 && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t)
+    if (lt && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t)
     {
         D3D11_TEXTURE2D_DESC d{};
         t->GetDesc(&d);
@@ -645,11 +741,148 @@ void Frame(ID3D11Resource* backBuffer)
 // that isn't blurred", with "visible boxes". The full-screen passes drawn into the UI target outside conversations are
 // learnt (the baseline); during one, a full-screen pass with a shader not in the baseline is skipped while
 // settings::kConversationBackdrop is off.
+// (2026-12-16, user: conversations in the head view "work ... Also the blur is still present". Five changes, below: the final
+// image followed at the composite every frame (FINAL IMAGE), the skip and the baseline on it too, the baseline learnt only in
+// real play 3 s after a scene, a known id skipped on any eye-sized target on the page, the UI target looked for again at a
+// scene's start / end -- and a summary line per pass shader at each scene's end.)
 std::atomic<bool> g_convUp{false};
 std::mutex g_convMutex;
 std::set<void*> g_convBase;
 std::atomic<long long> g_convSkipped{0};
-void* g_convLogged = nullptr;
+std::atomic<unsigned> g_presentCount{0}; // (2026-12-17) Presents so far (OnPresent): frames for the baseline's forget count, the bokeh links' age
+// (2026-12-17, the 12-17 log: "drawn in gameplay -- not the backdrop: forgotten" at 10:25:24.104, 18 ms before "menu page 0x17
+// up": the conversation's first frame drew while the baseline still learnt, so its pass went into the baseline too.) Every
+// baseline insertion with its time (under g_convMutex): at a scene's start those of the last 1.5 s are dropped (its lead-in).
+struct BaseAdd
+{
+    void* ps;
+    bool image; // g_convBase (else g_eyeBase)
+    unsigned long long at;
+};
+std::deque<BaseAdd> g_baseRecent;
+// FINAL IMAGE (2026-12-16, conversations trace; user: "Also the blur is still present"). The skip only looked at the HUD
+// pick's UI target, and that goes stale in conversations: log 2026-12-16 10:00:09-10:00:37, the back-buffer composite read
+// the lighting pass's own RT0 (00000227BF3536A0) for the whole talk while the mod watched the gameplay copy BF36D5E0 (with two
+// views the UI target is looked for once a minute). Now the composite itself is followed every frame: the eye-sized textures
+// its Draw(6) reads (w * 2 == the back buffer's width, h == its height) are kept here -- up to 4 (the pair the game swaps,
+// plus a second texture the composite may read), each with when it was last read; one counts for 2 s after that (the game
+// frees and re-uses its targets). The draw path only compares pointers.
+constexpr int kFinalSlots = 4;
+std::atomic<ID3D11Resource*> g_finalSrc[kFinalSlots] = {};
+std::atomic<unsigned long long> g_finalTick[kFinalSlots] = {};
+bool IsFinalImage(ID3D11Resource* r)
+{
+    if (r)
+        for (int j = 0; j < kFinalSlots; ++j)
+            if (g_finalSrc[j].load(std::memory_order_relaxed) == r)
+                return GetTickCount64() - g_finalTick[j].load(std::memory_order_relaxed) < 2000;
+    return false;
+}
+// A Draw(6) / DrawIndexed(6) into the back buffer (the composite): its eye-sized textures noted (with two views; also the
+// back buffer's size, in case AER composites a whole-width one -- "screen-sized" below). One GetResource per bound view;
+// the size is asked only for a texture not already kept.
+// (the baseline learning flag, below: SkipConversationBackdrop's; defined here for the gate)
+std::atomic<bool> g_baseLearn{false};
+// (review 2026-12-16 #0 / #4) Only while its result is used -- a conversation or cutscene, or the baseline learning -- which are
+// also the times Bind keeps rtRes current; and from the context's REAL bindings (PSGetShaderResources, referenced), never the
+// mirror's raw pointers: the runtime unbinds a view whose resource becomes a target, so a mirrored slot can name a freed view.
+void NoteFinalImage(ID3D11DeviceContext* c, Ctx& s)
+{
+    if (!g_convUp.load(std::memory_order_relaxed) && !g_baseLearn.load(std::memory_order_relaxed))
+        return;
+    ID3D11Resource* back = g_back.load(std::memory_order_relaxed);
+    const unsigned bw = g_backW.load(std::memory_order_relaxed), bh = g_backH.load(std::memory_order_relaxed);
+    if (!back || s.rtRes != back || !bw || !bh)
+        return;
+    const unsigned long long now = GetTickCount64();
+    ID3D11ShaderResourceView* views[kSrvs] = {};
+    c->PSGetShaderResources(0, kSrvs, views);
+    for (int k = 0; k < kSrvs; ++k)
+    {
+        if (!views[k])
+            continue;
+        ID3D11Resource* r = nullptr;
+        views[k]->GetResource(&r);
+        views[k]->Release();
+        if (!r)
+            continue;
+        int slot = -1;
+        for (int j = 0; j < kFinalSlots && slot < 0; ++j)
+            if (g_finalSrc[j].load(std::memory_order_relaxed) == r)
+                slot = j;
+        if (slot >= 0)
+            g_finalTick[slot].store(now, std::memory_order_relaxed);
+        else
+        {
+            unsigned w = 0, h = 0, fmt = 0;
+            TexInfo(r, &w, &h, &fmt);
+            // (2026-12-16 evening, conversations.md (3): at 19:44:00 a 3840x4320 fmt 41 = R32_FLOAT texture the composite read was
+            // taken as a final image -- a single-channel float target is depth / circle-of-confusion data, not the picture, and
+            // 1101 of 1102 draws of another pass into it were skipped. Only colour formats now: R16G16B16A16 (9 typeless, 10
+            // float), R10G10B10A2 (23, 24), R11G11B10_FLOAT (26), R8G8B8A8 (27, 28, 29 sRGB), B8G8R8A8 (87, 90, 91 sRGB) --
+            // never single-channel or depth (39-41, 53-57, 60-65).)
+            const bool colour = fmt == 9 || fmt == 10 || fmt == 23 || fmt == 24 || fmt == 26 || fmt == 27 || fmt == 28 || fmt == 29 || fmt == 87 || fmt == 90 ||
+                                fmt == 91;
+            if (colour && (w * 2 == bw || w == bw) && h == bh) // (an eye's size with two views; the whole back buffer's in case AER composites one)
+            {
+                int oldest = 0; // a free slot, else the one read longest ago
+                unsigned long long oldestTick = ~0ull;
+                for (int j = 0; j < kFinalSlots; ++j)
+                {
+                    const unsigned long long t = g_finalSrc[j].load(std::memory_order_relaxed) ? g_finalTick[j].load(std::memory_order_relaxed) : 0;
+                    if (t < oldestTick)
+                    {
+                        oldestTick = t;
+                        oldest = j;
+                    }
+                }
+                g_finalSrc[oldest].store(r, std::memory_order_relaxed);
+                g_finalTick[oldest].store(now, std::memory_order_relaxed);
+                ID3D11Resource* ui = g_uiTarget.load(std::memory_order_relaxed);
+                ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1, std::memory_order_relaxed) < 24)
+                    BPVR_LOG("conversation backdrop: final image %p (%ux%u fmt %u, t%d of the back-buffer composite) -- %s", static_cast<void*>(r), w, h, fmt, k,
+                             r == ui || r == ui2 ? "the UI target" : "NOT the UI target (followed for the backdrop skip)");
+            }
+            else if (!colour && (w * 2 == bw || w == bw) && h == bh)
+            {
+                // (verify.md: the fmt 41 one was t0 of the composite, so what it is stays worth seeing -- logged, once per texture
+                // in a row, 8 a session)
+                static std::atomic<ID3D11Resource*> lastSkipped{nullptr};
+                static std::atomic<int> skipLogs{0};
+                if (lastSkipped.exchange(r, std::memory_order_relaxed) != r && skipLogs.fetch_add(1, std::memory_order_relaxed) < 8)
+                    BPVR_LOG("conversation backdrop: screen-sized texture %p (%ux%u fmt %u, t%d of the back-buffer composite) not taken as a final image: not a "
+                             "colour format",
+                             static_cast<void*>(r), w, h, fmt, k);
+            }
+        }
+        r->Release();
+    }
+}
+// (2026-12-16) Per conversation / cutscene, for the summary line at its end: every pixel shader that drew a full-screen
+// Draw(6) into an eye-sized target, where it drew, what the skip knew of it and how often it was skipped. The per-shader
+// "skipped" line comes from here too (the first skip of each shader in each scene; it was logged on every change of the
+// last skipped shader -- two alternating ones logged each draw).
+struct ConvPass
+{
+    unsigned long long id = 0;
+    unsigned where = 0; // 1 the watched UI target, 2 the final image (not the watched one), 4 another eye-sized target
+    bool inBase = false, inEyeBase = false, known = false, onPage = false;
+    long long draws = 0, skipped = 0;
+};
+std::map<void*, ConvPass> g_convPasses; // (under g_convMutex; 48 shaders a scene, 64 with those into the image you see)
+// (2026-12-16) The real-play full-screen passes into OTHER screen-sized targets (not the UI target, not the final image): they
+// count as normal too (SkipConversationBackdrop), and the summary says which set a pass is in -- a gameplay pass that lands
+// in the final image in a scene because the dialogue camera changed the post chain shows as "elsewhere". (under g_convMutex)
+std::set<void*> g_eyeBase;
+// (2026-12-16, fix (c) and the 10:04:33 conversation: the UI target was right, yet nothing was skipped and no "new in this
+// conversation" line came -- the backdrop's shader was most likely in the baseline already. The baseline learnt outside
+// g_convUp, menus included (the vendor's shop page 0x18 right after that talk, the back menu), and in the 0.5 s after a page
+// closed, while the backdrop fades.) Learnt only in real play now: in the world with no menu page, no back menu, no cutscene
+// (game::PlayingInWorld), and the conversation / cutscene over for 3 s. Set at Present. (g_baseLearn: defined above
+// NoteFinalImage, which is gated on it.)
+std::atomic<int> g_skipLogs{0};
 // CUTSCENES (2026-12-14, user: a cutscene at a new character's start "loaded that blurred thing we disabled previously").
 // "Not in the baseline" can't decide in a cutscene: one can play before any gameplay (nothing learnt yet -- the scene's own
 // final passes would be skipped), and a cutscene has passes of its own (fades). So the backdrop is also known by its
@@ -664,6 +897,8 @@ std::set<void*> g_sceneLogged;
 // this machine -- on a recording thread while holding g_convMutex, which every Draw(6) into the UI target takes). The file
 // is read by a worker at Install and merged in; each save is a worker that writes the set as it is when it runs.
 std::mutex g_backdropFileMutex; // (taken before g_convMutex, never inside it)
+bool Learnable(unsigned long long id); // (below)
+void SaveBackdropIdsAsync();           // (below)
 void LoadBackdropIdsAsync()
 {
     std::thread([] {
@@ -679,6 +914,22 @@ void LoadBackdropIdsAsync()
                     ids.insert(id);
             fclose(f);
         }
+        // (2026-12-17, SHADER NAMES) a saved id that is a named engine shader other than a blur / DoF isn't a backdrop: dropped
+        // (the names are read when the device is first watched, before this; waited for up to 5 s in case they aren't yet).
+        for (int i = 0; i < 50 && !bpvr::nvg::ShaderNamesReady(); ++i)
+            Sleep(100);
+        bool dropped = false;
+        for (auto it = ids.begin(); it != ids.end();)
+        {
+            if (!Learnable(*it))
+            {
+                BPVR_LOG("conversation backdrop: id %016llX is %s, an engine shader -- not a backdrop: dropped", *it, bpvr::nvg::ShaderIdName(*it));
+                it = ids.erase(it);
+                dropped = true;
+            }
+            else
+                ++it;
+        }
         size_t n = 0;
         {
             std::lock_guard<std::mutex> lock(g_convMutex);
@@ -686,6 +937,8 @@ void LoadBackdropIdsAsync()
             n = g_backdropIds.size();
         }
         BPVR_LOG("conversation backdrop: %zu shader id(s) known from bpvr_backdrop.txt", n);
+        if (dropped)
+            SaveBackdropIdsAsync(); // (the file without them)
     }).detach();
 }
 void SaveBackdropIdsAsync() // (any thread; not with g_convMutex needed -- the worker takes it)
@@ -711,44 +964,132 @@ void SaveBackdropIdsAsync() // (any thread; not with g_convMutex needed -- the w
 // draws there); the dashboard's "Forget the learnt backdrop passes" clears them all. (under g_convMutex)
 std::atomic<int> g_convIndex{0};
 std::map<unsigned long long, std::pair<int, int>> g_backdropSeen; // id -> (the last conversation it was seen in, conversations)
-std::set<void*> g_playChecked;                                     // gameplay shaders already checked against the learnt ids
+// (2026-12-17) The gameplay full-screen passes checked against the learnt ids, and in how many separate Present frames of real
+// play each drew one: forgotten at kForgetFrames (it was at once, on one draw -- the 12-17 race forgot 5944C1A4341D9F70 on the
+// conversation's own first frame). 256 passes.
+struct PlaySeen
+{
+    unsigned long long id = 0;
+    unsigned lastPresent = ~0u;
+    int frames = 0;
+    bool seenErased = false; // (its pending sighting dropped: done once)
+};
+std::map<void*, PlaySeen> g_playChecked;
+constexpr int kForgetFrames = 30;
+// (2026-12-17, SHADER NAMES) The game's own named engine shaders, other than blurs and depth of field, are never the backdrop:
+// TextureMulColor_ps (a plain textured quad drawn ~8 times a frame in every conversation, blur or not) was learnt as one. Such
+// a pass is neither learnt nor skipped as "new to the baseline"; an unnamed one (not in the container) still can be.
+bool Learnable(unsigned long long id)
+{
+    const char* n = bpvr::nvg::ShaderIdName(id);
+    return !n || !*n || strstr(n, "Blur") || strstr(n, "Bokeh") || strstr(n, "DOF");
+}
+// (2026-12-16, fixes (b) and (d)) The targets: the watched UI target AND the final image the composite reads (FINAL IMAGE
+// above) -- the skip and the baseline both go by that set; other screen-sized targets only get the known-id safety net on
+// the conversation page, and go into the "elsewhere" set in play. A pass counts as NORMAL when it drew full-screen into any
+// screen-sized target in real play (either set): with the dialogue camera the final image is the lighting pass's own target
+// (12-16, 10:00:09), so a gameplay pass that drew there -- or anywhere else -- must never be taken for the backdrop (a skipped
+// tone map or copy would break the picture; the backdrop "never draws in gameplay"). Draws that aren't Draw(6) or go to other
+// sizes cost two compares; the lock is taken only in real play (learning) or in a scene.
 bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
 {
     if (what != 'D' || count != 6 || !s.ps || !s.rtRes)
         return false;
+    const bool up = g_convUp.load(std::memory_order_relaxed);
+    if (!up && !g_baseLearn.load(std::memory_order_relaxed))
+        return false; // (menus, loading, the 3 s after a scene: nothing learnt, nothing skipped)
+    if (s.rtRes == g_back.load(std::memory_order_relaxed))
+        return false; // (the composite itself: never)
     ID3D11Resource* ui = g_uiTarget.load(std::memory_order_relaxed);
     ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
-    if (s.rtRes != ui && s.rtRes != ui2)
+    const bool watched = s.rtRes == ui || s.rtRes == ui2;
+    const bool finalImg = !watched && IsFinalImage(s.rtRes);
+    const unsigned bw = g_backW.load(std::memory_order_relaxed), bh = g_backH.load(std::memory_order_relaxed);
+    // (screen-sized: an eye's size with two views -- the 12-16 case -- or the back buffer's, as FINAL IMAGE takes)
+    const bool eyeSized = bw && (s.rtW * 2 == bw || s.rtW == bw) && s.rtH == bh;
+    if (!watched && !finalImg && !eyeSized)
+        return false;
+    const bool target = watched || finalImg; // (the image you see)
+    if (up && nvg::LightingVariant(static_cast<ID3D11PixelShader*>(s.ps)) >= 0) // (never the lighting)
         return false;
     std::unique_lock<std::mutex> lock(g_convMutex);
-    if (!g_convUp.load(std::memory_order_relaxed))
+    if (!up)
     {
-        if (g_convBase.size() < 64)
-            g_convBase.insert(s.ps);
-        // (TWO SIGHTINGS) a learnt id drawn in gameplay isn't the backdrop: dropped (each gameplay shader checked once)
-        if (!g_backdropIds.empty() && g_playChecked.size() < 256 && g_playChecked.insert(s.ps).second)
+        std::set<void*>& base = target ? g_convBase : g_eyeBase;
+        if (base.size() < 256 && base.insert(s.ps).second)
         {
-            const unsigned long long id = bpvr::nvg::ShaderId(s.ps);
-            g_backdropSeen.erase(id);
-            if (id && g_backdropIds.erase(id))
+            // (2026-12-17: with its time -- a scene's start drops those of its last 1.5 s, the lead-in)
+            const unsigned long long nowAdd = GetTickCount64();
+            while (!g_baseRecent.empty() && nowAdd - g_baseRecent.front().at > 2000)
+                g_baseRecent.pop_front();
+            if (g_baseRecent.size() < 512)
+                g_baseRecent.push_back({s.ps, target, nowAdd});
+        }
+        // (TWO SIGHTINGS) a learnt id drawn in gameplay isn't the backdrop: dropped
+        // (2026-12-16: drawn full-screen into any screen-sized target in real play, not only the UI target)
+        // (2026-12-17: only once it drew in kForgetFrames separate Present frames of real play -- see g_playChecked)
+        if (!g_backdropIds.empty())
+        {
+            auto pc = g_playChecked.find(s.ps);
+            if (pc == g_playChecked.end() && g_playChecked.size() < 256)
             {
-                const size_t left = g_backdropIds.size();
-                lock.unlock();
-                SaveBackdropIdsAsync();
-                BPVR_LOG("conversation backdrop: shader id %016llX drawn in gameplay -- not the backdrop: forgotten (%zu known)", id, left);
+                PlaySeen ps;
+                ps.id = bpvr::nvg::ShaderId(s.ps);
+                pc = g_playChecked.emplace(s.ps, ps).first;
+            }
+            const unsigned present = g_presentCount.load(std::memory_order_relaxed);
+            if (pc != g_playChecked.end() && pc->second.id && pc->second.lastPresent != present && pc->second.frames < kForgetFrames)
+            {
+                PlaySeen& ps = pc->second;
+                ps.lastPresent = present;
+                if (!ps.seenErased)
+                {
+                    ps.seenErased = true;
+                    g_backdropSeen.erase(ps.id); // (a pending candidate drawn in play: its sightings start over)
+                }
+                if (g_backdropIds.count(ps.id) && ++ps.frames >= kForgetFrames)
+                {
+                    const unsigned long long id = ps.id;
+                    g_backdropIds.erase(id);
+                    const size_t left = g_backdropIds.size();
+                    lock.unlock();
+                    SaveBackdropIdsAsync();
+                    BPVR_LOG("conversation backdrop: shader id %016llX (%s) drawn in %d frames of gameplay -- not the backdrop: forgotten (%zu known)", id,
+                             *bpvr::nvg::ShaderIdName(id) ? bpvr::nvg::ShaderIdName(id) : "unnamed", kForgetFrames, left);
+                }
             }
         }
         return false;
     }
-    if (nvg::LightingVariant(static_cast<ID3D11PixelShader*>(s.ps)) >= 0) // (never the lighting)
-        return false;
     const bool page = g_convPage.load(std::memory_order_relaxed), cut = bpvr::game::CutsceneOn();
-    const bool inBase = g_convBase.count(s.ps) != 0;
+    const bool inImageBase = g_convBase.count(s.ps) != 0, inEyeBase = g_eyeBase.count(s.ps) != 0;
+    const bool inBase = inImageBase || inEyeBase; // (NORMAL: drawn full-screen into a screen-sized target in real play)
     const unsigned long long id = bpvr::nvg::ShaderId(s.ps);
     bool known = id && g_backdropIds.count(id);
+    // (f) the scene's summary record
+    ConvPass* rec = nullptr;
+    {
+        auto it = g_convPasses.find(s.ps);
+        if (it == g_convPasses.end() && (g_convPasses.size() < 48 || (target && g_convPasses.size() < 64))) // (room kept for the image you see; 2026-12-17: 24 / 40 -> 48 / 64)
+            it = g_convPasses.emplace(s.ps, ConvPass{}).first;
+        if (it != g_convPasses.end())
+        {
+            rec = &it->second;
+            rec->id = id;
+            rec->where |= watched ? 1u : finalImg ? 2u : 4u;
+            rec->inBase = inImageBase;
+            rec->inEyeBase = inEyeBase;
+            rec->onPage = rec->onPage || page;
+            ++rec->draws;
+        }
+    }
     // Learnt by watching, skipped or not: in a conversation, a pass the baseline (10 s of gameplay or more) never saw --
-    // (2026-12-15, TWO SIGHTINGS) in 2 separate conversations before it is saved.
-    if (page && !inBase && !known && id && g_convPlayFrames.load(std::memory_order_relaxed) >= 600)
+    // (2026-12-15, TWO SIGHTINGS) in 2 separate conversations before it is saved. (Into the image you see only.)
+    // (2026-12-17: never a named engine shader other than a blur / DoF -- Learnable -- and never the bokeh DoF's own passes, which
+    // BokehDraw handles: skipping its last pass here would leave its target unwritten)
+    const bool bokeh = bpvr::nvg::BokehStage(s.ps) != 0;
+    const bool learnable = !bokeh && Learnable(id);
+    if (target && page && !inBase && !known && id && learnable && g_convPlayFrames.load(std::memory_order_relaxed) >= 600)
     {
         const int conv = g_convIndex.load(std::memory_order_relaxed);
         auto it = g_backdropSeen.find(id);
@@ -771,25 +1112,101 @@ bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
                          s.ps);
         }
     }
-    if (!page && cut && !inBase && g_sceneLogged.size() < 40 && g_sceneLogged.insert(s.ps).second)
+    if (rec)
+        rec->known = known;
+    if (target && !page && cut && !inBase && g_sceneLogged.size() < 40 && g_sceneLogged.insert(s.ps).second)
         BPVR_LOG("cutscene: full-screen pass into the final image with pixel shader %p, id %016llX -- %s", s.ps, id,
                  known ? "the known conversation backdrop" : "not a known backdrop: left alone");
-    if (settings::kConversationBackdrop)
+    if (settings::kConversationBackdrop || bokeh)
         return false;
-    // A conversation (whatever the profile: Third Person is in force there): a pass new to the baseline or a known backdrop.
-    // A cutscene: whatever the profile, a known backdrop only.
+    // A conversation (whatever the profile: Third Person is in force there): into the image you see, a pass new to the
+    // baseline or a known backdrop; (2026-12-16, fix (d), the safety net) into any other eye-sized target, a known backdrop.
+    // A cutscene: whatever the profile, a known backdrop into the image you see only.
     // (2026-12-14, review: without a learnt baseline every pass is "new", so the not-in-baseline rule waits for 10 s of gameplay.)
-    const bool skip = page ? (known || (!inBase && g_convPlayFrames.load(std::memory_order_relaxed) >= 600)) : (cut && known); // (a conversation whatever the profile)
+    // (2026-12-17: "new to the baseline" only for a pass that could be a backdrop -- Learnable: not a named engine shader such as
+    // TextureMulColor_ps, the quad every conversation draws; a known id saved earlier is checked the same way.)
+    known = known && learnable;
+    const bool skip =
+        page ? (known || (target && !inBase && learnable && g_convPlayFrames.load(std::memory_order_relaxed) >= 600)) : (cut && target && known);
     if (!skip)
         return false;
     g_convSkipped.fetch_add(1, std::memory_order_relaxed);
-    if (g_convLogged != s.ps)
-    {
-        g_convLogged = s.ps;
-        BPVR_LOG("conversation backdrop: full-screen pass with pixel shader %p (id %016llX) skipped (%s; %zu in the baseline)", s.ps, id,
-                 page ? "conversation" : "cutscene", g_convBase.size());
-    }
+    if (rec && rec->skipped++ == 0 && g_skipLogs.fetch_add(1, std::memory_order_relaxed) < 60)
+        BPVR_LOG("conversation backdrop: full-screen pass with pixel shader %p (id %016llX) into %s skipped (%s; %s; %zu + %zu elsewhere in the "
+                 "baseline)",
+                 s.ps, id, watched ? "the UI target" : finalImg ? "the final image" : "another screen-sized target", page ? "conversation" : "cutscene",
+                 known ? "a known backdrop" : "new to the baseline", g_convBase.size(), g_eyeBase.size());
     return true;
+}
+
+// AER: NON-INDEXED HUD LAYERS (2026-12-17, wf5 aerHud F3 with its check). A non-indexed draw into the UI target was always
+// taken for the scene being laid in and left alone -- but the game composites HUD layers that way too: the ADS reticle layer
+// (a full-size RGBA8 texture, a Draw(6)) stayed at the AER eye's off-centre place, about 15 deg out and 13 deg low, doubled.
+// In AER, once Analyse has learnt the scene's lay-in shader(s) (nothing learnt: the old rule), a non-indexed draw into the UI
+// target is shifted with the HUD when its t0 (the real binding) is a reticle layer, or -- its pixel shader not a learnt lay-in
+// one -- an 8-bit RGBA / BGRA texture (DXGI 27-29, 87, 90, 91) that isn't the UI target, the back buffer or the final image,
+// and the draw isn't a bokeh / lighting pass, nor in a conversation or cutscene (their backdrop and blur passes stay alone).
+// Each newly shifted pixel shader is logged once (16 a session).
+bool NonIndexedHudLayer(ID3D11DeviceContext* c, const Ctx& s)
+{
+    const int learnt = std::min(g_layInCount.load(std::memory_order_acquire), kLayInMax);
+    if (!learnt || !s.ps)
+        return false;
+    // (2026-12-17 review) A learnt lay-in shader FIRST: the scene laid in is never shifted, whatever its t0 was registered as
+    // (the reticle-layer test used to come first, and a lay-in source taken for a layer shifted the whole scene).
+    if (IsLearntLayIn(s.ps))
+        return false;
+    ID3D11ShaderResourceView* v = nullptr;
+    c->PSGetShaderResources(0, 1, &v);
+    if (!v)
+        return false;
+    ID3D11Resource* r = nullptr;
+    v->GetResource(&r);
+    v->Release();
+    if (!r)
+        return false;
+    if (IsLayInSource(r)) // (a known lay-in source under a shader not learnt yet: the scene too)
+    {
+        r->Release();
+        return false;
+    }
+    const bool layer = reticlelayer::IsLayer(r);
+    bool shift = layer;
+    unsigned w = 0, h = 0, fmt = 0;
+    if (!shift)
+    {
+        if (!g_convUp.load(std::memory_order_relaxed) && nvg::BokehStage(s.ps) == 0 &&
+            nvg::LightingVariant(static_cast<ID3D11PixelShader*>(s.ps)) < 0 && r != g_uiTarget.load(std::memory_order_relaxed) &&
+            r != g_uiTarget2.load(std::memory_order_relaxed) && r != g_back.load(std::memory_order_relaxed) && !IsFinalImage(r))
+        {
+            TexInfo(r, &w, &h, &fmt);
+            // (review, as the check asked: a non-layer t0 the UI target's size is a whole-screen image -- the scene or a post
+            // pass -- not a HUD layer; only the registered reticle layer of that size is shifted)
+            shift = (fmt == 27 || fmt == 28 || fmt == 29 || fmt == 87 || fmt == 90 || fmt == 91) && !(w == s.rtW && h == s.rtH);
+        }
+    }
+    if (shift)
+    {
+        static std::atomic<void*> logged[16] = {};
+        static std::atomic<int> logs{0};
+        bool seen = false;
+        for (auto& l : logged)
+            seen = seen || l.load(std::memory_order_relaxed) == s.ps;
+        if (!seen)
+        {
+            const int n = logs.fetch_add(1, std::memory_order_relaxed);
+            if (n < 16)
+            {
+                logged[n].store(s.ps, std::memory_order_relaxed);
+                if (layer)
+                    TexInfo(r, &w, &h, &fmt);
+                BPVR_LOG("hud per eye: AER: a non-indexed draw into the UI target shifted as a HUD layer: ps %p, t0 %p (%ux%u fmt %u%s)", s.ps,
+                         static_cast<void*>(r), w, h, fmt, layer ? ", the reticle layer" : "");
+            }
+        }
+    }
+    r->Release();
+    return shift;
 }
 
 void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsigned a1, unsigned a2)
@@ -807,16 +1224,45 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
     int eye = -1;
     if (on && onUi)
     {
-        g_uiDraws.fetch_add(1, std::memory_order_relaxed);
+        const long long uiIdx = g_uiDraws.fetch_add(1, std::memory_order_relaxed);
         eye = UiEye(s);
         if (eye < 0)
             g_uiNoEye.fetch_add(1, std::memory_order_relaxed);
+        const int aerEye = g_aerEye.load(std::memory_order_relaxed);
+        // AER EYE CHECK (2026-12-17, F5, log only): Present's prediction against the eye of the frame being drawn
+        // (taa::AerRenderEye, the review's comparison: the switch rule reads this one) and against the latest frame callback's.
+        if (eye >= 0 && aerEye >= 0)
+        {
+            const int cb = stereo::AerFrameEye();
+            if (cb >= 0)
+            {
+                g_eyeChecked.fetch_add(1, std::memory_order_relaxed);
+                if (cb == eye)
+                    g_eyeAgreed.fetch_add(1, std::memory_order_relaxed);
+            }
+            if ((uiIdx & 7) == 0)
+            {
+                const int rendered = taa::AerRenderEye();
+                if (rendered >= 0)
+                {
+                    g_eyeRenderChecked.fetch_add(1, std::memory_order_relaxed);
+                    if (rendered == eye)
+                        g_eyeRenderAgreed.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         // Only indexed draws are HUD: a non-indexed one is the scene laid into the same texture (moving it moves the eye view).
+        // (2026-12-17, F3) In AER a non-indexed HUD layer -- the ADS reticle layer -- is shifted too (NonIndexedHudLayer).
         const bool full = what == 'D' || what == 'd';
         if (eye >= 0 && full)
         {
-            g_skippedFull.fetch_add(1, std::memory_order_relaxed);
-            eye = -1;
+            if (aerEye >= 0 && NonIndexedHudLayer(c, s))
+                g_shiftedNonIdx.fetch_add(1, std::memory_order_relaxed);
+            else
+            {
+                g_skippedFull.fetch_add(1, std::memory_order_relaxed);
+                eye = -1;
+            }
         }
     }
     const Originals& o = g_orig[kind];
@@ -848,6 +1294,7 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
             s.appliedDy = dy;
         }
         g_shifted.fetch_add(1, std::memory_order_relaxed);
+        g_shiftedEye[eye & 1].fetch_add(1, std::memory_order_relaxed); // (F4: per eye)
     }
     else if (s.applied)
         Restore(c, s, o);
@@ -897,6 +1344,329 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
     }
 }
 
+// DEPTH OF FIELD IN SCENES (2026-12-17; nvg.cpp kBokehNames). The conversation blur in third person is the game's bokeh depth
+// of field, run by the dialogue camera's shot: BokehDOFWeight (t1 = the scene) -> BokehBlur1AB (two targets) -> BokehBlur2
+// (the blurred colour). The 12-17 log: third-person talks drew 19 full-screen passes (16 listed; the 3 hidden ones the bokeh by
+// their draw counts), third-person-off talks 16; the 12-16 log named BokehDOFWeight_ps and BokehBlur2_ps there, never in play.
+// The pass learnt as "the backdrop" (5944C1A4341D9F70) was TextureMulColor_ps, drawn in every conversation, blur or not -- so
+// skipping it never helped. Here the chain is followed by resource, across contexts: the Weight's RT0 -> its t1 (the scene,
+// referenced); Blur1AB's RT0 / RT1 -> the scene of its t1; Blur2's scene = the scene of its t1 (8 links, dropped after 2
+// Presents). With the gate on -- in a conversation / cutscene "1st person + scenes: depth blur" off (settings::kDepthRangeBlur),
+// elsewhere first person with "Depth of field" off -- Blur2's draw is skipped when it blends over its target (RT0 blend on) or
+// writes the scene itself (in place); else, when its target is the scene's size with 1 sample, drawn with the mod's copy shader
+// (shaders/bokeh_copy.hlsl: the scene at t0, the same pixel) -- the sharp picture where the blur would be -- and the game's pixel
+// shader and t0 put back after (through the originals: the mirror stays the game's); else left, logged. Weight and Blur1AB always
+// draw (their targets aren't shown). One line per pass per scene (40 a session) and a summary at each scene's end (OnPresent).
+namespace bokehdof {
+struct Link
+{
+    ID3D11Resource* out = nullptr;             // a pass's target (compared only)
+    ID3D11ShaderResourceView* scene = nullptr; // the scene it came from (referenced)
+    ID3D11Resource* sceneRes = nullptr;        // (kept alive by the view)
+    unsigned present = 0;                      // g_presentCount when linked
+};
+constexpr int kLinks = 8;
+const char* const kStageNames[4] = {"", "BokehDOFWeight", "BokehBlur1AB", "BokehBlur2"};
+std::mutex g_mutex;
+Link g_links[kLinks];
+std::atomic<long long> g_draws[4] = {}; // [1] weight, [2] blur 1, [3] blur 2 -- this scene
+std::atomic<long long> g_replaced{0}, g_skipped{0}, g_left{0};
+std::atomic<unsigned long long> g_lastDoneAt{0}; // (RecentBokehReplaced: replaced or skipped)
+std::atomic<int> g_scene{0}, g_lines{0}, g_summaries{0};
+std::atomic<int> g_loggedScene[4] = {-1, -1, -1, -1};
+std::atomic<ID3D11PixelShader*> g_copyPs{nullptr};
+std::mutex g_createMutex;
+bool g_createFailed = false;
+
+// A bound view's resource, by pointer only (the bound view keeps it alive while the caller holds the view).
+ID3D11Resource* ResOf(ID3D11View* v)
+{
+    if (!v)
+        return nullptr;
+    ID3D11Resource* r = nullptr;
+    v->GetResource(&r);
+    if (r)
+        r->Release();
+    return r;
+}
+
+bool TexDesc(ID3D11Resource* r, D3D11_TEXTURE2D_DESC* d)
+{
+    ID3D11Texture2D* t = nullptr;
+    if (!r || FAILED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) || !t)
+        return false;
+    t->GetDesc(d);
+    t->Release();
+    return true;
+}
+
+void Describe(ID3D11Resource* r, char* out, size_t n)
+{
+    D3D11_TEXTURE2D_DESC d{};
+    if (!r)
+        snprintf(out, n, "none");
+    else if (TexDesc(r, &d))
+        snprintf(out, n, "%p %ux%u fmt %u x%u", static_cast<void*>(r), d.Width, d.Height, d.Format, d.SampleDesc.Count);
+    else
+        snprintf(out, n, "%p (not a 2D texture)", static_cast<void*>(r));
+}
+
+void AddLink(ID3D11Resource* out, ID3D11ShaderResourceView* scene, ID3D11Resource* sceneRes, unsigned present)
+{
+    if (!out || !scene || out == sceneRes)
+        return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    int slot = -1;
+    for (int i = 0; i < kLinks && slot < 0; ++i)
+        if (g_links[i].out == out)
+            slot = i;
+    for (int i = 0; i < kLinks && slot < 0; ++i)
+        if (!g_links[i].out)
+            slot = i;
+    if (slot < 0)
+    {
+        slot = 0; // (the oldest)
+        for (int i = 1; i < kLinks; ++i)
+            if (present - g_links[i].present > present - g_links[slot].present)
+                slot = i;
+    }
+    Link& l = g_links[slot];
+    scene->AddRef();
+    if (l.scene)
+        l.scene->Release();
+    l.out = out;
+    l.scene = scene;
+    l.sceneRes = sceneRes;
+    l.present = present;
+}
+
+// The scene a pass's input came from (its view referenced for the caller), false: not linked.
+bool SceneOf(ID3D11Resource* in, ID3D11ShaderResourceView** scene, ID3D11Resource** sceneRes)
+{
+    if (!in)
+        return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (Link& l : g_links)
+        if (l.out == in && l.scene)
+        {
+            l.scene->AddRef();
+            *scene = l.scene;
+            *sceneRes = l.sceneRes;
+            return true;
+        }
+    return false;
+}
+
+// At Present: links older than 2 Presents let go.
+void Expire(unsigned present)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (Link& l : g_links)
+        if (l.out && present - l.present > 2)
+        {
+            if (l.scene)
+                l.scene->Release();
+            l = Link{};
+        }
+}
+
+ID3D11PixelShader* CopyPs(ID3D11DeviceContext* c)
+{
+    if (ID3D11PixelShader* p = g_copyPs.load(std::memory_order_acquire))
+        return p;
+    std::lock_guard<std::mutex> lock(g_createMutex);
+    if (ID3D11PixelShader* p = g_copyPs.load(std::memory_order_acquire))
+        return p;
+    if (g_createFailed)
+        return nullptr;
+    ID3D11Device* dev = nullptr;
+    c->GetDevice(&dev);
+    ID3D11PixelShader* ps = nullptr;
+    const HRESULT hr = dev ? dev->CreatePixelShader(g_bokehCopyPs, sizeof(g_bokehCopyPs), nullptr, &ps) : E_FAIL;
+    if (dev)
+        dev->Release();
+    if (FAILED(hr) || !ps)
+    {
+        g_createFailed = true;
+        BPVR_LOG("depth of field (scenes): the copy shader couldn't be made (0x%08lX) -- the bokeh is left as the game draws it", static_cast<unsigned long>(hr));
+        return nullptr;
+    }
+    g_copyPs.store(ps, std::memory_order_release); // (kept for the session)
+    return ps;
+}
+
+// A scene starts or ends (OnPresent): this scene's counts from 0, each pass logged again.
+void NextScene()
+{
+    for (auto& d : g_draws)
+        d.store(0, std::memory_order_relaxed);
+    g_replaced.store(0);
+    g_skipped.store(0);
+    g_left.store(0);
+    g_scene.fetch_add(1);
+}
+} // namespace bokehdof
+
+// The game's BokehBlur2 draw made with the copy shader and the scene at t0 instead; the game's pixel shader and t0 back after.
+template <int K>
+bool BokehCopyDraw(ID3D11DeviceContext* c, ID3D11ShaderResourceView* scene, UINT count, UINT start)
+{
+    ID3D11PixelShader* ps = bokehdof::CopyPs(c);
+    if (!ps)
+        return false;
+    ID3D11PixelShader* prevPs = nullptr;
+    ID3D11ShaderResourceView* prevT0 = nullptr;
+    c->PSGetShader(&prevPs, nullptr, nullptr); // (the real binding: a thermal-mode copy, if PsDetour bound one, comes back too)
+    c->PSGetShaderResources(0, 1, &prevT0);
+    g_orig[K].ps(c, ps, nullptr, 0);
+    g_orig[K].psSrv(c, 0, 1, &scene);
+    const auto nvgTok = nvgcut::BeforeOtherDraw(c);
+    g_orig[K].draw(c, count, start);
+    nvgcut::AfterOtherDraw(c, nvgTok);
+    g_orig[K].psSrv(c, 0, 1, &prevT0);
+    g_orig[K].ps(c, prevPs, nullptr, 0);
+    if (prevT0)
+        prevT0->Release();
+    if (prevPs)
+        prevPs->Release();
+    return true;
+}
+
+// DrawDetour: true = the game's draw is not to be made (skipped, or the copy made in its place).
+template <int K>
+bool BokehDraw(ID3D11DeviceContext* c, UINT count, UINT start)
+{
+    using namespace bokehdof;
+    Ctx& s = Get(c);
+    const int stage = nvg::BokehStage(s.ps);
+    if (stage <= 0 || stage > 3)
+        return false;
+    g_draws[stage].fetch_add(1, std::memory_order_relaxed);
+    const bool inScene = settings::gConversation || bpvr::game::CutsceneOn();
+    const bool gate = inScene ? !settings::kDepthRangeBlur : (settings::FirstPersonFeatures() && !settings::kDepthOfField);
+    const unsigned present = g_presentCount.load(std::memory_order_relaxed);
+    ID3D11RenderTargetView* rtv[2] = {};
+    c->OMGetRenderTargets(2, rtv, nullptr);
+    ID3D11ShaderResourceView* t1 = nullptr;
+    c->PSGetShaderResources(1, 1, &t1);
+    ID3D11Resource* rt0 = ResOf(rtv[0]);
+    ID3D11Resource* rt1 = ResOf(rtv[1]);
+    ID3D11Resource* t1Res = ResOf(t1);
+    bool drop = false;
+    int blend = -1;
+    const char* what = "";
+    if (stage == 1)
+    {
+        if (rt0 && t1)
+        {
+            AddLink(rt0, t1, t1Res, present);
+            what = "linked: its t1 is the scene";
+        }
+        else
+            what = "NOT linked (no RT0 or t1)";
+    }
+    else
+    {
+        ID3D11ShaderResourceView* sc = nullptr;
+        ID3D11Resource* scRes = nullptr;
+        const bool linked = SceneOf(t1Res, &sc, &scRes);
+        if (stage == 2)
+        {
+            if (linked)
+            {
+                AddLink(rt0, sc, scRes, present);
+                AddLink(rt1, sc, scRes, present);
+                what = "linked to its t1's scene";
+            }
+            else
+                what = "NOT linked: its t1 isn't a weight pass's target";
+        }
+        else
+        {
+            ID3D11BlendState* bs = nullptr;
+            float factor[4] = {};
+            UINT mask = 0;
+            c->OMGetBlendState(&bs, factor, &mask);
+            D3D11_BLEND_DESC bd{};
+            if (bs)
+            {
+                bs->GetDesc(&bd);
+                bs->Release();
+            }
+            blend = bd.RenderTarget[0].BlendEnable ? 1 : 0;
+            D3D11_TEXTURE2D_DESC od{}, sd{};
+            if (!gate)
+            {
+                what = inScene ? "left: \"1st person + scenes: depth blur\" is on" : "left: depth of field on, or not first person";
+                g_left.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (!linked)
+            {
+                what = "NOT replaced: its t1 isn't linked to a scene (left)";
+                g_left.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (blend)
+            {
+                drop = true;
+                what = "skipped (it blends over its target)";
+                g_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (rt0 == scRes)
+            {
+                drop = true;
+                what = "skipped (in place: it writes the scene itself)";
+                g_skipped.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (!rt0 || rt1 == scRes)
+            {
+                what = "NOT replaced: no RT0, or the scene is bound as its RT1 (left)";
+                g_left.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (TexDesc(rt0, &od) && TexDesc(scRes, &sd) && od.Width == sd.Width && od.Height == sd.Height && od.SampleDesc.Count == 1 &&
+                     sd.SampleDesc.Count == 1)
+            {
+                if (BokehCopyDraw<K>(c, sc, count, start))
+                {
+                    drop = true;
+                    what = "REPLACED by the sharp scene";
+                    g_replaced.fetch_add(1, std::memory_order_relaxed);
+                }
+                else
+                {
+                    what = "NOT replaced: the copy shader couldn't be made (left)";
+                    g_left.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            else
+            {
+                what = "NOT replaced: its target isn't the scene's size (left)";
+                g_left.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (drop)
+                g_lastDoneAt.store(GetTickCount64(), std::memory_order_relaxed);
+        }
+        if (sc)
+            sc->Release();
+    }
+    // One line per pass per scene (and per play stretch between scenes), 40 a session.
+    const int sceneNo = g_scene.load(std::memory_order_relaxed);
+    if (g_loggedScene[stage].exchange(sceneNo) != sceneNo && g_lines.fetch_add(1, std::memory_order_relaxed) < 40)
+    {
+        char rtText[96], t1Text[96];
+        Describe(rt0, rtText, sizeof(rtText));
+        Describe(t1Res, t1Text, sizeof(t1Text));
+        const char* name = nvg::ShaderName(s.ps);
+        BPVR_LOG("depth of field (scenes): %s draw '%c' %u verts, RT0 %s, t1 %s, blend %d -- %s", *name ? name : kStageNames[stage], 'D', count, rtText, t1Text,
+                 blend, what);
+    }
+    for (auto* r : rtv)
+        if (r)
+            r->Release();
+    if (t1)
+        t1->Release();
+    return drop;
+}
+
 template <int K>
 void STDMETHODCALLTYPE VsDetour(ID3D11DeviceContext* c, ID3D11VertexShader* sh, ID3D11ClassInstance* const* ci, UINT n)
 {
@@ -908,6 +1678,7 @@ void STDMETHODCALLTYPE PsDetour(ID3D11DeviceContext* c, ID3D11PixelShader* sh, I
 {
     Get(c).ps = sh;
     nvg::OnPixelShader(sh); // NIGHT VISION: the game's NV shader in use
+    aerconst::OnShaderBound(sh); // (AER CONSTANTS: temporal pass census)
     // THERMAL MODES (settings::kThermalMode): the thermal pass's white / black hot copy in place of the game's shader.
     if (settings::kThermalMode)
         if (ID3D11PixelShader* copy = nvg::ThermalModeShader(sh))
@@ -932,6 +1703,8 @@ void STDMETHODCALLTYPE PsSrvDetour(ID3D11DeviceContext* c, UINT start, UINT n, I
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
 {
+    if (count == 6)
+        NoteFinalImage(c, Get(c)); // (FINAL IMAGE: a 6-index quad into the back buffer is a composite too)
     reticlelayer::OnDraw(c, Get(c), 'I', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'I', count, start, static_cast<unsigned>(base));
     if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'I'))
@@ -950,11 +1723,15 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
         ID3D11Resource* uiT = g_uiTarget.load(std::memory_order_relaxed);
         if (rs.rtRes && rs.rtRes == uiT)
             reticlelayer::NoteComposite(rs, 'D', count); // (RETICLE LAYER: find it)
+        if (count == 6)
+            NoteFinalImage(c, rs); // (FINAL IMAGE: the back-buffer composite's eye-sized textures, for the conversation backdrop)
         reticlelayer::OnDraw(c, rs, 'D', count);   // (RETICLE LAYER: its draws)
     }
     BeforeDraw(c, K, 'D', count, start, 0);
     if (SkipConversationBackdrop(Get(c), 'D', count))
         return; // CONVERSATION BACKDROP
+    if (BokehDraw<K>(c, count, start))
+        return; // DEPTH OF FIELD IN SCENES: the bokeh's last pass skipped, or the sharp scene drawn in its place
     if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'D'))
         return; // CONVERSATION BLUR: the depth range blur's pass dropped
     if (const int lv = nvg::LightingVariant(static_cast<ID3D11PixelShader*>(Get(c).ps)); lv >= 0)
@@ -1089,7 +1866,10 @@ void STDMETHODCALLTYPE RtsUavsDetour(ID3D11DeviceContext* c, UINT n, ID3D11Rende
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         vrs::OnSetTargets(c, n, v); // (VARIABLE-RATE SHADING)
     // (2026-12-15, review HE-3: gated as OnSetTargets is -- this path ran Bind on every call, shift on or off)
-    if (g_on.load(std::memory_order_relaxed) || g_dumping.load(std::memory_order_relaxed) || reticlelayer::g_layer.load(std::memory_order_relaxed))
+    // (2026-12-16: and in a conversation / cutscene or while the backdrop baseline learns -- with the HUD per eye off, as in a
+    // cutscene with the HUD hidden, the targets weren't followed and the backdrop skip compared a stale one.)
+    if (g_on.load(std::memory_order_relaxed) || g_dumping.load(std::memory_order_relaxed) || reticlelayer::g_layer.load(std::memory_order_relaxed) ||
+        g_convUp.load(std::memory_order_relaxed) || g_baseLearn.load(std::memory_order_relaxed))
         Bind(Get(c), n, v);
     g_orig[K].rtsUavs(c, n, v, d, us, un, u, ui);
 }
@@ -1199,13 +1979,70 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
         }
     }
     ID3D11Resource* old = g_uiTarget.load(std::memory_order_relaxed);
+    const bool aerNow = g_aerEye.load(std::memory_order_relaxed) >= 0;
+    const unsigned gen = g_rtGen.load(std::memory_order_relaxed);
     if (pick)
     {
         g_uiTarget.store(pick, std::memory_order_relaxed);
         if (pick2 && pick2 != pick)
             g_uiTarget2.store(pick2, std::memory_order_relaxed);
+        else if (aerNow && old && old != pick && g_uiTargetGen == gen && drawsOn(old) && drawsOn(old)->indexed >= 1)
+        {
+            // (2026-12-17, F4) AER: a new pick and no second one in the recorded frames -- the previous pick kept as the second
+            // (the game swaps a pair of UI textures, b49226b), but only one picked since the game last re-made its targets and
+            // still drawn into (indexed) in the recorded frames: alive and in use, never a stale address.
+            g_uiTarget2.store(old, std::memory_order_relaxed);
+            static int keepLogs = 0;
+            if (keepLogs++ < 10)
+                BPVR_LOG("hud per eye: AER: UI target %p found, the previous one %p kept as the second (same render targets)", static_cast<void*>(pick),
+                         static_cast<void*>(old));
+        }
         else if (g_uiTarget2.load() == pick)
             g_uiTarget2.store(old != pick ? old : nullptr, std::memory_order_relaxed);
+        g_uiTargetGen = gen;
+    }
+    // (2026-12-17, F3) THE SCENE'S LAY-IN: the pixel shaders of the non-indexed full-screen draws (3 or 6 vertices from 0, the
+    // whole target as the viewport) into the UI target in this frame -- learnt only with no reticle layer composited in the
+    // last 3 s and no conversation / cutscene, and never a draw whose t0 is a reticle layer. In AER they are the only
+    // non-indexed draws into the UI target left alone (NonIndexedHudLayer); until one is learnt, all are (the old rule).
+    {
+        ID3D11Resource* ui = g_uiTarget.load(std::memory_order_relaxed);
+        ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
+        // (2026-12-17 review: and LT not held -- before its first composite registers it, an ADS reticle layer's composite would
+        // otherwise be learnt as a lay-in here, and its t0 noted as a lay-in source)
+        vrinput::PadState ltPad;
+        const bool ltHeld = vrinput::GetPad(&ltPad) && ltPad.leftTrigger > 100;
+        const bool quiet = GetTickCount64() - reticlelayer::g_lastComposite.load(std::memory_order_relaxed) >= 3000 && !g_convUp.load(std::memory_order_relaxed) &&
+                           !ltHeld;
+        for (unsigned i = 0; i < n && quiet && ui; ++i)
+        {
+            const Rec& r = g_rec[i];
+            if ((r.kind != 'D' && r.kind != 'd') || r.a1 != 0 || (r.a0 != 3 && r.a0 != 6) || !r.ps || !r.rtRes || (r.rtRes != ui && r.rtRes != ui2))
+                continue;
+            if (std::fabs(r.x) > 2.0f || std::fabs(r.y) > 2.0f || std::fabs(r.w - static_cast<float>(r.rtW)) > 2.0f || std::fabs(r.h - static_cast<float>(r.rtH)) > 2.0f)
+                continue;
+            if (r.srvRes[0] && reticlelayer::IsLayer(r.srvRes[0]))
+                continue;
+            const int count = std::min(g_layInCount.load(std::memory_order_relaxed), kLayInMax);
+            bool known = false;
+            for (int k = 0; k < count && !known; ++k)
+                known = g_layInPs[k].load(std::memory_order_relaxed) == r.ps;
+            if (known || count < kLayInMax)
+                NoteLayInSource(r.srvRes[0]); // (2026-12-17 review: its t0 too -- never a reticle layer, never shifted)
+            if (known)
+                continue;
+            if (count >= kLayInMax)
+            {
+                static int fullLogs = 0;
+                if (fullLogs++ < 3)
+                    BPVR_LOG("hud per eye: scene lay-in: %d shaders known already, ps %p not learnt", kLayInMax, r.ps);
+                continue;
+            }
+            g_layInPs[count].store(r.ps, std::memory_order_relaxed);
+            g_layInCount.store(count + 1, std::memory_order_release);
+            BPVR_LOG("hud per eye: scene lay-in into the UI target: ps %p (vs %p, '%c' %u verts) -- in AER the only non-indexed draw there left alone",
+                     r.ps, r.vs, r.kind, r.a0);
+        }
     }
     BPVR_LOG("hud per eye: %u draws this frame on %zu targets, %d back-buffer composite draw(s); their textures:%s -> UI target %p + %p%s", n,
              targets.size(), composites, u ? cand : " none", pick ? static_cast<void*>(pick) : static_cast<void*>(old),
@@ -1330,14 +2167,20 @@ void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
 
 void OnSetTargets(ID3D11DeviceContext* c, int /*kind*/, unsigned count, ID3D11RenderTargetView* const* views)
 {
-    if (!g_on.load(std::memory_order_relaxed) && !g_dumping.load(std::memory_order_relaxed) && !reticlelayer::g_layer.load(std::memory_order_relaxed))
-        return; // bound again many times a frame: picked up once the shift / dump is on
+    if (!g_on.load(std::memory_order_relaxed) && !g_dumping.load(std::memory_order_relaxed) && !reticlelayer::g_layer.load(std::memory_order_relaxed) &&
+        !g_convUp.load(std::memory_order_relaxed) && !g_baseLearn.load(std::memory_order_relaxed))
+        return; // bound again many times a frame: picked up once the shift / dump is on (or the conversation backdrop needs them)
     Bind(Get(c), count, views);
 }
 
 
 
 bool GameReticleDrawn() { return GetTickCount64() - reticlelayer::g_lastComposite.load() < 400; }
+bool RecentBokehReplaced()
+{
+    const unsigned long long t = bokehdof::g_lastDoneAt.load(std::memory_order_relaxed);
+    return t && GetTickCount64() - t < 2000;
+}
 void RequestReticleHash(uintptr_t view) { reticlehash::Request(view); }
 uint64_t ReticleHash(uintptr_t view) { return reticlehash::Get(view); }
 void ForgetReticleHash(uintptr_t view) { reticlehash::Forget(view); }
@@ -1408,6 +2251,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     g_back.store(backBuffer, std::memory_order_relaxed);
     g_backW.store(width, std::memory_order_relaxed);
     g_backH.store(height, std::memory_order_relaxed);
+    bokehdof::Expire(g_presentCount.fetch_add(1, std::memory_order_relaxed) + 1); // (2026-12-17: the frame count; DEPTH OF FIELD IN SCENES' old links let go)
     const unsigned long long now = GetTickCount64();
     float fr[4] = {};
     bool alternating = false;
@@ -1456,7 +2300,9 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             const float span = hr - hl;
             if (span < 0.1f)
                 continue;
-            const float target = (e == 0 ? 0.5f : -0.5f) * ipd / dist;
+            // AER HUD DEPTH (2026-12-17, settings::kHudAerDepth): "Infinity (as normal stereo)" -- each eye's HUD on its own
+            // straight-ahead, no IPD term: the depth normal stereo's shared HUD target has. "HUD distance": converged there.
+            const float target = aer && settings::kHudAerDepth == 1 ? 0.0f : (e == 0 ? 0.5f : -0.5f) * ipd / dist;
             fx[e] = (target - 0.5f * (hl + hr)) / span + settings::kHudOffsetX * 0.01f;
         }
         // Vertically the same in both eyes: the HUD's centre to eye level (vb..vt up-positive; screen y grows down).
@@ -1478,12 +2324,41 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     static bool sharedTarget = false;
     static unsigned long long sharedRelookAt = 0;
     static bool lastOn = false, lastAer = false;
-    if (on != lastOn || (on && aer != lastAer))
+    // ANALYSIS state (below; declared here since 2026-12-17 so the AER switch can reset it -- F4).
+    static int state = 0;      // 0 waiting, 1 recording, 2 stopped: read at this Present
+    static int recordLeft = 0; // (F4) Presents still to record: 2 in AER (both eyes' frames, so both UI targets of a swapped pair)
+    static int analysedAer = -1; // (F4) the mode of the last analysis: 1 AER, 0 two views, -1 none yet
+    static bool lostTarget = false;
+    static unsigned long long inGameSince = 0, nextTry = 0;
+    static int passes = 0, files = 0;
+    static int lines = 0, totalLines = 0; // (the 5 s line: 40, +10 at each AER switch, 400 a session)
+    static int lastDepth = -1;
+    const int depthMode = on && aer ? settings::kHudAerDepth : -1;
+    if (on != lastOn || (on && aer != lastAer) || depthMode != lastDepth)
     {
-        BPVR_LOG("hud per eye: %s%s (left eye %+.1f%%, right eye %+.1f%% of the eye's width; %+.1f%% of its height; distance %.2f m)", on ? "on" : "off",
-                 on ? (aer ? ", alternating eye" : ", two views") : "", fx[0] * 100.0f, fx[1] * 100.0f, fy * 100.0f, settings::kHudDistanceM);
+        char depth[48];
+        if (on && aer && settings::kHudAerDepth == 1)
+            snprintf(depth, sizeof(depth), "infinity (as two views)");
+        else
+            snprintf(depth, sizeof(depth), "distance %.2f m", settings::kHudDistanceM);
+        BPVR_LOG("hud per eye: %s%s (left eye %+.1f%%, right eye %+.1f%% of the eye's width; %+.1f%% of its height; %s)", on ? "on" : "off",
+                 on ? (aer ? ", alternating eye" : ", two views") : "", fx[0] * 100.0f, fx[1] * 100.0f, fy * 100.0f, depth);
+        // (2026-12-17, F4) The HUD up in the other mode than the last UI-target search ran in (AER switched with the HUD up, or
+        // stereo came back in the other mode): the target is looked for again (up to 3 more searches; no more than 20 in all
+        // otherwise), and the 5 s line gets 10 more lines.
+        if (on && analysedAer >= 0 && (aer ? 1 : 0) != analysedAer)
+        {
+            passes = std::min(passes, 17);
+            nextTry = now + 1500;
+            lines = std::min(lines, 30);
+            static int switchLogs = 0;
+            if (switchLogs++ < 20)
+                BPVR_LOG("hud per eye: now %s, the UI target was found in %s: looking for it again in 1.5 s", aer ? "alternating eye" : "two views",
+                         analysedAer ? "alternating eye" : "two views");
+        }
         lastOn = on;
         lastAer = aer;
+        lastDepth = depthMode;
         sharedTarget = false;
         snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s",
                  !settings::kHudPerEye ? "stereo: IPD for the HUD" : on ? "on: looking for the HUD's target" : "on in stereo, with the HUD up");
@@ -1502,13 +2377,11 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     // up to 20), the first 3 also written out (with HUD draw dumps on); while no UI target is known, again every 10 s.
     // (2026-12-15, review HE-2 / HE-1: the Sleep(1) at Present between stopping the recording and reading it went -- the
     // recording stops at one Present (state 2) and is read at the next, so no in-flight writer is still filling it.)
-    static int state = 0; // 0 waiting, 1 recording, 2 stopped: read at this Present
+    // (2026-12-17, F4: in AER two frames are recorded -- recordLeft -- one per eye, so both textures of a swapped UI-target pair
+    // show up as the composites' t0. The state's statics are declared above the mode-change block.)
     // (2026-12-10, user: "AER hud is not offsetting per eye" -- live 11:40: shifting worked, then the game moved its HUD to
     // another texture and only full-screen draws reached the known one, 0 shifted from then on) A 5 s window with the HUD on
-    // and nothing shifted looks for the UI target again at once.
-    static bool lostTarget = false;
-    static unsigned long long inGameSince = 0, nextTry = 0;
-    static int passes = 0, files = 0;
+    // and nothing shifted looks for the UI target again at once (lostTarget).
     // WORLD MARKERS (2026-12-09, user: the world markers aren't IPD-offset; they "appear when in ADS and pressing A a single
     // time"): 0.6 s after an A press in game, one frame is recorded and written out too (3 at most) -- against the
     // ordinary dumps, the marker's draws and the target they go to.
@@ -1574,6 +2447,10 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     // boxes, almost like someone made a false blur texture"; log: no depth range blur draw during page 0x17, while the UI
     // target took ~170 draws a frame instead of 6-16). 1.5 s after the conversation page comes up, one frame is recorded
     // and written out (each conversation, 3 at most) -- the UI target's draws with their textures, to find the backdrop.
+    // (2026-12-16, fix (e)) The UI target looked for again 1 s after a conversation / cutscene starts and 0.5 s after it ends:
+    // the dialogue camera's post chain lays the image down elsewhere (the 10:00:09 talk: the lighting's own RT0), and with two
+    // views the next look was up to a minute away -- for the HUD per eye too.
+    static unsigned long long convRelookAt = 0;
     {
         static bool convWas = false;
         static int convDumps = 0;
@@ -1582,14 +2459,153 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         // where its pass was LEARNT as normal. No learning during one; in first person with Cutscenes = Off it is skipped.)
         const bool convOrCut = conv || bpvr::game::CutsceneOn();
         g_convPage.store(conv);
-        if (!convOrCut && bpvr::game::PlayingInWorld() && g_convPlayFrames.load() < 100000)
+        // (2026-12-16, fix (c): the baseline learns only in real play, the scene over for 3 s -- g_baseLearn above)
+        static unsigned long long convOffSince = 0;
+        static bool sawPage = false;
+        if (convOrCut)
+            convOffSince = 0;
+        else if (!convOffSince)
+            convOffSince = now;
+        const bool learn = !convOrCut && now - convOffSince >= 3000 && bpvr::game::PlayingInWorld() && !bpvr::game::BackMenuOpen();
+        g_baseLearn.store(learn, std::memory_order_relaxed);
+        if (learn && g_convPlayFrames.load() < 100000)
             g_convPlayFrames.fetch_add(1); // (the baseline's gameplay time)
         if (convOrCut != g_convUp.load())
         {
             g_convUp.store(convOrCut);
-            if (!convOrCut && g_convSkipped.load())
-                BPVR_LOG("conversation backdrop: %lld full-screen passes skipped in that conversation", g_convSkipped.exchange(0));
+            convRelookAt = now + (convOrCut ? 1000 : 500);
+            if (convOrCut)
+            {
+                sawPage = false;
+                size_t base = 0, eyeBase = 0, known = 0;
+                int leadIn = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_convMutex);
+                    g_convPasses.clear();
+                    // (2026-12-17) the passes the baseline took in the 1.5 s before this scene: its lead-in, not normal play
+                    for (const BaseAdd& a : g_baseRecent)
+                        if (now - a.at <= 1500)
+                            leadIn += static_cast<int>((a.image ? g_convBase : g_eyeBase).erase(a.ps));
+                    g_baseRecent.clear();
+                    base = g_convBase.size();
+                    eyeBase = g_eyeBase.size();
+                    known = g_backdropIds.size();
+                }
+                bokehdof::NextScene(); // (DEPTH OF FIELD IN SCENES: this scene's counts and lines)
+                static int leadLogs = 0;
+                if (leadIn && leadLogs++ < 40)
+                    BPVR_LOG("conversation backdrop: %d pass(es) first seen in the 1.5 s before this scene dropped from the baseline (its lead-in)", leadIn);
+                static int startLogs = 0;
+                if (startLogs++ < 100)
+                    BPVR_LOG("conversation backdrop: a %s began -- watching UI target %p + %p, final image %p / %p / %p / %p; baseline %zu shader(s) "
+                             "(+%zu elsewhere) over %d frames of play, %zu known backdrop id(s)",
+                             conv ? "conversation" : "cutscene", static_cast<void*>(g_uiTarget.load()), static_cast<void*>(g_uiTarget2.load()),
+                             static_cast<void*>(g_finalSrc[0].load()), static_cast<void*>(g_finalSrc[1].load()), static_cast<void*>(g_finalSrc[2].load()),
+                             static_cast<void*>(g_finalSrc[3].load()), base, eyeBase, g_convPlayFrames.load(), known);
+            }
+            else
+            {
+                // (f) THE SUMMARY: one line per pixel shader that drew a full-screen Draw(6) into a screen-sized target in it -- where,
+                // whether real play had it (into the image you see / elsewhere: either makes it normal), whether it is a known
+                // backdrop id, how often it was skipped. If the blur stays, its pass is the one "on the conversation page" into the
+                // final image with 0 skipped; a "YES" under normal in play says why it was left alone.
+                std::vector<std::pair<void*, ConvPass>> scenePasses;
+                {
+                    std::lock_guard<std::mutex> lock(g_convMutex);
+                    scenePasses.assign(g_convPasses.begin(), g_convPasses.end());
+                    g_convPasses.clear();
+                }
+                // (the image you see first, then the conversation page's, then the most drawn: the 16 lines keep the backdrop's)
+                std::sort(scenePasses.begin(), scenePasses.end(), [](const std::pair<void*, ConvPass>& a, const std::pair<void*, ConvPass>& b) {
+                    const bool at = (a.second.where & 3u) != 0, bt = (b.second.where & 3u) != 0;
+                    if (at != bt)
+                        return at;
+                    if (a.second.onPage != b.second.onPage)
+                        return a.second.onPage;
+                    return a.second.draws > b.second.draws;
+                });
+                static int summaryLines = 0;
+                const long long skipped = g_convSkipped.exchange(0);
+                if (summaryLines < 400)
+                {
+                    ++summaryLines;
+                    BPVR_LOG("conversation backdrop: that %s is over -- %zu full-screen pass shader(s) into screen-sized targets, %lld draw(s) skipped%s",
+                             sawPage ? "conversation" : "cutscene", scenePasses.size(), skipped,
+                             settings::kConversationBackdrop ? " (Conversation backdrop is ON: nothing is skipped)" : "");
+                    int lines = 0;
+                    for (const auto& p : scenePasses)
+                    {
+                        if (lines++ >= 40 || summaryLines >= 400) // (2026-12-17: 16 -> 40 -- the 12-17 third-person talks' 3 bokeh passes were cut off)
+                            break;
+                        ++summaryLines;
+                        const ConvPass& c = p.second;
+                        char where[96];
+                        snprintf(where, sizeof(where), "%s%s%s", (c.where & 1u) ? " the UI target" : "", (c.where & 2u) ? " the final image" : "",
+                                 (c.where & 4u) ? " another screen-sized target" : "");
+                        const char* name = nvg::ShaderIdName(c.id); // (SHADER NAMES)
+                        BPVR_LOG("conversation backdrop:   pixel shader %p id %016llX (%s) into%s: %lld draw(s), %lld skipped; %s; normal in play: into "
+                                 "the image you see %s, elsewhere %s; known backdrop id %s",
+                                 p.first, c.id, *name ? name : "unnamed", where, c.draws, c.skipped, c.onPage ? "on the conversation page" : "outside the page",
+                                 c.inBase ? "YES" : "no", c.inEyeBase ? "YES" : "no", c.known ? "YES" : "no");
+                    }
+                    // (2026-12-17) What this scene drew that the last one didn't, and the other way round -- by name (the bokeh passes
+                    // show up between a third-person talk and a third-person-off one).
+                    static std::set<unsigned long long> lastIds;
+                    static bool haveLast = false;
+                    static const char* lastKind = "";
+                    std::set<unsigned long long> ids;
+                    for (const auto& p : scenePasses)
+                        if (p.second.id)
+                            ids.insert(p.second.id);
+                    auto list = [](const std::set<unsigned long long>& a, const std::set<unsigned long long>& b) {
+                        std::string out;
+                        for (unsigned long long id : a)
+                        {
+                            if (b.count(id))
+                                continue;
+                            if (out.size() > 600)
+                            {
+                                out += ", ...";
+                                break;
+                            }
+                            const char* n = nvg::ShaderIdName(id);
+                            char hex[24];
+                            snprintf(hex, sizeof(hex), "%016llX", id);
+                            out += (out.empty() ? "" : ", ") + std::string(*n ? n : hex);
+                        }
+                        return out.empty() ? std::string("none") : out;
+                    };
+                    if (haveLast && summaryLines < 400)
+                    {
+                        ++summaryLines;
+                        BPVR_LOG("conversation backdrop: new since the last %s: %s; gone: %s", lastKind, list(ids, lastIds).c_str(), list(lastIds, ids).c_str());
+                    }
+                    lastIds.swap(ids);
+                    haveLast = true;
+                    lastKind = sawPage ? "conversation" : "cutscene";
+                }
+                // DEPTH OF FIELD IN SCENES: this scene's bokeh, one line (100 a session); then the play stretch counts on its own.
+                {
+                    using namespace bokehdof;
+                    const long long w = g_draws[1].load(), b1 = g_draws[2].load(), b2 = g_draws[3].load();
+                    const long long rep = g_replaced.load(), skp = g_skipped.load(), left = g_left.load();
+                    if (g_summaries.fetch_add(1) < 100)
+                    {
+                        char why[160];
+                        if (!b2)
+                            snprintf(why, sizeof(why), "no bokeh last pass in it");
+                        else
+                            snprintf(why, sizeof(why), "%lld skipped, %lld left; \"1st person + scenes: depth blur\" %s%s", skp, left,
+                                     settings::kDepthRangeBlur ? "on: the game's blur" : "off", left ? " -- see the depth of field lines" : "");
+                        BPVR_LOG("depth of field (scenes): that %s's bokeh: weight %lld, blur1 %lld, blur2 %lld draws; %lld replaced (%s)",
+                                 sawPage ? "conversation" : "cutscene", w, b1, b2, rep, why);
+                    }
+                    NextScene();
+                }
+            }
         }
+        if (conv)
+            sawPage = true;
         if (conv && !convWas)
             g_convIndex.fetch_add(1, std::memory_order_relaxed); // (TWO SIGHTINGS: a new conversation)
         if (conv && !convWas && convDumps < 3 && !markerAt && settings::kHudDrawDumps)
@@ -1624,14 +2640,20 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         Analyse(g_recCount.load(), width, height, fx, fy, write);
         if (files < 3 && !markerFrame)
             ++files;
+        if (on)
+            analysedAer = aer ? 1 : 0; // (F4: the mode this search ran in)
         markerFrame = false;
         state = 0;
         nextTry = ~0ull; // (2026-12-06: no timed retry -- the next look is when the HUD shows again, below)
     }
     if (state == 1)
     {
-        g_dumping.store(false, std::memory_order_relaxed);
-        state = 2;
+        // (2026-12-17, F4) AER: one more Present recorded -- the other eye's frame -- before the recording stops.
+        if (--recordLeft <= 0)
+        {
+            g_dumping.store(false, std::memory_order_relaxed);
+            state = 2;
+        }
     }
     if (state == 0 && markerAt && now >= markerAt)
     {
@@ -1642,6 +2664,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         g_seq.store(0, std::memory_order_relaxed);
         g_dumping.store(true, std::memory_order_relaxed);
         state = 1;
+        recordLeft = on && aer ? 2 : 1;
     }
     if (on)
     {
@@ -1655,6 +2678,12 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         inGameSince = 0;
     // (2026-12-06, user: seek when a menu closes or the HUD is shown again, if not found yet): a look 3 s after each time the
     // in-game HUD comes back (a menu closed, the HUD shown) while no target is known; once found, 20 looks in all.
+    if (convRelookAt && on && state == 0 && now >= convRelookAt)
+    {
+        convRelookAt = 0; // (CONVERSATION BACKDROP, fix (e): the scene started / ended -- one look now; waits while the shift is off)
+        nextTry = now;
+        passes = std::min(passes, 19);
+    }
     if (sharedTarget && on && state == 0 && now >= sharedRelookAt)
     {
         sharedRelookAt = now + 60000; // (SHARED UI TARGET: one quiet look a minute, in case the HUD moved to a per-eye target)
@@ -1676,6 +2705,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         g_seq.store(0, std::memory_order_relaxed);
         g_dumping.store(true, std::memory_order_relaxed);
         state = 1;
+        recordLeft = aer ? 2 : 1;
         ++passes;
     }
     static unsigned long long nextLog = 0;
@@ -1683,6 +2713,9 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     {
         nextLog = now + 5000;
         const long long sh = g_shifted.exchange(0), full = g_skippedFull.exchange(0), ud = g_uiDraws.exchange(0), ne = g_uiNoEye.exchange(0);
+        const long long shL = g_shiftedEye[0].exchange(0), shR = g_shiftedEye[1].exchange(0), nonIdx = g_shiftedNonIdx.exchange(0);
+        const long long eyeChecked = g_eyeChecked.exchange(0), eyeAgreed = g_eyeAgreed.exchange(0);
+        const long long eyeRChecked = g_eyeRenderChecked.exchange(0), eyeRAgreed = g_eyeRenderAgreed.exchange(0);
         if (on && sh == 0)
         {
             // SHARED UI TARGET (above): two views, draws reached the target and none had an eye -- the one full-width target;
@@ -1712,13 +2745,44 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         {
             sharedTarget = false;
             snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "on: %lld HUD draws shifted per eye (5 s)", sh);
+            // (2026-12-17, F4) AER: one eye's HUD shifted and not the other's -- that eye's frames draw their HUD into a texture
+            // not known as the UI target (a swapped pair half found): looked for again (10 times a session at most).
+            if (aer && (shL == 0) != (shR == 0))
+            {
+                static int oneEye = 0;
+                if (oneEye++ < 10)
+                {
+                    lostTarget = true;
+                    BPVR_LOG("hud per eye: AER: only the %s eye's HUD was shifted (%lld / %lld) -- looking for the other eye's UI target",
+                             shL ? "left" : "right", shL ? shL : shR, shL ? shR : shL);
+                }
+            }
         }
-        static int lines = 0;
-        if (on && lines++ < 40)
-            BPVR_LOG("hud per eye: %lld draws into the UI target, %lld shifted, %lld without an eye (viewport not a half / whole), %lld full-screen left "
-                     "alone (5 s)",
-                     ud, sh, ne, full);
+        if (on && lines < 40 && totalLines < 400)
+        {
+            ++lines;
+            ++totalLines;
+            BPVR_LOG("hud per eye: %lld draws into the UI target, %lld shifted (left %lld / right %lld), %lld without an eye (viewport not a half / "
+                     "whole), %lld full-screen left alone, %lld non-indexed shifted (5 s)",
+                     ud, sh, shL, shR, ne, full, nonIdx);
+        }
+        // (2026-12-17, F5, log only) Present's prediction (stamp.eye ^ 1) on the UI draws against the eye of the frame being drawn
+        // (taa::AerRenderEye, sampled 1 in 8 -- the comparison the switch rule reads; review) and the latest frame callback's (can
+        // already be the next frame's when the render thread runs a frame behind).
+        static int eyeLines = 0;
+        if (on && aer && (eyeChecked || eyeRChecked) && eyeLines < 30)
+        {
+            ++eyeLines;
+            BPVR_LOG("hud per eye: AER eye check (5 s): Present's prediction agreed with the frame being drawn (its renderer's pose copy) on %lld of %lld "
+                     "sampled UI draws, with the latest frame callback on %lld of %lld",
+                     eyeRAgreed, eyeRChecked, eyeAgreed, eyeChecked);
+        }
     }
+}
+
+bool AerShifting()
+{
+    return g_on.load(std::memory_order_relaxed) && g_aerEye.load(std::memory_order_relaxed) >= 0 && g_uiTarget.load(std::memory_order_relaxed);
 }
 
 } // namespace bpvr::hudeye

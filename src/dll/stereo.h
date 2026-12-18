@@ -38,6 +38,14 @@ bool WorldToTrackingRel(const double rel[3], const float worldRot[4], float pos[
 // HANDS AT THE SOLVE (2026-12-16): each controller's wrist target as an offset from the Head bone (world) and its world
 // rotation, from the NEWEST tracking sample, placed the way the last frame callback placed them (head bone mode). Any thread.
 bool NewestHandRel(bool valid[2], double rel[2][3], float rot[2][4]);
+// HEAD POSITION LAG (2026-12-17; settings::kHbHeadPosLagFix): the last frame callback's head bone target (world delta) moved on
+// by the headset's own head-pivot movement since that callback (the NEWEST sample, turned by that callback's placement; at most
+// 5 cm), and the pivot (tracking space) it now stands for. False when the last callback didn't apply the lag fix (off, a seat,
+// a scene) or is older than 0.25 s. Any thread (the pose solve); leaf lock.
+bool HeadIkNewest(float delta[3], float pivot[3], float* predicted, bool* newer);
 // The two eye views while stereo is set up (main = the game's own, second = ours); false when it isn't.
 bool Views(uintptr_t* main, uintptr_t* second);
+// AER FRAME EYE (2026-12-17, hudeye.cpp's AER eye check): the eye the latest frame callback set the main view up for in
+// alternating eye (0 left, 1 right), -1 when not alternating or that callback is over 250 ms old. Any thread.
+int AerFrameEye();
 } // namespace bpvr::stereo
