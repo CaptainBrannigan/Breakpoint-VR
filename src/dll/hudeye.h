@@ -27,6 +27,13 @@ bool GameReticleDrawn(); // RETICLE LAYER: the game composited its reticle layer
 // AER WORLD MARKERS (aermark.cpp, 2026-12-17): the HUD per eye is shifting the HUD's draws in alternating eye this frame (on,
 // AER, a UI target known) -- the HUD offsets (settings) are part of that shift. Any thread.
 bool AerShifting();
+// ROW TRIM (2026-12-18, user: "Trim it next"): with two views trimmed (stereo::RowTrim) the game lays its UI out in the shorter
+// view rect, centred there -- about 13 deg low; every draw into the two views' shared UI target is moved up by the frustum's
+// vertical off-centre (plus the HUD offsets), whatever "HUD placed per eye" says. True while that shift is on and the UI target
+// is known (aermark.cpp then takes the same shift back out of the world markers). Any thread. (2026-12-18, the review: and only
+// once a draw in that target has actually been shifted -- not for a stale target after a trim switch, nor one whose draws
+// don't fit.)
+bool TwoViewShifting();
 // DEPTH OF FIELD IN SCENES (2026-12-17): the game's bokeh DoF's last pass was replaced by the sharp scene (or skipped) in the
 // last 2 s -- postfx.cpp's "1st person + scenes: depth blur" note.
 bool RecentBokehReplaced();

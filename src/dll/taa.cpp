@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -292,6 +293,28 @@ ViewDiag* DiagFor(uintptr_t view)
 using Slot2Fn = uintptr_t (*)(uintptr_t, uintptr_t);
 Slot2Fn g_orig2 = nullptr;
 
+// TAA JITTER CHECK (2026-12-18; the stereo clarity analysis: "nothing checks that the baked jitter == the TAA's un-jitter").
+// Why: the projection's jitter is added at UpdateMatrices (GRB.exe+605280; the mod's own call on the game thread, and the scene
+// setup GRB.exe+4D7070 calls UpdateMatrices again before copying the projection into the scene renderer), while the TAA's
+// SubPixelJitter (the getter GRB.exe+611D50), its +0x900 re-jitter and the pass constants' previous matrices read the LIVE
+// counter [[GRB.exe+59B8318]+0xF0]+0x2C when the TAA records. If the two differ, the TAA un-jitters by the wrong offset and the
+// image shimmers. What (read only): Hook3 notes, per thread for the length of the game's run, the run's view, the jitter the
+// frame was RENDERED with -- the scene renderer's copy of the projection (sr = [view+0xA40]; sr+0x90..+0xBF = view +0x480..+0x4AF,
+// the projection block's rows 0-2: its row 2 x / y = sr+0xB0 / +0xB4, the off-centre terms the jitter is added to) minus the
+// unjittered ones (view +0x790 +0x40: the copy UpdateMatrices takes before the jitter; in two-view each view's off-centre is
+// constant; in AER the eye's own record, NoteAerFrame, for the eye the scene renderer's pose copy says was rendered) -- and the
+// counter. aerconst.cpp's TaaUpload (the TAA constants written on the same thread inside the run) compares it with
+// SubPixelJitter. How verified: the 10 s "TAA jitter check" line (untested in game).
+constexpr uintptr_t kSrProjRow2 = 0xB0;
+struct RunRecord
+{
+    bool active = false;
+    RunJitter j;
+};
+thread_local RunRecord t_run;
+std::atomic<unsigned long long> g_runSeq{0};
+bool ReadJitterCounter(uint32_t* out); // (below)
+
 uintptr_t Hook2(uintptr_t self, uintptr_t context)
 {
     const uintptr_t r = g_orig2(self, context);
@@ -337,6 +360,8 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
         }
     }
     Patch patches[3];
+    bool aerRun = false, aerUnjValid = false; // (TAA JITTER CHECK: the AER frame's eye's own unjittered off-centre)
+    float aerUnj[2] = {};
     if (raw && raw == g_altView.load(std::memory_order_relaxed))
     {
         // Alternating eye: the reprojection gets this eye's previous render (and, if the view already holds the next
@@ -350,6 +375,12 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
         {
             std::lock_guard<std::mutex> lock(g_aerMutex);
             rec = g_aer[eye & 1];
+        }
+        aerRun = true;
+        if (detected >= 0 && rec.valid)
+        {
+            memcpy(aerUnj, rec.cur790 + 0x40, sizeof(aerUnj));
+            aerUnjValid = true;
         }
         if (rec.valid && rec.havePrev)
         {
@@ -366,7 +397,42 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
         else
             g_aerNoPrev.fetch_add(1, std::memory_order_relaxed);
     }
+    // TAA JITTER CHECK (above): this run's rendered jitter, for the TAA constants written inside the game's run on this thread.
+    {
+        RunJitter j;
+        j.view = raw;
+        j.seq = g_runSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+        uintptr_t sr = 0;
+        float rendered[2] = {}, unjittered[2] = {};
+        bool haveUnj = false;
+        if (raw && Read(raw + 0xA40, &sr) && sr && ReadBytes(sr + kSrProjRow2, rendered, sizeof(rendered)))
+        {
+            if (aerRun)
+            {
+                haveUnj = aerUnjValid;
+                memcpy(unjittered, aerUnj, sizeof(unjittered));
+                if (!haveUnj)
+                    j.why = 2;
+            }
+            else
+                haveUnj = ReadBytes(raw + 0x790 + 0x40, unjittered, sizeof(unjittered));
+        }
+        if (!haveUnj && !j.why)
+            j.why = 1;
+        if (haveUnj && std::isfinite(rendered[0]) && std::isfinite(rendered[1]) && std::isfinite(unjittered[0]) && std::isfinite(unjittered[1]))
+        {
+            j.ndc[0] = rendered[0] - unjittered[0];
+            j.ndc[1] = rendered[1] - unjittered[1];
+            j.haveNdc = true;
+        }
+        else if (!j.why)
+            j.why = 1;
+        j.haveCounter = ReadJitterCounter(&j.counter);
+        t_run.j = j;
+        t_run.active = true;
+    }
     const uintptr_t r = g_orig3(self, a2, context, a4, a5);
+    t_run.active = false;
     for (const Patch& p : patches)
         Undo(p);
     return r;
@@ -393,6 +459,89 @@ std::atomic<int> g_jitterWant{0};
 std::atomic<unsigned long long> g_jitterUseTick{0};
 std::atomic<int> g_gamePattern{-1}; // the pattern the game's setup wrote last (with the jitter on)
 std::atomic<long long> g_jitterWritesSetup{0}, g_jitterWritesUpdate{0};
+
+// TAA JITTER (TWO VIEWS) (2026-12-18; settings::kTwoViewJitter; the stereo clarity analysis). Why: in two-view both views index
+// the jitter tables by the one global counter with the same pattern, so both eyes get the SAME sub-pixel offset every frame
+// (log: SubPixelJitter (-0.031 -0.253)(-0.031 -0.253) ...): the jitter shakes the whole stereo pair together, and the eyes
+// never sample between each other's pixels. What, the B2 mechanism above extended to two views (per view: its own wanted
+// values, the game's own captured in Hook8 after the game's setup wrote them):
+//  - 1 "Eyes differ": the second view's pattern +0x95 = OtherPattern(the game's): a DIFFERENT table with a similar sample count
+//    (Halton 32 / 16 -> the 16-sample table GRB.exe+5267B10, Halton 8 -> 8 samples, Halton 4 -> 4 samples, and the fixed tables
+//    -> the Halton of their count). Not another Halton length: Halton 16 indexes the same Halton table by counter & 15, so at
+//    every counter with counter & 31 < 16 it equals the main view's Halton 32 point -- identical eyes half the frames. The
+//    main view keeps the game's pattern. The check line's "both eyes' TAA jitter the same in X of Y frames" (aerconst.cpp)
+//    says whether the tables really differ.
+//  - 2 "Off": the jitter flag +0x97 = 0 in both views (the TAA still runs, with SubPixelJitter 0 and an unjittered projection).
+// Written in BeforeUpdateMatrices (before the projection is built) and in Hook8 right after the game's per-view setup (which
+// writes +0x97 = 0, then the AA setting's pattern into +0x95 and +0x97 = 1, every frame; GRB.exe+3716630), so for EACH view
+// the projection and the TAA's SubPixelJitter agree. stereo.cpp's mirroring of the main view's +0x97 into the second view
+// runs before BeforeUpdateMatrices, so it can't undo either mode within a frame. Only in two-view, with Anti-aliasing on,
+// "TAA history per eye" on and a TAA object hooked (without Hook8 the game's setup would put its values back for the TAA and
+// the two would disagree). The same 250 ms staleness guard as B2 (Hook8 writes only while a frame update stamped it); the
+// game's own values written back once when the setting goes back to 0, AER comes on, AA / the hook goes away, or stereo
+// stops (OnStereoStop, before the flat view's UpdateMatrices). How verified: the 10 s "TAA jitter (two views)" line and the
+// "TAA jitter check" line (untested in game).
+std::atomic<uintptr_t> g_tvView[2] = {}; // [0] the main view, [1] the second (0 = not written)
+std::atomic<int> g_tvMode{0};             // 1 eyes differ, 2 off (0 = not written)
+std::atomic<int> g_tvGamePat[2] = {-1, -1}, g_tvGameOn[2] = {-1, -1}; // the game's setup's own values per view (-1 = not seen yet)
+std::atomic<int> g_tvSecondPat{0};        // "Eyes differ": the second view's pattern
+std::atomic<unsigned long long> g_tvUseTick{0};
+std::atomic<long long> g_tvWritesSetup{0}, g_tvWritesUpdate{0};
+uintptr_t g_tvDirty2 = 0; // (game thread) a second view whose +0x95 we changed and haven't put back
+
+// "Eyes differ": the pattern the second view gets for the game's (1-4 Halton 4 / 8 / 16 / 32, 5-8 two / four / eight / sixteen
+// samples). 0 = none (the game's is none / unknown).
+int OtherPattern(int game)
+{
+    static const int kOther[9] = {0, 6, 7, 8, 8, 1, 1, 2, 3};
+    return game >= 1 && game <= 8 ? kOther[game] : 0;
+}
+
+void TvResetCaptured()
+{
+    for (int k = 0; k < 2; ++k)
+    {
+        g_tvGamePat[k].store(-1, std::memory_order_relaxed);
+        g_tvGameOn[k].store(-1, std::memory_order_relaxed);
+    }
+}
+
+// Game thread: stop writing, and the game's own values back into the views written (only those still current).
+void TvRestore(uintptr_t mainView, uintptr_t secondView, bool viewsCurrent, const char* why)
+{
+    const int mode = g_tvMode.exchange(0);
+    const uintptr_t v0 = g_tvView[0].exchange(0), v1 = g_tvView[1].exchange(0);
+    int restored = 0;
+    if (viewsCurrent && mode == 2 && settings::kAntiAliasing)
+    {
+        // "Off": the jitter flag back to what the game's setup had (it writes it again at the TAA's next setup anyway; the
+        // projection built before that needs it now). Not with Anti-aliasing off: stereo.cpp holds the flag off then.
+        const uintptr_t vs[2] = {v0, v1}, cur[2] = {mainView, secondView};
+        for (int k = 0; k < 2; ++k)
+        {
+            const int on = g_tvGameOn[k].load();
+            unsigned char now = 0;
+            if (vs[k] && vs[k] == cur[k] && on >= 0 && Read(vs[k] + 0x97, &now) && now != on &&
+                Write<unsigned char>(vs[k] + 0x97, static_cast<unsigned char>(on)))
+                ++restored;
+        }
+    }
+    if (viewsCurrent && g_tvDirty2 && g_tvDirty2 == secondView && mainView)
+    {
+        // "Eyes differ": the second view's pattern = the main view's (the game's; the main view's was never changed).
+        unsigned char pm = 0, p2 = 0;
+        if (Read(mainView + 0x95, &pm) && Read(secondView + 0x95, &p2) && pm != p2 && Write<unsigned char>(secondView + 0x95, pm))
+            ++restored;
+    }
+    g_tvDirty2 = 0;
+    TvResetCaptured();
+    if (mode || v0 || v1)
+    {
+        static int logs = 0;
+        if (logs++ < 40)
+            BPVR_LOG("TAA jitter (two views): %s -- the game's own values back (%d written)", why, restored);
+    }
+}
 
 uintptr_t Hook8(uintptr_t self, uintptr_t context, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7)
 {
@@ -427,6 +576,47 @@ uintptr_t Hook8(uintptr_t self, uintptr_t context, uintptr_t a3, uintptr_t a4, u
             g_gamePattern.store(cur, std::memory_order_relaxed);
             if (want > 0 && want <= 8 && cur != want && Write<unsigned char>(raw + 0x95, static_cast<unsigned char>(want)))
                 g_jitterWritesSetup.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    // TAA JITTER (TWO VIEWS): the setup just wrote the game's values into this view; ours over them for its TAA run.
+    const uintptr_t tv0 = g_tvView[0].load(std::memory_order_relaxed), tv1 = g_tvView[1].load(std::memory_order_relaxed);
+    if (raw && (raw == tv0 || raw == tv1))
+    {
+        const unsigned long long useAt = g_tvUseTick.load(std::memory_order_relaxed), now = GetTickCount64();
+        if (!useAt || now < useAt || now - useAt > 250)
+        {
+            // no two-view frame update for 250 ms (stereo stopped without a teardown we saw, SteamVR lost): stop writing; the
+            // game's setup has just written its own values here, and does every frame from now on
+            uintptr_t e0 = tv0, e1 = tv1;
+            const bool cleared = g_tvView[0].compare_exchange_strong(e0, 0) | g_tvView[1].compare_exchange_strong(e1, 0);
+            if (cleared)
+            {
+                g_tvMode.store(0);
+                static std::atomic<int> logs{0};
+                if (logs.fetch_add(1, std::memory_order_relaxed) < 20)
+                    BPVR_LOG("TAA jitter (two views): no two-view frame for %llu ms -- not written any more (the game's own setup restores its values)",
+                             useAt && now >= useAt ? now - useAt : 0ull);
+            }
+        }
+        else
+        {
+            const int k = raw == tv0 ? 0 : 1;
+            unsigned char on = 0, cur = 0;
+            Read(raw + 0x97, &on);
+            Read(raw + 0x95, &cur);
+            g_tvGameOn[k].store(on, std::memory_order_relaxed);
+            if (on)
+                g_tvGamePat[k].store(cur, std::memory_order_relaxed);
+            const int mode = g_tvMode.load(std::memory_order_relaxed);
+            if (mode == 2 && on && Write<unsigned char>(raw + 0x97, 0))
+                g_tvWritesSetup.fetch_add(1, std::memory_order_relaxed);
+            else if (mode == 1 && k == 1 && on)
+            {
+                const int want = OtherPattern(cur);
+                g_tvSecondPat.store(want, std::memory_order_relaxed);
+                if (want > 0 && cur != want && Write<unsigned char>(raw + 0x95, static_cast<unsigned char>(want)))
+                    g_tvWritesSetup.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     return r;
@@ -655,6 +845,24 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
                     "AER jitter pattern (10 s): %d = %s written %lld times before UpdateMatrices and %lld after the TAA's setup (the game's own pattern %d = %s)",
                     want, PatternName(want), writesUpdate, writesSetup, game, PatternName(game));
     }
+    // TAA JITTER (TWO VIEWS): while written, every 10 s (Event for the first 30 lines, then Detail; 400 a session).
+    const long long tvUpdate = g_tvWritesUpdate.exchange(0), tvSetup = g_tvWritesSetup.exchange(0);
+    static int tvLines = 0;
+    const int tvMode = g_tvMode.load();
+    if (tvMode && g_tvView[0].load() && tvLines < 400)
+    {
+        ++tvLines;
+        const int g0 = g_tvGamePat[0].load(), g1 = g_tvGamePat[1].load(), on0 = g_tvGameOn[0].load(), on1 = g_tvGameOn[1].load(), sp = g_tvSecondPat.load();
+        char what[96];
+        if (tvMode == 2)
+            snprintf(what, sizeof(what), "jitter off in both views");
+        else
+            snprintf(what, sizeof(what), "the second view's pattern %d = %s", sp, PatternName(sp));
+        BPVR_LOG_AT(tvLines <= 30 ? LogLevel::Event : LogLevel::Detail,
+                    "TAA jitter (two views, 10 s): %s -- written %lld times before UpdateMatrices and %lld after the TAA's setup (the game's own: main "
+                    "view pattern %d = %s, jitter %d; second view %d = %s, jitter %d)",
+                    what, tvUpdate, tvSetup, g0, PatternName(g0), on0, g1, PatternName(g1), on1);
+    }
 }
 
 void SetAlternating(uintptr_t view, int eye)
@@ -690,16 +898,90 @@ void NoteAerFrame(uintptr_t view, int eye)
 }
 
 // TAA JITTER (above Hook8): A2's log and B2's write before the projection is built.
-void BeforeUpdateMatrices(uintptr_t mainView, bool aer, int eye)
+void BeforeUpdateMatrices(uintptr_t mainView, uintptr_t secondView, bool aer, int eye)
 {
     if (!mainView)
         return;
     unsigned char on = 0, pat = 0;
     Read(mainView + 0x97, &on);
     Read(mainView + 0x95, &pat);
+    const bool hooked = AnyHooked();
+    // (2026-12-18 review) The game's own pattern for the main view. B2 (AER: jitter pattern, below) may still own the main
+    // view on the first two-view frame after AER: the teardown doesn't stop it, so for up to 250 ms Hook8 wrote the AER pattern
+    // after the game's setup, and +0x95 read above holds it -- B2's restore below only puts the game's back after the TWO VIEWS
+    // block has run. "Eyes differ" then gave the second view OtherPattern(the AER pattern) for its projection while Hook8 gave
+    // its TAA OtherPattern(the game's): a one-frame mismatch on every AER -> two-view switch (vehicles with "AER in vehicles").
+    // So while B2 holds this view, the game's is the pattern its setup wrote last (g_gamePattern, captured in Hook8).
+    const int gameBase = g_jitterView.load() == mainView && g_gamePattern.load() > 0 ? g_gamePattern.load() : pat;
+    // ---- TAA JITTER (TWO VIEWS) (above Hook8) ----
+    {
+        const int tvWant = settings::kTwoViewJitter;
+        const bool tvUse = !aer && secondView && tvWant >= 1 && tvWant <= 2 && settings::kAntiAliasing && settings::kTaaPerEyeHistory && hooked;
+        if (tvUse)
+        {
+            if (g_tvView[0].load() != mainView || g_tvView[1].load() != secondView || g_tvMode.load() != tvWant)
+                TvResetCaptured(); // (new views or mode: the game's own values aren't known until its setup runs)
+            g_tvMode.store(tvWant);
+            g_tvUseTick.store(GetTickCount64(), std::memory_order_relaxed);
+            g_tvView[0].store(mainView);
+            g_tvView[1].store(secondView);
+            if (tvWant == 2)
+            {
+                // "Off": the jitter flag off in both views for the projections (stereo.cpp mirrored the main view's into the
+                // second just before this; the game's setup turns it on again at the TAA's next setup, Hook8 off after it).
+                for (const uintptr_t v : {mainView, secondView})
+                {
+                    unsigned char vOn = 0;
+                    if (Read(v + 0x97, &vOn) && vOn && Write<unsigned char>(v + 0x97, 0))
+                        g_tvWritesUpdate.fetch_add(1, std::memory_order_relaxed);
+                }
+                on = 0; // (what the main view's projection is built with: the A2 log below)
+            }
+            else
+            {
+                // "Eyes differ": the second view's pattern; the game's pattern from its setup's last write (the main view keeps
+                // the game's, so its +0x95 is the game's when the setup hasn't been seen yet -- gameBase: unless B2 still holds it).
+                const int gp = g_tvGamePat[1].load() >= 0 ? g_tvGamePat[1].load() : gameBase;
+                const int want2 = OtherPattern(gp);
+                g_tvSecondPat.store(want2);
+                unsigned char on2 = 0, p2 = 0;
+                if (want2 > 0 && Read(secondView + 0x97, &on2) && on2 && Read(secondView + 0x95, &p2) && p2 != want2 &&
+                    Write<unsigned char>(secondView + 0x95, static_cast<unsigned char>(want2)))
+                    g_tvWritesUpdate.fetch_add(1, std::memory_order_relaxed);
+                g_tvDirty2 = secondView;
+            }
+        }
+        else if (g_tvMode.load() || g_tvView[0].load() || g_tvView[1].load() || g_tvDirty2)
+            TvRestore(mainView, secondView, true,
+                      tvWant == 0 ? "set to the game's" : aer ? "AER on (it keeps its own row)" : !settings::kAntiAliasing ? "Anti-aliasing off"
+                      : !settings::kTaaPerEyeHistory ? "TAA history per eye off" : !hooked ? "the TAA object isn't hooked" : "no second view");
+        // The dashboard note, on a change.
+        static int lastTv = -100;
+        const int gpNow = g_tvGamePat[0].load() >= 0 ? g_tvGamePat[0].load() : gameBase;
+        const int tvState = tvWant == 0 ? 0 : aer ? 1 : !settings::kAntiAliasing ? 2 : !settings::kTaaPerEyeHistory ? 3 : !hooked ? 4
+                            : tvWant == 2 ? 5 : 100 + gpNow * 10 + g_tvSecondPat.load();
+        if (tvState != lastTv)
+        {
+            lastTv = tvState;
+            const int sp = g_tvSecondPat.load();
+            if (tvState == 0)
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "the game's: both eyes the same offset");
+            else if (tvState == 1)
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "two views only (AER: its own row)");
+            else if (tvState == 2)
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "Anti-aliasing is off: no jitter");
+            else if (tvState == 3)
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "needs \"TAA history per eye\" on");
+            else if (tvState == 4)
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "waiting for the TAA object");
+            else if (tvState == 5)
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "jitter off in both eyes");
+            else
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "left %s, right %s", PatternName(gpNow), PatternName(sp));
+        }
+    }
     // ---- B2: AER: JITTER PATTERN ----
     const int want = settings::kAerJitterPattern;
-    const bool hooked = AnyHooked();
     const bool use = aer && want > 0 && want <= 8 && settings::kTaaPerEyeHistory && hooked;
     int gamePat = pat;
     const uintptr_t had = g_jitterView.load();
@@ -821,6 +1103,22 @@ int AerRenderEye()
 {
     const uintptr_t v = g_altView.load(std::memory_order_relaxed);
     return v ? EyeOfFrame(v) : -1;
+}
+
+// TAA JITTER (TWO VIEWS): stereo's teardown.
+void OnStereoStop(uintptr_t mainView, uintptr_t secondView, bool viewsCurrent)
+{
+    if (g_tvMode.load() || g_tvView[0].load() || g_tvView[1].load() || g_tvDirty2)
+        TvRestore(mainView, secondView, viewsCurrent, "stereo stopped");
+}
+
+// TAA JITTER CHECK: this thread's TAA run, if one is under way.
+bool CurrentRunJitter(RunJitter* out)
+{
+    if (!t_run.active)
+        return false;
+    *out = t_run.j;
+    return true;
 }
 
 } // namespace bpvr::taa

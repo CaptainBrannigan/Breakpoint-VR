@@ -32,9 +32,78 @@ inline bool kVrs = false;
 inline float kVrsFullPct = 55.0f;
 inline float kVrsHalfPct = 85.0f;
 inline char gVrsNote[96] = "-";
+// VRS: ALPHA-TESTED AT FULL RATE (2026-12-18; vrs.cpp, dxbc.cpp, hudeye.cpp; the stereo clarity analysis: blocky 4x4
+// stair-steps on alpha-tested ferns in the periphery, crawling under head motion). Coarse shading runs a pixel shader once per
+// 2x2 / 4x4 block, so a discard (alpha test, dissolve dither) keeps or drops the whole block -- screen-fixed blocks bigger than
+// the TAA's 3x3 clamp window. On: while the G-buffer has the VRS surface, every pixel shader that discards or writes depth /
+// coverage is drawn at full rate (the viewport's variable rate switched off for it, back on for the next one). Only matters
+// with kVrs on. The note: the flagged shaders and the share of scene binds at full rate.
+inline bool kVrsFullRateDiscard = true;
+inline char gVrsDiscardNote[96] = "only with variable-rate shading on";
+// TAA HISTORY IN MOTION (2026-12-18; nvg.cpp, hudeye.cpp; the same analysis: two-view at ~37 fps shimmers under head motion).
+// Every TemporalAA_*_ps weights the current frame by at least m = pow(min(0.025 * motion in pixels, 1), 0.8): a 10-30 deg/s
+// head turn moves the image 6-19 px a frame, so m = 0.25-0.75 and almost no history is kept -- the raw jittered frames show.
+// Each TAA pixel shader the game makes gets two patched copies with that 0.025 halved (1) or quartered (2): the same weight
+// needs 2x / 4x the motion. Bound in place of the game's (hudeye.cpp PsDetour; the context keeps the game's as bound). The
+// static world reprojects correctly per eye in two-view and AER (motion vectors and previous matrices checked), so it keeps
+// more history safely; moving objects and the weapon may trail more. 0 = the game's shaders.
+inline int kTaaMotionHistory = 0;
+inline const char* const kTaaMotionHistoryNames[3] = {"The game's", "2x longer", "4x longer"};
+inline char gTaaMotionNote[96] = "-";
+// TAA JITTER (TWO VIEWS) (2026-12-18; taa.cpp, stereo.cpp). In two-view both views read one global jitter counter with the
+// same pattern, so both eyes get the SAME sub-pixel offset every frame (log pairs (-0.031 -0.253)(-0.031 -0.253)): the
+// jitter moves the whole stereo image together. 0 = the game's (nothing written); 1 "Eyes differ" = the second view uses
+// another of the game's 8 patterns (a different table with a similar sample count: Halton 32 -> the 16-sample table), so the
+// eyes' samples differ every frame; 2 "Off" = the jitter flag off in both views (the TAA still runs, without jitter). Written
+// like "AER: jitter pattern" (taa.cpp: before UpdateMatrices AND right after the TAA's per-view setup, so the projection and
+// the TAA's SubPixelJitter agree); needs "TAA history per eye" on and Anti-aliasing on; two-view only (AER keeps its own row).
+inline int kTwoViewJitter = 0;
+inline const char* const kTwoViewJitterNames[3] = {"The game's (both eyes the same)", "Eyes differ", "Off"};
+inline char gTwoViewJitterNote[96] = "two views only";
+// ROW TRIM (2026-12-18; stereo.cpp; user: "Trim it next"). Two views render each eye's half as one centred frustum
+// [-halfH, halfH] x [-halfV, halfV] and the worker crops each eye's real tangents out of it; on a Quest 3 (both eyes up 0.966,
+// down 1.428) the top ~16% of each half (up-tangents 0.966..1.428) was rendered and never submitted. On: each view's rectangle
+// starts at the first row an eye shows (less 4 guard rows) and its projection covers exactly those rows -- the same pixel
+// density and the same pixel positions as before, so the image inside is unchanged and those rows aren't rendered.
+// Horizontal stays centred (the right view is occlusion-tested against the left view's Hi-Z). Two views only (AER renders
+// each eye's exact frustum already). The note: the rows each eye renders.
+// (2026-12-18, the review) Unchanged = the same geometry: screen-space passes that look past a pixel (the TAA's history while
+// pitching up, the AO's taps) now meet the image's edge just above the top row shown, as at the other three edges (a thin edge
+// band at the top of the view possible; off for an A/B). The HUD's lift for the shorter layout and its world markers'
+// correction (aermark.cpp) come with this setting.
+inline bool kTrimRows = true;
+inline char gTrimRowsNote[96] = "-";
+// AO (SSBC) EYE'S FRUSTUM (2026-12-18; nvg.cpp, culltrace.cpp). The game's ambient occlusion (SSBC_ComputeAO_cs) rebuilds view
+// positions from a centred frustum; with an off-centre one (the row trim, AER) its AO is computed from wrong positions. On: a
+// patched copy of the shader with this frame's frustum is bound in its place. The note: copies made / binds.
+inline bool kSsbcFix = true;
+inline char gSsbcNote[96] = "-";
 inline bool kSunTileFix = true;            // the sun-lighting tile classification's tile frustum offset corrected to the eye's
-                                           // off-centre frustum (suntiles.cpp; mode 2's shadow box / light leak). AER only.
+                                           // off-centre frustum (suntiles.cpp; mode 2's shadow box / light leak). AER, and
+                                           // (2026-12-18) two views with the row trim (its frustum is off-centre vertically).
                                            // Live 2026-11-27: the game writes the centred offset; corrected, the leak went
+// DLSS / DLAA (2026-12-18; dlss.cpp, hudeye.cpp, aerconst.cpp, hooks.cpp; user: "have another task implementing DLSS, turned
+// off by default" / "also try implementing DLAA separate, to see which has a better effect"). NVIDIA's DLSS (the NGX SDK; its
+// nvngx_dlss.dll next to dxgi.dll) over the game's TAA output, per eye: at the game's TAA draw (recorded on a worker's deferred
+// context) the run's colour, motion and depth are kept; on the immediate context (NGX refuses deferred ones) the mod builds the
+// full motion vectors and device depth, evaluates DLSS and copies its result into the TAA's output (the TAA's alpha kept). The
+// game's TAA always still runs underneath: off, or any failure, leaves its image as before. 0 = off: nothing initialised,
+// nothing recorded. 1 DLAA = at the eye's own render size (the game renders at its factor c = 1 today). 2-4 = DLSS proper: the
+// scene rendered at ~67 / 58 / 50% per axis (the game's dynamic-resolution factor, heap writes at Present) and upscaled by
+// DLSS -- no texture mip bias in this build (textures a little softer). Two views and flat; not AER yet. Names append-only.
+// The note: the state (the reason when off), evaluates per eye per 10 s.
+inline int kDlss = 0;
+inline const char* const kDlssNames[5] = {"Off (the game's TAA)", "DLAA (native)", "DLSS Quality", "DLSS Balanced", "DLSS Performance"};
+inline char gDlssNote[96] = "-";
+// DLSS model preset: DLSS's render preset hint for the mode in use (0 = DLSS's own default: K for DLAA / Quality / Balanced, M
+// for Performance; J like K with less ghosting but more flicker; L / M sharper and steadier, costlier). Names append-only.
+inline int kDlssPreset = 0;
+inline const char* const kDlssPresetNames[5] = {"DLSS's default", "J", "K", "L", "M"};
+// DLSS jitter sign (the live check: a still image must not shake or shimmer): how the game's rendered sub-pixel jitter is
+// passed as DLSS's jitter offset -- 0 negated on both axes (NVIDIA's convention: the expected one), 1 as the game's, 2 / 3
+// only X / only Y negated. Names append-only.
+inline int kDlssJitterSign = 0;
+inline const char* const kDlssJitterSignNames[4] = {"Negated (expected)", "As the game's", "X negated only", "Y negated only"};
 inline bool kSubmitWithPose = true;        // stamp each frame with the head pose it was rendered for
 inline int kRenderPoseLagFrames = 1;       // frames between the game's frame callback and the Present that shows it
 // MAX FRAMES QUEUED AHEAD (hooks.cpp FrameLatency, 2026-12-14 evening; user: low-detail terrain in stereo that only
@@ -233,6 +302,21 @@ inline const char* const kAerJitterPatternNames[9] = {"The game's",   "Halton 4"
 inline char gAerJitterNote[96] = "AA test; AER only";
 inline bool kAerSsbnTemporalOff = false;
 inline char gAerSsbnNote[96] = "interior AO test; AER only";
+// AER: MOTION VECTORS PER EYE (2026-12-18; aerconst.cpp; user, after "AER: TAA ignores motion vectors" matched two-view: "the
+// hands and gun are a bit shimmery ... like they aren't always there" -- "Fix them next"). In AER the game builds every main-view
+// cb_g_Pass's previous camera (@64 / @848 translation, @576 / @512 matrices: the other half of the G-buffer's motion vectors)
+// from the last frame -- the OTHER eye's -- so the vectors carry the eye-to-eye parallax and the per-eye TAA history is
+// reprojected by them to the wrong place ("TAA ignores motion vectors" only hides it). 1 "Same eye": each upload gets its own
+// eye's last frame's camera instead (that frame's own pass constants, re-jittered with this upload's jitter), written into the
+// upload's data on its way to the GPU, each write behind per-upload checks; 2 "Same eye, characters follow the player": also
+// moved by the player's own step between the two frames (the objects keep the other eye's frame as their previous position --
+// the player's body, hands and gun get their translation back). AER only; needs "TAA history per eye"; with "AER: TAA ignores
+// motion vectors" on the vectors aren't used (turn that off); "AER: bent-normal history off" with it when the bent-normal AO runs.
+// 0 = nothing written (the log still says what it would do). Off by default in this test build; untested in game. Code never
+// writes it.
+inline int kAerMotionPerEye = 0;
+inline const char* const kAerMotionPerEyeNames[3] = {"Off", "Same eye", "Same eye, characters follow the player"};
+inline char gAerMvNote[96] = "the other eye's vectors (AER only)";
 // AER WORLD MARKERS (aermark.cpp, 2026-12-17; user: in AER "World markers do not" IPD offset). The game projects each 3D world
 // marker through the main view's own projection (GRB.exe+345F670 -> +612E50, view +0x790), which in AER carries ONE eye's
 // off-centre terms; "HUD placed per eye" then moves the marker's draw again with the rest of the HUD. On: right after the
@@ -242,6 +326,9 @@ inline char gAerSsbnNote[96] = "interior AO test; AER only";
 // off, or AER off, the widget keeps the game's own vtable. Shared view data is never written (no centred projection).
 // On by default, untested live (every step verified in the decompiles; AER markers are wrong without it): turn it off if
 // markers look wrong in AER.
+// (2026-12-18, the row-trim review) AER only. Two views with the row trim use the same correction to take back the HUD's lift
+// (hudeye's shared shift), which is always on with the trim -- so there it goes with "Trim unseen rows (two views)", not this
+// row: turning this row off can't leave the markers ~13 deg above their targets in two views.
 inline bool kAerMarkerFix = true;
 inline char gAerMarkerNote[96] = "AER only";
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
@@ -255,6 +342,12 @@ inline float kVrSharpenLimit = 0.05f;
 inline bool kAntiAliasing = true;          // off: the AA flag, Temporal Injection and the TAA jitter, all off
 inline bool kReflections = false;           // screen-space reflections (the menu's lowest quality still has them on)
 inline bool kLensFlare = false;            // lens flare (not in the menu)
+// VIGNETTE (2026-12-17, user: the visuals "feel muddy"): every gameplay frame's tone map is the game's vignette variant
+// (HDRLighting_VIG), darkening each eye's left, right and top edges. Off = its plain twin (same inputs) bound in its place
+// (nvg.cpp NoVignetteShader, hudeye.cpp's PSSetShader hook). Not in the game's menu. The note: the strength the colour
+// log measured (gradelog.cpp).
+inline bool kVignette = true;
+inline char gVignetteNote[48] = "";
 inline bool kDepthOfField = false;         // depth of field (not in the menu; blurs the arms / gun at the hip; postfx.cpp)
 inline char gDofNote[32] = "";
 // DEPTH RANGE BLUR (2026-12-10, user: a conversation "created a blur field that I think is meant to blur out everything

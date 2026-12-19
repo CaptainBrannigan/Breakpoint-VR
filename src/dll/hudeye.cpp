@@ -5,6 +5,7 @@
 #include "nvgcut.h"
 #include "vrs.h"
 #include "nvg.h"
+#include "rendersize.h"
 
 #include "log.h"
 #include "settings.h"
@@ -20,6 +21,7 @@
 #include <dxgi1_4.h>
 
 #include "shaders/bokeh_copy_ps.h" // g_bokehCopyPs (fxc /Fh, shaders/build_bokeh_copy.cmd; after the Windows types)
+#include "dlss.h"                  // (DLSS / DLAA, 2026-12-18: the own-work guard, the game's draws, its TAA draw, the list boundaries)
 
 #include <algorithm>
 #include <atomic>
@@ -46,7 +48,8 @@
 //    render target for the most draws that frame (at least 4, not only full-screen passes) -- logged with the table;
 //  - only draws into the UI target are moved (viewport + scissor), never the back buffer. A UI-target viewport of half
 //    its width is that half's eye; a full-width one takes the frame's eye (alternating eye) and is left alone with two
-//    views (one UI target can't tell the eyes apart there).
+//    views (one UI target can't tell the eyes apart there) -- except with the ROW TRIM (2026-12-18, below: kShared), where
+//    every such draw gets the same vertical move in both views.
 // The dump (bpvr_hud_draws.txt) lists every draw of one frame with its target, plus the composite's textures.
 
 namespace bpvr::hudeye {
@@ -115,18 +118,50 @@ struct Ctx
     void* vs = nullptr;
     void* ps = nullptr;
     ID3D11ShaderResourceView* srv[kSrvs] = {};
-    int applied = 0; // 0 the game's viewport, 1 / 2 shifted for the left / right eye
+    int applied = 0; // 0 the game's viewport, 1 / 2 shifted for the left / right eye, 3 the two views' shared shift (ROW TRIM)
     float appliedDx = 0.0f, appliedDy = 0.0f;
 };
 constexpr int kCtxSlots = 96;
 Ctx g_ctx[kCtxSlots];
 
 // This frame's shift, from Present: per eye, as a fraction of the eye's width / height (+ = right / down).
+// (ROW TRIM, 2026-12-18) g_fracX[kShared]: the two views' shared UI target's horizontal term (the HUD offset X only -- one
+// target for both eyes, no IPD term); the vertical term is g_fracY as for the eyes.
+constexpr int kShared = 2;
 std::atomic<bool> g_on{false};
-std::atomic<float> g_fracX[2] = {}, g_fracY{0.0f};
+std::atomic<float> g_fracX[3] = {}, g_fracY{0.0f};
 std::atomic<int> g_aerEye{-1}; // alternating eye: the eye the frame being drawn renders (-1: two views, each half its eye)
 std::atomic<ID3D11Resource*> g_back{nullptr};
 std::atomic<unsigned> g_backW{0}, g_backH{0};
+// ROW TRIM (2026-12-18, user: "Trim it next"; stereo.cpp's row trim). With two views each view now renders only the rows its
+// eye shows: its rect is {x, k/H, 0.5, (H-k)/H} of the output, its frustum vb..vt with vt cut down to row k's tangent
+// (stereo::ViewFrustum), and the engine should size the view's targets (the UI target and the final image included) to H-k
+// rows (its size-keyed target pool; UiEye also takes an eye-height target with the view's rows as its viewport, in case it
+// keeps the old size). The game lays its UI out in that shorter rect and centres it there: the HUD, menus kept in stereo and
+// subtitles about 13 deg low (k/2 rows; Quest 3 at 4320: k ~694). g_twoViewShift (set at Present): every draw into the shared
+// UI target that covers it is moved up by fy = 0.5 (vb + vt) / (vt - vb) of its height (= -k / (2 (H-k)): -k/2 rows, rounded
+// as the game rounds its layout) plus the HUD offsets, in both views alike. Not gated on "HUD placed per eye" or on the in-game
+// HUD being up: a correctness term (subtitles, menus kept in stereo, the HUD with per-eye placement off). g_trimH: the rows an
+// eye's view renders (0 = no trim) -- the eye-sized checks below take it as an eye image's height next to the back buffer's.
+std::atomic<bool> g_twoViewShift{false};
+std::atomic<unsigned> g_trimH{0};
+// (2026-12-18, the row-trim review) The UI target the shared shift last moved a draw in (BeforeDraw), cleared when the trimmed
+// height changes and when the target's draws are found not to fit -- TwoViewShifting (aermark's marker correction) says yes
+// only for a target that is really being shifted: never for a stale one kept across a trim switch (the engine makes new
+// targets at the new size) or one whose draws don't fit, where the HUD isn't lifted and the markers must not be lowered.
+std::atomic<ID3D11Resource*> g_sharedShiftRes{nullptr};
+// Known limit (2026-12-18, the review; live check pending): Phoenix's stretched full-rect entries (layout modes 0 / 4, e.g. the
+// reader's #59) are laid out over the whole trimmed rect and moved up with the rest, so they leave the bottom k/2 rows of the
+// UI target uncovered; the draw can't be told from a centred one here (same viewport, no vertex data read). If one is a
+// full-screen overlay (a fade, a damage tint) its bottom edge shows ~50 deg down -- then those draws need their own handling.
+// An eye image's height: the back buffer's, or with the row trim the rows the view renders.
+bool EyeTall(unsigned h, unsigned bh)
+{
+    if (h == bh)
+        return true;
+    const unsigned t = g_trimH.load(std::memory_order_relaxed);
+    return t && h == t;
+}
 // The textures the HUD is drawn into: the finished scene image, a pair the game swaps every frame (both found from the
 // back-buffer composite). The scene itself lands there as a non-indexed full-screen draw; the HUD draws are all indexed.
 std::atomic<ID3D11Resource*> g_uiTarget{nullptr}, g_uiTarget2{nullptr};
@@ -157,7 +192,7 @@ struct Rec
     ID3D11Resource* rtRes;
     unsigned rtW, rtH, rtFmt;
     bool onBack;
-    int shifted; // 0 no, 1 / 2 eye
+    int shifted; // 0 no, 1 / 2 eye, 3 the two views' shared shift (ROW TRIM)
     int nsc;
     ID3D11Resource* srvRes[kSrvs]; // back-buffer draws only (the composite's textures)
     unsigned srvW[kSrvs], srvH[kSrvs], srvFmt[kSrvs];
@@ -170,6 +205,7 @@ std::atomic<unsigned> g_seq{0};
 
 // Counters for the 5 s log.
 std::atomic<long long> g_shifted{0}, g_skippedFull{0}, g_uiDraws{0}, g_uiNoEye{0};
+std::atomic<long long> g_shiftedShared{0}; // (ROW TRIM: the draws given the two views' shared shift)
 // AER HUD (2026-12-17; wf5 aerHud F3-F5 with its check). Per eye: the HUD draws shifted (F4: one eye's UI target unknown shows as
 // 0 against the other's count); the non-indexed HUD layers shifted (F3); the frame-callback eye against Present's prediction on
 // the UI draws (F5, a log-only check).
@@ -366,7 +402,7 @@ void Reset(Ctx& s)
     s.applied = 0;
 }
 
-// A draw into the UI target: which eye's shift (0 / 1), or -1 for none.
+// A draw into the UI target: which eye's shift (0 / 1), kShared (ROW TRIM: both views' shared shift), or -1 for none.
 int UiEye(const Ctx& s)
 {
     if (s.nvp != 1 || !s.rtW || !s.rtH)
@@ -374,8 +410,24 @@ int UiEye(const Ctx& s)
     const D3D11_VIEWPORT& v = s.vp[0];
     const float w = static_cast<float>(s.rtW), h = static_cast<float>(s.rtH);
     const int aer = g_aerEye.load(std::memory_order_relaxed);
+    // (ROW TRIM, 2026-12-18) two views trimmed: a whole-target viewport is the shared shift (kShared, the same move in both views)
+    const bool shared = aer < 0 && g_twoViewShift.load(std::memory_order_relaxed);
     if (std::fabs(v.Height - h) > 4.0f || std::fabs(v.TopLeftY) > 2.0f)
+    {
+        // (ROW TRIM) in case the engine kept an eye-height UI target and gave the view's rows as its viewport (the target's
+        // bottom H-k rows, full width): the same shared shift -- the layout is relative to the viewport's top either way.
+        const unsigned t = g_trimH.load(std::memory_order_relaxed);
+        if (shared && t && std::fabs(v.Height - static_cast<float>(t)) <= 4.0f && std::fabs(v.TopLeftY + v.Height - h) <= 4.0f &&
+            std::fabs(v.Width - w) < 2.0f && std::fabs(v.TopLeftX) < 2.0f)
+        {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true, std::memory_order_relaxed))
+                BPVR_LOG("hud per eye: row trim: the UI target is %ux%u with the view's rows as its viewport (y %.0f, %.0f rows) -- shifted as one",
+                         s.rtW, s.rtH, v.TopLeftY, v.Height);
+            return kShared;
+        }
         return -1;
+    }
     if (std::fabs(v.Width - w * 0.5f) < 2.0f)
     {
         const int half = std::fabs(v.TopLeftX) < 2.0f ? 0 : std::fabs(v.TopLeftX - w * 0.5f) < 2.0f ? 1 : -1;
@@ -384,7 +436,7 @@ int UiEye(const Ctx& s)
         return aer >= 0 ? (half == 0 ? aer : -1) : half;
     }
     if (std::fabs(v.Width - w) < 2.0f && std::fabs(v.TopLeftX) < 2.0f)
-        return aer; // one eye a frame: the frame's; two views: -1
+        return aer >= 0 ? aer : shared ? kShared : -1; // one eye a frame: the frame's; two views: -1 (trimmed: the shared shift)
     return -1;
 }
 
@@ -823,7 +875,9 @@ void NoteFinalImage(ID3D11DeviceContext* c, Ctx& s)
             // never single-channel or depth (39-41, 53-57, 60-65).)
             const bool colour = fmt == 9 || fmt == 10 || fmt == 23 || fmt == 24 || fmt == 26 || fmt == 27 || fmt == 28 || fmt == 29 || fmt == 87 || fmt == 90 ||
                                 fmt == 91;
-            if (colour && (w * 2 == bw || w == bw) && h == bh) // (an eye's size with two views; the whole back buffer's in case AER composites one)
+            // (an eye's size with two views; the whole back buffer's in case AER composites one; ROW TRIM, 2026-12-18: an eye's
+            // image is the rows its view renders -- EyeTall)
+            if (colour && (w * 2 == bw || w == bw) && EyeTall(h, bh))
             {
                 int oldest = 0; // a free slot, else the one read longest ago
                 unsigned long long oldestTick = ~0ull;
@@ -845,7 +899,7 @@ void NoteFinalImage(ID3D11DeviceContext* c, Ctx& s)
                     BPVR_LOG("conversation backdrop: final image %p (%ux%u fmt %u, t%d of the back-buffer composite) -- %s", static_cast<void*>(r), w, h, fmt, k,
                              r == ui || r == ui2 ? "the UI target" : "NOT the UI target (followed for the backdrop skip)");
             }
-            else if (!colour && (w * 2 == bw || w == bw) && h == bh)
+            else if (!colour && (w * 2 == bw || w == bw) && EyeTall(h, bh))
             {
                 // (verify.md: the fmt 41 one was t0 of the composite, so what it is stays worth seeing -- logged, once per texture
                 // in a row, 8 a session)
@@ -1005,8 +1059,9 @@ bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
     const bool watched = s.rtRes == ui || s.rtRes == ui2;
     const bool finalImg = !watched && IsFinalImage(s.rtRes);
     const unsigned bw = g_backW.load(std::memory_order_relaxed), bh = g_backH.load(std::memory_order_relaxed);
-    // (screen-sized: an eye's size with two views -- the 12-16 case -- or the back buffer's, as FINAL IMAGE takes)
-    const bool eyeSized = bw && (s.rtW * 2 == bw || s.rtW == bw) && s.rtH == bh;
+    // (screen-sized: an eye's size with two views -- the 12-16 case -- or the back buffer's, as FINAL IMAGE takes; ROW TRIM,
+    // 2026-12-18: an eye's height is the rows its view renders too -- EyeTall)
+    const bool eyeSized = bw && (s.rtW * 2 == bw || s.rtW == bw) && EyeTall(s.rtH, bh);
     if (!watched && !finalImg && !eyeSized)
         return false;
     const bool target = watched || finalImg; // (the image you see)
@@ -1147,6 +1202,8 @@ bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
 // one -- an 8-bit RGBA / BGRA texture (DXGI 27-29, 87, 90, 91) that isn't the UI target, the back buffer or the final image,
 // and the draw isn't a bokeh / lighting pass, nor in a conversation or cutscene (their backdrop and blur passes stay alone).
 // Each newly shifted pixel shader is logged once (16 a session).
+// (ROW TRIM, 2026-12-18) The same rule with two views trimmed (BeforeDraw: the shared shift): the layer is laid out in the
+// trimmed rect like the HUD, centred k/2 rows low, so it moves up with it.
 bool NonIndexedHudLayer(ID3D11DeviceContext* c, const Ctx& s)
 {
     const int learnt = std::min(g_layInCount.load(std::memory_order_acquire), kLayInMax);
@@ -1200,8 +1257,9 @@ bool NonIndexedHudLayer(ID3D11DeviceContext* c, const Ctx& s)
                 logged[n].store(s.ps, std::memory_order_relaxed);
                 if (layer)
                     TexInfo(r, &w, &h, &fmt);
-                BPVR_LOG("hud per eye: AER: a non-indexed draw into the UI target shifted as a HUD layer: ps %p, t0 %p (%ux%u fmt %u%s)", s.ps,
-                         static_cast<void*>(r), w, h, fmt, layer ? ", the reticle layer" : "");
+                BPVR_LOG("hud per eye: %s: a non-indexed draw into the UI target shifted as a HUD layer: ps %p, t0 %p (%ux%u fmt %u%s)",
+                         g_aerEye.load(std::memory_order_relaxed) >= 0 ? "AER" : "two views, row trim", s.ps, static_cast<void*>(r), w, h, fmt,
+                         layer ? ", the reticle layer" : "");
             }
         }
     }
@@ -1253,10 +1311,12 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
         }
         // Only indexed draws are HUD: a non-indexed one is the scene laid into the same texture (moving it moves the eye view).
         // (2026-12-17, F3) In AER a non-indexed HUD layer -- the ADS reticle layer -- is shifted too (NonIndexedHudLayer).
+        // (ROW TRIM, 2026-12-18) and with two views trimmed (the shared shift): the layer is laid out in the trimmed rect like the
+        // HUD, so it gets the same vertical move (as in AER, where it moves with the HUD).
         const bool full = what == 'D' || what == 'd';
         if (eye >= 0 && full)
         {
-            if (aerEye >= 0 && NonIndexedHudLayer(c, s))
+            if ((aerEye >= 0 || eye == kShared) && NonIndexedHudLayer(c, s))
                 g_shiftedNonIdx.fetch_add(1, std::memory_order_relaxed);
             else
             {
@@ -1268,8 +1328,15 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
     const Originals& o = g_orig[kind];
     if (eye >= 0)
     {
-        const float dx = g_fracX[eye].load(std::memory_order_relaxed) * s.vp[0].Width;
-        const float dy = g_fracY.load(std::memory_order_relaxed) * s.vp[0].Height;
+        float dx = g_fracX[eye].load(std::memory_order_relaxed) * s.vp[0].Width;
+        float dy = g_fracY.load(std::memory_order_relaxed) * s.vp[0].Height;
+        if (eye == kShared)
+        {
+            // (ROW TRIM) whole pixels: the game rounds its layout's core position ((int)(v + 0.5), GRB.exe+B165A0), so -k/2 rows
+            // rounded away from zero lands the HUD on the row it had before the trim (k odd: the half row the layout gained)
+            dx = std::round(dx);
+            dy = std::round(dy);
+        }
         if (s.applied != eye + 1 || s.appliedDx != dx || s.appliedDy != dy)
         {
             D3D11_VIEWPORT v = s.vp[0];
@@ -1294,7 +1361,14 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
             s.appliedDy = dy;
         }
         g_shifted.fetch_add(1, std::memory_order_relaxed);
-        g_shiftedEye[eye & 1].fetch_add(1, std::memory_order_relaxed); // (F4: per eye)
+        if (eye == kShared)
+        {
+            g_shiftedShared.fetch_add(1, std::memory_order_relaxed); // (ROW TRIM: both views' draws)
+            if (g_sharedShiftRes.load(std::memory_order_relaxed) != s.rtRes)
+                g_sharedShiftRes.store(s.rtRes, std::memory_order_relaxed); // (TwoViewShifting: this target is being shifted)
+        }
+        else
+            g_shiftedEye[eye & 1].fetch_add(1, std::memory_order_relaxed); // (F4: per eye)
     }
     else if (s.applied)
         Restore(c, s, o);
@@ -1667,23 +1741,92 @@ bool BokehDraw(ID3D11DeviceContext* c, UINT count, UINT start)
     return drop;
 }
 
+// DLSS / DLAA (2026-12-18; dlss.cpp, settings::kDlss; user: "have another task implementing DLSS, turned off by default" / "also
+// try implementing DLAA separate, to see which has a better effect"). These hooks feed dlss.cpp:
+//  - OWN WORK: every detour here passes a call made inside the mod's DLSS / NGX work (dlss::InOwnWork, a thread-local flag)
+//    straight to D3D -- NGX's own state changes and the mod's copy draw are neither the game's state nor its draws (the context
+//    state they change is put back inside that work, so Ctx stays the game's).
+//  - RECORD TIME, only while dlss::Wanted() (the setting on, nothing failed): each game draw noted (NoteWork; the dispatches
+//    from culltrace.cpp's hook), each target bind (NoteTargets: here OMSetRenderTargetsAndUnorderedAccessViews, rendersize.cpp's
+//    OMSetRenderTargets, culltrace.cpp's CSSetUnorderedAccessViews), and the game's TAA draw (IsTaaDraw), right after which
+//    dlss::AfterTaaDraw runs on its context.
+//  - LIST BOUNDARIES, always (a record taken just before the setting went off is still handed on and released): ClearState,
+//    a successful FinishCommandList (the list it returned), ExecuteCommandList on the immediate context (before and after the
+//    list runs: NGX's evaluate happens there).
+// The game's TAA draw: the context's game pixel shader (s.ps -- the game's even while the TAA history copy is bound) is one of
+// the shader container's TemporalAA_*_ps exports (nvg::ShaderName, by its bytecode id), inside a TAA run on this thread (taa.cpp
+// Hook3: taa::CurrentRunJitter). The run check first (a thread-local read): the name look-up takes a lock, so it runs only for
+// the few draws inside a TAA run.
+bool IsTaaDraw(const Ctx& s)
+{
+    taa::RunJitter rj;
+    if (!s.ps || !taa::CurrentRunJitter(&rj))
+        return false;
+    return strncmp(nvg::ShaderName(s.ps), "TemporalAA_", 11) == 0;
+}
+// (DLSS / DLAA) A game draw: noted while DLSS is wanted; true = it is the game's TAA draw (dlss::AfterTaaDraw after it).
+// (2026-12-18, VELOCITY G-BUFFER CB2, rendersize.cpp; diagnostic C of the AER same-eye motion vectors build: once per AER start,
+// the game's TAA draw reports whether its t14 is the G-buffer's RT5 -- one relaxed load per draw otherwise. Read only. 2026-12-18
+// review: while it waits, the thread-local TAA run test first -- the context look-up only for the draws inside a TAA run; with
+// no TAA in the session the wait never ends.)
+bool DlssNoteDraw(ID3D11DeviceContext* c)
+{
+    if (rendersize::MvTaaCheckPending())
+    {
+        taa::RunJitter rj;
+        if (taa::CurrentRunJitter(&rj) && IsTaaDraw(Get(c)))
+            rendersize::OnMvTaaDraw(c);
+    }
+    if (!dlss::Wanted())
+        return false;
+    dlss::NoteWork(c);
+    return IsTaaDraw(Get(c));
+}
+
 template <int K>
 void STDMETHODCALLTYPE VsDetour(ID3D11DeviceContext* c, ID3D11VertexShader* sh, ID3D11ClassInstance* const* ci, UINT n)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].vs(c, sh, ci, n);
+        return;
+    }
     Get(c).vs = sh;
     g_orig[K].vs(c, sh, ci, n);
 }
 template <int K>
 void STDMETHODCALLTYPE PsDetour(ID3D11DeviceContext* c, ID3D11PixelShader* sh, ID3D11ClassInstance* const* ci, UINT n)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].ps(c, sh, ci, n);
+        return;
+    }
     Get(c).ps = sh;
     nvg::OnPixelShader(sh); // NIGHT VISION: the game's NV shader in use
     aerconst::OnShaderBound(sh); // (AER CONSTANTS: temporal pass census)
+    vrs::OnPixelShader(c, sh); // (VRS: ALPHA-TESTED AT FULL RATE, 2026-12-18: the viewport rate per bound shader, G-buffer contexts only)
+    // TAA HISTORY IN MOTION (settings::kTaaMotionHistory, 2026-12-18): the TAA shader's patched copy (its motion weight halved /
+    // quartered) in place of the game's; the context keeps the game's as bound (s.ps above), as the vignette's twin does.
+    if (settings::kTaaMotionHistory)
+        if (ID3D11PixelShader* copy = nvg::TaaHistoryShader(sh))
+        {
+            g_orig[K].ps(c, copy, ci, n);
+            return;
+        }
     // THERMAL MODES (settings::kThermalMode): the thermal pass's white / black hot copy in place of the game's shader.
     if (settings::kThermalMode)
         if (ID3D11PixelShader* copy = nvg::ThermalModeShader(sh))
         {
             g_orig[K].ps(c, copy, ci, n);
+            return;
+        }
+    // VIGNETTE (settings::kVignette off, 2026-12-17): the tone map's plain twin in place of its vignette variant. The
+    // context keeps the game's shader as the one bound (s.ps above), so the lighting pass log and NV split still see it.
+    if (!settings::kVignette)
+        if (ID3D11PixelShader* plain = nvg::NoVignetteShader(sh))
+        {
+            g_orig[K].ps(c, plain, ci, n);
             return;
         }
     g_orig[K].ps(c, sh, ci, n);
@@ -1692,6 +1835,11 @@ std::atomic<uintptr_t> g_srvVtable{0};
 template <int K>
 void STDMETHODCALLTYPE PsSrvDetour(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].psSrv(c, start, n, v);
+        return;
+    }
     if (!g_srvVtable.load(std::memory_order_relaxed) && v && n && v[0])
         g_srvVtable.store(*reinterpret_cast<uintptr_t*>(v[0])); // (MATERIAL SEARCH: tells a shader view apart in game memory)
     Ctx& s = Get(c);
@@ -1703,6 +1851,12 @@ void STDMETHODCALLTYPE PsSrvDetour(ID3D11DeviceContext* c, UINT start, UINT n, I
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].drawIndexed(c, count, start, base);
+        return;
+    }
+    const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-indexed, checked here too)
     if (count == 6)
         NoteFinalImage(c, Get(c)); // (FINAL IMAGE: a 6-index quad into the back buffer is a composite too)
     reticlelayer::OnDraw(c, Get(c), 'I', count); // (RETICLE LAYER: its draws)
@@ -1714,10 +1868,18 @@ void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UIN
     const auto nvgTok = nvgcut::BeforeOtherDraw(c); // (NVG LENS CUT: our stencil bit masked out inside a circle's scope)
     g_orig[K].drawIndexed(c, count, start, base);
     nvgcut::AfterOtherDraw(c, nvgTok);
+    if (dlssTaa)
+        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw, on its context)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work -- its copy draw included -- straight to D3D)
+    {
+        g_orig[K].draw(c, count, start);
+        return;
+    }
+    const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; true = the game's TAA draw)
     {
         Ctx& rs = Get(c);
         ID3D11Resource* uiT = g_uiTarget.load(std::memory_order_relaxed);
@@ -1749,19 +1911,36 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_orig[K].draw(c, count, start);
     nvgcut::AfterOtherDraw(c, nvgTok);
+    if (dlssTaa)
+        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw, on its context -- the record, and the copy draw
+                               // into its output when the list's inputs were made before it)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, INT base, UINT startInst)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].drawIndexedInstanced(c, count, inst, start, base, startInst);
+        return;
+    }
+    const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-indexed, checked here too)
     reticlelayer::OnDraw(c, Get(c), 'i', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'i', count, start, inst);
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_orig[K].drawIndexedInstanced(c, count, inst, start, base, startInst);
     nvgcut::AfterOtherDraw(c, nvgTok);
+    if (dlssTaa)
+        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, UINT startInst)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].drawInstanced(c, count, inst, start, startInst);
+        return;
+    }
+    const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-instanced, checked here too)
     reticlelayer::OnDraw(c, Get(c), 'd', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'd', count, start, inst);
     if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'd'))
@@ -1771,10 +1950,19 @@ void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* c, UINT count, U
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_orig[K].drawInstanced(c, count, inst, start, startInst);
     nvgcut::AfterOtherDraw(c, nvgTok);
+    if (dlssTaa)
+        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT off)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_origIndirect[K].dii(c, args, off);
+        return;
+    }
+    if (dlss::Wanted())
+        dlss::NoteWork(c); // (DLSS / DLAA: a game draw in this list)
     culltrace::OnIndirectDraw(c, args, off); // (CULLING TRACE: the frame's args slots, while a trace runs)
     reticlelayer::OnDraw(c, Get(c), 'X', off); // (RETICLE LAYER: an indirect draw into it -- the count is in the args buffer; the offset logged)
     if (nvgcut::Active() && nvgcut::IsCutBuffer(args))
@@ -1790,6 +1978,13 @@ void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c
 template <int K>
 void STDMETHODCALLTYPE DrawInstancedIndirectDetour(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT off)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_origIndirect[K].di(c, args, off);
+        return;
+    }
+    if (dlss::Wanted())
+        dlss::NoteWork(c); // (DLSS / DLAA: a game draw in this list)
     reticlelayer::OnDraw(c, Get(c), 'Y', off); // (RETICLE LAYER: an indirect draw into it)
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_origIndirect[K].di(c, args, off);
@@ -1798,6 +1993,11 @@ void STDMETHODCALLTYPE DrawInstancedIndirectDetour(ID3D11DeviceContext* c, ID3D1
 template <int K>
 void STDMETHODCALLTYPE ViewportsDetour(ID3D11DeviceContext* c, UINT n, const D3D11_VIEWPORT* v)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D -- the game's viewport is put back inside it)
+    {
+        g_orig[K].viewports(c, n, v);
+        return;
+    }
     Ctx& s = Get(c);
     const bool wasShifted = s.applied != 0;
     s.nvp = v ? (n < 2 ? n : 2) : 0;
@@ -1816,6 +2016,11 @@ void STDMETHODCALLTYPE ViewportsDetour(ID3D11DeviceContext* c, UINT n, const D3D
 template <int K>
 void STDMETHODCALLTYPE ScissorsDetour(ID3D11DeviceContext* c, UINT n, const D3D11_RECT* r)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].scissors(c, n, r);
+        return;
+    }
     Ctx& s = Get(c);
     s.nsc = r ? (n < 2 ? n : 2) : 0;
     if (s.nsc)
@@ -1831,6 +2036,12 @@ void STDMETHODCALLTYPE ScissorsDetour(ID3D11DeviceContext* c, UINT n, const D3D1
 template <int K>
 void STDMETHODCALLTYPE ClearStateDetour(ID3D11DeviceContext* c)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].clearState(c);
+        return;
+    }
+    dlss::OnClearState(c);   // (DLSS / DLAA: always -- see IsTaaDraw)
     nvgcut::OnClearState(c); // (NVG LENS CUT)
     vrs::OnEndOfList(c);       // (VARIABLE-RATE SHADING: off before the state is cleared)
     Reset(Get(c));
@@ -1839,12 +2050,16 @@ void STDMETHODCALLTYPE ClearStateDetour(ID3D11DeviceContext* c)
 template <int K>
 HRESULT STDMETHODCALLTYPE FinishDetour(ID3D11DeviceContext* c, BOOL restore, ID3D11CommandList** list)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+        return g_orig[K].finish(c, restore, list);
     nvgcut::OnFinish(c); // (NVG LENS CUT: the circle cleared before the list ends)
     vrs::OnEndOfList(c); // (VARIABLE-RATE SHADING: off before the list ends)
     Ctx& s = Get(c);
     if (s.applied) // our shift must not leak into the list's end state
         Restore(c, s, g_orig[K]);
     const HRESULT hr = g_orig[K].finish(c, restore, list);
+    if (SUCCEEDED(hr) && list && *list)
+        dlss::OnFinish(c, restore, *list); // (DLSS / DLAA, always: this list's TAA record, if it has one, goes with the list)
     if (!restore)
         Reset(s);
     return hr;
@@ -1852,8 +2067,21 @@ HRESULT STDMETHODCALLTYPE FinishDetour(ID3D11DeviceContext* c, BOOL restore, ID3
 template <int K>
 void STDMETHODCALLTYPE ExecuteDetour(ID3D11DeviceContext* c, ID3D11CommandList* list, BOOL restore)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].execute(c, list, restore);
+        return;
+    }
+    // (DLSS / DLAA, always) NGX's evaluate runs on the immediate context only, before or after the list with the TAA draw. The
+    // deferred-only detour (K = 1) never sees the immediate context; the shared one can see both (one slot's code is shared
+    // by the two kinds of context), so it asks.
+    const bool immediate = K == 0 && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
     nvgcut::OnExecute(c); // (NVG LENS CUT)
+    if (immediate)
+        dlss::BeforeExecute(c, list); // (its TAA inputs made in earlier lists: evaluated now, the list's own copy draw puts it in)
     g_orig[K].execute(c, list, restore);
+    if (immediate)
+        dlss::AfterExecute(c, list); // (its TAA draw the list's last: evaluated now, copied into the TAA's output)
     if (!restore)
         Reset(Get(c));
 }
@@ -1861,6 +2089,16 @@ template <int K>
 void STDMETHODCALLTYPE RtsUavsDetour(ID3D11DeviceContext* c, UINT n, ID3D11RenderTargetView* const* v, ID3D11DepthStencilView* d, UINT us, UINT un,
                                      ID3D11UnorderedAccessView* const* u, const UINT* ui)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].rtsUavs(c, n, v, d, us, un, u, ui);
+        return;
+    }
+    if (dlss::Wanted()) // (DLSS / DLAA: the targets / UAVs this list writes; a KEEP count binds nothing new)
+    {
+        const bool keepRt = n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, keepUav = un == D3D11_KEEP_UNORDERED_ACCESS_VIEWS;
+        dlss::NoteTargets(c, keepRt ? 0 : n, keepRt ? nullptr : v, keepUav ? 0 : un, keepUav ? nullptr : u);
+    }
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         nvgcut::OnSetTargets(c, d); // (NVG LENS CUT: a new depth target ends the circle's scope)
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
@@ -1968,7 +2206,8 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
                               r.srvW[k], r.srvH[k], r.srvFmt[k], d, real);
             // (2026-12-06: also an eye-sized texture with any indexed draw -- a nearly empty HUD, e.g. in Erewhon, drew only 2 into it
             // and the 4-draw minimum never picked it, so the HUD stayed unshifted all session.)
-            const bool eyeSized = bw && r.srvW[k] * 2 == bw && r.srvH[k] == bh;
+            // (ROW TRIM, 2026-12-18: an eye's height is the rows its view renders with two views trimmed -- EyeTall)
+            const bool eyeSized = bw && r.srvW[k] * 2 == bw && EyeTall(r.srvH[k], bh);
             if ((real >= 4 || (eyeSized && real >= 1)) && r.srvRes[k] != pick && r.srvRes[k] != pick2)
             {
                 if (!pick)
@@ -2094,7 +2333,7 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
             fprintf(f, "   %p %ux%u fmt %u: %u draws, %u small non-indexed, %u indexed%s%s\n", static_cast<void*>(t.res), t.w, t.h, t.fmt, t.draws, t.fullOnly,
                     t.indexed, t.res == d.back ? "  BACK BUFFER" : "", (t.res == d.ui || t.res == d.ui2) ? "  UI TARGET" : "");
         fprintf(f, "-- draws: kind (I DrawIndexed, D Draw, i / d instanced) count start [base / instances] | viewport | shaders | target | scissors | "
-                   "shifted for eye (1 left, 2 right)\n");
+                   "shifted for eye (1 left, 2 right, 3 both: two views' row trim)\n");
         for (const Rec& r : d.recs)
         {
             fprintf(f, "%5u ctx %2d %c %6u %6u %4u | vp %6.0f %5.0f %6.0f x %5.0f | vs %p ps %p | rt %p %ux%u fmt %u%s | sc %d | eye %d\n", r.seq, r.slot,
@@ -2280,6 +2519,15 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             f[e][3] = stamp.tanHalfV > 0.0f ? stamp.tanHalfV : eyes[e].tanBottom; // up
         }
     }
+    // ROW TRIM (2026-12-18, g_twoViewShift above): two views with each view rendering only its eye's rows. fr is the main view's
+    // trimmed frustum (vt = row k's tangent; both views share it vertically, horizontally centred), so the shift's fy below is
+    // -k / (2 (H-k)) of the rect's height plus the HUD offset Y -- the term the per-eye shift computes from fr too. trimH: the
+    // rows each view renders (H = the back buffer's height: stereo keeps the main output at its size).
+    float topFrac = 0.0f;
+    const bool trimmed = stereo && stereo1 && !alternating && stereo::RowTrim(&topFrac) && topFrac > 0.0f && topFrac < 0.5f;
+    const unsigned trimH =
+        trimmed && height ? static_cast<unsigned>(std::lround(static_cast<double>(height) * (1.0 - static_cast<double>(topFrac)))) : 0u;
+    const bool shift2 = g_ready && trimmed && width > 0 && fr[3] - fr[2] > 0.1f;
     bool on = false;
     float fx[2] = {}, fy = 0.0f;
     if (g_ready && settings::kHudPerEye && stereo && (aer ? haveEyes : stereo1 && !alternating) && hud && width > 0)
@@ -2311,10 +2559,24 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             fy = (0.5f * (vb + vt)) / (vt - vb) + settings::kHudOffsetY * 0.01f;
         on = true;
     }
+    // ROW TRIM: the shared shift, on its own -- "HUD placed per eye" off or no in-game HUD (menus kept in stereo, subtitles)
+    // included. Vertically the same fy as above; a draw with a half-width viewport (no per-eye shift this frame) gets the HUD
+    // offsets only, as the shared target does (UiEye: kShared).
+    if (shift2)
+    {
+        const float vb = fr[2], vt = fr[3];
+        fy = (0.5f * (vb + vt)) / (vt - vb) + settings::kHudOffsetY * 0.01f;
+        if (!on)
+            fx[0] = fx[1] = settings::kHudOffsetX * 0.01f;
+        on = true;
+    }
     g_fracX[0].store(fx[0], std::memory_order_relaxed);
     g_fracX[1].store(fx[1], std::memory_order_relaxed);
+    g_fracX[kShared].store(shift2 ? settings::kHudOffsetX * 0.01f : 0.0f, std::memory_order_relaxed);
     g_fracY.store(fy, std::memory_order_relaxed);
     g_aerEye.store(on && aer ? (stamp.eye ^ 1) : -1, std::memory_order_relaxed);
+    g_trimH.store(trimH, std::memory_order_relaxed);
+    g_twoViewShift.store(shift2, std::memory_order_relaxed);
     g_on.store(on, std::memory_order_relaxed);
     // SHARED UI TARGET (2026-12-15, review HE-2): with two views the game draws its HUD into ONE eye-sized texture at full
     // width and lays it into both halves, so no draw has an eye and nothing can be shifted (0 shifted all session in the
@@ -2333,16 +2595,22 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     static int passes = 0, files = 0;
     static int lines = 0, totalLines = 0; // (the 5 s line: 40, +10 at each AER switch, 400 a session)
     static int lastDepth = -1;
+    static bool lastShift2 = false; // (ROW TRIM)
     const int depthMode = on && aer ? settings::kHudAerDepth : -1;
-    if (on != lastOn || (on && aer != lastAer) || depthMode != lastDepth)
+    if (on != lastOn || (on && aer != lastAer) || depthMode != lastDepth || shift2 != lastShift2)
     {
         char depth[48];
         if (on && aer && settings::kHudAerDepth == 1)
             snprintf(depth, sizeof(depth), "infinity (as two views)");
         else
             snprintf(depth, sizeof(depth), "distance %.2f m", settings::kHudDistanceM);
-        BPVR_LOG("hud per eye: %s%s (left eye %+.1f%%, right eye %+.1f%% of the eye's width; %+.1f%% of its height; %s)", on ? "on" : "off",
-                 on ? (aer ? ", alternating eye" : ", two views") : "", fx[0] * 100.0f, fx[1] * 100.0f, fy * 100.0f, depth);
+        // (ROW TRIM, 2026-12-18) the two views' shared shift (the same in both views: no IPD term on the shared target)
+        char trim[160] = "";
+        if (shift2)
+            snprintf(trim, sizeof(trim), "; two views, row trim: each view renders %u of %u rows -- the shared UI target moved %+.1f%% of its height, %+.1f%% "
+                     "of its width", trimH, height, fy * 100.0f, settings::kHudOffsetX);
+        BPVR_LOG("hud per eye: %s%s (left eye %+.1f%%, right eye %+.1f%% of the eye's width; %+.1f%% of its height; %s)%s", on ? "on" : "off",
+                 on ? (aer ? ", alternating eye" : ", two views") : "", fx[0] * 100.0f, fx[1] * 100.0f, fy * 100.0f, depth, trim);
         // (2026-12-17, F4) The HUD up in the other mode than the last UI-target search ran in (AER switched with the HUD up, or
         // stereo came back in the other mode): the target is looked for again (up to 3 more searches; no more than 20 in all
         // otherwise), and the 5 s line gets 10 more lines.
@@ -2359,18 +2627,49 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         lastOn = on;
         lastAer = aer;
         lastDepth = depthMode;
+        lastShift2 = shift2;
         sharedTarget = false;
-        snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s",
-                 !settings::kHudPerEye ? "stereo: IPD for the HUD" : on ? "on: looking for the HUD's target" : "on in stereo, with the HUD up");
+        if (shift2)
+            snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s; two views, row trim: looking for the HUD's target",
+                     settings::kHudPerEye ? "on" : "off");
+        else
+            snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s",
+                     !settings::kHudPerEye ? "stereo: IPD for the HUD" : on ? "on: looking for the HUD's target" : "on in stereo, with the HUD up");
     }
     // RTV CACHE FLUSH (2026-12-15, review HE-3): the game re-creates its render targets when stereo / AER starts or stops.
+    // (ROW TRIM, 2026-12-18: and when the rows a view renders change -- the view's pixel size, so its targets, change with
+    // them; with the shift on the UI target is looked for again in 1.5 s, as at an AER switch.)
     {
         static bool lastStereo = false, lastAlt = false;
-        if (stereo != lastStereo || alternating != lastAlt)
+        static unsigned lastTrimH = 0;
+        if (stereo != lastStereo || alternating != lastAlt || trimH != lastTrimH)
         {
             FlushRtvCache();
+            if (trimH != lastTrimH)
+            {
+                // (2026-12-18, the review) No target counts as shifted until a draw at the new height is (TwoViewShifting). A change
+                // while stereo stays up from one Present to the next (the trim switched in the dashboard) also forgets the UI target
+                // itself: the view's targets are re-made at the new size, and a stale pointer -- or a new texture at its address --
+                // would take the shared shift until the search below. (Not at a stereo start / stop -- an AER switch's re-setup
+                // included: the pool hands the eye's targets back, and the AER switch has its own look, F4 above.)
+                g_sharedShiftRes.store(nullptr, std::memory_order_relaxed);
+                if (lastStereo && stereo)
+                {
+                    g_uiTarget.store(nullptr, std::memory_order_relaxed);
+                    g_uiTarget2.store(nullptr, std::memory_order_relaxed);
+                }
+            }
+            if (trimH != lastTrimH && on)
+            {
+                passes = std::min(passes, 17);
+                nextTry = now + 1500;
+                static int trimLogs = 0;
+                if (trimLogs++ < 20)
+                    BPVR_LOG("hud per eye: row trim now %u rows a view (was %u): looking for the UI target again in 1.5 s", trimH, lastTrimH);
+            }
             lastStereo = stereo;
             lastAlt = alternating;
+            lastTrimH = trimH;
         }
     }
     // ANALYSIS: one frame recorded (Present to Present) 3 s into each in-game stretch (the UI target looked for again;
@@ -2716,35 +3015,81 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         const long long shL = g_shiftedEye[0].exchange(0), shR = g_shiftedEye[1].exchange(0), nonIdx = g_shiftedNonIdx.exchange(0);
         const long long eyeChecked = g_eyeChecked.exchange(0), eyeAgreed = g_eyeAgreed.exchange(0);
         const long long eyeRChecked = g_eyeRenderChecked.exchange(0), eyeRAgreed = g_eyeRenderAgreed.exchange(0);
+        const long long shS = g_shiftedShared.exchange(0); // (ROW TRIM: the two views' shared shift)
+        const char* const perEye = settings::kHudPerEye ? "on" : "off"; // (the row's own state, ahead of the row trim's note)
         if (on && sh == 0)
         {
             // SHARED UI TARGET (above): two views, draws reached the target and none had an eye -- the one full-width target;
             // anything else (nothing reached it, or AER with only full-screen draws: the HUD moved, 2026-12-10) looks again.
+            // (ROW TRIM, 2026-12-18) With the shared shift on, every draw covering the target has the shared "eye" -- none with
+            // one means the target's draws don't fit it (not the whole target, nor its bottom trimmed rows): said once, latched
+            // the same way. The scene's lay-in reaching the target with it (full) and no HUD draw: the HUD is hidden -- the
+            // target is right, nothing to look for.
             if (!aer && ud > 0 && ne == ud)
             {
                 if (!sharedTarget)
                 {
                     sharedTarget = true;
                     sharedRelookAt = now + 60000;
+                    g_sharedShiftRes.store(nullptr, std::memory_order_relaxed); // (the review: nothing lifted -- no marker correction)
                     static int told = 0;
                     if (told++ < 5)
-                        BPVR_LOG("hud per eye: two views draw the HUD into one shared full-width UI target (%lld draws, none with an eye): nothing can be "
-                                 "shifted per eye in this mode (it works with alternating eye) -- no 5 s re-looks now, one a minute",
-                                 ud);
-                    snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "two views: one shared HUD target, no shift (AER only)");
+                    {
+                        if (shift2)
+                            BPVR_LOG("hud per eye: two views, row trim: none of the %lld draws into the UI target covers it (viewport not the whole "
+                                     "target, nor its bottom %u rows): the HUD can't be moved up -- it sits about %.0f deg low; one look a minute",
+                                     ud, trimH, std::atan(-0.5f * (fr[2] + fr[3])) * 57.29578f);
+                        else
+                            BPVR_LOG("hud per eye: two views draw the HUD into one shared full-width UI target (%lld draws, none with an eye): nothing "
+                                     "can be shifted per eye in this mode (it works with alternating eye) -- no 5 s re-looks now, one a minute",
+                                     ud);
+                    }
+                    if (shift2)
+                        snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s; two views, row trim: the HUD target's draws don't fit, no shift",
+                                 perEye);
+                    else
+                        snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "two views: one shared HUD target, no shift (AER only)");
+                }
+            }
+            else if (shift2 && !hud)
+            {
+                // (2026-12-18, the row-trim review) Only with the in-game HUD down: with it up, the lay-in alone reaching the target
+                // is the 2026-12-10 case (the game moved its HUD to another texture) and looks again below, as in AER -- the shared
+                // shift keeps `on` across HUD show / hide, so the "3 s after the HUD comes back" look no longer covers it. HUD down
+                // and nothing reaching the target (a stereo page that doesn't lay into it, a stale target): one look a minute, not
+                // one every 5 s (each look records and analyses a frame).
+                static unsigned long long hiddenRelookAt = 0;
+                if (ud > 0 && full > 0)
+                {
+                    sharedTarget = false;
+                    snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s; two views, row trim: target found, no HUD drawn (5 s)", perEye);
+                }
+                else if (now >= hiddenRelookAt)
+                {
+                    hiddenRelookAt = now + 60000;
+                    lostTarget = true;
+                    if (!sharedTarget)
+                        snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s; two views, row trim: looking for the HUD's target", perEye);
                 }
             }
             else
             {
                 lostTarget = true;
-                if (!sharedTarget)
+                g_sharedShiftRes.store(nullptr, std::memory_order_relaxed); // (the review: nothing lifted for 5 s with the HUD up)
+                if (!sharedTarget && shift2)
+                    snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s; two views, row trim: looking for the HUD's target", perEye);
+                else if (!sharedTarget)
                     snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "on: looking for the HUD's target");
             }
         }
         else if (on && sh > 0)
         {
             sharedTarget = false;
-            snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "on: %lld HUD draws shifted per eye (5 s)", sh);
+            if (shift2)
+                snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "%s; two views, row trim: %lld HUD draws moved %+.1f%% of the height (5 s)",
+                         perEye, sh, fy * 100.0f);
+            else
+                snprintf(settings::gHudPerEyeNote, sizeof(settings::gHudPerEyeNote), "on: %lld HUD draws shifted per eye (5 s)", sh);
             // (2026-12-17, F4) AER: one eye's HUD shifted and not the other's -- that eye's frames draw their HUD into a texture
             // not known as the UI target (a swapped pair half found): looked for again (10 times a session at most).
             if (aer && (shL == 0) != (shR == 0))
@@ -2762,9 +3107,9 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         {
             ++lines;
             ++totalLines;
-            BPVR_LOG("hud per eye: %lld draws into the UI target, %lld shifted (left %lld / right %lld), %lld without an eye (viewport not a half / "
-                     "whole), %lld full-screen left alone, %lld non-indexed shifted (5 s)",
-                     ud, sh, shL, shR, ne, full, nonIdx);
+            BPVR_LOG("hud per eye: %lld draws into the UI target, %lld shifted (left %lld / right %lld / both views %lld: row trim), %lld without an eye "
+                     "(viewport not a half / whole), %lld full-screen left alone, %lld non-indexed shifted (5 s)",
+                     ud, sh, shL, shR, shS, ne, full, nonIdx);
         }
         // (2026-12-17, F5, log only) Present's prediction (stamp.eye ^ 1) on the UI draws against the eye of the frame being drawn
         // (taa::AerRenderEye, sampled 1 in 8 -- the comparison the switch rule reads; review) and the latest frame callback's (can
@@ -2783,6 +3128,19 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
 bool AerShifting()
 {
     return g_on.load(std::memory_order_relaxed) && g_aerEye.load(std::memory_order_relaxed) >= 0 && g_uiTarget.load(std::memory_order_relaxed);
+}
+
+// ROW TRIM (2026-12-18): the two views' shared shift on (two views trimmed, every hook in place) and a UI target known.
+// (2026-12-18, the review) And that target really being shifted (g_sharedShiftRes: a draw in it got the shared shift since the
+// last trim change, latch or 5 s without one with the HUD up) -- the markers are lowered only where the HUD is lifted. Not a time
+// window: the HUD shown again after a while then still has its markers corrected in its first frame.
+bool TwoViewShifting()
+{
+    if (!g_on.load(std::memory_order_relaxed) || !g_twoViewShift.load(std::memory_order_relaxed))
+        return false;
+    ID3D11Resource* const shifted = g_sharedShiftRes.load(std::memory_order_relaxed);
+    ID3D11Resource* const ui = g_uiTarget.load(std::memory_order_relaxed);
+    return ui && shifted && (shifted == ui || shifted == g_uiTarget2.load(std::memory_order_relaxed));
 }
 
 } // namespace bpvr::hudeye

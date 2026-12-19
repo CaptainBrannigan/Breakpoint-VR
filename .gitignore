@@ -1,6 +1,7 @@
-# Build output (src/dll/build.ps1, src/tests/build_tests.ps1)
+# Build output (src/dll/build.ps1, src/tests/build_tests.ps1, src/aimod/build.ps1, src/aimod/tests/build_tests.ps1)
 src/dll/build/
 src/tests/build/
+src/aimod/build/
 *.obj
 *.pdb
 *.ilk
@@ -8,3 +9,9 @@ src/tests/build/
 
 # Kept outside this repository (in C:\Dev\VR Mod\Breakpoint): the Ghidra project and backups, the Scylla-unpacked
 # GRB.exe, and the analysis output the Ghidra / shader scripts write (analysis\).
+
+# DLSS SDK (third_party/dlss, NVIDIA v310.9.16, downloaded 2026-12-18): the 59 MB runtime nvngx_dlss.dll, the debug
+# library and the programming guide stay out of git; the build copies the DLL next to dxgi.dll.
+third_party/dlss/lib/Windows_x86_64/rel/*.dll
+third_party/dlss/lib/Windows_x86_64/x64/*_dbg.lib
+third_party/dlss/doc/

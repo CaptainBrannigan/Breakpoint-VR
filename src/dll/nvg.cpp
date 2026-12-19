@@ -1,7 +1,11 @@
 #include "nvg.h"
 #include "aerconst.h"
 #include "culltrace.h"
+#include "dxbc.h"
 #include "game.h"
+#include "gradelog.h"
+#include "stereo.h"
+#include "vrs.h"
 
 #include "log.h"
 #include "settings.h"
@@ -12,6 +16,7 @@
 #include <intrin.h>
 #include <d3d11.h>
 
+#include "dlss.h" // (DLSS / DLAA, 2026-12-18: the own-work guard)
 
 #include <atomic>
 #include <cmath>
@@ -216,6 +221,21 @@ constexpr int kBokehStages[kBokeh] = {1, 2, 2, 3, 3}; // (BokehStage: 1 weight, 
 Fingerprint g_bokehPrints[kBokeh];
 std::atomic<IUnknown*> g_bokehShader[kBokeh] = {}; // (referenced, re-made ones tracked: Track)
 std::atomic<IUnknown*> g_bokehOld[kBokeh][kOlder] = {};
+
+// GAME SHARPENING SHADERS (2026-12-17, gradelog.cpp): the game's sharpening pass (PFX_Sharpen) is one of these compute
+// shaders (which one runs isn't known: the colour log names it). All read cb5 cb_g_Sharpen (112 bytes).
+constexpr int kSharpen = 4;
+constexpr const char* kSharpenNames[kSharpen] = {"SharpenCS", "SharpenCS_HDR", "SharpenCS_HDR_HIGHRES", "CAS_FILTER"};
+constexpr const char* kSharpenKinds[kSharpen] = {"cs", "cs", "cs", "cs"};
+Fingerprint g_sharpenPrints[kSharpen];
+std::atomic<IUnknown*> g_sharpenShader[kSharpen] = {}; // (referenced, re-made ones tracked: Track)
+std::atomic<IUnknown*> g_sharpenOld[kSharpen][kOlder] = {};
+
+// SSBC AO: EYE'S FRUSTUM (2026-12-18; the code is below NoteTaaHistory): the ambient occlusion compute shader recognised by
+// its fingerprint from the container file (today 13260 bytes, checksum 5021F7646BAE4FE82C28252E5E6860C0).
+constexpr const char* kSsbcNames[1] = {"SSBC_ComputeAO"};
+constexpr const char* kSsbcKinds[1] = {"cs"};
+Fingerprint g_ssbcPrint[1];
 
 // SHADER NAMES (2026-12-17): every engine pixel shader the container exports (sg_<name>_ps with a g_<name>_ps_size), by its
 // ShaderId (the DXBC checksum's first 8 bytes) -- so the conversation summary can say what a pass is (5944C1A4341D9F70 =
@@ -475,6 +495,8 @@ void TakePrintsFromFile()
     const int blur = ReadPrintsFrom(base, kBlurNames, kBlurKinds, kBlur, g_blurPrints); // (CONVERSATION BLUR SHADERS)
     const int thermalV = ReadPrintsFrom(base, kThermalVNames, nullptr, kThermalV, g_thermalVPrints); // (THERMAL MODES)
     const int bokeh = ReadPrintsFrom(base, kBokehNames, kBokehKinds, kBokeh, g_bokehPrints); // (DEPTH OF FIELD IN SCENES)
+    const int sharpen = ReadPrintsFrom(base, kSharpenNames, kSharpenKinds, kSharpen, g_sharpenPrints); // (GAME SHARPENING SHADERS)
+    const int ssbc = ReadPrintsFrom(base, kSsbcNames, kSsbcKinds, 1, g_ssbcPrint); // (SSBC AO: EYE'S FRUSTUM)
     ReadNamesFrom(base); // (SHADER NAMES: before the file is freed -- the names point into it)
     aerconst::ReadNames(base); // (AER CONSTANTS: the temporal pass census's ids, pixel and compute shaders)
     FreeLibrary(h);
@@ -493,6 +515,11 @@ void TakePrintsFromFile()
     BPVR_LOG("conversation blur: %d of %d depth range blur shader fingerprints read", blur, kBlur);
     BPVR_LOG("thermal modes: %d of %d thermal pass shader fingerprints read", thermalV, kThermalV);
     BPVR_LOG("depth of field (scenes): %d of %d bokeh shader fingerprints read", bokeh, kBokeh);
+    BPVR_LOG("colour log: %d of %d game sharpening shader fingerprints read", sharpen, kSharpen);
+    if (ssbc > 0)
+        BPVR_LOG("AO (SSBC) eye's frustum: SSBC_ComputeAO_cs fingerprint read (%u bytes)", g_ssbcPrint[0].size);
+    else
+        BPVR_LOG("AO (SSBC) eye's frustum: no SSBC_ComputeAO_cs export in the container file -- the AO stays the game's");
 }
 
 // A made shader: which lighting variant (by its DXBC size and checksum), -1 = none.
@@ -572,6 +599,40 @@ int MatchBokeh(const void* code, SIZE_T n)
     return -1;
 }
 
+// GAME SHARPENING SHADERS: a made compute shader -> its entry, -1 = none.
+int MatchSharpen(const void* code, SIZE_T n)
+{
+    if (!code || n < 20)
+        return -1;
+    __try
+    {
+        if (memcmp(code, "DXBC", 4) != 0)
+            return -1;
+        for (int i = 0; i < kSharpen; ++i)
+            if (g_sharpenPrints[i].have && g_sharpenPrints[i].size == n && memcmp(static_cast<const char*>(code) + 4, g_sharpenPrints[i].sum, 16) == 0)
+                return i;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return -1;
+}
+
+// SSBC AO: EYE'S FRUSTUM: a made compute shader is SSBC_ComputeAO_cs (its size and DXBC checksum).
+bool MatchSsbc(const void* code, SIZE_T n)
+{
+    if (!code || n < 20 || !g_ssbcPrint[0].have || g_ssbcPrint[0].size != n)
+        return false;
+    __try
+    {
+        return memcmp(code, "DXBC", 4) == 0 && memcmp(static_cast<const char*>(code) + 4, g_ssbcPrint[0].sum, 16) == 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+    }
+    return false;
+}
+
 void NoteHeatShader(int i, IUnknown* shader, long long made)
 {
     if (i < 0 || !shader)
@@ -599,8 +660,13 @@ std::atomic<long long> g_createdCs{0};
 // reticle textures are caught as they are created (ID3D11Device::CreateShaderResourceView, vtable slot 7).
 using CreateSrvFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*, ID3D11ShaderResourceView**);
 CreateSrvFn g_createSrv = nullptr;
+// DLSS / DLAA (2026-12-18; dlss.cpp): every device hook here (shader views, compute / pixel shaders, the allocation watch) passes
+// a call made inside the mod's DLSS / NGX work (dlss::InOwnWork: NGX's own resources and shaders, the mod's DLSS textures)
+// straight to D3D -- not offered to the reticle registry, the census, VRS's shader flags or the allocation counts.
 HRESULT STDMETHODCALLTYPE HookedCreateSrv(ID3D11Device* d, ID3D11Resource* res, const D3D11_SHADER_RESOURCE_VIEW_DESC* desc, ID3D11ShaderResourceView** out)
 {
+    if (dlss::InOwnWork())
+        return g_createSrv(d, res, desc, out);
     const HRESULT hr = g_createSrv(d, res, desc, out);
     if (SUCCEEDED(hr) && res && out && *out)
         bpvr::game::ReticleViewCreated(res, *out);
@@ -762,12 +828,355 @@ void NoteThermalV(ID3D11Device* d, int i, const void* code, SIZE_T n, ID3D11Pixe
         hrs[m] = g_createPs(d, copy.data(), copy.size(), nullptr, &ps);
         if (SUCCEEDED(hrs[m]) && ps)
         {
+            vrs::NoteShader(copy.data(), copy.size(), ps); // (VRS: ALPHA-TESTED AT FULL RATE: made past the hook -- its address re-judged)
             g_thermalVCopy[i][m].store(ps);
             ++ok;
         }
     }
     BPVR_LOG("thermal modes: %s made (%p, %zu bytes): %d of 2 copies made (white hot %08lX, black hot %08lX)", kThermalVNames[i], static_cast<void*>(made),
              static_cast<size_t>(n), ok, static_cast<unsigned long>(hrs[0]), static_cast<unsigned long>(hrs[1]));
+}
+
+// TAA HISTORY IN MOTION (2026-12-18; settings::kTaaMotionHistory; the stereo clarity analysis: two-view at render scale 2.0,
+// ~37 fps, the image shimmering under head motion). Why: every TemporalAA_*_ps variant weights the current frame by at least
+//   m = pow(min(0.025 * |motion in full-res px|, 1), 0.8)   (TemporalAA_ColorBoxYCoCg_Clamp_ps.asm ~720-725; lerp to 1 by m at
+//                                                            ~919-938)
+// and at 37 fps a 10-30 deg/s head turn is 6-19 px a frame: m = 0.25-0.75, so almost no history is kept and the raw jittered
+// frames show. The static world's reprojection is right per eye (motion vectors and previous matrices checked in two-view),
+// so more history is safe there (moving objects and the weapon may trail). What: when the game makes a TAA pixel shader (the
+// census names it: aerconst::TaaPixelShaderName, a TemporalAA_*_ps export by id + size), two patched copies of ITS bytecode
+// are made: the 0.025 literal (0x3CCCCCCD) found as the program's only immediate operand with that value (dxbc.cpp; not
+// exactly one = no copies, logged), scaled by 0.5 (2x longer: 0.0125) / 0.25 (4x longer: 0.00625) -- the same weight then
+// needs 2x / 4x the motion; the container's checksum recomputed (DxbcChecksum, itself checked against the game's bytecode
+// first); made through the ORIGINAL CreatePixelShader (g_createPs). The game's object is AddRef'd and kept (as Track does:
+// its address can't come back as another shader while we'd swap it); a re-made object of the same bytecode reuses the
+// copies. hudeye.cpp's PSSetShader hook binds the copy for the setting in place of the game's (the context keeps the game's
+// as bound). Two-view and AER alike (a bind-time swap). How verified: offline, the reader found exactly one 0x3CCCCCCD
+// immediate in each of the 17 TemporalAA_*_ps in analysis\shaders_all (at 0x4BDC / 0x4C18 / 0x4BAC, the only such dword in
+// each file); live: "TAA history in motion" lines (untested in game).
+constexpr int kTaaEntries = 32;
+constexpr uint32_t kTaaMotionLiteral = 0x3CCCCCCDu; // 0.025f
+struct TaaHistory
+{
+    std::atomic<ID3D11PixelShader*> game{nullptr};
+    std::atomic<ID3D11PixelShader*> copy[2] = {}; // [0] 2x longer, [1] 4x longer
+    uint64_t id = 0;
+    uint32_t size = 0;
+    const char* name = "";
+};
+TaaHistory g_taaHist[kTaaEntries];
+std::atomic<int> g_taaHistCount{0}; // (entries are filled in order under g_taaHistMutex, then published)
+std::mutex g_taaHistMutex;
+std::atomic<long long> g_taaHistBinds{0}, g_taaHistSwaps{0};
+std::atomic<int> g_taaHistPatched{0}, g_taaHistSkipped{0};
+
+void NoteTaaHistory(ID3D11Device* d, const void* code, SIZE_T n, ID3D11PixelShader* made)
+{
+    const char* name = made ? aerconst::TaaPixelShaderName(code, n) : nullptr;
+    if (!name)
+        return;
+    std::lock_guard<std::mutex> lock(g_taaHistMutex);
+    const int count = g_taaHistCount.load(std::memory_order_relaxed);
+    for (int k = 0; k < count; ++k)
+        if (g_taaHist[k].game.load(std::memory_order_relaxed) == made)
+            return;
+    if (count >= kTaaEntries)
+    {
+        static bool told = false;
+        if (!told)
+        {
+            told = true;
+            BPVR_LOG("TAA history in motion: %s made (%p) -- more than %d TAA shader objects: not swapped", name, static_cast<void*>(made), kTaaEntries);
+        }
+        return;
+    }
+    TaaHistory& e = g_taaHist[count];
+    memcpy(&e.id, static_cast<const uint8_t*>(code) + 4, sizeof(e.id));
+    e.size = static_cast<uint32_t>(n);
+    e.name = name;
+    // The same bytecode made again (another object): its copies.
+    for (int k = 0; k < count; ++k)
+        if (g_taaHist[k].id == e.id && g_taaHist[k].size == e.size && g_taaHist[k].copy[0].load() && g_taaHist[k].copy[1].load())
+        {
+            e.copy[0].store(g_taaHist[k].copy[0].load());
+            e.copy[1].store(g_taaHist[k].copy[1].load());
+            break;
+        }
+    if (!e.copy[0].load())
+    {
+        std::vector<uint8_t> own(static_cast<const uint8_t*>(code), static_cast<const uint8_t*>(code) + n);
+        uint8_t sum[16];
+        DxbcChecksum(own.data(), own.size(), sum);
+        size_t offs[4] = {};
+        const int hits = memcmp(sum, own.data() + 4, 16) == 0 ? dxbc::FindImmediate32(own.data(), own.size(), kTaaMotionLiteral, offs, 4) : -2;
+        if (hits != 1)
+        {
+            g_taaHistSkipped.fetch_add(1, std::memory_order_relaxed);
+            BPVR_LOG("TAA history in motion: %s made (%p, %zu bytes) -- SKIPPED: %s; the game's shader stays", name, static_cast<void*>(made),
+                     static_cast<size_t>(n),
+                     hits == -2   ? "our checksum of its bytecode isn't the game's"
+                     : hits == -1 ? "its instructions couldn't be walked"
+                     : hits == 0  ? "no 0.025 motion literal among its immediates"
+                                  : "the 0.025 literal is there more than once (which one is the motion weight isn't known)");
+        }
+        else
+        {
+            float lit = 0.0f;
+            memcpy(&lit, own.data() + offs[0], sizeof(lit));
+            HRESULT hrs[2] = {E_FAIL, E_FAIL};
+            for (int m = 0; m < 2; ++m)
+            {
+                std::vector<uint8_t> copy = own;
+                const float scaled = lit * (m == 0 ? 0.5f : 0.25f); // (a power of two: exact)
+                memcpy(copy.data() + offs[0], &scaled, sizeof(scaled));
+                DxbcChecksum(copy.data(), copy.size(), copy.data() + 4);
+                ID3D11PixelShader* ps = nullptr;
+                hrs[m] = g_createPs(d, copy.data(), copy.size(), nullptr, &ps);
+                if (SUCCEEDED(hrs[m]) && ps)
+                {
+                    vrs::NoteShader(copy.data(), copy.size(), ps); // (made past the hook: its address re-judged)
+                    e.copy[m].store(ps);
+                }
+            }
+            if (e.copy[0].load() && e.copy[1].load())
+                g_taaHistPatched.fetch_add(1, std::memory_order_relaxed);
+            BPVR_LOG("TAA history in motion: %s made (%p, %zu bytes): the motion literal %g at byte 0x%zX -> copies %g (2x longer) %s, %g (4x longer) %s "
+                     "(%08lX / %08lX)",
+                     name, static_cast<void*>(made), static_cast<size_t>(n), lit, offs[0], lit * 0.5f, e.copy[0].load() ? "made" : "FAILED", lit * 0.25f,
+                     e.copy[1].load() ? "made" : "FAILED", static_cast<unsigned long>(hrs[0]), static_cast<unsigned long>(hrs[1]));
+        }
+    }
+    else
+        BPVR_LOG("TAA history in motion: %s made again (%p): the earlier copies serve it", name, static_cast<void*>(made));
+    made->AddRef(); // (kept for the session: its address can't become another shader we'd swap)
+    e.game.store(made, std::memory_order_release);
+    g_taaHistCount.store(count + 1, std::memory_order_release);
+}
+
+// SSBC AO: EYE'S FRUSTUM (2026-12-18; settings::kSsbcFix, dashboard "AO: eye's frustum"; the row trim, user: "Trim it next").
+// Why: the game's screen-space AO, SSBC_ComputeAO_cs, rebuilds each pixel's view position as
+//   pos = depth * (ndc * ProjFoVScale, -1),  ndc = mad(uv, (2, -2), (-1, 1))   (SSBC_ComputeAO_cs.asm 476-480 the centre pixel,
+//                                                                               507-509 the samples, there in .zw)
+// -- a CENTRED frustum: no offset term, and cb_g_SSBC has no offset member (ProjFoVScale @72 is a scale only), so it can't be
+// fixed in its constants as the sun tiles are. A view whose frustum is off-centre -- two-view with the row trim (vertical
+// [-halfV, vtTrim]) or AER's exact frusta -- gets its positions sheared against the (correct) view-space normals: the slight
+// AO lighting artifact of projection mode 1 (2026-11-25, the same in both eyes). What: the mads' add literals moved by the
+// frustum's centre -- for [hl, hr] x [vb, vt] (up-positive) x = 2 hl / (hr - hl) (-1 centred), y = 2 vt / (vt - vb) (+1
+// centred; = 1 + the view's off-centre y at +0x4C) -- so with ProjFoVScale = the half spans, u = 0 lands on hl, u = 1 on hr,
+// v = 0 on vt, v = 1 on vb. As the TAA history copies above: at the game's creation its bytecode is copied (the container DLL
+// is freed later), our checksum of it checked against the game's, and the two sites found STRICTLY -- the dword runs
+//   A = {imm, 2, -2, 0, 0, imm, -1, 1, 0, 0}  (the centre pixel's mad: x / y at A + 24 / + 28)
+//   B = {imm, 0, 0, 2, -2, imm, 0, 0, -1, 1}  (the samples' mad: z / w at B + 32 / + 36)
+// each exactly once, the dword 5 before each the mad's opcode token (0x0F000032, length 15), the instruction right after
+// each the mul by cb5[4].zwzz (0x08000038 with 00208AE6 5 4 at +20..+28: ProjFoVScale); anything else = no copies, logged.
+// The game's device and object are kept (the object AddRef'd: its address can't become another shader we'd swap, and it
+// holds its device). The copies are made OFF the render threads -- PrepareSsbc, on the game thread at stereo's frame update,
+// with this frame's frusta -- through the ORIGINAL CreateComputeShader (g_createCs), one per literal pair (at most
+// kSsbcCopies, never released; a failure is kept too: logged once, not tried again, the game's shader stays).
+// culltrace.cpp's CSSetShader hook binds the copy for stereo::ViewFrustum(0) in place of the game's object (the context's
+// bookkeeping -- the heat shaders, the census, the culling trace -- keeps the game's). Two-view: one copy serves both views
+// (horizontal centred, the trim common to both eyes); the bind can't tell the views apart, so when their frusta differ it
+// binds the game's. AER: the main view renders this frame's eye (ViewFrustum(0)), the same assumption the sun tile fix
+// makes. Both sides take the literals from SsbcLiterals: the same floats give the same key bits. How verified: offline,
+// analysis\shaders_all\SSBC_ComputeAO_cs.cso (13260 bytes, checksum 5021F7646BAE4FE82C28252E5E6860C0, byte-identical to the
+// installed container's export): A once at byte 0x2B34 (x 0x2B4C, y 0x2B50), B once at 0x2EE0 (z 0x2F00, w 0x2F04), both
+// guards as above (a PowerShell dword search, 2026-12-18). Untested in game; exact only if the game's ProjFoVScale.y is
+// (vt - vb) / 2 for the view (the mod's vertical FOV is 2 atan((vt - vb) / 2), so it should be).
+constexpr int kSsbcObjects = 8; // the game's SSBC objects (a re-made one is another object of the same bytecode)
+constexpr int kSsbcCopies = 8;  // literal pairs (frusta) per session
+std::mutex g_ssbcMutex;               // the source and the copies' writers (the shader-making thread, the game thread)
+std::vector<uint8_t> g_ssbcBytes;     // (g_ssbcMutex; fixed once set) our copy of the game's bytecode
+size_t g_ssbcSite[2] = {};            // (the same) the byte offsets of A and B
+ID3D11Device* g_ssbcDevice = nullptr; // (the same) the device the game made it on
+std::atomic<bool> g_ssbcReady{false}; // the source is kept and both sites found
+std::atomic<int> g_ssbcState{0};      // 0 not made yet, 1 ready, -1 not as expected (no copies)
+std::atomic<ID3D11ComputeShader*> g_ssbcGame[kSsbcObjects] = {};
+std::atomic<int> g_ssbcGameCount{0}; // (entries filled in order under g_ssbcMutex, then published)
+struct SsbcCopy
+{
+    std::atomic<uint64_t> key{0};                    // the literals' bits: x low, y high
+    std::atomic<ID3D11ComputeShader*> copy{nullptr}; // null = making it failed (not tried again)
+};
+SsbcCopy g_ssbcCopy[kSsbcCopies];
+std::atomic<int> g_ssbcCopyCount{0}; // (entries filled in order under g_ssbcMutex, then published)
+std::atomic<long long> g_ssbcBindsCopy{0}, g_ssbcBindsGame{0}, g_ssbcBindsNoCopy{0}, g_ssbcBindsDiffer{0};
+std::atomic<uint64_t> g_ssbcLastKey{0}; // the literals of the last bind with a copy
+
+constexpr uint64_t SsbcKey(uint32_t x, uint32_t y) { return static_cast<uint64_t>(x) | (static_cast<uint64_t>(y) << 32); }
+constexpr uint64_t kSsbcGameKey = SsbcKey(0xBF800000u, 0x3F800000u); // (-1, +1): the game's own literals, a centred frustum
+
+// The add literals for a frustum {hl, hr, vb, vt} (tangents, up-positive) and their key. False = degenerate.
+bool SsbcLiterals(const float fr[4], float* x, float* y, uint64_t* key)
+{
+    const float w = fr[1] - fr[0], h = fr[3] - fr[2];
+    if (!(w > 1e-4f) || !(h > 1e-4f) || !std::isfinite(w) || !std::isfinite(h))
+        return false;
+    *x = 2.0f * fr[0] / w;
+    *y = 2.0f * fr[3] / h;
+    if (!std::isfinite(*x) || !std::isfinite(*y))
+        return false;
+    uint32_t bx = 0, by = 0;
+    memcpy(&bx, x, sizeof(bx));
+    memcpy(&by, y, sizeof(by));
+    *key = SsbcKey(bx, by);
+    return true;
+}
+
+// The copy entry for a key (made or failed), -1 = none. Lock-free: the entries below the published count are complete.
+int FindSsbcCopy(uint64_t key)
+{
+    const int count = g_ssbcCopyCount.load(std::memory_order_acquire);
+    for (int i = 0; i < count; ++i)
+        if (g_ssbcCopy[i].key.load(std::memory_order_relaxed) == key)
+            return i;
+    return -1;
+}
+
+// The two sites, strictly (above): site[0] = A, site[1] = B (byte offsets of each run's first dword). False + why = not as
+// expected.
+bool FindSsbcSites(const std::vector<uint8_t>& d, size_t site[2], const char** why)
+{
+    static const uint32_t kA[10] = {0x00004002u, 0x40000000u, 0xC0000000u, 0u, 0u, 0x00004002u, 0xBF800000u, 0x3F800000u, 0u, 0u};
+    static const uint32_t kB[10] = {0x00004002u, 0u, 0u, 0x40000000u, 0xC0000000u, 0x00004002u, 0u, 0u, 0xBF800000u, 0x3F800000u};
+    const uint32_t* const seq[2] = {kA, kB};
+    for (int s = 0; s < 2; ++s)
+    {
+        const int hit = FindTokens(d, seq[s], 10, 0);
+        if (hit < 0)
+        {
+            *why = s ? "the samples' mad literals (B) aren't there" : "the centre pixel's mad literals (A) aren't there";
+            return false;
+        }
+        if (FindTokens(d, seq[s], 10, static_cast<size_t>(hit) + 4) >= 0)
+        {
+            *why = s ? "the samples' mad literals (B) are there more than once" : "the centre pixel's mad literals (A) are there more than once";
+            return false;
+        }
+        const size_t h = static_cast<size_t>(hit);
+        if (h < 20 || h + 72 > d.size()) // (the mad's opcode 20 bytes before, the mul's 8 dwords from h + 40)
+        {
+            *why = "a site is too near the bytecode's start or end";
+            return false;
+        }
+        uint32_t mad = 0, mul = 0, ops[3] = {};
+        memcpy(&mad, d.data() + h - 20, sizeof(mad));
+        memcpy(&mul, d.data() + h + 40, sizeof(mul));
+        memcpy(ops, d.data() + h + 60, sizeof(ops));
+        if (mad != 0x0F000032u)
+        {
+            *why = "a site isn't a mad's immediates (the token 5 dwords before isn't 0x0F000032)";
+            return false;
+        }
+        if (mul != 0x08000038u || ops[0] != 0x00208AE6u || ops[1] != 5u || ops[2] != 4u)
+        {
+            *why = "the instruction after a site isn't the mul by cb5[4].zwzz (ProjFoVScale)";
+            return false;
+        }
+        site[s] = h;
+    }
+    return true;
+}
+
+// The game made SSBC_ComputeAO_cs (HookedCreateComputeShader, the shader-making thread): the source kept the first time (its
+// bytecode, the device, the sites), every object kept (AddRef'd) for the bind's check.
+void NoteSsbc(ID3D11Device* d, const void* code, SIZE_T n, ID3D11ComputeShader* made)
+{
+    if (!made || !d || !MatchSsbc(code, n))
+        return;
+    std::lock_guard<std::mutex> lock(g_ssbcMutex);
+    const int count = g_ssbcGameCount.load(std::memory_order_relaxed);
+    for (int k = 0; k < count; ++k)
+        if (g_ssbcGame[k].load(std::memory_order_relaxed) == made)
+            return;
+    if (g_ssbcDevice && d != g_ssbcDevice)
+    {
+        static bool told = false;
+        if (!told)
+        {
+            told = true;
+            BPVR_LOG("AO (SSBC) eye's frustum: SSBC_ComputeAO_cs made (%p) on another device (%p; the copies are for %p) -- not swapped", static_cast<void*>(made),
+                     static_cast<void*>(d), static_cast<void*>(g_ssbcDevice));
+        }
+        return;
+    }
+    if (count >= kSsbcObjects)
+    {
+        static bool told = false;
+        if (!told)
+        {
+            told = true;
+            BPVR_LOG("AO (SSBC) eye's frustum: SSBC_ComputeAO_cs made (%p) -- more than %d SSBC objects: not swapped", static_cast<void*>(made), kSsbcObjects);
+        }
+        return;
+    }
+    if (!g_ssbcDevice)
+    {
+        g_ssbcDevice = d;
+        g_ssbcBytes.assign(static_cast<const uint8_t*>(code), static_cast<const uint8_t*>(code) + n);
+        uint8_t sum[16];
+        DxbcChecksum(g_ssbcBytes.data(), g_ssbcBytes.size(), sum);
+        const char* why = nullptr;
+        if (memcmp(sum, g_ssbcBytes.data() + 4, 16) != 0)
+            why = "our checksum of its bytecode isn't the game's";
+        else if (!FindSsbcSites(g_ssbcBytes, g_ssbcSite, &why) && !why)
+            why = "the sites weren't found";
+        if (why)
+        {
+            g_ssbcState.store(-1);
+            BPVR_LOG("AO (SSBC) eye's frustum: SSBC_ComputeAO_cs made (%p, %zu bytes) -- SKIPPED: %s; no copies, the game's AO stays", static_cast<void*>(made),
+                     static_cast<size_t>(n), why);
+        }
+        else
+        {
+            g_ssbcState.store(1);
+            g_ssbcReady.store(true, std::memory_order_release);
+            BPVR_LOG("AO (SSBC) eye's frustum: SSBC_ComputeAO_cs made (%p, %zu bytes): its (-1, 1) literals at bytes 0x%zX / 0x%zX (centre pixel x / y) and "
+                     "0x%zX / 0x%zX (samples z / w); a copy is made per off-centre frustum",
+                     static_cast<void*>(made), static_cast<size_t>(n), g_ssbcSite[0] + 24, g_ssbcSite[0] + 28, g_ssbcSite[1] + 32, g_ssbcSite[1] + 36);
+        }
+    }
+    else
+        BPVR_LOG("AO (SSBC) eye's frustum: SSBC_ComputeAO_cs made again (%p): %s", static_cast<void*>(made),
+                 g_ssbcReady.load() ? "the earlier copies serve it" : "no copies (skipped above)");
+    made->AddRef(); // (kept for the session: its address can't become another shader we'd swap; it holds its device)
+    g_ssbcGame[count].store(made, std::memory_order_release);
+    g_ssbcGameCount.store(count + 1, std::memory_order_release);
+}
+
+// A copy for these literals (g_ssbcMutex held, the source ready; the game thread): the four dwords set, the container's
+// checksum recomputed, made through the original CreateComputeShader on the game's device. A failure is kept (no retry).
+void MakeSsbcCopy(uint64_t key, float x, float y)
+{
+    if (FindSsbcCopy(key) >= 0)
+        return; // (made meanwhile)
+    const int count = g_ssbcCopyCount.load(std::memory_order_relaxed);
+    if (count >= kSsbcCopies)
+    {
+        static bool told = false;
+        if (!told)
+        {
+            told = true;
+            BPVR_LOG("AO (SSBC) eye's frustum: more than %d frusta this session -- x %.6f y %.6f gets no copy (the game's AO for it)", kSsbcCopies, x, y);
+        }
+        return;
+    }
+    std::vector<uint8_t> copy = g_ssbcBytes;
+    memcpy(copy.data() + g_ssbcSite[0] + 24, &x, sizeof(x));
+    memcpy(copy.data() + g_ssbcSite[0] + 28, &y, sizeof(y));
+    memcpy(copy.data() + g_ssbcSite[1] + 32, &x, sizeof(x));
+    memcpy(copy.data() + g_ssbcSite[1] + 36, &y, sizeof(y));
+    DxbcChecksum(copy.data(), copy.size(), copy.data() + 4);
+    ID3D11ComputeShader* cs = nullptr;
+    const unsigned long long t0 = GetTickCount64();
+    const HRESULT hr = g_createCs && g_ssbcDevice ? g_createCs(g_ssbcDevice, copy.data(), copy.size(), nullptr, &cs) : E_FAIL;
+    const unsigned long long ms = GetTickCount64() - t0;
+    ID3D11ComputeShader* made = SUCCEEDED(hr) ? cs : nullptr;
+    SsbcCopy& e = g_ssbcCopy[count];
+    e.key.store(key, std::memory_order_relaxed);
+    e.copy.store(made, std::memory_order_relaxed);
+    g_ssbcCopyCount.store(count + 1, std::memory_order_release);
+    BPVR_LOG("AO (SSBC) eye's frustum: copy %d for x %.6f y %.6f (%08X %08X) %s (%08lX, %llu ms)", count + 1, x, y, static_cast<unsigned>(key & 0xFFFFFFFFu),
+             static_cast<unsigned>(key >> 32), made ? "made" : "FAILED -- the game's AO for this frustum, not tried again", static_cast<unsigned long>(hr), ms);
 }
 
 // THERMAL SHADERS (settings::kSaveThermalShaders; 2026-12-13, toward no thermal glow on the player's own body). Static
@@ -906,14 +1315,117 @@ void SaveThermalShader(const void* code, SIZE_T n)
     g_thermalCv.notify_one();
 }
 
+// PREVIOUS-CAMERA SHADER SCAN (2026-12-18; diagnostic D of the AER same-eye motion vectors build, aerconst.cpp; user: "Fix them
+// next", after "the hands and gun are a bit shimmery ... like they aren't always there" in AER with motion vectors ignored).
+// The patch writes the same eye's previous camera into cb_g_Pass (cb2) rows 4-5 (@64 m_PrevViewTranslationPrecise), 32-35
+// (@512 m_PrevFrameViewProj), 36-39 (@576 m_PrevViewNoTranslationProj) and 53 (@848 m_PrevViewTranslation). The offline scans
+// (the engine container, the forge extraction) found only vertex shaders reading them -- but the extraction matched 68 of 100
+// live pixel shaders, so every shader the game really makes is read here (dxbc::ReadsCbRows): CreateVertexShader (device slot
+// 12, hooked for this; read only), CreatePixelShader and CreateComputeShader. Each bytecode once (its checksum, size and
+// stage); a vertex shader also says whether a TEXCOORD output (or SV_Position: a pass drawn with the previous camera) is
+// written from those rows. Frame(): a line every 30 s while the counts change (40 a session) -- expected VS n, PS/CS 0.
+constexpr uint32_t kPrevCameraRows[] = {4, 5, 32, 33, 34, 35, 36, 37, 38, 39, 53};
+constexpr int kPrevCameraRowCount = static_cast<int>(sizeof(kPrevCameraRows) / sizeof(kPrevCameraRows[0]));
+std::mutex g_prevCamMutex;
+std::unordered_set<uint64_t> g_prevCamSeen; // (each bytecode once)
+std::string g_prevCamFirst[2];              // the first unexpected ones: [0] PS / CS readers (4), [1] VS writing SV_Position (2) -- "PS name size B", ...
+int g_prevCamFirstCount[2] = {};            // (under g_prevCamMutex)
+std::atomic<int> g_prevCamScanned[3] = {}; // [0] VS, [1] PS, [2] CS: bytecodes read
+std::atomic<int> g_prevCamReaders[3] = {}; // ... that read one of the rows
+std::atomic<int> g_prevCamDynamic[3] = {}; // ... that read none directly but index cb2 by a register (rows unknown)
+std::atomic<int> g_prevCamTexcoord{0}, g_prevCamPosition{0}, g_prevCamUnread{0}; // VS readers writing a TEXCOORD / SV_Position from them; bytecode not walked
+
+void ScanPrevCamera(int stage, const void* code, SIZE_T n)
+{
+    if (!code || n < 20 || stage < 0 || stage > 2)
+        return;
+    uint64_t sum[2] = {};
+    memcpy(sum, static_cast<const uint8_t*>(code) + 4, sizeof(sum)); // (the DXBC checksum; sum[0] = the SHADER IDS id)
+    const uint64_t key = (sum[0] ^ (sum[1] * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(n) << 32)) + static_cast<uint64_t>(stage);
+    {
+        std::lock_guard<std::mutex> lock(g_prevCamMutex);
+        if (g_prevCamSeen.size() >= 100000 || !g_prevCamSeen.insert(key).second)
+            return;
+    }
+    const dxbc::CbRowReads r = dxbc::ReadsCbRows(code, n, 2, kPrevCameraRows, kPrevCameraRowCount, stage == 0);
+    g_prevCamScanned[stage].fetch_add(1, std::memory_order_relaxed);
+    if (!r.parsed)
+    {
+        g_prevCamUnread.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (r.reads <= 0)
+    {
+        if (r.dynamic > 0)
+            g_prevCamDynamic[stage].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    g_prevCamReaders[stage].fetch_add(1, std::memory_order_relaxed);
+    if (stage == 0)
+    {
+        if (r.texcoordFrom)
+            g_prevCamTexcoord.fetch_add(1, std::memory_order_relaxed);
+        if (r.positionFrom)
+            g_prevCamPosition.fetch_add(1, std::memory_order_relaxed);
+        if (!r.positionFrom)
+            return; // (expected: the velocity families)
+    }
+    // Unexpected (a pixel / compute shader; a vertex shader placing its vertices with the previous camera -- best effort, see
+    // dxbc.cpp): named in the line.
+    char one[112];
+    const char* name = stage == 1 ? ShaderIdName(sum[0]) : "";
+    const char* kind = stage == 0 ? "VS" : stage == 1 ? "PS" : "CS";
+    if (*name)
+        snprintf(one, sizeof(one), "%s %s %zu B", kind, name, static_cast<size_t>(n));
+    else
+        snprintf(one, sizeof(one), "%s %016llX %zu B", kind, static_cast<unsigned long long>(sum[0]), static_cast<size_t>(n));
+    const int list = stage == 0 ? 1 : 0;
+    std::lock_guard<std::mutex> lock(g_prevCamMutex);
+    if (g_prevCamFirstCount[list] < (list ? 2 : 4))
+    {
+        if (g_prevCamFirstCount[list]++)
+            g_prevCamFirst[list] += ", ";
+        g_prevCamFirst[list] += one;
+    }
+}
+
+using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
+CreateVertexShaderFn g_createVs = nullptr;
+HRESULT STDMETHODCALLTYPE HookedCreateVertexShader(ID3D11Device* d, const void* code, SIZE_T n, ID3D11ClassLinkage* link, ID3D11VertexShader** out)
+{
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+        return g_createVs(d, code, n, link, out);
+    const HRESULT hr = g_createVs(d, code, n, link, out);
+    if (SUCCEEDED(hr) && out && *out)
+        ScanPrevCamera(0, code, n); // (PREVIOUS-CAMERA SHADER SCAN)
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE HookedCreateComputeShader(ID3D11Device* d, const void* code, SIZE_T n, ID3D11ClassLinkage* link, ID3D11ComputeShader** out)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+        return g_createCs(d, code, n, link, out);
     const HRESULT hr = g_createCs(d, code, n, link, out);
     const long long made = g_createdCs.fetch_add(1, std::memory_order_relaxed) + 1;
     if (SUCCEEDED(hr) && out && *out)
     {
+        ScanPrevCamera(2, code, n); // (PREVIOUS-CAMERA SHADER SCAN, 2026-12-18)
         NoteHeatShader(MatchHeat(code, n, "cs"), *out, made);
         aerconst::OnShaderMade(code, n, *out); // (AER CONSTANTS: temporal pass census)
+        NoteSsbc(d, code, n, *out); // (SSBC AO: EYE'S FRUSTUM: the AO shader's bytecode, device and object kept, 2026-12-18)
+        if (const int si = MatchSharpen(code, n); si >= 0) // (GAME SHARPENING SHADERS)
+        {
+            int r = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_trackMutex);
+                r = Track(g_sharpenShader[si], g_sharpenOld[si], static_cast<IUnknown*>(*out));
+            }
+            if (r == 1)
+                BPVR_LOG("colour log: game sharpening shader %s_cs made (%p)", kSharpenNames[si], reinterpret_cast<void*>(*out));
+            else if (r != 0)
+                BPVR_LOG("colour log: game sharpening shader %s_cs made again (%p)%s", kSharpenNames[si], reinterpret_cast<void*>(*out),
+                         r > 0 ? ": the new one is current, the older one still recognised" : " -- too many times: not tracked");
+        }
     }
     return hr;
 }
@@ -923,6 +1435,8 @@ std::mutex g_psIdMutex;
 std::unordered_map<void*, uint64_t> g_psId;
 HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* code, SIZE_T n, ID3D11ClassLinkage* link, ID3D11PixelShader** out)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+        return g_createPs(d, code, n, link, out);
     TakePrints(); // (validation calls too: the DLL is only loaded during them)
     const HRESULT hr = g_createPs(d, code, n, link, out);
     g_created.fetch_add(1, std::memory_order_relaxed);
@@ -936,7 +1450,10 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
             g_psId[*out] = id;
         }
         NoteHeatShader(MatchHeat(code, n, "ps"), *out, g_created.load()); // (THERMAL HEAT SHADERS)
+        ScanPrevCamera(1, code, n); // (PREVIOUS-CAMERA SHADER SCAN, 2026-12-18)
         aerconst::OnShaderMade(code, n, *out); // (AER CONSTANTS: temporal pass census)
+        vrs::NoteShader(code, n, *out); // (VRS: ALPHA-TESTED AT FULL RATE: discard / depth / coverage flagged, 2026-12-18)
+        NoteTaaHistory(d, code, n, *out); // (TAA HISTORY IN MOTION: the patched copies of a TAA shader, 2026-12-18)
         NoteThermalV(d, MatchThermalV(code, n), code, n, *out); // (THERMAL MODES: white hot / black hot copies)
         SaveThermalShader(code, n); // (THERMAL SHADERS: the ones with a thermal branch, for offline reading)
         if (const int bi = MatchBlur(code, n); bi >= 0)
@@ -1167,6 +1684,8 @@ void NoteAlloc(unsigned w, unsigned h, unsigned fmt, unsigned arr, long long byt
 
 HRESULT STDMETHODCALLTYPE HookedCreateTexture2D(ID3D11Device* d, const D3D11_TEXTURE2D_DESC* desc, const D3D11_SUBRESOURCE_DATA* init, ID3D11Texture2D** out)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+        return g_createTex2d(d, desc, init, out);
     const HRESULT hr = g_createTex2d(d, desc, init, out);
     if (SUCCEEDED(hr) && desc && out)
     {
@@ -1186,6 +1705,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateTexture2D(ID3D11Device* d, const D3D11_TEX
 
 HRESULT STDMETHODCALLTYPE HookedCreateBuffer(ID3D11Device* d, const D3D11_BUFFER_DESC* desc, const D3D11_SUBRESOURCE_DATA* init, ID3D11Buffer** out)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+        return g_createBuf(d, desc, init, out);
     const HRESULT hr = g_createBuf(d, desc, init, out);
     if (SUCCEEDED(hr) && desc && out)
         NoteAlloc(desc->ByteWidth, 1, 0, 1, desc->ByteWidth, reinterpret_cast<uintptr_t>(_ReturnAddress()), true);
@@ -1209,6 +1730,13 @@ void WatchDevice(IUnknown* unknown)
     TakePrintsFromFile(); // (the game's DLL is already gone by now: read the file)
     if (MH_CreateHook(vt[18], reinterpret_cast<void*>(&HookedCreateComputeShader), reinterpret_cast<void**>(&g_createCs)) == MH_OK)
         MH_EnableHook(vt[18]); // (THERMAL HEAT SHADERS: CreateComputeShader)
+    {
+        // PREVIOUS-CAMERA SHADER SCAN (2026-12-18): CreateVertexShader (vtable 12), read only.
+        MH_STATUS vs = MH_CreateHook(vt[12], reinterpret_cast<void*>(&HookedCreateVertexShader), reinterpret_cast<void**>(&g_createVs));
+        if (vs == MH_OK)
+            vs = MH_EnableHook(vt[12]);
+        BPVR_LOG("previous-camera shader scan: CreateVertexShader watch %s", vs == MH_OK ? "on" : MH_StatusToString(vs));
+    }
     {
         MH_STATUS ss = MH_CreateHook(vt[7], reinterpret_cast<void*>(&HookedCreateSrv), reinterpret_cast<void**>(&g_createSrv));
         if (ss == MH_OK)
@@ -1316,6 +1844,86 @@ ID3D11PixelShader* ThermalModeShader(ID3D11PixelShader* ps)
     return nullptr;
 }
 
+// TAA HISTORY IN MOTION (2026-12-18): the patched copy to bind in place of the game's TAA shader (null = the game's own) while
+// settings::kTaaMotionHistory is set. Every PSSetShader while it is set (hudeye.cpp), any thread.
+ID3D11PixelShader* TaaHistoryShader(ID3D11PixelShader* ps)
+{
+    const int mode = settings::kTaaMotionHistory;
+    if (!ps || mode < 1 || mode > 2)
+        return nullptr;
+    const int count = g_taaHistCount.load(std::memory_order_acquire);
+    for (int k = 0; k < count; ++k)
+        if (g_taaHist[k].game.load(std::memory_order_relaxed) == ps)
+        {
+            ID3D11PixelShader* copy = g_taaHist[k].copy[mode - 1].load(std::memory_order_relaxed);
+            g_taaHistBinds.fetch_add(1, std::memory_order_relaxed);
+            if (copy)
+                g_taaHistSwaps.fetch_add(1, std::memory_order_relaxed);
+            return copy;
+        }
+    return nullptr;
+}
+
+// SSBC AO: EYE'S FRUSTUM (2026-12-18): the game thread, every frame update (stereo.cpp) -- the copies for these frusta made if
+// missing (cheap when they are there: a lock-free look-up per frustum). Not while the setting is off.
+void PrepareSsbc(const float frusta[][4], int count)
+{
+    if (!settings::kSsbcFix || !frusta || count <= 0 || !g_ssbcReady.load(std::memory_order_acquire))
+        return;
+    for (int i = 0; i < count; ++i)
+    {
+        float x = 0.0f, y = 0.0f;
+        uint64_t key = 0;
+        if (!SsbcLiterals(frusta[i], &x, &y, &key) || key == kSsbcGameKey || FindSsbcCopy(key) >= 0)
+            continue; // (degenerate; centred: the game's own; or made / tried already)
+        std::lock_guard<std::mutex> lock(g_ssbcMutex);
+        MakeSsbcCopy(key, x, y);
+    }
+}
+
+// SSBC AO: EYE'S FRUSTUM: every CSSetShader while the setting is on (culltrace.cpp), any thread -- the copy for the frustum
+// rendering now in place of the game's SSBC object, null = bind the game's.
+ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* cs)
+{
+    if (!cs || !settings::kSsbcFix)
+        return nullptr;
+    const int objects = g_ssbcGameCount.load(std::memory_order_acquire);
+    bool ssbc = false;
+    for (int k = 0; k < objects && !ssbc; ++k)
+        ssbc = g_ssbcGame[k].load(std::memory_order_relaxed) == cs;
+    if (!ssbc)
+        return nullptr;
+    float fr[4] = {}, x = 0.0f, y = 0.0f;
+    bool aer = false;
+    uint64_t key = 0;
+    if (!g_ssbcReady.load(std::memory_order_acquire) || !stereo::ViewFrustum(0, fr, &aer) || !SsbcLiterals(fr, &x, &y, &key) || key == kSsbcGameKey)
+    {
+        g_ssbcBindsGame.fetch_add(1, std::memory_order_relaxed); // (no copies at all, no stereo, or a centred frustum)
+        return nullptr;
+    }
+    if (!aer)
+    {
+        // Two-view: which view's pass this is can't be told here -- the copy only while both views render the same frustum.
+        float fr1[4] = {}, x1 = 0.0f, y1 = 0.0f;
+        uint64_t key1 = 0;
+        if (!stereo::ViewFrustum(1, fr1, nullptr) || !SsbcLiterals(fr1, &x1, &y1, &key1) || key1 != key)
+        {
+            g_ssbcBindsDiffer.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+    }
+    const int i = FindSsbcCopy(key);
+    ID3D11ComputeShader* copy = i >= 0 ? g_ssbcCopy[i].copy.load(std::memory_order_relaxed) : nullptr;
+    if (!copy)
+    {
+        g_ssbcBindsNoCopy.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    g_ssbcBindsCopy.fetch_add(1, std::memory_order_relaxed);
+    g_ssbcLastKey.store(key, std::memory_order_relaxed);
+    return copy;
+}
+
 void OnPixelShader(ID3D11PixelShader* ps)
 {
     OnPixelShaderNv(ps);
@@ -1412,6 +2020,21 @@ bool IsGamma(int i) { return strstr(kLightingNames[i], "GammaOnly") != nullptr; 
 // on, so the normal lighting pass outside the lenses still shows heat: only NV is split)
 bool IsLensVariant(int v) { return v >= 0 && v < kLighting && IsNv(v); }
 
+// VIGNETTE (2026-12-17): a vignette variant's plain twin -- HDRLighting_VIG -> HDRLighting, _VIG_LUT -> _LUT and the same
+// for HDRDisplay_ (the analysis' disassembly: each pair declares the same inputs, samplers, constant buffers and output;
+// only the vignette's few instructions differ) -- or -1 when v isn't one.
+int PlainTwin(int v)
+{
+    switch (v)
+    {
+    case 3: return 0;   // HDRLighting_VIG -> HDRLighting
+    case 4: return 2;   // HDRLighting_VIG_LUT -> HDRLighting_LUT
+    case 11: return 8;  // HDRDisplay_HDRLighting_VIG -> HDRDisplay_HDRLighting
+    case 12: return 10; // HDRDisplay_HDRLighting_VIG_LUT -> HDRDisplay_HDRLighting_LUT
+    default: return -1;
+    }
+}
+
 ID3D11PixelShader* NormalFor(int v)
 {
     if (v < 0 || v >= kLighting)
@@ -1420,7 +2043,47 @@ ID3D11PixelShader* NormalFor(int v)
     int n = g_lastNormal[family].load(std::memory_order_relaxed);
     if (n < 0)
         n = family ? 8 : 0; // (HDRDisplay_HDRLighting / HDRLighting: never seen this session)
+    if (!settings::kVignette) // (VIGNETTE off: the plain twin around the lenses too, when the game made it)
+        if (const int t = PlainTwin(n); t >= 0)
+            if (ID3D11PixelShader* plain = g_lightingPs[t].load(std::memory_order_relaxed))
+                return plain;
     return g_lightingPs[n].load(std::memory_order_relaxed);
+}
+
+ID3D11PixelShader* NoVignetteShader(ID3D11PixelShader* ps)
+{
+    if (settings::kVignette || !ps)
+        return nullptr;
+    const int v = LightingVariant(ps);
+    const int t = PlainTwin(v);
+    if (t < 0)
+        return nullptr;
+    ID3D11PixelShader* plain = g_lightingPs[t].load(std::memory_order_relaxed);
+    static std::atomic<int> logged{0};
+    const int key = (v + 1) * 2 + (plain ? 0 : 1);
+    if (logged.exchange(key) != key)
+        BPVR_LOG("vignette: %s bound -> %s", kLightingNames[v],
+                 plain ? kLightingNames[t] : "NO plain twin made by the game yet: the vignette stays");
+    return plain;
+}
+
+int SharpenShader(void* cs)
+{
+    if (!cs)
+        return -1;
+    for (int i = 0; i < kSharpen; ++i)
+        if (g_sharpenShader[i].load(std::memory_order_relaxed) == cs)
+            return i;
+    if (g_anyOlder.load(std::memory_order_relaxed))
+        for (int i = 0; i < kSharpen; ++i)
+            if (IsOlder(g_sharpenOld[i], cs))
+                return i;
+    return -1;
+}
+
+const char* SharpenName(int i)
+{
+    return i >= 0 && i < kSharpen ? kSharpenNames[i] : "";
 }
 
 // THERMAL HEAT SHADERS: every CSSetShader (culltrace.cpp's hook).
@@ -1449,6 +2112,7 @@ void OnLightingDraw(ID3D11DeviceContext* c, int v, unsigned count, char kind)
 {
     if (v < 0 || v >= kLighting)
         return;
+    gradelog::OnLightingDraw(c, v, kLightingNames[v], IsFillVariant(v)); // (COLOUR AND GRAIN LOG: the tone map's constants, every 5 s)
     // (2026-12-11: night vision / thermal on = their lighting variant drawn -- the PSSetShader check followed only the
     // first NV variant made, HDRDisplay_..._NV, which the game doesn't use in SDR)
     if (IsNv(v))
@@ -1630,6 +2294,122 @@ void Frame()
             ++logs;
             next = GetTickCount64() + 5000;
             BPVR_LOG("night vision: on, %d NV pass(es) in the last frame%s", g_nvUsesLast.load(), ThermalOn() ? " (thermal on)" : "");
+        }
+    }
+    {
+        // TAA HISTORY IN MOTION (2026-12-18): every 10 s while set (400 lines a session); the row's note.
+        static unsigned long long next = 0;
+        static int logs = 0;
+        const unsigned long long now = GetTickCount64();
+        if (now >= next)
+        {
+            next = now + 10000;
+            const long long binds = g_taaHistBinds.exchange(0), swaps = g_taaHistSwaps.exchange(0);
+            const int mode = settings::kTaaMotionHistory, objects = g_taaHistCount.load(), patched = g_taaHistPatched.load(),
+                      skipped = g_taaHistSkipped.load();
+            if (mode >= 1 && mode <= 2 && logs < 400)
+            {
+                ++logs;
+                BPVR_LOG("TAA history in motion (10 s): %s -- %lld TAA binds, %lld swapped to the patched copy (%d TAA shader objects known, %d bytecodes "
+                         "patched, %d skipped)%s",
+                         settings::kTaaMotionHistoryNames[mode], binds, swaps, objects, patched, skipped,
+                         logs == 400 ? " -- the last of these lines this session" : "");
+            }
+            if (mode < 1 || mode > 2)
+                snprintf(settings::gTaaMotionNote, sizeof(settings::gTaaMotionNote), "%d TAA shaders patched (ready)", patched);
+            else
+                snprintf(settings::gTaaMotionNote, sizeof(settings::gTaaMotionNote), "%lld of %lld TAA binds swapped / 10 s", swaps, binds);
+        }
+    }
+    {
+        // SSBC AO: EYE'S FRUSTUM (2026-12-18): every 10 s while set and the AO ran (one more line when it stops; 400 lines a
+        // session); the row's note.
+        static unsigned long long next = 0;
+        static int logs = 0;
+        static bool ran = false;
+        const unsigned long long now = GetTickCount64();
+        if (now >= next)
+        {
+            next = now + 10000;
+            const long long withCopy = g_ssbcBindsCopy.exchange(0), withGame = g_ssbcBindsGame.exchange(0), noCopy = g_ssbcBindsNoCopy.exchange(0),
+                            differ = g_ssbcBindsDiffer.exchange(0);
+            const long long binds = withCopy + withGame + noCopy + differ;
+            const uint64_t key = g_ssbcLastKey.load(std::memory_order_relaxed);
+            const uint32_t bx = static_cast<uint32_t>(key), by = static_cast<uint32_t>(key >> 32);
+            float x = 0.0f, y = 0.0f;
+            memcpy(&x, &bx, sizeof(x));
+            memcpy(&y, &by, sizeof(y));
+            const int state = g_ssbcState.load(), entries = g_ssbcCopyCount.load(std::memory_order_acquire);
+            int copies = 0; // (the entries whose copy was made; the rest failed)
+            for (int i = 0; i < entries; ++i)
+                copies += g_ssbcCopy[i].copy.load(std::memory_order_relaxed) ? 1 : 0;
+            if (settings::kSsbcFix && (binds > 0 || ran) && logs < 400)
+            {
+                ++logs;
+                char lit[48] = "";
+                if (withCopy > 0)
+                    snprintf(lit, sizeof(lit), " (x %.4f y %.4f)", x, y);
+                BPVR_LOG("AO (SSBC) eye's frustum (10 s): %lld binds with the copy%s, %lld with the game's (%lld no stereo / a centred frustum, %lld no copy for "
+                         "the frustum, %lld the two views' frusta differ); %d copies made this session, %d failed%s",
+                         withCopy, lit, withGame + noCopy + differ, withGame, noCopy, differ, copies, entries - copies,
+                         logs == 400 ? " -- the last of these lines this session" : "");
+            }
+            ran = binds > 0;
+            char* note = settings::gSsbcNote;
+            const size_t cap = sizeof(settings::gSsbcNote);
+            if (!g_ssbcPrint[0].have)
+                snprintf(note, cap, "no SSBC AO shader in the container");
+            else if (state == 0)
+                snprintf(note, cap, "AO shader not made yet");
+            else if (state < 0)
+                snprintf(note, cap, "AO shader not as expected: the game's");
+            else if (!settings::kSsbcFix)
+                snprintf(note, cap, "off (%d copies made)", copies);
+            else if (withCopy > 0)
+                snprintf(note, cap, "copy: %lld of %lld AO binds / 10 s (y %.3f)", withCopy, binds, y);
+            else if (noCopy > 0)
+                snprintf(note, cap, "no copy for this frustum: the game's");
+            else if (differ > 0)
+                snprintf(note, cap, "the two views' frusta differ: the game's");
+            else if (binds > 0)
+                snprintf(note, cap, "no off-centre frustum now");
+            else
+                snprintf(note, cap, "SSBC AO not running (%d copies made)", copies);
+        }
+    }
+    {
+        // PREVIOUS-CAMERA SHADER SCAN (2026-12-18; diagnostic D): every 30 s while the counts changed (40 lines a session).
+        static unsigned long long next = 0;
+        static int lastScanned = 0, logs = 0;
+        const unsigned long long now = GetTickCount64();
+        if (now >= next)
+        {
+            next = now + 30000;
+            int scanned[3], readers[3], dynamic[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                scanned[k] = g_prevCamScanned[k].load(std::memory_order_relaxed);
+                readers[k] = g_prevCamReaders[k].load(std::memory_order_relaxed);
+                dynamic[k] = g_prevCamDynamic[k].load(std::memory_order_relaxed);
+            }
+            const int all = scanned[0] + scanned[1] + scanned[2];
+            if (all != lastScanned && logs < 40)
+            {
+                lastScanned = all;
+                ++logs;
+                std::string first, firstVs;
+                {
+                    std::lock_guard<std::mutex> lock(g_prevCamMutex);
+                    first = g_prevCamFirst[0];
+                    firstVs = g_prevCamFirst[1];
+                }
+                BPVR_LOG("runtime shaders reading the previous camera (cb_g_Pass rows 4-5, 32-39, 53; 30 s): VS %d of %d made (%d write a TEXCOORD "
+                         "from them, %d SV_Position%s%s -- best effort), PS/CS %d (expected 0; PS %d of %d, CS %d of %d)%s%s; cb2 indexed by a "
+                         "register, rows unknown: VS %d, PS %d, CS %d; bytecode not readable %d%s",
+                         readers[0], scanned[0], g_prevCamTexcoord.load(), g_prevCamPosition.load(), firstVs.empty() ? "" : ": ", firstVs.c_str(),
+                         readers[1] + readers[2], readers[1], scanned[1], readers[2], scanned[2], first.empty() ? "" : ": first ", first.c_str(),
+                         dynamic[0], dynamic[1], dynamic[2], g_prevCamUnread.load(), logs == 40 ? " -- the last of these lines this session" : "");
+            }
         }
     }
     // (the d-pad log: what a press did to the night vision, ~1.2 s later -- the NVG flips down first)

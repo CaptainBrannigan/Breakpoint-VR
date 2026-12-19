@@ -2,6 +2,7 @@
 
 #include "aerconst.h"
 #include "culltrace.h"
+#include "dlss.h" // (DLSS / DLAA, 2026-12-18: the own-work guard)
 
 #include "log.h"
 #include "settings.h"
@@ -26,8 +27,12 @@
 // build gives (-(hr - hl) / 2, -(vt - vb) / 2). The scales are the same either way.
 // Here: the 1280-byte constant buffer is caught on its WRITE_DISCARD Map / Unmap (or UpdateSubresource), recognised
 // by tileCountAndSize (int4) matching tileCountAndSizeFloat, and compared with the frustum stereo.cpp gave the main
-// view this frame. kSunTileFix (alternating-eye only: one view renders, with the latest callback's eye) replaces
+// view this frame. kSunTileFix (alternating eye: one view renders, with the latest callback's eye) replaces
 // .xy with the eye's own values, but only when the game's are exactly the centred ones -- so it can't correct twice.
+// (2026-12-18, ROW TRIM; user: "Trim it next") Two views too: their frustum was centred (the eye's values ARE the centred ones,
+// nothing to correct), but the trim makes it off-centre vertically ([-halfH, halfH] x [-halfV, vtTrim], stereo.cpp). Both
+// views share that one frustum -- the same trimmed vertical, horizontal centred -- so the main view's (ViewFrustum(0)) is
+// right for either view's upload. Untrimmed nothing changes (centred: the eye's values match, no correction).
 
 namespace bpvr::suntiles {
 namespace {
@@ -66,8 +71,10 @@ constexpr int kPending = 4;
 thread_local PendingMap t_maps[kPending] = {};
 thread_local int t_mapCount = 0;
 
-// The written data of a candidate on its way to the GPU: the sun tile constants here, the rest to aerconst.cpp.
-void Dispatch(void* data, UINT size, bool viaUpdate);
+// The written data of a candidate on its way to the GPU: the sun tile constants here, the rest to aerconst.cpp. (2026-12-18,
+// AER: MOTION VECTORS PER EYE) dst = the buffer it goes to: aerconst keeps each cb_g_Pass buffer's last upload for its
+// diagnostic C (the G-buffer's bound cb2 looked up).
+void Dispatch(void* data, UINT size, bool viaUpdate, ID3D11Resource* dst);
 
 // This 10 s window (any thread).
 std::atomic<long long> g_seen{0}, g_viaUpdate{0}, g_centred{0}, g_eye{0}, g_neither{0}, g_corrected{0}, g_noFrustum{0};
@@ -119,8 +126,7 @@ void Process(void* data, bool viaUpdate)
         g_lastGame[k].store(f[k], std::memory_order_relaxed);
     }
     float fr[4];
-    bool aer = false;
-    if (!stereo::ViewFrustum(0, fr, &aer))
+    if (!stereo::ViewFrustum(0, fr, nullptr)) // (AER or two views: ROW TRIM above)
     {
         g_noFrustum.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -139,7 +145,7 @@ void Process(void* data, bool viaUpdate)
         g_centred.fetch_add(1, std::memory_order_relaxed);
     else
         g_neither.fetch_add(1, std::memory_order_relaxed);
-    if (settings::kSunTileFix && aer && isCentred && !isEye)
+    if (settings::kSunTileFix && isCentred && !isEye) // (2026-12-18: two views too -- ROW TRIM above)
     {
         f[0] = eyeX;
         f[1] = eyeY;
@@ -155,16 +161,24 @@ MapFn g_deferredMap = nullptr;
 UnmapFn g_unmap[2] = {};
 UpdateFn g_update[2] = {};
 
-void Dispatch(void* data, UINT size, bool viaUpdate)
+void Dispatch(void* data, UINT size, bool viaUpdate, ID3D11Resource* dst)
 {
     if (size == kConstantsSize)
         Process(data, viaUpdate);
     else
-        aerconst::OnUpload(size, data); // (AER CONSTANTS)
+        aerconst::OnUpload(size, data, dst); // (AER CONSTANTS; 2026-12-18 MV PER EYE: and its buffer)
 }
 
+// DLSS / DLAA (2026-12-18; dlss.cpp): the Map / Unmap / UpdateSubresource made inside the mod's DLSS / NGX work
+// (dlss::InOwnWork: NGX's own uploads, the mod's motion-vector constants) go straight to D3D -- never taken for the game's
+// constants here or in aerconst.cpp (its Map is passed the same way by readback.cpp's hook, so no pending map is left).
 template <int K> void STDMETHODCALLTYPE UnmapDetour(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub)
 {
+    if (dlss::InOwnWork())
+    {
+        g_unmap[K](c, res, sub);
+        return;
+    }
     culltrace::BeforeUnmap(res); // (CULLING TRACE: the discard map's data, while a trace runs)
     if (res && t_mapCount > 0)
         for (int i = t_mapCount - 1; i >= 0; --i)
@@ -175,7 +189,7 @@ template <int K> void STDMETHODCALLTYPE UnmapDetour(ID3D11DeviceContext* c, ID3D
                     t_maps[j] = t_maps[j + 1];
                 --t_mapCount;
                 if (m.data)
-                    Dispatch(m.data, m.size, false);
+                    Dispatch(m.data, m.size, false, m.res);
                 break;
             }
     g_unmap[K](c, res, sub);
@@ -185,13 +199,18 @@ template <int K>
 void STDMETHODCALLTYPE UpdateDetour(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT sub, const D3D11_BOX* box, const void* src,
                                     UINT rowPitch, UINT depthPitch)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_update[K](c, dst, sub, box, src, rowPitch, depthPitch);
+        return;
+    }
     culltrace::BeforeUpdate(dst, box, src); // (CULLING TRACE)
     if (dst && src && !box)
         if (const UINT size = CandidateSize(dst); size && size <= kMaxCopy)
         {
             alignas(16) unsigned char copy[kMaxCopy];
             memcpy(copy, src, size);
-            Dispatch(copy, size, true);
+            Dispatch(copy, size, true, dst);
             g_update[K](c, dst, sub, box, copy, rowPitch, depthPitch);
             return;
         }
@@ -201,6 +220,8 @@ void STDMETHODCALLTYPE UpdateDetour(ID3D11DeviceContext* c, ID3D11Resource* dst,
 HRESULT STDMETHODCALLTYPE DeferredMapDetour(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub, D3D11_MAP type, UINT flags,
                                             D3D11_MAPPED_SUBRESOURCE* out)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+        return g_deferredMap(c, res, sub, type, flags, out);
     const HRESULT hr = g_deferredMap(c, res, sub, type, flags, out);
     AfterMap(res, type, hr, out);
     return hr;

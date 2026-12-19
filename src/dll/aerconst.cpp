@@ -2,12 +2,16 @@
 
 #include "game.h"
 #include "log.h"
+#include "rendersize.h" // (2026-12-18, MV PER EYE diagnostic C: the uploads while the G-buffer is bound)
 #include "settings.h"
 #include "stereo.h"
 #include "taa.h"
 
 #include <windows.h>
 
+#include "dlss.h" // (DLSS / DLAA, 2026-12-18: the TAA run's constants handed on)
+
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -39,12 +43,16 @@
 //  - cb_g_TemporalAA_Constants (192): FullResSize @80 / Inv @88, LowResSize @96 / Inv @104 (recognised by size x inv = 1),
 //    SubPixelJitter @112, MaxViewDepthParams @160, NoMotionVector @188. TemporalAA_ColorBoxYCoCg_Clip_ps: a pixel whose
 //    closest depth >= .x / .z takes the reprojection matrix (per eye, taa.cpp Hook3), a nearer one the motion texture t14.
+//    (2026-12-18 correction: that matrix path is only the sky; every other pixel takes the t14 velocity when it is non-zero,
+//    else the camera reprojection at the closest-depth texel. FUNCTION_MAP.md "Stereo clarity".)
 //    B1 (kAerTaaNoMotion): .x = 0 (and .z = 1 if it was 0 or not finite: 0 / 0 would send every pixel to the motion
 //    vectors) -- every pixel reprojected with the camera. NOT NoMotionVector: that zeroes the velocity = no reprojection.
 //  - cb_BentNormal (320): DynamicResolutionRatio @128 / Inv @132, Size @224, TexelSize @232, CameraFar @260 (recognised by
 //    those), UseTemporalFilter @292. B3 (kAerSsbnTemporalOff): UseTemporalFilter = 0.
 // Samples (8 frames, at each stereo start / AER switch after 2 s, then every 60 s): the pass constants' previous matrices
 // against the last frame's current ones, cb_g_Frame's fog / AA jitter, the TAA's SubPixelJitter and MaxViewDepthParams.
+// (2026-12-18) AER: MOTION VECTORS PER EYE (settings::kAerMotionPerEye): the main view's cb_g_Pass previous camera rewritten per
+// eye in AER, with its two-view prediction check -- below, before PassUpload.
 
 namespace bpvr::aerconst {
 namespace {
@@ -299,6 +307,8 @@ struct ViewPos
     int eye = 0;
     bool aer = false;
     double pos[3] = {};
+    bool havePlayer = false; // (2026-12-18, MV PER EYE) the local player's position at this frame update (entity +0x20)
+    double player[3] = {};
 };
 constexpr int kRing = 12;
 ViewPos g_ring[kRing];
@@ -311,6 +321,7 @@ struct PassRec
     long long seq = -1;
     int view = 0;
     float vp[16] = {}, vntp[16] = {};
+    double t32[3] = {}; // (2026-12-18, MV PER EYE) @32.xyz m_ViewTranslationPrecise: the next frames' @64 is checked against it bit for bit
 };
 PassRec g_rec[8];
 int g_recNext = 0;
@@ -333,7 +344,7 @@ struct Sample
     long long seq = -1;
     int frames = 0, uploads = 0;
     int vp[4] = {}, ntp[4] = {}; // [0] = the last frame's current, [1] jitter terms only, [2] otherwise different, [3] no last frame
-    int sameEye = 0, withinFrame = 0;
+    int t64Last = 0, t64Two = 0, withinFrame = 0; // (2026-12-18) @64.xyz = the @32.xyz of seq-1 / seq-2 bit for bit (was "sameEye")
     char tags[9] = {};
     // cb_g_Frame, the next 8 frames (by m_CurrentTime)
     int frameN = 0;
@@ -352,6 +363,147 @@ std::atomic<bool> g_sampling{false};
 std::atomic<long long> g_passSeen{0}, g_passMain{0}, g_frameSeen{0}, g_frameOk{0}, g_taaSeen{0}, g_taaOk{0}, g_taaAer{0}, g_taaChanged{0},
     g_bentSeen{0}, g_bentOk{0}, g_bentAer{0}, g_bentTemporal{0}, g_bentChanged{0};
 double g_passMissBest = 1e30; // (g_mutex) the closest unmatched eye position, m
+
+// ======================================================================================================================
+// TAA JITTER CHECK AND TAA SETTINGS (2026-12-18; the stereo clarity analysis, read only)
+// ======================================================================================================================
+// Why: the projection's jitter is baked at UpdateMatrices while the TAA's SubPixelJitter is read from the live counter when
+// the TAA records -- nothing checked that the two agree per eye (taa.h RunJitter). What: for each recognised TAA constants
+// upload written INSIDE a TAA run on the same thread (taa::CurrentRunJitter: the run's view, the jitter its frame was rendered
+// with, in NDC), the rendered jitter in pixels -- x = ndc.x * LowResSize.x / 2, y = -ndc.y * LowResSize.y / 2, the inverse
+// of GRB.exe+605280 (row 2 x += 2 jx / (c w), y -= 2 jy / (c h); c = the float at GRB.exe+52668E8, w / h = the view's
+// full-res viewport, round(target +0x10 * rect w) by GRB.exe+6109C0; the TAA constants' builder GRB.exe+370E4B0 writes
+// LowResSize = floor(c * FullResSize), so c w = LowResSize; the TAA works in low-res pixels: SV_Position * FullResSizeInv *
+// LowResSize, then + SubPixelJitter) -- against SubPixelJitter @112: equal (within 0.01 px both ways); one pattern step off
+// (= the same view's previous run's SubPixelJitter: rendered a step behind, or = its next run's: a step ahead -- resolved at
+// that run); other; unknown (the upload not inside a TAA run on that thread, no scene renderer copy, the AER frame's eye not
+// recognised, no low-res size). (2026-12-18 review: the first version multiplied by c AND LowResSize -- c counted twice, and
+// c cached once although GRB.exe+622900 rewrites it every frame; with c below 1 every agreeing run read as a mismatch. The
+// run's own LowResSize carries this frame's c.) Only the stereo views' runs (stereo::Views).
+// Two-view also: whether both eyes' SubPixelJitter was the same in a frame (the two views' runs at one counter value) -- the
+// game's pattern gives the same offset to both, "TAA jitter (two views)" = "Eyes differ" shouldn't. And the TAA's settings
+// for the clarity work: LowResSize @96, FullResSize @80, RejectionAvoidanceMax @120 (and its inverse @124), MinLiveColorNear
+// @140 / Far @144 with their distances @148 / @152 (cb_g_TemporalAA_Constants per the shaders' reflection), and cb_g_Frame's
+// m_DynamicResolutionRatio @1440 -- logged at a change and every 60 s. How verified: the log lines (untested in game).
+struct JitView
+{
+    bool havePrev = false, havePending = false, haveLast = false;
+    float prev[2] = {}, pending[2] = {}, last[2] = {};
+    uint32_t lastCounter = 0;
+    unsigned long long lastSeq = 0;
+};
+JitView g_jit[2]; // (g_mutex) [0] the main view, [1] the second
+std::atomic<long long> g_jcEqual{0}, g_jcBehind{0}, g_jcAhead{0}, g_jcOther{0}, g_jcNoRun{0}, g_jcNoCopy{0}, g_jcNoEye{0}, g_jcNoScale{0},
+    g_jcEyesSame{0}, g_jcEyesDiffer{0};
+std::atomic<int> g_jcScaleLogged{0};
+
+bool NearPx(const float* a, const float* b) { return std::fabs(a[0] - b[0]) <= 0.01f && std::fabs(a[1] - b[1]) <= 0.01f; }
+
+// The TAA's settings, the latest seen in a stereo view's run (g_mutex).
+struct TaaVals
+{
+    bool have = false;
+    float low[2] = {}, full[2] = {}, ram = 0.0f, ramInv = 0.0f, liveNear = 0.0f, liveFar = 0.0f, liveNearDist = 0.0f, liveFarDist = 0.0f;
+};
+TaaVals g_taaVals;
+std::atomic<float> g_dynRatio[2] = {};
+
+// (2026-12-18 review) NaN / inf safe: x == y covers inf == inf, two NaNs count as the same -- a non-finite field (an inverse of
+// 0, a stray buffer that passed the size test) made every look "changed" and a line every 2 s up to the cap.
+bool SameVals(const TaaVals& a, const TaaVals& b)
+{
+    auto same = [](float x, float y)
+    {
+        if (x == y || (std::isnan(x) && std::isnan(y)))
+            return true;
+        return std::fabs(x - y) <= 1e-4f * std::fmax(1.0f, std::fmax(std::fabs(x), std::fabs(y)));
+    };
+    return a.have == b.have && same(a.low[0], b.low[0]) && same(a.low[1], b.low[1]) && same(a.full[0], b.full[0]) && same(a.full[1], b.full[1]) &&
+           same(a.ram, b.ram) && same(a.ramInv, b.ramInv) && same(a.liveNear, b.liveNear) && same(a.liveFar, b.liveFar) &&
+           same(a.liveNearDist, b.liveNearDist) && same(a.liveFarDist, b.liveFarDist);
+}
+
+// TaaUpload, a recognised upload (f = its 48 floats): the jitter check and the settings sample.
+void JitterCheck(const float* f, bool aer)
+{
+    TaaVals vals;
+    vals.have = true;
+    vals.low[0] = f[24];
+    vals.low[1] = f[25];
+    vals.full[0] = f[20];
+    vals.full[1] = f[21];
+    vals.ram = f[30];
+    vals.ramInv = f[31];
+    vals.liveNear = f[35];
+    vals.liveFar = f[36];
+    vals.liveNearDist = f[37];
+    vals.liveFarDist = f[38];
+    taa::RunJitter rj;
+    if (!taa::CurrentRunJitter(&rj))
+    {
+        g_jcNoRun.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_taaVals = vals; // (the view can't be told: taken as it comes)
+        return;
+    }
+    uintptr_t mainView = 0, secondView = 0;
+    stereo::Views(&mainView, &secondView);
+    const int k = rj.view && rj.view == mainView ? 0 : rj.view && rj.view == secondView ? 1 : -1;
+    if (k < 0)
+        return; // (not a stereo view's run: another output's TAA)
+    // The scale: this run's LowResSize (= c x the full-res viewport, the projection's 2 / (c w); above). c itself only for the
+    // log, once (a data read).
+    const float spj[2] = {f[28], f[29]};
+    const float w = f[24], h = f[25];
+    if (g_jcScaleLogged.fetch_add(1, std::memory_order_relaxed) == 0)
+    {
+        float c = 0.0f;
+        game::Read(game::Base() + 0x52668E8, &c);
+        BPVR_LOG("TAA jitter check: rendered jitter px = NDC x LowResSize / 2 (LowResSize %gx%g, FullResSize %gx%g; c at GRB.exe+52668E8 now %g)", w, h,
+                 f[20], f[21], c);
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_taaVals = vals;
+    JitView& v = g_jit[k];
+    if (v.lastSeq == rj.seq)
+        return; // (this run's constants already counted: a second upload in the same run)
+    v.lastSeq = rj.seq;
+    // The previous run's rendered jitter that matched nothing yet: is it this run's SubPixelJitter (a step ahead)?
+    if (v.havePending)
+    {
+        (NearPx(v.pending, spj) ? g_jcAhead : g_jcOther).fetch_add(1, std::memory_order_relaxed);
+        v.havePending = false;
+    }
+    if (!rj.haveNdc)
+        (rj.why == 2 ? g_jcNoEye : g_jcNoCopy).fetch_add(1, std::memory_order_relaxed);
+    else if (!(w >= 1.0f) || !(h >= 1.0f) || !std::isfinite(w) || !std::isfinite(h))
+        g_jcNoScale.fetch_add(1, std::memory_order_relaxed);
+    else
+    {
+        const float rendered[2] = {rj.ndc[0] * w * 0.5f, -rj.ndc[1] * h * 0.5f};
+        if (NearPx(rendered, spj))
+            g_jcEqual.fetch_add(1, std::memory_order_relaxed);
+        else if (v.havePrev && NearPx(rendered, v.prev))
+            g_jcBehind.fetch_add(1, std::memory_order_relaxed);
+        else
+        {
+            memcpy(v.pending, rendered, sizeof(v.pending));
+            v.havePending = true;
+        }
+    }
+    memcpy(v.prev, spj, sizeof(v.prev));
+    v.havePrev = true;
+    // Two-view: the other view's run at the same counter value = the same frame.
+    if (!aer && rj.haveCounter)
+    {
+        const JitView& o = g_jit[1 - k];
+        if (o.haveLast && o.lastCounter == rj.counter)
+            (NearPx(o.last, spj) ? g_jcEyesSame : g_jcEyesDiffer).fetch_add(1, std::memory_order_relaxed);
+    }
+    memcpy(v.last, spj, sizeof(v.last));
+    v.lastCounter = rj.counter;
+    v.haveLast = rj.haveCounter;
+}
 
 bool AerNow()
 {
@@ -374,13 +526,803 @@ int CompareMatrix(const float* a, const float* b)
     return xy && zw ? 0 : zw ? 1 : 2;
 }
 
-void PassUpload(const unsigned char* d)
+// ======================================================================================================================
+// AER: MOTION VECTORS PER EYE (2026-12-18; settings::kAerMotionPerEye; user, after "AER: TAA ignores motion vectors" matched
+// two-view: "the hands and gun are a bit shimmery ... like they aren't always there" -- "Fix them next"; design steps 1-9
+// with diagnostics A-D, checked by a second reader; FUNCTION_MAP.md)
+// ======================================================================================================================
+// Why: the G-buffer's motion vectors (target 5, 2 x (prevUV - curUV), 1e-5 = none) are made by the material vertex shaders from
+// cb_g_Pass's previous camera, which the builder GRB.exe+6EA580 takes from the view's last frame -- in AER the OTHER eye's. So
+// every vector carries the eye-to-eye parallax, the per-eye TAA history is fetched from the wrong place by it, and B1 only
+// hides that by not using the vectors (the hands and gun, which move with the head, then shimmer). Two vertex shader families
+// read that camera (forge extraction, 2,304 shaders): the GPU-driven one (all characters) @64 m_PrevViewTranslationPrecise
+// (doubles) with @576 m_PrevViewNoTranslationProj; the per-draw one @512 m_PrevFrameViewProj (with its own cb4 @128). Water
+// reads @576 / @848 into a TEXCOORD no water pixel shader uses; no pixel shader and no reprojecting pass reads them.
+// What: each main-view cb_g_Pass upload (the ring above, by @0) is kept per eye (AER) / per view (two-view) -- never by the
+// "current" eye: the recording threads run behind the game thread. Frames by content (@32.xyz doubles; @384 m_ViewToWorld,
+// which only tells frames of different frame updates apart), up to 4; per frame up to 4 pass kinds by @640 m_ProjMatrix
+// without its jitter / off-centre terms @648 / @664 (and the jitter-free registers 2-3 of @704 / @768), each with its first
+// upload's @640, @704, @768. The SOURCE kind -- whose @768 the game's previous matrices come from (the builder takes
+// view+0x900, the previous MAIN projection, whatever the upload's kind) -- is learnt from the game: the kind of the frame the
+// game's @64 names whose @768, sheared, gives the game's @576 (AER: each eye's on the other eye's uploads; each eye keeps its own
+// key; changed at once only when a frame has no kind with it, else after 8 uploads in a row fit another kind -- MvLearn).
+// The write (AER, row on, "TAA history per eye" on, every check passed), into the upload's data before it reaches the GPU
+// (suntiles.cpp: UpdateSubresource's stack copy -- the buffers are DEFAULT usage -- or a Map's memory before its Unmap), after
+// the sample (the game's own values) and DLSS's copy (@320 only): S = the same eye's newest older frame (seq-2), k = its
+// source kind; @64.xyz = S's @32.xyz (.w kept), @848.xyz = S's @832.xyz (.w kept), @576 = shear(k's @768), @512 = shear(k's
+// @704); shear = registers 0-1 += (dj / p) x register 3, dj = this upload's @648 / @664 minus k's, p = @696 (the jitter sits
+// only in those two terms and @640 register 3 = (0, 0, p, 0)), in double, rounded once -- the jitter the rasteriser used and
+// the eye's off-centre cancel. Untouched: @0, @32, @640, @704, @768, @844, @860, @1232, @1296.
+// Value 2 ("characters follow the player"): @64.xyz = S's @32 + the player's step from S's frame update to the last one (entity
+// +0x20, NoteViews; under 0.5 m), @848.xyz = that as floats. The objects' own previous transforms stay the last frame's (the
+// other eye's), so one frame of their motion is left: this gives the player's body, hands and gun their translation back.
+// Checks per upload (each failure counted by reason, nothing written then): (a) the game's @64.xyz bit-equals an @32.xyz of
+// the OTHER eye's stored frames (the same eye's: the pair reset repeated an eye -- the game's are right already); (b) the game's
+// @576 = that frame's source-kind @768 + k x register 3 in registers 0-1 (1e-6 relative, |k| <= 0.01), registers 2-3 within
+// 2 ulp; (c) S exists, is under 100 ms old and within 0.5 m, has the source kind, the same frustum (|dj| <= 0.01, register 3 =
+// (0, 0, p, 0) with S's p) and a forward direction within 30 deg.
+// Two-view and flat: nothing written. DIAGNOSTIC A (two-view, read only, always): the same values predicted from the same
+// view's last frame against the game's own. The proof: a 10 s line each (OnPresent); diagnostic C's per-buffer status
+// (PassBufferStatus, while AER runs). Untested in game.
+constexpr int kMvFrames = 4, kMvKinds = 4;
+
+struct MvKind
+{
+    int uploads = 0;                                   // 0 = a free slot
+    float m640[16] = {}, m704[16] = {}, m768[16] = {}; // its first upload's (that @640's @648 / @664 = the jitter they carry)
+};
+struct MvFrame
+{
+    bool used = false;
+    long long seq = 0;            // the ring's frame update its first upload matched
+    unsigned long long order = 0; // when it was first seen (orders frames of one seq)
+    unsigned long long ms = 0;
+    double t32[3] = {};           // @32.xyz m_ViewTranslationPrecise
+    float v384[16] = {};          // @384 m_ViewToWorld
+    float f832[3] = {};           // @832.xyz m_ViewTranslation
+    MvKind kinds[kMvKinds];
+};
+struct MvEye
+{
+    MvFrame frames[kMvFrames];
+    bool haveSrc = false;
+    float src640[16] = {}; // the source kind's @640 (its @648 / @664 not compared)
+    int misfits = 0;       // uploads in a row whose @576 fit another kind of a frame that has the source kind (MvLearn)
+};
+MvEye g_mv[2];                     // (g_mutex) [eye] in AER, [view] in two-view
+int g_mvMode = -1;                 // (g_mutex) what g_mv holds: 1 AER, 0 two-view, -1 nothing
+unsigned long long g_mvOrder = 0;  // (g_mutex)
+int g_mvLearnLines = 0;            // (g_mutex)
+std::atomic<bool> g_mvDiag{false}; // MvDiagActive: AER stereo at the last Present
+
+// This upload's members: step 5's inputs and the game's own previous camera.
+struct MvUpd
+{
+    double t32[3], t64[3];
+    float v384[16], m512[16], m576[16], m640[16], m704[16], m768[16], f832[3], f848[3], w844, w860;
+};
+
+// This 10 s window (g_mutex): step 8's counts (AER) and diagnostic A's (two-view).
+struct MvCounts
+{
+    long long n = 0, attOther = 0, attSame = 0, attNeither = 0, found = 0, foundSeq2 = 0, foundOlder = 0, none = 0, stale = 0, rejKind = 0,
+              rejFrustum = 0, rejAngle = 0, rejModel = 0, pass = 0, written = 0, after64 = 0, after576 = 0, shiftN = 0, moveN = 0, stepUsed = 0,
+              stepNone = 0;
+    double afterUlp = 0.0, shiftSum = 0.0, shiftMax = 0.0, moveSum = 0.0, moveMax = 0.0;
+    // (2026-12-18 review) Diagnostic A's prediction error: registers 2-3 in each term's own ulps (no shear: the same bits
+    // expected); registers 0-1 in ulps of the register's largest term (aXy*) -- a term near 0 is a cancelling sum (no head roll),
+    // where an error far below the probe's reads thousands of its own ulps. ModelFits scales the same way.
+    long long aN = 0, aExact64 = 0, aNear64 = 0, aExact848 = 0, aReg3 = 0, aZero = 0, aModel = 0, aPredicted = 0, aZw576 = 0, aZw512 = 0, aProbeN = 0;
+    double aXy576 = 0.0, aXy512 = 0.0, aProbeMax = 0.0;
+    long long learnt = 0, multiFit = 0, otherFit = 0, kindsFull = 0, v384Merged = 0;
+    int w844n = 0, w860n = 0;
+    float w844[4] = {}, w860[4] = {}; // the distinct @844.w / @860.w seen (the float-position path's switches)
+    bool neitherHave = false;
+    char neither[320] = {}; // one gate (a) "neither" example
+};
+MvCounts g_mvc;
+
+void MvClearLocked()
+{
+    for (MvEye& m : g_mv)
+        m = MvEye{};
+    g_mvMode = -1;
+}
+
+void MvRead(const unsigned char* d, MvUpd* u)
+{
+    memcpy(u->t32, d + 32, sizeof(u->t32));
+    memcpy(u->t64, d + 64, sizeof(u->t64));
+    memcpy(u->v384, d + 384, sizeof(u->v384));
+    memcpy(u->m512, d + 512, sizeof(u->m512));
+    memcpy(u->m576, d + 576, sizeof(u->m576));
+    memcpy(u->m640, d + 640, sizeof(u->m640));
+    memcpy(u->m704, d + 704, sizeof(u->m704));
+    memcpy(u->m768, d + 768, sizeof(u->m768));
+    memcpy(u->f832, d + 832, sizeof(u->f832));
+    memcpy(&u->w844, d + 844, sizeof(u->w844));
+    memcpy(u->f848, d + 848, sizeof(u->f848));
+    memcpy(&u->w860, d + 860, sizeof(u->w860));
+}
+
+// @640 without @648 / @664 (indices 2 and 6), bit for bit.
+bool KindEq(const float* a, const float* b)
+{
+    return memcmp(a, b, 2 * sizeof(float)) == 0 && memcmp(a + 3, b + 3, 3 * sizeof(float)) == 0 && memcmp(a + 7, b + 7, 9 * sizeof(float)) == 0;
+}
+
+long long Ordered(float f)
+{
+    int32_t i = 0;
+    memcpy(&i, &f, sizeof(i));
+    return i >= 0 ? static_cast<long long>(i) : static_cast<long long>(INT32_MIN) - i;
+}
+long long UlpDiff(float a, float b)
+{
+    const long long d = Ordered(a) - Ordered(b);
+    return d < 0 ? -d : d;
+}
+double UlpOf(float x)
+{
+    const float a = std::fabs(x);
+    return static_cast<double>(std::nextafter(a, INFINITY)) - static_cast<double>(a);
+}
+
+// Registers 0-1 += (dj / p) x register 3 (the projection's x / y terms of the view z moved by dj), in double, rounded once.
+void Shear(const float m[16], double dj0, double dj1, double p, float out[16])
+{
+    const double s0 = dj0 / p, s1 = dj1 / p;
+    for (int c = 0; c < 4; ++c)
+    {
+        out[c] = static_cast<float>(static_cast<double>(m[c]) + s0 * static_cast<double>(m[12 + c]));
+        out[4 + c] = static_cast<float>(static_cast<double>(m[4 + c]) + s1 * static_cast<double>(m[12 + c]));
+    }
+    memcpy(out + 8, m + 8, 8 * sizeof(float));
+}
+
+// Step 6 (b): the game's previous matrix g = m + k x register 3 in registers 0-1 (k least squares; residual <= 1e-6 of the
+// register's largest term; |k| <= 0.01) and = m in registers 2-3 within 2 ulp.
+bool ModelFits(const float g[16], const float m[16])
+{
+    for (int i = 8; i < 16; ++i)
+        if (UlpDiff(g[i], m[i]) > 2)
+            return false;
+    double n3 = 0.0;
+    for (int c = 0; c < 4; ++c)
+        n3 += static_cast<double>(m[12 + c]) * static_cast<double>(m[12 + c]);
+    if (!(n3 > 0.0))
+        return false;
+    for (int r = 0; r < 2; ++r)
+    {
+        double dot = 0.0, scale = 0.0;
+        for (int c = 0; c < 4; ++c)
+        {
+            const double gv = g[r * 4 + c], mv = m[r * 4 + c];
+            dot += (gv - mv) * static_cast<double>(m[12 + c]);
+            scale = std::fmax(scale, std::fmax(std::fabs(gv), std::fabs(mv)));
+        }
+        const double k = dot / n3;
+        if (!(std::fabs(k) <= 0.01) || !(scale > 0.0))
+            return false;
+        for (int c = 0; c < 4; ++c)
+        {
+            const double want = static_cast<double>(m[r * 4 + c]) + k * static_cast<double>(m[12 + c]);
+            if (!(std::fabs(static_cast<double>(g[r * 4 + c]) - want) <= 1e-6 * scale))
+                return false;
+        }
+    }
+    return true;
+}
+
+// The forward directions (register 3's xyz of two @768) within 30 deg.
+bool MvSameDirection(const float a[16], const float b[16])
+{
+    const double ax = a[12], ay = a[13], az = a[14], bx = b[12], by = b[13], bz = b[14];
+    const double na = std::sqrt(ax * ax + ay * ay + az * az), nb = std::sqrt(bx * bx + by * by + bz * bz);
+    if (!(na > 0.0) || !(nb > 0.0))
+        return false;
+    return (ax * bx + ay * by + az * bz) / (na * nb) >= 0.8660254037844386;
+}
+
+double MvDist(const double a[3], const double b[3])
+{
+    const double x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+    return std::sqrt(x * x + y * y + z * z);
+}
+
+// A world point through a previous no-translation matrix and its translation (the GPU-driven family's (pos - @64) x @576).
+bool MvNdc(const float m[16], const double t[3], const double x[3], double ndc[2])
+{
+    const double v[4] = {x[0] - t[0], x[1] - t[1], x[2] - t[2], 1.0};
+    double c[4];
+    for (int r = 0; r < 4; ++r)
+        c[r] = static_cast<double>(m[r * 4]) * v[0] + static_cast<double>(m[r * 4 + 1]) * v[1] + static_cast<double>(m[r * 4 + 2]) * v[2] +
+               static_cast<double>(m[r * 4 + 3]) * v[3];
+    if (!(c[3] > 1e-6))
+        return false;
+    ndc[0] = c[0] / c[3];
+    ndc[1] = c[1] / c[3];
+    return std::isfinite(ndc[0]) && std::isfinite(ndc[1]);
+}
+
+// (g_mutex) A point 0.5 m ahead of this upload's eye (along its @768's register 3) through two (previous matrix, translation)
+// pairs: how far apart they put it, in the TAA's full-res pixels (FullResSize / 2 per NDC unit). -1 = not known.
+double MvProbePx(const MvUpd& u, const float* ma, const double* ta, const float* mb, const double* tb)
+{
+    const double fx = u.m768[12], fy = u.m768[13], fz = u.m768[14];
+    const double n = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const double w = g_taaVals.have ? g_taaVals.full[0] : 0.0, h = g_taaVals.have ? g_taaVals.full[1] : 0.0;
+    if (!(n > 0.0) || !(w > 0.0) || !(h > 0.0))
+        return -1.0;
+    const double x[3] = {u.t32[0] + 0.5 * fx / n, u.t32[1] + 0.5 * fy / n, u.t32[2] + 0.5 * fz / n};
+    double a[2], b[2];
+    if (!MvNdc(ma, ta, x, a) || !MvNdc(mb, tb, x, b))
+        return -1.0;
+    return std::hypot((a[0] - b[0]) * w * 0.5, (a[1] - b[1]) * h * 0.5);
+}
+
+bool MvNewer(const MvFrame& a, const MvFrame& b) { return a.seq > b.seq || (a.seq == b.seq && a.order > b.order); }
+
+const MvFrame* MvNewest(const MvEye& m)
+{
+    const MvFrame* best = nullptr;
+    for (const MvFrame& f : m.frames)
+        if (f.used && (!best || MvNewer(f, *best)))
+            best = &f;
+    return best;
+}
+
+// The same eye's newest frame older than cur (S).
+const MvFrame* MvPrevious(const MvEye& m, const MvFrame& cur)
+{
+    const MvFrame* best = nullptr;
+    for (const MvFrame& f : m.frames)
+        if (f.used && &f != &cur && MvNewer(cur, f) && (!best || MvNewer(f, *best)))
+            best = &f;
+    return best;
+}
+
+// The newest stored frame whose @32.xyz is t bit for bit.
+const MvFrame* MvFindT32(const MvEye& m, const double t[3])
+{
+    const MvFrame* best = nullptr;
+    for (const MvFrame& f : m.frames)
+        if (f.used && memcmp(f.t32, t, sizeof(f.t32)) == 0 && (!best || MvNewer(f, *best)))
+            best = &f;
+    return best;
+}
+
+// This upload's frame: found by its @32.xyz (and @384, or the same frame update), else stored over a free / the oldest one.
+MvFrame* MvFindOrPush(MvEye& m, const MvUpd& u, long long seq, unsigned long long now, bool* pushed)
+{
+    for (MvFrame& f : m.frames)
+        if (f.used && memcmp(f.t32, u.t32, sizeof(f.t32)) == 0)
+        {
+            if (memcmp(f.v384, u.v384, sizeof(f.v384)) == 0)
+                return &f;
+            if (f.seq == seq)
+            {
+                ++g_mvc.v384Merged; // (one frame update, one position, another view-to-world: a pass kind, counted)
+                return &f;
+            }
+        }
+    MvFrame* v = nullptr;
+    for (MvFrame& f : m.frames)
+        if (!f.used)
+        {
+            v = &f;
+            break;
+        }
+    if (!v)
+    {
+        v = &m.frames[0];
+        for (MvFrame& f : m.frames)
+            if (MvNewer(*v, f))
+                v = &f;
+    }
+    *v = MvFrame{};
+    v->used = true;
+    v->seq = seq;
+    v->order = ++g_mvOrder;
+    v->ms = now;
+    memcpy(v->t32, u.t32, sizeof(v->t32));
+    memcpy(v->v384, u.v384, sizeof(v->v384));
+    memcpy(v->f832, u.f832, sizeof(v->f832));
+    *pushed = true;
+    return v;
+}
+
+// This upload's pass kind in its frame: @640's key and the jitter-free registers 2-3 of @704 / @768 (a kind that shared the
+// projection but not the view would otherwise take another's matrices).
+void MvAddKind(MvFrame& f, const MvUpd& u)
+{
+    for (MvKind& k : f.kinds)
+        if (k.uploads && KindEq(k.m640, u.m640) && memcmp(k.m704 + 8, u.m704 + 8, 8 * sizeof(float)) == 0 &&
+            memcmp(k.m768 + 8, u.m768 + 8, 8 * sizeof(float)) == 0)
+        {
+            ++k.uploads;
+            return;
+        }
+    for (MvKind& k : f.kinds)
+        if (!k.uploads)
+        {
+            k.uploads = 1;
+            memcpy(k.m640, u.m640, sizeof(k.m640));
+            memcpy(k.m704, u.m704, sizeof(k.m704));
+            memcpy(k.m768, u.m768, sizeof(k.m768));
+            return;
+        }
+    ++g_mvc.kindsFull;
+}
+
+// The frame's kind with this key (the most uploads when more share it).
+const MvKind* MvFindKind(const MvFrame& f, const float key[16])
+{
+    const MvKind* best = nullptr;
+    for (const MvKind& k : f.kinds)
+        if (k.uploads && KindEq(k.m640, key) && (!best || k.uploads > best->uploads))
+            best = &k;
+    return best;
+}
+
+// Step 4 / 6 (b): whether the game's @576 (g576) is owner's SOURCE kind's @768 in frame f, sheared -- that kind resolved as the
+// write resolves S's (MvFindKind: its key, the most uploads), so the check and the write take the same kind of each eye. The
+// source kind is each eye's own key (in the exact projection modes the eyes' projections can differ bit for bit, so a key is
+// never carried across eyes). Learnt at once when f has no kind with that key (none yet, or the projection changed: an ADS
+// zoom); when f HAS it but that kind doesn't fit while another does, changed only after kMvMisfits such uploads in a row.
+// (2026-12-18 review: the first version re-pointed it at every upload that fit another kind -- the odd per-view kind, whose
+// @576 may come from its own matrices -- and the next upload pointed it back, so the kind the other eye's write took, and the
+// kind the check had passed, could differ within a frame.)
+constexpr int kMvMisfits = 8;
+bool MvLearn(MvEye& owner, int idx, const MvFrame& f, const float g576[16], bool aer)
+{
+    int fit = -1, fits = 0, kinds = 0;
+    for (int i = 0; i < kMvKinds; ++i)
+    {
+        const MvKind& k = f.kinds[i];
+        if (!k.uploads)
+            continue;
+        ++kinds;
+        if (!ModelFits(g576, k.m768))
+            continue;
+        ++fits;
+        if (fit < 0 || k.uploads > f.kinds[fit].uploads)
+            fit = i;
+    }
+    if (fits > 1)
+        ++g_mvc.multiFit;
+    const MvKind* src = owner.haveSrc ? MvFindKind(f, owner.src640) : nullptr;
+    if (src && ModelFits(g576, src->m768))
+    {
+        owner.misfits = 0;
+        return true;
+    }
+    if (fit < 0)
+        return false;
+    if (src) // (f has the source kind; it doesn't fit, another kind does)
+    {
+        ++g_mvc.otherFit;
+        if (KindEq(f.kinds[fit].m640, owner.src640) || ++owner.misfits < kMvMisfits)
+            return false; // (the same key -- nothing to change -- or held until it keeps happening)
+    }
+    const bool again = owner.haveSrc;
+    owner.haveSrc = true;
+    owner.misfits = 0;
+    memcpy(owner.src640, f.kinds[fit].m640, sizeof(owner.src640));
+    ++g_mvc.learnt;
+    if (g_mvLearnLines < 24)
+    {
+        ++g_mvLearnLines;
+        const float* p = f.kinds[fit].m640;
+        BPVR_LOG("MV per eye (%s): %s's source kind %s -- the game's previous matrices are its @768 sheared; its @640 x %g, y %g, z %g / %g, p %g; "
+                 "%d of the frame's %d kinds fit (this one %d uploads)",
+                 aer ? "AER" : "two-view", aer ? (idx ? "eye R" : "eye L") : (idx ? "view 1" : "view 0"), again ? "CHANGED" : "learnt", p[0], p[5], p[10],
+                 p[11], p[14], fits, kinds, f.kinds[fit].uploads);
+    }
+    const MvKind* now = MvFindKind(f, owner.src640); // (its key may resolve to another kind of f: checked as the write takes it)
+    return now && ModelFits(g576, now->m768);
+}
+
+// The player's step from frame update `from` to `to` (the main view's ring entries); false when either isn't there or it is
+// 0.5 m or more (a teleport, a respawn).
+bool MvPlayerStep(long long from, long long to, double out[3])
+{
+    const ViewPos *a = nullptr, *b = nullptr;
+    for (const ViewPos& r : g_ring)
+    {
+        if (!r.seq || r.view != 0 || !r.havePlayer)
+            continue;
+        if (r.seq == from)
+            a = &r;
+        if (r.seq == to)
+            b = &r;
+    }
+    if (!a || !b)
+        return false;
+    for (int k = 0; k < 3; ++k)
+        out[k] = b->player[k] - a->player[k];
+    return std::sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]) < 0.5;
+}
+
+void MvNoteValue(float v, float* vals, int* n)
+{
+    for (int i = 0; i < *n; ++i)
+        if (memcmp(&vals[i], &v, sizeof(v)) == 0)
+            return;
+    if (*n < 4)
+        vals[(*n)++] = v;
+}
+
+void MvValuesText(const float* v, int n, char* out, int cap)
+{
+    int at = 0;
+    out[0] = 0;
+    for (int i = 0; i < n; ++i)
+        Append(out, cap, &at, "%s%g", i ? ", " : "", v[i]);
+    if (!n)
+        Append(out, cap, &at, "-");
+}
+
+// (g_mutex) The kinds of [e]'s last full frame (the one before its newest): "n (uploads a *b)", * = the source kind.
+void MvKindsText(int e, char* out, int cap)
+{
+    const MvEye& m = g_mv[e];
+    const MvFrame* newest = MvNewest(m);
+    const MvFrame* full = newest ? MvPrevious(m, *newest) : nullptr;
+    int at = 0;
+    out[0] = 0;
+    if (!full)
+    {
+        Append(out, cap, &at, "-");
+        return;
+    }
+    int n = 0;
+    for (const MvKind& k : full->kinds)
+        n += k.uploads ? 1 : 0;
+    Append(out, cap, &at, "%d (uploads", n);
+    for (const MvKind& k : full->kinds)
+        if (k.uploads)
+            Append(out, cap, &at, " %s%d", m.haveSrc && KindEq(k.m640, m.src640) ? "*" : "", k.uploads);
+    Append(out, cap, &at, ")");
+}
+
+// The largest |a - b| in registers 0-1, in ulps of each register's largest |term| (diagnostic A; MvCounts aXy*).
+double MvRegUlp(const float a[16], const float b[16])
+{
+    double worst = 0.0;
+    for (int r = 0; r < 2; ++r)
+    {
+        float big = 0.0f;
+        for (int c = 0; c < 4; ++c)
+            big = std::fmax(big, std::fmax(std::fabs(a[r * 4 + c]), std::fabs(b[r * 4 + c])));
+        const double ulp = UlpOf(big);
+        if (!(ulp > 0.0) || !std::isfinite(ulp))
+            continue;
+        for (int c = 0; c < 4; ++c)
+            worst = std::fmax(worst, std::fabs(static_cast<double>(a[r * 4 + c]) - static_cast<double>(b[r * 4 + c])) / ulp);
+    }
+    return worst;
+}
+
+// DIAGNOSTIC A (two-view, read only; g_mutex): step 5's values from the same view's last frame against the game's own.
+void MvTwoViewCheck(MvEye& me, int e, const MvFrame* s, const MvUpd& u)
+{
+    const MvFrame* f = MvFindT32(me, u.t64);
+    const bool model = f && MvLearn(me, e, *f, u.m576, false); // (the source kind, from the frame the game's @64 names: the same view's last)
+    if (!s)
+        return;
+    if (model)
+        ++g_mvc.aModel;
+    ++g_mvc.aN;
+    if (memcmp(u.t64, s->t32, sizeof(u.t64)) == 0)
+        ++g_mvc.aExact64;
+    else if (MvDist(u.t64, s->t32) <= 1e-4)
+        ++g_mvc.aNear64;
+    if (memcmp(u.f848, s->f832, sizeof(u.f848)) == 0)
+        ++g_mvc.aExact848;
+    if (u.m640[12] == 0.0f && u.m640[13] == 0.0f && u.m640[15] == 0.0f && u.m640[14] != 0.0f)
+        ++g_mvc.aReg3;
+    if (u.m640[3] == 0.0f && u.m640[7] == 0.0f) // (@652 / @668)
+        ++g_mvc.aZero;
+    const MvKind* sk = me.haveSrc ? MvFindKind(*s, me.src640) : nullptr;
+    if (!sk || !(sk->m640[14] != 0.0f))
+        return;
+    ++g_mvc.aPredicted;
+    const double dj0 = static_cast<double>(u.m640[2]) - static_cast<double>(sk->m640[2]);
+    const double dj1 = static_cast<double>(u.m640[6]) - static_cast<double>(sk->m640[6]);
+    float p576[16], p512[16];
+    Shear(sk->m768, dj0, dj1, sk->m640[14], p576);
+    Shear(sk->m704, dj0, dj1, sk->m640[14], p512);
+    for (int i = 8; i < 16; ++i) // (registers 2-3: no shear, the same bits expected)
+    {
+        g_mvc.aZw576 = std::max(g_mvc.aZw576, UlpDiff(p576[i], u.m576[i]));
+        g_mvc.aZw512 = std::max(g_mvc.aZw512, UlpDiff(p512[i], u.m512[i]));
+    }
+    g_mvc.aXy576 = std::fmax(g_mvc.aXy576, MvRegUlp(p576, u.m576));
+    g_mvc.aXy512 = std::fmax(g_mvc.aXy512, MvRegUlp(p512, u.m512));
+    const double px = MvProbePx(u, u.m576, u.t64, p576, s->t32);
+    if (px >= 0.0)
+    {
+        ++g_mvc.aProbeN;
+        g_mvc.aProbeMax = std::fmax(g_mvc.aProbeMax, px);
+    }
+}
+
+// (g_mutex) A main-view upload in stereo (hit: its ring entry): the store, the source kind, diagnostic A in two-view; in AER
+// the checks, the counts and -- row on, "TAA history per eye" on -- the write. True = d was rewritten.
+bool MvUpload(unsigned char* d, const ViewPos* hit)
+{
+    const int mode = hit->aer ? 1 : 0;
+    if (mode != g_mvMode)
+    {
+        MvClearLocked();
+        g_mvMode = mode;
+    }
+    const int e = hit->aer ? hit->eye : hit->view;
+    if (e < 0 || e > 1)
+        return false;
+    MvUpd u;
+    MvRead(d, &u);
+    const unsigned long long now = GetTickCount64();
+    MvEye& me = g_mv[e];
+    bool pushed = false;
+    MvFrame* cur = MvFindOrPush(me, u, hit->seq, now, &pushed);
+    MvAddKind(*cur, u);
+    const MvFrame* s = MvPrevious(me, *cur);
+    MvNoteValue(u.w844, g_mvc.w844, &g_mvc.w844n);
+    MvNoteValue(u.w860, g_mvc.w860, &g_mvc.w860n);
+    if (!hit->aer)
+    {
+        MvTwoViewCheck(me, e, s, u);
+        return false;
+    }
+    // (2026-12-18 review) The frame's own seq (cur, by content) below, not this upload's ring match: an upload recorded late, with
+    // the head nearly still, matches a later same-eye entry (the newest within 1 mm) and would get another frame's step.
+    if (pushed) // (the player's step a frame, for the line: from the last frame update but one to the last)
+    {
+        double step[3];
+        if (MvPlayerStep(cur->seq - 2, cur->seq - 1, step))
+        {
+            const double mm = 1000.0 * std::sqrt(step[0] * step[0] + step[1] * step[1] + step[2] * step[2]);
+            g_mvc.moveSum += mm;
+            g_mvc.moveMax = std::fmax(g_mvc.moveMax, mm);
+            ++g_mvc.moveN;
+        }
+    }
+    ++g_mvc.n;
+    // (a) Whose frame the game's previous camera is.
+    MvEye& mo = g_mv[e ^ 1];
+    const MvFrame* fo = MvFindT32(mo, u.t64);
+    if (fo)
+        ++g_mvc.attOther;
+    else if (MvFindT32(me, u.t64))
+        ++g_mvc.attSame;
+    else
+    {
+        ++g_mvc.attNeither;
+        if (!g_mvc.neitherHave)
+        {
+            g_mvc.neitherHave = true;
+            char other[100] = "none stored", same[100] = "none stored";
+            if (const MvFrame* on = MvNewest(mo))
+                snprintf(other, sizeof(other), "(%.4f %.4f %.4f) seq %lld", on->t32[0], on->t32[1], on->t32[2], on->seq);
+            if (s)
+                snprintf(same, sizeof(same), "(%.4f %.4f %.4f) seq %lld", s->t32[0], s->t32[1], s->t32[2], s->seq);
+            snprintf(g_mvc.neither, sizeof(g_mvc.neither), "eye %c seq %lld: the game's @64 (%.4f %.4f %.4f); the other eye's newest @32 %s, this eye's last %s",
+                     e ? 'R' : 'L', hit->seq, u.t64[0], u.t64[1], u.t64[2], other, same);
+        }
+    }
+    // (b) Whether this upload's @576 is the other eye's source kind in the frame the game used (fo), sheared -- that kind kept,
+    // learnt or changed there (MvLearn). The write below takes this eye's source kind in S, resolved the same way: each eye's
+    // own key, so the check and the write are the same kind of each eye's frame.
+    const bool model = fo && MvLearn(mo, e ^ 1, *fo, u.m576, true);
+    if (s)
+    {
+        ++g_mvc.found;
+        ++(s->seq == cur->seq - 2 ? g_mvc.foundSeq2 : g_mvc.foundOlder);
+    }
+    else
+        ++g_mvc.none;
+    if (!fo || !s)
+        return false;
+    // (c) S: fresh, near, the source kind, the same frustum, the same direction; then (b).
+    if (now - s->ms >= 100 || !(MvDist(u.t32, s->t32) < 0.5))
+    {
+        ++g_mvc.stale;
+        return false;
+    }
+    const MvKind* sk = me.haveSrc ? MvFindKind(*s, me.src640) : nullptr;
+    if (!sk)
+    {
+        ++g_mvc.rejKind;
+        return false;
+    }
+    const double p = sk->m640[14];
+    const double dj0 = static_cast<double>(u.m640[2]) - static_cast<double>(sk->m640[2]);
+    const double dj1 = static_cast<double>(u.m640[6]) - static_cast<double>(sk->m640[6]);
+    if (!(std::fabs(dj0) <= 0.01) || !(std::fabs(dj1) <= 0.01) || u.m640[12] != 0.0f || u.m640[13] != 0.0f || u.m640[15] != 0.0f ||
+        u.m640[14] != sk->m640[14] || !(p != 0.0))
+    {
+        ++g_mvc.rejFrustum;
+        return false;
+    }
+    if (!MvSameDirection(u.m768, sk->m768))
+    {
+        ++g_mvc.rejAngle;
+        return false;
+    }
+    if (!model)
+    {
+        ++g_mvc.rejModel;
+        return false;
+    }
+    ++g_mvc.pass;
+    // Step 5's values (value 2: the translation moved by the player's step from S's frame update to the last one).
+    const int row = settings::kAerMotionPerEye;
+    double n64[3] = {s->t32[0], s->t32[1], s->t32[2]};
+    float n848[3] = {s->f832[0], s->f832[1], s->f832[2]};
+    if (row == 2)
+    {
+        double step[3];
+        if (MvPlayerStep(s->seq, cur->seq - 1, step))
+        {
+            for (int k = 0; k < 3; ++k)
+            {
+                n64[k] += step[k];
+                n848[k] = static_cast<float>(n64[k]);
+            }
+            ++g_mvc.stepUsed;
+        }
+        else
+            ++g_mvc.stepNone;
+    }
+    float n576[16], n512[16];
+    Shear(sk->m768, dj0, dj1, p, n576);
+    Shear(sk->m704, dj0, dj1, p, n512);
+    const bool write = row > 0 && settings::kTaaPerEyeHistory;
+    if (write)
+    {
+        memcpy(d + 64, n64, sizeof(n64));   // (.w at 88 kept)
+        memcpy(d + 848, n848, sizeof(n848)); // (.w at 860 kept)
+        memcpy(d + 576, n576, sizeof(n576));
+        memcpy(d + 512, n512, sizeof(n512));
+        ++g_mvc.written;
+    }
+    // After: what the GPU gets (the upload's data when written, else what it would get).
+    double a64[3];
+    float a576[16];
+    memcpy(a64, write ? d + 64 : reinterpret_cast<const unsigned char*>(n64), sizeof(a64));
+    memcpy(a576, write ? d + 576 : reinterpret_cast<const unsigned char*>(n576), sizeof(a576));
+    if (memcmp(a64, n64, sizeof(a64)) == 0)
+        ++g_mvc.after64;
+    if (memcmp(a576 + 8, sk->m768 + 8, 8 * sizeof(float)) == 0)
+        ++g_mvc.after576;
+    for (int r = 0; r < 2; ++r)
+    {
+        const double k = (r ? dj1 : dj0) / p;
+        for (int c = 0; c < 4; ++c)
+        {
+            const double exact = static_cast<double>(sk->m768[r * 4 + c]) + k * static_cast<double>(sk->m768[12 + c]);
+            const double ulp = UlpOf(a576[r * 4 + c]);
+            if (ulp > 0.0)
+                g_mvc.afterUlp = std::fmax(g_mvc.afterUlp, std::fabs(static_cast<double>(a576[r * 4 + c]) - exact) / ulp);
+        }
+    }
+    const double px = MvProbePx(u, u.m576, u.t64, a576, a64);
+    if (px >= 0.0)
+    {
+        g_mvc.shiftSum += px;
+        g_mvc.shiftMax = std::fmax(g_mvc.shiftMax, px);
+        ++g_mvc.shiftN;
+    }
+    return write;
+}
+
+// VELOCITY G-BUFFER cb2 (diagnostic C; aerconst.h PassBufferStatus): each cb_g_Pass buffer's last upload, lock-free -- one word a
+// slot (the buffer's address, the status in the top byte), 8 probes from its hash; when all 8 hold other buffers the first is
+// taken over (an old freed address ages out that way). Written only while AER runs.
+constexpr int kStatusBits = 10, kStatusSlots = 1 << kStatusBits, kStatusProbes = 8;
+constexpr unsigned long long kStatusAddr = (1ull << 56) - 1;
+std::atomic<unsigned long long> g_status[kStatusSlots];
+
+unsigned StatusHash(const void* p)
+{
+    return static_cast<unsigned>((static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p)) * 0x9E3779B97F4A7C15ull) >> (64 - kStatusBits));
+}
+
+void StatusPut(const void* buffer, int status)
+{
+    const unsigned long long a = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(buffer)) & kStatusAddr;
+    if (!a)
+        return;
+    const unsigned long long packed = a | (static_cast<unsigned long long>(status & 0xFF) << 56);
+    const unsigned h = StatusHash(buffer);
+    for (int i = 0; i < kStatusProbes; ++i)
+    {
+        std::atomic<unsigned long long>& slot = g_status[(h + i) & (kStatusSlots - 1)];
+        unsigned long long v = slot.load(std::memory_order_relaxed);
+        if (!v && slot.compare_exchange_strong(v, packed, std::memory_order_relaxed))
+            return;
+        if ((v & kStatusAddr) == a) // (this buffer's slot -- or another thread just put it there)
+        {
+            if (v != packed)
+                slot.store(packed, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_status[h].store(packed, std::memory_order_relaxed);
+}
+
+int StatusGet(const void* buffer)
+{
+    const unsigned long long a = static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(buffer)) & kStatusAddr;
+    if (!a)
+        return 0;
+    const unsigned h = StatusHash(buffer);
+    for (int i = 0; i < kStatusProbes; ++i)
+    {
+        const unsigned long long v = g_status[(h + i) & (kStatusSlots - 1)].load(std::memory_order_relaxed);
+        if ((v & kStatusAddr) == a)
+            return static_cast<int>(v >> 56);
+        if (!v)
+            return 0;
+    }
+    return 0;
+}
+
+// (g_mutex) The sample (A3) for one main-view upload: the game's own values (before MV PER EYE writes any).
+void SamplePass(const unsigned char* d, const ViewPos* hit, const PassRec* rec, bool first, const float* prev, const float* prevNtp, const float* cur)
+{
+    bool newFrame = false;
+    if (hit->seq != g_s.seq)
+    {
+        if (g_s.frames >= 8)
+            return;
+        g_s.seq = hit->seq;
+        ++g_s.frames;
+        newFrame = true;
+    }
+    ++g_s.uploads;
+    const PassRec* last = FindRec(hit->seq - 1, hit->view);
+    const int c = last ? CompareMatrix(prev, last->vp) : 3;
+    const int cn = last ? CompareMatrix(prevNtp, last->vntp) : 3;
+    ++g_s.vp[c];
+    ++g_s.ntp[cn];
+    // (2026-12-18, MV PER EYE) The eye check is @64.xyz (doubles) against the @32.xyz of the last frame and the one before, bit
+    // for bit: CompareMatrix can't tell the eyes apart (a pair shares its rotation; the IPD, like the jitter, moves only
+    // registers 0-1) and its 1e-5 is ~3 cm at 3 km.
+    if (last && memcmp(d + 64, last->t32, sizeof(last->t32)) == 0)
+        ++g_s.t64Last;
+    if (const PassRec* two = FindRec(hit->seq - 2, hit->view); two && memcmp(d + 64, two->t32, sizeof(two->t32)) == 0)
+        ++g_s.t64Two;
+    if (!first && CompareMatrix(cur, rec->vp) != 0)
+        ++g_s.withinFrame;
+    if (newFrame && g_s.frames <= 8)
+        g_s.tags[g_s.frames - 1] = "=jx?"[c];
+}
+
+// Returns the upload's status for diagnostic C (PassBufferStatus): 3 not a main-view upload, 1 rewritten (MV PER EYE), 2 not.
+int PassUpload(unsigned char* d)
 {
     g_passSeen.fetch_add(1, std::memory_order_relaxed);
     double eye[3];
     memcpy(eye, d, sizeof(eye));
     if (!std::isfinite(eye[0]) || !std::isfinite(eye[1]) || !std::isfinite(eye[2]))
-        return;
+        return 3;
+    // DLSS / DLAA (2026-12-18; dlss.cpp): the pass constants of the TAA's view, on this recording thread -- the last ones before
+    // the TAA draw are its cb2 (clipZToViewZ @320 turns the TAA's linear depth back into device Z). In stereo only an upload
+    // matched to a view's position below (not a shadow pass's); flat has no views to match them against: every one.
+    const bool dlssWanted = dlss::Wanted();
+    if (dlssWanted)
+    {
+        float fr[4];
+        if (!stereo::ViewFrustum(0, fr, nullptr))
+            dlss::NotePassConstants(d, kPassSize);
+    }
+    // (MV PER EYE) Where this upload is recorded: AER, two-view, or neither (flat -- the ring keeps entries from the last stereo).
+    float mvFr[4];
+    bool mvAer = false;
+    const bool mvStereo = stereo::ViewFrustum(0, mvFr, &mvAer);
     std::lock_guard<std::mutex> lock(g_mutex);
     const ViewPos* hit = nullptr;
     for (const ViewPos& r : g_ring)
@@ -397,8 +1339,10 @@ void PassUpload(const unsigned char* d)
             g_passMissBest = dist;
     }
     if (!hit)
-        return;
+        return 3;
     g_passMain.fetch_add(1, std::memory_order_relaxed);
+    if (dlssWanted)
+        dlss::NotePassConstants(d, kPassSize); // (DLSS / DLAA, above: a stereo view's; dlss.cpp keeps a thread-local copy, no lock)
     float prev[16], prevNtp[16], cur[16], curNtp[16];
     memcpy(prev, d + 512, sizeof(prev));
     memcpy(prevNtp, d + 576, sizeof(prevNtp));
@@ -414,32 +1358,15 @@ void PassUpload(const unsigned char* d)
         rec->view = hit->view;
         memcpy(rec->vp, cur, sizeof(cur));
         memcpy(rec->vntp, curNtp, sizeof(curNtp));
+        memcpy(rec->t32, d + 32, sizeof(rec->t32)); // (MV PER EYE: the sample's bit-exact @64 check)
         first = true;
     }
-    if (!g_s.active)
-        return;
-    bool newFrame = false;
-    if (hit->seq != g_s.seq)
-    {
-        if (g_s.frames >= 8)
-            return;
-        g_s.seq = hit->seq;
-        ++g_s.frames;
-        newFrame = true;
-    }
-    ++g_s.uploads;
-    const PassRec* last = FindRec(hit->seq - 1, hit->view);
-    const int c = last ? CompareMatrix(prev, last->vp) : 3;
-    const int cn = last ? CompareMatrix(prevNtp, last->vntp) : 3;
-    ++g_s.vp[c];
-    ++g_s.ntp[cn];
-    if (hit->aer)
-        if (const PassRec* two = FindRec(hit->seq - 2, hit->view); two && CompareMatrix(prev, two->vp) == 0)
-            ++g_s.sameEye;
-    if (!first && CompareMatrix(cur, rec->vp) != 0)
-        ++g_s.withinFrame;
-    if (newFrame && g_s.frames <= 8)
-        g_s.tags[g_s.frames - 1] = "=jx?"[c];
+    if (g_s.active)
+        SamplePass(d, hit, rec, first, prev, prevNtp, cur);
+    // AER: MOTION VECTORS PER EYE (above): after the sample and DLSS's copy; only while stereo runs in the ring entry's mode.
+    if (!mvStereo || hit->aer != mvAer)
+        return 2;
+    return MvUpload(d, hit) ? 1 : 2;
 }
 
 void FrameUpload(const unsigned char* d)
@@ -451,6 +1378,12 @@ void FrameUpload(const unsigned char* d)
     if (!std::isfinite(t) || !(ratio > 0.05f && ratio <= 1.01f))
         return;
     g_frameOk.fetch_add(1, std::memory_order_relaxed);
+    {
+        float ry = 0.0f; // (TAA SETTINGS: m_DynamicResolutionRatio .x / .y)
+        memcpy(&ry, d + 1444, sizeof(ry));
+        g_dynRatio[0].store(ratio, std::memory_order_relaxed);
+        g_dynRatio[1].store(ry, std::memory_order_relaxed);
+    }
     if (!g_sampling.load(std::memory_order_relaxed))
         return;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -473,6 +1406,7 @@ void TaaUpload(unsigned char* d)
     const bool aer = AerNow();
     if (aer)
         g_taaAer.fetch_add(1, std::memory_order_relaxed);
+    JitterCheck(f, aer); // (TAA JITTER CHECK AND TAA SETTINGS: as the game wrote them, before B1 below)
     if (g_sampling.load(std::memory_order_relaxed))
     {
         const int eye = aer ? taa::AerRenderEye() : -2; // (taa.cpp's own lock: taken before ours)
@@ -498,6 +1432,94 @@ void TaaUpload(unsigned char* d)
         }
         g_taaChanged.fetch_add(1, std::memory_order_relaxed);
     }
+    // DLSS / DLAA (2026-12-18; dlss.cpp): the recognised TAA constants as the GPU gets them (after B1, which acts only in AER,
+    // where DLSS doesn't run), on this recording thread -- the last ones before the TAA draw are the run's: its sizes, the
+    // reprojection matrix and the sky threshold for the motion-vector pass, HdrEnabled.
+    if (dlss::Wanted())
+        dlss::NoteTaaConstants(d, kTaaSize);
+}
+
+// SSBN POSITIONS VS THE FRUSTUM (2026-12-18, diagnostic only; the row trim's AO check, user: "Trim it next"). Why: the
+// bent-normal AO (SSBN_Compute*_cs, run instead of SSBC at the top AO settings) rebuilds view positions with a scale AND an
+// offset -- `mad r3.xy, uv, ViewPosFromUV.xy, ViewPosFromUV.zw` (@160; SSBN_ComputeHigh_cs.asm 241, z = -1, times depth) and
+// back with UVFromViewPos (@176; 297-298, 318-319) -- where SSBC has none (nvg.cpp's SSBC AO: EYE'S FRUSTUM patches a copy of
+// that one). Whether the game fills these offsets from the view's real projection (off-centre: trimmed two-view, AER's exact
+// frusta) or from a FOV (centred) isn't known -- no decompile of their builder. What: a line whenever the pair changes (by
+// more than 1e-3, relative; the last two lines' values remembered, so AER's alternating eyes aren't changes; at most every
+// 2 s, 40 a session), with stereo::ViewFrustum(0) {hl, hr, vb, vt} and what an off-centre projection would give, r =
+// DynamicResolutionRatio @128: ViewPosFromUV = ((hr-hl)/r, -(vt-vb)/r, hl, vt), UVFromViewPos = (-r/(hr-hl), r/(vt-vb),
+// -r hl/(hr-hl), r vt/(vt-vb)) -- and which the game's .zw match: the eye's frustum, a centred one (-(hr-hl)/2, (vt-vb)/2 and
+// r/2, r/2), or neither (then the layout or the signs above are wrong: the raw values tell). Nothing is written: if SSBN turns
+// out centred, the fix is its .zw at upload (@168 / @172, @184 / @188), as B3 rewrites @292.
+struct SsbnSeen
+{
+    bool have = false;
+    float v[8] = {};
+};
+std::mutex g_ssbnMutex;
+SsbnSeen g_ssbnSeen[2]; // (g_ssbnMutex) the last two lines' values
+int g_ssbnNext = 0, g_ssbnLines = 0;
+unsigned long long g_ssbnAt = 0;
+
+bool NearRel(float a, float b, float tol)
+{
+    if (a == b || (std::isnan(a) && std::isnan(b)))
+        return true;
+    return std::fabs(a - b) <= tol * std::fmax(1.0f, std::fmax(std::fabs(a), std::fabs(b)));
+}
+
+void SsbnPositionsLog(const float* f)
+{
+    float v[8]; // ViewPosFromUV @160..@175, UVFromViewPos @176..@191
+    memcpy(v, f + 40, sizeof(v));
+    {
+        std::lock_guard<std::mutex> lock(g_ssbnMutex);
+        if (g_ssbnLines >= 40)
+            return;
+        for (const SsbnSeen& s : g_ssbnSeen)
+        {
+            bool same = s.have;
+            for (int i = 0; i < 8 && same; ++i)
+                same = NearRel(s.v[i], v[i], 1e-3f);
+            if (same)
+                return;
+        }
+        const unsigned long long now = GetTickCount64();
+        if (g_ssbnAt && now - g_ssbnAt < 2000)
+            return;
+        g_ssbnAt = now;
+        ++g_ssbnLines;
+        SsbnSeen& s = g_ssbnSeen[g_ssbnNext];
+        g_ssbnNext ^= 1;
+        s.have = true;
+        memcpy(s.v, v, sizeof(v));
+    }
+    const float r = f[32];
+    float fr[4] = {};
+    bool aer = false;
+    if (!stereo::ViewFrustum(0, fr, &aer))
+    {
+        BPVR_LOG("SSBN positions: ViewPosFromUV (%g %g %g %g), UVFromViewPos (%g %g %g %g), dynamic resolution %g -- no stereo frustum now", v[0], v[1], v[2],
+                 v[3], v[4], v[5], v[6], v[7], r);
+        return;
+    }
+    const float hl = fr[0], hr = fr[1], vb = fr[2], vt = fr[3], w = hr - hl, h = vt - vb;
+    if (!(w > 1e-4f) || !(h > 1e-4f) || !(r > 0.0f))
+        return;
+    const float eye[8] = {w / r, -h / r, hl, vt, -r / w, r / h, -r * hl / w, r * vt / h};
+    const float cen[4] = {-w * 0.5f, h * 0.5f, r * 0.5f, r * 0.5f}; // (the .zw of a centred frustum of the same spans)
+    const bool centredNow = NearRel(hl, -w * 0.5f, 1e-4f) && NearRel(vt, h * 0.5f, 1e-4f);
+    const bool isEye = NearRel(v[2], eye[2], 0.01f) && NearRel(v[3], eye[3], 0.01f) && NearRel(v[6], eye[6], 0.01f) && NearRel(v[7], eye[7], 0.01f);
+    const bool isCen = NearRel(v[2], cen[0], 0.01f) && NearRel(v[3], cen[1], 0.01f) && NearRel(v[6], cen[2], 0.01f) && NearRel(v[7], cen[3], 0.01f);
+    const char* verdict = centredNow ? (isEye ? "the frustum is centred now: as expected, but this can't tell (needs the trim / AER)"
+                                              : "the frustum is centred now and the .zw aren't as expected: the layout or the signs differ (raw values)")
+                          : isEye ? "the EYE'S (off-centre) frustum: SSBN is right"
+                          : isCen ? "a CENTRED frustum: SSBN needs its .zw rewritten at upload"
+                                  : "neither: the layout or the signs differ (raw values)";
+    BPVR_LOG("SSBN positions (%s): ViewPosFromUV (%g %g %g %g), UVFromViewPos (%g %g %g %g), dynamic resolution %g; frustum {%g %g %g %g} -> off-centre would "
+             "be (%g %g %g %g) / (%g %g %g %g); .zw match %s",
+             aer ? "AER" : "two-view", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], r, hl, hr, vb, vt, eye[0], eye[1], eye[2], eye[3], eye[4], eye[5],
+             eye[6], eye[7], verdict);
 }
 
 void BentUpload(unsigned char* d)
@@ -508,6 +1530,7 @@ void BentUpload(unsigned char* d)
     if (!(Near1(f[32], f[33]) && f[56] >= 8.0f && f[57] >= 8.0f && Near1(f[56], f[58]) && Near1(f[57], f[59]) && std::isfinite(f[65]) && f[65] > 0.0f))
         return;
     g_bentOk.fetch_add(1, std::memory_order_relaxed);
+    SsbnPositionsLog(f); // (SSBN POSITIONS VS THE FRUSTUM: read only, before B3 below; 2026-12-18)
     uint32_t useTemporal = 0;
     memcpy(&useTemporal, d + 292, sizeof(useTemporal));
     if (useTemporal)
@@ -539,14 +1562,14 @@ void PrintSample(const Sample& s)
         if (!tags[i])
             tags[i] = i < s.frames ? '?' : '.';
     tags[8] = 0;
-    char sameEye[80] = "";
-    if (s.aer)
-        snprintf(sameEye, sizeof(sameEye), " (= the same eye's last, two frames back, in %d)", s.sameEye);
-    BPVR_LOG("pass constants (%s; %s, %d frames, %d main-view uploads): m_PrevFrameViewProj = the last frame's m_ViewProj%s in %d, its jitter terms "
-             "only %d, otherwise different %d, no last frame %d%s; m_PrevViewNoTranslationProj vs m_ViewNoTranslationProj: = %d, jitter only %d, "
-             "different %d; per frame (= j x ?) %s; current matrices differing within a frame: %d uploads",
-             s.why, s.aer ? "AER" : "two-view", s.frames, s.uploads, s.aer ? " (the other eye's)" : "", s.vp[0], s.vp[1], s.vp[2], s.vp[3], sameEye,
-             s.ntp[0], s.ntp[1], s.ntp[2], tags, s.withinFrame);
+    // (2026-12-18, MV PER EYE) Which frame the previous camera is: @64.xyz = an @32.xyz bit for bit (SamplePass) -- registers 0-1
+    // differing (j) can be the jitter or, in AER, the eyes' IPD (a pair shares its rotation), so those verdicts can't tell.
+    BPVR_LOG("pass constants (%s; %s, %d frames, %d main-view uploads): m_PrevFrameViewProj = the last frame's m_ViewProj in %d, registers 0-1 "
+             "only (jitter%s) %d, otherwise different %d, no last frame %d; m_PrevViewNoTranslationProj vs m_ViewNoTranslationProj: = %d, registers "
+             "0-1 only %d, different %d; per frame (= j x ?) %s; current matrices differing within a frame: %d uploads; @64 m_PrevViewTranslationPrecise "
+             "= @32 of the last frame (seq-1%s) bit-exact in %d, of the one before (seq-2%s) in %d",
+             s.why, s.aer ? "AER" : "two-view", s.frames, s.uploads, s.vp[0], s.aer ? " or the eyes' IPD" : "", s.vp[1], s.vp[2], s.vp[3], s.ntp[0], s.ntp[1],
+             s.ntp[2], tags, s.withinFrame, s.aer ? ", the other eye" : "", s.t64Last, s.aer ? ", the same eye" : "", s.t64Two);
     // Frame constants: the fog jitter's period.
     char fog[400] = "", aa[260] = "";
     int fa = 0, aa2 = 0;
@@ -668,17 +1691,44 @@ void OnShaderBound(void* shader)
         g_pass[v].binds.fetch_add(1, std::memory_order_relaxed);
 }
 
+// TAA HISTORY IN MOTION (aerconst.h): group 0 = the "TemporalAA_" prefix; only its pixel shaders.
+const char* TaaPixelShaderName(const void* code, size_t size)
+{
+    const int n = g_passCount.load(std::memory_order_acquire);
+    if (n <= 0 || !code || size < 20)
+        return nullptr;
+    uint64_t id = 0;
+    memcpy(&id, static_cast<const unsigned char*>(code) + 4, sizeof(id));
+    for (int k = 0; k < n; ++k)
+        if (g_pass[k].group == 0 && g_pass[k].id == id && g_pass[k].size == size)
+        {
+            const size_t len = strnlen(g_pass[k].name, sizeof(g_pass[k].name));
+            return len > 3 && strcmp(g_pass[k].name + len - 3, "_ps") == 0 ? g_pass[k].name : nullptr;
+        }
+    return nullptr;
+}
+
 // ---- A3 / B ----
 bool Watches(unsigned byteWidth) { return byteWidth == kPassSize || byteWidth == kFrameSize || byteWidth == kTaaSize || byteWidth == kBentSize; }
 
-void OnUpload(unsigned byteWidth, void* data)
+void OnUpload(unsigned byteWidth, void* data, const void* dst)
 {
     if (!data)
         return;
     unsigned char* d = static_cast<unsigned char*>(data);
     switch (byteWidth)
     {
-    case kPassSize: PassUpload(d); break;
+    case kPassSize:
+    {
+        const int status = PassUpload(d);
+        if (g_mvDiag.load(std::memory_order_relaxed)) // (MV PER EYE, diagnostic C, while AER runs: this buffer's last upload; an
+        {                                             // upload while this thread's targets are the G-buffer, rendersize.cpp)
+            if (dst)
+                StatusPut(dst, status);
+            rendersize::OnMvPassUpload(status);
+        }
+        break;
+    }
     case kFrameSize: FrameUpload(d); break;
     case kTaaSize: TaaUpload(d); break;
     case kBentSize: BentUpload(d); break;
@@ -688,9 +1738,13 @@ void OnUpload(unsigned byteWidth, void* data)
 
 void NoteViews(uintptr_t mainView, uintptr_t secondView, bool aer, int eye)
 {
-    double p[3] = {}, q[3] = {};
+    double p[3] = {}, q[3] = {}, pl[3] = {};
     const bool okMain = mainView && game::ReadBytes(mainView + game::kViewPose, p, sizeof(p));
     const bool okSecond = !aer && secondView && game::ReadBytes(secondView + game::kViewPose, q, sizeof(q));
+    // (2026-12-18, MV PER EYE value 2 and its line) the local player's position this frame update: entity +0x20, as stereo.cpp
+    // reads it (game thread, a data read).
+    const uintptr_t lp = game::ReadGate().localPlayer;
+    const bool okPlayer = lp && game::ReadBytes(lp + 0x20, pl, sizeof(pl)) && std::isfinite(pl[0]) && std::isfinite(pl[1]) && std::isfinite(pl[2]);
     std::lock_guard<std::mutex> lock(g_mutex);
     ++g_seq;
     if (okMain)
@@ -702,6 +1756,8 @@ void NoteViews(uintptr_t mainView, uintptr_t secondView, bool aer, int eye)
         r.eye = aer ? eye : 0;
         r.aer = aer;
         memcpy(r.pos, p, sizeof(p));
+        r.havePlayer = okPlayer;
+        memcpy(r.player, pl, sizeof(pl));
     }
     if (okSecond)
     {
@@ -712,6 +1768,8 @@ void NoteViews(uintptr_t mainView, uintptr_t secondView, bool aer, int eye)
         r.eye = 1;
         r.aer = false;
         memcpy(r.pos, q, sizeof(q));
+        r.havePlayer = okPlayer;
+        memcpy(r.player, pl, sizeof(pl));
     }
 }
 
@@ -722,6 +1780,7 @@ void OnPresent()
     bool aer = false;
     const bool stereoOn = stereo::ViewFrustum(0, fr, &aer);
     aer = stereoOn && aer;
+    g_mvDiag.store(aer, std::memory_order_relaxed); // (MV PER EYE: MvDiagActive -- diagnostic C and the status table run only in AER)
 
     // ---- A1: the census window ----
     static int framesAer = 0, framesTwo = 0, framesFlat = 0;
@@ -752,6 +1811,10 @@ void OnPresent()
         snprintf(censusWhy, sizeof(censusWhy), "%s", why);
         snprintf(sampleWhy, sizeof(sampleWhy), "%s", why);
         sampleAt = now + 2000;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            MvClearLocked(); // (MV PER EYE: a stereo start / AER switch begins the store anew)
+        }
     }
     wasStereo = stereoOn;
     wasAer = aer;
@@ -804,6 +1867,178 @@ void OnPresent()
             PrintSample(s);
     }
 
+    // ---- TAA SETTINGS (2026-12-18): at a change (looked at once a second, at most a line every 2 s) and every 60 s, in stereo ----
+    {
+        static unsigned long long nextLook = 0, lastLine = 0;
+        static TaaVals logged;
+        static float loggedRatio[2] = {-1.0f, -1.0f};
+        static int lines = 0;
+        if (stereoOn && now >= nextLook && lines < 400)
+        {
+            nextLook = now + 1000;
+            TaaVals cur;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                cur = g_taaVals;
+            }
+            const float ratio[2] = {g_dynRatio[0].load(std::memory_order_relaxed), g_dynRatio[1].load(std::memory_order_relaxed)};
+            const bool changed = cur.have && (!SameVals(cur, logged) || std::fabs(ratio[0] - loggedRatio[0]) > 1e-4f || std::fabs(ratio[1] - loggedRatio[1]) > 1e-4f);
+            const bool periodic = cur.have && (!lastLine || now - lastLine >= 60000);
+            if ((changed && (!lastLine || now - lastLine >= 2000)) || periodic)
+            {
+                ++lines;
+                lastLine = now;
+                logged = cur;
+                loggedRatio[0] = ratio[0];
+                loggedRatio[1] = ratio[1];
+                BPVR_LOG("TAA settings (%s, %s): LowResSize %.0fx%.0f, FullResSize %.0fx%.0f, RejectionAvoidanceMax %g (inv %g), MinLiveColor near %g / "
+                         "far %g (distances %g / %g), cb_g_Frame m_DynamicResolutionRatio %g %g%s",
+                         changed ? "changed" : "every 60 s", aer ? "AER" : "two-view", cur.low[0], cur.low[1], cur.full[0], cur.full[1], cur.ram,
+                         cur.ramInv, cur.liveNear, cur.liveFar, cur.liveNearDist, cur.liveFarDist, ratio[0], ratio[1],
+                         lines == 400 ? " -- the last of these lines this session" : "");
+            }
+        }
+    }
+
+    // ---- TAA JITTER CHECK (2026-12-18): every 10 s in stereo (two-view and AER) ----
+    {
+        static unsigned long long nextCheck = 0;
+        static int checkLines = 0;
+        if (!nextCheck)
+            nextCheck = now + 10000;
+        if (now >= nextCheck)
+        {
+            nextCheck = now + 10000;
+            const long long eq = g_jcEqual.exchange(0), behind = g_jcBehind.exchange(0), ahead = g_jcAhead.exchange(0), other = g_jcOther.exchange(0),
+                            noRun = g_jcNoRun.exchange(0), noCopy = g_jcNoCopy.exchange(0), noEye = g_jcNoEye.exchange(0),
+                            noScale = g_jcNoScale.exchange(0), same = g_jcEyesSame.exchange(0), differ = g_jcEyesDiffer.exchange(0);
+            int pending = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                for (const JitView& v : g_jit)
+                    pending += v.havePending ? 1 : 0;
+            }
+            if (stereoOn && checkLines < 1000 && eq + behind + ahead + other + noRun + noCopy + noEye + noScale > 0)
+            {
+                ++checkLines;
+                char eyes[120] = "", waiting[64] = "";
+                if (!aer)
+                    snprintf(eyes, sizeof(eyes), "; both eyes' TAA jitter the same in %lld of %lld frames", same, same + differ);
+                if (pending)
+                    snprintf(waiting, sizeof(waiting), " (+%d waiting for their view's next run)", pending);
+                BPVR_LOG("TAA jitter check (10 s, %s): the jitter each run's frame was rendered with vs the TAA's SubPixelJitter: equal %lld, one "
+                         "pattern step off %lld (rendered with the previous step's %lld, the next step's %lld), other %lld%s; unknown %lld (the TAA "
+                         "constants not written inside a TAA run on that thread %lld, no scene renderer copy %lld, the AER frame's eye not "
+                         "recognised %lld, no low-res size %lld)%s%s",
+                         aer ? "AER" : "two-view", eq, behind + ahead, behind, ahead, other, waiting, noRun + noCopy + noEye + noScale, noRun, noCopy,
+                         noEye, noScale, eyes, checkLines == 1000 ? " -- the last of these lines this session" : "");
+            }
+        }
+    }
+
+    // ---- AER: MOTION VECTORS PER EYE (2026-12-18): every 10 s step 8's proof line (AER; Event for 30 lines, then Detail, at most
+    // 1000) and diagnostic A's (two-view, at most 60); the row's note every frame (it follows the settings at once) ----
+    {
+        static unsigned long long nextMv = 0;
+        static int aerLines = 0, twoLines = 0;
+        static long long noteN = -1, noteWritten = 0; // the last window's, -1 = it wasn't AER
+        if (!nextMv)
+            nextMv = now + 10000;
+        if (now >= nextMv)
+        {
+            nextMv = now + 10000;
+            MvCounts c;
+            char kinds[2][64] = {};
+            bool src[2] = {};
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                c = g_mvc;
+                g_mvc = MvCounts{};
+                for (int e = 0; e < 2; ++e)
+                {
+                    MvKindsText(e, kinds[e], sizeof(kinds[e]));
+                    src[e] = g_mv[e].haveSrc;
+                }
+            }
+            noteN = aer ? c.n : -1;
+            noteWritten = c.written;
+            char w844[64], w860[64];
+            MvValuesText(c.w844, c.w844n, w844, sizeof(w844));
+            MvValuesText(c.w860, c.w860n, w860, sizeof(w860));
+            if (c.n > 0 && aerLines < 1000)
+            {
+                ++aerLines;
+                const int row = settings::kAerMotionPerEye;
+                const char* how = !row                            ? "off: would patch"
+                                  : !settings::kTaaPerEyeHistory ? (row == 2 ? "Same eye + player, 'TAA history per eye' off: would patch"
+                                                                             : "Same eye, 'TAA history per eye' off: would patch")
+                                  : row == 2                      ? "Same eye + player"
+                                                                  : "Same eye";
+                char passed[48] = "", shift[64] = "-", move[64] = "-", step[96] = "", neither[360] = "";
+                if (c.written && c.written != c.pass)
+                    snprintf(passed, sizeof(passed), "; %lld passed the checks", c.pass);
+                if (c.shiftN)
+                    snprintf(shift, sizeof(shift), "avg %.1f / max %.1f px", c.shiftSum / c.shiftN, c.shiftMax);
+                if (c.moveN)
+                    snprintf(move, sizeof(move), "avg %.1f / max %.1f mm", c.moveSum / c.moveN, c.moveMax);
+                if (c.stepUsed || c.stepNone)
+                    snprintf(step, sizeof(step), "; the player's step added in %lld, not known in %lld", c.stepUsed, c.stepNone);
+                if (c.neitherHave)
+                    snprintf(neither, sizeof(neither), "; neither, e.g. %s", c.neither);
+                const long long shown = c.written ? c.written : c.pass;
+                BPVR_LOG_AT(aerLines <= 30 ? LogLevel::Event : LogLevel::Detail,
+                            "MV per eye (10 s, AER, %s): main-view pass constants %lld; the game's previous = the other eye's last frame (@64 bit-exact) %lld, "
+                            "already the same eye %lld, neither %lld; same-eye frame found %lld (seq-2 %lld, older %lld), none %lld, stale %lld, kind / "
+                            "frustum / angle / model rejects %lld / %lld / %lld / %lld; %s %lld (%.1f %%)%s; after: @64 = the same eye's @32%s bit-exact %lld, "
+                            "@576 registers 2-3 = the same eye's last @768 bitwise %lld with the recovered shear = this frame's jitter step (max err %.2f ulp); "
+                            "shift removed at 0.5 m ahead %s; player moved %s per frame%s; source kind learnt: eye L %s, eye R %s (%lld learnt / changed, "
+                            "%lld uploads with more kinds fitting, %lld fitting only another kind than the source); kinds in the last full frame (* = source): "
+                            "L %s, R %s (%lld uploads beyond 4 kinds, %lld view-to-world changes within a frame); @844.w {%s}, @860.w {%s}%s%s",
+                            how, c.n, c.attOther, c.attSame, c.attNeither, c.found, c.foundSeq2, c.foundOlder, c.none, c.stale, c.rejKind, c.rejFrustum,
+                            c.rejAngle, c.rejModel, c.written ? "patched" : "would patch", shown, 100.0 * static_cast<double>(shown) / static_cast<double>(c.n),
+                            passed, row == 2 ? " + the player's step" : "", c.after64, c.after576, c.afterUlp, shift, move, step, src[0] ? "yes" : "no",
+                            src[1] ? "yes" : "no", c.learnt, c.multiFit, c.otherFit, kinds[0], kinds[1], c.kindsFull, c.v384Merged, w844, w860, neither,
+                            aerLines == 1000 ? " -- the last of these lines this session" : "");
+            }
+            if (stereoOn && !aer && c.aN > 0 && twoLines < 60)
+            {
+                ++twoLines;
+                char probe[48] = "-";
+                if (c.aProbeN)
+                    snprintf(probe, sizeof(probe), "%.4f px", c.aProbeMax);
+                BPVR_LOG("MV prediction (10 s, two-view%s): uploads with the same view's last frame %lld; @64.xyz = last @32.xyz bit-exact %lld, within 0.1 mm "
+                         "otherwise %lld; @848.xyz bit-exact %lld; the game's @576 = the source kind's @768 sheared (check b) in %lld; predicted (the source "
+                         "kind in that frame) %lld: @576 registers 2-3 max %lld ulp, registers 0-1 max %.2f ulp of the register's largest term; @512 %lld / "
+                         "%.2f ulp; probe error at 0.5 m max %s (the pass figure); @640 register 3 = (0,0,p,0) in %lld; @652 / @668 = 0 in %lld; kinds per "
+                         "frame (* = source, uploads each): view 0 %s, view 1 %s (%lld uploads beyond 4 kinds, %lld view-to-world changes within a frame); "
+                         "source kind learnt: view 0 %s, view 1 %s (%lld learnt / changed, %lld uploads with more kinds fitting, %lld fitting only another "
+                         "kind than the source); @844.w values {%s}, @860.w values {%s}%s",
+                         settings::kTwoViewJitter ? ", 'TAA jitter (two views)' isn't the game's: the check wants it" : "", c.aN, c.aExact64, c.aNear64,
+                         c.aExact848, c.aModel, c.aPredicted, c.aZw576, c.aXy576, c.aZw512, c.aXy512, probe, c.aReg3, c.aZero, kinds[0], kinds[1],
+                         c.kindsFull, c.v384Merged, src[0] ? "yes" : "no", src[1] ? "yes" : "no", c.learnt, c.multiFit, c.otherFit, w844, w860,
+                         twoLines == 60 ? " -- the last of these lines this session" : "");
+            }
+        }
+        char note[96];
+        const int row = settings::kAerMotionPerEye;
+        if (!row)
+            snprintf(note, sizeof(note), "the other eye's vectors (AER only)");
+        else if (!settings::kTaaPerEyeHistory)
+            snprintf(note, sizeof(note), "needs 'TAA history per eye'");
+        else if (!aer)
+            snprintf(note, sizeof(note), "on; acts in AER only");
+        else if (settings::kAerTaaNoMotion)
+            snprintf(note, sizeof(note), "hidden: 'TAA ignores motion vectors' is on");
+        else if (noteN < 0)
+            snprintf(note, sizeof(note), "on; counted every 10 s");
+        else if (noteWritten > 0)
+            snprintf(note, sizeof(note), "on: %lld of %lld passes / 10 s", noteWritten, noteN);
+        else
+            snprintf(note, sizeof(note), "on: nothing patched (see log)");
+        if (strcmp(note, settings::gAerMvNote) != 0)
+            snprintf(settings::gAerMvNote, sizeof(settings::gAerMvNote), "%s", note);
+    }
+
     // ---- the 10 s counts and the dashboard notes ----
     static unsigned long long countsAt = 0;
     static int countLines = 0;
@@ -825,6 +2060,8 @@ void OnPresent()
     // Notes.
     if (!settings::kAerTaaNoMotion)
         snprintf(settings::gAerTaaNote, sizeof(settings::gAerTaaNote), "ghosting test; AER only");
+    else if (settings::kAerMotionPerEye) // (2026-12-18, MV PER EYE: no pixel takes the vectors then -- the row can't show)
+        snprintf(settings::gAerTaaNote, sizeof(settings::gAerTaaNote), "hides 'motion vectors per eye' -- turn off");
     else if (!aer)
         snprintf(settings::gAerTaaNote, sizeof(settings::gAerTaaNote), "on; acts in AER only");
     else if (!taaOk)
@@ -856,5 +2093,10 @@ void OnPresent()
                 aer ? "AER" : stereoOn ? "two-view" : "flat", taaSeen, taaOk, taaAer, taaChanged, bentSeen, bentOk, bentAer, bentTemporal, bentChanged, passSeen,
                 passMain, missText, frameSeen, frameOk, countLines == 1000 ? " -- the last of these lines this session" : "");
 }
+
+// ---- AER: MOTION VECTORS PER EYE, diagnostic C (2026-12-18) ----
+int PassBufferStatus(const void* buffer) { return buffer ? StatusGet(buffer) : 0; }
+
+bool MvDiagActive() { return g_mvDiag.load(std::memory_order_relaxed); }
 
 } // namespace bpvr::aerconst

@@ -59,6 +59,27 @@ const Entry kEntries[] = {
     {"Vrs", "Rendering", "Variable-rate shading (NVIDIA)", Column::Technical, Kind::Toggle, &kVrs, 0, 1, 1, 0, "", gVrsNote},
     {"VrsFullPct", "Rendering", "VRS: full rate within", Column::Technical, Kind::Float, &kVrsFullPct, 10.0f, 150.0f, 5.0f, 0, "%", "of the eye's half-size"},
     {"VrsHalfPct", "Rendering", "VRS: half rate within", Column::Technical, Kind::Float, &kVrsHalfPct, 15.0f, 200.0f, 5.0f, 0, "%", "beyond: quarter rate"},
+    // VRS: ALPHA-TESTED AT FULL RATE, TAA HISTORY IN MOTION, TAA JITTER (TWO VIEWS) (settings.h; vrs.cpp, nvg.cpp, taa.cpp; 2026-12-18)
+    {"VrsFullRateDiscard", "Rendering", "VRS: alpha-tested at full rate", Column::Technical, Kind::Toggle, &kVrsFullRateDiscard, 0, 1, 1, 0, "",
+     gVrsDiscardNote},
+    {"TaaMotionHistory", "Rendering", "TAA history in motion", Column::Technical, Kind::Choice, &kTaaMotionHistory, 0, 2, 1, 0, "", gTaaMotionNote, 0,
+     10, kTaaMotionHistoryNames},
+    {"TwoViewJitter", "Rendering", "TAA jitter (two views)", Column::Technical, Kind::Choice, &kTwoViewJitter, 0, 2, 1, 0, "", gTwoViewJitterNote, 0,
+     10, kTwoViewJitterNames},
+    // ROW TRIM + AO (SSBC) EYE'S FRUSTUM (settings.h; stereo.cpp, nvg.cpp, culltrace.cpp; 2026-12-18, user: "Trim it next"). The
+    // sun tile fix moved here from the AER group (same key, label and default): it now serves two views too, whose frustum the
+    // trim makes off-centre vertically (suntiles.cpp).
+    {"TrimRows", "Rendering", "Trim unseen rows (two views)", Column::Technical, Kind::Toggle, &kTrimRows, 0, 1, 1, 0, "", gTrimRowsNote},
+    {"SunTileFix", "Rendering", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
+     "", "fixes light leak"},
+    {"SsbcFix", "Rendering", "AO: eye's frustum", Column::Technical, Kind::Toggle, &kSsbcFix, 0, 1, 1, 0, "", gSsbcNote},
+    // DLSS / DLAA (settings.h; dlss.cpp, hudeye.cpp; 2026-12-18, user: "have another task implementing DLSS, turned off by
+    // default" / "also try implementing DLAA separate, to see which has a better effect"). Off by default; new keys.
+    {"Dlss", "Rendering", "DLSS / DLAA", Column::Technical, Kind::Choice, &kDlss, 0, 4, 1, 0, "", gDlssNote, 0, 10, kDlssNames},
+    {"DlssPreset", "Rendering", "DLSS model preset", Column::Technical, Kind::Choice, &kDlssPreset, 0, 4, 1, 0, "", "K: DLSS's usual; L / M sharper, costlier",
+     0, 10, kDlssPresetNames},
+    {"DlssJitterSign", "Rendering", "DLSS jitter sign", Column::Technical, Kind::Choice, &kDlssJitterSign, 0, 3, 1, 0, "",
+     "a still image must not shake", 0, 10, kDlssJitterSignNames},
     {"RenderScale", "Rendering", "Render scale (windowed)", Column::Technical, Kind::Float, &kRenderScale, 1.0f, 8.0f, 0.05f, 2, "x",
      "sharper; restart; up to the GPU's 16384 px"},
     {"IpdOffsetMm", "Rendering", "IPD offset", Column::Technical, Kind::Float, &kIpdOffsetMm, -15.0f, 15.0f, 0.5f, 1, "mm",
@@ -183,13 +204,16 @@ const Entry kEntries[] = {
      0.5f, 1, "ms", "per read; then the game skips it"},
     {"TaaPerEyeHistory", "Alternating eye (AER)", "TAA history per eye", Column::Technical, Kind::Toggle, &kTaaPerEyeHistory, 0, 1, 1,
      0, "", "no eye ghosting"},
-    {"SunTileFix", "Alternating eye (AER)", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
-     "", "fixes light leak"},
+    // (SunTileFix moved to "Rendering", 2026-12-18: ROW TRIM)
     // AER PAIR POSITION + AER TEMPORAL TESTS (settings.h; stereo.cpp, aerconst.cpp, taa.cpp; 2026-12-17): AER only, off by default.
     {"AerPairPosition", "Alternating eye (AER)", "AER pair position", Column::Technical, Kind::Choice, &kAerPairPosition, 0, 1, 1, 0, "", gAerPairNote, 0, 10,
      kAerPairPositionNames},
     {"AerTaaNoMotion", "Alternating eye (AER)", "AER: TAA ignores motion vectors", Column::Technical, Kind::Toggle, &kAerTaaNoMotion, 0, 1, 1, 0, "",
      gAerTaaNote},
+    // AER: MOTION VECTORS PER EYE (settings.h kAerMotionPerEye, aerconst.cpp; 2026-12-18): a new key, off by default in the test
+    // build; values append-only.
+    {"AerMotionPerEye", "Alternating eye (AER)", "AER: motion vectors per eye", Column::Technical, Kind::Choice, &kAerMotionPerEye, 0, 2, 1, 0, "",
+     gAerMvNote, 0, 10, kAerMotionPerEyeNames},
     {"AerJitterPattern", "Alternating eye (AER)", "AER: jitter pattern", Column::Technical, Kind::Choice, &kAerJitterPattern, 0, 8, 1, 0, "", gAerJitterNote, 0,
      10, kAerJitterPatternNames},
     {"AerSsbnTemporal", "Alternating eye (AER)", "AER: bent-normal history off", Column::Technical, Kind::Toggle, &kAerSsbnTemporalOff, 0, 1, 1, 0, "",
@@ -204,6 +228,7 @@ const Entry kEntries[] = {
     {"Reflections", "Game effects", "Screen-space reflections", Column::Technical, Kind::Toggle, &kReflections, 0, 1, 1, 0, "",
      "menu can't"},
     {"LensFlare", "Game effects", "Lens flare", Column::Technical, Kind::Toggle, &kLensFlare, 0, 1, 1, 0, "", "not in the menu"},
+    {"Vignette", "Game effects", "Vignette", Column::Technical, Kind::Toggle, &kVignette, 0, 1, 1, 0, "", gVignetteNote},
     {"DepthOfField", "Game effects", "Depth of field", Column::Technical, Kind::Toggle, &kDepthOfField, 0, 1, 1, 0, "", gDofNote},
     {"DepthRangeBlur", "Game effects", "1st person + scenes: depth blur", Column::Technical, Kind::Toggle, &kDepthRangeBlur, 0, 1, 1, 0, "", gDrbNote},
     {"ConversationCamera", "Game effects", "1st person: conversation camera", Column::Technical, Kind::Toggle, &kConversationCamera, 0, 1, 1, 0, "",

@@ -416,7 +416,22 @@ void DrawMenu(Canvas& c)
             RECT name{prev.right + 8, r.top, next.left - 8, r.bottom};
             const int v = static_cast<int>(settings::ValueOf(e)) - static_cast<int>(e.min);
             DrawButton(c, prev, "<", row, kButton, i, -1);
-            c.Text(e.choices ? e.choices[v] : "?", name, row, kAccent, DT_CENTER | DT_END_ELLIPSIS);
+            const char* choice = e.choices ? e.choices[v] : "?";
+            // CHOICE ROW NOTES (2026-12-18 review). Why: Choice rows drew no note, so a row's state note ("TAA jitter (two
+            // views)": "needs 'TAA history per eye' on", "waiting for the TAA object"; the AER jitter, cutscene and hand-off rows'
+            // too) was written but never seen, and a setting that wasn't acting looked like it did nothing. What: with a note,
+            // the choice name sits left after "<" and the note (dimmed, small, cut with an ellipsis) fills the space up to ">";
+            // without one the row is drawn as before (the name centred). The label column is too narrow for it (long labels end
+            // at x + 200). How verified: built; the dashboard (untested in game).
+            const int noteLeft = name.left + c.TextWidth(choice, row) + 16;
+            if (e.note && e.note[0] && noteLeft + 40 < name.right)
+            {
+                c.Text(choice, name, row, kAccent, DT_LEFT | DT_END_ELLIPSIS);
+                RECT note{noteLeft, r.top, name.right, r.bottom};
+                c.Text(e.note, note, small, kDim, DT_RIGHT | DT_END_ELLIPSIS);
+            }
+            else
+                c.Text(choice, name, row, kAccent, DT_CENTER | DT_END_ELLIPSIS);
             DrawButton(c, next, ">", row, kButton, i, 1);
             continue;
         }

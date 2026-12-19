@@ -2,6 +2,7 @@
 
 #include "log.h"
 #include "settings.h"
+#include "stereo.h"
 
 #include "shaders/nvg_cut_cs.h"
 #include "shaders/nvg_cut_ps.h"
@@ -444,6 +445,28 @@ bool SameViewport(const D3D11_VIEWPORT& a, const D3D11_VIEWPORT& b)
            a.MaxDepth == b.MaxDepth;
 }
 
+// ROW TRIM (2026-12-18, user: "Trim it next"; stereo.cpp's row trim). With two views trimmed each eye's view renders only the
+// rows its eye shows -- the bottom (1 - topFrac) of what it rendered before, at the same pixel size and positions -- so its
+// viewport here is that shorter image, and the lens circles, placed as % of the viewport (nvg_cut.hlsl CircleVS: centre
+// vp.y + vp.h (0.5 - y%), radius r% of vp.h), would move ~13 deg down and shrink to (1 - topFrac) of their angular size. They
+// are placed in the eye's virtual full-half frame instead: height Hf = h / (1 - topFrac), top t = Hf - h rows above the
+// rendered image (a negative TopLeftY: legal, D3D11 clips to the target) -- the user's tuned circles at the same tangents and
+// angular radius as before the trim (scale-free: a dynamic-resolution viewport keeps its ratio). The shader maps the circle to
+// NDC against the same constants it centres it with, so the rasterizer's viewport must be this frame too: WriteCircle sets the
+// circle's viewport for its one draw whenever it differs from the bound one (and puts the game's back), so the frame goes in
+// as both -- no shader change. AER is never trimmed (RowTrim false): the viewport as it is. (RowTrim is the latest stereo
+// frame's; the render runs a frame behind -- a trim switched on / off is a setting change, one frame off at most.)
+D3D11_VIEWPORT CircleFrame(const D3D11_VIEWPORT& vp)
+{
+    float topFrac = 0.0f;
+    if (!stereo::RowTrim(&topFrac) || !(topFrac > 0.0f) || topFrac >= 0.5f || !(vp.Height > 0.0f))
+        return vp;
+    D3D11_VIEWPORT f = vp;
+    f.Height = vp.Height / (1.0f - topFrac);
+    f.TopLeftY = vp.TopLeftY - (f.Height - vp.Height);
+    return f;
+}
+
 // The lens circle into the bound stencil target (set: our bit on inside it; else off again): our VS / PS, colour writes
 // off; the game's state put back. The viewport is the one the circle was made for.
 void WriteCircle(ID3D11DeviceContext* c, const float cbData[16], const D3D11_VIEWPORT& circleVp, int bit, bool set)
@@ -775,8 +798,11 @@ void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn or
                 }
                 if (nvp && vp.Width > 0 && vp.Height > 0)
                 {
-                    FillCircle(s->cb, vp, aerEye, slot);
-                    s->vp = vp;
+                    // (ROW TRIM, 2026-12-18: the circle in the eye's full-half frame -- CircleFrame; kept with the scope, so its
+                    // clearing at the scope's end draws the same circle)
+                    const D3D11_VIEWPORT cvp = CircleFrame(vp);
+                    FillCircle(s->cb, cvp, aerEye, slot);
+                    s->vp = cvp;
                     s->bit = bit;
                     WriteCircle(c, s->cb, s->vp, bit, true);
                     g_lensSlot.store(slot, std::memory_order_relaxed); // (NV ONLY THROUGH THE LENSES: the eye target's counter)
@@ -1021,8 +1047,9 @@ bool LensSplitDraw(ID3D11DeviceContext* c, ID3D11PixelShader* outside, ID3D11Pix
         ++n;
     c->OMSetRenderTargets(n, rtvs, dsv);
     float cb[16];
-    FillCircle(cb, vp, aerEye, std::max(slot, 0));
-    WriteCircle(c, cb, vp, 0, true); // (bit 0 on inside the lens circles)
+    const D3D11_VIEWPORT cvp = CircleFrame(vp); // (ROW TRIM, 2026-12-18: the circles in the eye's full-half frame, as the lens cut's)
+    FillCircle(cb, cvp, aerEye, std::max(slot, 0));
+    WriteCircle(c, cb, cvp, 0, true); // (bit 0 on inside the lens circles)
     t_own = true;
     c->OMSetDepthStencilState(g_splitDss, 0);
     c->PSSetShader(outside ? outside : nv, nullptr, 0);

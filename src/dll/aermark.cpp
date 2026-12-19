@@ -45,6 +45,15 @@
 // RULES: heap data only -- the widget's vtable pointer (our copy of its class table, slot 53 ours) and the item's two floats
 // the game just wrote. The game's tables are read, never written; the original slot is called exactly where the game called
 // it (no new call into game code). Written from the game thread's frame callback only.
+// TWO VIEWS WITH THE ROW TRIM (2026-12-18, user: "Trim it next"; stereo.cpp's row trim, hudeye's shared shift). Each view then
+// renders only its eye's rows: its projection's vertical off-centre is off[1] = (vt + vb) / (vt - vb) (~ -0.19 on Quest 3,
+// horizontally centred: off[0] = 0), and hudeye moves every draw into the shared UI target up by -off[1] / 2 of the image (+
+// the HUD offsets) to put the HUD back where it was. The markers are such draws, so they would land that much (~13 deg) above
+// their targets; the same correction as in AER takes it back out (sy = +k/2 rows in stage units) -- so the hooks are in with
+// the row trim's setting too, and act while hudeye::TwoViewShifting.
+// (2026-12-18, the review) In two views the correction goes with the row trim's setting alone, not "AER: correct world
+// markers per eye": the lift it cancels is always on with the trim (hudeye), so one row can't be off without the other.
+// settings::kAerMarkerFix keeps its meaning: the AER correction.
 
 namespace bpvr::aermark {
 namespace {
@@ -222,8 +231,9 @@ void MarkerHook(uintptr_t self, uintptr_t item)
 {
     const MarkerFn orig = g_orig[K];
     // Only while it is needed: the setting on and the HUD per eye shifting the HUD in AER (which also means stereo, AER, a
-    // UI target). Otherwise the game's update exactly as without us.
-    if (!item || !settings::kAerMarkerFix || !hudeye::AerShifting())
+    // UI target) -- or (ROW TRIM, 2026-12-18) hudeye's two-view shared shift on (the trim's own setting: header). Otherwise the
+    // game's update exactly as without us.
+    if (!item || !((settings::kAerMarkerFix && hudeye::AerShifting()) || hudeye::TwoViewShifting()))
     {
         g_passed.fetch_add(1, std::memory_order_relaxed);
         orig(self, item);
@@ -382,14 +392,18 @@ void Frame(bool stereoUp)
     const unsigned long long now = GetTickCount64();
     // On while the setting and AER are on (with AER off nothing is hooked: the widget keeps the game's own table). Hooked only
     // with stereo up; kept through a menu (the hook is inert there: the HUD per eye doesn't shift).
-    const bool want = settings::kAerMarkerFix && settings::AerOn();
+    // (ROW TRIM, 2026-12-18) or the row trim's setting (AER off: two views, where the trim applies): hooked the same way, inert
+    // while hudeye's shared shift is off (the trim not in force, no UI target yet). (The review: in two views the trim's
+    // setting alone -- the header.)
+    const bool aerOn = settings::AerOn();
+    const bool want = aerOn ? settings::kAerMarkerFix : settings::kTrimRows;
     if (!want)
     {
         if (AnyHooked())
-            UnhookAll(!settings::kAerMarkerFix ? "\"AER: correct world markers per eye\" off" : "AER off");
+            UnhookAll(aerOn ? "\"AER: correct world markers per eye\" off" : "two views without the row trim");
         hooked = 0;
         movedLast = -1;
-        snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s", !settings::kAerMarkerFix ? "off" : "AER only");
+        snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s", aerOn ? "off" : "AER only (two views: with the row trim)");
         return;
     }
     if (!Ready())
@@ -406,14 +420,18 @@ void Frame(bool stereoUp)
         why = "waiting for stereo";
     if (frames % 15 == 0)
     {
+        // (ROW TRIM, 2026-12-18: the two-view shared shift counts as the HUD shifting too)
+        const bool twoView = hudeye::TwoViewShifting();
         if (!hooked)
             snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s", why);
-        else if (!hudeye::AerShifting())
-            snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "hooked; acts while \"HUD placed per eye\" shifts");
+        else if (!hudeye::AerShifting() && !twoView)
+            snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s",
+                     settings::AerOn() ? "hooked; acts while \"HUD placed per eye\" shifts" : "hooked; acts while the row trim's HUD shift is on");
         else if (movedLast < 0)
-            snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "on");
+            snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s", twoView ? "on (two views, row trim)" : "on");
         else
-            snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "on: %lld marker positions moved (10 s)", movedLast);
+            snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "on%s: %lld marker positions moved (10 s)", twoView ? " (row trim)" : "",
+                     movedLast);
     }
     if (now < nextLog)
         return;
@@ -436,8 +454,9 @@ void Frame(bool stereoUp)
     BPVR_LOG_AT(statLines <= 30 ? LogLevel::Event : LogLevel::Detail,
                 "AER markers (10 s): %lld marker updates through our slot, %lld moved (last off-centre %+.4f %+.4f -> %+.1f %+.1f stage units), %lld kept "
                 "(no new position), %lld left (the projection changed during the update), %lld without a camera; %lld passed straight through "
-                "(the HUD per eye not shifting)",
-                calls, moved, g_lastOff[0].load(), g_lastOff[1].load(), g_lastShift[0].load(), g_lastShift[1].load(), kept, raced, noCam, passed);
+                "(the HUD not shifted: neither AER's per-eye shift nor the row trim's)%s",
+                calls, moved, g_lastOff[0].load(), g_lastOff[1].load(), g_lastShift[0].load(), g_lastShift[1].load(), kept, raced, noCam, passed,
+                hudeye::TwoViewShifting() ? " -- two views, row trim" : "");
 }
 
 } // namespace bpvr::aermark

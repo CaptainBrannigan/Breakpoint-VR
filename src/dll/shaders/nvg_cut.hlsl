@@ -53,6 +53,8 @@ void SlotsCS(uint3 id : SV_DispatchThreadID)
 cbuffer Circle : register(b13)
 {
     float4 vp;    // the viewport when the circle was written: x, y, width, height (pixels)
+                  // (2026-12-18, row trim: with two views trimmed, the eye's virtual full-half frame -- nvgcut.cpp CircleFrame --
+                  // also the rasterizer's viewport for the circle's draw; comment only, the compiled headers are unchanged)
     float4 lensL; // x, y offset (% of the view from its centre, + = right / up), radius (% of the view height), on
     float4 lensR;
     float4 mode;  // x: the eye if known (alternating eye), -1 = from the view counter; y: swap the eyes; z: this target's clears a

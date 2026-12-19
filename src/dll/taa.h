@@ -21,7 +21,28 @@ void NoteAerFrame(uintptr_t view, int eye);
 
 // TAA JITTER (2026-12-17): game thread, every stereo frame right before UpdateMatrices -- the jitter log (pattern, the index
 // counter's step, which counter parity each AER eye gets) and, with settings::kAerJitterPattern in AER, the main view's pattern.
-void BeforeUpdateMatrices(uintptr_t mainView, bool aer, int eye);
+// (2026-12-18, TAA JITTER (TWO VIEWS)) With settings::kTwoViewJitter in two-view: the second view's pattern / both views'
+// jitter flag (secondView: the second eye's view, 0 when there is none).
+void BeforeUpdateMatrices(uintptr_t mainView, uintptr_t secondView, bool aer, int eye);
+// TAA JITTER (TWO VIEWS) (2026-12-18): game thread, stereo's teardown (before the flat view's UpdateMatrices): the game's own
+// jitter values back in the views (viewsCurrent: the views are still the camera system's), the writing stopped.
+void OnStereoStop(uintptr_t mainView, uintptr_t secondView, bool viewsCurrent);
+
+// TAA JITTER CHECK (2026-12-18; aerconst.cpp TaaUpload, the constant upload on the thread running a TAA run): the run's view and
+// the jitter its frame was rendered with -- the projection's off-centre terms (row 2 x / y) in the scene renderer's copy
+// (sr+0xB0, copied from view +0x460 by the scene setup GRB.exe+4D7070) minus the unjittered ones (view +0x790 +0x40; in AER
+// the recorded frame's eye's own +0x790), in NDC -- and the jitter counter at the run. False outside a TAA run (Hook3).
+struct RunJitter
+{
+    uintptr_t view = 0;      // the view the TAA runs for (raw, not the AER eye key)
+    unsigned long long seq = 0; // the run's number (one upload counted once per run)
+    bool haveNdc = false;
+    int why = 0;             // haveNdc false: 1 no scene renderer copy, 2 AER: the frame's eye not recognised
+    float ndc[2] = {};       // rendered - unjittered, row 2 x / y
+    bool haveCounter = false;
+    uint32_t counter = 0;
+};
+bool CurrentRunJitter(RunJitter* out);
 
 // Any thread (vrs.cpp's G-buffer binds, aerconst.cpp): the eye the alternating view's frame being recorded now was rendered
 // as -- from the scene renderer's copy of its pose (the TAA's own test) -- or -1 (not alternating / not recognised).

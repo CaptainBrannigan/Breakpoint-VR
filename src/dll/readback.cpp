@@ -12,6 +12,8 @@
 #include <d3d11.h>
 #include <intrin.h>
 
+#include "dlss.h" // (DLSS / DLAA, 2026-12-18: the own-work guard)
+
 extern "C" IMAGE_DOS_HEADER __ImageBase; // (THE MOD'S OWN MAPS: this DLL's image base, from the linker)
 
 #include <atomic>
@@ -720,6 +722,11 @@ HRESULT MapBody(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub, D3D11_MAP
 HRESULT STDMETHODCALLTYPE MapDetour(ID3D11DeviceContext* c, ID3D11Resource* res, UINT sub, D3D11_MAP type, UINT flags,
                                     D3D11_MAPPED_SUBRESOURCE* out)
 {
+    // DLSS / DLAA (2026-12-18; dlss.cpp): a Map made inside the mod's DLSS / NGX work (dlss::InOwnWork; NGX's own maps return
+    // into NGX's DLL, not ours, so FromThisModule can't tell them) goes straight to D3D: no wait, no hold, no upload watch (its
+    // Unmap is passed by suntiles.cpp the same way).
+    if (dlss::InOwnWork())
+        return g_map(c, res, sub, type, flags, out);
     const bool read = type == D3D11_MAP_READ || type == D3D11_MAP_READ_WRITE;
     const bool mine = read && FromThisModule(_ReturnAddress()); // (here, in the detour itself: the caller's return address)
     // (TERRAIN TILE COUNTERS: only the do-not-wait read Maps are looked at -- a few hundred a second in all.)

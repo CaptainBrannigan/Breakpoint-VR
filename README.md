@@ -32,10 +32,26 @@ you lower the render scale.
   effects) takes the softness off, and "VR sharpening limit" keeps it from making grass shimmer.
 - **SMAA** ("SMAA (use with AA off)") is there as an alternative to the game's TAA. In testing it was hard to see an
   improvement, so TAA stays the default.
+- **DLSS / DLAA** (2026-12-18, untested; NVIDIA RTX only, off by default) is the other alternative: DLAA replaces the
+  TAA's smoothing at full resolution, and the DLSS modes render each eye smaller and let DLSS rebuild it, for frame
+  rate. See "DLSS / DLAA" under Stereo and image.
 - **Ambient occlusion is one of the heaviest settings at high resolution.** Its cost grows with every pixel, so at
   render scale 2.0 and up it eats a large share of the GPU. Turn it down or off first. Most other graphics settings
   (textures, level of detail, vegetation, shadows) can stay fairly high with a much lighter impact.
 - Sharpening and AA are fine-tuning. If the image looks soft or crawls, check the render scale first.
+- **Muddy or washed-out image (2026-12-17 investigation, in the order worth testing):**
+  - **Variable-rate shading** with narrow rings shades most of what you see at 2×2 or 4×4. Turn it off to compare, or
+    widen the rings a lot.
+  - **The game's own sharpening isn't only a sharpener.** Its shader also adds a frame-varying noise that darkens
+    pixels (a grain) and ends with a saturation step. Turn it off in the game menu and use "VR sharpening" (about
+    0.3-0.5, limit 0.05-0.1) instead; never stack the two.
+  - **Bloom** (game menu) glows over the whole image and flattens contrast and colour.
+  - **Vignette** (Game effects): every gameplay frame's tone map darkens the left, right and top of each eye. The game
+    has no switch for it; the mod's toggle does.
+  - The game has no film grain or lens dirt effect of its own. Its chromatic aberration exists but isn't seen in normal
+    play (most likely only on damage or flashbangs).
+  - Ruled out: the mod's copies (pixel for pixel), the colour format sent to SteamVR (no gamma washout), depth of field,
+    motion blur and fog blur (all off).
 - **Coarse terrain at render scale 2.0:** when the GPU is the limit, the ground can stay blurry until a menu opens.
   See "Low-detail terrain" under Known issues and "Max frames queued ahead".
 
@@ -45,8 +61,11 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
 
 - SteamVR has to be running: the mod connects to it and never starts it itself. If it isn't running yet, the mod waits
   for it.
-- To remove the mod, delete those two files from the game directory. Its own files there all start with `bpvr`
-  (settings, log, bindings) and can be deleted too.
+- For DLSS / DLAA (optional, NVIDIA RTX only; 2026-12-18) also copy the provided **nvngx_dlss.dll** (NVIDIA's DLSS
+  runtime) next to dxgi.dll. Everything else works without it; the "DLSS / DLAA" row then says why it's off.
+- To remove the mod, delete those files (dxgi.dll, openvr_api.dll, nvngx_dlss.dll) from the game directory. Its own
+  files there all start with `bpvr` (settings, log, bindings, and the `bpvr_ngx` folder NVIDIA's NGX writes once a DLSS
+  mode was picked) and can be deleted too.
 - From source, `install.ps1` does the copy (see Building).
 
 ## Setup
@@ -81,13 +100,14 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
 
 - **Two views (the default):** the engine's own two views side by side, both eyes every frame. Each eye renders a
   centred frustum a little wider than it needs, and its exact shape is cropped out when the frame is submitted, so
-  the projection is right without stretching.
+  the projection is right without stretching. Since 2026-12-18 the rows above what the eyes show aren't rendered at all
+  ("Trim unseen rows (two views)", below; on by default, untested).
 - **Alternating-eye rendering (AER):** one eye per frame, with that eye's exact off-centre frustum; the pair shares
   one head pose and goes to SteamVR together (in First Person Head Bone too since 2026-12-14: before that the right eye
   was drawn one frame later in head rotation than its pose, which made AER judder on every head turn). Each frame costs
   about half, but each eye updates at half the rate and its AA is weaker. Its helpers (left column, Alternating eye
   (AER)):
-  - "Sun tiles: eye's frustum" fixes a light leak and a box of small squares in the sun lighting. AER only.
+  - ("Sun tiles: eye's frustum" moved to Rendering on 2026-12-18: it now serves both modes. See below.)
   - "Wait for GPU readbacks" stops rocks and plants vanishing for single frames. AER only since 2026-12-14 (in normal
     stereo it took 32-40 s of every minute and caused frame spikes), and each read waits at most "GPU readbacks: wait
     at most" (1 ms by default) before the game skips it. It is off in the defaults; turn it on if AER pop-in bothers
@@ -108,12 +128,38 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
     - "AER: TAA ignores motion vectors": the anti-aliasing moves its history with your head only, never with the game's
       per-object motion. Those motion vectors are measured against the other eye's frame in AER. If grass, leaves,
       water or your arms stop ghosting with this on, they were the cause. Moving NPCs may then smear a little more.
+      (2026-12-18: with it on, "AER: motion vectors per eye" below can't show anything; turn this off to try that
+      row. Its note then says "hides 'motion vectors per eye' -- turn off".)
     - "AER: jitter pattern": the anti-aliasing's tiny per-frame image shift. The game's own pattern gives each AER eye
       only every second step (with some patterns, one fixed position: no anti-aliasing at all). "16 samples" or "8
       samples" give both eyes a full set. Needs "TAA history per eye" on; the note says what is in effect.
     - "AER: bent-normal history off": the ambient shadowing (bent normals) keeps one history for both eyes in AER. With
       this on it keeps none, so it can't carry the other eye's shading over. Aimed at the "interior shading" problem.
       The note says when the game isn't running that effect at all (then this switch can't matter).
+  - "AER: motion vectors per eye" (new 2026-12-18, untested; Off by default in this test build): the fix aimed at the
+    hands and gun looking "a bit shimmery ... like they aren't always there" in AER with "AER: TAA ignores motion
+    vectors" on. The game's motion vectors (how far each pixel of a moving thing moved since the last frame; the
+    anti-aliasing uses them to find it in its history) are measured against the last frame, which in AER is the other
+    eye's. So each eye's history is fetched from about one eye-distance to the side. "TAA ignores motion vectors" only
+    hides that: the hands and gun, which move with your head, then have no motion vectors to follow and shimmer. This
+    row gives each eye its own last frame's camera instead. It is written into the game's per-pass constants on their
+    way to the GPU (the previous camera only, in AER only), and each upload is changed only after it passes a set of
+    checks; the rest keep the game's values. Normal stereo and the flat screen are never changed. Choices:
+    - "Same eye": with the head still, or only the head moving, the vectors are about exact. While you walk or strafe,
+      each object's own movement is still measured over one frame where the camera now spans two: on the gun and hands
+      at a jog that is about as large as the error it removes.
+    - "Same eye, characters follow the player": also adds your character's own step between the two frames for
+      characters (your body, hands and probably the gun, and other characters), so walking and strafing are right for
+      your own body. Other characters then get their movement relative to yours: better for squadmates moving with
+      you, slightly worse for standing NPCs, small at a distance. Turning with the stick isn't compensated.
+    - Needs AER, "TAA history per eye" on, and **"AER: TAA ignores motion vectors" off** (with it on no pixel uses the
+      motion vectors). Turn on "AER: bent-normal history off" with it when the game runs its bent-normal AO (its
+      highest AO settings): that AO moves its one shared history by the same motion vectors.
+    - The note says what is in effect: "the other eye's vectors (AER only)" (Off), "needs 'TAA history per eye'", "on;
+      acts in AER only", "hidden: 'TAA ignores motion vectors' is on", "on: P of N passes / 10 s" (acting), "on:
+      nothing patched (see log)" (every upload failed a check: send bpvr.log).
+    - With the row Off the log still says every 10 s in AER what it would do ("MV per eye ... would patch"), and in
+      normal stereo it checks the method against the game's own values ("MV prediction").
   - "AER: correct world markers per eye" (new 2026-12-17; on by default, untested live; turn off if markers look wrong
     in AER): puts world markers (tags, objectives, pings) on their targets in each eye in AER. See "HUD and world
     markers".
@@ -134,6 +180,92 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   centre too, which in AER is about 15° outward and 13° below the eye's straight-ahead: the sharp area was cut to about
   17° toward the nose and 20° upward. That is the "foveation cut in half" seen in AER. Uses NVIDIA's NVAPI
   (`third_party/nvapi`, MIT). The note says whether the GPU supports it and how many scene passes it ran on.
+  - "VRS: alpha-tested at full rate" (on by default, new 2026-12-18, untested): coarse shading decides a cut-out
+    material (fern and grass leaves, fences, dither fades) once per 2x2 or 4x4 block, so leaves turned into blocky
+    stair-steps that crawl when you move your head. With this on, every shader that cuts pixels out (or writes depth)
+    is drawn at full rate, and the rest of the scene keeps the coarse rate. The note shows how many such shaders are
+    known and the share of scene draws at full rate. It only does anything while "Variable-rate shading" is on.
+- **TAA history in motion** (left column, Rendering; "The game's" by default, new 2026-12-18, untested): the game's
+  TAA keeps less and less history the faster the image moves. At about 37 fps a slow head turn already moves the image
+  6 to 19 pixels a frame, so the TAA keeps almost none and the raw, jittered frames show: the shimmer on head turns.
+  "2x longer" and "4x longer" make it keep its history up to twice or four times the motion. The still world stays
+  correct (its reprojection is right per eye); moving people, vehicles and your gun may trail a little more. Works in
+  normal stereo and AER.
+- **TAA jitter (two views)** (left column, Rendering; "The game's (both eyes the same)" by default, new 2026-12-18,
+  untested): the TAA's tiny per-frame image shift. In normal stereo the game gives both eyes the same shift every
+  frame, so the whole picture shakes together. "Eyes differ" gives the right eye another of the game's patterns, so the
+  two eyes sample different spots. "Off" turns the shift off in both eyes (the TAA still runs, with less smoothing of
+  edges). Normal stereo only (AER keeps "AER: jitter pattern"); needs Anti-aliasing and "TAA history per eye" on. The
+  note next to the choice says what is in effect, or why it isn't acting.
+- **Trim unseen rows (two views)** (left column, Rendering; on by default, new 2026-12-18, untested): in normal stereo
+  each eye rendered a picture centred on straight ahead that reached as far up as the eye reaches down. A Quest 3's
+  eyes see about 44° up but 55° down, so the top 16% of each eye's picture (694 of 4320 rows at render scale 2.0) was
+  rendered every frame and thrown away. With this on each eye renders only the rows it shows, plus 4 spare rows, at the
+  same pixel size and in the same places: the picture you see is unchanged and about 16% fewer pixels are rendered.
+  The note shows the rows each eye renders ("rows 694-4320 of 4320: 16% fewer") or why it isn't acting ("AER: not
+  used", "off"). What comes with it:
+  - The game lays its HUD out in the shorter picture and centres it there, about 13° low. The mod moves it back up by
+    that much, the same in both eyes, whether "HUD placed per eye" is on or not (menus kept in stereo and subtitles
+    too), and the ADS reticle layer with it. World markers are corrected to match; that goes with this row, not with
+    "AER: correct world markers per eye", which stays AER only.
+  - The night vision lens circles keep their place and size, variable-rate shading keeps its sharp centre straight
+    ahead, and the sun tile and AO fixes below work from the shorter picture.
+  - The sides aren't trimmed: the game checks what the right eye can see against the left eye's depth picture, so a
+    left picture cut at the left eye's own edge would make things in the right eye's outer band vanish.
+  - Side effects: with the game's Vignette on, its darkening takes the shorter picture's centre as its own, so the top
+    of each eye is a little darker (as in AER). Switching between AER and normal stereo (also "Alternating eye in
+    vehicles" getting in or out) or toggling this row makes the game build a new set of render targets: one hitch.
+    Effects that look past a pixel (the TAA's history, the AO) now meet the picture's edge just above the top row you
+    see, as they already did at the other edges: watch for a thin band at the very top while looking up fast. Turn the
+    row off to compare.
+- **Sun tiles: eye's frustum** (left column, Rendering; on; moved here from Alternating eye (AER) on 2026-12-18, same
+  setting): fixes a light leak and a box of small squares in the sun lighting when an eye's view isn't centred on
+  straight ahead. That used to be AER only; with "Trim unseen rows" the normal stereo views are off-centre too (up and
+  down), so it now works in both modes. With the trim off, normal stereo is centred and it has nothing to correct.
+- **AO: eye's frustum** (left column, Rendering; on by default, new 2026-12-18, untested): the game's ambient occlusion
+  works out where each pixel is as if the view were centred on straight ahead. With an off-centre view (normal stereo
+  with the trim, and AER) its shading comes out slightly wrong, worst on rock and ground seen at a low angle. With this
+  on the AO runs a copy of its own shader made for the view's real shape (made once per shape, outside the frame). The
+  note shows how often the copy was used ("copy: N of M AO binds / 10 s") or why not. It needs the game's Ambient
+  occlusion on. At its highest AO settings the game uses another AO (bent normals) that this doesn't change; the log's
+  "SSBN positions" lines check whether that one needs a fix too.
+- **DLSS / DLAA** (left column, Rendering; "Off (the game's TAA)" by default, new 2026-12-18, untested;
+  **NVIDIA RTX GPUs only**): NVIDIA's DLSS in place of the game's anti-aliasing, per eye.
+  - **"DLAA (native)"** keeps each eye's render size and only replaces the TAA's smoothing with DLSS's: aimed at a
+    steadier, sharper image with less shimmer on head turns. It costs GPU time (by NVIDIA's figures roughly 2 ms per
+    eye at render scale 2.0 on an RTX 4090), so the frame rate goes down a little.
+  - **"DLSS Quality", "DLSS Balanced", "DLSS Performance"** render the scene smaller (NVIDIA's sizes: about 67%, 58% and
+    50% of the eye's width and height) and let DLSS rebuild the full size: aimed at frame rate. They lower the game's
+    internal resolution through **the game's own dynamic-resolution setting** (the one its "Temporal Injection" option
+    uses on PC, held at one level while DLSS runs), and put the game's own values back whenever they stop: in menus, in
+    AER, at Off or DLAA, or if DLSS stops working. In cutscenes the game most likely renders at full size anyway (its
+    camera override), and DLSS then works as DLAA does there. **Textures are a little softer** at the lower
+    resolution: there is no texture detail correction (mip bias) yet. Variable-rate shading's rings follow the smaller
+    picture.
+  - **The game's TAA keeps running underneath** as the fallback: DLSS's picture is drawn over the TAA's output. Off, or
+    anything DLSS can't handle, shows the game's own picture as before, so switching between Off and a mode in place is
+    the comparison. While the row is Off nothing of NVIDIA's is started.
+  - Needs: an NVIDIA RTX GPU with a current driver, **`nvngx_dlss.dll` next to dxgi.dll** in the game folder (see
+    Installation), the game's anti-aliasing on (its menu, and "Anti-aliasing" under Game effects: DLSS takes over the
+    TAA's work, with AA off there is nothing to take over), "TAA history per eye" on (Alternating eye (AER) group, on by
+    default: it is what finds the game's TAA, in both modes) and the game's HDR off. Normal stereo (two views) and the
+    flat screen; **AER is not supported yet** (there the game's motion data are measured against the other eye's
+    frame): in AER the game's TAA stays.
+  - The note shows what is in effect ("DLAA: N / N evaluates per eye in 10 s", with ", c 0.667" when a DLSS mode
+    renders smaller) or why not ("OFF: " and the reason, for the rest of the session; "AER: not yet"; "waiting for the
+    game's TAA (stereo once, then in game)"; "the game's TAA lists not usable (bpvr.log)").
+  - Switching modes, the start of a DLSS mode, and in the DLSS modes a cutscene's start and end make DLSS set up each
+    eye again: a short hitch.
+  - DLSS is a trademark of NVIDIA Corporation; this mod includes NVIDIA's DLSS runtime under the NVIDIA RTX SDK license
+    (`third_party/dlss/LICENSE.txt`).
+- **DLSS model preset** (left column, Rendering; "DLSS's default" by default, new 2026-12-18, untested): which of DLSS's
+  models it uses. "DLSS's default" is K for DLAA, Quality and Balanced and M for Performance; J is like K with a little
+  less ghosting but more flicker; L and M are sharper and steadier but cost more. Only acts while "DLSS / DLAA" is on;
+  a change sets DLSS up again (a short hitch).
+- **DLSS jitter sign** (left column, Rendering; "Negated (expected)" by default, new 2026-12-18, untested): how the
+  game's tiny per-frame image shift (the TAA jitter) is handed to DLSS. Handed the wrong way round, a still image shakes
+  or crawls slightly in place. "Negated (expected)" is NVIDIA's convention; if the picture isn't steady while you stand
+  still, try "As the game's", "X negated only" and "Y negated only", and keep the steady one.
 - **Render scale** 1.0× to 8.0× (see above), **IPD offset**, and **Near clip plane** (1 cm by default, close enough
   to show a hat brim or glasses in first person; 0 = the game camera's).
 - **Submit with render pose:** each frame goes to SteamVR with the head pose it was rendered for ("Render pose lag"
@@ -149,7 +281,8 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   shows how many are held and read each second.
 - **Game effects** (left column; on = the game's own setting, off = forced off): Anti-aliasing, SMAA (SMAA 1x per eye
   at Present; `src/dll/third_party/smaa`, MIT), VR sharpening and its limit (AMD CAS on each eye at Present, with a
-  per-pixel limit against shimmer), Screen-space reflections, Lens flare, Depth of field (the game blurs the arms
+  per-pixel limit against shimmer), Screen-space reflections, Lens flare, Vignette (the game's edge darkening, not in
+  its menu; off binds its tone map without the vignette; the note shows the strength the colour log measured), Depth of field (the game blurs the arms
   and gun at the hip, and its menu has no switch for it), Global illumination, Volumetric fog, Screen-space shadows
   (wrong in the right eye: dark patches), and the conversation switches (see Conversations).
 - **Menus and loading** show on a flat screen 3 m wide, 2.5 m in front of you, so the controllers work in the menus.
@@ -748,6 +881,10 @@ Left column, Game effects. New 2026-12-14, untested.
 - **World markers** (tags, objectives) are placed by the game with its own camera, which the mod steers to your head,
   so they sit on their targets in the view. In First Person Head Bone the camera used to be steered to the chest, so
   a head turn alone left the markers behind; it is now steered to where you look there too.
+- **The HUD with "Trim unseen rows (two views)"** (2026-12-18, untested; see Stereo and image): the game centres its
+  HUD in each eye's shorter picture, about 13° low, so the mod moves the shared HUD back up, the same in both eyes,
+  and corrects the world markers to match. The "HUD placed per eye" note then reads "two views, row trim: N HUD draws
+  moved …% of the height".
 - **The HUD in AER** (2026-12-17, untested). Normal stereo can't move its HUD per eye (both eyes share one HUD
   picture), so there the HUD and the markers look infinitely far away, and the markers sit on their targets. AER now
   matches that:
@@ -1049,13 +1186,15 @@ the Steam Frame controllers use their own d-pad, bumpers and menu / view buttons
   the three AER switches under "Alternating-eye rendering" let you test them one at a time (see the test recipe under
   Versions, "AER image and temporal effects"). Two known AER limits stay: the game's ambient occlusion
   (AmbientOcclusion=1) is built for a centred view and shades a little differently per eye in AER (switching AO off in
-  the game's menu is the test), and anything moving (NPCs, foliage in wind) is drawn at two different moments for the
-  two eyes.
+  the game's menu is the test; 2026-12-18, untested: "AO: eye's frustum" under Rendering is meant to fix it, except
+  at the game's highest AO settings), and anything moving (NPCs, foliage in wind) is drawn at two different moments
+  for the two eyes.
 - **The HUD isn't shifted per eye** (2026-12-14 log): the per-eye shift finds no HUD draws to move, in AER or in normal
   stereo. In normal stereo only the small IPD part is missing; in AER the off-centre frustum's part is too, so the HUD
   sits wrong there. Its size in AER is now matched to normal stereo. (2026-12-17: in normal stereo the HUD can't be
   shifted at all, both eyes share it; AER now matches normal stereo's depth by default, moves the reticle layer too,
-  and corrects world markers per eye. See "HUD and world markers".)
+  and corrects world markers per eye. See "HUD and world markers". 2026-12-18: with "Trim unseen rows" the shared HUD
+  is moved up as a whole, the same in both eyes.)
 - **Frame spikes:** in normal stereo most came from "Wait for GPU readbacks" (fixed: AER only now, and capped). The
   worst one left (0.9 s) came at a cutscene camera cut, with video memory briefly at 98% of a budget Windows had
   lowered to 20 GB. Menus and deaths (fixed 2026-12-14, untested): every switch to the flat screen rendered one frame
@@ -1115,6 +1254,8 @@ Everything the mod writes goes into the game folder and starts with `bpvr`.
   `bpvr_crash_history.log`, newest last, so repeats can be compared.
 - `bpvr_settings.ini`: your settings and profiles. `bpvr_reticles.txt`: the reticles learnt and discovered.
 - `bpvr_actions.json`, `bpvr_bindings_*.json`: the SteamVR action manifest and default bindings, written at connect.
+- `bpvr_ngx\` (2026-12-18): NVIDIA NGX's own data folder (its logs and temporary files), made the first time a DLSS /
+  DLAA mode is picked.
 
 Diagnostics, all in the dashboard:
 
@@ -1169,7 +1310,11 @@ Diagnostics, all in the dashboard:
   re-shown and reprojected), "render-time position (3 s)" (how far the character has moved on by the time a frame is
   drawn, for "Eyes lead the movement by"), "allocation watch (1 s)" (any second in which over 200 MB of textures or
   buffers are created: the biggest kinds and who made them), "tv clear", "game frame" (where the game systems run
-  from), and "stereo start: recentre / kept".
+  from), "stereo start: recentre / kept", and with a DLSS / DLAA mode picked "DLSS" (its start or why it's off, each
+  eye's set-up, and every 10 s the evaluates per eye and how the game's TAA command lists could be used), "DLSS render
+  scale" (the DLSS modes' render size: asked for and got) and "NGX:" (NVIDIA's own lines). For "AER: motion vectors
+  per eye" (2026-12-18, whatever the row is set to): "MV per eye" and "velocity G-buffer" in AER, "MV prediction" in
+  normal stereo, and "runtime shaders reading the previous camera".
 - **Mesh list** ("Write mesh list"): each piece's flags, bones per kind (face, core, gear and its NVG layer, other head
   and its hat bones, body), class and the rule that decided it; the bone indices of head pieces; and the skeleton's
   Neck subtree.
@@ -1179,7 +1324,7 @@ Diagnostics, all in the dashboard:
 
 ```powershell
 & "C:\Dev\VR Mod\Breakpoint\Files\src\dll\build.ps1"     # -> src\dll\build\dxgi.dll
-& "C:\Dev\VR Mod\Breakpoint\Files\src\dll\install.ps1"   # copies dxgi.dll + openvr_api.dll into the game folder
+& "C:\Dev\VR Mod\Breakpoint\Files\src\dll\install.ps1"   # dxgi.dll + openvr_api.dll (+ nvngx_dlss.dll) -> game folder
 & "C:\Dev\VR Mod\Breakpoint\Files\src\dll\install.ps1" -Uninstall
 ```
 
@@ -1188,6 +1333,12 @@ Diagnostics, all in the dashboard:
   tests (`build_tests.ps1`, `build_skeleton_test.ps1`, `build_manifest_check.ps1`).
 - `third_party`: MinHook and OpenVR. `src/dll/third_party/smaa`: SMAA (MIT). The shaders in `src/dll/shaders` are
   compiled to headers with `fxc`.
+- `third_party/dlss` (2026-12-18): NVIDIA's DLSS SDK v310.9.16 (github.com/NVIDIA/DLSS; NVIDIA RTX SDKs license,
+  `LICENSE.txt` there): the headers and the static `nvsdk_ngx_s.lib`, linked with `advapi32.lib`. The 59 MB runtime
+  `lib/Windows_x86_64/rel/nvngx_dlss.dll` is git-ignored: put the SDK's copy there. `build.ps1` copies it next to the
+  built dxgi.dll and `install.ps1` into the game folder when it is there; without it the build still works and DLSS /
+  DLAA reports "NGX didn't start". `shaders/build_dlss.cmd` compiles `shaders/dlss.hlsl` (the motion-vector pass and
+  the copy into the TAA's output).
 - `configs`: settings snapshots per version. `tools`: Ghidra scripts, shader extraction, bone hashes.
 - `FUNCTION_MAP.md`: the reverse-engineering notes, with every game address used.
 
@@ -1198,7 +1349,8 @@ DLLs the game loads, the window-size function the engine imports from `user32.dl
 context methods (draws, shader and target binds, shader and view creation, Map, compute dispatch). Game objects are
 changed only by data writes, by game functions called directly, by per-object vtable copies (a data pointer swapped
 to our copy of the table), and by guard pages with an exception handler. The DLL imports only `d3d11.dll`,
-`USER32.dll`, `GDI32.dll` and `KERNEL32.dll`; `openvr_api.dll` is loaded at run time.
+`USER32.dll`, `GDI32.dll`, `KERNEL32.dll` and (since DLSS, 2026-12-18, for NVIDIA's NGX library) `ADVAPI32.dll`;
+`openvr_api.dll` is loaded at run time, and NVIDIA's `nvngx_dlss.dll` by NGX only once a DLSS / DLAA mode is picked.
 
 1. **Startup.** It hooks XInput and Present, then checks the first bytes of each engine function it calls against the
    analysed build. If they don't match, stereo stays off (input still works).
@@ -1220,9 +1372,188 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
    worker thread with its own D3D11 device calls WaitGetPoses, updates the input, and submits the newest slot to
    both eyes, each with its bounds and the head pose the frame was rendered with.
 9. **In the frame.** The HUD offset per eye, the optic windows, the NVG lens cut, SMAA and sharpening are done in the
-   Direct3D hooks and at Present.
+   Direct3D hooks and at Present. DLSS / DLAA (2026-12-18) keeps what the game's TAA draw uses, then runs on the
+   immediate context around the command list that carries it (NVIDIA's NGX takes no other).
 
 ## Versions
+
+### AER: motion vectors per eye (2026-12-18, untested)
+
+Built, not yet deployed or tested in game ("the hands and gun are a bit shimmery ... like they aren't always there" in
+AER with "AER: TAA ignores motion vectors" on; "Fix them next"). See "AER: motion vectors per eye" under Stereo and
+image, Alternating-eye rendering (AER).
+
+- **"AER: motion vectors per eye"** (Alternating eye (AER); Off by default in this test build): "Same eye" measures
+  each eye's motion vectors against its own last frame instead of the other eye's, so the per-eye TAA history can
+  follow the hands, gun and characters again. "Same eye, characters follow the player" also adds your own step for
+  characters (your body, hands and probably the gun while walking or strafing). Only the previous camera in the game's
+  per-pass constants is rewritten, on its way to the GPU, in AER only, each upload behind its own checks. Normal stereo
+  and the flat screen are untouched, bit for bit. Nothing in the game's code is changed.
+- **It needs "AER: TAA ignores motion vectors" off** (with that on the vectors aren't used at all) and "TAA history per
+  eye" on. Turn on "AER: bent-normal history off" with it when the game runs its highest AO settings.
+- **With the row Off nothing changes**, but the log says every 10 s in AER what it would do, and in normal stereo it
+  checks the method against the game's own values.
+- **Known limit:** each object's own movement is still measured over one frame while the camera now spans two (the
+  game keeps one previous position per object, from the other eye's frame). With the head still, or only the head
+  moving, that is about exact; on the gun and hands at a jog it is about as large as the error removed, more when
+  sprinting. "Same eye, characters follow the player" adds your own step for characters; turning with the stick isn't
+  covered.
+- **New log lines:** "MV per eye (10 s, AER, ...)", "MV per eye (AER): eye L's source kind learnt" (eye R's, or
+  CHANGED; in normal stereo view 0 / view 1), "MV prediction (10 s, two-view)", "velocity G-buffer: RT5 ...",
+  "velocity G-buffer: at the TAA draw (AER), t14 ...", "velocity G-buffer cb2 (10 s)" and "runtime shaders reading
+  the previous camera". The "pass constants" sample now says, bit for bit, which frame the game's previous camera came
+  from ("@64 ... = @32 of the last frame (seq-1, the other eye) bit-exact in a, of the one before (seq-2, the same
+  eye) in b").
+- **Test** (Log level 2 "all": the "MV per eye" and "velocity G-buffer cb2" lines drop to that level after their first
+  30 (5 minutes); the game's Anti-aliasing on; "TAA history per eye" on):
+  1. Normal stereo, "TAA jitter (two views)" on "The game's (both eyes the same)": one minute walking and turning.
+     That fills the "MV prediction" lines (the method checked against the game's own values).
+  2. AER, **"AER: TAA ignores motion vectors" OFF**, "AER: bent-normal history off" ON if the game's AO is at its
+     highest setting. The row Off for a minute: head still, head turning, walking (the "would patch" figures).
+  3. The row "Same eye", then "Same eye, characters follow the player", then Off again, in the same places each time:
+     head still, head turning, the gun held close to your face, next to an NPC, then strafing and jogging. Report how
+     the hands, gun and NPCs look in each (shimmer, "not always there", trails, doubling), and against "AER: TAA
+     ignores motion vectors" on.
+  4. The row's note while it is on: "on: P of N passes / 10 s" means it is acting; "on: nothing patched (see log)"
+     means every upload failed a check.
+  5. Send bpvr.log. The useful lines:
+     - "MV per eye" (every 10 s in AER): "the other eye's last frame (@64 bit-exact)" and "same-eye frame found" should
+       be nearly all of "main-view pass constants", the "kind / frustum / angle / model rejects" near 0, and "patched"
+       (or "would patch") near 100%. With the head still "shift removed at 0.5 m ahead" should be tens of pixels or
+       more (the eye-to-eye error taken out); "player moved" is your own step a frame. Also "source kind learnt: eye L
+       yes, eye R yes" and the "@844.w" / "@860.w" values.
+     - "MV prediction" (normal stereo): "@64.xyz = last @32.xyz bit-exact" nearly all of the uploads, "probe error at
+       0.5 m" under 0.01 px.
+     - "velocity G-buffer": RT5's format (expected 34), "t14 IS the G-buffer's RT5", and the 10 s cb2 line: nearly all
+       of the G-buffer's pass constants main-view ones (at the bind, or uploaded while the G-buffer was bound), "never
+       uploaded through the hooks" 0.
+     - "runtime shaders reading the previous camera": "PS/CS 0" (only vertex shaders expected).
+     - "pass constants" (the 8-frame samples), "TAA settings".
+
+### DLSS and DLAA (2026-12-18, untested)
+
+Built, not yet deployed or tested in game ("have another task implementing DLSS, turned off by default" / "also try
+implementing DLAA separate, to see which has a better effect"). See "DLSS / DLAA", "DLSS model preset" and "DLSS
+jitter sign" under Stereo and image.
+
+- **"DLSS / DLAA"** (Rendering, Off): NVIDIA's DLSS on each eye in place of the game's TAA result. "DLAA (native)" at
+  the eye's own size, or "DLSS Quality" / "Balanced" / "Performance" at a smaller internal resolution (the game's own
+  dynamic resolution, held by the mod while a DLSS mode runs and given back when it stops). The game's TAA keeps
+  running underneath, so Off and any failure show the game's picture as before. NVIDIA RTX only; normal stereo and the
+  flat screen, not AER yet; no texture mip bias yet (textures a little softer in the DLSS modes).
+- **"DLSS model preset"** (Rendering, "DLSS's default") and **"DLSS jitter sign"** (Rendering, "Negated (expected)").
+- With the row Off (the default) nothing changes: nothing of NVIDIA's is started and the hooks only check the setting.
+- **nvngx_dlss.dll** (NVIDIA's DLSS runtime) goes next to dxgi.dll; `install.ps1` copies it. The DLL now also imports
+  `ADVAPI32.dll` (NVIDIA's NGX library needs it).
+- DLSS is a trademark of NVIDIA Corporation; this mod includes NVIDIA's DLSS runtime under the NVIDIA RTX SDK license.
+- **Test** (normal stereo; "Log frame timing" on; Log level at least "events"; the game's Anti-aliasing on, HDR off):
+  1. Pick "DLAA (native)". Within about 10 s the note should read "DLAA: N / N evaluates per eye in 10 s". If it says
+     "OFF: ..." or "the game's TAA lists not usable (bpvr.log)", send bpvr.log straight away: the rest can't be tested.
+  2. Still image: stand still and look at distant detail (a fence, wires, a roof edge) for 10 s. It must not shake,
+     crawl or shimmer in place. If it does, set "DLSS jitter sign" to "As the game's", "X negated only" and "Y negated
+     only" in turn and report which one is steady.
+  3. Shimmer: turn your head slowly past trees, grass, fences and wires with Off, then DLAA, then each DLSS mode.
+     Report which shimmers least and which looks sharpest.
+  4. Ghosting: watch a walking NPC, a passing vehicle and your own gun while you move it, in each mode against Off.
+     Report trails or smears behind them.
+  5. Frame rate: 30 s in one spot looking the same way per mode (Off, DLAA, DLSS Quality, Balanced, Performance).
+     Compare the fps in the "frame timing" lines; ignore the hitch at each switch.
+  6. In a DLSS mode, open and close a menu and watch a cutscene; then set Off. The picture must come back at its full
+     sharpness (the game's own render size again).
+  7. Optional, with DLAA: "DLSS model preset" K, then L and M: sharpness against cost.
+  8. Send bpvr.log. The useful lines start with "DLSS" (its start or why it's off, "eye N's first TAA run", how each
+     eye's TAA command list was used, "feature made", and every 10 s the "DLSS (10 s)" line with each eye's case
+     counts "TAA lists: immediate a, evaluated after b, before c, not usable d": the first thing to look at), "DLSS
+     render scale" (asked v, got c; "writing", "stopped", "put back"), "NGX:", "frame timing" and "TAA settings".
+
+### Row trim, AO and sun tiles for an off-centre eye (2026-12-18, untested)
+
+Built, not yet deployed or tested in game. See "Trim unseen rows (two views)", "Sun tiles: eye's frustum" and "AO: eye's
+frustum" under Stereo and image.
+
+- **"Trim unseen rows (two views)"** (Rendering, on): in normal stereo each eye now renders only the rows it shows. On
+  a Quest 3 that is about 16% fewer pixels at the same sharpness: every row you see is the same pixel of the same
+  picture as before. The HUD, world markers, ADS reticle layer and night vision lens circles are put back where they
+  were (the game would otherwise centre its HUD about 13° low in the shorter picture), and variable-rate shading keeps
+  its sharp centre straight ahead.
+- **"Sun tiles: eye's frustum"** moved from Alternating eye (AER) to Rendering (same setting) and works in both modes:
+  the trimmed views are off-centre up and down, as AER's are.
+- **"AO: eye's frustum"** (Rendering, on): the game's ambient occlusion runs a copy of its shader made for the view's
+  real shape, in normal stereo with the trim and in AER. Without it the AO shades as if the view were centred: a
+  slight lighting error, worst on rock and ground at a low angle. Not the game's highest AO settings, which use another
+  AO (the log checks that one).
+- **Why the sides aren't trimmed:** the game checks what the right eye can see against the left eye's depth picture.
+  A left picture cut at the left eye's own edge would no longer cover the right eye's outer band, and things there
+  would vanish (seen in the 2026-11-25 tests of exact per-eye pictures).
+- **Known side effects:** with the game's Vignette on, the top of each eye is a little darker (its darkening takes the
+  shorter picture's centre as its own, as in AER; Vignette off avoids it). Switching between AER and normal stereo
+  (also "Alternating eye in vehicles" getting in or out) or toggling the trim makes the game build a new set of render
+  targets: one hitch each time.
+- **Test** (normal stereo; "Log frame timing" on; Log level 2 for the sun tiles line):
+  1. Frame rate: stand 30 s in one spot looking the same way with "Trim unseen rows" on, then 30 s with it off.
+     Compare the fps in the "frame timing" lines (ignore the hitch at the switch).
+  2. Same places, trim on and off: the compass, ammo and subtitles; a pinged marker on its spot with each eye closed in
+     turn; the game's reticle when aiming down sights (straight ahead, single); the picture in your optic; the night
+     vision lens circles. Report anything that moves (about 13° up or down would be the trim) or changes size, and any
+     full-screen fade or damage tint that stops short of the bottom of the view.
+  3. Top edge: look up and down fast, and turn: no line, band or flicker along the top edge of the view.
+  4. AO: the game's Ambient occlusion on (not its highest setting). With the trim on, toggle "AO: eye's frustum" while
+     looking at rock faces and ground at a low angle. With it on the shading should look as it does with the trim off.
+  5. Sun tiles: in sunlight, look for a light leak or a box of small squares with the trim on; toggle "Sun tiles: eye's
+     frustum".
+  6. Send bpvr.log. The useful lines start with "row trim", "render size" (each eye's picture about 16% shorter than
+     before: 3840x3626 instead of 3840x4320 at render scale 2.0 on a Quest 3), "variable-rate shading: surface for"
+     (with VRS on: "two views, trimmed"), "sun tiles", "AO (SSBC) eye's frustum" (and "SSBN positions" if the game
+     runs its highest AO), "hud per eye" and "AER markers".
+
+### Stereo clarity: VRS foliage, TAA history, jitter (2026-12-18, untested)
+
+Built and deployed, untested in game. Aimed at the shimmer and blocky leaves in normal stereo at render scale 2.0 (about
+37 fps). See "Variable-rate shading", "TAA history in motion" and "TAA jitter (two views)" under Stereo and image.
+
+- **"VRS: alpha-tested at full rate"** (Rendering, on): leaves, fences and other cut-out materials are drawn at full
+  rate while variable-rate shading is on. Before, they became 2x2 / 4x4 blocks in the outer view that crawled with
+  every head movement. This was the mod's own fault.
+- **"TAA history in motion"** (Rendering, "The game's"): "2x longer" / "4x longer" make the TAA keep its history at
+  higher image motion (head turns).
+- **"TAA jitter (two views)"** (Rendering, "The game's"): "Eyes differ" gives each eye its own jitter pattern, "Off"
+  turns the jitter off.
+- **Choice rows show their note** (the rows with `<` name `>`): the dimmed note now sits between the choice and `>`.
+  Before, these rows never drew it, so notes such as "AER: jitter pattern"'s "needs TAA history per eye on" were
+  never seen.
+- **New log lines:** the "variable-rate shading (10 s)" line now ends with the full-rate count; "TAA history in motion:
+  ... made" (one per TAA shader: patched or skipped, and why); "TAA history in motion (10 s)"; "TAA jitter (two views,
+  10 s)"; "TAA jitter check (10 s, ...)" (does each eye's rendered jitter match what the TAA takes out; the two eyes'
+  jitter the same or not); "TAA settings (...)" (the TAA's sizes, rejection and min-live values, the dynamic
+  resolution ratio).
+- **Test** (normal stereo, Log level at least "events"):
+  1. VRS on. Stand in ferns or tall grass and turn your head slowly. Toggle "VRS: alpha-tested at full rate": the
+     blocky leaf edges at the sides should be gone with it on. Note the frame rate with it on and off.
+  2. VRS off. Set "TAA history in motion" to The game's, 2x longer, 4x longer in turn, turning your head at the same
+     slow speed past trees and fences. Report the shimmer, and any trails behind NPCs, vehicles or your gun.
+  3. "TAA jitter (two views)": The game's, Eyes differ, Off, standing still and looking at distant detail. Report
+     which looks steadiest and sharpest.
+  4. Send bpvr.log. The useful lines start with "variable-rate shading (10 s)", "TAA history in motion", "TAA jitter
+     (two views", "TAA jitter check" and "TAA settings".
+
+### Clarity: vignette toggle and colour log (2026-12-17, untested)
+
+- **"Vignette"** (left column, Game effects; on = the game's): the game tone-maps every gameplay frame with its vignette
+  variant (HDRLighting_VIG), which darkens the left, right and top of each eye. Off binds the plain variant
+  (HDRLighting) in its place. Both take exactly the same inputs; only the vignette lines differ. That also covers the
+  colour-graded (LUT) and HDR-display variants, and the night vision lens split.
+- **Colour log** (always on, read only): every 5 s bpvr.log gets the live values of the game's tone map and its sharpening
+  pass when they change (at least once a minute):
+  - "colour log: tone map": vignette strength, colour LUT blend, the colour controls after the tone curve (offset,
+    saturation, contrast, gamma), vibrance;
+  - "colour log: game sharpening": which sharpening shader runs, the saturation it applies, and its noise terms.
+  
+  The values are copied on the GPU as the game draws and read back a few frames later without waiting. Nothing the game
+  reads is changed.
+- **Test:**
+  1. Play 30 s with the game's sharpening on, then 30 s with it off. Try Vignette off and on.
+  2. Report whether the edges brighten with Vignette off, and send bpvr.log.
+  3. The useful lines start with "vignette:" and "colour log:".
 
 ### beta 1 (2026-12-17)
 

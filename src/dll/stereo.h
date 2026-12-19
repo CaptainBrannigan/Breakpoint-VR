@@ -30,6 +30,9 @@ void NoteBackBuffer(unsigned width, unsigned height);
 // and whether alternating-eye rendering is on (then the main view is the one rendering, with this frame's eye).
 // False while stereo isn't running.
 bool ViewFrustum(int view, float out[4], bool* alternating);
+// ROW TRIM (2026-12-18; settings::kTrimRows): true while the latest stereo frame (the same 250 ms as ViewFrustum) is two-view
+// with its top rows trimmed; *topFrac = the rows above each view's rectangle / the output's height (k / H). Any thread.
+bool RowTrim(float* topFrac);
 // WORLD TO TRACKING (BODY SLOTS' view, any thread): a game-world point and rotation into SteamVR's tracking space, by this
 // frame's controller placement inverted (the hands land where the controllers are). False before stereo has run.
 bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3], float rot[4]);

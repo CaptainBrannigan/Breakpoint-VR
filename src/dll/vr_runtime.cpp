@@ -40,8 +40,9 @@ PFN_InitErrorText g_errorText = nullptr;
 
 // OPENVR SESSION LOCK (2026-12-17, for the separate GRB AI Tuner mod's SteamVR tab, src\aimod vr_tab.cpp): a named mutex
 // "Local\BPVR_OpenVR_<pid>" held around VR_InitInternal2 and VR_ShutdownInternal, so another module's IVROverlay calls
-// (taken under the same mutex, with the session re-checked inside) can never overlap our init or shutdown. Created before
-// the first VR_Init. The wait is bounded: if the other side is stuck, we go ahead rather than hang SteamVR's teardown.
+// (taken under the same mutex, with the session re-checked inside) don't overlap our init or shutdown. Created before
+// the first VR_Init. The wait is bounded (2 s): if the other side holds it longer (a stalled SteamVR call), we log it and
+// go ahead rather than hang SteamVR's teardown -- only then could its batch overlap.
 HANDLE SessionLockHandle()
 {
     static HANDLE h = [] {

@@ -12,6 +12,9 @@ namespace bpvr::culltrace {
 
 // At hook install, with the game's device / immediate context: CS bindings, Dispatch, the buffer copies.
 void Install(ID3D11Device* device, ID3D11DeviceContext* immediate);
+// OWN COPIES (2026-12-17): true around a CopyResource the mod issues itself on a game context (gradelog.cpp) -- this
+// thread's next copies go straight to D3D, past the terrain readback hold and the trace. Set back to false after.
+void SetOwnCopy(bool on);
 
 // From the Map / Unmap / UpdateSubresource detours (suntiles.cpp, readback.cpp): cheap unless a trace is running.
 void AfterMap(ID3D11Resource* res, D3D11_MAP type, HRESULT hr, const D3D11_MAPPED_SUBRESOURCE* out);

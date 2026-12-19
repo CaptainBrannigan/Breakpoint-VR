@@ -9,6 +9,7 @@
 #include "postfx.h"
 #include "taa.h"
 #include "aerconst.h"
+#include "nvg.h"
 #include "vr_input.h"
 #include "vehicle.h"
 #include "perf.h"
@@ -78,6 +79,11 @@ std::atomic<unsigned> g_backBufferW{0}, g_backBufferH{0};
 std::atomic<float> g_viewFrustum[2][4];
 std::atomic<bool> g_viewFrustumAer{false};
 std::atomic<unsigned long long> g_viewFrustumAt{0};
+// ROW TRIM (2026-12-18; RowTrim): the top rows each two-view eye leaves out as a fraction of the output's height (0 = none),
+// stored with g_viewFrustum (its timestamp says whether it is current).
+std::atomic<float> g_rowTrimFrac{0.0f};
+// ROW TRIM: the centred half-extents the last trimmed frame update was cut from (the no-head stamp's crop; g_stateMutex).
+float g_trimHalfH = 0.0f, g_trimHalfV = 0.0f;
 // AER FRAME EYE (2026-12-17; AerFrameEye): the eye the latest callback set the main view up for (-1 not alternating), and when.
 std::atomic<int> g_aerFrameEye{-1};
 std::atomic<unsigned long long> g_aerFrameEyeAt{0};
@@ -519,6 +525,64 @@ void SetRect(uintptr_t view, float x, float w, float h = 1.0f)
     WriteBytes(view + kViewRect, rect, sizeof(rect));
 }
 
+// ROW TRIM (2026-12-18; settings::kTrimRows; user: "Trim it next"; the trim spec and its readers). Why: two views render each
+// eye's half as the centred frustum [-halfH, halfH] x [-halfV, halfV] and the worker crops each eye's real tangents out of it
+// (vr_runtime.cpp SubmitHeld: v from (halfV - up) / (2 halfV) to the bottom); on a Quest 3 (both eyes up 0.966, down 1.428)
+// the top ~16% of each half was rendered and never submitted. What: each view's rectangle starts at row k of the output's H
+// rows -- k = floor(H * (halfV - up) / (2 halfV)) - 4, up = the eyes' highest up-tangent, one k for both eyes (the renderer's
+// size-keyed target pool and the per-eye TAA history want both eyes the same size) -- and its projection's top is the tangent
+// of exactly that row of the centred image, halfV - 2 halfV k / H (UpdateEyesLocked). Every row of the rectangle is then the
+// same pixel of the same image as before (the engine rounds the rectangle to whole pixels, GRB.exe+6109C0, and builds the
+// projection from that pixel size, GRB.exe+60BAE0), so nothing inside changes and the crop needs no change. The 4 guard rows
+// keep the compositor's bilinear tap at the crop's edge and the full-half passes' top taps (sharpen / SMAA, which run over the
+// whole half -- not changed) off the stale rows above the rectangle. No trim under 8 rows or over half the output (no headset
+// is shaped like that: a bad tangent read), nor without the headset's real tangents (the 1.0 fallback). Horizontal stays
+// centred (OCCLUSION below: the right view is tested against the left view's Hi-Z).
+// (2026-12-18, the row-trim review) "Nothing inside changes" holds for the geometry. The screen-space passes that look past a
+// pixel -- the TAA's history (reprojected from above the rectangle while the head pitches up), the AO's taps (SSBC), any
+// screen-space bloom or light shafts -- now meet the image's edge 4 rows above the first row submitted, as they already did at
+// the bottom and the outer edges; untrimmed they had the ~700 unseen rows above as margin. So the very top of the view can
+// show the edge effects the other edges show (a TAA band while pitching up fast, the AO clamped at the edge). More guard rows
+// would push that out at about 1% of the rows per degree; "Trim unseen rows" off gives the margin back for an A/B.
+// Returns k (0 = no trim) for these eyes and an output outH rows high; *vtMax (optional): the eyes' highest up-tangent.
+int TrimRowsFor(const vr::EyeInfo* eyes, float outH, float* vtMax)
+{
+    float halfH = 0.0f, halfV = 0.0f;
+    for (int e = 0; e < 2; ++e)
+    {
+        halfH = std::fmax(halfH, std::fmax(std::fabs(eyes[e].tanLeft), std::fabs(eyes[e].tanRight)));
+        halfV = std::fmax(halfV, std::fmax(std::fabs(eyes[e].tanTop), std::fabs(eyes[e].tanBottom)));
+    }
+    // Up-positive: SteamVR's raw "bottom" is the upward tangent.
+    const float up = std::fmax(eyes[0].tanBottom, eyes[1].tanBottom);
+    if (vtMax)
+        *vtMax = up;
+    if (halfH < 0.2f || halfV < 0.2f || !(outH >= 64.0f) || !(up < halfV)) // (UpdateEyesLocked's fallback: no real tangents)
+        return 0;
+    const int k = static_cast<int>(std::floor(outH * ((halfV - up) / (2.0f * halfV)))) - 4;
+    return k >= 8 && k < static_cast<int>(outH * 0.5f) ? k : 0;
+}
+
+// ROW TRIM: a view's rectangle -- the half from x, rows k.. of the output's outH (k 0: the whole half, exactly SetRect's).
+void EyeRect(float x, int k, float outH, float rect[4])
+{
+    rect[0] = x;
+    rect[1] = k > 0 ? static_cast<float>(k) / outH : 0.0f;
+    rect[2] = 0.5f;
+    rect[3] = k > 0 ? (outH - static_cast<float>(k)) / outH : 1.0f;
+}
+
+// ROW TRIM: the rectangle written only when the view's differs bit for bit (every size change makes the engine reallocate its
+// targets: the view-size-changed flag +0x93); the same floats every frame for the same k and height. True when written.
+bool EnsureRect(uintptr_t view, const float rect[4])
+{
+    float have[4] = {};
+    if (ReadBytes(view + kViewRect, have, sizeof(have)) && memcmp(have, rect, sizeof(have)) == 0)
+        return false;
+    WriteBytes(view + kViewRect, rect, sizeof(have));
+    return true;
+}
+
 // FLAT AT WINDOW SIZE (2026-11-27, user: menus drop the frame rate a lot at render scale 2.0). Flat, the engine renders
 // the main view over the whole 7680x4320 back buffer. Writing the game's resolution scale (display float +0xB0, 0.5)
 // changed nothing live: the engine only reads it when it builds its targets. But the view's own rectangle sizes its
@@ -668,6 +732,9 @@ void TeardownLocked(const char* why, bool resetup = false)
     // the main view is still the camera system's on the same output -- the condition under which the second view is kept
     // and reused below, so its skip byte is cleared whenever it can be used again.
     const bool mainCurrent = output == g_output && main == g_main;
+    // TAA JITTER (TWO VIEWS) (2026-12-18, taa.cpp): the game's own jitter flag / pattern back before the flat view's UpdateMatrices
+    // below (only into the views while they are still current), and the writing stopped.
+    taa::OnStereoStop(g_main, g_view2, mainCurrent);
     if (g_jitterForced)
     {
         if (mainCurrent)
@@ -712,7 +779,18 @@ void TeardownLocked(const char* why, bool resetup = false)
             // ALTERNATING EYE SWITCHED: set up again next frame. Until then the main view keeps the eye's size (the left
             // half, modes 4), so the pool hands back the eye's targets instead of building a set at another size (the
             // 12:49:27 spike was this switch); that frame isn't shown (FRAME LAYOUT).
-            SetRect(g_main, 0.0f, 0.5f);
+            // (2026-12-18, ROW TRIM) The size the NEXT set-up renders at: the trimmed left rectangle when it will be two
+            // views with the trim on (the k its first frame update computes from the same eyes and output), else the whole
+            // left half as before. (AER <-> two views now changes the eye's size anyway: the pool builds a set once there.)
+            {
+                vr::EyeInfo eyesNow[2];
+                float outSize[2] = {};
+                const bool trimNext = !settings::AerOn() && settings::kTrimRows && vr::GetEyes(eyesNow) &&
+                                      ReadBytes(g_output + kOutputSize, outSize, sizeof(outSize));
+                float rect[4];
+                EyeRect(0.0f, trimNext ? TrimRowsFor(eyesNow, outSize[1], nullptr) : 0, outSize[1], rect);
+                WriteBytes(g_main + kViewRect, rect, sizeof(rect));
+            }
             g_layoutSkipNext = true;
             g_resetupPending = 2; // (this frame update and the next: FinishResetup)
             g_skipFlatOnce = true;
@@ -733,6 +811,13 @@ void TeardownLocked(const char* why, bool resetup = false)
     else
         g_view2 = 0; // its output went away with it; not ours to touch any more
     g_cameraStale.store(false);
+    // (2026-12-18, the row-trim review) The views' frustum and the row trim end with stereo, here, not 250 ms later: the
+    // teardown has just given the main view the game's centred projection back, and ViewFrustum / RowTrim stayed live on the
+    // last frame update's timestamp, so the flat frames of that window got the stereo-only fixes -- the AO copy's off-centre
+    // literals (nvg.cpp SsbcShader), the NVG lens circles' trimmed frame (nvgcut.cpp), the HUD's shared shift, VRS's axis.
+    // The next frame update after a set-up publishes them again (a re-setup: the frame between isn't shown).
+    g_rowTrimFrac.store(0.0f, std::memory_order_relaxed);
+    g_viewFrustumAt.store(0, std::memory_order_relaxed);
     g_setup = false;
     crashlog::SetNote("stereo off");
     BPVR_LOG("stereo off (%s)", why);
@@ -1104,6 +1189,15 @@ void UpdateEyesLocked()
         WriteViewPose(g_view2, cam.pos, cam.right, cam.forward, cam.up);
         GuardedUpdateMatrices(g_main, g_view2);
         stamp.stereo = true;
+        // ROW TRIM (2026-12-18): while the views still hold a trimmed rectangle (an earlier frame update's -- a set-up writes
+        // whole halves), the rows above it are stale: the last real half-extents go into the stamp so the worker crops each
+        // eye's tangents (all inside the rectangle) instead of submitting the whole half, stale band included.
+        float mainRect[4] = {};
+        if (g_trimHalfH > 0.0f && g_trimHalfV > 0.0f && ReadBytes(g_main + kViewRect, mainRect, sizeof(mainRect)) && mainRect[1] > 0.0f)
+        {
+            stamp.tanHalfH = g_trimHalfH;
+            stamp.tanHalfV = g_trimHalfV;
+        }
         PushStamp(stamp);
         return;
     }
@@ -3197,14 +3291,37 @@ void UpdateEyesLocked()
     // outside it. The right view is evidently tested against the left view's Hi-Z (also with "second view primary"), and
     // an exact left frustum no longer reaches the right eye's outer band. Up/down the eyes are the same, so mode 1 keeps
     // the vertical saving (about 19% of the rows) without that gap.
+    // ROW TRIM (2026-12-18; settings::kTrimRows, TrimRowsFor above; user: "Trim it next"): two views (mode 0) keep the
+    // centred frustum's pixels but render only the rows an eye shows. Both views keep [-halfH, halfH] and the bottom -halfV;
+    // each view's rectangle starts at row k of the output's H rows (one k for both) and its top tangent is vtTrim = halfV -
+    // 2 halfV k / H, the tangent of row k in the untrimmed centred image -- the rectangle's rows are that image's rows k..H,
+    // pixel for pixel. The aspect scale is taken against the rectangle's own pixel aspect (W/2) / (H - k): the builder sizes
+    // the projection from the rounded pixel rectangle, so the whole half's aspect would make it 1.19x too wide (Quest 3).
+    // g_viewFrustum carries the trimmed top (sun tiles, VRS, the HUD shift, the AO copy read it); the stamp's camTan keeps the
+    // whole half's frame (scopeview maps camTan over the whole half; its rows inside the rectangle are unchanged), and
+    // tanHalfV stays halfV, so the worker's crop -- v from (halfV - up) / (2 halfV) -- lies inside the rectangle. Not mode 1:
+    // that zeroes tanHalfV (the whole half submitted, the stale band too) and uses each eye's own top. AER isn't trimmed (its
+    // exact frustum already fills the half), and switching AER <-> two views now changes the eye's size (a set of targets is
+    // built once there). Not changed: sharpen / SMAA run over the whole half (the 4 guard rows keep their taps off what is
+    // submitted); the game's vignette (if on) takes the rectangle's centre as its own (a darker top band, as in AER).
     float halfH = 0.0f, halfV = 0.0f;
     for (const vr::EyeInfo& e : eyes)
     {
         halfH = std::fmax(halfH, std::fmax(std::fabs(e.tanLeft), std::fabs(e.tanRight)));
         halfV = std::fmax(halfV, std::fmax(std::fabs(e.tanTop), std::fabs(e.tanBottom)));
     }
-    if (halfH < 0.2f || halfV < 0.2f)
+    const bool noTangents = halfH < 0.2f || halfV < 0.2f; // (ROW TRIM: never trimmed from the made-up 1.0)
+    if (noTangents)
         halfH = halfV = 1.0f;
+    // ROW TRIM: this frame's k (0 = none) and the trimmed views' top tangent and pixel aspect, from the output height the
+    // engine sizes the rectangles with (kept at the back buffer's by SyncOutputSize).
+    const float outH = size[1];
+    float trimUp = 0.0f;
+    const int trimK = !aer && settings::kTrimRows && !noTangents ? TrimRowsFor(eyes, outH, &trimUp) : 0;
+    const float vtTrim = trimK > 0 ? halfV - 2.0f * halfV * static_cast<float>(trimK) / outH : halfV;
+    const float trimAspect = trimK > 0 ? size[0] * 0.5f / (outH - static_cast<float>(trimK)) : eyeAspect;
+    bool trimApplied = false; // (the main view got the trimmed rectangle this frame update)
+    float aspectLog = eyeAspect;
     float vfovLog = 0.0f;
     const uintptr_t views[2] = {g_main, g_view2};
     // Which eye goes into which view this frame. Two-view stereo: left -> main, right -> second. ALTERNATING EYE: this
@@ -3293,11 +3410,24 @@ void UpdateEyesLocked()
         const float t = eyes[e].tanBottom, b = eyes[e].tanTop;
         // The frustum this half renders: [hl, hr] x [vb, vt] in tangents, up-positive.
         const bool exactH = settings::ProjectionMode() >= 2, exactV = settings::ProjectionMode() >= 1;
+        // ROW TRIM (above): a trimmed view's top is vtTrim and its pixel aspect the rectangle's (never on an exact vertical).
+        const bool trimView = trimK > 0 && !exactV;
         const float hl = exactH ? l : -halfH, hr = exactH ? r : halfH;
-        const float vb = exactV ? b : -halfV, vt = exactV ? t : halfV;
+        const float vb = exactV ? b : -halfV, vt = exactV ? t : trimView ? vtTrim : halfV;
         const float vfov = 2.0f * std::atan((vt - vb) * 0.5f);
-        const float aspectScale = eyeAspect > 0.01f ? ((hr - hl) / (vt - vb)) / eyeAspect : 1.0f;
+        const float viewAspect = trimView ? trimAspect : eyeAspect;
+        const float aspectScale = viewAspect > 0.01f ? ((hr - hl) / (vt - vb)) / viewAspect : 1.0f;
         const float offCenter[2] = {(hr + hl) / (hr - hl), (vt + vb) / (vt - vb)};
+        // ROW TRIM: the view's rectangle -- rows k.. of its half when trimmed, else the whole half (AER: the main view's left
+        // half) -- written only when it differs, before UpdateMatrices below, so rectangle and projection change together in
+        // this frame update (also right after a set-up, which writes whole halves, and when the setting is switched).
+        {
+            float rect[4];
+            EyeRect(target == g_main ? 0.0f : 0.5f, trimView ? trimK : 0, outH, rect);
+            EnsureRect(target, rect);
+            if (trimView && target == g_main)
+                trimApplied = true;
+        }
         if (target == g_main)
         {
             // ADS (2026-11-29, user: the alignment ADS "zooms in"): the game's own vertical FOV as its camera wrote it
@@ -3338,9 +3468,13 @@ void UpdateEyesLocked()
         if (settings::kNearClip > 0.0f)
             Write(target + kViewNearFarFov, settings::kNearClip);
         if (target == g_main)
-            vfovLog = vfov;
         {
-            // For the sun tile fix (suntiles.cpp): the frustum this view renders, in tangents.
+            vfovLog = vfov;
+            aspectLog = viewAspect;
+        }
+        {
+            // For the sun tile fix (suntiles.cpp): the frustum this view renders, in tangents. (ROW TRIM: the trimmed top;
+            // VRS, the HUD shift and the AO copy read it too.)
             std::atomic<float>* f = g_viewFrustum[target == g_main ? 0 : 1];
             f[0].store(hl, std::memory_order_relaxed);
             f[1].store(hr, std::memory_order_relaxed);
@@ -3370,7 +3504,9 @@ void UpdateEyesLocked()
         memcpy(stamp.camPos[e], pos, sizeof(pos));
         const float axes[9] = {right.x, right.y, right.z, forward.x, forward.y, forward.z, up.x, up.y, up.z};
         memcpy(stamp.camAxes[e], axes, sizeof(axes));
-        const float tan4[4] = {hl, hr, vb, vt};
+        // (ROW TRIM: the whole half's frame, -halfV..halfV -- scopeview maps camTan over the whole half, whose rows inside the
+        // rectangle are that frame's, unchanged.)
+        const float tan4[4] = {hl, hr, vb, trimView ? halfV : vt};
         memcpy(stamp.camTan[e], tan4, sizeof(tan4));
     }
     // ADS FROM ALIGNMENT (game.cpp): both eyes in the world this frame, the same way as the views get them (with AER
@@ -3387,6 +3523,62 @@ void UpdateEyesLocked()
             eyesWorld[e][2] = anchor[2] + off.z;
         }
         SetEyeWorld(eyesWorld);
+    }
+    // ROW TRIM: published with the frustum (RowTrim: the HUD shift, the NVG lens circles, hudeye's eye-sized checks); the
+    // half-extents kept for the no-head stamp; a line and the dashboard note when it changes.
+    g_rowTrimFrac.store(trimApplied ? static_cast<float>(trimK) / outH : 0.0f, std::memory_order_relaxed);
+    if (trimApplied)
+    {
+        g_trimHalfH = halfH;
+        g_trimHalfV = halfV;
+    }
+    {
+        // why: 0 trimmed, 1 the setting off, 2 alternating eye, 3 no headset tangents, 4 under 8 rows to trim
+        const int why = trimApplied ? 0 : aer ? 2 : !settings::kTrimRows ? 1 : noTangents ? 3 : 4;
+        static int loggedWhy = -1, loggedK = -1, trimLines = 0;
+        static float loggedH = -1.0f;
+        if (why != loggedWhy || (why == 0 && (trimK != loggedK || outH != loggedH)))
+        {
+            loggedWhy = why;
+            loggedK = trimK;
+            loggedH = outH;
+            if (why == 0)
+            {
+                const float kept = outH - static_cast<float>(trimK);
+                if (trimLines++ < 60)
+                    BPVR_LOG("row trim: each eye renders rows %d..%.0f of its half (%.0f of %.0f, %.1f%% fewer), top tangent %.4f (eye %.4f), "
+                             "pixel aspect %.4f",
+                             trimK, outH, kept, outH, 100.0f * static_cast<float>(trimK) / outH, vtTrim, trimUp, trimAspect);
+                snprintf(settings::gTrimRowsNote, sizeof(settings::gTrimRowsNote), "rows %d-%.0f of %.0f: %.0f%% fewer", trimK, outH, outH,
+                         100.0f * static_cast<float>(trimK) / outH);
+            }
+            else
+            {
+                static const char* const kWhy[5] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim"};
+                if (trimLines++ < 60)
+                    BPVR_LOG("row trim: off (%s)", kWhy[why]);
+                snprintf(settings::gTrimRowsNote, sizeof(settings::gTrimRowsNote), "%s", kWhy[why]);
+            }
+        }
+    }
+    // AO (SSBC) EYE'S FRUSTUM (2026-12-18; nvg.cpp, culltrace.cpp; settings::kSsbcFix): the frusta this frame renders, so the AO
+    // shader's patched copies are made here on the game thread, not on a render thread at its bind. Two views: the views' one
+    // frustum (centred horizontally, the same trimmed vertical in both); AER: both eyes' exact frusta, built from the eye
+    // tangents as the job loop does -- the views alternate, so the next frame's eye has its copy too. Cheap once they exist.
+    {
+        const bool exactH = settings::ProjectionMode() >= 2, exactV = settings::ProjectionMode() >= 1;
+        const float vtCentred = trimApplied ? vtTrim : halfV;
+        const float frusta[2][4] = {
+            {exactH ? eyes[0].tanLeft : -halfH, exactH ? eyes[0].tanRight : halfH, exactV ? eyes[0].tanTop : -halfV,
+             exactV ? eyes[0].tanBottom : vtCentred},
+            {exactH ? eyes[1].tanLeft : -halfH, exactH ? eyes[1].tanRight : halfH, exactV ? eyes[1].tanTop : -halfV,
+             exactV ? eyes[1].tanBottom : vtCentred}};
+        // (2026-12-18, the AO review) Two views: the bind can't tell the views' passes apart, so it uses a copy only while both
+        // views render the same frustum (SsbcShader). With exact eyes that differ (projection mode 2, or mode 1 on a headset
+        // whose eyes differ vertically) no copy would ever be bound -- none is made then (no compile on the game thread, no
+        // cache slot taken).
+        const int ssbcCount = aer ? 2 : memcmp(frusta[0], frusta[1], sizeof(frusta[0])) == 0 ? 1 : 0;
+        nvg::PrepareSsbc(frusta, ssbcCount);
     }
     g_viewFrustumAer.store(aer, std::memory_order_relaxed);
     g_viewFrustumAt.store(GetTickCount64(), std::memory_order_relaxed);
@@ -3439,7 +3631,9 @@ void UpdateEyesLocked()
                 Write<unsigned char>(g_view2 + 0x97, 0);
         }
     }
-    taa::BeforeUpdateMatrices(g_main, aer, aerEye); // TAA JITTER: the log; "AER: jitter pattern" written for the projection (taa.cpp)
+    // TAA JITTER: the log; "AER: jitter pattern" written for the projection (taa.cpp); (2026-12-18) "TAA jitter (two views)" for
+    // both views -- after the mirroring above, so the mirror can't undo it.
+    taa::BeforeUpdateMatrices(g_main, g_view2, aer, aerEye);
     if (!GuardedUpdateMatrices(g_main, g_view2))
     {
         BPVR_ERROR("stereo: UpdateMatrices faulted: stereo off for this session");
@@ -3495,8 +3689,10 @@ void UpdateEyesLocked()
     if (now >= nextLog)
     {
         nextLog = now + 5000;
-        BPVR_DETAIL("eyes: left vFOV %.1f deg, half aspect %.3f, game yaw %.1f, head yaw %.1f pitch %.1f", vfovLog * 57.2958f, eyeAspect,
-                 YawOf(cam.forward) * 57.2958f, YawOf(forward) * 57.2958f, std::asin(std::fmax(-1.0f, std::fmin(1.0f, forward.z))) * 57.2958f);
+        // (ROW TRIM: the main view's own pixel aspect -- its rectangle's when trimmed -- and the rows trimmed)
+        BPVR_DETAIL("eyes: left vFOV %.1f deg, half aspect %.3f, game yaw %.1f, head yaw %.1f pitch %.1f, row trim %d of %.0f rows", vfovLog * 57.2958f,
+                 aspectLog, YawOf(cam.forward) * 57.2958f, YawOf(forward) * 57.2958f,
+                 std::asin(std::fmax(-1.0f, std::fmin(1.0f, forward.z))) * 57.2958f, trimApplied ? trimK : 0, outH);
     }
 }
 
@@ -4277,6 +4473,20 @@ bool ViewFrustum(int view, float out[4], bool* alternating)
         out[k] = g_viewFrustum[view][k].load(std::memory_order_relaxed);
     if (alternating)
         *alternating = g_viewFrustumAer.load(std::memory_order_relaxed);
+    return true;
+}
+
+// ROW TRIM (2026-12-18): the latest frame update's trim, with ViewFrustum's liveness (two views only: AER is never trimmed).
+bool RowTrim(float* topFrac)
+{
+    const unsigned long long at = g_viewFrustumAt.load(std::memory_order_relaxed);
+    if (!at || GetTickCount64() - at > 250 || g_viewFrustumAer.load(std::memory_order_relaxed))
+        return false;
+    const float f = g_rowTrimFrac.load(std::memory_order_relaxed);
+    if (!(f > 0.0f))
+        return false;
+    if (topFrac)
+        *topFrac = f;
     return true;
 }
 

@@ -12,14 +12,29 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
 struct ID3D11PixelShader;
+struct ID3D11ComputeShader;
 struct IUnknown;
 
 namespace bpvr::nvg {
 
 void WatchDevice(IUnknown* device);        // from the swap chain's creation: hooks CreatePixelShader (once)
+// PREVIOUS-CAMERA SHADER SCAN (2026-12-18; diagnostic D of the AER same-eye motion vectors build): WatchDevice also hooks
+// CreateVertexShader (device slot 12, read only); every vertex / pixel / compute shader made is read once for cb_g_Pass's
+// previous-camera rows (dxbc::ReadsCbRows), Frame() logs the counts every 30 s while they change.
 void OnPixelShader(ID3D11PixelShader* ps); // every PSSetShader (any thread)
 ID3D11PixelShader* ThermalModeShader(ID3D11PixelShader* ps); // THERMAL MODES: the white / black hot copy to bind instead (null = none)
-bool NightVisionOn();                      // the NV shader ran in the last 0.25 s
+// TAA HISTORY IN MOTION (2026-12-18; settings::kTaaMotionHistory): the patched copy of a TAA pixel shader (its 0.025 motion
+// weight halved / quartered) to bind instead, null = bind the game's (setting 0, not a TAA shader, or no copy made).
+ID3D11PixelShader* TaaHistoryShader(ID3D11PixelShader* ps);
+// SSBC AO: EYE'S FRUSTUM (2026-12-18, the row trim; settings::kSsbcFix). The game's SSBC_ComputeAO_cs rebuilds view positions
+// for a centred frustum; a patched copy of its bytecode carries the off-centre term. PrepareSsbc: the game thread (stereo.cpp's
+// frame update), every frame, with the frusta {hl, hr, vb, vt} (tangents, up-positive) the views render this frame -- makes the
+// missing copies (through the original CreateComputeShader on the game's device; cheap once they exist). SsbcShader: every
+// CSSetShader (culltrace.cpp), any thread -- the copy to bind in place of the game's SSBC object for the frustum rendering
+// now (stereo::ViewFrustum), null = bind the game's (setting off, not SSBC, a centred frustum, no copy).
+void PrepareSsbc(const float frusta[][4], int count);
+ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* gameShader);
+bool NightVisionOn();                     // the NV shader ran in the last 0.25 s
 bool ThermalOn();
 // LIGHTING PASS (2026-12-11): the HDR lighting variant a pixel shader is (-1 = none), and a draw with it (hudeye.cpp's draw
 // hooks): logged per frame and once per variant per 10 s with its state.
@@ -41,6 +56,12 @@ ID3D11PixelShader* NormalFor(int variant);    // the normal variant to draw arou
 void OnComputeShader(void* cs);               // THERMAL HEAT SHADERS: every CSSetShader
 bool IsFillVariant(int variant);              // THERMAL COLOUR FILL: a normal scene lighting variant
 ID3D11PixelShader* ThermalFor(int variant);   // its thermal counterpart
+// VIGNETTE (2026-12-17; settings::kVignette off): the plain twin to bind in place of a vignette tone map variant
+// (HDRLighting_VIG -> HDRLighting, ..._VIG_LUT -> ..._LUT), null = bind the game's (on, not a vignette variant, or no twin made).
+ID3D11PixelShader* NoVignetteShader(ID3D11PixelShader* ps);
+// GAME SHARPENING SHADERS (gradelog.cpp): which of the game's sharpening compute shaders cs is (-1 none), and its name.
+int SharpenShader(void* cs);
+const char* SharpenName(int index);
 void OnDpad(unsigned short button);        // the pad's d-pad pressed (the game's NVG toggle): logged with the result
 void Frame();                              // at Present: the d-pad log
 // BUTTON TRACE: the traced button the game sees (held back 0.5 s per press).

@@ -12,6 +12,7 @@
 #include "smaa.h"
 #include "hudeye.h"
 #include "nvg.h"
+#include "gradelog.h"
 #include "vehicle.h"
 #include "suntiles.h"
 #include "culltrace.h"
@@ -33,6 +34,8 @@
 #include <dxgi1_2.h>
 #include <Xinput.h>
 #include <intrin.h>
+
+#include "dlss.h" // (DLSS / DLAA, 2026-12-18: its Present-side work)
 
 #include <atomic>
 #include <cmath>
@@ -555,6 +558,7 @@ void OnPresent(IDXGISwapChain* swapChain)
     stereo::OnPresent();
     game::SetInPresent(false);
     nvg::Frame(); // NIGHT VISION: the d-pad log
+    gradelog::Frame(swapChain); // COLOUR AND GRAIN LOG: the tone map / sharpening constants, every 5 s
     LogXInputUse();
     vr::FrameStamp stamp; // flat unless stereo is running
     g_frameStereo = false;
@@ -777,6 +781,16 @@ HRESULT HookedPresentBody(IDXGISwapChain* swapChain, UINT sync, UINT flags)
     g_presentCallStart = perf::Now();
     const HRESULT hr = g_present(swapChain, sync, flags);
     g_presentCallEnd = perf::Now();
+    // DLSS / DLAA (2026-12-18; dlss.cpp, settings::kDlss): right after the real Present returned, before the game goes on --
+    // NGX's set-up and shut-down (on this, the immediate context's thread), the 10 s log and the note, and DLSS proper's
+    // render-scale writes (heap data only): the game's dynamic-resolution update (GRB.exe+622900) runs on this thread after
+    // the swap chain's Present returns, so what is written here decides the next frame's factor. Not for a test present (no
+    // frame). Cheap when the setting is off (nothing initialised: a shut-down once, after it was on).
+    if (!(flags & DXGI_PRESENT_TEST))
+    {
+        perf::Scope work(perf::kPresentWork); // (FRAME TIMING: counted with the mod's present-side work)
+        dlss::OnPresent(swapChain);
+    }
     return hr;
 }
 

@@ -1,9 +1,11 @@
 #include "culltrace.h"
 #include "aerconst.h"
+#include "gradelog.h"
 #include "nvgcut.h"
 #include "nvg.h"
 #include "hudeye.h"
 #include "readback.h"
+#include "dlss.h" // (DLSS / DLAA, 2026-12-18: the own-work guard, the game's dispatches and CS UAVs)
 
 #include "log.h"
 #include "settings.h"
@@ -409,10 +411,27 @@ struct Originals
     ClearDsvFn clearDsv = nullptr; // (NVG LENS CUT: the circle per view)
 };
 Originals g_orig[2];
+// OWN COPIES (2026-12-17, review of gradelog.cpp): set around a copy the mod itself issues on a game context, so it goes
+// straight to D3D -- the terrain readback hold pairs the game's copies per thread, and the trace logs the game's.
+thread_local bool t_ownCopy = false;
 
+// DLSS / DLAA (2026-12-18; dlss.cpp, hudeye.cpp's note on it): every detour here passes a call made inside the mod's DLSS / NGX
+// work (dlss::InOwnWork) straight to D3D -- NGX's dispatches, copies and CS bindings, and the mod's own motion-vector pass, are
+// not the game's (the trace, the terrain readback hold, the SSBC swap and the census leave them alone). While dlss::Wanted():
+// each game dispatch is noted (NoteWork: what follows the TAA draw in its list), each CS UAV bind (NoteTargets: what the
+// list writes) and each game copy (NoteGameCopy, review the same day: a texture the list writes, and after its TAA draw a
+// copy into the TAA's inputs or out of its output; the mod's own copies -- t_ownCopy -- aren't the game's).
 template <int K> void DispatchBody(ID3D11DeviceContext* c, UINT x, UINT y, UINT z);
 template <int K> void STDMETHODCALLTYPE DispatchDetour(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].dispatch(c, x, y, z);
+        return;
+    }
+    if (dlss::Wanted())
+        dlss::NoteWork(c); // (DLSS / DLAA: a game dispatch in this list)
+    gradelog::OnDispatch(c); // (COLOUR AND GRAIN LOG: the game sharpening's constants, every 5 s; one atomic load otherwise)
     if (nvgcut::Active())
         nvgcut::OnDispatch(c); // (NVG LENS CUT: the culling may have rewritten the args)
     DispatchBody<K>(c, x, y, z);
@@ -430,6 +449,14 @@ template <int K> void DispatchBody(ID3D11DeviceContext* c, UINT x, UINT y, UINT 
 template <int K> void DispatchIndirectBody(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT off);
 template <int K> void STDMETHODCALLTYPE DispatchIndirectDetour(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT off)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].dispatchIndirect(c, args, off);
+        return;
+    }
+    if (dlss::Wanted())
+        dlss::NoteWork(c); // (DLSS / DLAA: a game dispatch in this list)
+    gradelog::OnDispatch(c); // (COLOUR AND GRAIN LOG)
     if (nvgcut::Active())
         nvgcut::OnDispatch(c);
     DispatchIndirectBody<K>(c, args, off);
@@ -466,6 +493,13 @@ template <int K>
 void STDMETHODCALLTYPE CopyRegionDetour(ID3D11DeviceContext* c, ID3D11Resource* dst, UINT dstSub, UINT x, UINT y, UINT z, ID3D11Resource* src, UINT srcSub,
                                         const D3D11_BOX* box)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].copyRegion(c, dst, dstSub, x, y, z, src, srcSub, box);
+        return;
+    }
+    if (!t_ownCopy && dlss::Wanted())
+        dlss::NoteGameCopy(c, dst, src); // (DLSS / DLAA: a texture this list writes; after a TAA draw, a copy touching its views)
     // TERRAIN READBACK HOLD (readback.cpp): a copy into a terrain readback slot the game hasn't read yet is held back.
     if (readback::HoldVtCopy(c, dst, dstSub, x, y, z, src, srcSub, box, false))
         return;
@@ -475,6 +509,13 @@ void STDMETHODCALLTYPE CopyRegionDetour(ID3D11DeviceContext* c, ID3D11Resource* 
 }
 template <int K> void STDMETHODCALLTYPE CopyResourceDetour(ID3D11DeviceContext* c, ID3D11Resource* dst, ID3D11Resource* src)
 {
+    if (t_ownCopy || dlss::InOwnWork()) // (OWN COPIES: the mod's own, straight to D3D -- not the game's copy stream; DLSS / DLAA too)
+    {
+        g_orig[K].copyResource(c, dst, src);
+        return;
+    }
+    if (dlss::Wanted())
+        dlss::NoteGameCopy(c, dst, src); // (DLSS / DLAA: as in CopyRegionDetour)
     if (readback::HoldVtCopy(c, dst, 0, 0, 0, 0, src, 0, nullptr, true)) // (TERRAIN READBACK HOLD)
         return;
     if (g_frame.load(std::memory_order_relaxed) == 0)
@@ -483,6 +524,11 @@ template <int K> void STDMETHODCALLTYPE CopyResourceDetour(ID3D11DeviceContext* 
 }
 template <int K> void STDMETHODCALLTYPE CsSrvDetour(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11ShaderResourceView* const* v)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].srv(c, start, n, v);
+        return;
+    }
     if (g_frame.load(std::memory_order_relaxed) >= 0)
         if (CsCtx* s = Ctx(c))
             for (UINT i = 0; i < n; ++i)
@@ -493,6 +539,13 @@ template <int K> void STDMETHODCALLTYPE CsSrvDetour(ID3D11DeviceContext* c, UINT
 template <int K>
 void STDMETHODCALLTYPE CsUavDetour(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11UnorderedAccessView* const* v, const UINT* counts)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].uav(c, start, n, v, counts);
+        return;
+    }
+    if (dlss::Wanted())
+        dlss::NoteTargets(c, 0, nullptr, n, v); // (DLSS / DLAA: the UAVs this list's dispatches write)
     if (g_frame.load(std::memory_order_relaxed) >= 0)
         if (CsCtx* s = Ctx(c))
             for (UINT i = 0; i < n; ++i)
@@ -502,15 +555,34 @@ void STDMETHODCALLTYPE CsUavDetour(ID3D11DeviceContext* c, UINT start, UINT n, I
 }
 template <int K> void STDMETHODCALLTYPE CsShaderDetour(ID3D11DeviceContext* c, ID3D11ComputeShader* sh, ID3D11ClassInstance* const* ci, UINT n)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].shader(c, sh, ci, n);
+        return;
+    }
     nvg::OnComputeShader(sh); // (THERMAL HEAT SHADERS)
     aerconst::OnShaderBound(sh); // (AER CONSTANTS: temporal pass census, always on)
     if (g_frame.load(std::memory_order_relaxed) >= 0)
         if (CsCtx* s = Ctx(c))
             s->cs = sh;
+    // SSBC AO: EYE'S FRUSTUM (settings::kSsbcFix, 2026-12-18; the row trim, user: "Trim it next"): the AO shader's patched copy
+    // (its view positions rebuilt for the off-centre frustum rendering now, nvg.cpp) in place of the game's; the heat shaders,
+    // the census and the trace above keep the game's as bound, as the pixel shader hook keeps its TAA / vignette swaps.
+    if (settings::kSsbcFix)
+        if (ID3D11ComputeShader* copy = nvg::SsbcShader(sh))
+        {
+            g_orig[K].shader(c, copy, ci, n);
+            return;
+        }
     g_orig[K].shader(c, sh, ci, n);
 }
 template <int K> void STDMETHODCALLTYPE CsCbDetour(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11Buffer* const* b)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].cb(c, start, n, b);
+        return;
+    }
     if (g_frame.load(std::memory_order_relaxed) >= 0)
         if (CsCtx* s = Ctx(c))
             for (UINT i = 0; i < n; ++i)
@@ -522,6 +594,11 @@ template <int K> void STDMETHODCALLTYPE CsCbDetour(ID3D11DeviceContext* c, UINT 
 template <int K>
 void STDMETHODCALLTYPE ClearDsvDetour(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv, UINT flags, FLOAT depth, UINT8 stencil)
 {
+    if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
+    {
+        g_orig[K].clearDsv(c, dsv, flags, depth, stencil);
+        return;
+    }
     nvgcut::OnClearDsv(c, dsv, flags); // (NVG LENS CUT: the scope's circle ends; an eye target's clear ticks the GPU's view count)
     g_orig[K].clearDsv(c, dsv, flags, depth, stencil);
 }
@@ -1696,6 +1773,8 @@ void OnIndirectDrawTrace(void* args, unsigned offset)
     std::lock_guard<std::mutex> lock(g_m);
     g_drawn[f].insert({args, offset});
 }
+
+void SetOwnCopy(bool on) { t_ownCopy = on; }
 
 void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
 {
