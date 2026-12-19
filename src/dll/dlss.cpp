@@ -44,8 +44,9 @@
 //    keeps t13's alpha.
 // How:
 //  - RECORD (the worker): per deferred context, the targets / UAVs bound since its list began (by resource; with the game's
-//    copies into textures, and what a FinishCommandList(TRUE) leaves bound) and its draws / dispatches. At the TAA draw a record: the view's slot (two-view: the main view = the left eye 0, the second = the right 1;
-//    flat: the main view 0), t13 / t14 / t15 and RT0 (referenced), the viewport, this run's TAA constants and the latest
+//    copies into textures, and what a FinishCommandList(TRUE) leaves bound) and its draws / dispatches. At the TAA draw a
+//    record: the run's slot (two-view: the main view = the left eye 0, the second = the right 1; AER: the run's own eye, below;
+//    flat frames: none), t13 / t14 / t15 and RT0 (referenced), the viewport, this run's TAA constants and the latest
 //    clipZToViewZ uploaded on this thread, the rendered jitter (taa::CurrentRunJitter), the TAA's history reset (below). If
 //    none of t13 / t14 / t15 was written earlier in this list ("ready": made by earlier lists), a copy draw is recorded right
 //    after the game's TAA draw (every state it touches put back), gated by a constant the immediate context sets.
@@ -61,8 +62,34 @@
 //    the 10 s log and the note.
 // The game's TAA draw always runs: Off, or any failure, leaves its image (case 2's copy draw is gated off). A failure of NGX
 // (no NVIDIA RTX, an old driver, nvngx_dlss.dll missing, an NGX error) turns DLSS off for the session with the reason in the
-// note and the log. Not in this build: AER (t14 against the other eye, half the jitter per eye -- "AER: not yet"), skipping
-// the game's TAA draw, a texture mip bias at c < 1, GPU timing. How verified: build only -- untested in game.
+// note and the log. Not in this build: skipping the game's TAA draw, a texture mip bias at c < 1, GPU timing. How verified: build
+// only -- untested in game.
+// DLSS IN AER (2026-12-18; user: "AER ignores motion vectors and same eyes seem to have the same effect on TAA, but no effect on
+// the hands and gun ghosting ... Can we get dlaa working in AER?"). AER renders ONE view, the main view, alternating eyes, at
+// the eye's whole half (3840x4320, never row-trimmed) with the eye's exact frustum. taa.cpp's Hook3 takes each TAA run's eye
+// from the scene renderer's pose copy and patches the view's previous blocks to THAT eye's previous render for the run, so the
+// TAA constants built inside it (cb5's ReprojectionMatrix) are same-eye, and taa::CurrentRunJitter's jitter is the eye's own
+// record. So in AER:
+//  - a run's slot is its EYE (0 left, 1 right), taken from the run itself (RunJitter aer / eye, as Hook3 took it), never from
+//    a global set at Present; in two-view it stays the view (main 0, second 1). The mode (AER or two-view) is decided per run
+//    at RECORD time, so the first frame after a switch is classified by what it rendered (a run whose eye wasn't recognised
+//    from the pose copy is left to the game's TAA). Each slot keeps its own feature and history; in AER each is evaluated on
+//    its eye's frames, every other frame;
+//  - jitter: the run's rendered jitter converted exactly as in two-view (the eye's own frames: each eye gets every other index
+//    of the game's pattern -- the 10 s line shows each eye's spread; 2026-12-18 review: with the game's Halton patterns each
+//    eye's x stays in one half pixel, JitterProblem flags it in the line and the note and points to "AER: jitter pattern" 7 / 8,
+//    which is never written for DLSS); motion: MotionCS unchanged, from the run's cb5 and t14 -- with "AER: TAA ignores motion
+//    vectors" (MaxViewDepthParams.x = 0) every pixel is the sky case, the camera's motion only (kept on purpose: that row is the
+//    A/B for DLSS's motion too, and "motion vectors per eye" is documented as unused under it -- the note says so); with "AER:
+//    motion vectors per eye" t14 is against the same eye's previous camera (the line says which is in force);
+//  - resets: both eyes' histories at their next evaluate after a two-view <-> AER switch (a feature remade only where its size
+//    no longer fits: EnsureFeature), an eye not evaluated for more than kGapPresents Presents (a skipped AER frame, a menu; two-view
+//    keeps its own kGapPresentsTwoView), the
+//    TAA's own reset, and an AER run Hook3 had no previous render of its own eye for (its cb5 reprojects against the other eye);
+//  - the render-scale lever runs in AER too (both eyes share one c; LeverValue's per-eye ranges at AER's sizes);
+//  - flat frames (menus, title, loading: no live stereo frame update -- stereo::ViewFrustum, which the teardown clears at once)
+//    get no DLSS at all: the game's TAA image, the features untouched (a menu no longer remakes eye 0's feature at the flat
+//    size); NGX stays initialised across them.
 // Live inputs already confirmed (bpvr.log 2026-12-18 11:06): "TAA jitter check ... equal 776" (the rendered jitter = the
 // TAA's SubPixelJitter in every run), "TAA settings ... LowResSize 3840x3625, FullResSize 3840x3625 ... MinLiveColor near 0.125
 // / far 0.05" (c = 1: DLAA is the native case; the row trim's eye size).
@@ -79,7 +106,15 @@ void SafeRelease(T*& p)
 }
 
 // ---- constants ----
-constexpr int kSlots = 2; // 0 the main view (two-view: the left eye; flat: the view), 1 the second view (the right eye)
+// 0 the left eye, 1 the right eye: two-view the main / the second view, AER the main view's left / right frames (by the run's own
+// eye, 2026-12-18); flat frames have none
+constexpr int kSlots = 2;
+// (2026-12-18, DLSS IN AER) An eye not evaluated for more than this many Presents starts its DLSS history again: AER evaluates
+// each eye every other Present, so more than 3 is a skipped AER frame or more (a menu, a pause). (2026-12-18 review) Two-view
+// evaluates each eye every Present and keeps its own > 2 (as before AER): a gap of 3 there is two of the eye's frames left to
+// the game's TAA, while the next run's motion (cb5 / t14) covers one frame only -- its kept history would be misregistered.
+constexpr unsigned kGapPresents = 3;
+constexpr unsigned kGapPresentsTwoView = 2;
 // cb_g_TemporalAA_Constants as 48 floats (TemporalAA_ColorBoxYCoCg_Clamp_ps.asm header 357-384)
 constexpr int kTaaFloats = 48;
 constexpr int kFullRes = 20, kFullResInv = 22, kLowRes = 24, kSubPixelJitter = 28, kMinLiveNear = 35, kMinLiveFar = 36, kMaxViewDepth = 40,
@@ -110,8 +145,10 @@ thread_local int t_own = 0;
 std::atomic<bool> g_failed{false};  // off for the session (the reason in g_reason)
 std::mutex g_reasonMutex;
 char g_reason[200] = "";
-std::atomic<bool> g_aer{false};     // the latest Present: alternating eye (DLSS not wanted: "AER: not yet")
-std::atomic<uintptr_t> g_mainView{0}, g_secondView{0}; // the views whose TAA runs are used (Present)
+// (2026-12-18, DLSS IN AER: the Present-time "AER: not yet" flag that turned DLSS off is gone -- each run's own mode decides.)
+// The two-view pair's views (Present: set while two-view is live, 0 at every other Present -- 2026-12-18 review, OnPresent):
+// two-view runs go by view, AER runs by their eye.
+std::atomic<uintptr_t> g_mainView{0}, g_secondView{0};
 std::atomic<ID3D11DeviceContext*> g_immCtx{nullptr};   // the game's immediate context (compared only)
 std::atomic<unsigned> g_present{0};
 std::atomic<unsigned> g_epoch{1};   // bumped when Wanted() changes: lists recorded across it missed some of their binds
@@ -166,13 +203,20 @@ void Fail(const char* fmt, ...)
 struct SlotStats
 {
     std::atomic<long long> evaluates{0}, failed{0}, resets{0}, made{0};
+    // (2026-12-18, DLSS IN AER) why the resets: 0 a new feature or a two-view <-> AER switch, 1 the TAA's own, 2 a gap of more
+    // than kGapPresents, 3 an AER run without its own eye's previous render
+    std::atomic<long long> resetWhy[4] = {};
     std::atomic<long long> cases[4] = {}; // 0 immediate, 1 after its list, 2 before its list, 3 not used
     std::atomic<unsigned> lowW{0}, lowH{0}, fullW{0}, fullH{0};
     std::atomic<unsigned> lastEval{0}; // the Present of the eye's latest successful evaluate (0: none yet; not reset by the log)
 };
 
-// The dashboard note (Present thread): the state, the reason when off, the evaluates per eye in the last 10 s.
-void WriteNote(int mode, bool ngxReady, long long left, long long right, long long hdr, long long unusable, bool scaled, float c)
+// The dashboard note (Present thread): the state, the reason when off, the evaluates per eye in the last 10 s and where (where:
+// " (two-view)", " (AER)", " (two-view, AER)" or "" -- 2026-12-18, DLSS IN AER; the old "AER: not yet" state is gone). warn
+// (2026-12-18 review; null: none): what limits DLSS's input in the window -- its jitter (JitterProblem) or "AER: TAA ignores
+// motion vectors" (camera motion only) -- in a shorter form so it fits the note.
+void WriteNote(int mode, bool ngxReady, long long left, long long right, long long hdr, long long unusable, bool scaled, float c, const char* where,
+               const char* warn = nullptr)
 {
     char* note = settings::gDlssNote;
     const size_t size = sizeof(settings::gDlssNote);
@@ -183,8 +227,6 @@ void WriteNote(int mode, bool ngxReady, long long left, long long right, long lo
     }
     else if (mode == 0)
         snprintf(note, size, "off: the game's TAA");
-    else if (g_aer.load())
-        snprintf(note, size, "AER: not yet (the game's TAA)");
     else if (!ngxReady)
         snprintf(note, size, "starting NVIDIA NGX...");
     else if (left || right)
@@ -192,18 +234,26 @@ void WriteNote(int mode, bool ngxReady, long long left, long long right, long lo
         char scale[32] = "";
         if (scaled)
             snprintf(scale, sizeof(scale), ", c %.3f", c);
-        snprintf(note, size, "%s: %lld / %lld evaluates per eye in 10 s%s", ModeName(mode), left, right, scale);
+        if (warn && *warn)
+            snprintf(note, size, "%s%s: %lld / %lld per eye%s; %s", ModeName(mode), where ? where : "", left, right, scale, warn);
+        else
+            snprintf(note, size, "%s%s: %lld / %lld evaluates per eye in 10 s%s", ModeName(mode), where ? where : "", left, right, scale);
     }
     else if (hdr)
         snprintf(note, size, "HDR output on: not supported (the game's TAA)");
     else if (unusable)
         snprintf(note, size, "the game's TAA lists not usable (bpvr.log)");
     else
-        snprintf(note, size, "waiting for the game's TAA (stereo once, then in game)");
+        snprintf(note, size, "waiting for stereo gameplay (menus keep the game's TAA)");
 }
 SlotStats g_stats[kSlots];
 std::atomic<long long> g_otherView{0}, g_noConstants{0}, g_hdr{0}, g_badSize{0}, g_noBindings{0}, g_notPlain{0}, g_notReady{0},
     g_dropped{0}, g_expired{0}, g_noClipZ{0}, g_noOut{0}, g_jitterFromTaa{0}, g_outOfRange{0};
+std::atomic<long long> g_outOfRangeAll{0}; // (2026-12-18) the same refusals, never reset by the log: the lever's check of its v (LeverFrame)
+// (2026-12-18, DLSS IN AER) Runs not used: flat frames (no live stereo frame update: menus, title, loading), AER runs whose eye
+// wasn't recognised from the pose copy; evaluates per mode (0 two-view, 1 AER) and two-view <-> AER switches seen at evaluate.
+std::atomic<long long> g_flatRuns{0}, g_aerNoEye{0}, g_switches{0};
+std::atomic<long long> g_evalKind[2] = {};
 std::atomic<int> g_caseLogged{0}; // bit per case: its first record logged
 // The last unused list (case 3) for the log: slot, draws after its TAA draw, its inputs written in it (bits t13 / t14 / t15).
 std::atomic<int> g_layoutSlot{-1}, g_layoutWritten{0}, g_layoutCleared{0};
@@ -400,6 +450,8 @@ struct Record
     bool clipZOk = false;
     float jitter[2] = {}; // the jitter the frame was rendered with, render pixels, +y down (= the TAA's SubPixelJitter)
     bool reset = false;   // the TAA threw its history away this run (MinLiveColor near / far both forced to 1)
+    bool aer = false;     // (2026-12-18) an AER run (slot = its eye), else two-view (slot = its view) -- decided at record time
+    bool ownPrev = true;  // (AER) Hook3 patched in the eye's own previous render (false: cb5 reprojects against the other eye's)
     int written = 0;      // bits 1 / 2 / 4: t13 / t14 / t15 bound as a target / UAV earlier in this list
     bool copied = false;  // the copy draw recorded after the TAA draw (case 2)
     OutTex out;           // (copied: the output texture and gate the list's copy draw uses -- referenced)
@@ -617,6 +669,7 @@ bool IsImmediate(ID3D11DeviceContext* c)
     return c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
 }
 
+// A two-view run's slot by its view (AER runs go by their eye: AfterTaaDraw).
 int SlotOf(uintptr_t view)
 {
     if (!view)
@@ -877,6 +930,7 @@ struct Slot
         bool known = false;
     } range;
     bool resetNext = true;
+    bool switched = false; // (2026-12-18) a two-view <-> AER switch since this eye's last evaluate: its history starts again
     unsigned lastPresent = 0;
     int resetRun = 0; // runs in a row the TAA reported a history reset
     ID3D11Texture2D* mv = nullptr;
@@ -896,9 +950,60 @@ struct Ngx
     ID3D11ComputeShader* cs = nullptr;
     ID3D11Buffer* cbMotion = nullptr;        // DlssMotion: the TAA's 12 registers + clipZToViewZ
     Slot slot[kSlots];
+    int kind = -1;                           // (2026-12-18) the latest evaluate's mode: 0 two-view, 1 AER (-1 none since NGX started)
 };
 std::mutex g_ngxMutex;
 Ngx g_ngx; // (ready / device: written on the Present thread only, under g_ngxMutex; read there freely, elsewhere under it)
+
+// (2026-12-18, DLSS IN AER) The jitter each eye's evaluates passed to DLSS (after the sign choice), render pixels, for the 10 s
+// line: an eye whose jitter doesn't move can't be resolved by its feature (AER: each eye gets every other index of the game's
+// pattern). g_ngxMutex.
+struct JitterSpread
+{
+    long long n = 0, same = 0; // evaluates in the window; of them, with the eye's previous evaluate's jitter
+    float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
+    float lastX = 0.0f, lastY = 0.0f; // (kept across windows)
+    bool haveLast = false;
+    void Add(float x, float y)
+    {
+        if (!n)
+        {
+            minX = maxX = x;
+            minY = maxY = y;
+        }
+        else
+        {
+            minX = std::fmin(minX, x);
+            maxX = std::fmax(maxX, x);
+            minY = std::fmin(minY, y);
+            maxY = std::fmax(maxY, y);
+        }
+        ++n;
+        if (haveLast && x == lastX && y == lastY)
+            ++same;
+        lastX = x;
+        lastY = y;
+        haveLast = true;
+    }
+};
+JitterSpread g_jit[kSlots];
+
+// (2026-12-18 review) What an eye's jitter in the window can't give DLSS (the 10 s line and the note): 0 nothing found (or too
+// few evaluates to tell), 1 none -- it doesn't move (two-view: "TAA jitter (two views)" Off), 2 x or y kept on ONE side of 0 --
+// half of every pixel never sampled on that axis (AER with the game's Halton patterns: each eye gets every other index, and
+// Halton's base 2 puts the odd indices in one x half, the even in the other -- bpvr.log 22:26:42 SubPixelJitter R x 0.469 /
+// 0.000 / 0.250 / 0.125, L x -0.484 / -0.250 / -0.375 / -0.125; "AER: jitter pattern" 7 or 8 splits the samples evenly). Read only:
+// the pattern is the user's row, never written for DLSS.
+int JitterProblem(const JitterSpread& j)
+{
+    if (j.n < 8)
+        return 0;
+    if (j.maxX - j.minX < 1e-3f && j.maxY - j.minY < 1e-3f)
+        return 1;
+    if (j.minX >= 0.0f || j.maxX <= 0.0f || j.minY >= 0.0f || j.maxY <= 0.0f)
+        return 2;
+    return 0;
+}
 std::atomic<bool> g_resetSignOff{false};
 std::wstring g_folderW, g_dataW; // (kept for the session: NGX may keep the path pointers)
 
@@ -951,6 +1056,7 @@ void ShutdownLocked(const char* why)
     SafeRelease(g_ngx.imm);
     SafeRelease(g_ngx.device);
     g_ngx.ready = false;
+    g_ngx.kind = -1; // (2026-12-18: the next start's first evaluate sets the mode without a switch)
     for (SlotStats& st : g_stats)
         st.lastEval.store(0); // (the lever waits for a new start's evaluates)
     {
@@ -1126,6 +1232,7 @@ bool EnsureFeature(ID3D11DeviceContext* imm, Slot& s, int slot, int mode, int pr
         {
             *inRange = false;
             g_outOfRange.fetch_add(1, std::memory_order_relaxed);
+            g_outOfRangeAll.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         const bool pinned = g_leverPinned.load(std::memory_order_relaxed) || !known;
@@ -1256,8 +1363,28 @@ bool Evaluate(ID3D11DeviceContext* imm, Record* r, bool copyNow)
     }
     Slot& s = g_ngx.slot[r->slot];
     const unsigned present = g_present.load(std::memory_order_relaxed);
-    // The history reset: the TAA's own (unless it shows in every run: then it isn't one), a new feature, or a gap of more than
-    // 2 Presents since this eye's last evaluate (a menu, a pause: its history is stale).
+    // (2026-12-18, DLSS IN AER) A two-view <-> AER switch, seen at the first evaluate of the other mode (each run's mode was
+    // decided at record time): both eyes' histories start again at their next evaluate -- their features are kept while their
+    // sizes fit (EnsureFeature: AER's 3840x4320 eyes against two-view's trimmed ones remake them).
+    const int kind = r->aer ? 1 : 0;
+    if (g_ngx.kind != kind)
+    {
+        if (g_ngx.kind >= 0)
+        {
+            g_switches.fetch_add(1, std::memory_order_relaxed);
+            static int switchLines = 0;
+            if (switchLines++ < 200)
+                BPVR_LOG("DLSS: %s -> %s (eye %d's run first, render %.0fx%.0f -> %.0fx%.0f) -- both eyes' DLSS histories reset at their next "
+                         "evaluate; a feature is remade only where its size no longer fits", g_ngx.kind ? "AER" : "two-view", kind ? "AER" : "two-view",
+                         r->slot, r->taa[kLowRes], r->taa[kLowRes + 1], r->taa[kFullRes], r->taa[kFullRes + 1]);
+        }
+        g_ngx.kind = kind;
+        for (Slot& x : g_ngx.slot)
+            x.switched = true;
+    }
+    // The history reset: the TAA's own (unless it shows in every run: then it isn't one), a new feature, a two-view <-> AER switch
+    // (above), a gap of more than kGapPresents (AER) / kGapPresentsTwoView Presents since this eye's last evaluate (a menu, a pause, a skipped frame: its
+    // history is stale), or (AER) a run Hook3 had no previous render of its own eye for (its cb5 reprojects against the other's).
     bool taaReset = false;
     if (r->reset && !g_resetSignOff.load())
     {
@@ -1303,7 +1430,10 @@ bool Evaluate(ID3D11DeviceContext* imm, Record* r, bool copyNow)
         const int sign = settings::kDlssJitterSign;
         const float jx = (sign == 1 || sign == 3) ? r->jitter[0] : -r->jitter[0];
         const float jy = (sign == 1 || sign == 2) ? r->jitter[1] : -r->jitter[1];
-        const bool reset = s.resetNext || taaReset || present - s.lastPresent > 2;
+        const bool gap = present - s.lastPresent > (r->aer ? kGapPresents : kGapPresentsTwoView);
+        const bool noPrev = r->aer && !r->ownPrev;
+        const bool reset = s.resetNext || s.switched || taaReset || gap || noPrev;
+        const int resetWhy = (s.resetNext || s.switched) ? 0 : taaReset ? 1 : gap ? 2 : 3;
         NVSDK_NGX_D3D11_DLSS_Eval_Params e{};
         e.Feature.pInColor = r->res[0];
         e.Feature.pInOutput = out.tex;
@@ -1322,10 +1452,16 @@ bool Evaluate(ID3D11DeviceContext* imm, Record* r, bool copyNow)
         else
         {
             s.resetNext = false;
+            s.switched = false;
             s.lastPresent = present;
             st.lastEval.store(present ? present : 1u, std::memory_order_relaxed); // (the lever's check: DLSS working on this eye)
             if (reset)
+            {
                 st.resets.fetch_add(1, std::memory_order_relaxed);
+                st.resetWhy[resetWhy].fetch_add(1, std::memory_order_relaxed);
+            }
+            g_jit[r->slot].Add(jx, jy); // (2026-12-18: the 10 s line's per-eye jitter spread, as DLSS got it)
+            g_evalKind[kind].fetch_add(1, std::memory_order_relaxed);
             if (copyNow && vs && ps)
             {
                 // The copy into RT0 (cases 0 / 1): the same shaders as the list's copy draw, the gate opened for it alone.
@@ -1403,11 +1539,12 @@ void NoteCase(const Record* r, const Track* t)
     }
 }
 
-// The first record of a slot: the formats and sizes (log, once).
+// The first record of a slot in each mode (two-view, AER -- 2026-12-18): the formats and sizes (log, once each).
 void LogFirstRecord(const Record* r, bool immediate, bool renderedJitter)
 {
     static std::atomic<int> logged{0};
-    if (logged.fetch_or(1 << r->slot) & (1 << r->slot))
+    const int bit = 1 << (r->slot + (r->aer ? kSlots : 0));
+    if (logged.fetch_or(bit) & bit)
         return;
     D3D11_TEXTURE2D_DESC d[3] = {}, o{};
     for (int k = 0; k < 3; ++k)
@@ -1421,9 +1558,9 @@ void LogFirstRecord(const Record* r, bool immediate, bool renderedJitter)
     memcpy(&noMotion, r->taa + kNoMotion, sizeof(noMotion));
     bool inverted = false;
     const bool cz = r->clipZOk && ClipZDecides(r->clipZ, &inverted);
-    BPVR_LOG("DLSS: eye %d's first TAA run -- %s context; colour fmt %d %ux%u, motion fmt %d %ux%u, depth fmt %d %ux%u, output fmt %d %ux%u; render "
+    BPVR_LOG("DLSS: eye %d's first %s TAA run -- %s context; colour fmt %d %ux%u, motion fmt %d %ux%u, depth fmt %d %ux%u, output fmt %d %ux%u; render "
              "%.0fx%.0f of %.0fx%.0f; jitter %s (%.3f %.3f px); MaxViewDepthParams %g %g %g %g, NoMotionVector %u; clipZToViewZ %g %g %g %g (%s)",
-             r->slot, immediate ? "the IMMEDIATE" : "a deferred", static_cast<int>(d[0].Format), d[0].Width, d[0].Height, static_cast<int>(d[1].Format),
+             r->slot, r->aer ? "AER" : "two-view", immediate ? "the IMMEDIATE" : "a deferred", static_cast<int>(d[0].Format), d[0].Width, d[0].Height, static_cast<int>(d[1].Format),
              d[1].Width, d[1].Height, static_cast<int>(d[2].Format), d[2].Width, d[2].Height, static_cast<int>(o.Format), o.Width, o.Height,
              r->taa[kLowRes], r->taa[kLowRes + 1], r->taa[kFullRes], r->taa[kFullRes + 1], renderedJitter ? "as rendered" : "the TAA's SubPixelJitter",
              r->jitter[0], r->jitter[1], r->taa[kMaxViewDepth], r->taa[kMaxViewDepth + 1], r->taa[kMaxViewDepth + 2], r->taa[kMaxViewDepth + 3], noMotion,
@@ -1473,7 +1610,7 @@ thread_local int t_afterN = 0;
 // cinematics, c = 1). LowResSize = floor(c x FullResSize), the scene drawn in the top-left of the full-size targets -- the
 // engine's own dynamic resolution (consoles; the PC's "Temporal Injection"). Heap writes only (S and X are heap objects,
 // checked by their vtables and outside GRB.exe's image); c itself is never written, no game function called. While a DLSS
-// (not DLAA) mode runs in two-view stereo gameplay; stopped (mode off / DLAA / stereo off / menus / AER / a failure):
+// (not DLAA) mode runs in stereo gameplay (two-view; AER since 2026-12-18, below); stopped (mode off / DLAA / stereo off / menus / a failure):
 // S's three fields back from the game's current record (read fresh: the menu or photo mode may have changed it) and X+0x9A8
 // back to its saved value. DLSS is always sized from the run's LowResSize / FullResSize, never from v.
 // (2026-12-18 review) Only while DLSS actually evaluates both eyes: the lever starts at c = 1 (DLSS then runs with DLAA's
@@ -1483,8 +1620,16 @@ thread_local int t_afterN = 0;
 // restores are owed until they succeed -- S from the game's record whenever S is recognised, X's scale whenever that block
 // is -- and retried every Present, Off included; X's saved value is never re-read from a block the lever wrote and didn't put
 // back.
+// (2026-12-18, "Fix both now") A stop with runs refused as outside NGX's range since v was written drops the cached v -- the
+// retry worked out afresh, a pixel higher on each axis per such stop (kLeverLiftMax at most), not the v that was refused.
+// (2026-12-18, DLSS IN AER; "Can we get dlaa working in AER?") In AER too: its one view renders both eyes, so both share one c;
+// the eyes are 3840x4320 (never row-trimmed) and LeverValue's per-eye ranges take those sizes from the evaluates as in two-view
+// (each eye is evaluated every other Present there, well inside kLeverGrace). Stopped and restored exactly as in two-view when
+// stereo stops (a menu; an AER <-> two-view switch's own teardown frame) -- LeverFrame's stereoKind is two-view or AER live; after
+// a switch it starts again only once both eyes have evaluated in the new mode (2026-12-18 review, LeverFrame).
 constexpr unsigned kLeverGrace = 45;
 constexpr unsigned long long kLeverRetryMs = 10000;
+constexpr unsigned kLeverLiftMax = 4;
 struct Lever
 {
     bool active = false;
@@ -1493,11 +1638,16 @@ struct Lever
     uintptr_t x = 0;      // the post-FX block whose scale was saved (kept while its restore is owed)
     float saved = 1.0f;   // its X+0x9A8 before the first write
     float asked = 1.0f;
-    int cacheMode = -1;
-    unsigned cacheW = 0, cacheH = 0;
+    int cacheMode = -1;   // (-1: v worked out again at the next write)
+    unsigned cacheW[kSlots] = {}, cacheH[kSlots] = {}; // both eyes' output sizes v was worked out for
     float cacheV = 1.0f;
+    int liftMode = -1;       // the mode lift belongs to (another mode: back to 0)
+    unsigned lift = 0;       // pixels over NGX's optimal size per axis: one more per stop with refused runs
+    long long refusedAt = 0; // g_outOfRangeAll when the current v was first written
     int whyLogged = 0;    // bit per reason the writes couldn't start (logged once)
     float cMin = 2.0f, cMax = 0.0f; // c seen in the 10 s window
+    int liveKind = -1;      // (2026-12-18 review) the stereo kind last seen live at a Present: 0 two-view, 1 AER (-1 none yet)
+    unsigned kindSince = 0; // the Present a two-view <-> AER switch was seen at (0: none): both eyes must evaluate after it
 };
 Lever g_lever;
 
@@ -1565,60 +1715,204 @@ bool EvaluatingBothEyes(unsigned present)
     return true;
 }
 
-// v for the mode: NGX's optimal render width for the eye's output (once NGX runs and an eye's size is known), else the
-// standard ratios.
+// (2026-12-18 review) Both eyes evaluated at or after Present `since` (0: no switch to wait for). lastEval is the Present count
+// at the evaluate, so an evaluate after Present P has lastEval >= P and one before it < P.
+bool BothEvaluatedSince(unsigned since)
+{
+    if (!since)
+        return true;
+    for (const SlotStats& st : g_stats)
+        if (st.lastEval.load(std::memory_order_relaxed) < since)
+            return false;
+    return true;
+}
+
+// The rows (or columns) the engine renders at c for an output size: its LowResSize = floor(c x FullResSize), per axis.
+unsigned LowResOf(float c, unsigned full) { return static_cast<unsigned>(std::floor(c * static_cast<float>(full))); }
+
+// The smallest c whose LowResOf reaches px: a quarter pixel over, so floor() lands on it, not one below it by rounding (the
+// output size itself: 1).
+float ScaleFor(unsigned px, unsigned full) { return px >= full ? 1.0f : (static_cast<float>(px) + 0.25f) / static_cast<float>(full); }
+
+// v for the mode (2026-12-18, "Fix both now"). It was worked out from the width alone: Performance at 3840x3625 had v =
+// (1920 + 0.25) / 3840 = 0.500065, floor(3625 x v) = 1812 rows, one under NGX's minimum 1813 -- every run refused, the lever
+// stopped, DLAA left at the eye's size under the Performance label. Now: the v at which LowResOf reaches NGX's optimal render
+// size (plus the lift after refused runs, kept inside the range) on both axes of both eyes -- their output sizes can differ --
+// then every axis of every eye checked as the engine floors it against NGX's [min, max] for the mode, v raised to the smallest
+// that reaches each minimum. No v fits every eye: 1 (the eye's size -- DLSS runs DLAA's quality value, nothing refused). The
+// standard ratios while NGX gives no settings. Worked out (and logged) once per mode / eyes' sizes, cached; a stop with refused
+// runs and a two-view <-> AER switch drop the cache (LeverFrame).
 float LeverValue(int mode)
 {
     static const float kDefault[5] = {1.0f, 1.0f, 0.6667f, 0.58f, 0.5f};
-    const unsigned fw = g_stats[0].fullW.load(), fh = g_stats[0].fullH.load();
     Lever& L = g_lever;
-    if (L.cacheMode == mode && L.cacheW == fw && L.cacheH == fh)
+    if (L.liftMode != mode)
+    {
+        L.lift = 0;
+        L.liftMode = mode;
+    }
+    unsigned fw[kSlots] = {}, fh[kSlots] = {};
+    bool any = false, cached = L.cacheMode == mode;
+    for (int k = 0; k < kSlots; ++k)
+    {
+        fw[k] = g_stats[k].fullW.load();
+        fh[k] = g_stats[k].fullH.load();
+        any = any || (fw[k] && fh[k]);
+        cached = cached && L.cacheW[k] == fw[k] && L.cacheH[k] == fh[k];
+    }
+    if (cached)
         return L.cacheV;
     float v = kDefault[mode];
-    if (fw && fh)
+    if (!any)
+        return v; // (no eye's size known yet: not cached, asked again)
     {
         Guard guard;
         std::lock_guard<std::mutex> lock(g_ngxMutex);
-        if (g_ngx.ready && g_ngx.params)
-        {
-            const NVSDK_NGX_PerfQuality_Value perf =
-                mode == 3 ? NVSDK_NGX_PerfQuality_Value_Balanced : mode == 4 ? NVSDK_NGX_PerfQuality_Value_MaxPerf : NVSDK_NGX_PerfQuality_Value_MaxQuality;
-            unsigned optW = 0, optH = 0, maxW = 0, maxH = 0, minW = 0, minH = 0;
-            float sharpness = 0.0f;
-            const NVSDK_NGX_Result res = NGX_DLSS_GET_OPTIMAL_SETTINGS(g_ngx.params, fw, fh, perf, &optW, &optH, &maxW, &maxH, &minW, &minH, &sharpness);
-            if (NVSDK_NGX_SUCCEED(res) && optW && optH)
-            {
-                // (a quarter pixel over: LowResSize = floor(c x FullResSize) lands on NGX's width, not one below it by rounding)
-                v = (static_cast<float>(optW) + 0.25f) / static_cast<float>(fw);
-                BPVR_LOG("DLSS render scale: %s at %ux%u -- NGX's optimal render size %ux%u (range %ux%u .. %ux%u): v %.4f", ModeName(mode), fw, fh,
-                         optW, optH, minW, minH, maxW, maxH, v);
-            }
-            else
-                BPVR_LOG("DLSS render scale: %s at %ux%u -- NGX's optimal settings not given (0x%08X %ls): the standard %.4f", ModeName(mode), fw, fh,
-                         static_cast<unsigned>(res), ResultText(res), v);
-        }
-        else
+        if (!g_ngx.ready || !g_ngx.params)
             return v; // (NGX not ready yet: not cached, asked again)
+        const NVSDK_NGX_PerfQuality_Value perf =
+            mode == 3 ? NVSDK_NGX_PerfQuality_Value_Balanced : mode == 4 ? NVSDK_NGX_PerfQuality_Value_MaxPerf : NVSDK_NGX_PerfQuality_Value_MaxQuality;
+        struct Eye
+        {
+            bool seen = false;  // its output size known and NGX's settings given for it
+            bool range = false; // NGX's [min, max] given (not: 1 .. the output size, what EnsureFeature takes then)
+            unsigned optW = 0, optH = 0, minW = 0, minH = 0, maxW = 0, maxH = 0;
+        } eye[kSlots];
+        bool given = true;
+        for (int k = 0; k < kSlots; ++k)
+        {
+            if (!fw[k] || !fh[k])
+                continue;
+            Eye& e = eye[k];
+            float sharpness = 0.0f;
+            const NVSDK_NGX_Result res =
+                NGX_DLSS_GET_OPTIMAL_SETTINGS(g_ngx.params, fw[k], fh[k], perf, &e.optW, &e.optH, &e.maxW, &e.maxH, &e.minW, &e.minH, &sharpness);
+            if (!NVSDK_NGX_SUCCEED(res) || !e.optW || !e.optH)
+            {
+                given = false;
+                BPVR_LOG("DLSS render scale: %s -- NGX's optimal settings not given for eye %d's %ux%u (0x%08X %ls): the standard %.4f", ModeName(mode), k,
+                         fw[k], fh[k], static_cast<unsigned>(res), ResultText(res), v);
+                break;
+            }
+            e.seen = true;
+            e.range = e.minW && e.minH && e.maxW >= e.minW && e.maxH >= e.minH;
+            if (!e.range)
+            {
+                e.minW = e.minH = 1;
+                e.maxW = fw[k];
+                e.maxH = fh[k];
+            }
+        }
+        if (given)
+        {
+            // Aimed at NGX's optimal size (plus the lift, kept inside the range) on every axis of every eye: the largest v of them.
+            v = 0.0f;
+            for (int k = 0; k < kSlots; ++k)
+            {
+                const Eye& e = eye[k];
+                if (!e.seen)
+                    continue;
+                unsigned w = e.optW + L.lift, h = e.optH + L.lift;
+                w = w < e.minW ? e.minW : w > e.maxW ? e.maxW : w;
+                h = h < e.minH ? e.minH : h > e.maxH ? e.maxH : h;
+                v = std::fmax(v, std::fmax(ScaleFor(w, fw[k]), ScaleFor(h, fh[k])));
+            }
+            // Checked as the engine floors it: an axis under its eye's minimum raises v to the smallest that reaches it (v only
+            // goes up: a few passes settle every eye); then every axis inside its eye's [min, max], or no v fits every eye.
+            for (int pass = 0; pass < 4; ++pass)
+            {
+                bool raised = false;
+                for (int k = 0; k < kSlots; ++k)
+                {
+                    const Eye& e = eye[k];
+                    if (!e.seen)
+                        continue;
+                    if (LowResOf(v, fw[k]) < e.minW)
+                    {
+                        v = std::fmax(v, ScaleFor(e.minW, fw[k]));
+                        raised = true;
+                    }
+                    if (LowResOf(v, fh[k]) < e.minH)
+                    {
+                        v = std::fmax(v, ScaleFor(e.minH, fh[k]));
+                        raised = true;
+                    }
+                }
+                if (!raised)
+                    break;
+            }
+            bool fits = v <= 1.0f;
+            for (int k = 0; k < kSlots; ++k)
+            {
+                const Eye& e = eye[k];
+                const unsigned w = LowResOf(v, fw[k]), h = LowResOf(v, fh[k]);
+                if (e.seen && (w < e.minW || w > e.maxW || h < e.minH || h > e.maxH))
+                    fits = false;
+            }
+            if (!fits)
+                v = 1.0f;
+            // The chosen v, each eye's render size at it and NGX's range (once per change: the cache holds it until then).
+            char text[kSlots][200] = {};
+            for (int k = 0; k < kSlots; ++k)
+            {
+                const Eye& e = eye[k];
+                if (!e.seen)
+                    snprintf(text[k], sizeof(text[k]), "eye %d's size not known yet", k);
+                else
+                    snprintf(text[k], sizeof(text[k]), "eye %d %ux%u -> %ux%u (NGX's optimal %ux%u, range %ux%u .. %ux%u%s)", k, fw[k], fh[k],
+                             LowResOf(v, fw[k]), LowResOf(v, fh[k]), e.optW, e.optH, e.minW, e.minH, e.maxW, e.maxH, e.range ? "" : " -- NOT given");
+            }
+            char lift[96] = "";
+            if (L.lift)
+                snprintf(lift, sizeof(lift), "; aimed %u px over NGX's optimal size (runs refused before)", L.lift);
+            BPVR_LOG("DLSS render scale: %s -- v %.4f%s: %s; %s%s", ModeName(mode), v,
+                     fits ? "" : " (NO v fits every eye's range: the eye's size, DLAA's quality value)", text[0], text[1], lift);
+        }
     }
-    else
-        return v;
     if (!(v >= 0.33f && v <= 1.0f))
         v = kDefault[mode];
     L.cacheMode = mode;
-    L.cacheW = fw;
-    L.cacheH = fh;
+    for (int k = 0; k < kSlots; ++k)
+    {
+        L.cacheW[k] = fw[k];
+        L.cacheH[k] = fh[k];
+    }
     L.cacheV = v;
     return v;
 }
 
 bool LeverIdle() { return !g_lever.active && !g_lever.owesS && !g_lever.owesX; }
 
-void LeverFrame(int mode, bool twoView, unsigned present)
+// stereoKind: 0 two-view live, 1 AER live, -1 neither (flat, a teardown frame).
+// (2026-12-18 review, DLSS IN AER) A two-view <-> AER switch: the eyes' sizes change (AER 3840x4320, two-view's row trim
+// 3840x3625), but EvaluatingBothEyes still held from the old mode's evaluates and LeverValue's cache (and g_stats' sizes, set
+// only by evaluates) still held the old mode's v -- written again at the first live Present of the new mode. AER Performance's
+// v 0.500065 on two-view's 3625 rows gives 1812, under NGX's 1813: both eyes' runs refused (the game's TAA upscaling from half
+// size) until a refused evaluate updated the sizes. Now the switch drops the cache and the lever waits until both eyes have
+// evaluated in the new mode (at the game's own c after the stop: their new sizes known) -- that wait is no failure: no
+// kLeverRetryMs, no lift.
+void LeverFrame(int mode, int stereoKind, unsigned present)
 {
     Lever& L = g_lever;
     const unsigned long long now = GetTickCount64();
-    const bool evaluating = EvaluatingBothEyes(present);
-    const bool want = mode >= 2 && twoView && !g_failed.load() && !g_aer.load() && evaluating && (L.active || now >= L.retryAt);
+    const bool stereoOn = stereoKind >= 0;
+    if (stereoOn && L.liveKind >= 0 && stereoKind != L.liveKind)
+    {
+        L.kindSince = present ? present : 1u;
+        L.cacheMode = -1;
+        if (mode >= 2)
+        {
+            static int lines = 0;
+            if (lines++ < 100)
+                BPVR_LOG("DLSS render scale: %s -> %s -- v worked out again once both eyes have evaluated in %s (the game's own scale until then)",
+                         L.liveKind ? "AER" : "two-view", stereoKind ? "AER" : "two-view", stereoKind ? "AER" : "two-view");
+        }
+    }
+    if (stereoOn)
+        L.liveKind = stereoKind;
+    const bool settled = BothEvaluatedSince(L.kindSince);
+    const bool evaluating = EvaluatingBothEyes(present) && settled;
+    const bool want = mode >= 2 && stereoOn && !g_failed.load() && evaluating && (L.active || now >= L.retryAt);
     if (!want && LeverIdle())
         return;
     LeverObjects o;
@@ -1648,6 +1942,8 @@ void LeverFrame(int mode, bool twoView, unsigned present)
         game::Write(o.s + kSMax, v);
         game::Write(o.s + kSEnable, static_cast<uint8_t>(1));
         game::Write(o.x + kXScale, v);
+        if (!L.active || L.asked != v)
+            L.refusedAt = g_outOfRangeAll.load(std::memory_order_relaxed); // (refusals counted from this v's first write: a stop's check)
         L.active = true;
         L.owesS = L.owesX = false; // (what an earlier stop couldn't put back is the next stop's now)
         L.asked = v;
@@ -1659,10 +1955,23 @@ void LeverFrame(int mode, bool twoView, unsigned present)
     if (stopping)
     {
         // Stop: both restores owed until they succeed (tried now, then at every Present).
-        why = mode == 0 ? "DLSS off" : mode == 1 ? "DLAA" : g_failed.load() ? "a failure" : g_aer.load() ? "AER" : !twoView ? "stereo off" :
+        why = mode == 0 ? "DLSS off" : mode == 1 ? "DLAA" : g_failed.load() ? "a failure" : !stereoOn ? "stereo off" :
+              !settled ? "a two-view <-> AER switch: back once both eyes have evaluated in the new mode" :
               !evaluating ? "DLSS not evaluating both eyes" : (!o.s || !o.x) ? "the game's objects not recognised" : "the game's AA not TAA";
-        if (mode >= 2 && twoView && !evaluating)
+        if (mode >= 2 && stereoOn && !evaluating && settled) // (2026-12-18 review: a switch's wait is no failure -- no delay)
             L.retryAt = now + kLeverRetryMs;
+        // (2026-12-18) Runs refused as outside NGX's range since this v was written: not reused at the retry (it would be
+        // refused again) -- worked out afresh, a pixel higher on each axis. (Not for a switch: its refusals were the old
+        // mode's v on the new eyes, and the switch dropped the cache already.)
+        const long long refused = g_outOfRangeAll.load(std::memory_order_relaxed) - L.refusedAt;
+        if (refused > 0 && mode >= 2 && stereoOn && !evaluating && settled)
+        {
+            L.cacheMode = -1;
+            if (L.lift < kLeverLiftMax)
+                ++L.lift;
+            BPVR_LOG("DLSS render scale: %lld runs refused as outside NGX's range at v %.4f -- the retry works v out again, aimed %u px over NGX's "
+                     "optimal size", refused, L.asked, L.lift);
+        }
         L.active = false;
         L.owesS = L.owesX = true;
         L.asked = 1.0f;
@@ -1719,7 +2028,9 @@ bool InOwnWork() { return t_own != 0; }
 Guard::Guard() { ++t_own; }
 Guard::~Guard() { --t_own; }
 
-bool Wanted() { return settings::kDlss != 0 && !g_failed.load(std::memory_order_relaxed) && !g_aer.load(std::memory_order_relaxed); }
+// (2026-12-18, DLSS IN AER: AER no longer turns it off -- each run's own mode and liveness decide at AfterTaaDraw. Flat frames
+// keep the record-time tracking, which is cheap, so a list that spans the start of stereo is still seen from its beginning.)
+bool Wanted() { return settings::kDlss != 0 && !g_failed.load(std::memory_order_relaxed); }
 
 void NoteTaaConstants(const void* d, unsigned size)
 {
@@ -1789,10 +2100,37 @@ void AfterTaaDraw(ID3D11DeviceContext* c)
     taa::RunJitter rj;
     if (!taa::CurrentRunJitter(&rj))
         return;
-    const int slot = SlotOf(rj.view);
+    // (2026-12-18, DLSS IN AER) The run's mode and slot from the run itself, at record time. Flat frames first: no live stereo
+    // frame update (menus, title, loading -- the teardown clears it at once) -> the game's TAA image, no record, the features
+    // untouched. Then AER: the alternating view's run (as Hook3 took it, the same test its previous-frame patch used, so cb5 is
+    // that eye's) -> slot = the eye it was rendered as; an eye from the callback's fallback, not the pose copy, isn't trusted
+    // (another eye's image into this eye's history). Else two-view: slot = the view, from the pair stored at the last Present
+    // only while two-view was live (2026-12-18 review: a flat or teardown frame's run recorded after the next frame update
+    // finds no view, OnPresent).
+    {
+        float frustum[4];
+        if (!stereo::ViewFrustum(0, frustum, nullptr))
+        {
+            g_flatRuns.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    int slot = -1;
+    if (rj.aer)
+    {
+        if (!rj.eyeDetected || rj.eye < 0 || rj.eye >= kSlots)
+        {
+            g_aerNoEye.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        slot = rj.eye;
+    }
+    else
+        slot = SlotOf(rj.view);
     if (slot < 0)
     {
-        g_otherView.fetch_add(1, std::memory_order_relaxed); // (another output's view, or AER's)
+        g_otherView.fetch_add(1, std::memory_order_relaxed); // (another output's view, a view of a new stereo set-up not seen at Present
+                                                             //  yet, or a flat / teardown frame's run recorded after the next frame update)
         return;
     }
     if (!t_taaSeq || t_taaSeq != rj.seq)
@@ -1818,6 +2156,8 @@ void AfterTaaDraw(ID3D11DeviceContext* c)
     Guard guard;
     std::unique_ptr<Record> r(new Record);
     r->slot = slot;
+    r->aer = rj.aer;
+    r->ownPrev = !rj.aer || rj.ownPrev;
     memcpy(r->taa, f, sizeof(r->taa));
     c->PSGetShaderResources(13, 3, r->srv);
     c->OMGetRenderTargets(1, &r->rt0, nullptr);
@@ -1846,7 +2186,9 @@ void AfterTaaDraw(ID3D11DeviceContext* c)
     }
     // The jitter the frame was rendered with (taa.cpp: the projection's off-centre terms minus the unjittered ones, NDC) in
     // render pixels, +y down -- aerconst.cpp's jitter check found it equal to the TAA's SubPixelJitter in every run; that is
-    // the fallback when the renderer's copy isn't readable.
+    // the fallback when the renderer's copy isn't readable. (AER, 2026-12-18: the unjittered terms are the run's eye's own
+    // record, so this is that eye's jitter -- the same conversion as two-view; the live check "TAA jitter check (10 s, AER):
+    // equal 581 ... the AER frame's eye not recognised 0".)
     const bool rendered = rj.haveNdc && std::isfinite(rj.ndc[0]) && std::isfinite(rj.ndc[1]);
     if (rendered)
     {
@@ -2048,26 +2390,28 @@ void OnPresent(IDXGISwapChain* sc)
         g_pendingTotal.load(std::memory_order_relaxed) == 0)
     {
         if (logNow || modeChanged)
-            WriteNote(mode, false, 0, 0, 0, 0, false, 1.0f);
+            WriteNote(mode, false, 0, 0, 0, 0, false, 1.0f, "");
         return;
     }
-    // The views whose TAA runs are used: two-view the stereo pair, flat the camera system's main view; AER none.
+    // The two-view pair's views (2026-12-18, DLSS IN AER): two-view runs go by these, AER runs by their own eye. (Flat frames --
+    // menus, title, loading -- no longer get DLSS: the camera system's main view was slot 0 there, and each menu remade eye 0's
+    // feature at the flat size and back.)
+    // (2026-12-18 review) Stored only at a Present with two-view live, 0 at every other (AER, flat, a teardown), as before AER.
+    // AfterTaaDraw's liveness test is the LATEST frame update's, not the run's own frame: a flat frame's run (or an AER ->
+    // two-view switch's teardown frame, rendered with the restored projection) recorded after the next frame update had set
+    // two-view up would pass it and, with the pair kept from before, be taken as eye 0 -- a menu's last 3840x2160 run remaking
+    // eye 0's feature at the flat size and again at the eye's (two creates of ~40 ms), or the teardown frame becoming eye 0's
+    // history. With the pair cleared at those Presents such a run finds no view ("other views") and keeps the game's TAA; the
+    // first two-view frame's runs come after the Present that stores the pair (the frame update -> Present lag of one), and a
+    // run before it would only have been reset anyway. (AER runs prove their frame by the pose copy: taa.cpp EyeOfFrame.)
     float frustum[4];
     bool aer = false;
     const bool stereoLive = stereo::ViewFrustum(0, frustum, &aer);
     uintptr_t mainView = 0, secondView = 0;
     const bool twoView = stereoLive && !aer && stereo::Views(&mainView, &secondView);
+    const bool aerLive = stereoLive && aer;
     if (!twoView)
-    {
-        mainView = secondView = 0;
-        if (!stereoLive)
-        {
-            const game::GateInputs gate = game::ReadGate();
-            if (gate.valid)
-                mainView = gate.mainView;
-        }
-    }
-    g_aer.store(stereoLive && aer);
+        mainView = secondView = 0; // (Views fills the main view even when the second is missing)
     g_mainView.store(mainView);
     g_secondView.store(secondView);
     // Wanted()'s changes: lists being recorded across one saw only part of their binds.
@@ -2101,8 +2445,8 @@ void OnPresent(IDXGISwapChain* sc)
         std::lock_guard<std::mutex> lock(g_ngxMutex);
         ShutdownLocked(mode == 0 ? "DLSS set to off" : "a failure");
     }
-    // DLSS proper's render scale, and c as the game rendered with.
-    LeverFrame(mode, twoView, present);
+    // DLSS proper's render scale (two-view or AER stereo gameplay), and c as the game rendered with.
+    LeverFrame(mode, twoView ? 0 : aerLive ? 1 : -1, present);
     float c = 1.0f;
     if (game::Read(game::Base() + kDynResScale, &c) && c > 0.0f && c <= 2.0f)
     {
@@ -2113,16 +2457,19 @@ void OnPresent(IDXGISwapChain* sc)
     if (!logNow)
     {
         if (modeChanged)
-            WriteNote(mode, g_ngx.ready, 0, 0, 0, 0, false, 1.0f);
+            WriteNote(mode, g_ngx.ready, 0, 0, 0, 0, false, 1.0f, "");
         return;
     }
     // ---- the 10 s log and the note ----
-    long long ev[kSlots] = {}, cs[kSlots][4] = {}, fl[kSlots] = {}, rs[kSlots] = {}, mk[kSlots] = {};
+    long long ev[kSlots] = {}, cs[kSlots][4] = {}, fl[kSlots] = {}, rs[kSlots] = {}, mk[kSlots] = {}, rw[kSlots][4] = {};
     for (int k = 0; k < kSlots; ++k)
     {
         ev[k] = g_stats[k].evaluates.exchange(0);
         for (int i = 0; i < 4; ++i)
+        {
             cs[k][i] = g_stats[k].cases[i].exchange(0);
+            rw[k][i] = g_stats[k].resetWhy[i].exchange(0);
+        }
         fl[k] = g_stats[k].failed.exchange(0);
         rs[k] = g_stats[k].resets.exchange(0);
         mk[k] = g_stats[k].made.exchange(0);
@@ -2131,22 +2478,96 @@ void OnPresent(IDXGISwapChain* sc)
                     noBind = g_noBindings.exchange(0), notPlain = g_notPlain.exchange(0), notReady = g_notReady.exchange(0),
                     dropped = g_dropped.exchange(0), expired = g_expired.exchange(0), noClip = g_noClipZ.exchange(0), noOut = g_noOut.exchange(0),
                     fromTaa = g_jitterFromTaa.exchange(0), outOfRange = g_outOfRange.exchange(0);
+    // (2026-12-18, DLSS IN AER) Where DLSS ran in the window (by the evaluates' own mode), the runs flat frames / unrecognised AER
+    // eyes left to the game's TAA, the switches, and each eye's jitter spread as DLSS got it.
+    const long long evTwo = g_evalKind[0].exchange(0), evAer = g_evalKind[1].exchange(0), flat = g_flatRuns.exchange(0),
+                    noEye = g_aerNoEye.exchange(0), switches = g_switches.exchange(0);
+    JitterSpread jit[kSlots];
+    {
+        std::lock_guard<std::mutex> lock(g_ngxMutex);
+        for (int k = 0; k < kSlots; ++k)
+        {
+            jit[k] = g_jit[k];
+            g_jit[k].n = g_jit[k].same = 0;
+        }
+    }
+    const char* where = evTwo && evAer ? "two-view and AER (switched)" : evAer ? "AER" : evTwo ? "two-view" : aerLive ? "AER (no evaluates)"
+                        : twoView ? "two-view (no evaluates)" : "no stereo (flat frames keep the game's TAA)";
+    const char* noteWhere = evTwo && evAer ? " (two-view, AER)" : evAer ? " (AER)" : evTwo ? " (two-view)" : "";
     static const char* const kSign[4] = {"negated", "as the game's", "X negated", "Y negated"};
     const int sign = settings::kDlssJitterSign >= 0 && settings::kDlssJitterSign <= 3 ? settings::kDlssJitterSign : 0;
+    // (2026-12-18 review) Each eye's jitter checked (JitterProblem): the worst of the two -- 1 none, 2 one-sided -- for the 10 s
+    // line's hint and the note. Read only: the jitter rows are the user's.
+    int jp[kSlots] = {};
+    for (int k = 0; k < kSlots; ++k)
+        jp[k] = JitterProblem(jit[k]);
+    const int jworst = (jp[0] == 1 || jp[1] == 1) ? 1 : (jp[0] == 2 || jp[1] == 2) ? 2 : 0;
+    // The note's warning (short): "AER: TAA ignores motion vectors" first (DLSS's motion the camera's only -- the hands and gun
+    // ghost), then the jitter.
+    const char* noteWarn = nullptr;
+    if (evAer && settings::kAerTaaNoMotion)
+        noteWarn = "camera motion only: 'AER: TAA ignores motion vectors' on";
+    else if (jworst == 1)
+        noteWarn = !evAer && settings::kTwoViewJitter == 2 ? "no jitter: 'TAA jitter (two views)' is Off" : "no jitter (an eye's offset never moves)";
+    else if (jworst == 2)
+        noteWarn = evAer ? "half-pixel jitter per eye: 'AER: jitter pattern' 7/8" : "half-pixel jitter per eye";
     if (mode != 0 || ev[0] || ev[1] || cs[0][3] || cs[1][3])
     {
-        char eyes[2][220];
+        char eyes[2][560];
         for (int k = 0; k < kSlots; ++k)
+        {
+            char jt[240];
+            if (jit[k].n)
+            {
+                const bool xOne = jit[k].minX >= 0.0f || jit[k].maxX <= 0.0f, yOne = jit[k].minY >= 0.0f || jit[k].maxY <= 0.0f;
+                snprintf(jt, sizeof(jt), "jitter x %.3f .. %.3f, y %.3f .. %.3f px (%lld of %lld the same as the eye's previous)%s%s", jit[k].minX,
+                         jit[k].maxX, jit[k].minY, jit[k].maxY, jit[k].same, jit[k].n,
+                         jp[k] == 1 ? " -- NOT MOVING: no sub-pixel detail for DLSS" : jp[k] == 2 ? " -- kept on one side of 0 on " : "",
+                         jp[k] == 2 ? (xOne && yOne ? "x and y (half of each pixel never sampled)" : xOne ? "x (half of each pixel never sampled)"
+                                                                                            : "y (half of each pixel never sampled)")
+                                    : "");
+            }
+            else
+                snprintf(jt, sizeof(jt), "no jitter (no evaluates)");
             snprintf(eyes[k], sizeof(eyes[k]),
-                     "eye %d: %lld evaluates (TAA lists: immediate %lld, evaluated after %lld, before %lld, not usable %lld), %lld failed, %lld resets, "
-                     "%lld features made, render %ux%u -> %ux%u",
-                     k, ev[k], cs[k][0], cs[k][1], cs[k][2], cs[k][3], fl[k], rs[k], mk[k], g_stats[k].lowW.load(), g_stats[k].lowH.load(),
-                     g_stats[k].fullW.load(), g_stats[k].fullH.load());
-        BPVR_LOG("DLSS (10 s): %s, preset %s, jitter %s (%lld runs took the TAA's SubPixelJitter); %s; %s | runs not used: other views %lld, without "
-                 "this run's TAA constants %lld, HDR output %lld, odd sizes %lld, bindings missing %lld, inputs not plain 2D %lld, NGX not ready %lld, no "
-                 "depth conversion %lld, no output texture %lld, render size outside DLSS's range %lld, dropped %lld, lists never executed %lld%s",
-                 ModeName(mode), PresetName(Preset()), kSign[sign], fromTaa, eyes[0], eyes[1], other, noConst, hdr, badSize, noBind,
-                 notPlain, notReady, noClip, noOut, outOfRange, dropped, expired, g_aer.load() ? "; AER: not yet" : "");
+                     "eye %d: %lld evaluates (TAA lists: immediate %lld, evaluated after %lld, before %lld, not usable %lld), %lld failed, %lld resets (new "
+                     "feature / switch %lld, the TAA's %lld, a gap %lld, AER without its own previous frame %lld), %lld features made, render %ux%u -> %ux%u, %s",
+                     k, ev[k], cs[k][0], cs[k][1], cs[k][2], cs[k][3], fl[k], rs[k], rw[k][0], rw[k][1], rw[k][2], rw[k][3], mk[k], g_stats[k].lowW.load(),
+                     g_stats[k].lowH.load(), g_stats[k].fullW.load(), g_stats[k].fullH.load(), jt);
+        }
+        // AER: which motion the evaluates got (the settings read, never written): "AER: TAA ignores motion vectors" sets cb5's
+        // MaxViewDepthParams.x = 0 before DLSS copies it, so MotionCS takes every pixel as sky -- the camera's motion only;
+        // "AER: motion vectors per eye" makes t14 same-eye; neither: t14 is against the OTHER eye's previous frame.
+        char motion[200] = "";
+        if (evAer || aerLive)
+        {
+            const int mvRow = settings::kAerMotionPerEye;
+            if (settings::kAerTaaNoMotion)
+                snprintf(motion, sizeof(motion), " | AER motion: the camera's only ('AER: TAA ignores motion vectors' on%s)",
+                         mvRow ? "; 'motion vectors per eye' hidden by it" : "");
+            else if (mvRow)
+                snprintf(motion, sizeof(motion), " | AER motion: the objects' vectors per eye ('AER: motion vectors per eye' = %s%s)",
+                         mvRow >= 0 && mvRow <= 2 ? settings::kAerMotionPerEyeNames[mvRow] : "?",
+                         settings::kTaaPerEyeHistory ? "" : "; it needs 'TAA history per eye', which is off");
+            else
+                snprintf(motion, sizeof(motion), " | AER motion: the objects' vectors against the OTHER eye's previous frame (neither AER motion row on)");
+        }
+        // (2026-12-18 review) The jitter check's hint: which row decides it (nothing is changed for DLSS).
+        char jhint[240] = "";
+        if (jworst == 1)
+            snprintf(jhint, sizeof(jhint), " | jitter: an eye's jitter doesn't move, DLSS can't rebuild sub-pixel detail (%s)",
+                     evAer ? "AER: the pattern gives the eye one offset -- 'AER: jitter pattern' 7 or 8 splits the samples evenly"
+                     : settings::kTwoViewJitter == 2 ? "'TAA jitter (two views)' is Off" : "the game's jitter off?");
+        else if (jworst == 2)
+            snprintf(jhint, sizeof(jhint), " | jitter: an eye's jitter stays on one side of 0 (%s)",
+                     evAer ? "AER: each eye gets every other index of the pattern -- 'AER: jitter pattern' 7 or 8 splits the samples evenly"
+                           : "two-view: the eye's pattern");
+        BPVR_LOG("DLSS (10 s): %s in %s, preset %s, jitter %s (%lld runs took the TAA's SubPixelJitter); %s; %s | runs not used: flat frames %lld, AER eye "
+                 "not recognised %lld, other views %lld, without this run's TAA constants %lld, HDR output %lld, odd sizes %lld, bindings missing %lld, inputs "
+                 "not plain 2D %lld, NGX not ready %lld, no depth conversion %lld, no output texture %lld, render size outside DLSS's range %lld, dropped %lld, "
+                 "lists never executed %lld | evaluates two-view %lld, AER %lld; two-view <-> AER switches %lld%s%s",
+                 ModeName(mode), where, PresetName(Preset()), kSign[sign], fromTaa, eyes[0], eyes[1], flat, noEye, other, noConst, hdr, badSize, noBind,
+                 notPlain, notReady, noClip, noOut, outOfRange, dropped, expired, evTwo, evAer, switches, motion, jhint);
         if (cs[0][3] || cs[1][3])
         {
             const int w = g_layoutWritten.load();
@@ -2162,7 +2583,7 @@ void OnPresent(IDXGISwapChain* sc)
     const float cLow = g_lever.cMin <= g_lever.cMax ? g_lever.cMin : 1.0f; // (the window's lowest c, for the note)
     g_lever.cMin = 2.0f;
     g_lever.cMax = 0.0f;
-    WriteNote(mode, g_ngx.ready, ev[0], ev[1], hdr, cs[0][3] + cs[1][3], g_lever.active, cLow);
+    WriteNote(mode, g_ngx.ready, ev[0], ev[1], hdr, cs[0][3] + cs[1][3], g_lever.active, cLow, noteWhere, noteWarn);
 }
 
 float RenderScale()

@@ -42,6 +42,7 @@ std::atomic<int> g_wristPageStep{0};             // (WRIST SCREEN: Next page +1 
 std::atomic<bool> g_hudStoreButton{false};       // (WRIST SCREEN DISCOVERY: write HUD store, hudsrc.cpp)
 std::atomic<bool> g_inventoryButton{false};      // (WRIST SCREEN DISCOVERY: write inventory, hudsrc.cpp)
 std::atomic<bool> g_meshListButton{false};
+std::atomic<unsigned> g_phoneButtons{0};         // (PHONE WATCH + HAND ITEM BROWSER, phonewatch.cpp; 2026-12-19: kPhoneBtn* bits)
 std::atomic<bool> g_uiListButton{false};
 std::atomic<bool> g_uiScanButton{false};
 std::mutex g_saveMutex;
@@ -88,6 +89,9 @@ const Entry kEntries[] = {
      "steadier image"},
     {"RenderPoseLagFrames", "Rendering", "Render pose lag", Column::Technical, Kind::Int, &kRenderPoseLagFrames, 0, 3, 1, 0, "frames",
      "pose to frame"},
+    // RESUBMIT HELD (settings.h; vr_runtime.cpp; 2026-12-19, frame synthesis M0): a new key, on = as always.
+    {"ResubmitHeld", "Rendering", "Resubmit last image every headset frame", Column::Technical, Kind::Toggle, &kResubmitHeld, 0, 1, 1, 0, "",
+     "off: only new images -- for Meta ASW / VD SSW tests"},
     // MAX FRAMES QUEUED AHEAD (settings.h kMaxFrameLatency, hooks.cpp): the note shows the value in force and the game's own.
     // (2026-12-15: a NEW key -- the saved "MaxFrameLatency=2" from the wrong premise no longer applies; default the game's own)
     {"MaxFramesQueuedAhead", "Rendering", "Max frames queued ahead", Column::Technical, Kind::Choice, &kMaxFrameLatency, 0, 3, 1, 0, "",
@@ -97,6 +101,20 @@ const Entry kEntries[] = {
      "", gTerrainHoldNote},
     {"NearClip", "Rendering", "Near clip plane", Column::Technical, Kind::Float, &kNearClip, 0.0f, 0.3f, 0.005f, 3, "m",
      "0 = game's; hat, glasses (all profiles)"},
+    // FRAME SYNTHESIS (settings.h; fs.cpp; 2026-12-19, user: "... if not then go ahead and create frame synthesis"). New keys, off by
+    // default; Choice values append-only.
+    {"FrameSynthesis", "Frame synthesis", "Frame synthesis", Column::Technical, Kind::Choice, &kFrameSynthesis, 0, 1, 1, 0, "", gFsNote, 0, 10,
+     kFrameSynthesisNames},
+    {"FsMaxAheadMs", "Frame synthesis", "Push a frame ahead at most", Column::Technical, Kind::Float, &kFsMaxAheadMs, 0.0f, 60.0f, 2.0f, 0, "ms",
+     "longest a frame is pushed ahead"},
+    {"FsRigDepthM", "Frame synthesis", "Own gun / body: moving pixels nearer than", Column::Technical, Kind::Float, &kFsRigDepthM, 0.3f, 2.5f, 0.1f,
+     1, "m", "held, not warped"},
+    {"FsHudMask", "Frame synthesis", "HUD mask", Column::Technical, Kind::Choice, &kFsHudMask, 0, 1, 1, 0, "", "the HUD held, not warped", 0, 10,
+     kFsHudMaskNames},
+    {"FsAerAlignEyes", "Frame synthesis", "AER: both eyes at one moment", Column::Technical, Kind::Toggle, &kFsAerAlignEyes, 0, 1, 1, 0, "",
+     "the left eye is a frame older"},
+    {"FsDebugView", "Frame synthesis", "Debug view", Column::Technical, Kind::Choice, &kFsDebugView, 0, 4, 1, 0, "", "masks, motion, ahead, freeze",
+     0, 10, kFsDebugViewNames},
     {"HudScale", "HUD", "HUD size (centred)", Column::Technical, Kind::Float, &kHudScale, 0.3f, 1.0f, 0.05f, 2, "", gHudNote},
     {"HudOffsetX", "HUD", "HUD offset right", Column::Technical, Kind::Float, &kHudOffsetX, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = left"},
     {"HudOffsetY", "HUD", "HUD offset down", Column::Technical, Kind::Float, &kHudOffsetY, -50.0f, 50.0f, 1.0f, 0, "%", "stereo, - = up"},
@@ -166,6 +184,26 @@ const Entry kEntries[] = {
     // SCENE BODY CENSUS (settings.h kSceneBodyCensus; 2026-12-16, the second body in conversations): logging only, off by default.
     {"SceneBodyCensus", "Diagnostics", "Scene body census (log)", Column::Technical, Kind::Toggle, &kSceneBodyCensus, 0, 1, 1, 0, "",
      "bodies near you in talks / cutscenes; ~3 s scans"},
+    // PHONE WATCH + HAND ITEM BROWSER (settings.h; phonewatch.cpp; 2026-12-19, user: "Build the phone watch, ideally I'd like to be able
+    // to move through the array of hidden meshes and identify them one by one"). Off by default; "PhoneWatch" is a new key; the
+    // HandItem* rows are live selectors (not saved); Choice values append-only.
+    {"PhoneWatch", "Diagnostics", "Phone watch (log)", Column::Technical, Kind::Toggle, &kPhoneWatch, 0, 1, 1, 0, "", gPhoneWatchNote},
+    {"PhoneWatchArm", "Diagnostics", "Phone watch: arm now", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "then X / the item; INVESTIGATE arms it too"},
+    {"PhoneT1", "Diagnostics", "Phone test T1: show (3 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gPhoneTestNote},
+    {"PhoneT2", "Diagnostics", "Phone test T2: onto the forearm (3 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "its bone driven at point 6"},
+    {"PhoneT3", "Diagnostics", "Phone test T3: link offset +10 cm (3 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "does the link's local hold?"},
+    {"PhoneT4", "Diagnostics", "Phone test T4: spare prop bone (3 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "re-points its link; the spare driven"},
+    {"HandItem", "Diagnostics", "Hand item", Column::Technical, Kind::Int, &kHandItem, 0, 255, 1, 0, "", gHandItemNote},
+    {"HandItemShow", "Diagnostics", "Hand item: show method", Column::Technical, Kind::Choice, &kHandItemShow, 0, 4, 1, 0, "",
+     "the selected item only; put back on a change", 0, 10, kHandItemShowNames},
+    {"HandItemFront", "Diagnostics", "Hand item: bring it in front of me", Column::Technical, Kind::Toggle, &kHandItemFront, 0, 1, 1, 0, "",
+     "its bone 35 cm before the head (point 6)"},
+    {"WriteHandItems", "Diagnostics", "Write hand item list (bpvr_hand_items.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "every item, its state, the methods tried"},
     // VR HUD DIAGNOSTICS (settings.h; vrhud.cpp / hudsrc.cpp, 2026-12-16): off by default / buttons.
     {"VrHudTest", "Diagnostics", "VR HUD test content", Column::Technical, Kind::Toggle, &kVrHudTest, 0, 1, 1, 0, "",
      "every panel + axes, no game data; VR HUD on"},
@@ -1332,6 +1370,8 @@ void Save()
         const Entry& e = kEntries[i];
         if (e.kind == Kind::Button || PerProfile(e) || strncmp(e.key, "MeshHeadPiece", 13) == 0) // (HEAD MESH HIDE: live selectors, not settings)
             continue;
+        if (strncmp(e.key, "HandItem", 8) == 0) // (HAND ITEM BROWSER, 2026-12-19: live selectors -- a bone drive never comes back at a launch)
+            continue;
         // (a weapon / optic setting's plain key = the default weapon / optic profile)
         float v = ValueOf(e);
         if (g_userProfile >= 0 && strcmp(e.key, "ViewProfile") == 0)
@@ -1473,6 +1513,16 @@ bool EntryVisible(int i)
     if (i < 0 || i >= kEntryCount)
         return false;
     const Entry& e = kEntries[i];
+    if (strcmp(e.group, "Frame synthesis") == 0 && strcmp(e.key, "FrameSynthesis") != 0)
+        return kFrameSynthesis != 0; // (FRAME SYNTHESIS: its rows while it is on)
+    // PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp, 2026-12-19): the watch's arm / tests with the watch on or an item selected; the
+    // browser's method rows with an item selected.
+    if (strcmp(e.key, "PhoneWatchArm") == 0)
+        return kPhoneWatch;
+    if (strncmp(e.key, "PhoneT", 6) == 0)
+        return kPhoneWatch || kHandItem != 0;
+    if (strcmp(e.key, "HandItemShow") == 0 || strcmp(e.key, "HandItemFront") == 0)
+        return kHandItem != 0;
     // LEAN (Weapons column since 2026-12-10, every view profile): the lean-to-move input rows only in Lean to move, the
     // follow rows only in Body Follows (user: "Hide the leaning input settings when in body follows mode").
     if (strcmp(e.group, "Lean") == 0)
@@ -1667,6 +1717,19 @@ void Adjust(int i, int steps)
             g_hudStoreButton.store(true);
         if (strcmp(e.key, "WriteInventory") == 0)
             g_inventoryButton.store(true);
+        // PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp, 2026-12-19): its buttons, taken by the game thread.
+        if (strcmp(e.key, "PhoneWatchArm") == 0)
+            g_phoneButtons.fetch_or(kPhoneBtnArm);
+        if (strcmp(e.key, "PhoneT1") == 0)
+            g_phoneButtons.fetch_or(kPhoneBtnT1);
+        if (strcmp(e.key, "PhoneT2") == 0)
+            g_phoneButtons.fetch_or(kPhoneBtnT2);
+        if (strcmp(e.key, "PhoneT3") == 0)
+            g_phoneButtons.fetch_or(kPhoneBtnT3);
+        if (strcmp(e.key, "PhoneT4") == 0)
+            g_phoneButtons.fetch_or(kPhoneBtnT4);
+        if (strcmp(e.key, "WriteHandItems") == 0)
+            g_phoneButtons.fetch_or(kPhoneBtnList);
         if (strcmp(e.key, "NvgReset") == 0)
         {
             {
@@ -1733,6 +1796,15 @@ void Adjust(int i, int steps)
         if (strcmp(e.key, "RecenterStanding") == 0)
             PressRecenterStanding();
         BPVR_LOG("dashboard: %s", e.label);
+        return;
+    }
+    // HAND ITEM BROWSER (phonewatch.cpp, 2026-12-19): the item number wraps at the scan's live count (0 = none), not the row's
+    // maximum; a live selector, not saved. (No list yet: 0 <-> 1, and 1 starts the scan.)
+    if (strcmp(e.key, "HandItem") == 0 && (steps != kStepLock && steps != kStepReset))
+    {
+        const int span = std::max(1, static_cast<int>(gHandItemCount)) + 1;
+        kHandItem = (((kHandItem + steps) % span) + span) % span;
+        BPVR_LOG("dashboard: %s = %d (of %d)", e.label, kHandItem, span - 1);
         return;
     }
     if (e.kind == Kind::Choice)
@@ -1963,7 +2035,7 @@ void Load()
     FILE* f = nullptr;
     const bool haveFile = fopen_s(&f, IniPath().c_str(), "r") == 0 && f;
     if (!haveFile)
-        BPVR_LOG("settings: no bpvr_settings.ini yet, using the built-in defaults (2026-12-10)");
+        BPVR_LOG("settings: no bpvr_settings.ini yet, using the built-in defaults (2026-12-18)");
     else
     {
         char line[256];
@@ -2023,7 +2095,7 @@ void Load()
     NvgProfileNote();
     RefreshSlotGameIdNotes(); // (SLOT GAME ACTIONS: the custom ids' hex notes)
     gActiveRenderScale = kRenderScale; // latched: the hooks size the swap chain with it for the whole session
-    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-10) (render scale %.2f this session); view profile %d %s", loaded,
+    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-18) (render scale %.2f this session); view profile %d %s", loaded,
              gActiveRenderScale, kViewProfile, kViewProfileNames[kViewProfile]);
 }
 
@@ -2248,6 +2320,9 @@ void SaveNow()
 bool ConsumeBoneListButton() { return g_boneListButton.exchange(false); }
 bool BoneListPending() { return g_boneListButton.load(); }
 bool ConsumeMeshListButton() { return g_meshListButton.exchange(false); }
+// PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp, 2026-12-19): its buttons (kPhoneBtn* bits), taken by the game thread.
+unsigned ConsumePhoneButtons() { return g_phoneButtons.exchange(0); }
+bool PhoneButtonsPending() { return g_phoneButtons.load(std::memory_order_relaxed) != 0; }
 // HEAD MESH HIDE: the per-piece overrides for the game thread (copied when the counter moves).
 unsigned MeshPieceOverrideGeneration() { return g_meshPieceGen.load(); }
 void CopyMeshPieceOverrides(std::vector<unsigned long long>* ids, std::vector<int>* values)
@@ -2334,7 +2409,8 @@ struct GfxValue
     const wchar_t* key;
     const wchar_t* value;
 };
-// (Values from configs/defaults-2026-12-10/GRB.ini: the user's graphics of 2026-12-10.)
+// (Values from configs/defaults-2026-12-18/GRB.ini: the user's graphics of 2026-12-18 -- user: "make my current settings
+// the defaults in the dll and redeploy ... Including the baseline graphics". Before: configs/defaults-2026-12-10.)
 constexpr GfxValue kGfxBaseline[] = {
     {L"Display Settings", L"WindowMode", L"1"}, // (windowed swap chain: render scale needs it, user 2026-12-07)
     {L"Display Settings", L"TemporalInjection", L"0"},
@@ -2343,20 +2419,20 @@ constexpr GfxValue kGfxBaseline[] = {
     {L"Quality And Performance", L"UseSharpening", L"0"},
     {L"Quality And Performance", L"SharpenLevel", L"1.00000"},
     {L"Quality And Performance", L"Supersampling", L"1.00000"},
-    {L"Quality And Performance", L"TextureQuality", L"2"},
-    {L"Quality And Performance", L"AmbientOcclusion", L"1"},
-    {L"Quality And Performance", L"LevelOfDetail", L"4"},
+    {L"Quality And Performance", L"TextureQuality", L"4"},
+    {L"Quality And Performance", L"AmbientOcclusion", L"2"},
+    {L"Quality And Performance", L"LevelOfDetail", L"5"},
     {L"Quality And Performance", L"Anisotropy", L"4"},
-    {L"Quality And Performance", L"TerrainQuality", L"2"},
-    {L"Quality And Performance", L"GrassQuality", L"3"},
+    {L"Quality And Performance", L"TerrainQuality", L"5"},
+    {L"Quality And Performance", L"GrassQuality", L"5"},
     {L"Quality And Performance", L"ScreenSpaceReflections", L"2"},
-    {L"Quality And Performance", L"ShadowQuality", L"3"},
+    {L"Quality And Performance", L"ShadowQuality", L"5"},
     {L"Quality And Performance", L"ScreenSpaceShadows", L"0"},
     {L"Quality And Performance", L"MotionBlur", L"0"},
-    {L"Quality And Performance", L"Bloom", L"1"},
-    {L"Quality And Performance", L"VolumetricFog", L"2"},
-    {L"Quality And Performance", L"SubSurfaceScattering", L"1"},
-    {L"Quality And Performance", L"LongRangeShadows", L"1"},
+    {L"Quality And Performance", L"Bloom", L"0"},
+    {L"Quality And Performance", L"VolumetricFog", L"5"},
+    {L"Quality And Performance", L"SubSurfaceScattering", L"2"},
+    {L"Quality And Performance", L"LongRangeShadows", L"2"},
     {L"Quality And Performance", L"ClothSimulation", L"0"},
 };
 

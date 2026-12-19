@@ -1183,6 +1183,7 @@ void UpdateEyesLocked()
     vr::EyeInfo eyes[2];
     vr::FrameStamp stamp;
     const bool haveHead = vr::LatestHead(&head) && vr::GetEyes(eyes);
+    const long long fsNow = perf::Now(); // FRAME SYNTHESIS (fs.h, 2026-12-19): this frame callback's time, into the stamp
     if (!haveHead)
     {
         // No head pose yet: both eyes on the game camera.
@@ -1227,6 +1228,7 @@ void UpdateEyesLocked()
                  level < 0.6f ? " -- that's low for standing: the tracking space may be seated (its origin at the seated head)" : "");
     }
     bool recentredNow = false; // (BODY FOLLOWS EPISODES: a follow ended by it says so)
+    bool fsScene = false, fsTeleport = false; // (FRAME SYNTHESIS: this callback's scene / position snap, into the stamp's fsFlags)
     // (RECENTRE AT STEREO START, 2026-12-15: the press is read every frame -- behind `!g_haveRef ||` it stayed pending through
     // the first frame's recentre and recentred again at the next.)
     const bool recenterPress = vr::ConsumeRecenter();
@@ -2305,6 +2307,7 @@ void UpdateEyesLocked()
         float dblHq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         const bool dblRead = settings::kConversationSceneDouble && (settings::gSceneView || dblConv) && SceneDoubleHeadView(dblHp, dblHq);
         const bool scene = settings::gSceneView || (dblConv && dblRead);
+        fsScene = scene; // (FRAME SYNTHESIS: a scene's frames aren't synthesized)
         if (scene)
         {
             if (!wasScene || sceneRef != g_refYaw) // (the scene's start, or a recenter during it)
@@ -2501,6 +2504,7 @@ void UpdateEyesLocked()
     static Vec3 pairOffset;
     static float pairHead[3][4];
     static bool pairValid = false;
+    static long long pairRotTime = 0; static uint64_t pairHeadSeq = 0; // (FRAME SYNTHESIS: the pair's rotation's callback / head sample)
     {
         // AER PAIR RESET (2026-12-15, review SL-8): with alternating eye on through a menu or a death these were kept, so the
         // first frame after the set-up could be a right eye drawn with the pair's rotation from before the menu (into that
@@ -2513,6 +2517,7 @@ void UpdateEyesLocked()
             pairValid = false;
         }
     }
+    long long fsRotTime = fsNow; uint64_t fsHeadSeq = head.sequence; // (FRAME SYNTHESIS: the rotation's own time)
     if (aer)
     {
         aerEye ^= 1;
@@ -2524,12 +2529,16 @@ void UpdateEyesLocked()
             pairOffset = headOffset;
             memcpy(pairHead, head.m, sizeof(pairHead));
             pairValid = true;
+            pairRotTime = fsNow;
+            pairHeadSeq = head.sequence;
         }
         else
         {
             headRot = pairRot;
             headOffset = pairOffset;
             memcpy(stampHead, pairHead, sizeof(stampHead));
+            fsRotTime = pairRotTime;
+            fsHeadSeq = pairHeadSeq;
         }
     }
     else
@@ -3357,12 +3366,17 @@ void UpdateEyesLocked()
             double d[3] = {p[0] - lastP[0], p[1] - lastP[1], p[2] - lastP[2]};
             const double dt = static_cast<double>(nowQpc.QuadPart - lastQpc.QuadPart) / qpcFreq.QuadPart;
             const bool chain = lastSeq && seq == lastSeq + 1 && lp == lastEntity && dt > 0.002 && dt < 0.25;
+            fsTeleport = !chain; // (FRAME SYNTHESIS: a broken position chain -- new entity, gap -- isn't synthesized across)
             if (chain)
             {
                 const double v[3] = {d[0] / dt, d[1] / dt, d[2] / dt};
                 const double jump = std::sqrt((v[0] - vel[0]) * (v[0] - vel[0]) + (v[1] - vel[1]) * (v[1] - vel[1]) + (v[2] - vel[2]) * (v[2] - vel[2]));
                 if (jump < 25.0)
+                {
                     memcpy(vel, v, sizeof(vel));
+                }
+                else
+                    fsTeleport = true; // (FRAME SYNTHESIS: a snap -- vehicle entry, respawn, teleport)
                 typicalDt += (std::fmin(dt, 0.1) - typicalDt) * 0.1;
             }
             else
@@ -3508,6 +3522,14 @@ void UpdateEyesLocked()
         // rectangle are that frame's, unchanged.)
         const float tan4[4] = {hl, hr, vb, trimView ? halfV : vt};
         memcpy(stamp.camTan[e], tan4, sizeof(tan4));
+        // FRAME SYNTHESIS (fs.h, 2026-12-19): this eye's centre (its position less its own offset turned with the view) and the
+        // callbacks its rotation and position come from (AER: the right eye's rotation is the pair's left frame's).
+        const Vec3 fsOff = Rotate(headRot, eyeLocal);
+        stamp.fsCentre[e][0] = pos[0] - fsOff.x;
+        stamp.fsCentre[e][1] = pos[1] - fsOff.y;
+        stamp.fsCentre[e][2] = pos[2] - fsOff.z;
+        stamp.fsEyeRotTime[e] = fsRotTime;
+        stamp.fsEyePosTime[e] = fsNow;
     }
     // ADS FROM ALIGNMENT (game.cpp): both eyes in the world this frame, the same way as the views get them (with AER
     // too, where only one is rendered).
@@ -3677,6 +3699,16 @@ void UpdateEyesLocked()
     stamp.rightHeight = 1.0f; // each eye fills its half (the 2-row-shorter right eye was removed)
     stamp.eye = aer ? aerEye : -1;
     stamp.pairId = aerPair;
+    stamp.fsTime = fsNow; // FRAME SYNTHESIS (fs.h)
+    stamp.fsHeadSeq = fsHeadSeq;
+    {
+        const vehicle::Phase ph = vehicle::CurrentPhase();
+        stamp.fsFlags = (fsScene ? vr::kFsFlagScene : 0u) | (recentredNow ? vr::kFsFlagRecenter : 0u) |
+                        (ph == vehicle::Phase::Seated ? vr::kFsFlagVehicle : 0u) | (fsTeleport ? vr::kFsFlagTeleport : 0u) |
+                        (ph == vehicle::Phase::Boarding || ph == vehicle::Phase::Leaving ? vr::kFsFlagVehicleTransition : 0u) |
+                        (settings::FirstPersonFeatures() ? 0u : vr::kFsFlagThirdPerson); // (2026-12-19 review: fs holds every moving pixel)
+    }
+    stamp.fsTrimTop = trimApplied && outH > 0.0f ? static_cast<float>(trimK) / outH : 0.0f;
     stamp.sourceHalf = aer ? 0 : -1; // alternating: the fresh eye is always in the main view's (left) half
     // Per axis: a centred axis is cropped by the worker, an exact one is submitted whole.
     stamp.tanHalfH = settings::ProjectionMode() >= 2 ? 0.0f : halfH;

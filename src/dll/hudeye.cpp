@@ -22,6 +22,7 @@
 
 #include "shaders/bokeh_copy_ps.h" // g_bokehCopyPs (fxc /Fh, shaders/build_bokeh_copy.cmd; after the Windows types)
 #include "dlss.h"                  // (DLSS / DLAA, 2026-12-18: the own-work guard, the game's draws, its TAA draw, the list boundaries)
+#include "fs.h"                    // (FRAME SYNTHESIS, 2026-12-19: the depth capture at the game's TAA draw)
 
 #include <algorithm>
 #include <atomic>
@@ -1764,6 +1765,13 @@ bool IsTaaDraw(const Ctx& s)
         return false;
     return strncmp(nvg::ShaderName(s.ps), "TemporalAA_", 11) == 0;
 }
+// (DLSS / DLAA + FRAME SYNTHESIS, 2026-12-19) right after the game's TAA draw on its context: DLSS's record / copy draw, then the
+// synthesis's depth capture (fs.h; each returns at once when not wanted).
+void AfterTaaDrawAll(ID3D11DeviceContext* c)
+{
+    dlss::AfterTaaDraw(c);
+    fs::AfterTaaDraw(c);
+}
 // (DLSS / DLAA) A game draw: noted while DLSS is wanted; true = it is the game's TAA draw (dlss::AfterTaaDraw after it).
 // (2026-12-18, VELOCITY G-BUFFER CB2, rendersize.cpp; diagnostic C of the AER same-eye motion vectors build: once per AER start,
 // the game's TAA draw reports whether its t14 is the G-buffer's RT5 -- one relaxed load per draw otherwise. Read only. 2026-12-18
@@ -1778,7 +1786,7 @@ bool DlssNoteDraw(ID3D11DeviceContext* c)
             rendersize::OnMvTaaDraw(c);
     }
     if (!dlss::Wanted())
-        return false;
+        return fs::CaptureWanted() && IsTaaDraw(Get(c)); // (FRAME SYNTHESIS, fs.h 2026-12-19: the TAA draw feeds the depth capture too)
     dlss::NoteWork(c);
     return IsTaaDraw(Get(c));
 }
@@ -1869,7 +1877,7 @@ void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UIN
     g_orig[K].drawIndexed(c, count, start, base);
     nvgcut::AfterOtherDraw(c, nvgTok);
     if (dlssTaa)
-        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw, on its context)
+        AfterTaaDrawAll(c); // (DLSS / DLAA: right after the game's TAA draw, on its context)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start)
@@ -1912,8 +1920,8 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
     g_orig[K].draw(c, count, start);
     nvgcut::AfterOtherDraw(c, nvgTok);
     if (dlssTaa)
-        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw, on its context -- the record, and the copy draw
-                               // into its output when the list's inputs were made before it)
+        AfterTaaDrawAll(c); // (DLSS / DLAA: right after the game's TAA draw, on its context -- the record, and the copy draw
+                            // into its output when the list's inputs were made before it; FRAME SYNTHESIS: then its depth capture)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, INT base, UINT startInst)
@@ -1930,7 +1938,7 @@ void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT c
     g_orig[K].drawIndexedInstanced(c, count, inst, start, base, startInst);
     nvgcut::AfterOtherDraw(c, nvgTok);
     if (dlssTaa)
-        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw)
+        AfterTaaDrawAll(c); // (DLSS / DLAA: right after the game's TAA draw)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* c, UINT count, UINT inst, UINT start, UINT startInst)
@@ -1951,7 +1959,7 @@ void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* c, UINT count, U
     g_orig[K].drawInstanced(c, count, inst, start, startInst);
     nvgcut::AfterOtherDraw(c, nvgTok);
     if (dlssTaa)
-        dlss::AfterTaaDraw(c); // (DLSS / DLAA: right after the game's TAA draw)
+        AfterTaaDrawAll(c); // (DLSS / DLAA: right after the game's TAA draw)
 }
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT off)

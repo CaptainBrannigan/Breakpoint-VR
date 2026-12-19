@@ -7569,7 +7569,8 @@ choppy". Two workflow traces + a review (all code paths in game.cpp / stereo.cpp
   (1 s)".
 - **Left:** at 25-30 fps everything moving with the hands or the head steps at the game rate (rotation-only reprojection
   on the Oculus driver; motion smoothing unsupported). Static grip calibration and the callback's grab tests still use
-  the callback's targets (mm-level).
+  the callback's targets (mm-level). (Corrected 2026-12-19: the driver is Valve's Steam Link, `vrlink`; "oculus" is its
+  tracking-system name. See "Frame synthesis (2026-12-19)".)
 
 ## Magazine pull, seat entry and seat neck (2026-12-16 evening; built + deployed 22:17)
 
@@ -8470,6 +8471,10 @@ ferns show blocky 4x4 stair-steps in the periphery. Analysis (2026-12-18): three
   copy, AER eye unknown, no low-res size). Two-view: both views'
   SubPixelJitter at one counter value compared. Only the stereo views' runs (`stereo::Views`). Line every 10 s in stereo:
   `TAA jitter check (10 s, two-view|AER): ...` (1000 a session).
+- (2026-12-18, DLSS in AER) `RunJitter` also carries Hook3's own AER decision for the run, read only: `aer` (the run's view
+  is `g_altView`), `eye` (`EyeOfFrame`, else `g_altEye`, & 1), `eyeDetected` (from `EyeOfFrame`, the pose copy, not the
+  callback's fallback) and `ownPrev` (the eye's previous render was patched in: both `Apply` calls on +0x8B0 / +0x900 kept
+  `.at`). Nothing else in Hook3 changed; dlss.cpp classifies each TAA run by these (see DLSS / DLAA, DLSS in AER).
 - TAA settings: LowResSize @96, FullResSize @80, RejectionAvoidanceMax @120 / Inv @124, MinLiveColorNear @140 / Far @144,
   distances @148 / @152 (the asm's cb_g_TemporalAA_Constants comment block), cb_g_Frame m_DynamicResolutionRatio @1440:
   `TAA settings (changed|every 60 s, mode): ...` (looked at once a second, at most a line every 2 s, 400 a session).
@@ -8763,12 +8768,16 @@ Setting `Dlss` (Off / DLAA (native) / DLSS Quality / Balanced / Performance), `D
   1312-byte `cb_g_Pass`; in stereo only uploads matched to a view's position, not a shadow pass's; flat: every one).
   Plausible = Z(1 m) and Z(1 km) inside 0..1 and apart; DepthInverted = Z(1 m) > Z(1 km); the last plausible value is
   the fallback.
-- The record (skipped and counted when any check fails): the slot (two-view: main view = left 0, `stereo::Views` second =
-  right 1; flat: `game::ReadGate().mainView` 0; any other view "other views"), sizes sane (full 64x32 .. 16384, low <=
-  full, whole numbers), HdrEnabled 0, t13 / t14 / t15 + RT0 bound, "plain" (Texture2D views of mip 0, no sRGB colour or
-  RT0, no MSAA, viewport exactly {0, 0, FullRes}, colour >= LowRes, RT0 >= FullRes); kept: the SRVs, their textures, RT0
-  (referenced), the viewport, the 48 TAA floats, clipZ, the jitter (rendered: `rj.ndc` x LowRes / 2 with y negated;
-  fallback SubPixelJitter), the reset (MinLive 1 / 1), which of t13 / t14 / t15 this list wrote.
+- The record (skipped and counted when any check fails): the slot (2026-12-18, DLSS in AER: decided per run, at record
+  time -- no live stereo frame update (`stereo::ViewFrustum` false: menus, title, loading) "flat frames", no record;
+  AER (`RunJitter::aer`) the run's eye, 0 left / 1 right, an eye not from the pose copy "AER eye not recognised"; two-view
+  the main view = left 0, `stereo::Views` second = right 1, from the pair stored at the last Present while two-view was
+  live; any other view "other views". Until then flat frames used `game::ReadGate().mainView` as slot 0), sizes sane
+  (full 64x32 .. 16384, low <= full, whole numbers), HdrEnabled 0, t13 / t14 / t15 + RT0 bound, "plain" (Texture2D
+  views of mip 0, no sRGB colour or RT0, no MSAA, viewport exactly {0, 0, FullRes}, colour >= LowRes, RT0 >= FullRes);
+  kept: the SRVs, their textures, RT0 (referenced), the viewport, the 48 TAA floats, clipZ, the jitter (rendered:
+  `rj.ndc` x LowRes / 2 with y negated; fallback SubPixelJitter), the reset (MinLive 1 / 1), which of t13 / t14 / t15
+  this list wrote; since DLSS in AER also `aer` and `ownPrev` (the run's own).
 - Case 2's copy draw, recorded right after the TAA draw when the list was seen from its start, didn't overflow and wrote
   none of the three: CopyVS / CopyPS Draw(3), RT0 only, the TAA's viewport, t0 = DLSS's output, t1 = t13, b0 = the eye's
   32-byte gate buffer (sizes + Gate.x, written on the immediate context only). Every state it touches is taken first
@@ -8794,8 +8803,11 @@ Setting `Dlss` (Off / DLAA (native) / DLSS Quality / Balanced / Performance), `D
   shader load are supported, else R16G16B16A16_FLOAT; FullRes, SRV | UAV); pInDepth / pInMotionVectors = the mod's;
   InJitterOffset = the rendered jitter in render px, negated on both axes by default (`DlssJitterSign`: as the game's, X
   only, Y only); InRenderSubrectDimensions = LowRes, bases 0 (the top-left c-rect); InMVScale 1 / 1; InReset = a new
-  feature, the TAA's reset, or more than 2 Presents since the eye's last evaluate. (MinLive 1 / 1 in more than 30 runs in a
-  row: not taken as a reset any more.)
+  feature, the TAA's reset, or more than 2 Presents since the eye's last evaluate (`kGapPresentsTwoView`). (MinLive 1 / 1 in
+  more than 30 runs in a row: not taken as a reset any more.) Since DLSS in AER (2026-12-18) also: a two-view <-> AER
+  switch (`Slot::switched` on both eyes, at the first evaluate of the other mode), an AER gap of more than 3 Presents
+  (`kGapPresents`: AER evaluates each eye every other Present), and an AER run without `ownPrev`; the reasons are counted
+  (`resetWhy`: new feature / switch, the TAA's, a gap, AER without its own previous frame).
 - The own-work guard `dlss::InOwnWork()` (thread-local, `dlss::Guard`): every detour in hudeye.cpp, culltrace.cpp,
   rendersize.cpp, readback.cpp (Map), suntiles.cpp (Map / Unmap / UpdateSubresource) and nvg.cpp (Create*, the allocation
   watch) passes a call made inside it straight to D3D; NGX's own calls run inside it.
@@ -8852,10 +8864,16 @@ Setting `Dlss` (Off / DLAA (native) / DLSS Quality / Balanced / Performance), `D
 - Writes, every Present while wanted: S+0x190 = S+0x194 = v, S+0x1AB = 1, X+0x9A8 = v (X+0x9A8 saved first). c = v in
   every branch except the camera override. v = (NGX's optimal width + 0.25) / the eye's FullRes width (floor(c x FullRes)
   lands on NGX's width); without NGX's numbers 0.6667 / 0.58 / 0.5.
-- Wanted: a DLSS mode (2-4), two-view stereo live, not AER, nothing failed, X+0x990 1 or 2, and DLSS evaluating both eyes
-  (a successful evaluate each within 45 Presents) -- so the lever starts from c = 1 after the first evaluates, and a stop
-  because evaluates ceased waits 10 s before trying again.
-- Stop (Off, DLAA, stereo off / menus, AER, a failure, objects not recognised, AA not TAA): S+0x190 / +0x194 / +0x1AB from
+- Wanted: a DLSS mode (2-4), two-view or AER stereo live (AER since 2026-12-18, DLSS in AER: its one view renders both
+  eyes, so both share one c; LeverValue takes AER's 3840x4320 eye sizes from the evaluates), nothing failed, X+0x990 1 or
+  2, and DLSS evaluating both eyes (a successful evaluate each within 45 Presents; AER evaluates each eye every other
+  Present) -- so the lever starts from c = 1 after the first evaluates, and a stop because evaluates ceased waits 10 s
+  before trying again. A two-view <-> AER switch (`LeverFrame`'s stereoKind 0 / 1 / -1 against `liveKind`) drops the
+  cached v and holds the lever off until both eyes have evaluated at or after that Present (`kindSince`,
+  `BothEvaluatedSince`): the old mode's v on the new eyes could fall under NGX's minimum (AER Performance 0.500065 on
+  two-view's 3625 rows = 1812 < 1813). That wait is no failure: no 10 s retry delay, no lift.
+- Stop (Off, DLAA, stereo off / menus, a two-view <-> AER switch until both eyes evaluated, a failure, objects not
+  recognised, AA not TAA): S+0x190 / +0x194 / +0x1AB from
   the current record (read fresh), X+0x9A8 = the saved value. Each restore is owed until it succeeds and retried every
   Present (after Off too); a new post-FX block drops X's (it holds the game's own scale).
 - The game's own "Temporal Injection" is this mechanism: the menu apply `GRB.exe+6048F0` forces record 6, writes rec6+0x1AB
@@ -8876,9 +8894,12 @@ Setting `Dlss` (Off / DLAA (native) / DLSS Quality / Balanced / Performance), `D
   leaves the axis bit-identical.
 
 ### Present (`dlss::OnPresent`, hooks.cpp after the real Present; not for DXGI_PRESENT_TEST)
-- The view keys (two-view `stereo::Views`; flat the gate's main view; AER none, `g_aer`), the epoch, NGX start / shut-down,
-  `LeverFrame`, c read for the log, `Expire` (lists older than 4 Presents), the 10 s log and the note (`gDlssNote`, at
-  once on a mode change). Off, failed and nothing left over: the note only.
+- The view keys (since DLSS in AER, 2026-12-18: the `stereo::Views` pair stored only at a Present with two-view live, 0 at
+  every other Present -- AER, flat, a teardown -- so a flat or teardown frame's run recorded after the next frame update
+  finds no view; AER runs need none; the flat main-view key and `g_aer` are gone), the epoch, NGX start / shut-down,
+  `LeverFrame` (stereoKind: 0 two-view, 1 AER, -1 neither), c read for the log, `Expire` (lists older than 4 Presents),
+  the 10 s log and the note (`gDlssNote`, at once on a mode change). Off, failed and nothing left over: the note only.
+  `Wanted()` = the setting on and nothing failed (until 2026-12-18 also not AER).
 
 ### Log lines
 - `DLSS: NGX ready -- DLSS available (driver minimum a.b), data folder ...` / `DLSS: off for this session -- <reason> (the
@@ -8895,10 +8916,34 @@ Setting `Dlss` (Off / DLAA (native) / DLSS Quality / Balanced / Performance), `D
   (TAA lists: immediate a, evaluated after b, before c, not usable d), failed, resets, features made, render WxH -> WxH;
   eye 1: ... | runs not used: other views, without this run's TAA constants, HDR output, odd sizes, bindings missing,
   inputs not plain 2D, NGX not ready, no depth conversion, no output texture, render size outside DLSS's range, dropped,
-  lists never executed`; with case 3s `DLSS (10 s): last unusable TAA list ...`.
-- Lever: `DLSS render scale: <mode> at WxH -- NGX's optimal render size ...: v` / `writing v ... (S: min max dynamic; X: AA
-  mode, scale; c now)` / `stopped (why) -- ... back | NOT back yet` / `put back after the stop` / `not written -- why`;
-  every 10 s in a DLSS mode `DLSS render scale (10 s): asked v, got c min .. max`.
+  lists never executed`; with case 3s `DLSS (10 s): last unusable TAA list ...`. Since DLSS in AER (2026-12-18): `DLSS
+  (10 s): <mode> in two-view | AER | two-view and AER (switched) | ... (no evaluates) | no stereo (flat frames keep the
+  game's TAA), ...`; each eye's resets split (new feature / switch, the TAA's, a gap, AER without its own previous frame)
+  and its jitter as DLSS got it (`jitter x a .. b, y a .. b px (N of M the same as the eye's previous)`, with ` -- NOT
+  MOVING ...` or ` -- kept on one side of 0 on x / y / x and y ...` from `JitterProblem`, at least 8 evaluates); runs not
+  used adds `flat frames`, `AER eye not recognised`; then `evaluates two-view N, AER N; two-view <-> AER switches N`, in
+  AER `| AER motion: the camera's only ('AER: TAA ignores motion vectors' on) | the objects' vectors per eye (...) | the
+  objects' vectors against the OTHER eye's previous frame`, and a `| jitter: ...` hint naming the row that decides it.
+- (2026-12-18, DLSS in AER) `DLSS: two-view -> AER (eye N's run first, render WxH -> WxH) -- both eyes' DLSS histories
+  reset at their next evaluate; ...` (200 a session); `DLSS: eye N's first two-view | AER TAA run -- ...` once per eye and
+  mode; `DLSS render scale: two-view -> AER -- v worked out again once both eyes have evaluated in AER ...` (DLSS modes,
+  100 a session).
+- Lever: `DLSS render scale: <mode> -- v X[ (NO v fits every eye's range: the eye's size, DLAA's quality value)]: eye 0
+  FWxFH -> wxh (NGX's optimal wxh, range wxh .. wxh[ -- NOT given]); eye 1 ...[; aimed N px over NGX's optimal size (runs
+  refused before)]` (once per change of mode or either eye's output size) / `DLSS render scale: <mode> -- NGX's optimal
+  settings not given for eye k's WxH (...): the standard v` / `writing v ... (S: min max dynamic; X: AA mode, scale; c
+  now)` / `DLSS render scale: N runs refused as outside NGX's range at v X -- the retry works v out again, aimed N px over
+  NGX's optimal size` (at a "DLSS not evaluating both eyes" stop with refusals since v was written) / `stopped (why) --
+  ... back | NOT back yet` / `put back after the stop` / `not written -- why`; every 10 s in a DLSS mode `DLSS render
+  scale (10 s): asked v, got c min .. max`.
+- (2026-12-18, "Fix both now") v from NGX's optimal size on BOTH axes of BOTH eyes (`LeverValue`): the engine's render size
+  is floor(c x FullResSize) per axis (log: Quality 0.666732 -> 2560x2416, Performance 0.500065 -> 1920x1812), so v =
+  (px + 0.25) / full per axis (`ScaleFor`), raised until every axis of every eye floors to at least NGX's minimum; 1.0 if
+  no v fits. The old width-only v floored 3625 rows to 1812 < NGX's minimum 1813: Performance was refused (44 runs), the
+  lever stopped and the features were remade native under the Performance label. Now (3840x3625 per eye) Quality 0.666828
+  -> 2560x2417, Balanced 0.580207 -> 2227x2103, Performance 0.500207 -> 1920x1813 (NGX's optimal sizes). A refusal stop
+  (`g_outOfRangeAll`, never reset by the 10 s line) drops the cached v and lifts the target 1 px per axis (at most 4; back
+  to 0 at a mode change). Untested in game.
 
 ### Settings
 - settings.cpp, Rendering after `SsbcFix`: `Dlss` "DLSS / DLAA" (Choice, note `gDlssNote`), `DlssPreset` "DLSS model
@@ -8908,11 +8953,51 @@ Setting `Dlss` (Off / DLAA (native) / DLSS Quality / Balanced / Performance), `D
   (plus the list-boundary calls, which return at once with nothing pending).
 
 ### Not in this build
-- AER: t14 is measured against the other eye's previous frame there, and each eye gets every second jitter step; it
-  would need camera-only motion or a t14 correction through `cb_g_Pass` m_PrevFrameViewProj @512, and `AerJitterPattern`.
+- (AER was here until the later 2026-12-18 build: see DLSS in AER below. Both of its inputs now exist -- camera-only
+  motion through B1, same-eye t14 through "AER: motion vectors per eye" -- and the jitter stays the user's rows'.)
 - A texture mip LOD bias at c < 1 (guide s3.5; a CreateSamplerState hook). Skipping the game's TAA draw (its GPU time; the
   draw would have to stay as a per-frame fallback, with the reset +0x19C set when switching back). GPU timing. Splitting
   lists (case 3).
+
+### Live: the first test (bpvr.log 2026-12-18 16:05-16:15; noted 2026-12-18, later)
+- Two-view, each eye 3840x3625 (render scale 2.0, row trim). NGX started 4 times (snippet 310.9.16 from the game folder,
+  arch 0x190 = Ada; NGXCore from the driver store after harmless error-126 lookups); "DLSS's default" resolved to preset K
+  for DLAA / Quality / Balanced, M for Performance.
+- **Case 2 everywhere:** every eye's TAA run on a deferred context with its inputs made by earlier lists ("evaluated
+  before its list runs, its copy draw puts it in"); immediate / after / not usable 0 in all 44 10 s lines, 0 failed,
+  every skip counter 0 (Performance's refusals apart); evaluates per eye = half the TAA binds (e.g. 416 / 416). Formats
+  colour 24, motion 34, depth 41, output 24; clipZToViewZ -3.33333e-07 -0.01 -1 0 (depth inverted, near = 1); flags 0xA.
+- **Lever:** S and X recognised (S min 0.667 max 0.667 dynamic 0; X AA mode 2, scale 1), "asked 0.6667, got c 0.6667 ..
+  0.6667", both stops gave record 6 and the scale back (TAA settings ratio 1 again). Quality 2560x2416, Balanced 2227x2102
+  (one row under NGX's optimal: accepted). **Performance rounding:** v 0.5001 floored 3625 rows to 1812 < NGX's minimum
+  1813: 44 + 46 runs refused, the lever stopped ("DLSS not evaluating both eyes"), features remade native (quality value
+  5) -- ~1 s of the game's TAA upscale from 1920x1812, then ~9.7 s of DLAA under the Performance label. Fixed: the
+  "Fix both now" note under Log lines.
+- **Cost per mode** (5 s frame-timing lines in neighbouring windows; GPU bound): Off 40.1-40.5 fps (24.7-24.9 ms), DLAA
+  32.6-33.5 fps (29.9-30.7 ms: ~+5.7 ms for both eyes, near the ~2 ms an eye estimated below), Quality 41.3-42.0 fps
+  (23.8-24.2 ms: about break-even), Balanced 43.1-44.7 fps (22.4-23.2 ms); AER without DLSS 63.4-64.4 fps. VRAM: NGX + two
+  native features + the mod's textures ~1.35 GB (peak 12,423 of 23,370 MB); NGX's network buffer 67 MiB a feature.
+- **Hitches (not changed):** NGX Init on the Present thread ~1.5 s ("no two-view frame for 1484 ms"; hidden from "frame
+  timing ... max", which drops intervals >= 1000 ms), Shutdown ~0.5 s (520-576 ms max). A feature ~40-70 ms; a DLSS mode
+  makes two per eye (native while the lever starts from c = 1, then reduced); the flat back menu (3840x2160, DLAA on slot 0)
+  remakes eye 0's at each open and close.
+- **No jitter all session:** `TwoViewJitter` = 2 (Off, left from the 11:05 session): 38 lines "jitter off in both views",
+  SubPixelJitter 0. DLAA / DLSS got no sub-pixel offsets (nothing for the reduced modes to rebuild from) and
+  `DlssJitterSign` is untested. ("N runs took the TAA's SubPixelJitter" counts fallbacks, not jitter.)
+- **AER:** 0 evaluates ("AER: not yet", `Wanted()` needs !g_aer): the AER picture was the game's TAA. One run at the
+  switch: the first AER frame (3840x4320) went through DLAA before the Present that sets `g_aer` (a 3840x4320 feature on
+  slot 0, eye 0 275 evaluates to eye 1's 274). Not changed then; the later 2026-12-18 build classifies each run at record
+  time (DLSS in AER below), and the 22:26:40 log shows the same slip (eye 0's 3840x4320 DLAA feature made at the switch).
+- **The TAA history row under DLSS:** CopyPS draws DLSS's image over the TAA's output, so "TAA history in motion" changes
+  nothing visible while DLSS evaluates. Every Off window had 4x history, jitter off and VRS off (as at the end of the 11:05
+  session): "no shimmer without 4x" is untested.
+- First stereo start: ~7 s of 0 runs, every counter 0 (`taa::CurrentRunJitter` false until the TAA object was hooked,
+  "12.8 GB scanned in 7078 ms"; `AfterTaaDraw` counts nothing then). NGX's log: the bpvr.log copy stops at its 400-line cap
+  (16:09:48) and bpvr_ngx\ is rewritten at each start; from Quality (16:14:30) NGX logs "Erasing cache helper" for two
+  resources ~28 a second (one continuing in DLAA after), none in the earlier DLAA window -- cause unknown.
+- Answered below: the case (2), the depth direction (inverted), NGX's range at the eye's size (1920x1813 .. 3840x3625),
+  the lever holding c = v, the cost. Still open: the jitter sign, ghosting on the hands / gun / NPCs, Performance at
+  1920x1813.
 
 ### Open (live)
 - The case counts: which layout the game's TAA lists have (1, 2 or 3). Mostly 3 = DLSS never shows: then a different
@@ -8932,6 +9017,73 @@ Setting `Dlss` (Off / DLAA (native) / DLSS Quality / Balanced / Performance), `D
   the mod's textures.
 - Licence: the NVIDIA RTX SDKs license asks for attribution with NVIDIA's marks; the README carries the line. The
   headers and `nvsdk_ngx_s.lib` are in git, the runtime DLL, the debug library and the guide are git-ignored.
+
+### DLSS in AER (2026-12-18, later; built, untested)
+
+User: "AER ignores motion vectors and same eyes seem to have the same effect on TAA, but no effect on the hands and gun
+ghosting ... Can we get dlaa working in AER?" Basis: the DLSS spec and mapping above, the 22:21-22:54 log, then a review
+and fix pass. Only a syntax check (`cl /Zs` of dlss.cpp, taa.cpp, aerconst.cpp, hudeye.cpp, vrs.cpp, stereo.cpp); not run
+in game. No new hooks, game calls or game-memory fields: the lever's same heap fields, now also written in AER.
+
+- **What AER gives DLSS:** ONE view (the main view) per frame, alternating eyes, at the eye's whole half (3840x4320, never
+  row-trimmed) with the eye's exact frustum. taa.cpp Hook3 takes each TAA run's eye from the scene renderer's pose copy
+  (`EyeOfFrame`; fallback `g_altEye`) and patches the view's previous blocks (+0x8B0, +0x900; +0x5F0 when the view already
+  holds the next frame) to THAT eye's previous render for the run, so the cb5 constants built inside the run
+  (ReprojectionMatrix) are same-eye, and `CurrentRunJitter`'s jitter is the eye's own frame's. Hook3 now hands its decision
+  on in `RunJitter` (`aer`, `eye`, `eyeDetected`, `ownPrev`; see the TAA section's diagnostics).
+- **Run classification, at record time** (`AfterTaaDraw`, in this order; each counted in the 10 s line):
+  1. **Flat frames** -- no live stereo frame update (`stereo::ViewFrustum(0)` false: menus, the title, loading screens; the
+     stereo teardown clears it at once): no record, the game's TAA image, the features untouched ("flat frames").
+  2. **AER** (`RunJitter::aer`): slot = the run's eye (0 left, 1 right). An eye that came only from the frame callback's
+     fallback (`!eyeDetected`) isn't trusted -- one eye's image must never go into the other eye's history -- and the run
+     keeps the game's TAA ("AER eye not recognised").
+  3. **Two-view**: slot = `SlotOf(view)`, the pair `OnPresent` stores only while two-view is live (main = 0, second = 1);
+     otherwise "other views" (a flat or AER -> two-view teardown frame's run recorded after the next frame update: the
+     frame update -> Present lag of one; seen live as "view already on the next frame in 1" at 22:33:11 and 22:35:21).
+  The mode comes from the run itself, never from a Present-time flag: the first AER frame after a switch is no longer
+  evaluated as two-view (the 16:05 slip above, and 22:26:40.293's eye 0 3840x4320 DLAA feature).
+- **Slots = eyes in both modes:** each keeps its own feature, output texture, motion / depth textures and history; in AER
+  each is evaluated on its own eye's frames, every other Present. `Record::aer` / `ownPrev` go with the record.
+- **Two-view <-> AER switch** (`Ngx::kind`: -1 none since NGX started, 0 two-view, 1 AER; compared at each evaluate;
+  `ShutdownLocked` sets -1): both eyes' `Slot::switched` (InReset at their next evaluate), `g_switches`, the `DLSS:
+  two-view -> AER ...` line. A feature is remade only where its size no longer fits (`EnsureFeature`): AER's 3840x4320
+  against two-view's trimmed 3840x3625 remakes both at each switch (~40-70 ms each).
+- **Resets** (InReset; `resetWhy` 0-3): a new feature or a switch; the TAA's own (MinLive 1 / 1); a gap since the eye's
+  last evaluate of more than 3 Presents in AER (`kGapPresents`: a skipped AER frame or more) / more than 2 in two-view
+  (`kGapPresentsTwoView`, as before: a gap of 3 there is two of the eye's frames left to the game's TAA while the next
+  run's motion covers one frame); an AER run without `ownPrev` (no previous render of its own eye yet: its cb5 reprojects
+  against the other eye's frame).
+- **Jitter:** the run's rendered jitter, converted and signed exactly as in two-view (`DlssJitterSign`). `g_jit` per eye
+  (under `g_ngxMutex`): the x / y range in render px and how many evaluates repeated the eye's previous jitter.
+  `JitterProblem` (at least 8 evaluates): 1 the eye's jitter never moves, 2 x or y stays on one side of 0. Live (22:26:40,
+  `AerJitterPattern` 4 = Halton 32, the user's built-in default): "the left eye got odd indices (even 0, odd 16), the right
+  eye even (even 16, odd 0)", and 22:26:42's AA jitter alternates x >= 0 / x < 0 frame by frame -- each eye samples one
+  half of every pixel sideways. Flagged in the line and the note, the hint names "AER: jitter pattern" 7 / 8 ("8 samples"
+  / "16 samples"); nothing is written for DLSS (the jitter rows stay the user's). Two-view's `TwoViewJitter` = 2 (Off) is
+  the "no jitter" case.
+- **Motion:** MotionCS unchanged, from the run's cb5 and t14. B1 ("AER: TAA ignores motion vectors") zeroes cb5
+  MaxViewDepthParams.x before DLSS copies the constants, so every pixel takes the sky path: the camera's motion only (kept
+  on purpose: B1 stays the A/B for DLSS too) -- the hands and gun then ghost under DLSS as under the game's TAA. B1 off with
+  "AER: motion vectors per eye" (aerconst.cpp): t14 against the same eye's previous camera. Neither: the objects' vectors
+  against the OTHER eye's previous frame. The 10 s line reads the settings (never writes them) and says which.
+- **Render-scale lever:** also in AER (above: one c for both eyes, the switch wait).
+- **Note** (`WriteNote(..., where, warn)`): `<mode> (two-view | AER | two-view, AER): L / R evaluates per eye in 10 s[, c
+  x]`; with a warning the shorter `<mode><where>: L / R per eye[, c x]; <warn>` -- in priority `camera motion only: 'AER:
+  TAA ignores motion vectors' on` (AER evaluates with B1 on), `no jitter: 'TAA jitter (two views)' is Off` / `no jitter (an
+  eye's offset never moves)`, `half-pixel jitter per eye: 'AER: jitter pattern' 7/8`. No evaluates: `waiting for stereo
+  gameplay (menus keep the game's TAA)`. "AER: not yet" is gone.
+- **The 22:21-22:54 log (the build before this one):** two-view DLAA / Quality / Balanced / Performance all case 2, 0
+  failed; Performance at 1920x1813 for both eyes (v 0.5002, "render size outside DLSS's range 0", no refusals: the "Fix
+  both now" change works). "TAA jitter (two views)" Off for most of it, including the jitter-sign changes at
+  22:25:57-22:26:14, so the sign is still untested. AER 22:26:40-22:33:02 and 22:33:11-22:35:11 with DLAA picked: 0
+  evaluates ("AER: not yet"); "TAA jitter check (10 s, AER)" equal 581-601 of as many (the eye's rendered jitter =
+  SubPixelJitter in every AER run).
+- **Open (live):** the case counts in AER (expected 2, as two-view); each eye's jitter range and the flags; the resets per
+  reason (switch, gap, no own previous: Hook3's own "TAA alternating eye" lines already show "own previous frame given in
+  104, none yet in 0"); the hands and gun with B1 off and per-eye vectors; the lever at 3840x4320 (Performance 1920x2160
+  expected) and the switch wait; the switch hitch (two feature remakes).
+- Files: taa.h (`RunJitter` fields), taa.cpp (Hook3 fills them), dlss.cpp / dlss.h, settings.h (the `kDlss` comment),
+  aerconst.cpp (the `TaaUpload` comment).
 
 ### Files
 - New: dlss.cpp / dlss.h, shaders/dlss.hlsl, shaders/build_dlss.cmd, shaders/dlss_mv_cs.h, dlss_copy_vs.h, dlss_copy_ps.h
@@ -9015,8 +9167,9 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
   game's own values), and only while stereo runs in the ring entry's mode (flat can't match entries left from stereo).
   `MvUpload` under the existing `g_mutex`. No game memory is read on the recording threads, and the eye is the ring
   entry's (never the "current" eye: the workers record behind the game thread).
-- **Store** `g_mv[2]` ([eye] in AER, [view] in two-view; cleared at a mode change, a stereo start and an AER switch): up to 4
-  frames each (the design's 3, plus one to keep S from odd-kind entries), by content -- the @32.xyz bits; @384
+- **Store** `g_mv[2]` ([eye] in AER, [view] in two-view; cleared at a mode change, a stereo start and an AER switch): up to 8
+  frames each (2026-12-18: was 4 -- every frame update takes two, its main frame and the odd upload's frame; each frame
+  also keeps its first upload's @0 and its upload count), by content -- the @32.xyz bits; @384
   m_ViewToWorld only tells frame updates apart (the same @32 and seq with another @384 joins the frame: "view-to-world
   changes within a frame"); the oldest by (seq, insertion order) evicted. Per frame up to 4 pass kinds: @640 without @648 /
   @664 plus the jitter-free registers 2-3 of @704 / @768, each with its first upload's @640 / @704 / @768 and a count.
@@ -9028,8 +9181,16 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
   key (first use, or the projection changed: an ADS zoom); when it has one but that kind doesn't fit while another does,
   changed only after `kMvMisfits` = 8 such uploads in a row (review: the first version re-pointed it at every upload that
   fit another kind, so the check and the other eye's write could take different kinds within a frame).
-- **Values:** S = the same eye's newest older frame (expected seq-2), k = S's source kind, dj = this upload's @648 / @664
-  minus k's:
+- **The odd upload (2026-12-18, "Fix both now"; session 16:05-16:15):** one main-view upload per eye / view and frame update
+  has another @32 (>= 0.5 m from the eye in AER) and another pass kind -- a frame of its own, newer than the update's main
+  frame. S (then the newest older frame) landed on it: AER stale 37443 of 37443 (would patch 0); two-view diagnostic A
+  predicted only that upload, from its own frame update (a = 0). The game's side fit the model throughout.
+- **Values:** S = the same eye's previous MAIN frame (`MvPrevious`, expected seq-2 in AER, seq-1 in two-view): the newest
+  older frame that HAS the eye's source kind; never one of the upload's own frame update (the same seq and the same @0 bit
+  for bit), and for an upload without the source kind (the odd one) nothing of its seq; the newest seq, within it the
+  newest (insertion order) of the frames with at least half the seq's most source-kind uploads (review: "the most uploads"
+  could take an update two back after a head-still relabel put two main frames in one seq). nullptr ("none") until the
+  eye's source kind is known. k = S's source kind, dj = this upload's @648 / @664 minus k's:
   - @64.xyz (64-87) = S's @32.xyz (.w at 88 kept: 0); @848.xyz (848-859) = S's @832.xyz (.w at 860 kept);
   - @576 = Shear(k's @768), @512 = Shear(k's @704), in double, rounded once. This upload's own jitter (the one its
     SV_Position is rasterised with, the current half of every vector) cancels by construction, and so does the eye's
@@ -9064,7 +9225,8 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
 ### Diagnostics (read only; all in this build)
 - **The proof line** (aerconst.cpp OnPresent, every 10 s with AER uploads; Event for 30 lines, then Detail, 1000):
   `MV per eye (10 s, AER, how): main-view pass constants N; the game's previous = the other eye's last frame (@64
-  bit-exact) A, already the same eye B, neither C; same-eye frame found D (seq-2 E, older F), none G, stale H, kind /
+  bit-exact) A, already the same eye B, neither C; same-eye frame found D (seq-2 E, older F), none G (no source kind yet
+  G0), stale H (age >= 100 ms h1, distance >= 0.5 m h2, both h3, other h4; not the source kind h5), kind /
   frustum / angle / model rejects I / J / K / L; patched | would patch P (P / N %)[; n passed the checks]; after: @64 = the
   same eye's @32[ + the player's step] bit-exact a, @576 registers 2-3 = the same eye's last @768 bitwise b with the
   recovered shear = this frame's jitter step (max err x ulp); shift removed at 0.5 m ahead avg / max px; player moved avg /
@@ -9075,17 +9237,31 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
   eye' off: would patch". Pass (diagnostic B: AER, row Off, B1 off; head still, turning, walking): A / N >= 99%, D / N >=
   99% with E dominant, L ~ 0, "fitting only another kind" small; head still: the shift about the eye-to-eye parallax (tens
   to 100+ px). The longest line is ~1.9k characters of log.cpp's 2048 (vsnprintf cuts the tail: the "neither" example).
+  (2026-12-18, after the odd-upload fix) Expected: P / N ~ 98%; H ~ one upload per eye-frame, h5 = H, all by distance (h2):
+  the odd uploads, still gated (nothing new excludes them). The "neither" example's "this eye's last" is S, or before the
+  eye's source kind is known its newest older frame of any kind, tagged "(any kind: no source kind yet)".
+- **The frames line** (2026-12-18; AER and two-view, every 10 s with any; Event for 30 lines, then Detail, 1000): `MV
+  frames (10 s, AER | two-view): S = the same eye | view's previous main frame (...); for the source kind's uploads S's age
+  min / avg / max ms, distance m[; the stale ones (H): age ..., distance ...]; frame updates finished: eye L | view 0 n,
+  eye R | view 1 n; beside their main frame (another @32: the odd uploads) f frames in u updates, k uploads (per update, at
+  most m in one), their @32 from the main frame's min / avg / max m[; e.g. <eye> seq s: n uploads, @640 x, y, z / ., p,
+  jitter / off-centre terms @648 @664 (= | NOT the source kind's key; kinds); @32 - the main frame's @32 (x y z) = d m;
+  |@32 - its @0| m (the main frame's m); |@0 - the main frame's @0| m]` (`MvCloseUpdate`: at the first upload of a new
+  frame update, the one before is finished; its main frame = the most source-kind uploads, then the most uploads). Expected
+  S age ~31 ms (AER, seq-2) / ~16 ms (two-view), distance centimetres; about one odd frame per update.
 - `MV per eye (AER | two-view): eye L | eye R | view 0 | view 1's source kind learnt | CHANGED -- the game's previous
   matrices are its @768 sheared; its @640 x, y, z / ., p; f of the frame's n kinds fit (this one u uploads)` (24 a session).
 - **Diagnostic A** (two-view, every 10 s, 60 a session; needs "TAA jitter (two views)" = The game's, else the line says
-  so): `MV prediction (10 s, two-view): uploads with the same view's last frame N; @64.xyz = last @32.xyz bit-exact a,
+  so): `MV prediction (10 s, two-view): the source kind's uploads with the same view's last main frame N (another kind's
+  o: @64 = that frame's @32 bit-exact o1, check b o2); @64.xyz = last @32.xyz bit-exact a,
   within 0.1 mm otherwise b; @848.xyz bit-exact c; the game's @576 = the source kind's @768 sheared (check b) in m;
   predicted (the source kind in that frame) p: @576 registers 2-3 max d ulp, registers 0-1 max x ulp of the register's
   largest term; @512 e / y ulp; probe error at 0.5 m max f (the pass figure); @640 register 3 = (0,0,p,0) in g; @652 / @668
   = 0 in h; kinds per frame ...; source kind learnt ...; @844.w values {..}, @860.w values {..}`. Registers 0-1 are
   cancelling sums (no head roll), so they are measured in ulps of the register's largest term (`MvRegUlp`, scaled as
   `ModelFits` is), registers 2-3 in their own (review). Pass: a / N >= 99% (only within 0.1 mm: gate (a) needs a
-  tolerance), m ~ N, d <= 2, f < 0.01 px, g = N.
+  tolerance), m ~ N, d <= 2, f < 0.01 px, g = N. (2026-12-18: N counts only the source kind's uploads, S = `MvPrevious`;
+  the odd upload is o -- not comparable with N from before; the 16:05-16:15 session had a = 0 from S on the odd frame.)
 - **The sample** (`pass constants`, 8 frames at each stereo start / AER switch and every 60 s): `PassRec` keeps @32; the
   line ends `@64 m_PrevViewTranslationPrecise = @32 of the last frame (seq-1[, the other eye]) bit-exact in a, of the one
   before (seq-2[, the same eye]) in b` -- the decisive eye check (CompareMatrix's "registers 0-1 only" can be the jitter
@@ -9122,7 +9298,19 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
   session): `runtime shaders reading the previous camera (cb_g_Pass rows 4-5, 32-39, 53; 30 s): VS n of m made (t write a
   TEXCOORD from them, s SV_Position[: the first two] -- best effort), PS/CS k (expected 0; PS .. of .., CS .. of ..)[:
   first four by name or id and size]; cb2 indexed by a register, rows unknown: VS, PS, CS; bytecode not readable u`. Pass:
-  k = 0. Checked offline (a scratch build, not shipped): the forge's 10,512 VS -> 2,304 readers (exactly the disassembly's
+  k = 0. (2026-12-18, "Fix both now": the 16:05-16:15 session failed it on CS 522FF70E73B43AF4 15188 B and CS
+  B89143F39F838C22 16324 B, whose cb2 can be any buffer.) Now a shader counts only when its RDEF names the buffer at b2
+  `cb_g_Pass` (dxbc.cpp `CbNameAt`: RDEF resource bindings, 32-byte entries / 40 for 5.1; bounds-checked, __try; = the
+  disassembler's reflection on all 2,423 container shaders: 977 cb_g_Pass, 3 cb_g_Matrix, 1,443 none at b2); the line:
+  `runtime shaders reading the previous camera (cb_g_Pass rows 4-5, 32-39, 53, only where the shader's RDEF names cb2
+  cb_g_Pass; 30 s): VS n of m made (...), PS/CS k + u with cb2 not named (expected 0 + 0; PS .. + .. of .., CS .. + .. of
+  ..)[: first ...]; cb2 indexed by a register, rows unknown: VS, PS, CS; cb2 another constant buffer (not counted): VS, PS,
+  CS[: first ... with "cb2 = name"]; cb2 not named (no RDEF, or none at b2; VS not counted): VS n (t a TEXCOORD from the
+  rows, s SV_Position), PS, CS[: first ...: no RDEF | its RDEF has no constant buffer at b2, rows read | cb2 indexed];
+  bytecode not readable u`. **Pass: k + u = 0 + 0** (review: u = PS / CS reading the rows with cb2 NOT named -- 481 of
+  600 live material PS have no RDEF and the two CS are probably not container shaders, so a stripped reader must not pass
+  by dropping out of k; u > 0 = save that bytecode for offline reading). The VS figures drop: the stripped material
+  families land in "not named". Checked offline (a scratch build, not shipped): the forge's 10,512 VS -> 2,304 readers (exactly the disassembly's
   1,940 + 364), all into a TEXCOORD, none into SV_Position; its 7,011 PS -> 0; the container's 2,423 -> 148 VS (26 + 38 +
   84), no other stage; nothing unreadable. (Without the branch join -- writes inside a branch never clearing -- 464 VS
   falsely "wrote SV_Position from the previous camera".)
@@ -9141,6 +9329,28 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
   -- turn off" when both are on (B1 zeroes MaxViewDepthParams.x: the TAA never reads t14 and the fix is invisible).
 - With it: "AER: bent-normal history off" when the census shows SSBN running. "TAA history in motion" is independent.
 
+### Live: the first session (bpvr.log 2026-12-18 16:05-16:15; noted 2026-12-18, later)
+- In force: the row Off, B1 on (motion vectors ignored in 641 of 641 AER TAA runs), `TwoViewJitter` Off. AER only
+  16:11:22.7-16:11:40.6 (one full 10 s line, two partial), player standing still (0.0 mm a frame), head moving. So
+  nothing was written and the hands / gun weren't tested; DLSS didn't run in AER then either (it does since the later
+  2026-12-18 build: DLSS / DLAA, DLSS in AER).
+- **The game fits the model:** the AER sample `@64 = @32 of the last frame (seq-1, the other eye) bit-exact in 465` (465
+  of 465); A = D = N = 37443 (100%, E 36802 = 98.3%); two-view check (b) 99.6-100% in every window and the sample's
+  seq-1 bit-exact in every upload.
+- **The mod's S was wrong (the odd upload, above):** stale 37443 of 37443, would patch 0; "older 641" = one upload per AER
+  frame, finding S in its own frame update. Two-view diagnostic A: a = 0 in all 38 lines, @576 registers 2-3 off by
+  1.1e6-2.06e9 ulp, the probe "-" (once 31544 px) -- its "predicted" set was only the odd upload (about 1 in 58, = the TAA
+  runs a view). Fixed by the new S rule (Values, above) and the 8-frame store; the stale counts now say which test fired.
+- **Diagnostic C passed:** at the bind 1923 main view (patched 0), not main view 0, never uploaded through the hooks 0
+  (nothing bound 1282, two of five binds a frame); uploaded under the G-buffer 1031 main view of 1069; t14 IS RT5, RT5 34
+  (R16G16_FLOAT) 3840x4320. A patch would reach the velocity shaders.
+- **Diagnostic D failed k = 0** on two unnamed compute shaders (CS 522FF70E73B43AF4, CS B89143F39F838C22, made from
+  16:06:33, before stereo), PS 0 of 4289; hence the RDEF check (above). VS: 1300 of 5916 read the rows, 1298 into a
+  TEXCOORD, 2 into SV_Position (best effort; none offline).
+- The source kind flipped for one frame in both views at 16:07:48 and 16:07:59 (near 0.01 -> 0.1 and back) and was
+  relearnt at once; otherwise learnt once per stereo start. Check (b) loses 115-242 uploads in windows with a DLSS switch
+  (two-view paused 0.5-1.5 s).
+
 ### Open (live)
 - Diagnostic A's figures: @64 bit-exact (gate (a) rests on it), @576 within 2 ulp, the probe < 0.01 px, one source kind.
 - Gate (b)'s tolerances (registers 2-3 within 2 ulp; registers 0-1 1e-6 relative, |k| <= 0.01): if the game's @576 differs
@@ -9158,8 +9368,8 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
 - @512 can't be bit-exact (about 1 ulp on a world-space float matrix: ~0.25 mm at km coordinates); it feeds only the
   per-draw family, grass and wires.
 - The ring keeps 12 entries: value 2 and "player moved" need S's and seq-1's entries still in it (normal AER pacing).
-- With same-eye vectors: SSBN (history off with the row), motion blur over two frames; a future DLSS in AER would want
-  these vectors.
+- With same-eye vectors: SSBN (history off with the row), motion blur over two frames. DLSS in AER (2026-12-18, later;
+  the DLSS section) takes these vectors through t14 when B1 is off; with B1 on it gets the camera's motion only.
 
 ### Files
 - Changed: aerconst.cpp / .h (`PassUpload`, the MV section, `SamplePass`, `NoteViews`' player, `OnUpload`'s dst and the
@@ -9168,3 +9378,469 @@ in this test build. This is phase C of "AER image path and temporal effects" (no
   `ScanPrevCamera`, its line), dxbc.cpp / .h (`ReadsCbRows`), settings.h / .cpp, default_settings.h.
 - Built with build.ps1 (no warnings or errors): dxgi.dll 3,025,408 bytes, imports d3d11, USER32, GDI32, KERNEL32 and
   ADVAPI32 only. Not deployed.
+
+## Frame synthesis (2026-12-19; built, not deployed, untested)
+
+User: "So motion smoothing doesn't say disabled, it says not supported. So I would first see if we can support motion
+smoothing for steamvr, and if not then go ahead and create frame synthesis". Verdict: SteamVR's Motion Smoothing can't
+be had on this setup, by the mod or by a setting, so the mod extrapolates its own frames. Basis: a design (readers on
+vr_runtime.cpp's worker, the stamps, the hand-off slots, the AER pair texture, hudeye.cpp, dlss.hlsl MotionCS; SteamVR's
+own logs, openvr.h and vrlink's settings), a build spec for milestones 0 (measurement) and 1 (camera warp) only, two
+implementers (CORE: fs.*; PLUMBING: the call sites), then a review and fix pass. Settings `FrameSynthesis`,
+`FsMaxAheadMs`, `FsRigDepthM`, `FsHudMask`, `FsAerAlignEyes`, `FsDebugView`, `ResubmitHeld`. No game code, game
+address or game call is involved: d3d11 and OpenVR only, plus the existing `stereo::` / `taa::` getters.
+
+### Facts: the headset path (2026-12-19)
+- **Steam Link, not Quest Link.** `C:\Steam\logs\vrserver.txt`: "Driver 'vrlink' started activation of tracked device
+  ... 'VRLINKHMDQUEST3'" and "Using existing HMD vrlink.VRLINKHMDQUEST3" in every session (09:08:57, 09:19:54,
+  10:45:42); `vrcompositor.txt`: "Headset is using driver direct mode" (GPU named there: RTX 4090). The mod's line
+  `SteamVR: headset driver "oculus", model "Oculus Quest3", 90 Hz; motion smoothing supported no, enabled no; app
+  throttling supported yes` (bpvr.log 09:19:56.257): "oculus" is `Prop_TrackingSystemName_String`, which vrlink
+  reports. Now also `Prop_RegisteredDeviceType_String` (openvr.h 467): "vrlink/..." Steam Link, "oculus/..." Meta's Link.
+  The README's "oculus driver" (Known issues; the 2026-12-16 entry) and this file's 2026-12-16 "Oculus driver" note
+  were the same mislabel: any ASW conclusion drawn from them is void.
+- **"Not Supported" is the driver's answer.** `IVRCompositor::IsMotionSmoothingSupported` ("supported by the current
+  hardware", openvr.h 3847-3853) has no setter. In driver direct mode SteamVR passes
+  `VRCompositor_ReprojectionMotion_Enabled / _ForcedOn / _AppThrottled` (0x100 / 0x200 / 0x400) only "for drivers to
+  optionally respond to" (openvr.h 2216-2219); IVRSettings `motionSmoothing` / `motionSmoothingOverride` /
+  ForceInterleavedReprojectionOn only set those flags; `drivers\vrlink\resources\settings\default.vrsettings` (and its
+  schema) has no motion smoothing key. SteamVR 2.19's per-app "Not Supported" is only the new label for this.
+  vrcompositor.exe's own Motion Smoothing (NVIDIA optical flow / LiquidVR passes) runs only when the driver offers it;
+  Valve documents it for Steam Frame.
+- **Other connections swap in the headset maker's synthesis, not SteamVR's.** Quest Link: Meta's ASW (on by default,
+  starts on missed frames, half rate). Virtual Desktop: SSW on the headset (the last two frames and poses, no depth, the
+  PC at half rate; SteamVR's safe mode currently blocks VD's add-on, vrserver.txt:59). ALVR: none found. Both aim at
+  45 fps at 90 Hz; two-view reaches 33-36. Unverified: whether ASW engages for SteamVR frames on the current Link
+  runtime, ASW 2.0 depth through SteamVR, the exact half-rate behaviour at 72 Hz (Debug Tool 210 reportedly doesn't
+  apply ASW settings against runtime 208).
+- **Resubmit hides every late frame.** The worker submits the held slot on every WaitGetPoses pass (vr_runtime.cpp
+  RunSession), so SteamVR counts 0 late and 0 reprojected frames: a late-frame-triggered synthesis (ASW Auto, SSW
+  Automatic, Motion Smoothing) would never start, and a forced one would extrapolate between submits of the same image.
+  `ResubmitHeld` (on = as before) is the A/B switch.
+- **The two-view ~69 Hz lock** (bpvr.log 09:33-09:37, 90 Hz): two-view 33-36 fps, each image up exactly 2 compositor
+  frames (the "held" bucket 2 in about 97% of samples), 1993-2134 presents / 30 s (66-71 Hz); AER 51-54 fps, 2650-2683
+  presents / 30 s (~89 Hz), each pair 3 or 4 frames in turn. Cause unknown; the M0 frame-timings line is there to find
+  it. Leading guess: GPU contention (two-view is GPU-bound, its real Present blocks about 3 ms). vrlink's
+  `C:\Steam\logs\vrlink_aftm_*.csv`: present to predicted display about 44 ms (matches the 0x44 prediction flag).
+- **Consequence:** head rotation is already corrected every headset frame (SteamVR / the Quest, from the submitted
+  pose); what steps at the image rate is game-driven motion: stick turn (120 deg/s = 3.5 deg steps at 34 fps), walking,
+  hands and gun, NPCs. Synthesis supplies only that. Two-view gets at most one made frame per image (~69 Hz) unless the
+  lock is fixed; AER gets 2-3 per pair and an even cadence.
+
+### Design (M1: camera warp)
+- **Where:** vr_runtime.cpp's worker (RunSession), its own D3D11 device. Every stereo pass with a held image calls
+  `fs::WorkerPass`. `Output` -> `SubmitHeld(compositor, own, image)` (only `tex.handle` differs: same bounds, same pose
+  `stamp.head`, same flags) then `fs::AfterSubmit` (Flush). `Held` -> the held slot when the image is new or
+  `ResubmitHeld` is on, else nothing.
+- **Motion:** every view is B * H (H the raw headset rotation; B the game's part: stick yaw W, seat / vehicle, head-bone
+  animation, body turn). B_r = R(eye 1's camAxes) * conj(H_r), the `g_handBasisB` identity (stereo.cpp). The warp
+  holds B's motion and the eyes' centre's motion only, never H; the frame goes out with the record's own render pose, so
+  the runtime still corrects H.
+- **World layer:** backward gather: the rotation-only inverse (exact for any turn, no depth), then the translation's
+  surface searched against a half-res nearest depth (Translate, Maths); bilinear over WORLD taps only, renormalised;
+  under 0.1 px the source texel exactly (DLAA's sharpness on still areas).
+- **Held (the source pixel, exact):** HUD (back-buffer alpha > 0.5/255 with `FsHudMask` 1); the optic (magnified: the
+  eyepiece disc x 1.05; holographic: a circle around the dot only, the window's world warps); RIG (aux texel negative =
+  wrote velocity, nearer than `FsRigDepthM`; at any depth when seated in a vehicle or in Third Person).
+- **Holes:** a world sample whose taps are all held -> the farther of the first WORLD pixels along +- the motion (2 px
+  steps, 32 each way); an occluded ray -> from its edge, the far side first: the first WORLD pixel deeper than 1.05 x
+  the edge; none found -> the source pixel (unfilled). Outside the rendered rectangle (and above the row trim) ->
+  clamped to its edge, counted "out of frame".
+- **Timing:** Delta = now - tFirst (the pass where the image was new; `in.now` = perf::Now() right after WaitGetPoses),
+  clamped to min(FsMaxAheadMs, interval); per-eye tau clamped to [0, 0.15 s]. A new two-view image (Delta < 0.5 ms,
+  no alignment, no debug view) -> Held with no dispatch.
+- **AER:** the pair's slot stamp is the right frame's with eye 0 merged from the left frame (PublishEyes). With
+  FsAerAlignEyes both eyes' rotation moves by (t_r - t_l) + Delta (the right eye of a pair reuses the left frame's
+  rotation: stereo.cpp pairRot / hbPairRot; the design had only the left eye moving), the left eye's position by
+  (t_r - t_l) + Delta, the right's by Delta; so every AER pass synthesizes, a new pair's first too.
+- **Skip rules** (in order; the held image, counted by reason): flat (`!valid`, `!stereo`, `fsTime` 0); scene
+  (kFsFlagScene in r or p); recenter; gap (no p, p not stereo, AER <-> two-view, interval outside [2, 100] ms,
+  teleport); vehicle change (the transition flag, or the Seated bit differs); too fast (> 720 deg/s or > 20 m/s); no
+  inputs (slot format not 28 R8G8B8A8_UNORM, no aux held, a camera invalid, no depth view); GPU busy (the previous
+  synthesis's end timestamp not ready with DONOTFLUSH -> its output again when made from this image, else Held).
+- **Not in this build:** M2 (controller poses in the stamp; per-controller capsule ownership, the held weapon on its
+  two-hand aim pose, a depth-tested rigid forward splat with a 2x2 footprint), M3 (object motion from t14 at half res,
+  two-view only), M4 (content-time pacing, Catmull-Rom, better hole fill, positional head correction, scope parallax,
+  worker GPU priority through D3D11On12 or a high-priority D3D12 queue). Rejected: interpolation (NVIDIA optical flow
+  FRUC, DLSS Frame Generation): one image interval (29-38 ms) more latency, worst for the hands and gun.
+
+### Interfaces
+- **fs.h (CORE):** `Wanted` (kFrameSynthesis != 0 and not failed), `CaptureWanted` (Wanted and `vr::IsConnected`),
+  `Disable(why)` (off for the session: C10 + the note). RECORD: `NoteTaaConstants(d, 192)` (aerconst.cpp TaaUpload,
+  after its B1 rewrite: thread-local, tagged with the run's `RunJitter::seq`), `AfterTaaDraw(c)` (hudeye.cpp
+  `AfterTaaDrawAll`, after `dlss::AfterTaaDraw`, in Draw / DrawIndexed / DrawInstanced / DrawIndexedInstanced).
+  PRESENT: `OnPresent(device, stamp, bbW, bbH)` (first in PublishEyes, every Present while connected, flat too),
+  `AuxDesc`, `CaptureForPublish`. WORKER: `WorkerShareTest` (SyncOwnSlotsLocked after the device exists, and at each
+  WorkerPass), `WorkerPass(WorkerInput, &out)`, `AfterSubmit`, `WorkerShutdown` (before the worker device is released).
+- **Threads / devices:** record threads on the GAME device (any deferred context or the immediate one; `g_capMutex`
+  only to copy and AddRef the capture objects); the Present thread on the GAME device's immediate context; the worker
+  on the WORKER device's immediate context. Shared: atomics (failed, the aux format, the test texture's handle, the
+  capture counts) and the keyed-mutex textures. Every D3D call fs makes runs inside `dlss::Guard`; `dlss::InOwnWork()`
+  stays the first test in every detour (AfterTaaDraw tests it first).
+- **FrameStamp (vr_runtime.h):** `fsTime` (perf::Now at the frame callback; 0 = the no-head stamp), `fsEyeRotTime[2]` /
+  `fsEyePosTime[2]` (the callbacks each eye's rotation / position came from), `fsCentre[2][3]` (camPos less the eye's
+  own offset turned with the view, after AerPairStep), `fsHeadSeq`, `fsFlags`, `fsTrimTop` (k / H), `fsAuxValid`,
+  `fsHaveScopeLeft` / `fsScopeLeft`. Flags: Scene 1, Recenter 2, Vehicle 4 (Seated), Teleport 8 (the position chain broke
+  or jumped > 25 m/s), VehicleTransition 16 (Boarding / Leaving), ThirdPerson 32 (`!FirstPersonFeatures()`, review).
+  Filled in stereo.cpp UpdateEyesLocked; PublishEyes merges the AER left frame into the pair's stamp (eye 0's camValid /
+  camPos / camAxes / camTan / fsCentre / times, the flags OR'd, its optic).
+- **Aux slots (vr_runtime.cpp Slots / OwnSlots):** per colour slot an aux texture from `fs::AuxDesc` (AW x AH, R32_FLOAT
+  or the R8G8B8A8 bit-cast, BIND_SHADER_RESOURCE, MISC_SHARED_KEYEDMUTEX, legacy GetSharedHandle), made in the colour
+  slots' remake (same generation: turning FS on remakes the slots once). Present copies it only inside the colour's
+  key-0 window: `AcquireSync(0) || AcquireSync(1)` (self-heal; the slot is Writing, so the worker can't hold it) ->
+  CopyResource(aux, capture) -> `ReleaseSync(1)`; `fsAuxValid` = that. Worker: recycle Acquire(1) / Release(0) when
+  fsAuxValid; take `heldAux = fsAuxValid && Acquire(1)`; the previous slot's aux released before its colour; teardown
+  and generation change likewise; `in.aux` only while heldAux. fs never touches a key. A failure: `fs::Disable`, the
+  colour slots stay.
+- **Capture (GAME device):** `g_cap` AW x AH in the aux format, UAV | SRV, no misc, one half per eye. Per-frame
+  attribution (review): the record threads count each eye's captures; every OnPresent closes a frame. Two-view wants
+  both eyes in this frame; AER (published at the pair's right frame) the right eye in this frame and the left in the
+  frame before, which must have been the pair's left frame; and the capture objects' current gen. Else nullptr: the
+  slot's aux isn't written, `fsAuxValid` false, "no inputs".
+- **hudeye.cpp:** `DlssNoteDraw` returns `fs::CaptureWanted() && IsTaaDraw(...)` when DLSS isn't wanted, so the TAA
+  draw is found with DLSS off. `IsTaaDraw` needs `taa::CurrentRunJitter` (Hook3's run): the game's AA and "TAA history
+  per eye" (the TAA object's shadow vtable) must be on.
+- **sharpen:** constant [6] = `fs::Wanted() ? 1 : 0`; sharpen.hlsl then keeps the source alpha (the HUD mask), else 1.
+- **vr_runtime.cpp, the rest:** the connect line's registered type; `GetFrameTimings` every 1 s into 30 s sums (only
+  frames at least two older than the newest, each once: review), the L2 line after "SteamVR compositor (30 s)";
+  `passStart = perf::Now()` after WaitGetPoses; the BPVR_DETAIL "worker:" line counts synthesized frames and passes
+  without a submit.
+
+### Maths
+- **Conventions:** world / rig right-handed, metres, +X right, +Y forward, +Z up; camPos double (differences in double,
+  then float). `Mul(a, b)` applies b first. `R_e = FromBasis(camAxes[e])`: camera-local (x right, y forward, z up) ->
+  world. camTan[e] = (hl, hr, vb, vt), up-positive, over the whole eye half (also above a trim); eye-half uv: tx = hl + u
+  (hr - hl), ty = vt - v (vt - vb) (scopeview.cpp Project); a camera-local direction d has (tx, ty) = (dx / dy, dz / dy).
+  Texture: eye e at x in [e halfW, (e + 1) halfW), rendered rows [k, H), k = round(fsTrimTop H) (AER 0). Aux: EW2 =
+  (halfW + 1) / 2, AH = (H + 1) / 2, AW = 2 EW2; texel (ax, ay) of eye e at x = e EW2 + ax covers pixels 2ax..2ax+1 x
+  2ay..2ay+1; value = the nearest view depth (m), negative = wrote velocity, 0 = no data; packed byte i = (asuint >> 8i)
+  & 255.
+- **Per new image r against the previous p:** B_r = Normalize(R_1(r) conj(H_r)), H = `PoseFromOpenVR(stamp.head)`;
+  dq = Normalize(B_r conj(B_p)) (w >= 0), angle = 2 atan2(|dq.xyz|, dq.w), omega = axis angle / dtRot with dtRot =
+  r.fsEyeRotTime[1] - p.fsEyeRotTime[1]; v = (r.fsCentre[1] - p.fsCentre[1]) / dtPos with dtPos from fsEyePosTime[1];
+  interval = dtPos.
+- **Per eye:** tauRot_e = align ? (t_pos1 - t_rot_e) + Delta : Delta; tauPos_e = align ? (t_pos1 - t_pos_e) + Delta :
+  Delta; each [0, 0.15 s]. dB_e = FromAxisAngle(axis, |omega| tauRot_e); off_e = camPos[e] - fsCentre[e] (treated as 0
+  when >= 0.5 m: an unfilled centre); dP_e = v tauPos_e + (dB_e off_e - off_e); M_e = R_e^T dB_e R_e (a target-camera
+  direction -> the source camera's; its rows go to the cbuffer); Dp_e = R_e^T dP_e (the target eye in source-camera
+  axes); translation on when |Dp| > 1e-4 m. Why: view' = dB B H with H unchanged; the eyes turn about their centre
+  (stereo.cpp `pos = anchor + headOffset + Rotate(headRot, eyeLocal)`), so the target eye is C + v tau + dB (P - C).
+- **Output pixel (FsSynthCS):** d_t = (lerp(hl, hr, u), 1, lerp(vt, vb, v)); d_s = M d_t (d_s.y < 0.01: out of frame);
+  uv_inf = ToUv(d_s). Translation: along X = Dp + lambda d_s the source uv is linear in w = 1 / X.y: uv(w) = uv_inf + w g,
+  g = ((Dp.x - Dp.y d_s.x / d_s.y) / (hr - hl), -(Dp.z - Dp.y d_s.z / d_s.y) / (vt - vb)). The march: w from
+  1 / max(0.4, Dp.y + 0.4) down to 0 in at most 12 steps about 6 px apart (`kMarchSteps`, `kMarchStepPx`,
+  `kMarchNear`), plus a probe at w = 1 / (the depth under the ray) so an edge's last pixels aren't stepped over;
+  "behind" = w depth(uv(w)) <= 1 (off the source frame: in front). The first front -> behind step is bisected 4 times:
+  a hit when the surface is met within 2% of the bracket, else an edge (the march goes on and may hit something
+  farther). No hit: the far end's 3 fixed-point steps (w = 1 / depth), kept when they settle (w z within 2% of 1),
+  else OCCLUDED (filled from the edge's far side, along +g). A surface nearer than the march's start: the fixed-point
+  steps from there. About 18 depth loads per moving world pixel (the spec's 3 fixed-point steps: 4).
+- **Depth(uv):** aux texel (e EW2 + clamp(floor(u halfW / 2)), clamp(floor(v H / 2))), point sampled: |a|, or FAR 1e4 m
+  for 0 (no data, the sky) and for rig texels.
+- **Capture (FsCaptureCS, right after the TAA draw):** FullRes = TAA floats 20-21, LowRes = 24-25 (cb5, dlss.cpp's
+  indices); k = H - FullRes.y; eye pixel (x, y) -> low-res texel min(floor((x + 0.5) Low.x / Full.x), floor((y - k + 0.5)
+  Low.y / Full.y), Low - 1); t15.x is linear view depth in metres (dlss.cpp ClipZDecides accepts its conversion only when
+  1 m and 1 km fall inside 0..1), valid in (1e-4, 1e30); moving = any |t14.xy| != 0; value = the nearest valid depth of
+  the 2x2, negated when moving, 0 when none. Accepted when |FullRes.x - halfW| <= 1, FullRes.y <= H, Low <= Full, all
+  >= 16 (else "size"). Eye: AER `rj.eye` when `rj.aer && rj.eyeDetected`; two-view the main view 0 / second view 1 from
+  the pair stored at the last two-view Present.
+- **Scope disc (CPU, per eye; AER eye 0 from fsScopeLeft):** magnified: C = Project(lens), a = Project(lens + lensRight
+  r) - C, b = Project(lens + lensUp r) - C, the inverse of [a b], limit |st|^2 <= 1.05^2; holographic: a circle of
+  radius rU = max(4 dotRadius, the reticle's half width) around Project(zero), dotRadius = tan(dotMoa / 60 x 0.5 deg) /
+  (hr - hl); off when the projection fails (behind the eye, edge-on).
+- **Freeze (debug view 4):** the held colour and depth, its record and motion copied at the start of each 1 s cycle;
+  Delta = now - cycleStart (no interval clamp, tau [0, 1.15 s]); the frozen view also turned by G = B_f H_now conj(H_f)
+  conj(B_f) (folded into dB), since the output goes out with the current held stamp's pose; head position not
+  corrected; tint fraction Delta / 1 s.
+
+### Shaders (shaders/fs.hlsl, cs_5_0, 8x8; build_fs.cmd -> fs_capture_cs.h, fs_capture_packed_cs.h, fs_unpack_cs.h, fs_synth_cs.h, fs_alpha_cs.h)
+- FsCaptureCS / FsCapturePackedCS (t0 = the TAA's t14, t1 = its t15; u0 R32_FLOAT, or R8G8B8A8_UNORM holding the float's
+  bytes); FsUnpackPackedCS (the packed aux -> the worker's R32_FLOAT, once per image); FsSynthCS (t0 colour, t1 depth, u0
+  output, u1 8 outcome counters reduced in groupshared, only on the one counted synthesis a second; z = eye,
+  Dispatch((halfW + 7) / 8, (H + 7) / 8, 2)); FsAlphaStatsCS (every 4th pixel of rows >= k, 76 uints). cbuffers 48 /
+  16 / 304 / 48 bytes, mirrored in C++ with static_assert.
+- The capture is recorded on the TAA draw's own context: CS shader (with class instances), t0-1, u0 (put back with
+  initial count -1) and b0 (an ID3D11DeviceContext1 ranged bind) saved and restored; UpdateSubresource of the whole
+  48-byte DEFAULT buffer (legal on a deferred context); Dispatch((EW2 + 7) / 8, (AH + 7) / 8, 1).
+- Worker objects, made lazily: 2 ping-pong outputs (W x H slot format, UAV | SRV, MISC_SHARED; no-misc fallback,
+  logged), a timestamp ring of 4 {disjoint, 2 timestamps}, a counter read-back ring of 2, an SRV cache keyed by
+  (texture, generation). The big textures (outputs, unpacked depth, freeze copies) are released while FS is off.
+
+### Diagnostics
+- **M0, whatever the setting:** L1 at connect `SteamVR: headset driver "%s" (registered type "%s"), model "%s", %.0f Hz;
+  motion smoothing supported %s, enabled %s; app throttling supported %s`. L2 every 30 s `SteamVR frame timings (30 s,
+  two-view|AER|flat, N frames)`: app loop, Submit avg / max, WaitGetPoses called and new poses ready after the vsync,
+  compositor GPU avg / max, idle CPU, transfer latency avg / max, mis-presented, dropped, frames shown more than once,
+  resubmit on / off. C1 / C2 the shared R32_FLOAT test (game side made / FAILED -> bit-cast at once; worker opened
+  yes / NO, keyed mutex ok / FAILED -> "R32_FLOAT" or "R8G8B8A8 (bit-cast)"). C9 once per connection per eye, on the
+  first stereo held image at least 20 s after the connection's first non-scene stereo pass (read back with DO_NOT_WAIT
+  for up to 2 s): `frame synthesis: back-buffer alpha (left|right eye, one two-view|AER image; HUD per eye, SMAA,
+  sharpening, alpha kept): 0 / 1 / other %; in the HUD box (its % of the eye; from kHudOffsetX / Y and kHudScale) ...;
+  outside ...; non-zero by area (per mille, 4x4, rows top to bottom)`. "alpha kept" = no only with sharpening on and FS
+  off. The HUD polarity hypothesis: README History "Changes after the fourth test" and vr_runtime.cpp's ALPHA note (3D
+  content composited into menus has alpha 0).
+- **FS on:** L3 / L4a / L4b (aux slots made / opened on the worker / FAILED); C3 capture texture; C4 first depth capture
+  (two-view / AER, eye, low / full sizes, rows above, t14 / t15 formats and sizes); C5 (Log level 2, 10 s) captures per
+  eye and skips (flat, no eye, no constants, size, no bindings, no texture); C6 outputs (shared / "not shared: shared
+  creation failed"); C7 first synthesized frame (two-view / AER, ahead ms, turn deg/s, camera m/s); C8 every 5 s
+  `frame synthesis (5 s, <mode>|Freeze on one image, two-view|AER)`: new images, synthesized (per image, most), ahead
+  avg / max and clamped, skips by reason, GPU ms avg / max (timed) and late, game turn and camera speed avg / max,
+  pixel shares on one synthesis a second (rig, HUD, scope, holes and unfilled, out of frame); C10 OFF for the session;
+  C11 an unsupported back-buffer format; L5 (Log level 2) `worker: loops, submits (synthesized, passes without a
+  submit), frames dropped`.
+- **Note `gFsNote`:** "off" / "on: waiting for stereo" / "on: waiting for the depth textures" / "%.2f per image, GPU
+  %.2f ms, %d late (5 s)" / "OFF: why" / "back buffer format N not supported".
+- **Debug views (`FsDebugView`; any of them also synthesizes new images, Delta 0):** 1 Masks (rig 50% red, HUD green,
+  scope blue, hole filled magenta, unfilled white, out of frame 50% yellow), 2 Motion (rg = 0.5 + disp / 64, b = hole),
+  3 Ahead tint (rgb x lerp(1, (1, 0.8, 0.55), Delta / FsMaxAheadMs)), 4 Freeze on one image.
+- **GPU timing:** D3D11 timestamp queries around every FsSynthCS dispatch, read with DONOTFLUSH and never waited on
+  ("late" = the previous one not finished at the next pass). It replaces the design's M0 "dummy 33 Mpx pass".
+
+### Settings (left column, group "Frame synthesis" after Rendering's NearClip; Column::Technical; new keys; Choice names append-only)
+- `FrameSynthesis` Choice 0-1 (`kFrameSynthesisNames`: Off / Camera (turn + walk); later "Camera + hands", "Camera + hands
+  + objects"), note `gFsNote[96]`; `FsMaxAheadMs` 35 (0-60 ms); `FsRigDepthM` 1.8 (0.3-2.5 m; review: was 1.3);
+  `FsHudMask` 1 (Off / Back-buffer alpha); `FsAerAlignEyes` 1; `FsDebugView` 0 (Off / Masks / Motion / Ahead tint /
+  Freeze on one image). EntryVisible hides the sub-rows while FrameSynthesis is 0.
+- `ResubmitHeld` (Rendering, after RenderPoseLagFrames, Toggle, on): "off: only new images -- for Meta ASW / VD SSW
+  tests". With it off a pass without a new image and without a made frame submits nothing.
+- default_settings.h: added by hand in the first chunk (`ResubmitHeld=1` after RenderPoseLagFrames; the six FS keys
+  after NearClip, `FsRigDepthM=1.8000`); not regenerated; `configs/defaults-2026-12-18` untouched.
+
+### Review fixes (2026-12-19, before any test)
+1. **Translation:** the spec's 3 fixed-point steps from the rotation-only uv kept near silhouettes at the background's
+   parallax and never found a disocclusion. In a CPU model of the shader steps against ray-traced scenes (crate, pole,
+   ground, side wall, near wall; strafe, forward, back, with and without a turn), a 1 m crate strafed past at 7.25 cm had
+   473 pixels across the sampled rows more than 2.5 px off, by up to 43 px. Replaced by the near-to-far march (Maths):
+   visible pixels within 0.1 px except about a 2 px band at silhouettes, 90-100% of disoccluded pixels found.
+2. **Rig hold:** seated (kFsFlagVehicle) or Third Person (kFsFlagThirdPerson) -> Params.x = 1e30 (every moving pixel
+   held; no shader change). `FsRigDepthM` 1.3 -> 1.8 m (the own feet are 1.4-1.65 m away looking 60-90 deg down).
+3. **CaptureForPublish:** "both eyes within 250 ms" let an eye whose capture was skipped go out with its previous
+   frame's depth and rig mask, marked valid (tens of pixels off during a turn); now per-frame attribution (Interfaces).
+4. **GetFrameTimings:** only frames at least two older than the newest are summed, each once.
+
+### Open (live)
+- Everything: untested in game. M0 first (FS Off), then M1.
+- The two-view ~69 Hz lock's cause (L2), and whether a synthesis at normal priority lands in time under the game's GPU
+  load (C8 GPU and late, L2 dropped). If it's contention: a high-priority queue for the worker (M4); whether NVIDIA
+  honours it with HAGS off (vrserver: HAGS Off) is unverified.
+- The HUD mask's polarity (C9): alpha > 0 = HUD is the hypothesis. Wrong = everything held (safe, no warp); then a new
+  `FsHudMask` value (append-only).
+- The aux format (C1 / C2): legacy-handle sharing of R32_FLOAT is untested; the bit-cast fallback costs one unpack per
+  image.
+- The capture assumes the TAA rectangle is the eye's rows [k, H) with k = H - FullRes.y (anything else counted as
+  "size"). Per-frame attribution assumes frame N's TAA runs are recorded between Present N-1 and N (as the two-view eye
+  attribution does); a Present with stamp.skip doesn't call PublishEyes, so its captures merge into the next frame's.
+- Holding every moving pixel when seated relies on the game writing velocity for the player's vehicle (unverified).
+  Moving NPCs within FsRigDepthM (all of them when seated or in Third Person) and alpha-tested foliage that writes
+  velocity are held and shear on turns until M3; unskinned gun parts that write no velocity would warp with the world.
+- The march: about 18 depth loads per moving world pixel (C8 GPU must stay under 1 ms; knobs in fs.hlsl); features
+  thinner than one step (~6 px) can be missed; surfaces nearer than 0.4 m use the fixed-point steps; about a 2 px stretch
+  at silhouettes (the half-res nearest-depth widening).
+- `kOutputs` = 2: raise to 3 if SteamVR is seen reading an output late (tearing). MISC_SHARED + UAV outputs may be
+  refused by a driver (C6 says which).
+- The note can read "on: waiting ..." for up to 5 s after synthesis starts, until the first C8.
+- Freeze: a two-view <-> AER switch mid-cycle restarts the cycle; head position isn't compensated.
+- Head bob (head bone) and turn start / stop overshoot, bounded by the interval clamp.
+
+### Files
+- New: fs.h, fs.cpp, shaders/fs.hlsl, shaders/build_fs.cmd, shaders/fs_capture_cs.h, fs_capture_packed_cs.h,
+  fs_unpack_cs.h, fs_synth_cs.h, fs_alpha_cs.h.
+- Changed: vr_runtime.h / .cpp, stereo.cpp, hudeye.cpp, aerconst.cpp, sharpen.cpp, shaders/sharpen.hlsl and
+  sharpen_ps.h, settings.h / .cpp, default_settings.h, build.ps1 (fs.cpp after dlss.cpp).
+- Built with build.ps1 (no warnings or errors): dxgi.dll 3,154,944 bytes, imports d3d11, USER32, GDI32, KERNEL32 and
+  ADVAPI32 only. Not deployed.
+
+## Phone watch and hand item browser (2026-12-19; built, not deployed, untested)
+
+User: "Build the phone watch, ideally I'd like to be able to move through the array of hidden meshes and identify them
+one by one". The intel INVESTIGATE animation shows a phone. The goal is to find which pooled hand item it is and how the
+game shows it, for a later wrist phone on the forearm. Code: `phonewatch.cpp` / `phonewatch.h`, plus small hooks in
+`game.cpp` and `hudsrc.cpp`. Data reads and heap writes only: no game call, no write into the image, no inline hook.
+The README has the user's session steps.
+
+### Facts used (the 2026-12-19 investigation)
+
+- **Pooled hand props.** bpvr_meshes.txt (2026-12-11, 596-bone skeleton) has 48 links to the animated owner:
+  - 25 on Prop_RightHand (hash `53135E44`; bone 408 in that skeleton, 400 in today's 588-bone one);
+  - 16 on Prop_LeftHand 104 (`85562B5C`);
+  - 1 on bone 409 (`6B3728DA`, an extra right-hand prop bone);
+  - the gun on 468 (`08B4DDD5`; 460 in the 588 skeleton), the holstered sidearm on 46, 2 on Hips, 1 on Spine1, 1 on
+    Neck.
+
+  The hand-prop entities have vtable `GRB.exe+46A1368` and 2-7 components: mesh `GRB.exe+45E2BD0` + `GRB.exe+468AF20`,
+  some also `4645E28` (their own animated owner), `4646950` (clip sampler) and `4646070`. They exist while the hands are
+  empty, and between dumps they follow the hands. **Likely** pooled. A per-action spawn like the dropped magazine is
+  not ruled out.
+- **Layout read** (confirmed by the existing readers):
+  - entity component list: `[e+0x90]`, u16 count `+0x9A`;
+  - mesh component, 0x60 bytes: `+0x38` handle record, `+0x40` render node, `+0x58` u16 flags, `+0x5A`, `+0x5C`;
+  - handle record: `+0x10` mesh resource id, `[rec]` the resource object, `+0x0C` bit 31 loaded, low 24 bits refs;
+  - render node: `+0x74` low 3 bits LOD, `+0x84` bit 31 "in range";
+  - `468AF20` component `+0x38` (the dump's last qword) points to another prop entity (#1 -> #16, #16 -> #33, #4
+    right hand -> #3 left hand). Props are chained in sets or pairs; meaning unknown.
+- **The hide is not the known bits.** Every pooled prop's mesh flags `+0x58` are `0x00A1`, the same as the visible
+  holstered sidearm. Body pieces are E1 (shown) or E5 (hidden). So neither the game's hide bit 0x02 nor the ADS bit 0x04
+  hides them. Render node `+0x84` bit 31 is clear on 24 hand-prop pieces and set on 19, with the same split in all three
+  dumps. Every body piece has it set, the hidden E5 ones included.
+- **The show / hide slot** is mesh vt+0x1E8 = `GRB.exe+602A30` (dump `0x7ff6174c0000 + 602A30 = 0x7ff617ac2a30`;
+  analysis/mesh_component_vt.txt slot 61), (comp, show). It:
+  1. calls the resource object's vt+0xD8(show);
+  2. when entity `+0x128` != 0 and (`+0xB0` bit 19 clear or `+0x18` != 0), sets `+0xE8 |= 1<<32` on another object;
+  3. calls `GRB.exe+61DAE0` (dump `0x7ff6174c0000 + 61DAE0 = 0x7ff617addae0`) with (comp, show ^ 1), the `+0x58` bit
+     0x02 setter;
+  4. clears `+0x58` bit 0x04 when showing.
+
+  Untested hide candidates: entity `+0x128`, `+0xB0` bit 19, `+0x18`, mesh `+0x5C`, and the `468AF20` component.
+- **Prompt and action.** The game's 'INVESTIGATE' is loc id 23713; its interaction id is unknown. Two X-press action
+  classes with input id 0x100 are not named yet: `484DB80` (ran 3171 ms) and `4A39718` (1.7-4.7 s, often with `4848008`
+  interact / loot). Theater never played in gameplay, so the investigate is likely an action-manager action.
+- **Placement** (existing): an attached entity's node is rebuilt from its bone every frame, so a node write never
+  holds. Re-pointing the gun's link did nothing. The GUN DRIVE is the proven route.
+
+### The watch (settings `kPhoneWatch`, "PhoneWatch")
+
+- **Arm**: the INVESTIGATE prompt's rising edge, or the "arm now" button.
+  - hudsrc.cpp `PhoneWatchPrompts` passes each merged verb, and each listed entry's verb, to `NotePrompt`.
+  - `PromptFrame` reads and merges the prompts while `WantsPrompts()` is true (the watch on). Nothing new goes to the
+    VR HUD.
+  - It needs the owner's attachment handle (the gun link's `+0x18`; a weapon drawn once).
+  - A re-arm from the prompt waits at least 3 s after a close. With no X press or new action, it disarms after 60 s.
+- **Link scan** (worker threads; MeshListThread's rule): type 2 `[link+0x18]` = the owner's handle, type 1
+  `[link+0x10]` = the player's handle, `[link]` = the entity, `[entity+0x10]` = the link. The first scan per owner handle
+  covers the whole memory (the browser's inventory). Later arms read only the known link regions (96 MB budget a pass).
+- **Objects read every frame**, per prop:
+  - entity 0x200 ('e'); link 0x80 ('l');
+  - each mesh component 0x60 ('m') with its handle record 0x18 ('r'), render node 0x100 ('n') and resource object
+    0x100 ('s');
+  - each other component 0x100 ('c').
+
+  Also the player entity 0x200 ('p') and its component list ('L'). An object's own vtable qword never counts, because
+  the logging copies swap it.
+- **Noise**: 2 s. A dword that changes is excluded. An X press during learning cuts it short ("learning cut short").
+- **The window**:
+  - It opens on the X press (pad bit 0x4000, the pad the game was given) or a new action class from ACTION WATCH's
+    running list that isn't Noise (`4845940`, `4A39150`, `4A39D90`, `4A3A670`).
+  - It closes 3 s after the tracked action ends, after 8 s with no tracked action, and at 15 s at most.
+  - What it logs:
+    - changes of steady int dwords, at most 8 per dword and 400 a window, and up to 100 tagged "(armed, before the
+      window)". Float- or double-like changes (the hands' motion) are counted, not logged;
+    - new links: the link regions every ~5 ms for 2 s, and the whole memory once at +1 s;
+    - new player pieces;
+    - each new action object's first 0x300 bytes, every qword resolved to a prop's entity, link or component, or to an
+      entity by its handle;
+    - every 100 ms, the changed props' node `+0x20` in cm from LeftHand, RightHand, Prop_LeftHand and Prop_RightHand
+      (world positions from the frame callback).
+  - A MID snapshot is taken at +1.5 s or at the action's end.
+- **Slot calls** (RELOAD TRACE machinery):
+  - The components of links on prop bones (bone record type low byte 0x02) go on the logging vtable copies via
+    `game::PwRtTrace`, a heap vptr swap. Animated owners and clip samplers are left alone.
+  - While armed, the first call of each slot per object is logged (300 lines).
+  - In the window, every call of a slot that was quiet in the 1.5 s before is logged (8 each, 400 in all).
+  - vt+0x1E8 is always logged, with its `GRB.exe` stack and its show argument.
+  - The components go back on their own vtables when the watch disarms.
+  - The argument is rdx. `RtMakeThunk` now adds `mov r9, [rsp+98h]` (rdx's home slot), using 167 of the 176 bytes,
+    after the prolog, so the unwind data is unchanged. `RtSlotHit` takes it as its 4th parameter. The reload trace
+    doesn't read it.
+- **Score** per prop:
+  - Fields that change on more props than max(3, 40% of the watched props) count as shared motion and are left out.
+  - Score = 2 x min(int fields, 20) + 3 x min(calls of quiet slots, 10) + 10 x min(show / hide calls, 3) + 10 x
+    min(action pointers, 3) + 10 for a new link.
+  - The candidate is the top score and never the weapon in the hands.
+  - The top 3 get "AFTER" lines: linked or destroyed, pooled or spawned, and whether the best field went back and when.
+- **Learnt field**: a flag on the candidate's own objects.
+  - Only kinds m, n, e, l and c. Never the handle record or the resource object: every instance of the mesh shares
+    them (loaded bit, refcount).
+  - 1-4 flipped bits.
+  - The aligned qword around the dword must not look like a pointer, before or after. Pointer-like means in
+    `GRB.exe`'s image or committed `MEM_PRIVATE` memory.
+  - Rank: a mesh or node field of 1-2 bits first, then the entity's 1-2 bits, then any other 1-2 bits, then up to 4
+    bits. One that flipped back is preferred.
+  - T1 and the browser's method 4 write it on the target prop's matching objects (a 'c' field only on components with
+    the same vtable). When nothing qualifies, an earlier learnt field is kept.
+- Output: `bpvr_phone_watch.txt` per arm (the BASELINE hex dumps, the MID and AFTER diffs, every line; the previous
+  session's is `_prev`). bpvr.log gets at most 8000 lines a session.
+
+### The hand item browser (`kHandItem`, `kHandItemShow`, `kHandItemFront`; live selectors, never saved)
+
+- **Items**: type-2 links on the owner except the weapon in the hands (`LiveGunEntity`).
+  - The order: Prop_RightHand, Prop_LeftHand, other prop bones, the rest; then by bone index, mesh id and link address.
+  - While an item is selected, newly found links go at the end, so the numbers stay.
+  - The row wraps at `gHandItemCount` + 1. Choosing 1 with nothing listed starts the inventory scan.
+- **Show methods** (`kHandItemShowNames`, append-only), written every frame while selected:
+  1. render node `+0x84` bit 31 set on each mesh;
+  2. mesh `+0x58` bits 0x02 and 0x04 cleared (u16);
+  3. entity `+0xB0` bit 19 flipped against the game's value;
+  4. the learnt field.
+
+  The game's rewrites are counted, and those in the first 1 s are reported once.
+- **Bring it in front of me** (game.cpp `PhoneDrivePoint6`, `kDriveFront`): the target is the Head bone's model
+  position + rotate(head x conj(Rz(kRootBaseFacing) x refHead), (0, 0.35, -0.05)), with x right, y forward and z up.
+  This is the HEAD BASE / `g_headBoneRefRot` neutral; against the bare reference the item sat 35 cm to the left. The
+  bone keeps its own rotation.
+- `bpvr_hand_items.txt` ("Write hand item list"): every item, then the "OTHER LINKS" (type 1, on the player entity,
+  or the weapon), with the entity fields `+0xB0` / `+0xB4` / `+0x128` / `+0x148` / `+0x18`, each mesh's flags, node,
+  record and resource, and the methods tried with frames, writes and rewrites.
+
+### The drive and T1-T4
+
+- **The point-6 drive** (game.cpp `PhoneDrivePoint6` / `PhoneDriveCallback` / `PwPutBack`; the GUN DRIVE's pattern):
+  - In `HookedPoint` at `P == kLastEditPoint`, after `ApplyPoseEdits` / `GunMagApply` / `AttachApply`, so the gun
+    drive, the two-hand grip and the arm IK have already read Prop_*Hand.
+  - Only a leaf bone (desc 0), with its hash checked against the live skeleton.
+  - The game's local in `[owner+0x1F8]` is saved and written over; the bone's subtree is mirrored into `[owner+0x200]`.
+  - At IkFrame's callback, before `RestoreGunBone`: the wanted bones' world positions, then the driven entity's node
+    `+0x20` against the target, then the put-back, only where our local is still there. `PwPutBack` also runs on
+    IkFrame's early return.
+- **T2 / T4** (`kDriveForearm`): the target is forearm + 0.7 x (hand - forearm) + forearm rotation x (0, 0, 0.03), with
+  the forearm's rotation. The off side is the left forearm for a right-handed gun.
+- **T3**: link `+0x50` (local x, double) + 0.10 m. It first measures the node against its bone for 250 ms without the
+  write.
+- **T4**: link `+0x20` (hash) and `+0x24` (index) are moved to a spare: a sibling of its bone with the same record type,
+  no children, another hash, and the fewest links. The spare is then driven onto the forearm.
+- Each test runs 3 s on the watch's candidate, else the selected item, never the weapon in the hands. It ends early if
+  the link holds another entity or the item becomes the weapon.
+
+### Write safety
+
+- Each write is a record of address, size, mask, value and original, with where it hangs off: link, entity or component,
+  plus an optional `[chkAt] == chkVal`. Every apply and put-back checks the record again:
+  - link fields need the set's own link to still hold its entity;
+  - entity and component fields need the entity alive (vtable `46A1368` and its `[ent+0x10]` link pointing back,
+    type 1 or 2);
+  - component fields need the component still listed;
+  - node fields need `[comp+0x40]` == the node.
+- Writes are refused in `[GRB.exe, image end)` and below 0x10000. A value is put back only where ours is still there.
+  The browser's show and a test on the same field both keep the game's value as the original.
+- A new player entity or owner: everything is forgotten unwritten, because the objects may be freed.
+
+### Settings
+
+- `PhoneWatch` (Toggle, saved; `PhoneWatch=0` added by hand to default_settings.h, not regenerated).
+- Buttons: `PhoneWatchArm`, `PhoneT1`-`PhoneT4`, `WriteHandItems` (`kPhoneBtn*` bits, `ConsumePhoneButtons`).
+- `HandItem` (Int, its own wrap), `HandItemShow` (Choice 0-4), `HandItemFront` (Toggle). These are left out of Save.
+- Notes: `gPhoneWatchNote`, `gHandItemNote`, `gPhoneTestNote`.
+- `EntryVisible`: "arm now" only with the watch on; T1-T4 with the watch on or an item selected; the method rows only
+  with an item selected.
+- Off: `phonewatch::Wanted()` is a few setting reads; `DriveActive()` and `SlotHookOn()` are one atomic read each.
+
+### Open (live)
+
+- Which action class and prompt id is the intel INVESTIGATE, and which hand holds the phone?
+- Is the phone a pooled prop or a per-action spawn? Which bone: Prop_RightHand 400, Prop_LeftHand 104, or a spare
+  (105-107 / ~401-403)?
+- What keeps the pooled props invisible? Does a data write show one, and does the game hide it again every frame? If the
+  hide is a slot call (vt+0x1E8) with no data flip, the route is a latch on the phone's mesh components through the
+  vtable copy: forward show, swallow hide.
+- Do props honour the link's local offset (T3) or a re-point to a spare bone (T4)? Neither worked for the gun.
+- Is the mesh resource id (`[[comp+0x38]+0x10]`) stable across launches, so the phone can be found at load without an
+  investigate?
+- Does the phone have a separate screen part or material?
+- Coop: is prop visibility replicated? Untested, as is all coop.
+- If the watch finds no candidate, the fallback is the existing wrist screen anchored to the forearm bone (the "Count
+  follows: World" path).
+
+### Files
+
+- New: phonewatch.cpp, phonewatch.h.
+- Changed: game.cpp, hudsrc.cpp, settings.h / .cpp, default_settings.h, build.ps1 (phonewatch.cpp after fs.cpp).
+- Built with build.ps1: dxgi.dll 3,301,888 bytes. Not deployed.

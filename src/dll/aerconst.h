@@ -19,6 +19,10 @@
 //    is the other eye's frame; on, each upload gets its own eye's last frame instead (aerconst.cpp, every write behind
 //    per-upload checks). Two-view and flat: read only -- the same values predicted and checked against the game's (diagnostic
 //    A). A 10 s proof line each; each cb_g_Pass buffer's last upload kept for diagnostic C (PassBufferStatus).
+//    (2026-12-18, user: "Fix both now"; session 16:05-16:15: would patch 0 %, every S stale, diagnostic A a = 0) the same eye's
+//    previous frame is its previous MAIN frame -- the one with the source kind, never the frame update's odd upload (another
+//    @32 and kind, one a frame update); a stale S counted by the check that fired, with its age / distance; the odd uploads
+//    described in a 10 s "MV frames" line.
 // Only D3D-level data: constant buffer contents on their way to the GPU (suntiles.cpp's Map / Unmap / UpdateSubresource
 // hooks) and the shaders' bytecode checksums. No game code is called or changed.
 

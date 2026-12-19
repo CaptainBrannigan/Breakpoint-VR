@@ -90,8 +90,11 @@ inline bool kSunTileFix = true;            // the sun-lighting tile classificati
 // game's TAA always still runs underneath: off, or any failure, leaves its image as before. 0 = off: nothing initialised,
 // nothing recorded. 1 DLAA = at the eye's own render size (the game renders at its factor c = 1 today). 2-4 = DLSS proper: the
 // scene rendered at ~67 / 58 / 50% per axis (the game's dynamic-resolution factor, heap writes at Present) and upscaled by
-// DLSS -- no texture mip bias in this build (textures a little softer). Two views and flat; not AER yet. Names append-only.
-// The note: the state (the reason when off), evaluates per eye per 10 s.
+// DLSS -- no texture mip bias in this build (textures a little softer). Two views and AER (2026-12-18, "Can we get dlaa working
+// in AER?": a feature per eye, AER's runs by the eye each was rendered as); flat frames (menus, title, loading) keep the game's
+// TAA. In AER "AER: TAA ignores motion vectors" gives DLSS the camera's motion only too. Names append-only.
+// The note: the state (the reason when off), evaluates per eye per 10 s, and what limits DLSS's input (no / half-pixel jitter,
+// camera motion only).
 inline int kDlss = 0;
 inline const char* const kDlssNames[5] = {"Off (the game's TAA)", "DLAA (native)", "DLSS Quality", "DLSS Balanced", "DLSS Performance"};
 inline char gDlssNote[96] = "-";
@@ -104,8 +107,32 @@ inline const char* const kDlssPresetNames[5] = {"DLSS's default", "J", "K", "L",
 // only X / only Y negated. Names append-only.
 inline int kDlssJitterSign = 0;
 inline const char* const kDlssJitterSignNames[4] = {"Negated (expected)", "As the game's", "X negated only", "Y negated only"};
+// FRAME SYNTHESIS (fs.cpp, vr_runtime.cpp, stereo.cpp, hudeye.cpp, aerconst.cpp, sharpen.cpp; 2026-12-19; user: "So motion smoothing
+// doesn't say disabled, it says not supported. So I would first see if we can support motion smoothing for steamvr, and if not then
+// go ahead and create frame synthesis"). Steam Link's driver reports Motion Smoothing unsupported, so the mod makes its own frames:
+// on a headset frame without a new game image, the held image re-projected for the game's camera motion (stick turn, walking),
+// extrapolated by the time since it was shown; the gun / body, the HUD and the optic window held. Off by default (nothing captured
+// or dispatched). Names append-only (later: "Camera + hands", "Camera + hands + objects").
+inline int kFrameSynthesis = 0;
+inline const char* const kFrameSynthesisNames[2] = {"Off", "Camera (turn + walk)"};
+inline char gFsNote[96] = "off";
+inline float kFsMaxAheadMs = 35.0f;   // the longest a frame is pushed ahead (also never past one image interval)
+inline float kFsRigDepthM = 1.8f;     // own gun / body: pixels that write velocity nearer than this are held, not warped (2026-12-19
+                                      // review: 1.3 -> 1.8 -- standing and looking 60-90 deg down, the own feet are 1.4-1.65 m deep;
+                                      // seated in a vehicle / Third Person: every moving pixel, fs.cpp)
+inline int kFsHudMask = 1;            // 1: the back buffer's alpha marks the HUD (held). Names append-only.
+inline const char* const kFsHudMaskNames[2] = {"Off", "Back-buffer alpha"};
+inline bool kFsAerAlignEyes = true;   // AER: both eyes shown at one moment (the left eye is a game frame older)
+inline int kFsDebugView = 0;          // Names append-only.
+inline const char* const kFsDebugViewNames[5] = {"Off", "Masks", "Motion", "Ahead tint", "Freeze on one image"};
 inline bool kSubmitWithPose = true;        // stamp each frame with the head pose it was rendered for
 inline int kRenderPoseLagFrames = 1;       // frames between the game's frame callback and the Present that shows it
+// RESUBMIT HELD (2026-12-19, frame synthesis M0; user: "So motion smoothing doesn't say disabled, it says not supported. So I would
+// first see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis"). On (as always):
+// the worker re-submits the image it holds on every headset frame, so SteamVR never sees a late frame. Off: only new images are
+// submitted -- for A/B tests of a headset-side synthesis that starts on late frames (Meta's ASW over Link, Virtual Desktop's SSW);
+// on Steam Link the headset then just shows the last image again. Frame synthesis' own frames are submitted either way.
+inline bool kResubmitHeld = true;
 // MAX FRAMES QUEUED AHEAD (hooks.cpp FrameLatency, 2026-12-14 evening; user: low-detail terrain in stereo that only
 // sharpens after a menu; the terrain virtual texture analysis, its verdict's option 3). The terrain virtual texture reads
 // its tile requests back from the GPU through a ring of 3 staging buffers with Map(READ, DO_NOT_WAIT); with the GPU ~3
@@ -200,6 +227,37 @@ inline bool kHeadgearTrace = false;
 // 100 m first (100+ bones, by the player's non-base piece ids), the player's gear in one line, the entities new / moved over
 // 0.5 m, the pose owners with the player's bone count of any class, and 2 s after the scene what is gone. 600 lines a session.
 inline bool kSceneBodyCensus = false;
+// PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp; 2026-12-19, user: "Build the phone watch, ideally I'd like to be able to move
+// through the array of hidden meshes and identify them one by one"). Diagnostics, off by default.
+//  - kPhoneWatch (saved, "PhoneWatch"): arms on the prompt INVESTIGATE or "Phone watch: arm now"; logs "phone watch: ..." and
+//    writes bpvr_phone_watch.txt. Needs a weapon drawn once (the owner's attachment handle, the gun link's +0x18).
+//  - kHandItem / kHandItemShow / kHandItemFront: the browser's LIVE selectors (never saved, like the head piece selector): the hand
+//    item 0 none / 1..N (wraps at the scan's count, gHandItemCount), how it is shown (values append-only), its link bone driven
+//    35 cm in front of the head at point 6 (put back at the frame callback). Only the selected item is touched; a change puts
+//    everything back first.
+//  - Buttons (ConsumePhoneButtons): arm now, T1..T4 (3 s each, on the watch's candidate, else the selected item), write the hand
+//    item list (bpvr_hand_items.txt).
+inline bool kPhoneWatch = false;
+inline int kHandItem = 0;
+inline int kHandItemShow = 0;
+inline const char* const kHandItemShowNames[5] = {"None (identify only)", "Render node in-range bit", "Mesh hide bits", "Entity flag +0xB0 bit 19",
+                                                  "Learnt from the phone watch"};
+inline bool kHandItemFront = false;
+inline volatile int gHandItemCount = 0; // (phonewatch.cpp: the scan's hand items now; the selector wraps at it)
+inline char gPhoneWatchNote[112] = "off";
+inline char gHandItemNote[200] = "0 = none";
+inline char gPhoneTestNote[112] = "on the watch's candidate, else the hand item";
+enum : unsigned
+{
+    kPhoneBtnArm = 1u,
+    kPhoneBtnT1 = 2u,
+    kPhoneBtnT2 = 4u,
+    kPhoneBtnT3 = 8u,
+    kPhoneBtnT4 = 16u,
+    kPhoneBtnList = 32u,
+};
+unsigned ConsumePhoneButtons(); // (game thread) the buttons pressed since the last call
+bool PhoneButtonsPending();
 // BLOCK AUTOMATIC SHOULDER SWAPS (game.cpp sidewatch, 2026-12-11; user: "We do stop the automatic switches"): the game's
 // "set side" setter GRB.exe+35FBD00 (cover's swaps) is turned into a no-op in first person; RB's toggle is untouched.
 inline bool kBlockAutoShoulder = true;

@@ -8,6 +8,8 @@
 #include "slotview.h"
 #include "vr_input.h"
 #include "vrhud.h"
+#include "fs.h"   // (FRAME SYNTHESIS, 2026-12-19: the aux slots, the worker's pass)
+#include "dlss.h" // (FRAME SYNTHESIS: dlss::Guard around the aux slots' D3D calls -- the d3d11 detours pass them straight through)
 
 #include "../../third_party/openvr/headers/openvr.h"
 
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -115,6 +118,16 @@ struct Slots
     uint64_t nextSeq = 1;
     IDXGIAdapter* adapter = nullptr; // the game's GPU, for the worker's own device
     long long dropped = 0;
+    // FRAME SYNTHESIS (fs.h, 2026-12-19; user: "So motion smoothing doesn't say disabled, it says not supported. So I would first
+    // see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis"). Per colour slot, an
+    // aux texture (fs::AuxDesc: half-res depth, both eyes) made in the same remake (same generation) and keyed like its colour
+    // slot: the game copies it only inside the colour's key-0 window and releases it to key 1; the stamp's fsAuxValid says it sits
+    // at key 1 for this image. None while synthesis is off (aux[0] null).
+    ID3D11Texture2D* aux[kSlots] = {};
+    IDXGIKeyedMutex* auxKm[kSlots] = {};
+    HANDLE auxShared[kSlots] = {};
+    D3D11_TEXTURE2D_DESC auxDesc{};
+    bool auxFailed = false; // making them failed for these slots (not tried again until the slots are remade)
 } g_slots;
 
 template <typename T> void SafeRelease(T*& p)
@@ -272,7 +285,22 @@ struct OwnSlots
     int held = -1;
     uint64_t heldSeq = 0;
     FrameStamp heldStamp;
+    // FRAME SYNTHESIS (fs.h): the aux slots opened here (none while synthesis is off), and whether the worker holds the held
+    // slot's aux at key 1 (then fs gets it as WorkerInput::aux).
+    ID3D11Texture2D* auxTex[kSlots] = {};
+    IDXGIKeyedMutex* auxKm[kSlots] = {};
+    bool heldAux = false;
 };
+
+void ReleaseOwnAux(OwnSlots& own)
+{
+    for (int i = 0; i < kSlots; ++i)
+    {
+        SafeRelease(own.auxKm[i]);
+        SafeRelease(own.auxTex[i]);
+    }
+    own.heldAux = false;
+}
 
 void ReleaseOwnTextures(OwnSlots& own)
 {
@@ -281,6 +309,7 @@ void ReleaseOwnTextures(OwnSlots& own)
         SafeRelease(own.km[i]);
         SafeRelease(own.tex[i]);
     }
+    ReleaseOwnAux(own); // (FRAME SYNTHESIS: the aux slots go with their colour slots)
     own.held = -1;
     own.heldSeq = 0;
 }
@@ -305,6 +334,8 @@ bool SyncOwnSlotsLocked(OwnSlots& own)
     }
     if (!own.device)
         return false;
+    // FRAME SYNTHESIS (fs.h, 2026-12-19): the shared-format test (once per worker device; it decides the aux slots' format).
+    fs::WorkerShareTest(own.device);
     for (int i = 0; i < kSlots; ++i)
     {
         HRESULT hr = own.device->OpenSharedResource(g_slots.shared[i], __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&own.tex[i]));
@@ -317,6 +348,30 @@ bool SyncOwnSlotsLocked(OwnSlots& own)
             return false;
         }
     }
+    // FRAME SYNTHESIS (fs.h, 2026-12-19): the aux slots of this generation, opened the same way. A failure turns synthesis off
+    // for the session; the colour slots stay.
+    if (g_slots.aux[0])
+    {
+        dlss::Guard guard;
+        for (int i = 0; i < kSlots; ++i)
+        {
+            HRESULT hr = g_slots.auxShared[i] ? own.device->OpenSharedResource(g_slots.auxShared[i], __uuidof(ID3D11Texture2D),
+                                                                               reinterpret_cast<void**>(&own.auxTex[i]))
+                                              : E_POINTER;
+            if (SUCCEEDED(hr))
+                hr = own.auxTex[i]->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&own.auxKm[i]));
+            if (FAILED(hr))
+            {
+                BPVR_LOG("frame synthesis: aux slot %d could not be opened on the worker device: hr=0x%08lX -- synthesis off", i, hr);
+                ReleaseOwnAux(own);
+                fs::Disable("the depth textures could not be opened on the worker device");
+                break;
+            }
+        }
+        if (own.auxKm[kSlots - 1])
+            BPVR_LOG("frame synthesis: aux slots opened on the worker device (%ux%u, format %d)", g_slots.auxDesc.Width, g_slots.auxDesc.Height,
+                     g_slots.auxDesc.Format);
+    }
     BPVR_LOG("hand-off slots opened on the worker device (%ux%u, format %d)", g_slots.desc.Width, g_slots.desc.Height,
              g_slots.desc.Format);
     return true;
@@ -328,10 +383,15 @@ bool TakeNewest(OwnSlots& own)
     int newest = -1;
     int recycle[kSlots];
     int recycleCount = 0;
+    // FRAME SYNTHESIS (fs.h, 2026-12-19): per slot, whether its aux sits at key 1 for its image (read with the slot's state; the
+    // aux keys follow the colour keys -- recycled after the colour, taken after the colour, the previous one's handed back first).
+    bool auxValid[kSlots] = {};
     {
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         if (!SyncOwnSlotsLocked(own))
             return false;
+        for (int i = 0; i < kSlots; ++i)
+            auxValid[i] = g_slots.stamp[i].fsAuxValid;
         for (int i = 0; i < kSlots; ++i)
             if (g_slots.state[i] == SlotState::Published && g_slots.seq[i] > own.heldSeq &&
                 (newest < 0 || g_slots.seq[i] > g_slots.seq[newest]))
@@ -347,6 +407,8 @@ bool TakeNewest(OwnSlots& own)
     {
         int i = recycle[r];
         bool ok = own.km[i]->AcquireSync(1, 0) == S_OK && own.km[i]->ReleaseSync(0) == S_OK;
+        if (ok && auxValid[i] && own.auxKm[i] && own.auxKm[i]->AcquireSync(1, 0) == S_OK) // (FRAME SYNTHESIS: its aux back to key 0)
+            own.auxKm[i]->ReleaseSync(0);
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         g_slots.state[i] = ok ? SlotState::Free : SlotState::Published;
         if (ok)
@@ -355,6 +417,10 @@ bool TakeNewest(OwnSlots& own)
     if (newest >= 0 && own.km[newest]->AcquireSync(1, 0) == S_OK)
     {
         int previous = own.held;
+        const bool previousHeldAux = own.heldAux; // (FRAME SYNTHESIS)
+        own.heldAux = auxValid[newest] && own.auxKm[newest] && own.auxKm[newest]->AcquireSync(1, 0) == S_OK;
+        if (previous >= 0 && previousHeldAux && own.auxKm[previous])
+            own.auxKm[previous]->ReleaseSync(0);
         if (previous >= 0)
             own.km[previous]->ReleaseSync(0);
         std::lock_guard<std::mutex> lock(g_slots.mutex);
@@ -529,7 +595,9 @@ void HideScreen(Screen& s)
     s.shown = false;
 }
 
-void SubmitHeld(::vr::IVRCompositor* compositor, OwnSlots& own)
+// (FRAME SYNTHESIS, fs.h 2026-12-19: image = a synthesized frame of the held image -- same size, layout, bounds and pose -- in its
+// place; nullptr = the held image)
+void SubmitHeld(::vr::IVRCompositor* compositor, OwnSlots& own, ID3D11Texture2D* image = nullptr)
 {
     const FrameStamp& s = own.heldStamp;
     EyeInfo eyes[2];
@@ -563,7 +631,7 @@ void SubmitHeld(::vr::IVRCompositor* compositor, OwnSlots& own)
         bounds.vMin = v0 * h;
         bounds.vMax = v1 * h;
         ::vr::VRTextureWithPose_t tex{};
-        tex.handle = own.tex[own.held];
+        tex.handle = image ? image : own.tex[own.held];
         tex.eType = ::vr::TextureType_DirectX;
         tex.eColorSpace = ::vr::ColorSpace_Auto;
         memcpy(tex.mDeviceToAbsoluteTracking.m, s.head, sizeof(s.head));
@@ -614,14 +682,17 @@ void RunSession()
         // drivers in driver direct mode (wireless streaming) SteamVR only passes the motion smoothing state to the driver
         // (openvr.h VRCompositor_ReprojectionMotion_Enabled / _ForcedOn: "drivers to optionally respond to"); whether this
         // headset path supports it is the compositor's own answer.
-        char driver[128] = "?", model[128] = "?";
+        // (FRAME SYNTHESIS M0, 2026-12-19: + the registered device type -- "vrlink/..." is Steam Link, "oculus/..." Meta's Link; the tracking system name says "oculus" for both)
+        char driver[128] = "?", model[128] = "?", regType[128] = "?";
         ::vr::ETrackedPropertyError pe = ::vr::TrackedProp_Success;
         system->GetStringTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_TrackingSystemName_String, driver, sizeof(driver), &pe);
         system->GetStringTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_ModelNumber_String, model, sizeof(model), &pe);
+        system->GetStringTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_RegisteredDeviceType_String, regType, sizeof(regType), &pe);
         const bool throttling = system->GetBoolTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_Hmd_SupportsAppThrottling_Bool, &pe);
         const float hz = system->GetFloatTrackedDeviceProperty(::vr::k_unTrackedDeviceIndex_Hmd, ::vr::Prop_DisplayFrequency_Float, &pe);
-        BPVR_LOG("SteamVR: headset driver \"%s\", model \"%s\", %.0f Hz; motion smoothing supported %s, enabled %s; app throttling supported %s", driver, model, hz,
-                 compositor->IsMotionSmoothingSupported() ? "YES" : "no", compositor->IsMotionSmoothingEnabled() ? "yes" : "no", throttling ? "yes" : "no");
+        BPVR_LOG("SteamVR: headset driver \"%s\" (registered type \"%s\"), model \"%s\", %.0f Hz; motion smoothing supported %s, enabled %s; app throttling supported %s",
+                 driver, regType, model, hz, compositor->IsMotionSmoothingSupported() ? "YES" : "no", compositor->IsMotionSmoothingEnabled() ? "yes" : "no",
+                 throttling ? "yes" : "no");
     }
     }
     RefreshEyes(system);
@@ -637,10 +708,27 @@ void RunSession()
     ::vr::TrackedDevicePose_t poses[::vr::k_unMaxTrackedDeviceCount];
     unsigned long long nextEyes = GetTickCount64() + 2000, nextStats = GetTickCount64() + 5000;
     uint64_t sequence = 0, submitted = 0;
+    uint64_t synthesized = 0, unsubmitted = 0; // (FRAME SYNTHESIS / RESUBMIT HELD: the worker line's counts)
+    // FRAME TIMINGS (FRAME SYNTHESIS M0, 2026-12-19; user: "So motion smoothing doesn't say disabled, it says not supported. So I would
+    // first see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis"). SteamVR's own
+    // per-frame timings, read every second (GetFrameTimings: the newest frames, oldest first; each frame counted once by its
+    // index) and summed into a line every 30 s: what the compositor's frame looks like -- the app loop, Submit, when the poses
+    // come, the compositor's GPU and idle time, the transfer to the headset, frames shown again.
+    std::unique_ptr<::vr::Compositor_FrameTiming[]> timings(new ::vr::Compositor_FrameTiming[128]);
+    uint32_t lastTimingIndex = 0;
+    unsigned long long nextTimings = GetTickCount64() + 1000;
+    struct TimingSum
+    {
+        uint32_t frames = 0;
+        double intervalSum = 0.0, submitSum = 0.0, waitCalledSum = 0.0, posesReadySum = 0.0, gpuSum = 0.0, idleSum = 0.0, transferSum = 0.0;
+        float submitMax = 0.0f, gpuMax = 0.0f, transferMax = 0.0f;
+        uint32_t misPresented = 0, dropped = 0, shownAgain = 0;
+    } timingSum;
     bool quit = false;
     while (g_wanted.load() && !quit)
     {
         ::vr::EVRCompositorError werr = compositor->WaitGetPoses(poses, ::vr::k_unMaxTrackedDeviceCount, nullptr, 0);
+        const long long passStart = perf::Now(); // (FRAME SYNTHESIS: this pass's time)
         if (werr != ::vr::VRCompositorError_None)
             Sleep(5);
         const ::vr::TrackedDevicePose_t& hmd = poses[::vr::k_unTrackedDeviceIndex_Hmd];
@@ -684,8 +772,34 @@ void RunSession()
                 std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
                 HideScreen(screen);
             }
-            SubmitHeld(compositor, own);
-            ++submitted;
+            // FRAME SYNTHESIS (fs.h, 2026-12-19; user: "So motion smoothing doesn't say disabled, it says not supported. So I would first
+            // see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis") + RESUBMIT HELD
+            // (settings::kResubmitHeld): on a pass without a new image, a synthesized frame when fs makes one, else the held image
+            // again (ResubmitHeld on, as always) or nothing.
+            fs::WorkerInput in;
+            in.device = own.device;
+            in.generation = own.generation;
+            in.colour = own.tex[own.held];
+            in.aux = own.heldAux ? own.auxTex[own.held] : nullptr;
+            in.seq = own.heldSeq;
+            in.stamp = &own.heldStamp;
+            in.newImage = own.heldSeq != seqBefore;
+            in.now = passStart;
+            ID3D11Texture2D* synth = nullptr;
+            if (fs::WorkerPass(in, &synth) == fs::Submit::Output && synth)
+            {
+                SubmitHeld(compositor, own, synth);
+                fs::AfterSubmit();
+                ++submitted;
+                ++synthesized;
+            }
+            else if (in.newImage || settings::kResubmitHeld)
+            {
+                SubmitHeld(compositor, own);
+                ++submitted;
+            }
+            else
+                ++unsubmitted;
         }
         else if (have)
         {
@@ -706,6 +820,41 @@ void RunSession()
                 quit = true;
             }
         unsigned long long now = GetTickCount64();
+        if (now >= nextTimings)
+        {
+            // FRAME TIMINGS (above): the frames since the last read, into the 30 s sums.
+            nextTimings = now + 1000;
+            timings[0] = {};
+            timings[0].m_nSize = sizeof(::vr::Compositor_FrameTiming);
+            const uint32_t n = compositor->GetFrameTimings(timings.get(), 128);
+            // (2026-12-19 review: the newest two frames are still being filled -- the one being composited and the one before,
+            // whose presents can still grow -- so only frames at least two older are summed, each once)
+            const uint32_t newest = n > 0 ? timings[std::min<uint32_t>(n, 128) - 1].m_nFrameIndex : 0;
+            const uint32_t settled = newest > 2 ? newest - 2 : 0;
+            for (uint32_t k = 0; k < n && k < 128; ++k)
+            {
+                const ::vr::Compositor_FrameTiming& t = timings[k];
+                if (t.m_nFrameIndex > settled || (lastTimingIndex != 0 && t.m_nFrameIndex <= lastTimingIndex))
+                    continue;
+                TimingSum& s = timingSum;
+                ++s.frames;
+                s.intervalSum += t.m_flClientFrameIntervalMs;
+                s.submitSum += t.m_flSubmitFrameMs;
+                s.submitMax = std::max(s.submitMax, t.m_flSubmitFrameMs);
+                s.waitCalledSum += t.m_flWaitGetPosesCalledMs;
+                s.posesReadySum += t.m_flNewPosesReadyMs;
+                s.gpuSum += t.m_flCompositorRenderGpuMs;
+                s.gpuMax = std::max(s.gpuMax, t.m_flCompositorRenderGpuMs);
+                s.idleSum += t.m_flCompositorIdleCpuMs;
+                s.transferSum += t.m_flTransferLatencyMs;
+                s.transferMax = std::max(s.transferMax, t.m_flTransferLatencyMs);
+                s.misPresented += t.m_nNumMisPresented;
+                s.dropped += t.m_nNumDroppedFrames;
+                s.shownAgain += t.m_nNumFramePresents > 1 ? 1u : 0u;
+            }
+            if (settled > lastTimingIndex)
+                lastTimingIndex = settled;
+        }
         if (now >= nextEyes)
         {
             nextEyes = now + 2000;
@@ -735,10 +884,24 @@ void RunSession()
                              cs.m_nNumReprojectedFrames - last.m_nNumReprojectedFrames, haveFt ? ft.m_nReprojectionFlags : 0u,
                              haveFt && (ft.m_nReprojectionFlags & ::vr::VRCompositor_ReprojectionMotion) ? "ran" : "did not run");
                     last = cs;
+                    // FRAME TIMINGS (above): the 30 s sums, then started over.
+                    const TimingSum& s = timingSum;
+                    if (s.frames > 0)
+                    {
+                        const double f = static_cast<double>(s.frames);
+                        BPVR_LOG("SteamVR frame timings (30 s, %s, %u frames): app loop %.1f ms avg; Submit %.2f ms avg / %.2f max; WaitGetPoses called %.1f ms "
+                                 "and new poses ready %.1f ms after the vsync (avg); compositor GPU %.2f ms avg / %.2f max, idle CPU %.2f ms avg; transfer "
+                                 "latency %.1f ms avg / %.1f max; mis-presented %u, dropped %u, frames shown more than once %u; resubmit every headset frame %s",
+                                 !own.heldStamp.stereo ? "flat" : own.heldStamp.eye >= 0 ? "AER" : "two-view", s.frames, s.intervalSum / f, s.submitSum / f,
+                                 s.submitMax, s.waitCalledSum / f, s.posesReadySum / f, s.gpuSum / f, s.gpuMax, s.idleSum / f, s.transferSum / f,
+                                 s.transferMax, s.misPresented, s.dropped, s.shownAgain, settings::kResubmitHeld ? "on" : "off");
+                    }
+                    timingSum = TimingSum{};
                 }
             }
-            BPVR_DETAIL("worker: %llu loops, %llu submits, %lld frames dropped so far", static_cast<unsigned long long>(sequence),
-                     static_cast<unsigned long long>(submitted), dropped);
+            BPVR_DETAIL("worker: %llu loops, %llu submits (%llu synthesized, %llu passes without a submit), %lld frames dropped so far",
+                        static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(submitted),
+                        static_cast<unsigned long long>(synthesized), static_cast<unsigned long long>(unsubmitted), dropped);
         }
     }
 
@@ -747,6 +910,9 @@ void RunSession()
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         if (own.held >= 0 && own.km[own.held])
         {
+            if (own.heldAux && own.auxKm[own.held]) // (FRAME SYNTHESIS: its aux back to key 0 first)
+                own.auxKm[own.held]->ReleaseSync(0);
+            own.heldAux = false;
             own.km[own.held]->ReleaseSync(0);
             g_slots.state[own.held] = SlotState::Free;
         }
@@ -761,6 +927,7 @@ void RunSession()
         std::lock_guard<std::mutex> lock(dashboard::OverlayMutex());
         ReleaseScreen(screen);
     }
+    fs::WorkerShutdown(); // (FRAME SYNTHESIS: its worker-device objects released, the connection's state reset)
     SafeRelease(own.device);
     g_connected.store(false);
     {
@@ -890,11 +1057,18 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
         return;
     D3D11_TEXTURE2D_DESC desc;
     backBuffer->GetDesc(&desc);
+    // FRAME SYNTHESIS (fs.h, 2026-12-19): the aux slots this back buffer wants (none while synthesis is off or its format is
+    // undecided). Wanted and missing / different: the slots are remade with them (turning it on mid-session remakes them once).
+    D3D11_TEXTURE2D_DESC auxWant{};
+    const bool wantAux = fs::AuxDesc(desc.Width, desc.Height, &auxWant);
     int slot = -1;
     {
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         bool remake = !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width ||
-                      g_slots.desc.Height != desc.Height || g_slots.desc.Format != desc.Format;
+                      g_slots.desc.Height != desc.Height || g_slots.desc.Format != desc.Format ||
+                      (wantAux && !g_slots.auxFailed &&
+                       (!g_slots.aux[0] || g_slots.auxDesc.Width != auxWant.Width || g_slots.auxDesc.Height != auxWant.Height ||
+                        g_slots.auxDesc.Format != auxWant.Format));
         if (remake)
         {
             for (int i = 0; i < kSlots; ++i)
@@ -904,7 +1078,11 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
                 g_slots.shared[i] = nullptr;
                 g_slots.state[i] = SlotState::Free;
                 g_slots.seq[i] = 0;
+                SafeRelease(g_slots.auxKm[i]); // (FRAME SYNTHESIS: the aux slots with them)
+                SafeRelease(g_slots.aux[i]);
+                g_slots.auxShared[i] = nullptr;
             }
+            g_slots.auxFailed = false;
             if (g_slots.device != device)
             {
                 SafeRelease(g_slots.adapter);
@@ -949,6 +1127,41 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
                 }
                 return;
             }
+            // FRAME SYNTHESIS (fs.h, 2026-12-19): the aux slots, in this same remake (this generation), keyed and shared like the
+            // colour slots. A failure turns synthesis off for the session; the colour slots stay.
+            if (wantAux)
+            {
+                dlss::Guard guard;
+                bool auxOk = true;
+                for (int i = 0; i < kSlots && auxOk; ++i)
+                {
+                    auxOk = SUCCEEDED(device->CreateTexture2D(&auxWant, nullptr, &g_slots.aux[i])) &&
+                            SUCCEEDED(g_slots.aux[i]->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&g_slots.auxKm[i])));
+                    IDXGIResource* res = nullptr;
+                    if (auxOk && SUCCEEDED(g_slots.aux[i]->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&res))))
+                    {
+                        auxOk = SUCCEEDED(res->GetSharedHandle(&g_slots.auxShared[i]));
+                        res->Release();
+                    }
+                    else
+                        auxOk = false;
+                }
+                BPVR_LOG("frame synthesis: aux slots %s: %ux%u format %d (half-res depth, keyed mutex)", auxOk ? "made" : "FAILED", auxWant.Width,
+                         auxWant.Height, auxWant.Format);
+                if (auxOk)
+                    g_slots.auxDesc = auxWant;
+                else
+                {
+                    for (int i = 0; i < kSlots; ++i)
+                    {
+                        SafeRelease(g_slots.auxKm[i]);
+                        SafeRelease(g_slots.aux[i]);
+                        g_slots.auxShared[i] = nullptr;
+                    }
+                    g_slots.auxFailed = true;
+                    fs::Disable("the depth textures could not be made");
+                }
+            }
         }
         for (int i = 0; i < kSlots && slot < 0; ++i)
             if (g_slots.state[i] == SlotState::Free)
@@ -961,9 +1174,28 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
         g_slots.state[slot] = SlotState::Writing;
     }
     bool ok = g_slots.km[slot]->AcquireSync(0, 0) == S_OK;
+    bool auxOk = false; // (FRAME SYNTHESIS: this slot's aux holds this image's depth, released to key 1)
     if (ok)
     {
         context->CopyResource(g_slots.tex[slot], backBuffer);
+        // FRAME SYNTHESIS (fs.h, 2026-12-19): the depth capture into this slot's aux, only inside the colour's key-0 window (the
+        // slot is Writing: the worker can't hold it, so an aux left at key 1 -- no hand-back -- is taken at key 1 too).
+        if (g_slots.aux[slot] && g_slots.auxKm[slot])
+        {
+            dlss::Guard guard;
+            if (ID3D11Texture2D* cap = fs::CaptureForPublish(device, desc.Width, desc.Height))
+            {
+                D3D11_TEXTURE2D_DESC cd{};
+                cap->GetDesc(&cd);
+                IDXGIKeyedMutex* akm = g_slots.auxKm[slot];
+                if (cd.Width == g_slots.auxDesc.Width && cd.Height == g_slots.auxDesc.Height && cd.Format == g_slots.auxDesc.Format &&
+                    (akm->AcquireSync(0, 0) == S_OK || akm->AcquireSync(1, 0) == S_OK))
+                {
+                    context->CopyResource(g_slots.aux[slot], cap);
+                    auxOk = akm->ReleaseSync(1) == S_OK;
+                }
+            }
+        }
         ok = g_slots.km[slot]->ReleaseSync(1) == S_OK;
     }
     std::lock_guard<std::mutex> lock(g_slots.mutex);
@@ -972,6 +1204,7 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
         g_slots.state[slot] = SlotState::Published;
         g_slots.seq[slot] = g_slots.nextSeq++;
         g_slots.stamp[slot] = stamp;
+        g_slots.stamp[slot].fsAuxValid = auxOk;
     }
     else
         g_slots.state[slot] = SlotState::Free;
@@ -990,12 +1223,20 @@ struct PairBuffer
     uint64_t leftPair = 0;
     bool haveLeft = false;
     long long pairs = 0, broken = 0;
+    FrameStamp leftStamp; // (FRAME SYNTHESIS, fs.h 2026-12-19: the pair's left frame's stamp -- its camera, times, optic)
 };
 PairBuffer g_pair;
 } // namespace
 
 void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp)
 {
+    {
+        // FRAME SYNTHESIS (fs.h, 2026-12-19): the views, the back buffer's size and the capture texture, every Present
+        D3D11_TEXTURE2D_DESC bd{};
+        if (backBuffer)
+            backBuffer->GetDesc(&bd);
+        fs::OnPresent(device, stamp, backBuffer ? bd.Width : 0, backBuffer ? bd.Height : 0);
+    }
     if (!stamp.stereo || stamp.eye < 0 || !device || !context || !backBuffer)
     {
         g_pair.haveLeft = false;
@@ -1038,11 +1279,24 @@ void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
     {
         g_pair.leftPair = stamp.pairId;
         g_pair.haveLeft = true;
+        g_pair.leftStamp = stamp; // (FRAME SYNTHESIS)
         return;
     }
     if (g_pair.haveLeft && g_pair.leftPair == stamp.pairId)
     {
-        PublishFrame(device, context, g_pair.tex, stamp);
+        FrameStamp merged = stamp; // FRAME SYNTHESIS (fs.h, 2026-12-19): the pair's left eye kept with it (its camera, times, optic)
+        const FrameStamp& l = g_pair.leftStamp;
+        merged.camValid[0] = l.camValid[0];
+        memcpy(merged.camPos[0], l.camPos[0], sizeof(merged.camPos[0]));
+        memcpy(merged.camAxes[0], l.camAxes[0], sizeof(merged.camAxes[0]));
+        memcpy(merged.camTan[0], l.camTan[0], sizeof(merged.camTan[0]));
+        memcpy(merged.fsCentre[0], l.fsCentre[0], sizeof(merged.fsCentre[0]));
+        merged.fsEyeRotTime[0] = l.fsEyeRotTime[0];
+        merged.fsEyePosTime[0] = l.fsEyePosTime[0];
+        merged.fsFlags |= l.fsFlags;
+        merged.fsScopeLeft = l.scope;
+        merged.fsHaveScopeLeft = true;
+        PublishFrame(device, context, g_pair.tex, merged);
         ++g_pair.pairs;
     }
     else

@@ -41,6 +41,16 @@ struct RunJitter
     float ndc[2] = {};       // rendered - unjittered, row 2 x / y
     bool haveCounter = false;
     uint32_t counter = 0;
+    // (2026-12-18, DLSS IN AER; user: "Can we get dlaa working in AER?") The run's alternating-eye side exactly as Hook3 took it
+    // for its previous-frame patch (read only; dlss.cpp classifies the run by it at record time): aer = the run's view is the
+    // alternating view (its TAA constants -- cb5's ReprojectionMatrix -- are then built against `eye`'s own previous render);
+    // eye = the eye it was taken as (the scene renderer's pose copy, else the latest frame callback's); eyeDetected = from the
+    // pose copy (not the callback's fallback); ownPrev = that eye's previous render was patched in (false: none recorded yet --
+    // the run reprojects against the view's own previous frame, the other eye's).
+    bool aer = false;
+    int eye = -1;
+    bool eyeDetected = false;
+    bool ownPrev = false;
 };
 bool CurrentRunJitter(RunJitter* out);
 

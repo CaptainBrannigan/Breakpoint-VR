@@ -10,7 +10,9 @@
 //    evaluate and the copy, before or after that list runs, inside a context state of the mod's (SwapDeviceContextState);
 //  - Present: NGX's start-up / shut-down, DLSS proper's render-scale lever (heap writes into the game's dynamic-resolution
 //    objects: the scene drawn at ~67 / 58 / 50% per axis), the 10 s log and the dashboard note.
-// The game's TAA always still runs: off, or any failure, leaves its image. AER: not yet (the note says so).
+// The game's TAA always still runs: off, or any failure, leaves its image. (2026-12-18, user: "Can we get dlaa working in AER?")
+// Two-view and AER: a feature per eye (two-view: per view; AER: the main view's runs by the eye each was rendered as, decided per
+// run at record time, each eye's feature evaluated on its own frames); flat frames (menus, title, loading) keep the game's TAA.
 
 #include <windows.h>
 #include <d3d11.h>

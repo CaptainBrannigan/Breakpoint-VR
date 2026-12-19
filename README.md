@@ -34,7 +34,8 @@ you lower the render scale.
   improvement, so TAA stays the default.
 - **DLSS / DLAA** (2026-12-18, untested; NVIDIA RTX only, off by default) is the other alternative: DLAA replaces the
   TAA's smoothing at full resolution, and the DLSS modes render each eye smaller and let DLSS rebuild it, for frame
-  rate. See "DLSS / DLAA" under Stereo and image.
+  rate. It works in normal stereo and (since a later 2026-12-18 build, untested) in alternating eye. See "DLSS / DLAA"
+  under Stereo and image.
 - **Ambient occlusion is one of the heaviest settings at high resolution.** Its cost grows with every pixel, so at
   render scale 2.0 and up it eats a large share of the GPU. Turn it down or off first. Most other graphics settings
   (textures, level of detail, vegetation, shadows) can stay fairly high with a much lighter impact.
@@ -76,7 +77,7 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   enlarging a windowed swap chain; in exclusive fullscreen the buffer stays at the real size and render scale does
   nothing. The log's first `Present:` line says `windowed` or `fullscreen`.
 - **Game graphics baseline** (left column, Rendering, "Apply the game graphics baseline"): writes the author's game
-  graphics settings (`configs/defaults-2026-12-10/GRB.ini`) into `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`,
+  graphics settings (`configs/defaults-2026-12-18/GRB.ini`) into `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`,
   then restart the game. Graphics only: the whole `[Quality And Performance]` section plus Temporal Injection and Fog
   Blur, and window mode 1 (above); resolution, VSync, frame limits, FOV, HDR and the monitor are left alone. The
   first press keeps the old file as `GRB.ini.bpvr_backup`. The game seems to save its own settings over GRB.ini on
@@ -237,25 +238,43 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   - **"DLSS Quality", "DLSS Balanced", "DLSS Performance"** render the scene smaller (NVIDIA's sizes: about 67%, 58% and
     50% of the eye's width and height) and let DLSS rebuild the full size: aimed at frame rate. They lower the game's
     internal resolution through **the game's own dynamic-resolution setting** (the one its "Temporal Injection" option
-    uses on PC, held at one level while DLSS runs), and put the game's own values back whenever they stop: in menus, in
-    AER, at Off or DLAA, or if DLSS stops working. In cutscenes the game most likely renders at full size anyway (its
-    camera override), and DLSS then works as DLAA does there. **Textures are a little softer** at the lower
-    resolution: there is no texture detail correction (mip bias) yet. Variable-rate shading's rings follow the smaller
-    picture.
+    uses on PC, held at one level while DLSS runs), and put the game's own values back whenever they stop: in menus, at
+    Off or DLAA, or if DLSS stops working. When AER switches on or off (for example "AER in vehicles"), they wait until
+    both eyes have run once in the new mode, so the picture is at full size for a moment. In cutscenes the game most
+    likely renders at full size anyway (its camera override), and DLSS then works as DLAA does there. **Textures are a
+    little softer** at the lower resolution: there is no texture detail correction (mip bias) yet. Variable-rate
+    shading's rings follow the smaller picture.
   - **The game's TAA keeps running underneath** as the fallback: DLSS's picture is drawn over the TAA's output. Off, or
     anything DLSS can't handle, shows the game's own picture as before, so switching between Off and a mode in place is
     the comparison. While the row is Off nothing of NVIDIA's is started.
   - Needs: an NVIDIA RTX GPU with a current driver, **`nvngx_dlss.dll` next to dxgi.dll** in the game folder (see
     Installation), the game's anti-aliasing on (its menu, and "Anti-aliasing" under Game effects: DLSS takes over the
     TAA's work, with AA off there is nothing to take over), "TAA history per eye" on (Alternating eye (AER) group, on by
-    default: it is what finds the game's TAA, in both modes) and the game's HDR off. Normal stereo (two views) and the
-    flat screen; **AER is not supported yet** (there the game's motion data are measured against the other eye's
-    frame): in AER the game's TAA stays.
-  - The note shows what is in effect ("DLAA: N / N evaluates per eye in 10 s", with ", c 0.667" when a DLSS mode
-    renders smaller) or why not ("OFF: " and the reason, for the rest of the session; "AER: not yet"; "waiting for the
-    game's TAA (stereo once, then in game)"; "the game's TAA lists not usable (bpvr.log)").
-  - Switching modes, the start of a DLSS mode, and in the DLSS modes a cutscene's start and end make DLSS set up each
-    eye again: a short hitch.
+    default: it is what finds the game's TAA, in both modes) and the game's HDR off.
+  - **Normal stereo (two views) and AER** (AER new 2026-12-18, later, untested). Each eye has its own DLSS, with its
+    own history: in AER each eye's DLSS only ever sees that eye's frames (every other frame), never the other eye's.
+    Menus, the title and loading screens keep the game's TAA (DLSS doesn't run on the flat screen). Switching AER on or
+    off (by hand or "AER in vehicles") starts both eyes' DLSS history again and sets each eye up again at its new size
+    (a short hitch).
+  - **In AER, the two AER motion rows decide what DLSS gets.** With "AER: TAA ignores motion vectors" on, DLSS gets
+    only the camera's (your head's) motion, as the game's TAA does then: the hands, gun and anything else moving will
+    probably still ghost or smear. For the hands and gun, turn that row **off** and set "AER: motion vectors per eye"
+    to "Same eye" (or "Same eye, characters follow the player"): DLSS then gets each object's own motion, measured
+    against the same eye's last frame. With both rows off, the objects' motion is measured against the other eye's
+    frame (wrong by the distance between your eyes).
+  - **AER jitter:** with the game's own jitter pattern (a Halton pattern; the log showed it with "AER: jitter pattern"
+    on "Halton 32", the built-in default) each AER eye only ever samples one half of every pixel sideways, so DLSS has
+    less detail to rebuild from. "AER: jitter pattern" "8 samples" or "16 samples" share the samples evenly between the
+    eyes. (In normal stereo, "TAA jitter (two views)" Off gives DLSS no jitter at all.)
+  - The note shows what is in effect ("DLAA (two-view): N / N evaluates per eye in 10 s", "(AER)" in AER, with ", c
+    0.667" when a DLSS mode renders smaller) or why not ("OFF: " and the reason, for the rest of the session; "waiting
+    for stereo gameplay (menus keep the game's TAA)"; "the game's TAA lists not usable (bpvr.log)"). If something
+    limits what DLSS gets, the note says so after the counts, in a shorter form ("DLAA (AER): N / N per eye; ..."):
+    "camera motion only: 'AER: TAA ignores motion vectors' on", "no jitter: 'TAA jitter (two views)' is Off" or
+    "half-pixel jitter per eye: 'AER: jitter pattern' 7/8" (7/8 = "8 samples" / "16 samples"). Right after switching
+    AER on or off it can show "(two-view, AER)" for one 10 s window.
+  - Switching modes, the start of a DLSS mode, switching AER on or off, and in the DLSS modes a cutscene's start and end
+    make DLSS set up each eye again: a short hitch. Opening and closing a menu no longer does.
   - DLSS is a trademark of NVIDIA Corporation; this mod includes NVIDIA's DLSS runtime under the NVIDIA RTX SDK license
     (`third_party/dlss/LICENSE.txt`).
 - **DLSS model preset** (left column, Rendering; "DLSS's default" by default, new 2026-12-18, untested): which of DLSS's
@@ -270,6 +289,11 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   to show a hat brim or glasses in first person; 0 = the game camera's).
 - **Submit with render pose:** each frame goes to SteamVR with the head pose it was rendered for ("Render pose lag"
   sets how many frames lie between the two).
+- **Resubmit last image every headset frame** (left column, Rendering; on by default, new 2026-12-19, untested): on (as
+  always before) the mod hands SteamVR the image it holds again on every headset frame, so SteamVR never sees a late
+  frame. Off: only new images are submitted. That is only for A/B tests of a frame synthesis on the headset side that
+  starts on late frames (Meta's ASW over Quest Link, Virtual Desktop's SSW); on Steam Link the headset then just shows
+  the last image again. "Frame synthesis" frames (below) are submitted either way.
 - **Max frames queued ahead** (left column, Rendering; "The game's own" by default since 2026-12-15): how many frames
   the game may queue ahead of the GPU. The game's own value is 1; more only adds latency. (The 12-14 default of 2 rested
   on a wrong guess and is no longer read from older ini files.) It only applies while SteamVR is connected.
@@ -297,6 +321,82 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
     eye alone.
 - "Alternating eye in vehicles" switches to AER while you sit in a vehicle. It's off by default: it was the
   workaround for the headlight crash before the fix above.
+
+### Frame synthesis (2026-12-19, untested)
+
+Built, not yet deployed or tested in game; **off by default**. Left column, group "Frame synthesis" (right after
+Rendering). User:
+"So motion smoothing doesn't say disabled, it says not supported. So I would first see if we can support motion
+smoothing for steamvr, and if not then go ahead and create frame synthesis". SteamVR's Motion Smoothing can't be had on
+Steam Link (see "No SteamVR Motion Smoothing" under Known issues), so the mod makes its own in-between frames.
+
+- **What it smooths:** SteamVR and the headset already correct your head's rotation on every headset frame. What steps
+  at the game's frame rate is what the game moves: a 120°/s stick turn at 34 fps is a 3.5° jump per image. With this on,
+  every headset frame that gets no new game image gets a frame made by the mod instead: the last image moved by the game
+  camera's own motion since it was drawn. That is **stick turning** (and the seat's and the head bone's turning) and
+  **the camera moving: walking, running, a vehicle**. The speed comes from the last two game images; the frame is
+  pushed ahead by the time since the image was first shown (at most "Push a frame ahead at most", and never more than
+  one game image's time). It goes to SteamVR with the image's own head pose, so your head's rotation is corrected
+  exactly as before.
+- **Depth:** for walking, near things have to move more than far ones. The mod keeps a half-resolution copy of the
+  depth the game's anti-aliasing (TAA) uses, taken right after its draw, and searches it for what each pixel sees from
+  the moved eye. Where the moved eye sees something the image doesn't have (the background just revealed beside a pole
+  you walk past), the background next to the edge is stretched over it, never the near object.
+- **Held, not moved** (they move with you under stick turning and walking, so their place on screen is right): your
+  own gun, hands and body (anything that moves and is nearer than "Own gun / body: moving pixels nearer than"), the
+  HUD (marked by the back buffer's alpha), and the optic's window (a magnified scope's whole eyepiece; a holographic
+  sight only its dot, the world seen through it moves). Seated in a vehicle or in Third Person every moving thing is
+  held.
+- **Not made** (the last image is shown as before): menus and the flat screen, cutscenes and conversations, a
+  recentre, the first image after a gap or a jump in position, getting in or out of a vehicle, a turn faster than
+  720°/s or movement faster than 20 m/s, before the depth has arrived, and while the previous one is still being drawn
+  on the GPU.
+- **Normal stereo (two views) and AER:** in normal stereo the PC compositor runs at about 69 Hz with every game image
+  shown twice (2026-12-19, at 90 Hz), so the mod can add only one frame per image: stick turns and walking move at about
+  69 Hz instead of about 34. In AER the compositor holds about 89 Hz and each pair gets 2-3 made frames, which also evens
+  out its uneven 3 / 4 frames per pair. With "AER: both eyes at one moment" on, the left eye (drawn one game frame before
+  the right) is moved to the right eye's moment, so in AER every headset frame is a made one, a new pair's first too.
+- **Rows** (the others show only while "Frame synthesis" isn't Off):
+  - "Frame synthesis": Off (the default) or "Camera (turn + walk)". (Planned later: "Camera + hands", "Camera + hands
+    + objects".) Its note: "off", "on: waiting for stereo", "on: waiting for the depth textures", every 5 s "N per
+    image, GPU X ms, N late (5 s)" (made frames per game image, GPU time per made frame, made frames that weren't
+    finished in time), "OFF: " and why (off for the session), or "back buffer format N not supported".
+  - "Push a frame ahead at most" (35 ms; 0-60): the furthest a frame is moved ahead.
+  - "Own gun / body: moving pixels nearer than" (1.8 m; 0.3-2.5): pixels that move (they write the game's motion
+    vectors: your skinned body, hands and gun) nearer than this are held as your own. 1.8 m keeps your feet held when
+    you look straight down.
+  - "HUD mask": "Back-buffer alpha" (the default) or Off.
+  - "AER: both eyes at one moment" (on).
+  - "Debug view": Off, "Masks" (your gun and body tinted red, the HUD green, the optic blue, filled gaps magenta,
+    unfilled white, outside the rendered picture tinted yellow), "Motion" (how far each pixel moved, as colour), "Ahead
+    tint" (warmer the further ahead) or "Freeze on one image" (one image moved ahead for up to 1 s, then the next:
+    how far the guess drifts; your head's rotation is still followed, its position isn't). Any of them also runs on new
+    images, so the overlay stays steady.
+- **Needs:** the game's Anti-aliasing on (its TAA draw is where the depth comes from) and "TAA history per eye" on (it
+  is what finds the TAA, as for DLSS); the game's HDR off (an 8-bit RGBA back buffer). DLSS / DLAA on or off both work.
+  While it is on, "VR sharpening" keeps the back buffer's alpha (the HUD mask).
+- **Off (the default) costs nothing:** nothing is captured, copied or drawn. Only two one-off measurements run once
+  per connection: whether the depth can be shared between the game's and the mod's graphics devices, and the back
+  buffer's alpha (20 s into stereo). Turning it on during a session remakes the hand-off textures once (at most one
+  black frame). On, it uses about 400 MB more video memory at render scale 2.0 (two made frames at full size and the
+  half-resolution depth per hand-off slot); its GPU time per made frame is in the log (the aim is under 1 ms).
+- **Known limits (milestone 1):**
+  - **The hands, gun and NPCs still step** at the game's rate. Next: the hands and gun from the newest controller poses
+    (milestone 2), then other moving things from the game's motion vectors (milestone 3, normal stereo only).
+  - Moving things within "Own gun / body" (an NPC beside you, plants in the wind) are held, so they shear against the
+    turning world; in a vehicle or Third Person every moving NPC is held.
+  - **Edges can stretch:** a band about 2 px wide at near outlines while walking, the background filled in beside an
+    edge, and at the very edge of each eye's picture the strip a turn reveals (never rendered) repeats the edge's
+    pixels. Things thinner than about 6 px may be missed by the depth search when you walk close past them.
+  - It assumes the motion goes on: at the start and end of a turn, a sudden stop and the head bob of First Person Head
+    Bone it can overshoot a little (never by more than one game image's time).
+  - **Normal stereo stays at about 69 Hz** (above) until the compositor's two-frames-per-image lock is found and fixed;
+    the log's "SteamVR frame timings" line is there to find it.
+  - **The HUD mask is unverified** (the log's "back-buffer alpha" lines check it). If the alpha turns out the other way
+    round, everything counts as HUD and nothing moves (safe, but no smoothing); if it isn't clean, parts of the HUD may
+    swim with the world or parts of the world stay still.
+  - The mod's GPU work has no priority over the game's. When a made frame is still being drawn at the next headset
+    frame (the note's "late"), that frame shows it again, or the held image, instead of a new one.
 
 ### View profiles
 
@@ -1117,8 +1217,8 @@ Every setting is in the SteamVR dashboard tab "Breakpoint VR"; there are no ini-
 (render scale and the graphics baseline at the next launch) and are saved to `bpvr_settings.ini` in the game folder.
 All of them live in `settings.h` / `settings.cpp`.
 
-- **Left column, technical:** Rendering, HUD, Night vision, NVG profile, Diagnostics, Bug fixes, Alternating eye
-  (AER), Game effects, Gates, Log.
+- **Left column, technical:** Rendering, Frame synthesis (2026-12-19; its other rows show only while it is on), HUD,
+  Night vision, NVG profile, Diagnostics, Bug fixes, Alternating eye (AER), Game effects, Gates, Log.
 - **Centre column, the view profile:** the profile, recenter, then the profile's own rows. In First Person Head Bone:
   the eye offsets, Head bone IK, Adjust animation for:, Shooter Stance and the body-turn rows, the shoulder offsets,
   Arm IK, Hands. In Third Person: the Third person section. Then, for every profile: First person (not in Third
@@ -1202,10 +1302,19 @@ the Steam Frame controllers use their own d-pad, bumpers and menu / view buttons
   stereo saved the whole settings file twice on the game thread (~160 ms).
 - **The camera can trail the body while moving** (on a motorcycle, in free fall): the cause isn't confirmed yet. See
   "Eyes lead the movement by" and the log's "render-time position" lines.
-- **No motion smoothing:** SteamVR reports the Quest 3's driver ("oculus", 120 Hz) as not supporting motion smoothing,
-  and SteamVR never reprojects frames for it (the headset does its own rotation-only timewarp). In normal stereo at
-  render scale 2.0 SteamVR presented 80-100 of 120 frames a second; in AER about 118, re-showing an old frame up to 3
-  times a second.
+- **No SteamVR Motion Smoothing** (corrected 2026-12-19): the Quest 3 is connected through **Valve's Steam Link**
+  (SteamVR's `vrlink` driver, in driver direct mode; SteamVR's own logs say "Using existing HMD
+  vrlink.VRLINKHMDQUEST3"), not Meta's Quest Link. The "oculus" in the log's "SteamVR: headset driver" line is only the
+  tracking-system name vrlink reports; since 2026-12-19 the line also gives the registered type ("vrlink/..."). SteamVR
+  shows Motion Smoothing as "Not Supported" because that is the vrlink driver's own answer: no SteamVR setting,
+  per-app override or settings key, and nothing the mod can call, turns it on. Between game images SteamVR and the
+  headset only correct your head's rotation; what the game moves (stick turning, walking, the hands and gun, NPCs)
+  steps at the game's frame rate. "Frame synthesis" (2026-12-19, untested, off by default; see "Frame synthesis"
+  under Features) is the mod's own answer for stick turning and walking. The mod re-submits the last image on every
+  headset frame, so SteamVR never counts a late frame ("Resubmit last image every headset frame", on). Measured on
+  2026-12-19 at 90 Hz: in normal stereo the PC compositor presented about 66-71 frames a second, each game image
+  exactly twice; in AER about 89, each pair 3 or 4 times in turn. (Earlier, at 120 Hz: normal stereo 80-100 of 120,
+  AER about 118, re-showing an old frame up to 3 times a second.)
 - **Standing still, the body's turn is only in our pose** (First Person Head Bone): other players see your real
   facing once you move. The game's own turn in place isn't used yet.
 - **Special moves** are recognised by the game's action classes found so far (jump / vault, going prone); climbing
@@ -1241,7 +1350,8 @@ the Steam Frame controllers use their own d-pad, bumpers and menu / view buttons
 **Planned:** the game's own turn in place for exact body turning; weapon selection from the grip slots without
 keyboard input; screen prompts (loot, grab body) on the off-hand grip; no thermal glow on your own body; identifying
 the goggles without the blink; climbing and vehicle entry as special moves; HUD elements placed one by one; reload
-sound, charging handle and bolt lock.
+sound, charging handle and bolt lock; frame synthesis for the hands and gun (milestone 2) and other moving things
+(milestone 3).
 
 ## Files and diagnostics
 
@@ -1292,6 +1402,9 @@ Diagnostics, all in the dashboard:
     "Write HUD option rows (bpvr_hud_options.txt)", "HUD option watch (log)" (2026-12-16 evening; see "The game's own
     HUD options"), "Write HUD store (bpvr_hud_store.txt)" and "Write inventory (bpvr_inventory.txt)".
     With "Log frame timing" on, the log also gets a "vrhud: 5 s" line while panels are up.
+  - Phone watch and hand item browser (2026-12-19, untested): "Phone watch (log)", "Phone watch: arm now", "Phone test
+    T1" to "T4", "Hand item", "Hand item: show method", "Hand item: bring it in front of me" and "Write hand item list
+    (bpvr_hand_items.txt)". See "Phone watch and hand item browser" below.
 - **Left column, HUD:** "Write UI list (bpvr_ui.txt)", "Find UI players (memory scan)".
 - **Centre column, Skeleton tools:** "Bone motion log (test)", "Write mesh list (bpvr_meshes.txt)", "Skeleton viewer
   (left hand)", "Write bone list (bpvr_bones.txt)".
@@ -1305,13 +1418,20 @@ Diagnostics, all in the dashboard:
   counted), "cover watch" (cover entered / left, near cover), "move stick" (the dead zone skip in force), "movement
   trace", "frame latency" (the game's own frame queue and ours), "terrain tiles" (with "Log frame timing" on: every 5 s in
   stereo and for 15 s after it stops: the terrain texture's tile requests, how many are missed and how full its tile slots are),
-  "seat forward", "GPU readbacks in 60 s (AER)", "SteamVR: headset driver …" (at start: the driver, refresh
-  rate and whether SteamVR supports motion smoothing for it), "SteamVR compositor (30 s)" (frames presented,
-  re-shown and reprojected), "render-time position (3 s)" (how far the character has moved on by the time a frame is
-  drawn, for "Eyes lead the movement by"), "allocation watch (1 s)" (any second in which over 200 MB of textures or
-  buffers are created: the biggest kinds and who made them), "tv clear", "game frame" (where the game systems run
+  "seat forward", "GPU readbacks in 60 s (AER)", "SteamVR: headset driver …" (at start: the driver's tracking-system
+  name, since 2026-12-19 also its registered type ("vrlink/..." is Steam Link), the model, refresh rate and whether
+  SteamVR supports motion smoothing for it), "SteamVR compositor (30 s)" (frames presented, re-shown and reprojected),
+  "SteamVR frame timings (30 s, ...)" (2026-12-19: SteamVR's own per-frame timings summed: the app loop, Submit, when
+  the poses come, the compositor's GPU and idle time, the transfer to the headset, mis-presented, dropped and re-shown
+  frames, and whether the last image is resubmitted), "frame synthesis" (2026-12-19: the depth sharing test, the
+  back-buffer alpha check once per connection, and with "Frame synthesis" on its textures, first depth capture, first
+  made frame and every 5 s its counts, skips, GPU time and pixel shares; with Log level 2 also "depth captures (10
+  s)" and the "worker:" line's made frames and passes without a submit), "render-time position (3 s)" (how far the
+  character has moved on by the time a frame is drawn, for "Eyes lead the movement by"), "allocation watch (1 s)" (any
+  second in which over 200 MB of textures or buffers are created: the biggest kinds and who made them), "tv clear", "game frame" (where the game systems run
   from), "stereo start: recentre / kept", and with a DLSS / DLAA mode picked "DLSS" (its start or why it's off, each
-  eye's set-up, and every 10 s the evaluates per eye and how the game's TAA command lists could be used), "DLSS render
+  eye's set-up, every switch between normal stereo and AER, and every 10 s the evaluates per eye and per mode, how the
+  game's TAA command lists could be used, each eye's resets and jitter, and in AER which motion DLSS got), "DLSS render
   scale" (the DLSS modes' render size: asked for and got) and "NGX:" (NVIDIA's own lines). For "AER: motion vectors
   per eye" (2026-12-18, whatever the row is set to): "MV per eye" and "velocity G-buffer" in AER, "MV prediction" in
   normal stereo, and "runtime shaders reading the previous camera".
@@ -1319,6 +1439,128 @@ Diagnostics, all in the dashboard:
   and its hat bones, body), class and the rule that decided it; the bone indices of head pieces; and the skeleton's
   Neck subtree.
 - Retired diagnostics that are no longer built are in `tools/diagnostics`.
+
+### Phone watch and hand item browser (diagnostic, 2026-12-19)
+
+Untested in game. User: "Build the phone watch, ideally I'd like to be able to move through the array of hidden meshes
+and identify them one by one".
+
+The intel INVESTIGATE animation shows a phone in the character's hand. The mesh list found about 41 items hanging on the
+character's hand prop bones while the hands are empty: 25 on Prop_RightHand, 16 on Prop_LeftHand and 1 on another prop
+bone. The game's known hide bits don't hide them, so something else does. These tools find which item is the phone and
+how the game shows it. That is the first step towards a phone on the forearm as the wrist screen.
+
+- They call no game function and write nothing into `GRB.exe`.
+- Each write goes to the game's heap memory and is checked every frame. It is put back on any change of selection or
+  method, at the end of a test, and when the row goes off.
+- All rows are in the left column, Diagnostics, and off by default. With them off nothing else changes.
+
+**Rows:**
+
+- **"Phone watch (log)"** (saved; turn it off after the session). Its note says what it is doing:
+  - "on: draw a weapon once": the character's attachment handle isn't known yet.
+  - "on: arms on INVESTIGATE (or the button)".
+  - "scanning the links ...", then "armed: learning noise, stand still (s)", then "armed: press X (N objects watched)".
+  - "window +s: N changes, N new links".
+  - "candidate #n (score s, hand item k); T1-T4 act on it".
+- **"Phone watch: arm now"** (button, shown while the watch is on): arms without the prompt, for a control run with
+  another action. It only arms after a weapon has been drawn once.
+- **"Phone test T1: show (3 s)"** to **"T4: spare prop bone (3 s)"** (buttons, shown while the watch is on or an item is
+  selected). Each runs for 3 s on the watch's candidate, or on the selected hand item when there is no candidate, and
+  never on the weapon in your hands. It puts back what it wrote and logs the result, and the row's note shows it.
+  - **T1** writes the flag the watch saw the game flip on the candidate. Until a watch has learnt one it does nothing and
+    says "nothing learnt yet".
+  - **T2** drives the item's bone onto your off hand's forearm, 70% of the way to the wrist, at the last animation stage
+    (the way the gun follows the controller). It measures the item against that point.
+  - **T3** moves the item's attachment offset by 10 cm and measures whether the item moves with it.
+  - **T4** moves the attachment to a spare prop bone next to its own (the one with the fewest items on it) and drives
+    that bone onto the forearm.
+- **"Hand item"** (0 = none; not saved): steps through the hand items one at a time and wraps at the count.
+  - If nothing has been listed yet (the watch lists them too), picking 1 starts a memory scan of a few seconds (the
+    note says "scanning the memory ...").
+  - The order is Prop_RightHand, Prop_LeftHand, the other prop bones, then the other attachments (the holstered sidearm,
+    headgear, the hip, spine and neck helpers). The weapon in your hands is left out.
+  - The note reads "#n of N: bone, hash, mesh id, components, flags, in range / not in range", plus ", shown by us" or
+    ", GONE". Each selection logs one "hand item n of N" line.
+- **"Hand item: show method"** (shown with an item selected; not saved). It is written every frame on the selected item
+  only. After 1 s the log says how often the game wrote over it. Choices:
+  - "None (identify only)".
+  - "Render node in-range bit": sets bit 31 of each of its meshes' render node `+0x84`.
+  - "Mesh hide bits": clears the game's hide bits 0x02 and 0x04 on its meshes.
+  - "Entity flag +0xB0 bit 19": flips that bit.
+  - "Learnt from the phone watch": the flag T1 writes.
+- **"Hand item: bring it in front of me"** (shown with an item selected; not saved): the item's bone is driven to 35 cm in
+  front of your head and 5 cm lower, and put back at the end of each frame.
+  - It stays on as you step through the items.
+  - Every item on that bone comes along, but only shown items can be seen.
+  - Only prop bones (bones without children) are driven.
+  - It needs the mod's pose edits running (First Person Head Bone, in VR). Otherwise the log says "point 6 isn't
+    reached".
+- **"Write hand item list (bpvr_hand_items.txt)"** (button; works with the other rows off, once a weapon has been drawn).
+  For every item the file lists:
+  - its attachment, bone and entity fields;
+  - each mesh's flags, render node and resource;
+  - the methods tried this session, with the frames written and how often the game wrote over them;
+  - a "visible? ____" blank for what you saw.
+
+**Files:**
+
+- `bpvr_phone_watch.txt`: for each arm, the baseline memory dumps, the MID and AFTER diffs and every line. The previous
+  session's file is kept as `bpvr_phone_watch_prev.txt`.
+- `bpvr_hand_items.txt`.
+- `bpvr.log` gets at most 8000 phone watch lines a session; the rest go only into the file.
+
+**The session** (Log level at least "events"):
+
+1. Turn on "Phone watch (log)" and load in. Draw a weapon once, then lower or holster it.
+   - Wait until the "Hand item" note shows "N item(s) found" (a scan of a few seconds).
+   - Leave "Hand item" at 0 while the watch runs: the browser's writes would show up as changes.
+2. Walk up to intel until INVESTIGATE shows, and stand still for about 3 s while it is up.
+   - The note goes "scanning the links ...", then "armed: learning noise, stand still", then "armed: press X".
+   - Press X only once it says "armed: press X". Pressing earlier cuts the noise learning short.
+   - If it doesn't arm, press "Phone watch: arm now" and wait for "armed: press X".
+3. Press X (interact) and let the animation finish, then stand still for about 3 s. The note shows the window, then
+   "candidate #n ... hand item k".
+4. Note which hand holds the phone, whether its screen shows anything, and whether the gun was put away.
+5. Press T1, T2, T3 and T4 one at a time (3 s each), watching both hands and forearms. Note what each one does.
+6. If another intel item is close, repeat steps 2-3 once. That shows whether the game reuses the same item or makes a new
+   one.
+7. Optional control: press "Phone watch: arm now", wait for "armed: press X", then use a syringe or binoculars.
+8. The browser:
+   - Turn on "Hand item: bring it in front of me".
+   - Set "Hand item" to the candidate's number (the watch note's "hand item k"), then step through all the items.
+   - For each item, try show methods 1 to 4.
+   - Note the number of every item you see, what it is (phone, map, binoculars, syringe, ...) and the method that showed
+     it.
+9. Press "Write hand item list", then quit normally.
+10. Send `bpvr.log`, `bpvr_phone_watch.txt` and `bpvr_hand_items.txt`, with the item numbers, what each item is and which
+    method showed it.
+
+**The lines** (all start with "phone watch:" or "hand item"):
+
+- "armed (prompt INVESTIGATE (0x...) | button); ... N links (R Prop_RightHand, L Prop_LeftHand, O other)", then one
+  "prop #n ..." line per item and "noise learnt: ...".
+- "WINDOW open (...)": the investigate's action class and input ids.
+- During the window:
+  - "+ms #n <object> +0x.. old -> new [classes ...]": each change;
+  - "slot call": a call on a hand item's component, with its caller;
+  - "NEW link" and "NEW player piece";
+  - "action ... -> prop #n": the action object points at that item;
+  - "pos #n": the item's distance from each hand.
+- When the window closes:
+  - "WINDOW closed ...; candidate #n (score ...)";
+  - "AFTER #n: linked ..., field ... back to ...";
+  - then "learnt field: ...", "nothing learnt" or "no candidate". "No candidate" means the phone is probably made for each
+    action, so the fallback is the wrist screen anchored to the forearm bone.
+- The tests:
+  - "T1: written N frames, game rewrote it N times";
+  - "T2: driven N frames; node X m from target";
+  - "T3: ... moved X m";
+  - "T4: link re-pointed ...".
+- The browser:
+  - "hand item n of N (prop #p): ...";
+  - "hand item n: <method>: ...; wrote N time(s) in N frames, the game rewrote it N time(s) in the first 1 s";
+  - "hand item n: in front of you: driven N frames in 1 s; node X m from the target".
 
 ## Building
 
@@ -1339,6 +1581,8 @@ Diagnostics, all in the dashboard:
   built dxgi.dll and `install.ps1` into the game folder when it is there; without it the build still works and DLSS /
   DLAA reports "NGX didn't start". `shaders/build_dlss.cmd` compiles `shaders/dlss.hlsl` (the motion-vector pass and
   the copy into the TAA's output).
+- Frame synthesis (2026-12-19): `shaders/build_fs.cmd` compiles `shaders/fs.hlsl` (the depth capture, its unpack, the
+  synthesis and the one-off alpha count) into the committed `shaders/fs_*_cs.h`; the DLL has no shader compiler.
 - `configs`: settings snapshots per version. `tools`: Ghidra scripts, shader extraction, bone hashes.
 - `FUNCTION_MAP.md`: the reverse-engineering notes, with every game address used.
 
@@ -1370,18 +1614,165 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
    the animation has run: full-body IK from the headset, arm IK to the controllers, the gun on the controller.
 8. **Submission.** Present copies the back buffer into one of three shared keyed-mutex slots, without ever waiting. A
    worker thread with its own D3D11 device calls WaitGetPoses, updates the input, and submits the newest slot to
-   both eyes, each with its bounds and the head pose the frame was rendered with.
+   both eyes, each with its bounds and the head pose the frame was rendered with. With "Frame synthesis" on
+   (2026-12-19, untested), a headset frame without a new image gets a frame the worker makes from the held image and
+   its depth (copied with it at Present, captured after the game's TAA draw), submitted with the same bounds and pose.
 9. **In the frame.** The HUD offset per eye, the optic windows, the NVG lens cut, SMAA and sharpening are done in the
    Direct3D hooks and at Present. DLSS / DLAA (2026-12-18) keeps what the game's TAA draw uses, then runs on the
    immediate context around the command list that carries it (NVIDIA's NGX takes no other).
 
 ## Versions
 
+### Phone watch and hand item browser (2026-12-19, diagnostic, untested)
+
+Built, not yet deployed or tested in game. User: "Build the phone watch, ideally I'd like to be able to move through the
+array of hidden meshes and identify them one by one". See "Phone watch and hand item browser" under Files and
+diagnostics for the rows and the session steps.
+
+- **Phone watch:** arms on the INVESTIGATE prompt or a button. It learns which values change on their own for 2 s,
+  then logs what changes on the character's hand items around the X press. It names the most likely phone (the
+  candidate) and the flag the game flipped to show it.
+- **Hand item browser:** steps through the hand items one at a time. It can show the selected item four ways and bring it
+  in front of your eyes. "Write hand item list" writes every item to a file.
+- **T1-T4:** 3-second tests on the candidate, or on the selected item: show it, drive it onto the off forearm, move its
+  attachment offset, and move it to a spare prop bone.
+- With every row off nothing else changes: a few setting reads a frame. "PhoneWatch" is a new saved key (off). The
+  "Hand item" rows are never saved, so a bone drive can't come back at the next launch.
+- The logging vtable copies' stub, shared with "Reload trace (test)", now also passes on each call's second argument (the
+  show / hide flag). The reload trace itself works as before.
+- Files: new `phonewatch.cpp` / `phonewatch.h`. Changed: `game.cpp` (the point-6 drive and its put-back at the frame
+  callback, the watch's step, the stub), `hudsrc.cpp` (prompts read while the watch is on), `settings.h` / `.cpp`,
+  `default_settings.h` (`PhoneWatch=0` added by hand) and `build.ps1`.
+- Built with build.ps1: dxgi.dll 3,301,888 bytes.
+
+### Frame synthesis, milestone 1 (2026-12-19, untested)
+
+Built, not yet deployed or tested in game. User: "So motion smoothing doesn't say disabled, it says not supported. So I
+would first see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis".
+See "Frame synthesis" under Features and "No SteamVR Motion Smoothing" under Known issues.
+
+**What was found (SteamVR's logs and bpvr.log, 2026-12-19):**
+
+- **The headset is on Valve's Steam Link** (SteamVR driver `vrlink`, driver direct mode), not Meta's Quest Link: the
+  "oculus" in the mod's log (and in this README until now) is only the tracking-system name vrlink reports.
+- **"Not Supported" is the vrlink driver's own answer.** In driver direct mode SteamVR only passes the motion
+  smoothing flags on to the driver, and vrlink's settings have no motion smoothing key, so no SteamVR setting and no
+  call of the mod's can turn it on. Quest Link or Virtual Desktop would swap in the headset maker's own synthesis
+  (Meta's ASW, VD's SSW), not SteamVR's, and both start on late frames and aim at half the refresh rate (45 fps at
+  90 Hz), more than the game reaches in normal stereo.
+- **The mod hides every late frame:** its worker re-submits the image it holds on every headset frame, so SteamVR
+  counts no late and no reprojected frames.
+- **Normal stereo at 33-36 fps:** every image stays up exactly 2 compositor frames and the PC compositor runs at about
+  66-71 Hz, not 90. **AER at 51-54 fps:** about 89 Hz, each pair 3 or 4 frames in turn; that uneven cadence, and the
+  left eye being a game frame older, is why AER looks choppier.
+
+**Built:**
+
+- **Milestone 0, measurement** (whatever "Frame synthesis" is set to): the "SteamVR: headset driver" line gains the
+  registered device type; a new "SteamVR frame timings (30 s, ...)" line (SteamVR's own per-frame timings, to find what
+  holds normal stereo at about 69 Hz); the new row "Resubmit last image every headset frame" (Rendering, on); once per
+  connection, 20 s into stereo, a count of the back buffer's alpha in each eye (is it a clean HUD mask?); once per
+  connection, whether a shared R32_FLOAT texture opens on the mod's worker device (the depth's format; a bit-cast
+  R8G8B8A8 fallback otherwise).
+- **Milestone 1, camera warp:** "Frame synthesis" = "Camera (turn + walk)" and its rows ("Push a frame ahead at most",
+  "Own gun / body: moving pixels nearer than", "HUD mask", "AER: both eyes at one moment", "Debug view"), with the GPU
+  time of every made frame in the log. All new keys, off by default; the built-in defaults file has them added.
+- **Review fixes before any test:** the depth search for walking was rewritten (the first version kept near outlines
+  at the background's parallax and never found revealed background; checked in an offline model against ray-traced
+  scenes); a depth capture now counts only for the frame it was recorded in; seated in a vehicle or in Third Person
+  every moving pixel is held; "Own gun / body" defaults to 1.8 m (was 1.3), so your feet stay held looking down.
+- With "Frame synthesis" Off nothing else changes. While it is on, "VR sharpening" keeps the back buffer's alpha (the
+  HUD mask); off, sharpening writes alpha 1 as before.
+- Files: new `fs.cpp` / `fs.h`, `shaders/fs.hlsl`, `shaders/build_fs.cmd` and its five `shaders/fs_*_cs.h`; changed
+  `vr_runtime.cpp` / `.h`, `stereo.cpp`, `hudeye.cpp`, `aerconst.cpp`, `sharpen.cpp`, `shaders/sharpen.hlsl` /
+  `sharpen_ps.h`, `settings.h` / `.cpp`, `default_settings.h`, `build.ps1`. Built with build.ps1, no warnings or
+  errors; the DLL still imports only `d3d11.dll`, `USER32.dll`, `GDI32.dll`, `KERNEL32.dll` and `ADVAPI32.dll`.
+
+**Test** (Log level at least "events", "Log frame timing" on, the game's Anti-aliasing on, "TAA history per eye" on,
+HDR off):
+
+1. **Milestone 0** ("Frame synthesis" Off, the default; "VR sharpening" off, since with synthesis off it overwrites the
+   alpha): about 2 minutes in normal stereo and 2 in AER, with stick turning, walking and the in-eye HUD visible. Then
+   send bpvr.log. The lines:
+   - "SteamVR: headset driver "oculus" (registered type "vrlink/...")": confirms Steam Link.
+   - "SteamVR frame timings (30 s, two-view, ...)" and "(30 s, AER, ...)": Submit, "WaitGetPoses called" / "new poses
+     ready" after the vsync, the compositor's GPU and idle CPU time, transfer latency, dropped and "frames shown more
+     than once": which of them holds normal stereo at about 69 Hz.
+   - "frame synthesis: shared R32_FLOAT test texture made on the game device" and "frame synthesis: shared R32_FLOAT
+     test: opened on the worker device yes (...), keyed mutex ok -- the depth textures will be R32_FLOAT" (or "R8G8B8A8
+     (bit-cast)": that works too).
+   - "frame synthesis: back-buffer alpha (left eye, ...)" and "(right eye, ...)": a clean HUD mask is alpha 0 outside
+     the HUD box, non-zero inside it, and few "other" values; the 4x4 "non-zero by area" grid shows where the alpha
+     sits.
+   - Optional: "Resubmit last image every headset frame" off for a minute: the "worker:" line (Log level 2) counts
+     "passes without a submit", and SteamVR's re-shown / dropped figures should go up. It is only for a later ASW / SSW
+     A/B; turn it back on.
+2. **Milestone 1** ("Frame synthesis" = "Camera (turn + walk)"). Within about 5 s of stereo the note should read "N per
+   image, GPU X ms, N late (5 s)": about 1 per image in normal stereo, 2-3 in AER. "on: waiting for the depth textures"
+   that stays, or "OFF: ...": send bpvr.log.
+   - Stick-turn at full speed in the open, then with a wall within arm's reach.
+   - Sprint past poles, fences and trees.
+   - Turn with the gun held still: the gun and the HUD must not swim.
+   - Turn while aiming through a magnified scope, then a holographic sight.
+   - All of it in normal stereo and in AER, and once more with "Frame synthesis" Off to compare.
+   - "Debug view" "Masks": your gun and body red, the HUD green, the optic blue; report anything else coloured (NPCs
+     red, the HUD not green). "Freeze on one image": how far the picture drifts in 1 s of stick turning and of walking.
+   - Report smearing, doubling, stretched edges, and wobble at the start and end of a turn.
+3. **Send bpvr.log.** The lines:
+   - "frame synthesis (5 s, Camera (turn + walk), two-view / AER)": new images and made frames (per image, most);
+     "ahead" ms and how many clamped; the skips by reason (flat, scene, recenter, gap, vehicle change, too fast, no
+     inputs, GPU busy); "GPU X ms avg / Y max" (aim: under 1 ms) and "late" (aim: about 0); the game's turn in °/s and
+     the camera's speed in m/s; the pixel shares (rig, HUD, scope, holes, out of frame).
+   - The one-off lines: "frame synthesis: aux slots made", "aux slots opened on the worker device", "capture texture
+     ... made on the game device", "outputs made on the worker device ... (shared)", "first depth capture at the TAA
+     draw", "first synthesized frame", and any "OFF for the session" or "back buffer format ... isn't supported".
+   - "SteamVR frame timings" (dropped frames no higher than with it Off) and "frame timing" (the game's fps within
+     about 3% of Off).
+   - With Log level 2: "frame synthesis: depth captures (10 s)" (per eye, and why any were skipped) and the "worker:"
+     line (made frames, passes without a submit).
+
+**Goal:** a 120°/s stick turn and sprinting move at the compositor rate (about 69 Hz in normal stereo, about 89 Hz in
+AER), with no gun or HUD swim, under 1 ms of GPU per made frame and no extra dropped frames. The hands, gun and NPCs
+still step until milestones 2 and 3.
+
+### Built-in defaults and graphics baseline (2026-12-18)
+
+- **Built-in defaults** regenerated from `configs/defaults-2026-12-18/bpvr_settings.ini` (the author's settings that
+  evening; user: "make my current settings the defaults in the dll"). Among the changes: "DLSS / DLAA" = DLAA (an
+  NVIDIA RTX GPU without `nvngx_dlss.dll`, or another GPU, keeps the game's TAA and the row says why), "TAA jitter (two
+  views)" Off, "AER: motion vectors per eye" = Same eye, characters follow the player, "AER: jitter pattern" Halton 32,
+  VRS off, plus the magazine-hold, body-slot and hand-offset tuning.
+- **Game graphics baseline** ("Apply the game graphics baseline") now writes `configs/defaults-2026-12-18/GRB.ini`:
+  texture 4, ambient occlusion 2, level of detail 5, terrain 5, grass 5, shadows 5, volumetric fog 5, subsurface
+  scattering 2, long-range shadows 2, bloom off (the rest as before).
+- **AER fix:** leaving AER for a menu no longer leaves the game's own TAA reprojecting through the last AER eye's camera.
+
 ### AER: motion vectors per eye (2026-12-18, untested)
 
 Built, not yet deployed or tested in game ("the hands and gun are a bit shimmery ... like they aren't always there" in
 AER with "AER: TAA ignores motion vectors" on; "Fix them next"). See "AER: motion vectors per eye" under Stereo and
 image, Alternating-eye rendering (AER).
+
+**First session (bpvr.log 16:05-16:15) and fix (2026-12-18, later):**
+
+- **Not tested yet:** the row was Off and "AER: TAA ignores motion vectors" on, so the AER picture was as before (and
+  DLSS didn't run in AER then: with DLAA picked, AER showed the game's TAA; it does since "DLSS in AER" under DLSS and
+  DLAA). You stood still in AER, so walking wasn't covered either.
+- **What the log showed:** the game's side is exactly as designed (its previous camera was the other eye's last frame
+  in every upload), but the row would have changed nothing: "would patch 0 (0.0 %)", every same-eye frame "stale". The
+  mod took the wrong frame as the eye's last one: each eye gets one extra upload a frame from another pass, its camera
+  at least 0.5 m away, and that became "the last frame". The normal-stereo check ("MV prediction") failed for the same
+  reason. The shader check flagged two compute shaders whose cb2 may be another buffer.
+- **Changed:** the eye's last frame is now its last main frame (the newest older one with the eye's own pass kind, never
+  one from the same frame update), and 8 frames are kept per eye. "stale" now says which test fired (age or distance)
+  and how many were the odd upload; a new "MV frames" line every 10 s gives the last frame's age and distance and
+  describes the odd uploads. The shader check counts a shader only when its own reflection names cb2 cb_g_Pass;
+  stripped shaders reading those rows are a second figure.
+- **Next test:** the steps below, with "TAA jitter (two views)" really on "The game's" for step 1 (it was Off) and real
+  walking and strafing in step 2. Expected: "would patch" about 98% (the rest are the odd uploads, stale by distance),
+  "MV prediction" a close to N, "MV frames" S about 31 ms old in AER and centimetres away, "runtime shaders" "PS/CS
+  0 + 0". If "would patch" is near 98%, go on to step 3 (the row on, "AER: TAA ignores motion vectors" OFF) and report
+  the hands and gun.
 
 - **"AER: motion vectors per eye"** (Alternating eye (AER); Off by default in this test build): "Same eye" measures
   each eye's motion vectors against its own last frame instead of the other eye's, so the per-eye TAA history can
@@ -1427,7 +1818,11 @@ image, Alternating-eye rendering (AER).
      - "velocity G-buffer": RT5's format (expected 34), "t14 IS the G-buffer's RT5", and the 10 s cb2 line: nearly all
        of the G-buffer's pass constants main-view ones (at the bind, or uploaded while the G-buffer was bound), "never
        uploaded through the hooks" 0.
-     - "runtime shaders reading the previous camera": "PS/CS 0" (only vertex shaders expected).
+     - "runtime shaders reading the previous camera": "PS/CS 0 + 0 with cb2 not named" (only vertex shaders expected; a
+       shader counts as a reader only when its own reflection names cb2 cb_g_Pass, and a stripped pixel / compute shader
+       reading those rows is the second figure: unknown, not a pass).
+     - "MV frames" (2026-12-18, every 10 s): S's age (about 31 ms in AER) and distance (centimetres), and the odd
+       upload each frame update has (one frame beside the main one, its @32 offset and pass kind).
      - "pass constants" (the 8-frame samples), "TAA settings".
 
 ### DLSS and DLAA (2026-12-18, untested)
@@ -1436,18 +1831,94 @@ Built, not yet deployed or tested in game ("have another task implementing DLSS,
 implementing DLAA separate, to see which has a better effect"). See "DLSS / DLAA", "DLSS model preset" and "DLSS
 jitter sign" under Stereo and image.
 
+**DLSS in AER (2026-12-18, later; built, not yet tested in game):** "AER ignores motion vectors and same eyes seem to
+have the same effect on TAA, but no effect on the hands and gun ghosting ... Can we get dlaa working in AER?"
+
+- **What the second session's log showed (bpvr.log 22:21-22:54, the build before this one):** in normal stereo DLAA,
+  Quality, Balanced and Performance ran on both eyes every frame with no failures, and **Performance now runs at its
+  real size** (1920x1813 an eye, no frames refused). "TAA jitter (two views)" was Off for most of the session again,
+  also while you tried the "DLSS jitter sign" choices, so the sign is still untested (with no jitter they all look the
+  same). In AER (22:26-22:35) DLAA didn't run at all ("AER: not yet"): the AER picture, and the hand and gun ghosting
+  you saw there, was the game's TAA. One AER frame still went through DLSS at the first switch (eye 0's DLSS, set up
+  again at AER's size for it).
+- **Changed:** DLSS / DLAA now runs in AER. Each eye has its own DLSS and its own history, and each AER frame goes to
+  its own eye's DLSS only, never the other eye's (a frame whose eye can't be told for sure keeps the game's TAA). Which
+  mode a frame belongs to is taken from the frame itself, so the switch slip above can't happen. Switching AER on or
+  off starts both eyes' history again. Menus, the title and loading screens no longer go through DLSS (the left eye's
+  DLSS is no longer set up again at every menu open and close). The DLSS modes lower the render size in AER too; at
+  each switch they wait until both eyes have run once at the new size. The note and the 10 s log line now say which
+  mode DLSS ran in, and what limits it (camera-only motion, no jitter, half-pixel jitter per eye).
+- **What to expect:** with "AER: TAA ignores motion vectors" on, DLSS gets only the camera's motion, so the hands and
+  gun will probably still ghost: turn it off and use "AER: motion vectors per eye" "Same eye" for them (your current
+  built-in defaults already do: that row off, "Same eye, characters follow the player"). With "AER: jitter pattern" on
+  the game's Halton patterns (the default "Halton 32" too) each eye samples only one half of every pixel sideways, and
+  the note says "half-pixel jitter per eye"; "8 samples" or "16 samples" fix that.
+- **Test** (AER; "Log frame timing" on; Log level at least "events"; the game's Anti-aliasing on, HDR off; "TAA history
+  per eye" on; DLAA picked):
+  1. Within about 10 s of AER starting the note should read "DLAA (AER): N / N evaluates per eye in 10 s", or the
+     shorter "DLAA (AER): N / N per eye; ..." with a warning; N about 5 times the frame rate for each eye (each eye
+     every other frame). "waiting for stereo gameplay" during AER gameplay means it isn't running: send bpvr.log.
+  2. Hands and gun: "AER: TAA ignores motion vectors" off, "AER: motion vectors per eye" "Same eye": fast controller
+     swings, gun sweeps, the gun held close to your face, DLAA against Off. Then "Same eye, characters follow the
+     player" while walking and strafing, then "AER: TAA ignores motion vectors" on. Report trails, smears, doubling or
+     "not always there" in each.
+  3. Jitter: "AER: jitter pattern" "Halton 32" against "16 samples" and "8 samples": stand still looking at a fence or
+     wires (it must not shake or crawl), then turn your head slowly past grass and trees. Report which is steadiest and
+     sharpest, and whether the note's "half-pixel jitter" warning goes away with 8 / 16 samples.
+  4. Switch AER off and on a few times (and, with "AER in vehicles" on, get in and out of a vehicle): a short hitch
+     each time is expected; the picture must not show the other eye's image or smear for more than a moment.
+  5. Open and close a menu in AER and in normal stereo: no hitch from DLSS any more.
+  6. Optional: DLSS Quality and Performance in AER against DLAA and Off: frame rate and sharpness (the note adds ", c
+     0.667" / ", c 0.500" once both eyes run smaller).
+  7. Send bpvr.log. The useful lines: "DLSS (10 s)" ("in AER"; each eye's evaluates and "TAA lists" counts, expected all
+     "before"; each eye's resets and why; each eye's "jitter x .. , y .. px" with any "kept on one side of 0" or "NOT
+     MOVING"; "runs not used: flat frames ..., AER eye not recognised ..."; "evaluates two-view N, AER N; two-view <->
+     AER switches N"; "AER motion: ..."), "DLSS: two-view -> AER" / "AER -> two-view", "DLSS: eye N's first AER TAA
+     run", "feature made", "DLSS render scale" and "frame timing".
+
+**First test (bpvr.log 16:05-16:15) and fix (2026-12-18, later):**
+
+- **Worked:** DLAA, DLSS Quality and Balanced ran on both eyes every frame, with no failures (every eye's TAA list was
+  the "before" kind). The game's resolution went down and came back each time. Cost at 3840x3625 an eye: Off about
+  40 fps, DLAA about 33 fps (about 5.7 ms more), Quality about 41.5 fps, Balanced about 44 fps. The colour grade is the
+  same in every mode.
+- **Wrong:** "DLSS Performance" never ran as Performance. Its render height came out one row under NVIDIA's minimum
+  (1812 of 1813), every frame was refused, and after a second it fell back to DLAA at full size under the Performance
+  name. Fixed: the scale now fits the width and the height of both eyes to NVIDIA's sizes (at 3840x3625: Quality
+  2560x2417, Balanced 2227x2103, Performance 1920x1813), and if frames are still refused the retry aims a pixel higher.
+- **Not what it seemed:** "TAA jitter (two views)" was Off the whole session (left from the morning's test), so DLAA
+  and DLSS got no jitter: Quality and Balanced had nothing to rebuild detail from, and "DLSS jitter sign" wasn't tested.
+  DLSS didn't run in AER yet ("AER: not yet"), so the AER picture was the game's TAA. With DLSS on, "TAA history in
+  motion" changes nothing you can see (DLSS's picture is drawn over the TAA's), and every Off stretch had 4x history:
+  whether the game's TAA still needs 4x is open.
+- **Not changed:** switching from Off to a mode stalls the game about 1.5 s, back to Off about 0.5 s; opening or
+  closing the back menu remakes the left eye's DLSS (a short hitch).
+- **Next test** (normal stereo; "Log frame timing" on; Log level at least "events"; **"TAA jitter (two views)" on "The
+  game's (both eyes the same)"** unless a step says otherwise):
+  1. DLSS Performance: the note should read "DLSS Performance: N / N evaluates per eye in 10 s, c 0.500". In the log:
+     "DLSS render scale: DLSS Performance -- v 0.5002: eye 0 3840x3625 -> 1920x1813 ...", the 10 s lines with "render
+     1920x1813 -> 3840x3625" and "render size outside DLSS's range 0", and no "runs refused" or "stopped" line.
+  2. With the jitter on, steps 2 and 3 below for DLAA, Quality, Balanced and Performance against Off: is a still image
+     steady (else try the jitter signs), which shimmers least on head turns, which is sharpest?
+  3. Step 4 below, mostly the hands and gun: fast controller swings and gun sweeps in DLAA and Quality.
+  4. The game's TAA alone (DLSS Off, VRS off), 20 s each with the dashboard closed, noting the times: "TAA history in
+     motion" The game's against 4x longer with the jitter Off; then the jitter The game's against Off with 4x longer.
+  5. Send bpvr.log.
+
 - **"DLSS / DLAA"** (Rendering, Off): NVIDIA's DLSS on each eye in place of the game's TAA result. "DLAA (native)" at
   the eye's own size, or "DLSS Quality" / "Balanced" / "Performance" at a smaller internal resolution (the game's own
   dynamic resolution, held by the mod while a DLSS mode runs and given back when it stops). The game's TAA keeps
   running underneath, so Off and any failure show the game's picture as before. NVIDIA RTX only; normal stereo and the
-  flat screen, not AER yet; no texture mip bias yet (textures a little softer in the DLSS modes).
+  flat screen, not AER yet (since "DLSS in AER" above: normal stereo and AER, and no longer the flat screen); no texture
+  mip bias yet (textures a little softer in the DLSS modes).
 - **"DLSS model preset"** (Rendering, "DLSS's default") and **"DLSS jitter sign"** (Rendering, "Negated (expected)").
 - With the row Off (the default) nothing changes: nothing of NVIDIA's is started and the hooks only check the setting.
 - **nvngx_dlss.dll** (NVIDIA's DLSS runtime) goes next to dxgi.dll; `install.ps1` copies it. The DLL now also imports
   `ADVAPI32.dll` (NVIDIA's NGX library needs it).
 - DLSS is a trademark of NVIDIA Corporation; this mod includes NVIDIA's DLSS runtime under the NVIDIA RTX SDK license.
 - **Test** (normal stereo; "Log frame timing" on; Log level at least "events"; the game's Anti-aliasing on, HDR off):
-  1. Pick "DLAA (native)". Within about 10 s the note should read "DLAA: N / N evaluates per eye in 10 s". If it says
+  1. Pick "DLAA (native)". Within about 10 s the note should read "DLAA (two-view): N / N evaluates per eye in 10 s"
+     ("DLAA: ..." in the first build). If it says
      "OFF: ..." or "the game's TAA lists not usable (bpvr.log)", send bpvr.log straight away: the rest can't be tested.
   2. Still image: stand still and look at distant detail (a fence, wires, a roof edge) for 10 s. It must not shake,
      crawl or shimmer in place. If it does, set "DLSS jitter sign" to "As the game's", "X negated only" and "Y negated
@@ -1703,7 +2174,8 @@ Built, untested in game. See "Conversations" above. Review fixes built and deplo
   cap; the prompt text bank cache keeps up to 128 banks, replacing one at a time.
 - Choppy gun motion at 25-30 fps remains: SteamVR on the Oculus driver only corrects head rotation between game frames.
   This session's frame-rate drop came from the game's own graphics settings (raised above the mod's baseline) and the
-  frames-queued setting, not from the mod.
+  frames-queued setting, not from the mod. (Corrected 2026-12-19: the driver is Valve's Steam Link, `vrlink`; "oculus"
+  is only its tracking-system name. See "No SteamVR Motion Smoothing" under Known issues.)
 
 ### Conversations (2026-12-16)
 

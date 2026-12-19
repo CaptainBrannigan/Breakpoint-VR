@@ -1324,16 +1324,48 @@ void SaveThermalShader(const void* code, SIZE_T n)
 // 12, hooked for this; read only), CreatePixelShader and CreateComputeShader. Each bytecode once (its checksum, size and
 // stage); a vertex shader also says whether a TEXCOORD output (or SV_Position: a pass drawn with the previous camera) is
 // written from those rows. Frame(): a line every 30 s while the counts change (40 a session) -- expected VS n, PS/CS 0.
+// (2026-12-18, user: "Fix both now") cb2 is cb_g_Pass only when the shader's own reflection says so: the session of 16:05-16:15
+// failed the k = 0 pass on two compute shaders (CS 522FF70E73B43AF4 15188 B, CS B89143F39F838C22 16324 B) whose cb2 can be any
+// constant buffer. A shader reading cb2's rows (or indexing cb2 by a register) is counted only when its RDEF names the buffer at
+// register b2 cb_g_Pass (dxbc::CbNameAt); another name is counted apart and logged with the shader, a shader without an RDEF
+// (stripped) or none at b2 too -- so the pass criterion counts the previous camera's readers, not every cb2. (Checked offline,
+// a scratch build: CbNameAt = the disassembler's reflection on all 2,423 engine container shaders -- 977 cb_g_Pass, 3
+// cb_g_Matrix, 1,443 none at b2; but 481 of the 600 live material pixel shaders in bpvr_thermal have NO RDEF, so the material
+// VS families mostly land in "not named": their TEXCOORD / SV_Position figures are kept there, the unnamed PS / CS listed.)
+// (2026-12-18 review) The pass is k + u = 0 + 0: u = PS / CS reading the rows with cb2 NOT named -- a stripped CS (likely the
+// two above: not container shaders) is unknown, never a pass by dropping out of k; its bytecode is the next step then.
 constexpr uint32_t kPrevCameraRows[] = {4, 5, 32, 33, 34, 35, 36, 37, 38, 39, 53};
 constexpr int kPrevCameraRowCount = static_cast<int>(sizeof(kPrevCameraRows) / sizeof(kPrevCameraRows[0]));
 std::mutex g_prevCamMutex;
 std::unordered_set<uint64_t> g_prevCamSeen; // (each bytecode once)
-std::string g_prevCamFirst[2];              // the first unexpected ones: [0] PS / CS readers (4), [1] VS writing SV_Position (2) -- "PS name size B", ...
-int g_prevCamFirstCount[2] = {};            // (under g_prevCamMutex)
+// The first of each kind, "CS 522FF70E73B43AF4 15188 B[: cb2 = name]" (under g_prevCamMutex): [0] PS / CS cb_g_Pass readers (4),
+// [1] VS writing SV_Position (2; an unnamed one tagged), [2] PS / CS with another buffer at cb2 (4), [3] VS with another buffer
+// at cb2 (2), [4] PS / CS with cb2 not named -- no RDEF, or none at b2 (4).
+constexpr int kPrevCamLists = 5;
+constexpr int kPrevCamListCap[kPrevCamLists] = {4, 2, 4, 2, 4};
+std::string g_prevCamFirst[kPrevCamLists];
+int g_prevCamFirstCount[kPrevCamLists] = {};
 std::atomic<int> g_prevCamScanned[3] = {}; // [0] VS, [1] PS, [2] CS: bytecodes read
-std::atomic<int> g_prevCamReaders[3] = {}; // ... that read one of the rows
-std::atomic<int> g_prevCamDynamic[3] = {}; // ... that read none directly but index cb2 by a register (rows unknown)
+std::atomic<int> g_prevCamReaders[3] = {}; // ... that read one of the rows (cb2 = cb_g_Pass)
+std::atomic<int> g_prevCamDynamic[3] = {}; // ... that read none directly but index cb2 by a register (rows unknown; cb2 = cb_g_Pass)
+std::atomic<int> g_prevCamOtherCb[3] = {}; // (2026-12-18) ... reading cb2 there (or indexing it), cb2 another buffer: not counted
+std::atomic<int> g_prevCamNoName[3] = {};  // (2026-12-18) ... reading cb2 there (or indexing it), cb2 not named: no RDEF / none at b2
+// (2026-12-18 review, "Fix both now") ... of those, reading one of the rows directly: a PS / CS here is part of the pass figure
+// (k named + u not named, expected 0 + 0) -- a stripped shader's cb2 is unknown, so it can't pass the criterion by dropping out.
+std::atomic<int> g_prevCamNoNameReaders[3] = {};
+std::atomic<int> g_prevCamNoNameTexcoord{0}, g_prevCamNoNamePosition{0}; // (2026-12-18) unnamed VS reading the rows: a TEXCOORD / SV_Position from them
 std::atomic<int> g_prevCamTexcoord{0}, g_prevCamPosition{0}, g_prevCamUnread{0}; // VS readers writing a TEXCOORD / SV_Position from them; bytecode not walked
+
+void PrevCamListAdd(int list, const char* one)
+{
+    std::lock_guard<std::mutex> lock(g_prevCamMutex);
+    if (g_prevCamFirstCount[list] < kPrevCamListCap[list])
+    {
+        if (g_prevCamFirstCount[list]++)
+            g_prevCamFirst[list] += ", ";
+        g_prevCamFirst[list] += one;
+    }
+}
 
 void ScanPrevCamera(int stage, const void* code, SIZE_T n)
 {
@@ -1354,10 +1386,56 @@ void ScanPrevCamera(int stage, const void* code, SIZE_T n)
         g_prevCamUnread.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (r.reads <= 0 && r.dynamic <= 0)
+        return;
+    // The shader, as named in the line ("PS name size B" / "CS id size B").
+    char who[80];
+    const char* name = stage == 1 ? ShaderIdName(sum[0]) : "";
+    const char* kind = stage == 0 ? "VS" : stage == 1 ? "PS" : "CS";
+    if (*name)
+        snprintf(who, sizeof(who), "%s %s %zu B", kind, name, static_cast<size_t>(n));
+    else
+        snprintf(who, sizeof(who), "%s %016llX %zu B", kind, static_cast<unsigned long long>(sum[0]), static_cast<size_t>(n));
+    // (2026-12-18) Counted only when the shader's RDEF names the buffer at b2 cb_g_Pass (above); else counted apart, named.
+    char cbName[48] = "";
+    const int named = dxbc::CbNameAt(code, n, 2, cbName, sizeof(cbName));
+    if (named != 1 || strcmp(cbName, "cb_g_Pass") != 0)
+    {
+        char one[176];
+        if (named == 1)
+        {
+            g_prevCamOtherCb[stage].fetch_add(1, std::memory_order_relaxed);
+            snprintf(one, sizeof(one), "%s: cb2 = %s", who, cbName[0] ? cbName : "(empty name)");
+            PrevCamListAdd(stage == 0 ? 3 : 2, one);
+        }
+        else
+        {
+            g_prevCamNoName[stage].fetch_add(1, std::memory_order_relaxed);
+            if (r.reads > 0)
+                g_prevCamNoNameReaders[stage].fetch_add(1, std::memory_order_relaxed);
+            if (stage == 0) // (a VS: its outputs still followed -- the material families are mostly stripped)
+            {
+                if (r.reads > 0 && r.texcoordFrom)
+                    g_prevCamNoNameTexcoord.fetch_add(1, std::memory_order_relaxed);
+                if (r.reads > 0 && r.positionFrom)
+                {
+                    g_prevCamNoNamePosition.fetch_add(1, std::memory_order_relaxed);
+                    snprintf(one, sizeof(one), "%s (cb2 not named)", who);
+                    PrevCamListAdd(1, one);
+                }
+            }
+            else
+            {
+                snprintf(one, sizeof(one), "%s: %s, %s", who, named == 0 ? "its RDEF has no constant buffer at b2" : "no RDEF",
+                         r.reads > 0 ? "rows read" : "cb2 indexed");
+                PrevCamListAdd(4, one);
+            }
+        }
+        return;
+    }
     if (r.reads <= 0)
     {
-        if (r.dynamic > 0)
-            g_prevCamDynamic[stage].fetch_add(1, std::memory_order_relaxed);
+        g_prevCamDynamic[stage].fetch_add(1, std::memory_order_relaxed);
         return;
     }
     g_prevCamReaders[stage].fetch_add(1, std::memory_order_relaxed);
@@ -1372,21 +1450,7 @@ void ScanPrevCamera(int stage, const void* code, SIZE_T n)
     }
     // Unexpected (a pixel / compute shader; a vertex shader placing its vertices with the previous camera -- best effort, see
     // dxbc.cpp): named in the line.
-    char one[112];
-    const char* name = stage == 1 ? ShaderIdName(sum[0]) : "";
-    const char* kind = stage == 0 ? "VS" : stage == 1 ? "PS" : "CS";
-    if (*name)
-        snprintf(one, sizeof(one), "%s %s %zu B", kind, name, static_cast<size_t>(n));
-    else
-        snprintf(one, sizeof(one), "%s %016llX %zu B", kind, static_cast<unsigned long long>(sum[0]), static_cast<size_t>(n));
-    const int list = stage == 0 ? 1 : 0;
-    std::lock_guard<std::mutex> lock(g_prevCamMutex);
-    if (g_prevCamFirstCount[list] < (list ? 2 : 4))
-    {
-        if (g_prevCamFirstCount[list]++)
-            g_prevCamFirst[list] += ", ";
-        g_prevCamFirst[list] += one;
-    }
+    PrevCamListAdd(stage == 0 ? 1 : 0, who);
 }
 
 using CreateVertexShaderFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**);
@@ -2385,30 +2449,42 @@ void Frame()
         if (now >= next)
         {
             next = now + 30000;
-            int scanned[3], readers[3], dynamic[3];
+            int scanned[3], readers[3], dynamic[3], otherCb[3], noName[3], noNameReaders[3];
             for (int k = 0; k < 3; ++k)
             {
                 scanned[k] = g_prevCamScanned[k].load(std::memory_order_relaxed);
                 readers[k] = g_prevCamReaders[k].load(std::memory_order_relaxed);
                 dynamic[k] = g_prevCamDynamic[k].load(std::memory_order_relaxed);
+                otherCb[k] = g_prevCamOtherCb[k].load(std::memory_order_relaxed);
+                noName[k] = g_prevCamNoName[k].load(std::memory_order_relaxed);
+                noNameReaders[k] = g_prevCamNoNameReaders[k].load(std::memory_order_relaxed);
             }
             const int all = scanned[0] + scanned[1] + scanned[2];
             if (all != lastScanned && logs < 40)
             {
                 lastScanned = all;
                 ++logs;
-                std::string first, firstVs;
+                std::string first[kPrevCamLists];
                 {
                     std::lock_guard<std::mutex> lock(g_prevCamMutex);
-                    first = g_prevCamFirst[0];
-                    firstVs = g_prevCamFirst[1];
+                    for (int k = 0; k < kPrevCamLists; ++k)
+                        first[k] = g_prevCamFirst[k];
                 }
-                BPVR_LOG("runtime shaders reading the previous camera (cb_g_Pass rows 4-5, 32-39, 53; 30 s): VS %d of %d made (%d write a TEXCOORD "
-                         "from them, %d SV_Position%s%s -- best effort), PS/CS %d (expected 0; PS %d of %d, CS %d of %d)%s%s; cb2 indexed by a "
-                         "register, rows unknown: VS %d, PS %d, CS %d; bytecode not readable %d%s",
-                         readers[0], scanned[0], g_prevCamTexcoord.load(), g_prevCamPosition.load(), firstVs.empty() ? "" : ": ", firstVs.c_str(),
-                         readers[1] + readers[2], readers[1], scanned[1], readers[2], scanned[2], first.empty() ? "" : ": first ", first.c_str(),
-                         dynamic[0], dynamic[1], dynamic[2], g_prevCamUnread.load(), logs == 40 ? " -- the last of these lines this session" : "");
+                // (2026-12-18, "Fix both now") Every count is of shaders whose RDEF names the buffer at b2 cb_g_Pass; the others apart.
+                // (2026-12-18 review) Except the pass figure: PS / CS reading the rows with cb2 NOT named are in it too ("k + u", expected
+                // 0 + 0) -- a stripped shader's cb2 is unknown, so the two failing CS can't pass by dropping out of k.
+                BPVR_LOG("runtime shaders reading the previous camera (cb_g_Pass rows 4-5, 32-39, 53, only where the shader's RDEF names cb2 cb_g_Pass; "
+                         "30 s): VS %d of %d made (%d write a TEXCOORD from them, %d SV_Position%s%s -- best effort), PS/CS %d + %d with cb2 not named "
+                         "(expected 0 + 0; PS %d + %d of %d, CS %d + %d of %d)%s%s; cb2 indexed by a register, rows unknown: VS %d, PS %d, CS %d; cb2 "
+                         "another constant buffer (not counted): VS %d, PS %d, CS %d%s%s%s%s; cb2 not named (no RDEF, or none at b2; VS not counted): "
+                         "VS %d (%d a TEXCOORD from the rows, %d SV_Position), PS %d, CS %d%s%s; bytecode not readable %d%s",
+                         readers[0], scanned[0], g_prevCamTexcoord.load(), g_prevCamPosition.load(), first[1].empty() ? "" : ": ", first[1].c_str(),
+                         readers[1] + readers[2], noNameReaders[1] + noNameReaders[2], readers[1], noNameReaders[1], scanned[1], readers[2],
+                         noNameReaders[2], scanned[2], first[0].empty() ? "" : ": first ", first[0].c_str(),
+                         dynamic[0], dynamic[1], dynamic[2], otherCb[0], otherCb[1], otherCb[2], first[2].empty() ? "" : ": first ", first[2].c_str(),
+                         first[3].empty() ? "" : (first[2].empty() ? ": first " : ", "), first[3].c_str(), noName[0], g_prevCamNoNameTexcoord.load(),
+                         g_prevCamNoNamePosition.load(), noName[1], noName[2], first[4].empty() ? "" : ": first ", first[4].c_str(), g_prevCamUnread.load(),
+                         logs == 40 ? " -- the last of these lines this session" : "");
             }
         }
     }

@@ -100,7 +100,33 @@ struct FrameStamp
     // frame isn't shown (the headset keeps the last one).
     float screenU = 1.0f, screenV = 1.0f;
     bool skip = false;
+    // FRAME SYNTHESIS (fs.h, 2026-12-19; user: "So motion smoothing doesn't say disabled, it says not supported. So I would first
+    // see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis"). stereo.cpp fills
+    // these at the frame callback; PublishEyes merges in the AER pair's left eye; PublishFrame sets fsAuxValid; the worker
+    // (fs.cpp) reads them. Times are perf::Now() ticks (QueryPerformanceCounter), on the same clock as the worker's.
+    long long fsTime = 0;           // the frame callback that built this stamp; 0 = the no-head stamp (not usable)
+    long long fsEyeRotTime[2] = {}; // per eye: the callback whose view ROTATION (B * headset) that eye was rendered with --
+                                    // AER: the pair's left frame for both eyes (the right eye reuses the left's rotation)
+    long long fsEyePosTime[2] = {}; // per eye: the callback whose eye POSITION that eye was rendered with
+    double fsCentre[2][3] = {};     // per eye: camPos[e] less that eye's own offset turned with the view = the eyes' centre
+                                    // (world, rig axes, m) -- its change over time is the camera's translation
+    uint64_t fsHeadSeq = 0;         // HeadSample::sequence of the head sample in `head` (AER: the pair's left sample)
+    uint32_t fsFlags = 0;           // kFsFlag* below (AER: the pair's two frames OR'd)
+    float fsTrimTop = 0.0f;         // two-view ROW TRIM: rows above each eye's rendered rectangle / the texture height (k / H)
+    bool fsAuxValid = false;        // PublishFrame: this slot's aux texture holds both eyes' depth for this image (left at key 1)
+    bool fsHaveScopeLeft = false;   // AER: fsScopeLeft is the left frame's optic (PublishEyes)
+    ScopeStamp fsScopeLeft;         // AER: the optic as the pair's left frame had it (eye 0); two-view: unused (scope = both)
 };
+
+// FRAME SYNTHESIS: FrameStamp::fsFlags bits (stereo.cpp, per frame callback).
+constexpr uint32_t kFsFlagScene = 1;             // a scene view (cutscene / conversation camera) or the scene double's eyes
+constexpr uint32_t kFsFlagRecenter = 2;          // this callback recentred
+constexpr uint32_t kFsFlagVehicle = 4;           // vehicle::CurrentPhase() == Seated
+constexpr uint32_t kFsFlagTeleport = 8;          // the player's position chain broke (new entity, gap) or jumped > 25 m/s
+constexpr uint32_t kFsFlagVehicleTransition = 16; // vehicle::CurrentPhase() == Boarding or Leaving
+constexpr uint32_t kFsFlagThirdPerson = 32;       // the Third Person profile (!settings::FirstPersonFeatures(); 2026-12-19 review: with
+                                                  // kFsFlagVehicle, every moving pixel is held -- the player's own character / vehicle
+                                                  // moves with the camera at any depth)
 
 // Present thread. Copies the back buffer (both eyes side by side) into a hand-off slot with its stamp. Never waits.
 void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer,

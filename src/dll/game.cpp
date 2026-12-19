@@ -10,6 +10,7 @@
 #include "vehicle.h"
 #include "nvg.h"
 #include "perf.h"
+#include "phonewatch.h"
 #include "viewsteer.h"
 #include "vr_input.h"
 #include "vrhud.h"
@@ -12193,10 +12194,15 @@ __declspec(noinline) int RtWalk(uintptr_t* out, int max)
     return n;
 }
 
-void RtSlotHit(RtSlot* c, uintptr_t self, uintptr_t ret)
+// (2026-12-19, PHONE WATCH: `arg` = the call's second argument, rdx -- the stubs load it into r9 now; the slot's show / hide
+// flag for the mesh component's vt+0x1E8. Nothing else reads it.)
+void RtSlotHit(RtSlot* c, uintptr_t self, uintptr_t ret, uintptr_t arg)
 {
     const unsigned long long now = GetTickCount64();
     const unsigned long long prev = c->last.exchange(now, std::memory_order_relaxed);
+    // PHONE WATCH (phonewatch.cpp, 2026-12-19): the hand props it traced (only while it is armed; off: one atomic read).
+    if (phonewatch::SlotHookOn())
+        phonewatch::SlotCall(self, c->slot, c->orig, ret, arg);
     const unsigned long long w = g_rtWinAt.load(std::memory_order_relaxed);
     // The reload's window: as before (hits, STACK CATCH, then logged only with the trace on, a slot not called in the 1.5 s
     // before the window, 200 lines).
@@ -12290,7 +12296,9 @@ bool RtInit()
 }
 
 // Stub i: saves the argument registers (rcx/rdx/r8/r9 in the caller's home area, xmm0-5 in its frame), calls
-// RtSlotHit(ctx, this, return address), restores them and jumps on to the game's function.
+// RtSlotHit(ctx, this, return address, the second argument), restores them and jumps on to the game's function.
+// (2026-12-19, PHONE WATCH: + mov r9, [rsp+98h] -- rdx's home slot -- 167 of the 176 bytes; after the prolog, so the unwind data
+// is unchanged.)
 uintptr_t RtMakeThunk(int i, RtSlot* ctx)
 {
     uint8_t* p = g_rtBlock + kRtCodeOff + static_cast<size_t>(i) * kRtThunkSize;
@@ -12315,6 +12323,7 @@ uintptr_t RtMakeThunk(int i, RtSlot* ctx)
     b({0x48, 0xB9});                         // mov rcx, ctx
     q(reinterpret_cast<uint64_t>(ctx));
     b({0x4C, 0x8B, 0x84, 0x24, 0x88, 0, 0, 0}); // mov r8, [rsp+88h] (the return address)
+    b({0x4C, 0x8B, 0x8C, 0x24, 0x98, 0, 0, 0}); // mov r9, [rsp+98h] (rdx as the stub got it: its home slot)
     b({0x48, 0xB8});                         // mov rax, RtSlotHit
     q(reinterpret_cast<uint64_t>(&RtSlotHit));
     b({0xFF, 0xD0});                         // call rax
@@ -21736,6 +21745,212 @@ void AttachApply()
     }
 }
 
+// PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp; 2026-12-19, user: "Build the phone watch, ideally I'd like to be able to move
+// through the array of hidden meshes and identify them one by one"): the point-6 drive of a hand item's link bone -- the browser's
+// "Bring it in front of me", the watch's T2 (onto the off forearm) and T4 (the spare prop bone). The GUN DRIVE's pattern: written
+// only after ApplyPoseEdits(6) is done (the gun drive, the two-hand grip and the arm IK have read Prop_*Hand by then), mirrored into
+// [owner+0x200], the game's own local saved on the first write since the last put-back and put back at the frame callback
+// (PhoneDriveCallback, before RestoreGunBone; PwPutBack also on IkFrame's early return). Only while phonewatch asks (one atomic read).
+struct PwDrive
+{
+    uintptr_t owner = 0, ent = 0;
+    int savedBone = -1;               // >= 0: saved holds that bone's own local, to put back
+    float saved[8] = {}, written[8] = {};
+    float target[3] = {};             // the bone's model position we wrote (the measurement's target)
+    unsigned long long id = 0;
+};
+PwDrive g_pwDrive; // under g_ikMutex
+
+// The saved bone's own local back where our write is still there (re-animated = the game's already). Holds g_ikMutex. True: put back.
+bool PwPutBack(IkShared& s)
+{
+    if (g_pwDrive.savedBone < 0)
+        return false;
+    const int b = g_pwDrive.savedBone;
+    if (!s.owner || g_pwDrive.owner != s.owner)
+    {
+        g_pwDrive.savedBone = -1; // (another owner: the old one may be freed -- forgotten unwritten)
+        return false;
+    }
+    uintptr_t pose = 0;
+    PoseHeader h;
+    float cur[8];
+    if (!Read(s.owner + 0x1F8, &pose) || !ReadExactPose(pose, &h) || b >= h.count || !ReadBytes(h.bones + 0x20 * static_cast<uintptr_t>(b), cur, sizeof(cur)))
+        return false; // (kept: the next callback tries again)
+    g_pwDrive.savedBone = -1;
+    float d = 0.0f;
+    for (int k = 0; k < 8; ++k)
+        d += std::fabs(cur[k] - g_pwDrive.written[k]);
+    return d < 1e-5f && WriteBytes(h.bones + 0x20 * static_cast<uintptr_t>(b), g_pwDrive.saved, sizeof(g_pwDrive.saved));
+}
+
+// HookedPoint, point 6, after every edit of ours (an animation worker).
+void PhoneDrivePoint6()
+{
+    phonewatch::DriveReq req;
+    if (!phonewatch::DriveWanted(&req))
+        return;
+    std::lock_guard<std::mutex> lock(g_ikMutex);
+    IkShared& s = g_ik;
+    const int n = static_cast<int>(s.parents.size());
+    const int b = req.bone;
+    // (a leaf bone only -- the prop bones are; one with children would carry the body, and the Head the eyes ride, along)
+    if (!s.owner || s.owner != req.owner || b <= 0 || b >= n || s.parents[b] == 0xFFFF || s.parents[b] >= n ||
+        static_cast<int>(s.boneHash.size()) != n || s.boneHash[b] != req.hash || static_cast<int>(s.desc.size()) != n || s.desc[b] != 0)
+        return;
+    uintptr_t pose = 0;
+    PoseHeader h;
+    if (!Read(s.owner + 0x1F8, &pose) || !ReadExactPose(pose, &h) || h.count != n || !h.Global())
+        return;
+    static std::vector<float> raw, model;
+    raw.resize(static_cast<size_t>(n) * 8);
+    if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
+        return;
+    WalkParents(s.parents, raw, &model);
+    Xf target = XfOf(&model[8 * static_cast<size_t>(b)], &model[8 * static_cast<size_t>(b) + 4]); // (its own rotation kept)
+    if (req.mode == phonewatch::kDriveFront)
+    {
+        // In front of the head: the Head bone + the offset turned by the head's turn (its model rotation against the reference
+        // pose's: x right, y forward, z up); the model's axes (+Y the character's forward) without the reference.
+        // (2026-12-19 review: s.refHead comes from the reference pose, whose root has no base facing; the animated root carries
+        // kRootBaseFacing (90 deg about up -- HEAD BASE and g_headBoneRefRot put it on). Against the bare reference the turn was
+        // Rz(+90) at a neutral head and the item sat 35 cm to the LEFT of the head: the neutral is the reference head with it.)
+        const int hd = s.head;
+        if (hd <= 0 || hd >= n)
+            return;
+        const float* hm = &model[8 * static_cast<size_t>(hd)];
+        float hq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (s.haveRefHead)
+        {
+            const float rz[4] = {0.0f, 0.0f, std::sin(0.5f * kRootBaseFacing), std::cos(0.5f * kRootBaseFacing)};
+            float neutral[4], inv[4];
+            QuatMul(rz, s.refHead, neutral);
+            NormalizeQuat(neutral);
+            QConj(neutral, inv);
+            QuatMul(hm + 4, inv, hq);
+            NormalizeQuat(hq);
+        }
+        float r[3];
+        QuatRotate(hq, req.off, r);
+        for (int k = 0; k < 3; ++k)
+            target.p[k] = hm[k] + r[k];
+    }
+    else if (req.mode == phonewatch::kDriveForearm)
+    {
+        // Onto the forearm: 70% of the way from the forearm bone to its hand, + the offset in the forearm's frame; its rotation.
+        const int f = req.anchor, hb = req.anchor2;
+        if (f <= 0 || f >= n || hb <= 0 || hb >= n)
+            return;
+        const float* fm = &model[8 * static_cast<size_t>(f)];
+        const float* hm = &model[8 * static_cast<size_t>(hb)];
+        float r[3];
+        QuatRotate(fm + 4, req.off, r);
+        for (int k = 0; k < 3; ++k)
+            target.p[k] = fm[k] + 0.7f * (hm[k] - fm[k]) + r[k];
+        memcpy(target.q, fm + 4, sizeof(target.q));
+    }
+    else
+        return;
+    // (another bone still saved -- the selection changed between a point 6 and its callback: that one back first)
+    if (g_pwDrive.savedBone >= 0 && (g_pwDrive.savedBone != b || g_pwDrive.owner != s.owner))
+    {
+        PwPutBack(s);
+        if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
+            return;
+        WalkParents(s.parents, raw, &model);
+    }
+    if (g_pwDrive.savedBone >= 0) // (still not put back: an unreadable pose -- not written over it)
+    {
+        if (g_pwDrive.savedBone != b || g_pwDrive.owner != s.owner)
+            return;
+    }
+    else
+    {
+        memcpy(g_pwDrive.saved, &raw[8 * static_cast<size_t>(b)], sizeof(g_pwDrive.saved));
+        g_pwDrive.savedBone = b;
+        g_pwDrive.owner = s.owner;
+    }
+    const int p = s.parents[b];
+    const Xf local = XfMul(XfInv(XfOf(&model[8 * static_cast<size_t>(p)], &model[8 * static_cast<size_t>(p) + 4])), target);
+    WriteLocalPos(h.bones, raw, b, local.p);
+    WriteLocalRot(h.bones, raw, b, local.q);
+    memcpy(g_pwDrive.written, &raw[8 * static_cast<size_t>(b)], sizeof(g_pwDrive.written));
+    memcpy(g_pwDrive.target, target.p, sizeof(g_pwDrive.target));
+    g_pwDrive.ent = req.ent;
+    g_pwDrive.id = req.id;
+    // Mirrored into the model-space pose [owner+0x200] (the bone's subtree), as the gun drive's bone.
+    uintptr_t mp = 0;
+    PoseHeader mh;
+    if (Read(s.owner + 0x200, &mp) && mp && mp != pose && ReadExactPose(mp, &mh) && mh.count == n && !mh.Global() && static_cast<int>(s.desc.size()) == n)
+    {
+        WalkParents(s.parents, raw, &model);
+        const int last = std::min(n - 1, b + static_cast<int>(s.desc[b]));
+        for (int d = b; d <= last; ++d)
+        {
+            const float* m = &model[8 * static_cast<size_t>(d)];
+            WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d), m, 3 * sizeof(float));
+            WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d) + 0x10, m + 4, 4 * sizeof(float));
+        }
+    }
+}
+
+// IkFrame, at the frame callback before RestoreGunBone (g_ikMutex held): the bones' world positions phonewatch asks for (the
+// pose as drawn), the driven entity's node against our bone, then the drive's put-back. Off: one atomic read and a compare.
+void PhoneDriveCallback(IkShared& s, uintptr_t owner, const float frameRot[4], const double player[3])
+{
+    int want[phonewatch::kBoneSlots];
+    const int nw = phonewatch::BonesWanted(want);
+    if (!nw && g_pwDrive.savedBone < 0)
+        return;
+    const int n = static_cast<int>(s.parents.size());
+    uintptr_t pose = 0;
+    PoseHeader h;
+    static std::vector<float> raw, model;
+    bool have = false;
+    if (owner && owner == s.owner && n > 0 && Read(owner + 0x1F8, &pose) && ReadExactPose(pose, &h) && h.count == n)
+    {
+        raw.resize(static_cast<size_t>(n) * 8);
+        have = ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float));
+        if (have)
+            WalkParents(s.parents, raw, &model);
+    }
+    if (nw && have)
+    {
+        double world[phonewatch::kBoneSlots][3] = {};
+        for (int i = 0; i < nw && i < phonewatch::kBoneSlots; ++i)
+        {
+            const int b = want[i];
+            if (b < 0 || b >= n)
+            {
+                want[i] = -1;
+                continue;
+            }
+            float w[3];
+            QuatRotate(frameRot, &model[8 * static_cast<size_t>(b)], w);
+            for (int k = 0; k < 3; ++k)
+                world[i][k] = player[k] + w[k];
+        }
+        phonewatch::SetBones(want, world, nw);
+    }
+    if (g_pwDrive.savedBone >= 0)
+    {
+        double dist = -1.0;
+        double node[3];
+        if (have && g_pwDrive.owner == s.owner && g_pwDrive.ent && ReadBytes(g_pwDrive.ent + 0x20, node, sizeof(node)))
+        {
+            float w[3];
+            QuatRotate(frameRot, g_pwDrive.target, w);
+            double d2 = 0.0;
+            for (int k = 0; k < 3; ++k)
+                d2 += (node[k] - (player[k] + w[k])) * (node[k] - (player[k] + w[k]));
+            dist = std::sqrt(d2);
+        }
+        const unsigned long long id = g_pwDrive.id;
+        const bool held = PwPutBack(s);
+        phonewatch::DriveMeasured(id, dist, held);
+    }
+}
+
 template <int P>
 uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
 {
@@ -21763,6 +21978,9 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
         ApplyPoseEdits(P);
         GunMagApply(P, true); // GUN MAGAZINE IN THE HAND: after the player's stage too (the gun has no animation component)
         AttachApply();        // MOVABLE ATTACHMENTS
+        // PHONE WATCH / HAND ITEM BROWSER (2026-12-19): a hand item's bone, after every edit of ours (off: one atomic read)
+        if (P == kLastEditPoint && phonewatch::DriveActive())
+            PhoneDrivePoint6();
     }
     return r;
 }
@@ -23295,6 +23513,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         std::lock_guard<std::mutex> lock(g_ikMutex);
         g_ik.headOn = g_ik.armsOn = g_ik.weaponOn = false; // the hook still puts the gun's own socket back
         RestoreGunBone(g_ik); // the game's gun bone back (GUN DRIVE)
+        PwPutBack(g_ik);      // (PHONE WATCH / HAND ITEM BROWSER, 2026-12-19: a hand item's bone back too)
         return false;
     }
     const int n = e.count;
@@ -24165,6 +24384,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
     // runs just before them rather than between optics and the fire gate).
     if (runSystems)
         GunSystemsFrame(entity, haveGun, gun, haveGun && haveGunFrame && GunInHand(s, gunNowBone), gunWorldPos, gunWorldRot);
+    PhoneDriveCallback(s, owner, frame.rot, player); // (PHONE WATCH / HAND ITEM BROWSER, 2026-12-19: bones, its node, its put-back)
     RestoreGunBone(s); // GUN DRIVE: after the measurement above, the game's own local back
     StowLogFrame(s);   // (STOWED PRIMARY: its note and 10 s line, after the put-back)
     static unsigned long long nextLog = 0;
@@ -27070,6 +27290,73 @@ void Stop()
 } // namespace asker
 } // namespace
 
+// PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp; 2026-12-19, user: "Build the phone watch, ideally I'd like to be able to move
+// through the array of hidden meshes and identify them one by one"): the bridges into the RELOAD TRACE's machinery (phonewatch.h)
+// -- the vtable copies with their stubs (heap vptr swaps, no game code touched), put back only on objects the caller found alive.
+bool PwReadVt(uintptr_t obj, uintptr_t* vt) { return ReadVt(obj, vt); }
+int PwRtTrace(uintptr_t obj, const char* label)
+{
+    uintptr_t raw = 0, vt = 0;
+    if (!obj || !Read(obj, &raw) || !raw || !ReadVt(obj, &vt))
+        return 0;
+    if (raw != vt)
+        return 1; // (already on a logging copy -- ours or the reload / headgear trace's: left as it is, never put back by us)
+    const int r = RtTrace(obj, label ? std::string(label) : std::string("phone watch"), true);
+    return r == 1 ? 2 : r;
+}
+int PwRtUntrace(const uintptr_t* objs, int n)
+{
+    std::lock_guard<std::mutex> lock(g_rtMutex);
+    int done = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const RtVt* v = nullptr;
+        if (!objs[i] || !RtOnCopy(objs[i], &v) || !v)
+            continue;
+        if (WriteBytes(objs[i], &v->orig, sizeof(v->orig)))
+            ++done;
+        g_rtLabels.erase(objs[i]);
+    }
+    return done;
+}
+int PwRtWalk(uintptr_t* out, int max) { return RtWalk(out, max); }
+
+// What the game thread knows for it this frame: the player, the animated owner and its attachment handle (the gun link's +0x18:
+// a weapon drawn once), the running actions (ACTION WATCH's list, read just before in MeshHideStep), the pad. HudScaleFrame,
+// after the headgear trace. Off: a few setting reads (phonewatch::Wanted).
+void PhoneWatchStep()
+{
+    if (!phonewatch::Wanted())
+        return;
+    phonewatch::GameCtx c;
+    const GateInputs gate = ReadGate();
+    uintptr_t evt = 0;
+    if (gate.localPlayer && ReadVt(gate.localPlayer, &evt) && evt == Base() + 0x46A1368)
+        c.entity = gate.localPlayer;
+    if (c.entity)
+    {
+        std::lock_guard<std::mutex> lock(g_ikMutex);
+        if (g_ik.entity == c.entity)
+        {
+            c.owner = g_ik.owner;
+            c.ownerHandle = g_ik.ownerHandle;
+        }
+    }
+    c.playerHandle = c.entity ? PlayerHandleRecord() : 0;
+    c.gunEnt = c.entity ? LiveGunEntity(c.entity, nullptr) : 0;
+    for (int i = 0; i < actionwatch::g_runningN && c.actionN < phonewatch::kMaxActions; ++i)
+    {
+        phonewatch::Action& a = c.actions[c.actionN++];
+        a.action = actionwatch::g_running[i].action;
+        a.cls = actionwatch::g_running[i].off;
+        a.since = actionwatch::g_running[i].since;
+    }
+    c.pad = hooks::LastPadButtons();
+    c.menuPage = MenuPageId();
+    c.weaponHand = settings::gWeaponHand;
+    phonewatch::Step(c);
+}
+
 // (2026-12-15 review) stereo.cpp FrameUpdate, right after the stereo set-up succeeded: the mesh hide again with stereo up --
 // HudScaleFrame ran earlier in that frame while still flat, so the first stereo frame after a menu, a death or the stereo
 // toggle would show the head around the eyes.
@@ -27090,6 +27377,7 @@ void HudScaleFrame(bool stereo)
     // again while it isn't.
     MeshHideStep(stereo);
     hgtrace::Step(); // HEADGEAR TRACE (2026-12-15 batch 2, Diagnostics; off = one setting read): the player's components traced
+    PhoneWatchStep(); // PHONE WATCH + HAND ITEM BROWSER (2026-12-19, Diagnostics; off = a few setting reads): phonewatch.cpp
     SceneBodyCensusStep(); // SCENE BODY CENSUS (2026-12-16, Diagnostics): after the mesh hide, whose piece list it copies
     SceneDoubleStep(stereo); // SCENE DOUBLE (2026-12-17): the conversation's stand-in -- found, kept, its head pieces hidden (game.h)
     GameFrame(); // GAME FRAME (2026-12-15 review game-3 S4-2): the game systems on the frames no pose read reaches them

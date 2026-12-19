@@ -362,6 +362,8 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
     Patch patches[3];
     bool aerRun = false, aerUnjValid = false; // (TAA JITTER CHECK: the AER frame's eye's own unjittered off-centre)
     float aerUnj[2] = {};
+    int aerEye = -1;                                  // (2026-12-18, DLSS IN AER: what this run was taken as -- RunJitter's
+    bool aerEyeDetected = false, aerOwnPrev = false;  //  aer / eye / eyeDetected / ownPrev, read by dlss.cpp; nothing else)
     if (raw && raw == g_altView.load(std::memory_order_relaxed))
     {
         // Alternating eye: the reprojection gets this eye's previous render (and, if the view already holds the next
@@ -377,6 +379,8 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
             rec = g_aer[eye & 1];
         }
         aerRun = true;
+        aerEye = eye & 1;
+        aerEyeDetected = detected >= 0;
         if (detected >= 0 && rec.valid)
         {
             memcpy(aerUnj, rec.cur790 + 0x40, sizeof(aerUnj));
@@ -386,6 +390,7 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
         {
             Apply(patches[0], raw + 0x8B0, rec.prevPose, sizeof(rec.prevPose));
             Apply(patches[1], raw + 0x900, rec.prev790, sizeof(rec.prev790));
+            aerOwnPrev = patches[0].at && patches[1].at; // (Apply clears .at when its read or write failed)
             unsigned char live[0x50];
             if (ReadBytes(raw + 0xE0, live, sizeof(live)) && memcmp(live, rec.curPose, sizeof(live)) != 0)
             {
@@ -428,6 +433,10 @@ uintptr_t Hook3(uintptr_t self, uintptr_t a2, uintptr_t context, uintptr_t a4, u
         else if (!j.why)
             j.why = 1;
         j.haveCounter = ReadJitterCounter(&j.counter);
+        j.aer = aerRun; // (2026-12-18, DLSS IN AER: the run's eye side as taken above)
+        j.eye = aerEye;
+        j.eyeDetected = aerEyeDetected;
+        j.ownPrev = aerOwnPrev;
         t_run.j = j;
         t_run.active = true;
     }
@@ -1108,6 +1117,11 @@ int AerRenderEye()
 // TAA JITTER (TWO VIEWS): stereo's teardown.
 void OnStereoStop(uintptr_t mainView, uintptr_t secondView, bool viewsCurrent)
 {
+    // (2026-12-18, the DLSS-in-AER review) SetAlternating only runs at stereo frame updates, so leaving AER for a menu / flat
+    // cutscene kept g_altView on the main view and Hook3 went on patching the FLAT view's previous camera with the last AER
+    // eye's record (the game's own TAA in menus reprojected through a stale camera). Stereo stopped: no alternating view; the
+    // next AER setup sets it again at its first frame update (and NoteAerFrame chains a previous only within 200 ms).
+    g_altView.store(0, std::memory_order_relaxed);
     if (g_tvMode.load() || g_tvView[0].load() || g_tvView[1].load() || g_tvDirty2)
         TvRestore(mainView, secondView, viewsCurrent, "stereo stopped");
 }

@@ -24,6 +24,7 @@
 #include "game.h"
 #include "log.h"
 #include "perf.h"
+#include "phonewatch.h"
 #include "settings.h"
 #include "stereo.h"
 #include "vehicle.h"
@@ -2411,12 +2412,36 @@ void LogShown(const PromptMerge& m, unsigned long long now)
 
 void WritePromptSources(bool haveAsked, bool haveCtx, const PromptMerge& m, bool hudPrompts);
 
+// PHONE WATCH (phonewatch.cpp; 2026-12-19, user: "Build the phone watch, ..."): it arms on the prompt INVESTIGATE -- every verb the
+// merge shows, and every listed entry's (its verb chosen the same way: one with no pad button never reaches the merge).
+void PhoneWatchPrompts(const PromptMerge& m)
+{
+    for (int k = 0; k < m.n; ++k)
+        phonewatch::NotePrompt(m.out[k].verb, m.out[k].id);
+    const StoreList* lists[2] = {&g_listA, &g_listL};
+    for (const StoreList* L : lists)
+    {
+        if (!L->ok)
+            continue;
+        for (int i = 0; i < L->count; ++i)
+        {
+            const ListEntry& e = L->e[i];
+            if (!e.d.R || e.d.action >= static_cast<uint32_t>(kActionIds))
+                continue;
+            char verb[32];
+            ChooseVerb(e.d.action, e.verb, nullptr, e.d.loc, verb, sizeof(verb));
+            phonewatch::NotePrompt(verb, e.d.action);
+        }
+    }
+}
+
 void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool report)
 {
     const bool watch = settings::kPromptWatch;
     const bool dump = settings::ConsumePromptSourcesButton();
+    const bool pw = phonewatch::WantsPrompts(); // (PHONE WATCH, 2026-12-19: the prompts read and merged while it is on)
     static bool reading = false;
-    if (!wanted && !watch && !report && !dump)
+    if (!wanted && !watch && !report && !dump && !pw)
     {
         if (reading)
         {
@@ -2497,7 +2522,7 @@ void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool r
     const char* storeWhy = "";
     const uintptr_t store = HudStore(&storeWhy);
     UpdateList(store, storeWhy, g_listA, kPropPrompts, now, watch);
-    if (settings::kVrHudPromptLegends || watch || dump || report)
+    if (settings::kVrHudPromptLegends || watch || dump || report || pw)
         UpdateList(store, storeWhy, g_listL, kPropLegend, now, watch);
     else
     {
@@ -2508,7 +2533,7 @@ void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool r
     // THE MERGE -- also built for a dump or a report while the HUD's prompts are off (2026-12-16 evening: the dump's "shown now"
     // block; prompts.md 6: "The dump cannot show what the HUD displayed" with Prompt watch off), but only published when wanted.
     PromptMerge m;
-    if (wanted || dump || report)
+    if (wanted || dump || report || pw)
     {
         AddList(m, g_listA, vrhud::kPromptSourceStore);
         for (const PromptDef& d : kPromptIds)
@@ -2519,6 +2544,8 @@ void PromptFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, bool r
         if (settings::kVrHudPromptLegends)
             AddList(m, g_listL, vrhud::kPromptSourceLegend);
     }
+    if (pw)
+        PhoneWatchPrompts(m); // (PHONE WATCH: INVESTIGATE arms it)
     if (wanted)
     {
         for (int k = 0; k < m.n; ++k)

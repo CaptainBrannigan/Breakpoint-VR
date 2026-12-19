@@ -5,6 +5,8 @@
 
 #include <d3d11.h>
 
+#include "fs.h" // (FRAME SYNTHESIS, 2026-12-19: the back buffer's alpha kept while it is wanted)
+
 #include "shaders/sharpen_ps.h" // g_sharpenPs (fxc /Fh, see shaders/build_sharpen.cmd; after the Windows types)
 #include "shaders/sharpen_vs.h" // g_sharpenVs
 
@@ -216,7 +218,9 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     for (int i = 0; i < n; ++i)
     {
         const float texel = 1.0f / static_cast<float>(bb.Width);
-        const float c[8] = {texel, 1.0f / h, amount, std::fmax(0.0f, settings::kVrSharpenLimit), 0.5f * halves[i] + 0.5f * texel, 0.5f * halves[i] + 0.5f - 0.5f * texel, 0.0f, 0.0f};
+        // (FRAME SYNTHESIS, 2026-12-19: Half.z = 1 keeps the back buffer's alpha -- the synthesis's HUD mask -- while it is wanted)
+        const float c[8] = {texel, 1.0f / h, amount, std::fmax(0.0f, settings::kVrSharpenLimit), 0.5f * halves[i] + 0.5f * texel, 0.5f * halves[i] + 0.5f - 0.5f * texel,
+                            fs::Wanted() ? 1.0f : 0.0f, 0.0f};
         context->UpdateSubresource(g_res.constants, 0, nullptr, c, 0, 0);
         const D3D11_VIEWPORT vp{halfW * halves[i], 0.0f, halfW, h, 0.0f, 1.0f};
         context->RSSetViewports(1, &vp);

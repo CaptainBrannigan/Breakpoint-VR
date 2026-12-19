@@ -648,6 +648,48 @@ void ReadRowsRaw(const uint8_t* b, size_t size, uint32_t slot, const uint32_t* r
     out->parsed = true;
 }
 
+// CB NAME AT (2026-12-18, user: "Fix both now"; dxbc.h CbNameAt). Why: diagnostic D counted every shader reading cb2's rows as
+// a cb_g_Pass reader, but a compute shader's cb2 can be any constant buffer -- its k = 0 pass (no pixel / compute shader reads
+// the previous camera) failed on two compute shaders (CS 522FF70E73B43AF4 15188 B, CS B89143F39F838C22 16324 B, session
+// 16:05-16:15) without saying what their cb2 is. What: the reflection chunk RDEF (absent when the shader was stripped):
+// constant buffer count @0 and offset @4, resource binding count @8 and offset @12 (from the chunk's data), the target version
+// @16 (minor byte, major byte); each binding 32 bytes (40 for 5.1 targets: + space and id) -- name offset @0 (from the chunk's
+// data), input type @4 (0 = D3D_SIT_CBUFFER), bind point @20, bind count @24. The constant buffer whose bind range holds
+// `slot`; its name is the cbuffer's. Bounds-checked against the chunk (CbNameAt runs it under a fault guard).
+int CbNameRaw(const uint8_t* b, size_t size, uint32_t slot, char* name, size_t cap)
+{
+    const uint8_t* d = nullptr;
+    uint32_t sz = 0;
+    if (!Chunk(b, size, "RDEF", &d, &sz) || sz < 28)
+        return -1;
+    const uint32_t count = U32(d + 8), at = U32(d + 12);
+    const uint32_t minor = d[16], major = d[17];
+    const uint32_t stride = (major > 5 || (major == 5 && minor >= 1)) ? 40 : 32;
+    if (count > 4096)
+        return -1;
+    for (uint32_t e = 0; e < count; ++e)
+    {
+        const uint64_t el = static_cast<uint64_t>(at) + static_cast<uint64_t>(e) * stride;
+        if (el + 32 > sz)
+            return -1;
+        const uint8_t* p = d + el;
+        const uint32_t nameAt = U32(p), type = U32(p + 4), bind = U32(p + 20), n = U32(p + 24);
+        if (type != 0 || slot < bind || slot - bind >= (n ? n : 1u))
+            continue;
+        if (nameAt >= sz)
+            return -1;
+        size_t k = 0;
+        for (; k + 1 < cap && nameAt + k < sz && d[nameAt + k]; ++k)
+        {
+            const uint8_t ch = d[nameAt + k];
+            name[k] = ch >= 32 && ch < 127 ? static_cast<char>(ch) : '?';
+        }
+        name[k] = 0;
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 PsFeatures ReadPsFeatures(const void* code, size_t size)
@@ -688,6 +730,22 @@ CbRowReads ReadsCbRows(const void* code, size_t size, uint32_t slot, const uint3
         r = CbRowReads{};
     }
     return r;
+}
+
+int CbNameAt(const void* code, size_t size, uint32_t slot, char* name, size_t cap)
+{
+    if (!name || cap == 0)
+        return -1;
+    name[0] = 0;
+    __try
+    {
+        return CbNameRaw(static_cast<const uint8_t*>(code), size, slot, name, cap);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        name[0] = 0;
+        return -1;
+    }
 }
 
 } // namespace bpvr::dxbc

@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include "dlss.h" // (DLSS / DLAA, 2026-12-18: the TAA run's constants handed on)
+#include "fs.h"   // (FRAME SYNTHESIS, 2026-12-19: the TAA run's constants for the depth capture)
 
 #include <algorithm>
 #include <atomic>
@@ -548,7 +549,8 @@ int CompareMatrix(const float* a, const float* b)
 // key; changed at once only when a frame has no kind with it, else after 8 uploads in a row fit another kind -- MvLearn).
 // The write (AER, row on, "TAA history per eye" on, every check passed), into the upload's data before it reaches the GPU
 // (suntiles.cpp: UpdateSubresource's stack copy -- the buffers are DEFAULT usage -- or a Map's memory before its Unmap), after
-// the sample (the game's own values) and DLSS's copy (@320 only): S = the same eye's newest older frame (seq-2), k = its
+// the sample (the game's own values) and DLSS's copy (@320 only): S = the same eye's previous MAIN frame (seq-2: the newest older
+// frame that has the eye's source kind, never one of the upload's own frame update -- MvPrevious, 2026-12-18), k = its
 // source kind; @64.xyz = S's @32.xyz (.w kept), @848.xyz = S's @832.xyz (.w kept), @576 = shear(k's @768), @512 = shear(k's
 // @704); shear = registers 0-1 += (dj / p) x register 3, dj = this upload's @648 / @664 minus k's, p = @696 (the jitter sits
 // only in those two terms and @640 register 3 = (0, 0, p, 0)), in double, rounded once -- the jitter the rasteriser used and
@@ -564,7 +566,16 @@ int CompareMatrix(const float* a, const float* b)
 // Two-view and flat: nothing written. DIAGNOSTIC A (two-view, read only, always): the same values predicted from the same
 // view's last frame against the game's own. The proof: a 10 s line each (OnPresent); diagnostic C's per-buffer status
 // (PassBufferStatus, while AER runs). Untested in game.
-constexpr int kMvFrames = 4, kMvKinds = 4;
+// (2026-12-18, user: "Fix both now"; session 16:05-16:15) THE ODD UPLOAD. One main-view upload per eye / view and frame update
+// has another @32 (>= 0.5 m from the eye in AER) and another pass kind: it is a frame of its own, newer than the update's main
+// frame, and S (then simply the newest older frame) landed on it -- AER: every upload's S rejected as stale (37443 of 37443,
+// would patch 0); two-view: diagnostic A predicted only that odd upload, from its own frame update (a = 0, @576 off by 1e6-2e9
+// ulp). The game's side fit the model throughout (@64 = the other eye's last @32 bit-exact in 465 of 465). Now S = the newest
+// older frame with the eye's source kind outside the upload's own frame update (MvPrevious); the store keeps 8 frames (each
+// frame update takes two); a stale S is counted by the check that fired, with S's age and distance; diagnostic A predicts only
+// the source kind's uploads; and each finished frame update's frames beside its main one (the odd uploads: kind key, offset of
+// their @32, how many) are counted and one described every 10 s (MvCloseUpdate; the "MV frames" line).
+constexpr int kMvFrames = 8, kMvKinds = 4;
 
 struct MvKind
 {
@@ -580,6 +591,8 @@ struct MvFrame
     double t32[3] = {};           // @32.xyz m_ViewTranslationPrecise
     float v384[16] = {};          // @384 m_ViewToWorld
     float f832[3] = {};           // @832.xyz m_ViewTranslation
+    double e0[3] = {};            // (2026-12-18) @0.xyz m_EyePositionPrecise of its first upload (one frame update's frames share it)
+    int uploads = 0;              // (2026-12-18) all its uploads, every kind (beyond 4 kinds too)
     MvKind kinds[kMvKinds];
 };
 struct MvEye
@@ -588,6 +601,7 @@ struct MvEye
     bool haveSrc = false;
     float src640[16] = {}; // the source kind's @640 (its @648 / @664 not compared)
     int misfits = 0;       // uploads in a row whose @576 fit another kind of a frame that has the source kind (MvLearn)
+    long long closedSeq = -1; // (2026-12-18) the newest frame update whose frames were counted (MvCloseUpdate)
 };
 MvEye g_mv[2];                     // (g_mutex) [eye] in AER, [view] in two-view
 int g_mvMode = -1;                 // (g_mutex) what g_mv holds: 1 AER, 0 two-view, -1 nothing
@@ -598,8 +612,24 @@ std::atomic<bool> g_mvDiag{false}; // MvDiagActive: AER stereo at the last Prese
 // This upload's members: step 5's inputs and the game's own previous camera.
 struct MvUpd
 {
-    double t32[3], t64[3];
+    double e0[3], t32[3], t64[3]; // (e0: @0, 2026-12-18)
     float v384[16], m512[16], m576[16], m640[16], m704[16], m768[16], f832[3], f848[3], w844, w860;
+};
+
+// (2026-12-18) min / avg / max of a 10 s window's values (non-finite ones left out).
+struct MvStat
+{
+    long long n = 0;
+    double sum = 0.0, lo = 0.0, hi = 0.0;
+    void Add(double v)
+    {
+        if (!std::isfinite(v))
+            return;
+        lo = n ? std::fmin(lo, v) : v;
+        hi = n ? std::fmax(hi, v) : v;
+        sum += v;
+        ++n;
+    }
 };
 
 // This 10 s window (g_mutex): step 8's counts (AER) and diagnostic A's (two-view).
@@ -619,6 +649,19 @@ struct MvCounts
     float w844[4] = {}, w860[4] = {}; // the distinct @844.w / @860.w seen (the float-position path's switches)
     bool neitherHave = false;
     char neither[320] = {}; // one gate (a) "neither" example
+    // (2026-12-18, "Fix both now") AER: a stale S by the check that fired (age >= 100 ms only, distance >= 0.5 m only, both, a
+    // distance not finite), how many of those uploads weren't the source kind; S's age (ms) and distance (m) for the source
+    // kind's uploads (AER and diagnostic A) and for the stale ones; "none" before the eye's source kind is known.
+    long long staleAge = 0, staleDist = 0, staleBoth = 0, staleOther = 0, staleNotSrc = 0, noneNoSrc = 0;
+    MvStat sAgeMs, sDistM, staleAgeMs, staleDistM;
+    // Diagnostic A: another kind's uploads (not predicted): their @64 = S's @32 bit for bit, check (b).
+    long long aOther = 0, aOther64 = 0, aOtherModel = 0;
+    // MvCloseUpdate: finished frame updates per eye / view; those with frames beside the main one (the odd uploads), those
+    // frames, their uploads (all, the most in one update) and their @32's distance from the main frame's; one described.
+    long long updates[2] = {}, oddUpdates = 0, oddFrames = 0, oddUploads = 0, oddMax = 0;
+    MvStat oddDistM;
+    bool oddHave = false;
+    char odd[480] = {};
 };
 MvCounts g_mvc;
 
@@ -631,6 +674,7 @@ void MvClearLocked()
 
 void MvRead(const unsigned char* d, MvUpd* u)
 {
+    memcpy(u->e0, d, sizeof(u->e0));
     memcpy(u->t32, d + 32, sizeof(u->t32));
     memcpy(u->t64, d + 64, sizeof(u->t64));
     memcpy(u->v384, d + 384, sizeof(u->v384));
@@ -772,8 +816,9 @@ const MvFrame* MvNewest(const MvEye& m)
     return best;
 }
 
-// The same eye's newest frame older than cur (S).
-const MvFrame* MvPrevious(const MvEye& m, const MvFrame& cur)
+// The same eye's newest frame older than cur, of any kind (until 2026-12-18 this was S; now only MvKindsText's fallback before a
+// source kind is known -- S is MvPrevious, below).
+const MvFrame* MvOlder(const MvEye& m, const MvFrame& cur)
 {
     const MvFrame* best = nullptr;
     for (const MvFrame& f : m.frames)
@@ -825,6 +870,7 @@ MvFrame* MvFindOrPush(MvEye& m, const MvUpd& u, long long seq, unsigned long lon
     v->seq = seq;
     v->order = ++g_mvOrder;
     v->ms = now;
+    memcpy(v->e0, u.e0, sizeof(v->e0));
     memcpy(v->t32, u.t32, sizeof(v->t32));
     memcpy(v->v384, u.v384, sizeof(v->v384));
     memcpy(v->f832, u.f832, sizeof(v->f832));
@@ -836,6 +882,7 @@ MvFrame* MvFindOrPush(MvEye& m, const MvUpd& u, long long seq, unsigned long lon
 // projection but not the view would otherwise take another's matrices).
 void MvAddKind(MvFrame& f, const MvUpd& u)
 {
+    ++f.uploads; // (2026-12-18: every upload, for MvCloseUpdate)
     for (MvKind& k : f.kinds)
         if (k.uploads && KindEq(k.m640, u.m640) && memcmp(k.m704 + 8, u.m704 + 8, 8 * sizeof(float)) == 0 &&
             memcmp(k.m768 + 8, u.m768 + 8, 8 * sizeof(float)) == 0)
@@ -863,6 +910,130 @@ const MvKind* MvFindKind(const MvFrame& f, const float key[16])
         if (k.uploads && KindEq(k.m640, key) && (!best || k.uploads > best->uploads))
             best = &k;
     return best;
+}
+
+// S (2026-12-18, user: "Fix both now"; above, THE ODD UPLOAD): the same eye's previous MAIN frame -- the newest frame older
+// than cur that has the eye's source kind, never one of cur's own frame update (the same seq and the same @0 bit for bit: the
+// update's odd frame and its main frame share both), and for a frame without the source kind (an odd one) nothing of its seq;
+// the newest seq; within it the NEWEST (insertion order) of the frames with at least half the seq's most source-kind uploads.
+// A main frame of cur's seq with ANOTHER @0 stays a candidate: an earlier frame update whose first upload matched a later ring
+// entry (head still within 1 mm, recorded late), which the insertion order puts first. nullptr until the eye's source kind is
+// known. (2026-12-18 review, "Fix both now": the first version took the most source-kind uploads, then the newest -- after such
+// a relabel the seq holds two complete main frames, the late one (update N's, labelled N+2) and update N+2's own, and the next
+// update's uploads could take update N's camera (58 uploads to 57) for S: two same-eye updates old, every gate passed. Half
+// the most still keeps a one-upload odd frame that shared the source key out.)
+const MvFrame* MvPrevious(const MvEye& m, const MvFrame& cur)
+{
+    if (!m.haveSrc)
+        return nullptr;
+    const bool curMain = MvFindKind(cur, m.src640) != nullptr;
+    const MvFrame* cand[kMvFrames] = {};
+    int candN[kMvFrames] = {}, nc = 0, mostN = 0;
+    long long seq = -1;
+    for (const MvFrame& f : m.frames)
+    {
+        if (!f.used || &f == &cur || !MvNewer(cur, f))
+            continue;
+        if (f.seq == cur.seq && (!curMain || memcmp(f.e0, cur.e0, sizeof(f.e0)) == 0))
+            continue; // (cur's own frame update)
+        const MvKind* k = MvFindKind(f, m.src640);
+        if (!k)
+            continue; // (an odd frame: never S)
+        cand[nc] = &f;
+        candN[nc++] = k->uploads;
+        if (f.seq > seq)
+        {
+            seq = f.seq;
+            mostN = k->uploads;
+        }
+        else if (f.seq == seq)
+            mostN = std::max(mostN, k->uploads);
+    }
+    const MvFrame* best = nullptr;
+    for (int i = 0; i < nc; ++i)
+        if (cand[i]->seq == seq && 2 * candN[i] >= mostN && (!best || cand[i]->order > best->order))
+            best = cand[i];
+    return best;
+}
+
+// (g_mutex; 2026-12-18, "Fix both now": what the odd upload is) cur began a new frame update of [e] -- no other stored frame
+// has its seq -- so the newest older one is finished: its main frame (the most source-kind uploads, then the most uploads) and
+// the frames beside it (each another @32: the odd uploads) counted; the window's first such frame described for the "MV frames"
+// line (its kind's @640 key, whether that is the source kind's, the offset of its @32 from the main frame's, its own @0).
+void MvCloseUpdate(MvEye& m, int e, bool aer, const MvFrame& cur)
+{
+    long long seq = -1;
+    for (const MvFrame& f : m.frames)
+    {
+        if (!f.used || &f == &cur)
+            continue;
+        if (f.seq == cur.seq)
+            return; // (not a new frame update)
+        if (f.seq < cur.seq && f.seq > seq)
+            seq = f.seq;
+    }
+    if (seq < 0 || seq <= m.closedSeq)
+        return;
+    m.closedSeq = seq;
+    const MvFrame* mf = nullptr; // (the main frame)
+    int mfSrc = -1;
+    for (const MvFrame& f : m.frames)
+    {
+        if (!f.used || f.seq != seq)
+            continue;
+        const MvKind* k = m.haveSrc ? MvFindKind(f, m.src640) : nullptr;
+        const int n = k ? k->uploads : 0;
+        if (!mf || n > mfSrc || (n == mfSrc && f.uploads > mf->uploads))
+        {
+            mf = &f;
+            mfSrc = n;
+        }
+    }
+    if (!mf)
+        return;
+    ++g_mvc.updates[e & 1];
+    long long odd = 0;
+    for (const MvFrame& f : m.frames)
+    {
+        if (!f.used || f.seq != seq || &f == mf)
+            continue;
+        odd += f.uploads;
+        ++g_mvc.oddFrames;
+        const double dist = MvDist(f.t32, mf->t32);
+        g_mvc.oddDistM.Add(dist);
+        if (g_mvc.oddHave)
+            continue;
+        g_mvc.oddHave = true;
+        const MvKind* big = nullptr;
+        int kinds = 0;
+        for (const MvKind& k : f.kinds)
+            if (k.uploads)
+            {
+                ++kinds;
+                if (!big || k.uploads > big->uploads)
+                    big = &k;
+            }
+        char key[220] = "no kind kept";
+        if (big)
+        {
+            const float* p = big->m640;
+            snprintf(key, sizeof(key), "@640 x %g, y %g, z %g / %g, p %g, jitter / off-centre terms @648 %g @664 %g (%s; %d kind%s)", p[0], p[5], p[10],
+                     p[11], p[14], p[2], p[6],
+                     !m.haveSrc ? "no source kind to compare" : KindEq(p, m.src640) ? "= the source kind's key" : "NOT the source kind's key", kinds,
+                     kinds == 1 ? "" : "s");
+        }
+        snprintf(g_mvc.odd, sizeof(g_mvc.odd),
+                 "%s seq %lld: %d upload%s, %s; @32 - the main frame's @32 (%.4f %.4f %.4f) = %.4f m; |@32 - its @0| %.4f m (the main frame's "
+                 "%.4f m); |@0 - the main frame's @0| %.6f m",
+                 aer ? (e ? "eye R" : "eye L") : (e ? "view 1" : "view 0"), seq, f.uploads, f.uploads == 1 ? "" : "s", key, f.t32[0] - mf->t32[0],
+                 f.t32[1] - mf->t32[1], f.t32[2] - mf->t32[2], dist, MvDist(f.t32, f.e0), MvDist(mf->t32, mf->e0), MvDist(f.e0, mf->e0));
+    }
+    if (odd > 0)
+    {
+        ++g_mvc.oddUpdates;
+        g_mvc.oddUploads += odd;
+        g_mvc.oddMax = std::max(g_mvc.oddMax, odd);
+    }
 }
 
 // Step 4 / 6 (b): whether the game's @576 (g576) is owner's SOURCE kind's @768 in frame f, sheared -- that kind resolved as the
@@ -953,6 +1124,17 @@ void MvNoteValue(float v, float* vals, int* n)
         vals[(*n)++] = v;
 }
 
+// (2026-12-18) "min / avg / max unit" of a window's values ("-" without any).
+void MvStatText(const MvStat& s, int decimals, const char* unit, char* out, size_t cap)
+{
+    if (!s.n)
+    {
+        snprintf(out, cap, "-");
+        return;
+    }
+    snprintf(out, cap, "%.*f / %.*f / %.*f %s", decimals, s.lo, decimals, s.sum / static_cast<double>(s.n), decimals, s.hi, unit);
+}
+
 void MvValuesText(const float* v, int n, char* out, int cap)
 {
     int at = 0;
@@ -963,12 +1145,13 @@ void MvValuesText(const float* v, int n, char* out, int cap)
         Append(out, cap, &at, "-");
 }
 
-// (g_mutex) The kinds of [e]'s last full frame (the one before its newest): "n (uploads a *b)", * = the source kind.
+// (g_mutex) The kinds of [e]'s last full frame (the one before its newest): "n (uploads a *b)", * = the source kind. (2026-12-18:
+// the previous frame update's MAIN frame, as S is taken -- MvPrevious; before a source kind, the newest older frame.)
 void MvKindsText(int e, char* out, int cap)
 {
     const MvEye& m = g_mv[e];
     const MvFrame* newest = MvNewest(m);
-    const MvFrame* full = newest ? MvPrevious(m, *newest) : nullptr;
+    const MvFrame* full = newest ? (m.haveSrc ? MvPrevious(m, *newest) : MvOlder(m, *newest)) : nullptr;
     int at = 0;
     out[0] = 0;
     if (!full)
@@ -1005,12 +1188,27 @@ double MvRegUlp(const float a[16], const float b[16])
 }
 
 // DIAGNOSTIC A (two-view, read only; g_mutex): step 5's values from the same view's last frame against the game's own.
-void MvTwoViewCheck(MvEye& me, int e, const MvFrame* s, const MvUpd& u)
+// (2026-12-18, "Fix both now") S = MvPrevious (the view's previous MAIN frame), taken after the learning (this view's key may
+// have just been set); only the source kind's uploads are predicted -- another kind's (the odd upload) counted apart: whether
+// the game gives it that frame's camera too (@64 bit for bit, check (b)).
+void MvTwoViewCheck(MvEye& me, int e, const MvFrame& cur, const MvUpd& u, unsigned long long now)
 {
     const MvFrame* f = MvFindT32(me, u.t64);
     const bool model = f && MvLearn(me, e, *f, u.m576, false); // (the source kind, from the frame the game's @64 names: the same view's last)
+    const MvFrame* s = MvPrevious(me, cur);
     if (!s)
         return;
+    if (!KindEq(u.m640, me.src640)) // (s: the source kind is known)
+    {
+        ++g_mvc.aOther;
+        if (memcmp(u.t64, s->t32, sizeof(u.t64)) == 0)
+            ++g_mvc.aOther64;
+        if (model)
+            ++g_mvc.aOtherModel;
+        return;
+    }
+    g_mvc.sAgeMs.Add(static_cast<double>(now - s->ms));
+    g_mvc.sDistM.Add(MvDist(u.t32, s->t32));
     if (model)
         ++g_mvc.aModel;
     ++g_mvc.aN;
@@ -1068,14 +1266,19 @@ bool MvUpload(unsigned char* d, const ViewPos* hit)
     bool pushed = false;
     MvFrame* cur = MvFindOrPush(me, u, hit->seq, now, &pushed);
     MvAddKind(*cur, u);
-    const MvFrame* s = MvPrevious(me, *cur);
+    if (pushed)
+        MvCloseUpdate(me, e, hit->aer, *cur); // (2026-12-18: a new frame update finishes the one before -- its odd uploads counted)
     MvNoteValue(u.w844, g_mvc.w844, &g_mvc.w844n);
     MvNoteValue(u.w860, g_mvc.w860, &g_mvc.w860n);
     if (!hit->aer)
     {
-        MvTwoViewCheck(me, e, s, u);
+        MvTwoViewCheck(me, e, *cur, u, now);
         return false;
     }
+    // S (2026-12-18, "Fix both now"): the eye's previous MAIN frame, never the odd upload's frame (MvPrevious). This eye's source
+    // kind is learnt on the other eye's uploads (MvLearn(mo, ...) below), so it is the same before and after them.
+    const MvFrame* s = MvPrevious(me, *cur);
+    const bool srcUp = me.haveSrc && KindEq(u.m640, me.src640);
     // (2026-12-18 review) The frame's own seq (cur, by content) below, not this upload's ring match: an upload recorded late, with
     // the head nearly still, matches a later same-eye entry (the newest within 1 mm) and would get another frame's step.
     if (pushed) // (the player's step a frame, for the line: from the last frame update but one to the last)
@@ -1106,8 +1309,11 @@ bool MvUpload(unsigned char* d, const ViewPos* hit)
             char other[100] = "none stored", same[100] = "none stored";
             if (const MvFrame* on = MvNewest(mo))
                 snprintf(other, sizeof(other), "(%.4f %.4f %.4f) seq %lld", on->t32[0], on->t32[1], on->t32[2], on->seq);
-            if (s)
-                snprintf(same, sizeof(same), "(%.4f %.4f %.4f) seq %lld", s->t32[0], s->t32[1], s->t32[2], s->seq);
+            // (2026-12-18 review, "Fix both now") S is nullptr until this eye's source kind is known -- when "neither" happens, at
+            // the AER start -- so then this eye's newest older frame of any kind, said so.
+            if (const MvFrame* sl = s ? s : MvOlder(me, *cur))
+                snprintf(same, sizeof(same), "(%.4f %.4f %.4f) seq %lld%s", sl->t32[0], sl->t32[1], sl->t32[2], sl->seq,
+                         s ? "" : " (any kind: no source kind yet)");
             snprintf(g_mvc.neither, sizeof(g_mvc.neither), "eye %c seq %lld: the game's @64 (%.4f %.4f %.4f); the other eye's newest @32 %s, this eye's last %s",
                      e ? 'R' : 'L', hit->seq, u.t64[0], u.t64[1], u.t64[2], other, same);
         }
@@ -1122,13 +1328,31 @@ bool MvUpload(unsigned char* d, const ViewPos* hit)
         ++(s->seq == cur->seq - 2 ? g_mvc.foundSeq2 : g_mvc.foundOlder);
     }
     else
+    {
         ++g_mvc.none;
+        if (!me.haveSrc)
+            ++g_mvc.noneNoSrc;
+    }
     if (!fo || !s)
         return false;
-    // (c) S: fresh, near, the source kind, the same frustum, the same direction; then (b).
-    if (now - s->ms >= 100 || !(MvDist(u.t32, s->t32) < 0.5))
+    // (c) S: fresh, near, the source kind, the same frustum, the same direction; then (b). (2026-12-18, "Fix both now") A stale S
+    // counted by the check that fired, with its age and distance (the source kind's uploads: every S's too).
+    const unsigned long long sAge = now - s->ms;
+    const double sDist = MvDist(u.t32, s->t32);
+    const bool tooOld = sAge >= 100, tooFar = !(sDist < 0.5);
+    if (srcUp)
+    {
+        g_mvc.sAgeMs.Add(static_cast<double>(sAge));
+        g_mvc.sDistM.Add(sDist);
+    }
+    if (tooOld || tooFar)
     {
         ++g_mvc.stale;
+        ++(!std::isfinite(sDist) ? g_mvc.staleOther : tooOld && tooFar ? g_mvc.staleBoth : tooOld ? g_mvc.staleAge : g_mvc.staleDist);
+        if (!srcUp)
+            ++g_mvc.staleNotSrc;
+        g_mvc.staleAgeMs.Add(static_cast<double>(sAge));
+        g_mvc.staleDistM.Add(sDist);
         return false;
     }
     const MvKind* sk = me.haveSrc ? MvFindKind(*s, me.src640) : nullptr;
@@ -1432,11 +1656,15 @@ void TaaUpload(unsigned char* d)
         }
         g_taaChanged.fetch_add(1, std::memory_order_relaxed);
     }
-    // DLSS / DLAA (2026-12-18; dlss.cpp): the recognised TAA constants as the GPU gets them (after B1, which acts only in AER,
-    // where DLSS doesn't run), on this recording thread -- the last ones before the TAA draw are the run's: its sizes, the
-    // reprojection matrix and the sky threshold for the motion-vector pass, HdrEnabled.
+    // DLSS / DLAA (2026-12-18; dlss.cpp): the recognised TAA constants as the GPU gets them, on this recording thread -- the last
+    // ones before the TAA draw are the run's: its sizes, the reprojection matrix and the sky threshold for the motion-vector pass,
+    // HdrEnabled. (2026-12-18, DLSS IN AER: DLSS runs in AER too.) After B1 on purpose: with "AER: TAA ignores motion vectors" on,
+    // DLSS's motion pass takes every pixel as sky -- the camera's motion only, as the game's TAA then -- so that row stays the
+    // A/B for DLSS's motion as well ("AER: motion vectors per eye" is unused under it; dlss.cpp's 10 s line and note say so).
     if (dlss::Wanted())
         dlss::NoteTaaConstants(d, kTaaSize);
+    if (fs::CaptureWanted())
+        fs::NoteTaaConstants(d, kTaaSize); // (FRAME SYNTHESIS, fs.h 2026-12-19: the run's sizes for the depth capture)
 }
 
 // SSBN POSITIONS VS THE FRUSTUM (2026-12-18, diagnostic only; the row trim's AO check, user: "Trim it next"). Why: the
@@ -1940,7 +2168,7 @@ void OnPresent()
     // 1000) and diagnostic A's (two-view, at most 60); the row's note every frame (it follows the settings at once) ----
     {
         static unsigned long long nextMv = 0;
-        static int aerLines = 0, twoLines = 0;
+        static int aerLines = 0, twoLines = 0, framesLines = 0;
         static long long noteN = -1, noteWritten = 0; // the last window's, -1 = it wasn't AER
         if (!nextMv)
             nextMv = now + 10000;
@@ -1988,35 +2216,67 @@ void OnPresent()
                 const long long shown = c.written ? c.written : c.pass;
                 BPVR_LOG_AT(aerLines <= 30 ? LogLevel::Event : LogLevel::Detail,
                             "MV per eye (10 s, AER, %s): main-view pass constants %lld; the game's previous = the other eye's last frame (@64 bit-exact) %lld, "
-                            "already the same eye %lld, neither %lld; same-eye frame found %lld (seq-2 %lld, older %lld), none %lld, stale %lld, kind / "
+                            "already the same eye %lld, neither %lld; same-eye frame found %lld (seq-2 %lld, older %lld), none %lld (no source kind yet "
+                            "%lld), stale %lld (age >= 100 ms %lld, distance >= 0.5 m %lld, both %lld, other %lld; not the source kind %lld), kind / "
                             "frustum / angle / model rejects %lld / %lld / %lld / %lld; %s %lld (%.1f %%)%s; after: @64 = the same eye's @32%s bit-exact %lld, "
                             "@576 registers 2-3 = the same eye's last @768 bitwise %lld with the recovered shear = this frame's jitter step (max err %.2f ulp); "
                             "shift removed at 0.5 m ahead %s; player moved %s per frame%s; source kind learnt: eye L %s, eye R %s (%lld learnt / changed, "
                             "%lld uploads with more kinds fitting, %lld fitting only another kind than the source); kinds in the last full frame (* = source): "
                             "L %s, R %s (%lld uploads beyond 4 kinds, %lld view-to-world changes within a frame); @844.w {%s}, @860.w {%s}%s%s",
-                            how, c.n, c.attOther, c.attSame, c.attNeither, c.found, c.foundSeq2, c.foundOlder, c.none, c.stale, c.rejKind, c.rejFrustum,
+                            how, c.n, c.attOther, c.attSame, c.attNeither, c.found, c.foundSeq2, c.foundOlder, c.none, c.noneNoSrc, c.stale, c.staleAge,
+                            c.staleDist, c.staleBoth, c.staleOther, c.staleNotSrc, c.rejKind, c.rejFrustum,
                             c.rejAngle, c.rejModel, c.written ? "patched" : "would patch", shown, 100.0 * static_cast<double>(shown) / static_cast<double>(c.n),
                             passed, row == 2 ? " + the player's step" : "", c.after64, c.after576, c.afterUlp, shift, move, step, src[0] ? "yes" : "no",
                             src[1] ? "yes" : "no", c.learnt, c.multiFit, c.otherFit, kinds[0], kinds[1], c.kindsFull, c.v384Merged, w844, w860, neither,
                             aerLines == 1000 ? " -- the last of these lines this session" : "");
             }
-            if (stereoOn && !aer && c.aN > 0 && twoLines < 60)
+            if (stereoOn && !aer && c.aN + c.aOther > 0 && twoLines < 60)
             {
                 ++twoLines;
                 char probe[48] = "-";
                 if (c.aProbeN)
                     snprintf(probe, sizeof(probe), "%.4f px", c.aProbeMax);
-                BPVR_LOG("MV prediction (10 s, two-view%s): uploads with the same view's last frame %lld; @64.xyz = last @32.xyz bit-exact %lld, within 0.1 mm "
+                // (2026-12-18, "Fix both now") N = the source kind's uploads, each with its view's previous MAIN frame (MvPrevious);
+                // another kind's (the odd upload) apart, not predicted.
+                BPVR_LOG("MV prediction (10 s, two-view%s): the source kind's uploads with the same view's last main frame %lld (another kind's %lld: @64 "
+                         "= that frame's @32 bit-exact %lld, check b %lld); @64.xyz = last @32.xyz bit-exact %lld, within 0.1 mm "
                          "otherwise %lld; @848.xyz bit-exact %lld; the game's @576 = the source kind's @768 sheared (check b) in %lld; predicted (the source "
                          "kind in that frame) %lld: @576 registers 2-3 max %lld ulp, registers 0-1 max %.2f ulp of the register's largest term; @512 %lld / "
                          "%.2f ulp; probe error at 0.5 m max %s (the pass figure); @640 register 3 = (0,0,p,0) in %lld; @652 / @668 = 0 in %lld; kinds per "
                          "frame (* = source, uploads each): view 0 %s, view 1 %s (%lld uploads beyond 4 kinds, %lld view-to-world changes within a frame); "
                          "source kind learnt: view 0 %s, view 1 %s (%lld learnt / changed, %lld uploads with more kinds fitting, %lld fitting only another "
                          "kind than the source); @844.w values {%s}, @860.w values {%s}%s",
-                         settings::kTwoViewJitter ? ", 'TAA jitter (two views)' isn't the game's: the check wants it" : "", c.aN, c.aExact64, c.aNear64,
+                         settings::kTwoViewJitter ? ", 'TAA jitter (two views)' isn't the game's: the check wants it" : "", c.aN, c.aOther, c.aOther64,
+                         c.aOtherModel, c.aExact64, c.aNear64,
                          c.aExact848, c.aModel, c.aPredicted, c.aZw576, c.aXy576, c.aZw512, c.aXy512, probe, c.aReg3, c.aZero, kinds[0], kinds[1],
                          c.kindsFull, c.v384Merged, src[0] ? "yes" : "no", src[1] ? "yes" : "no", c.learnt, c.multiFit, c.otherFit, w844, w860,
                          twoLines == 60 ? " -- the last of these lines this session" : "");
+            }
+            // (2026-12-18, user: "Fix both now") THE FRAMES LINE (AER and two-view, every 10 s with any; Event for 30 lines, then Detail,
+            // at most 1000): S's age and distance -- every S of the source kind's uploads and, in AER, the stale ones -- and what the odd
+            // upload is: the finished frame updates' frames beside their main one (MvCloseUpdate), how many, their @32's offset, one
+            // described (its @640 key, whether that is the source kind's, its @32 against its own @0).
+            if (stereoOn && (c.updates[0] + c.updates[1] > 0 || c.sAgeMs.n > 0 || c.staleAgeMs.n > 0) && framesLines < 1000)
+            {
+                ++framesLines;
+                char sAge[64], sDist[80], stAge[64], stDist[80], oddDist[80], stale[200] = "";
+                MvStatText(c.sAgeMs, 0, "ms", sAge, sizeof(sAge));
+                MvStatText(c.sDistM, 4, "m", sDist, sizeof(sDist));
+                MvStatText(c.staleAgeMs, 0, "ms", stAge, sizeof(stAge));
+                MvStatText(c.staleDistM, 4, "m", stDist, sizeof(stDist));
+                MvStatText(c.oddDistM, 4, "m", oddDist, sizeof(oddDist));
+                if (aer)
+                    snprintf(stale, sizeof(stale), "; the stale ones (%lld): age %s, distance %s", c.stale, stAge, stDist);
+                const long long upd = c.updates[0] + c.updates[1];
+                BPVR_LOG_AT(framesLines <= 30 ? LogLevel::Event : LogLevel::Detail,
+                            "MV frames (10 s, %s): S = the same %s's previous main frame (the newest older frame with the source kind, outside the "
+                            "upload's own frame update); for the source kind's uploads S's age min / avg / max %s, distance %s%s; frame updates finished: "
+                            "%s %lld, %s %lld; beside their main frame (another @32: the odd uploads) %lld frames in %lld updates, %lld uploads (%.2f per "
+                            "update, at most %lld in one), their @32 from the main frame's min / avg / max %s%s%s%s",
+                            aer ? "AER" : "two-view", aer ? "eye" : "view", sAge, sDist, stale, aer ? "eye L" : "view 0", c.updates[0], aer ? "eye R" : "view 1",
+                            c.updates[1], c.oddFrames, c.oddUpdates, c.oddUploads, upd ? static_cast<double>(c.oddUploads) / static_cast<double>(upd) : 0.0,
+                            c.oddMax, oddDist, c.oddHave ? "; e.g. " : "", c.oddHave ? c.odd : "",
+                            framesLines == 1000 ? " -- the last of these lines this session" : "");
             }
         }
         char note[96];

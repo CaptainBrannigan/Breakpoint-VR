@@ -2,7 +2,7 @@
 // half of a copy of the back buffer, drawn into that half. Samples are clamped to the half so the eyes don't bleed into
 // each other at the seam.
 //   Params.xy = one texel (uv), Params.z = the sharpening (0..1), Params.w = the most a pixel may change (0 = no limit);
-//   Half.xy = the half's uv min / max in x.
+//   Half.xy = the half's uv min / max in x; Half.z = 1: keep the source alpha (FRAME SYNTHESIS, 2026-12-19), else alpha 1.
 // Compiled offline (build_sharpen.cmd -> sharpen_vs.h / sharpen_ps.h).
 
 cbuffer Sharpen : register(b0)
@@ -55,5 +55,7 @@ float4 PSMain(VSOut i) : SV_Target
     // the fine, flickering detail can't be pushed far, broader edges still sharpen.
     if (Params.w > 0.0)
         r = c + clamp(r - c, -Params.w, Params.w);
-    return float4(saturate(r), 1.0);
+    // (FRAME SYNTHESIS, 2026-12-19: Half.z = 1 keeps the back buffer's alpha -- the synthesis's HUD mask; else 1 as before)
+    float a = Half.z > 0.5 ? Source.SampleLevel(Point, float2(clamp(uv.x, Half.x, Half.y), saturate(uv.y)), 0).a : 1.0;
+    return float4(saturate(r), a);
 }

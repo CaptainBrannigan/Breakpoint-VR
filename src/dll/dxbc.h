@@ -7,7 +7,8 @@
 //  - TAA HISTORY IN MOTION (nvg.cpp): where the TAA's 0.025 motion literal sits, to patch a copy of the shader;
 //  - PREVIOUS-CAMERA SHADER SCAN (nvg.cpp, 2026-12-18; diagnostic D of the AER same-eye motion vectors build): which vertex,
 //    pixel and compute shaders read given rows of a constant buffer (cb_g_Pass's previous camera), and whether a vertex
-//    shader passes those values on in a TEXCOORD (or SV_Position) output.
+//    shader passes those values on in a TEXCOORD (or SV_Position) output; (2026-12-18, "Fix both now") which constant buffer
+//    the shader's own reflection binds at that register (CbNameAt).
 // Every read is bounds-checked against the given size (and run under a fault guard): a malformed container is "not
 // parsed", never a crash.
 
@@ -44,5 +45,12 @@ struct CbRowReads
     bool positionFrom = false; // (outputs) SV_Position written from one
 };
 CbRowReads ReadsCbRows(const void* code, size_t size, uint32_t slot, const uint32_t* rows, int rowCount, bool outputs);
+
+// (2026-12-18, user: "Fix both now" -- diagnostic D failed its k = 0 pass on two compute shaders that read cb2's rows, while cb2
+// needn't be cb_g_Pass in them) The name of the constant buffer bound at register b<slot>, from the shader's reflection chunk
+// (RDEF): 1 = found (written to name, cut to cap - 1, anything unprintable as '?'), 0 = the RDEF binds no constant buffer at
+// that register, -1 = no RDEF (stripped) or a malformed one. In SM 4.0-5.0 bytecode (all D3D11 can load) an operand's cb#
+// is that register.
+int CbNameAt(const void* code, size_t size, uint32_t slot, char* name, size_t cap);
 
 } // namespace bpvr::dxbc
