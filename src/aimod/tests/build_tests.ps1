@@ -37,11 +37,11 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # The engine's passes on synthetic records (restores, giving up, shared memory, the curve scales, the safe start,
 # refused writes).
-Build-Test 'engine_tests' @("$here\engine_tests.cpp", "$mod\engine.cpp", "$mod\db.cpp", "$mod\mem.cpp", "$mod\reflect.cpp", "$mod\catalogue.cpp", "$mod\settings.cpp", "$mod\log.cpp") @('user32.lib') @('/DBPAI_TESTS')
+Build-Test 'engine_tests' @("$here\engine_tests.cpp", "$mod\engine.cpp", "$mod\behaviour.cpp", "$mod\db.cpp", "$mod\mem.cpp", "$mod\reflect.cpp", "$mod\catalogue.cpp", "$mod\settings.cpp", "$mod\log.cpp") @('user32.lib') @('/DBPAI_TESTS')
 & "$out\engine_tests.exe"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Build-Test 'ui_preview' @("$here\ui_preview.cpp", "$mod\ui_menu.cpp", "$mod\catalogue.cpp", "$mod\settings.cpp", "$mod\log.cpp") @('user32.lib', 'gdi32.lib') @()
+Build-Test 'ui_preview' @("$here\ui_preview.cpp", "$mod\ui_menu.cpp", "$mod\behaviour.cpp", "$mod\catalogue.cpp", "$mod\settings.cpp", "$mod\log.cpp") @('user32.lib', 'gdi32.lib') @()
 & "$out\ui_preview.exe" "$out"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 # The preview images as PNG too (for viewing).

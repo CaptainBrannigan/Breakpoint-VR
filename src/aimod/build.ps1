@@ -41,7 +41,7 @@ if ($fxc) {
 Invoke-Tool "$bin\ml64.exe" @('/nologo', '/c', "/Fo$out\proxy_stubs.obj", "$here\proxy_stubs.asm")
 
 $src = @(
-    "$here\proxy.cpp", "$here\engine.cpp", "$here\db.cpp", "$here\reflect.cpp", "$here\catalogue.cpp",
+    "$here\proxy.cpp", "$here\engine.cpp", "$here\behaviour.cpp", "$here\db.cpp", "$here\reflect.cpp", "$here\catalogue.cpp",
     "$here\settings.cpp", "$here\mem.cpp", "$here\log.cpp",
     "$here\ui.cpp", "$here\ui_menu.cpp", "$here\ui_source.cpp", "$here\overlay.cpp", "$here\input.cpp", "$here\vr_tab.cpp"
 )

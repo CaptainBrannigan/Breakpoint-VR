@@ -118,8 +118,14 @@ public static class AiGen {
     // use it and no teammate root does (a teammate-looking class then stays out of Teammates).
     static void Classify(Rec r, bool teamOnly, bool notTeam, out string sec, out string grp) {
         string n = r.Name; uint c = r.Cls;
-        bool tm = ((Has(n, "Teammate") || Has(n, "TeamMate")) && !Has(n, "NoTargetableByTeammates")) || teamOnly;
+        bool tm = ((Has(n, "Teammate") || Has(n, "TeamMate")) && !Has(n, "NoTargetableByTeammates")) || teamOnly ||
+                  ((c == 0x427EB427 || c == 0x5ED84185) && n.StartsWith("TM8_"));
         sec = "Other"; grp = "Other AI records";
+        // 2026-12-20: the classes the Behaviour tab needs (FollowFormation, DBFollowSettings, DB_OrderSetting,
+        // DBWeaponUsageData): the escort / hired-gun formations are not the teammates'.
+        if ((c == 0x427EB427 || c == 0x5ED84185) && !n.StartsWith("TM8_") && !(c == 0x5ED84185 && n == "DBFollowSettings_Wasp")) {
+            sec = "Other"; grp = "Escort formations"; return;
+        }
         if (c == 0x2A1FF55D || c == 0xBEEE7A84 || c == 0x6B56BDE2 || c == 0x4F762778) {
             if (n.StartsWith("SC_TGT_Teammate")) { sec = "Teammates"; grp = "Config roots"; }
             else if (c == 0x2A1FF55D) { sec = "Enemies"; grp = "Config roots"; }
@@ -134,16 +140,18 @@ public static class AiGen {
         // The autofollow configs are the escorted allies' (civilians, VIPs), not the teammates'.
         if (c == 0xBD3987FB && Has(n, "Autofollow")) { sec = "Other"; grp = "Escorted allies (autofollow)"; return; }
         if (tm || (!notTeam && (c == 0x35021F9D || c == 0xB75A59BC || c == 0xD0EA61A6 || c == 0xB7986A05 || c == 0xAC40819C || c == 0x24747461 ||
-            c == 0x461A62A7 || c == 0xE3DB774B))) {
+            c == 0x461A62A7 || c == 0xE3DB774B || c == 0x5DEE4E08))) {
             sec = "Teammates";
-            if (c == 0xBD3987FB || c == 0xAC40819C) grp = "Follow";
+            if (c == 0x427EB427 || c == 0x5ED84185) grp = "Positioning";
+            else if (c == 0x5DEE4E08) grp = "Orders";
+            else if (c == 0xBD3987FB || c == 0xAC40819C) grp = "Follow";
             else if (c == 0x35021F9D || c == 0xB75A59BC || c == 0xD0EA61A6 || c == 0xB7986A05) grp = "Orders";
             else if (c == 0x24747461) grp = "Target";
             else if (c == 0xC35EBF27 || c == 0xAD245000 || c == 0x565E1210 || c == 0xC7DF969B || c == 0xBBEE5DCC) grp = "Detection";
             else if (c == 0x97B59592 || c == 0xA3851E73 || c == 0x8AA5B727) grp = "Cover";
             else if (c == 0x4A7250C8 || c == 0x461A62A7) grp = "Revive";
             else if (c == 0x05D37DE6) grp = "Locomotion";
-            else if (c == 0x6C925BAA || c == 0x12760668 || c == 0x86BE80D7) grp = "Weapon usage";
+            else if (c == 0x6C925BAA || c == 0x12760668 || c == 0x86BE80D7 || c == 0xF7C92FE4) grp = "Weapon usage";
             else if (c == 0x5BCB9CCE) grp = "Grenades";
             else if (c == 0xE3DB774B) grp = "Sync shot";
             else grp = "General";
@@ -164,7 +172,7 @@ public static class AiGen {
             case 0x1476F64D: case 0xBA69EBAA: sec = "Enemies"; grp = "Target"; return;
             case 0x05D37DE6: sec = "Enemies"; grp = "Locomotion"; return;
             case 0x5BCB9CCE: case 0xEB8563A6: case 0x31794CAC: sec = "Enemies"; grp = "Grenades"; return;
-            case 0x6C925BAA: case 0x12760668: sec = "Enemies"; grp = "Weapon usage"; return;
+            case 0x6C925BAA: case 0x12760668: case 0xF7C92FE4: sec = "Enemies"; grp = "Weapon usage"; return;
             case 0x61810935: case 0x4E27AD98: case 0x6E77432E: case 0x131086DD: case 0x5C0AE1B2: case 0xF3A25740: case 0xB086D114:
                 sec = "Enemies"; grp = "Fighting behaviour"; return;
             case 0x0EDDF5F8: case 0xEFB394E7: case 0x07BECB9F: case 0x5E26B2FC: case 0x77C0E5D4: case 0xF744A279: case 0x5A26CDFB:
@@ -186,6 +194,13 @@ public static class AiGen {
         // Catalogue = the AI records plus the config roots, one row per id...
         var cat = new List<Rec>(); var seen = new HashSet<ulong>();
         foreach (var r in ai.Concat(roots)) if (seen.Add(r.Id)) cat.Add(r);
+        // 2026-12-20 (Behaviour tab, proposal E4): classes the AI record list doesn't have -- the follow formations
+        // (427EB427), follow settings (5ED84185), the teammate order settings (5DEE4E08), weapon usage data (F7C92FE4) and
+        // the sensor shapes (sector / sphere / three-sector: A372FA3B, BD284554, CC9535B2). The curves they reference (e.g.
+        // the TM8_Overlord_* formation scoring curves) come in with the one-hop curve pass below.
+        uint[] extraCls = { 0x427EB427, 0x5ED84185, 0x5DEE4E08, 0xF7C92FE4, 0xA372FA3B, 0xBD284554, 0xCC9535B2 };
+        int addedExtra = 0;
+        foreach (var r in all) if (extraCls.Contains(r.Cls) && seen.Add(r.Id)) { cat.Add(r); addedExtra++; }
         byte[] bin = File.ReadAllBytes(Path.Combine(dir, "dbcontainer.bin"));
         // (the records a record's payload references: raw 64-bit ids of records in a set)
         Func<Rec, HashSet<ulong>, HashSet<ulong>> refsIn = (r, set) => {
@@ -337,7 +352,7 @@ public static class AiGen {
             rp.Append(log);
             File.WriteAllText(report, rp.ToString());
         }
-        return "names " + names.Count + ", catalogue " + rows.Count + " records (" + roots.Count + " roots, " + addedCurves + " curves one hop away), AI classes " + classes.Count + ", AI hashes " + aiHashes.Count + ", vocabulary hits " + vhits.Count;
+        return "names " + names.Count + ", catalogue " + rows.Count + " records (" + roots.Count + " roots, " + addedExtra + " Behaviour-tab records, " + addedCurves + " curves one hop away), AI classes " + classes.Count + ", AI hashes " + aiHashes.Count + ", vocabulary hits " + vhits.Count;
     }
 }
 "@

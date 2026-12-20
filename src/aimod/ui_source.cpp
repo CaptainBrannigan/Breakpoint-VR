@@ -46,6 +46,26 @@ public:
     bool BlockGameInput() override { return api::BlockGameInput(); }
     void SetBlockGameInput(bool on) override { api::SetBlockGameInput(on); }
     std::string NameOfHash(uint32_t hash) override { return api::NameOfHash(hash); }
+    int BehaviourRowCount() override { return api::BehaviourRowCount(); }
+    bool GetBehaviourRow(int index, api::BehaviourRow* out) override { return api::GetBehaviourRow(index, out); }
+    bool SetBehaviourValue(const std::string& key, double value, std::string* note) override
+    {
+        return api::SetBehaviourValue(key, value, note);
+    }
+    std::vector<std::string> ProfileNames() override { return api::ProfileNames(); }
+    std::string ActiveProfile() override { return api::ActiveProfile(); }
+    bool SetActiveProfile(const std::string& name) override { return api::SetActiveProfile(name); }
+    std::string CycleProfile(int dir) override { return api::CycleProfile(dir); }
+    bool ProfileIsPreset(const std::string& name) override { return api::ProfileIsPreset(name); }
+    bool ProfileEdited(const std::string& name) override { return api::ProfileEdited(name); }
+    bool CopyProfile(const std::string& from, std::string* newName) override { return api::CopyProfile(from, newName); }
+    bool RenameProfile(const std::string& from, const std::string& to, std::string* error) override
+    {
+        return api::RenameProfile(from, to, error);
+    }
+    bool ResetProfile(const std::string& name, std::string* note) override { return api::ResetProfile(name, note); }
+    std::string ProfileHotkey() override { return api::ProfileHotkey(); }
+    bool SetProfileHotkey(const std::string& text) override { return api::SetProfileHotkey(text); }
 };
 
 } // namespace

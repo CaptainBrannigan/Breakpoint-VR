@@ -325,6 +325,23 @@ bool ParsePath(const std::string& path, std::vector<std::pair<uint32_t, int>>* s
             i = close + 1;
         }
         segs->emplace_back(h, index);
+        // 2026-12-20: "HASH[i][j]" = component j of element i of an array of vectors (e.g. a formation's vec2 slots):
+        // the second index is a segment of its own with hash 0.
+        if (index >= 0 && i < path.size() && path[i] == '[')
+        {
+            const size_t close = path.find(']', i);
+            if (close == std::string::npos || close == i + 1 || close - i > 3)
+                return false;
+            int comp = 0;
+            for (size_t k = i + 1; k < close; ++k)
+            {
+                if (path[k] < '0' || path[k] > '9')
+                    return false;
+                comp = comp * 10 + (path[k] - '0');
+            }
+            segs->emplace_back(0u, comp);
+            i = close + 1;
+        }
         if (i == path.size())
             break;
         if (path[i] != '.')
@@ -336,7 +353,31 @@ bool ParsePath(const std::string& path, std::vector<std::pair<uint32_t, int>>* s
     return !segs->empty() && segs->size() <= 8;
 }
 
-bool Resolve(uintptr_t obj, uintptr_t ti, const std::string& path, Leaf* out, std::string* error, mem::PageCache* pc)
+bool IsOwnedPointer(const Prop& p, uint8_t kind) { return (kind == 0x14 || kind == 0x15) && (p.flags & 0x200) != 0; }
+
+namespace {
+
+// 2026-12-20 (proposal E3): an object pointer the record OWNS (kind 0x14 / 0x15 with property flag 0x200, e.g. the
+// leader settings' embedded cover search EB8BCAEE or the follow settings' distance bands DEAFFA31[i]) is followed:
+// the path continues in the sub-object, typed by its own vtable's TypeInfo getter. Read every time a path is resolved,
+// so a restore re-resolves through the pointer and a sub-object the game replaced is "moved", never written.
+bool HopOwned(uintptr_t ptrAddr, uintptr_t* base, uintptr_t* type, mem::PageCache* pc)
+{
+    uint64_t q = 0;
+    if (!R(ptrAddr, &q, pc) || !q)
+        return false;
+    db::ObjectInfo info;
+    if (!db::InspectType(static_cast<uintptr_t>(q), &info, pc))
+        return false;
+    *base = static_cast<uintptr_t>(q);
+    *type = info.typeInfo;
+    return true;
+}
+
+// arrayCount: when given, a path whose last segment is an array member without an index resolves to that array's
+// element count (no leaf).
+bool ResolveImpl(uintptr_t obj, uintptr_t ti, const std::string& path, Leaf* out, std::string* error, mem::PageCache* pc,
+                 uint32_t* arrayCount)
 {
     *out = Leaf{};
     std::vector<std::pair<uint32_t, int>> segs;
@@ -352,7 +393,7 @@ bool Resolve(uintptr_t obj, uintptr_t ti, const std::string& path, Leaf* out, st
     {
         const bool last = s + 1 == segs.size();
         Prop p;
-        if (!type || !FindProp(type, segs[s].first, &p))
+        if (!segs[s].first || !type || !FindProp(type, segs[s].first, &p))
             return fail("field not in this class");
         if (p.setterOnly)
             return fail("field is set through a setter (read-only)");
@@ -379,6 +420,19 @@ bool Resolve(uintptr_t obj, uintptr_t ti, const std::string& path, Leaf* out, st
                 base = addr;
                 type = db::TypeByHash(p.typeHash, pc);
                 continue;
+            }
+            if (IsOwnedPointer(p, p.kind) && !last)
+            {
+                if (!HopOwned(addr, &base, &type, pc))
+                    return fail("owned sub-object missing or unreadable");
+                continue;
+            }
+            if (arrayCount && last && IsArray(p.kind))
+            {
+                uintptr_t data = 0;
+                if (!ArrayInfo(addr, p, &data, arrayCount, pc))
+                    return fail("array unreadable");
+                return true;
             }
             return fail("not a value field (needs an index or a sub-field)");
         }
@@ -416,9 +470,39 @@ bool Resolve(uintptr_t obj, uintptr_t ti, const std::string& path, Leaf* out, st
             type = db::TypeByHash(p.typeHash, pc);
             continue;
         }
+        if (const int ecomps = VectorComponents(p.elemKind))
+        {
+            // "HASH[i][j]": component j of vector element i (the hash-0 segment ParsePath makes for the second index)
+            if (s + 2 != segs.size() || segs[s + 1].first != 0 || segs[s + 1].second >= ecomps)
+                return fail("component index out of range");
+            out->address = elem + 4ull * segs[s + 1].second;
+            out->kind = 0x0A;
+            out->editable = true;
+            return true;
+        }
+        if (IsOwnedPointer(p, p.elemKind) && es == 8 && !last)
+        {
+            if (!HopOwned(elem, &base, &type, pc))
+                return fail("owned sub-object missing or unreadable");
+            continue;
+        }
         return fail("array element is not a value");
     }
     return fail("incomplete path");
+}
+
+} // namespace
+
+bool Resolve(uintptr_t obj, uintptr_t ti, const std::string& path, Leaf* out, std::string* error, mem::PageCache* pc)
+{
+    return ResolveImpl(obj, ti, path, out, error, pc, nullptr);
+}
+
+bool ArrayCount(uintptr_t obj, uintptr_t ti, const std::string& path, uint32_t* count, mem::PageCache* pc)
+{
+    Leaf leaf;
+    *count = 0;
+    return ResolveImpl(obj, ti, path, &leaf, nullptr, pc, count) && leaf.address == 0;
 }
 
 namespace {
@@ -523,6 +607,37 @@ void Walk(uintptr_t base, uintptr_t ti, const std::string& prefix, int depth, st
                         db::ReadHandle(static_cast<uintptr_t>(h), &e.target, &e.targetId, pc);
                     rows->push_back(e);
                 }
+                else if (const int ecomps = VectorComponents(p.elemKind))
+                {
+                    // (2026-12-20) the components of a vector element: "HASH[i][j]"
+                    e.count = static_cast<uint32_t>(ecomps);
+                    rows->push_back(e);
+                    for (int j = 0; j < ecomps && static_cast<int>(rows->size()) < kMaxFields; ++j)
+                    {
+                        FieldRow c;
+                        c.path = epath + "[" + std::to_string(j) + "]";
+                        c.hash = p.hash;
+                        c.index = j;
+                        c.depth = depth + 2;
+                        c.kind = 0x0A;
+                        c.leaf = true;
+                        c.editable = true;
+                        c.address = elem + 4ull * j;
+                        c.flags = p.flags;
+                        rows->push_back(c);
+                    }
+                }
+                else if (IsOwnedPointer(p, p.elemKind) && es == 8)
+                {
+                    // (2026-12-20) a sub-object the record owns: its fields under it
+                    uint64_t t = 0;
+                    if (R(elem, &t, pc))
+                        e.target = static_cast<uintptr_t>(t);
+                    rows->push_back(e);
+                    uintptr_t b = 0, ty = 0;
+                    if (depth + 1 < kMaxDepth && HopOwned(elem, &b, &ty, pc))
+                        Walk(b, ty, epath, depth + 2, rows, pc);
+                }
                 else if (IsReference(p.elemKind))
                 {
                     uint64_t t = 0;
@@ -554,6 +669,9 @@ void Walk(uintptr_t base, uintptr_t ti, const std::string& prefix, int depth, st
             if (R(addr, &t, pc))
                 row.target = static_cast<uintptr_t>(t);
             rows->push_back(row);
+            uintptr_t b = 0, ty = 0;
+            if (IsOwnedPointer(p, p.kind) && depth < kMaxDepth && HopOwned(addr, &b, &ty, pc))
+                Walk(b, ty, path, depth + 1, rows, pc); // (2026-12-20) a sub-object the record owns
         }
         else
             rows->push_back(row);

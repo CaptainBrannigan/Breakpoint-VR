@@ -10,8 +10,10 @@ It is a separate mod from Breakpoint VR. It works with or without the VR mod, on
 - **In VR** (with Breakpoint VR running SteamVR): open the SteamVR dashboard. The menu is its own **AI Tuner** tab
   there.
 
-> **Status of this build (0.3.0):** the engine and both menus are complete, but none of it has been run in the game
-> yet. Please report what you see (see "Reporting a problem" at the end).
+> **Status of this build (0.4.0, 2026-12-20):** the engine and both menus are complete, and 0.4.0 adds the **Behaviour**
+> tab (plain-language rows, profiles, squad clusters; see "The Behaviour tab" below). Record discovery has been
+> checked in the game (all 2,256 records of 0.3.0 found; the 240 records 0.4.0 adds are not checked yet); no value's effect has been tried in the game yet. Please report
+> what you see (see "Reporting a problem" at the end).
 
 > **Read "If the game crashes" below before you experiment.** Odd values can crash the game, and your settings come
 > back at every start. After a crash while the mod's values are in the game, the next start has the master switch
@@ -75,7 +77,7 @@ because the mod never changes game files.
 | With | How |
 |---|---|
 | Mouse | Click buttons, drag sliders and scroll bars, wheel scrolls the list under the pointer. |
-| Keyboard | Up / Down or Tab move, Left / Right change the selected item (hold Ctrl for bigger steps), Enter selects, Delete puts an item back to the game's value, Page Up / Down scroll, Ctrl+Tab or 1-6 switch pages, Esc closes. |
+| Keyboard | Up / Down or Tab move, Left / Right change the selected item (hold Ctrl for bigger steps), Enter selects, Delete puts an item back to the game's value, Page Up / Down scroll, Ctrl+Tab or 1-7 switch pages, Esc closes. |
 | Controller (turn on in Options) | D-pad or left stick move and change, A selects, B closes, X puts back, LB / RB switch pages, the triggers change in big steps, the right stick scrolls. The game still sees the controller while the menu is open. |
 
 The bottom line of the menu always explains the item under the pointer (or the selected one).
@@ -107,10 +109,98 @@ You can still set them as single values on the record pages.
 
 - **Write AI configs:** writes every AI record and every value to `bpai_configs.txt` in the game folder. Use it to see
   what a record holds, or to report what you found.
-- **Reset all:** every slider back to 1 and every single value cleared, so the game's own values come back. Click it
+- **Reset all:** every slider back to 1, every single value cleared and the Behaviour profile "Game default" in effect (your
+  saved profiles are kept), so the game's own values come back. Click it
   twice: the first click asks you to confirm. The master switch stays as it is.
 - **Safe start:** when the mod turned the master switch off because the last session ended while its values were in
   the game without the game closing normally (a crash), the Main page says so at the top (see "If the game crashes").
+
+### Behaviour (new in 0.4.0)
+
+The tab for tuning the AI in plain terms. Every row says what it changes in the game ("Enemy sight range", "Spacing in
+combat", "Cleared hot: bring teammates back when farther than"). Under the name, a line shows the effect at the current
+value, in game units: for example "x1.50 = sees you at 68 m instead of 45 m (idle, straight ahead)". Point at a row (or
+select it with the keyboard / controller) and the bottom line explains it, followed by "Details:" with the game data it
+writes. The data names appear only there and in `bpai.log`.
+
+**How the values work**
+
+- **Sliders:** 1 = the game's value, x2 = twice, x0.5 = half. For times the row says which way it goes: "Enemy
+  detection speed x2" = the gauge fills in half the time.
+- **Umbrella rows:** the first row of a group, for example "Enemy perception (all senses)", multiplies every indented
+  row under it. The game's value x umbrella x row. So perception x1.5 with sight range x2 = sight x3.
+- **Distances** (the cleared hot rows) are in metres. At the game's value (the button at the right end) nothing is
+  written.
+- **Switches** (for example "Enemies never rush you"): OFF = as the game.
+- **Precedence:** a single value set on the All fields page wins over a row. A row wins over the Main page's older group
+  sliders where both touch the same values.
+- **(experimental)** marks rows whose effect is our reading of unnamed data rather than the game's own field names.
+
+**The rows**
+
+| Group | Rows |
+|---|---|
+| Enemies - Perception | **Enemy perception (all senses)** (umbrella). Under it: sight range (the view-cone distances at every alert stage and on watch posts), detection speed, hearing range (experimental), close-range awareness (experimental). Separate, not under the umbrella: field of view (how wide the view cone is, capped at 180 degrees each side). |
+| Enemies - Reaction & aim | **Enemy reaction & aim (all)** (umbrella). Under it: aim speed (experimental), reaction speed (experimental), engagement range, accuracy (experimental). |
+| Enemies - Aggression | **Enemy aggression (all)** (umbrella). Under it: grenade use, eagerness to rush you (experimental), chase distance (experimental). Switches: enemies never rush you / never chase you / never throw grenades. |
+| Teammates - Positioning | **Squad spread (all spacing)** (umbrella). Under it: spacing while following, spacing in combat, distance before teammates hurry back, how far they look for cover, distance at which they are brought back to you. **Formation shape:** As the game, Wedge, Line abreast, File, Tight, Squad clusters. |
+| Teammates - Squad clusters | See "Squad clusters" below. |
+| Teammates - Firepower | **Teammate firepower (all)** (umbrella). Under it: engagement range, spotting speed, grenade use, engage more while following (experimental). |
+| Teammates - Revive | How far they come to revive you, revive delay, a switch "Teammates don't revive you". |
+| Cleared hot | Bring teammates back when farther than (game 500 m), sprint back when farther than (game 500 m), room around the positions they pick (game 40 m), the order ends at this distance from you (experimental, game 120 m), take cover around you (experimental), keep the following alert level (experimental). |
+
+**Cleared hot "takes off and leaves you behind".** That is how the game builds the Assault order:
+
+- teammates may get 500 m away before the game brings them back (120-200 m when they follow you);
+- the distance at which they run or sprint back is 500 m too, so they never hurry back;
+- they pick positions around the targets, with 40 m of room, and look for cover around themselves.
+
+The Cleared hot rows pull that in. The "Close support" profile sets them to 40 m / 30 m / 15 m plus cover around you.
+Re-issue the order after a change. Some values are copied when an order starts.
+
+#### Profiles
+
+A profile is a complete set of this tab's values, and you can switch between them at any time. The fields the new
+profile doesn't change go back to the game's values in the same second.
+
+| Shipped profile | What it does |
+|---|---|
+| Game default | Nothing changed. It can't be edited: changing a row while it is in effect makes a new profile, "My profile". |
+| Close support | Cleared hot pulled in: teammates are brought back beyond 40-60 m, hurry back beyond about 30 m, stay within 15 m of the positions they pick, take cover around you. Combat spacing x0.6, hurry back sooner when following (x0.75). |
+| Overwatch / snipers | The game's own cleared hot (teammates go to their positions), engagement range x2 (they pick targets out to 200 m), combat spacing x1.25. |
+| Hardcore enemies | Enemy perception x1.5, reaction & aim x1.5, aggression x1.25. |
+
+- **Profile in effect** (top of the tab): < > switches profiles.
+- **Copy this profile** makes a copy and puts it in effect, so you can change it freely.
+- **Rename** (in-game menu only: type the name, Enter) works on your own profiles; shipped profiles keep their names.
+- **Reset to preset** puts an edited shipped profile back to its shipped values (click twice).
+- **Delete this profile** removes one of your own (click twice).
+- **Key: switch to the next profile** (default **Ctrl+F12**; None = off; "Set by key press" in the in-game menu): in the
+  game, with the menu closed, the key switches to the next profile and shows its name at the top of the screen for 2.5
+  s. With the menu open the name shows in its bottom line. The game sees the key too.
+
+The profiles are saved in `bpai_settings.ini` as `[Profile: <name>]` sections. Each line is a row's key, value and name,
+grouped by the tab's headings. The profile in effect is under `[Behaviour]`.
+
+#### Squad clusters
+
+You can put the three teammates into clusters A, B and C and place each cluster around you: for example "1st and 2nd
+teammate = cluster A, ahead of you at 8 m, 2 m apart; 3rd = cluster B, behind you at 10 m (overwatch)". To use it, set
+**Formation shape** to "Squad clusters". The line under the Formation shape row shows where each teammate will stand.
+
+What the game allows (static analysis of the game code, 2026-12-20; details in NOTES.md section 12):
+
+- **Teammates are picked by the order they joined your squad, not by name.** The game gives each teammate the formation
+  slot of the order it joined in, and keeps it until it leaves and rejoins. The mod can't read the teammates' names, so
+  the rows say "1st / 2nd / 3rd teammate to join your squad".
+- **The positions are the formation slots.** The mod writes the slot positions of the follow, stealth and combat
+  formations. That is plain data, put back like everything else. The game copies the slots into each teammate when an
+  order or state changes (a new order, combat starting or ending), so give an order after changing them.
+- **Cleared hot uses no slots.** Its formation has none, so the clusters don't apply under it; the Cleared hot rows do.
+- **Each cluster can't have its own behaviour profile** (for example assaulters more aggressive than the overwatch
+  teammate). The game runs one order and one set of order, follow and formation settings for all teammates; there is no
+  per-teammate copy to point elsewhere. A per-teammate position written into each teammate's own memory may be possible
+  later, but it needs more reverse engineering and is not in this build.
 
 ### Teammates and Enemies
 
@@ -196,7 +286,21 @@ TeammateDetectionSpeed=2
 
 [Overrides]
 0x000001BC67BF6D98:0CCD405F=25 ; DBAIFollowConfig_Teammate.TeleportDistance
+
+[Behaviour]
+Profile=Close support
+ProfileHotkey=Ctrl+F12
+
+[Profile: Close support]
+; -- Teammates - Positioning --
+CombatSpacing=0.6 ; Spacing in combat
+; -- Cleared hot (the Assault order) --
+ClearedHotReturn=40 ; Cleared hot: bring teammates back when farther than
 ```
+
+A `[Profile: <name>]` section is one Behaviour profile (shipped profiles appear only once you edit them). Its lines are
+the rows' keys; the comment after `;` is the row's name. A key no row of this version knows is kept and ignored; values
+outside a row's range are kept inside it (`bpai.log` says so).
 
 An `[Overrides]` line is a single value: `<record id>:<field code>=<value>`. The All fields page shows both codes, and
 so does `bpai_configs.txt` (at the end of each line, in `[...]`).
@@ -280,6 +384,32 @@ in memory and can be turned off at any moment.
 | `bpai_settings.ini` | Your settings. |
 | `bpai_configs.txt` | The dump: every AI record and value, written when you press Write AI configs. |
 | `bpai_session.lock` | Only while the mod's values are in the game; gone after a normal quit, master switch off or Reset all (see "If the game crashes"). |
+
+## Testing the Behaviour tab (short plan)
+
+Play solo, near an outpost, with the master switch ON. After each change, fast travel or move to a new area so fresh AI
+spawn, and re-issue teammate orders.
+
+1. **Start.** `bpai.log` should say `records: N of 2496 found` and `behaviour profile: "Game default"`. Open the
+   Behaviour tab: each row's right side shows "N value(s) in M record(s)". A row that says "not in memory right now"
+   (its records aren't loaded) tells us something; please note which.
+2. **Cleared hot (the main fix).** Pick "Close support". The log shows `behaviour (profile "Close support"): Cleared hot:
+   bring teammates back when farther than = 40 m: ...` and `set DBLeaderOrderSettings_Assault_Fight.4040BA46 500 -> 40
+   (behaviour ClearedHotReturn)`.
+   - Order cleared hot near enemies and stand still.
+   - Do teammates stay within about 40-60 m and come back sooner than with "Game default"?
+   - Watch for `changed by the game` / `game keeps resetting it` on those lines.
+3. **Squad clusters.** Set Formation shape to "Squad clusters" (defaults: 1st + 2nd ahead at 8 m, 3rd behind at 10 m).
+   Give a Regroup order, then walk.
+   - Do two teammates walk side by side ahead of you and one behind?
+   - Try "File" and "Tight" too, to confirm the slots apply at all.
+4. **Enemies.** Set Enemy sight range x0.5. An idle guard straight ahead at 30 m should not start a detection gauge; at
+   15 m it should. Then sight range back to 1 and Enemy perception x2: the line under sight range reads "x2.00 (with the
+   umbrella's x2.00) = sees you at 90 m instead of 45 m ...".
+5. **Profile key.** Press Ctrl+F12 with the menu closed: the profile's name shows at the top for 2.5 s, and the log
+   says `behaviour profile: "A" -> "B"`.
+6. **Back to the game.** Pick "Game default": the log shows `restored ...` lines and `... back to the game's values`.
+   Master switch off: `restore (master switch off): N of N put back`.
 
 ## Reporting a problem
 

@@ -74,7 +74,7 @@ int main(int argc, char** argv)
         printf("FAIL: VerLanguageNameA (forwarded to KERNEL32)\n");
         ++fail;
     }
-    if (strcmp(pVer(), "0.3.0") != 0)
+    if (strcmp(pVer(), "0.4.0") != 0)
     {
         printf("FAIL: BpaiVersion %s\n", pVer());
         ++fail;

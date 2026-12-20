@@ -81,6 +81,12 @@ struct Leaf
 };
 bool ParsePath(const std::string& path, std::vector<std::pair<uint32_t, int>>* segs); // index -1 = none
 bool Resolve(uintptr_t obj, uintptr_t ti, const std::string& path, Leaf* out, std::string* error, mem::PageCache* pages);
+// 2026-12-20: paths also go through object pointers the record owns (kind 0x14 / 0x15 with property flag 0x200: the
+// path continues in the sub-object, typed by its vtable) and into vector elements of arrays ("HASH[i][j]").
+bool IsOwnedPointer(const Prop& p, uint8_t kind);
+// The element count of the array a path ends at ("HASH", "HASH[i].HASH", through owned pointers too); false if the path
+// doesn't end at an array.
+bool ArrayCount(uintptr_t obj, uintptr_t ti, const std::string& path, uint32_t* count, mem::PageCache* pages);
 
 // Every field of an object, flattened: scalars, vector components, array elements (first kMaxElements), embedded
 // struct members (kMaxDepth levels), and read-only rows for references / handles / unsupported kinds.

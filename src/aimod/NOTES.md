@@ -33,7 +33,8 @@ build (SizeOfImage 0x2038E000); Ghidra address = 0x7ff6174c0000 + RVA.
 | File | Role |
 |---|---|
 | `proxy.cpp`, `proxy_stubs.asm`, `version.def`, `proxy_exports.inc` | Loader: the version.dll proxy, the plain entry points, DllMain |
-| `engine.cpp`, `bpai_api.h` | Engine thread, discovery, apply / restore, scales, dump, the API for the menus |
+| `engine.cpp`, `bpai_api.h` | Engine thread, discovery, apply / restore, scales, the Behaviour rows' gather (section 12), dump, the API for the menus |
+| `behaviour.cpp/.h` | The Behaviour tab's rows, shipped profiles, value / effect texts, formation shapes and squad clusters (data only; 2026-12-20) |
 | `db.cpp/.h` | DB records by 64-bit id (Judy reader), object validation, object -> id, TypeInfo by class hash, handles |
 | `reflect.cpp/.h` | TypeInfo property walk, field addresses, kinds, field paths, value read / convert, flattening |
 | `catalogue.cpp/.h`, `ai_catalogue.inc`, `ai_names.h` | The exposed records (generated) and the CRC32 names (generated) |
@@ -88,7 +89,7 @@ ASI loader, or a Fox7 / S0A plugin (untested: their plugin contract is not docum
 engine (DllMain). Plain exports for loaders that want an entry point (`__stdcall`, no arguments):
 - `int BpaiStart()` -- starts the engine if not running (idempotent), returns 1
 - `void BpaiStop()` -- stops the worker, saves settings, puts every original back
-- `const char* BpaiVersion()` -- "0.3.0"
+- `const char* BpaiVersion()` -- "0.4.0"
 The VR mod could load it the same way later (`LoadLibraryW(L"bpai.dll")`), but the two mods are deliberately separate.
 
 **Build check** (`db::VerifyBuild`, retried every 2 s for up to 10 min while the protection unpacks the code; a wrong
@@ -170,7 +171,12 @@ Layout (the LGE walker GRB.exe+22FA00 uses it the same way; `analysis\wf5_lge2.t
   shown as 1/3 u8, 2 i8, 4 i16, 5 u16, 6 i32, 7 u32, 8 i64, 9 u64).
 - Editable: bool, the ints, enum (raw int), float, vector / matrix components (floats), and those as array elements.
   Read-only rows: references, handles (shown with the target record's name), setter-only fields, unknown kinds.
-- Field paths: `HASH`, `HASH[i]`, `HASH[i].HASH` (8 hex digits per hash, max 8 segments). Flattening: arrays show the
+- Field paths: `HASH`, `HASH[i]`, `HASH[i].HASH` (8 hex digits per hash, max 8 segments). Since 2026-12-20 also `HASH[i][j]`
+  (component j of vector element i: a hash-0 segment) and paths through object pointers the record OWNS (kind 0x14 /
+  0x15 with property flag 0x200, e.g. `EB8BCAEE.6A713068`, `DEAFFA31[2].E435F207`): the sub-object is typed by its
+  vtable (`db::InspectType`, no id lookup) and the pointer is read on every resolve, so a restore re-resolves through it
+  (a replaced sub-object = "moved", never written). `reflect::ArrayCount` gives an array's length for `[*]` patterns.
+  `Enumerate` lists owned sub-objects' fields and vector elements' components (All fields, the dump). Flattening: arrays show the
   first 64 elements, struct nesting 3 levels, 4096 rows per record. Rows are sorted by offset (base class first).
 
 ## 4. Catalogue and names (generated)
@@ -178,7 +184,11 @@ Layout (the LGE walker GRB.exe+22FA00 uses it the same way; `analysis\wf5_lge2.t
 `tools\gen_catalogue.ps1 -Analysis <wf5 folder>` reads the reflection scan of the analysed dump (`types.txt`), the DB
 container index (`ai_records.tsv`, `db_objects.tsv`) and the unpacked container (`dbcontainer.bin`, from
 DataPC_patch_01.forge entry DBContainerEntry_0X104634F921), and writes:
-- `ai_catalogue.inc`: 2,256 records = the 1,685 AI records + 468 config roots (DBSoldierConfig 0x2A1FF55D and the
+- `ai_catalogue.inc`: 2,496 records (2026-12-20; 2,256 before) = the 1,685 AI records + 468 config roots + 226 records of the
+  classes the Behaviour tab needs (FollowFormation 427EB427, DBFollowSettings 5ED84185, DB_OrderSetting 5DEE4E08,
+  DBWeaponUsageData F7C92FE4, sensor shapes A372FA3B / BD284554 / CC9535B2; TM8_* in Teammates / "Positioning", the
+  escort ones in Other / "Escort formations") + the curves one hop away (117, incl. the TM8_Overlord_* scoring curves). The
+  0.3.0 rows are unchanged (verified by regenerating). Before: 2,256 records = the 1,685 AI records + 468 config roots (DBSoldierConfig 0x2A1FF55D and the
   civilian 0xBEEE7A84 / drone 0x6B56BDE2 / animal 0x4F762778 roots) + 103 curves (XCurve 0x0165AE97) the catalogued
   records reference, one hop (126 XCurves in all with the 23 that were AI records already). Sections: Teammates 129,
   Enemies 1,139, Drones and vehicles 602, Animals 30, Other 356. Grouping rules are in the generator (`Classify`):
@@ -361,7 +371,7 @@ safe-start marker removed, section 5), `NoteGameWindow()` (input.cpp's `Subclass
 thread: after a clean-close note with values in the game the marker is written again at once, section 5),
 catalogue (`RecordCount/GetRecord/FindRecord`, sections), fields of a record (`GetFields`, `ReadField`), overrides (set /
 clear / clear all / list with states), scales (`ScaleCount/GetScale/SetScale`), `ResetAll`, dump (`RequestDump`,
-`DumpNote`, `WriteDump`), menu settings (hotkey, log level, VR tab, menu scale, controller, input blocking), names (`NameOfHash`, `PathLabel`). `GetFields`
+`DumpNote`, `WriteDump`), menu settings (hotkey, log level, VR tab, menu scale, controller, input blocking), names (`NameOfHash`, `PathLabel`), and (2026-12-20) the Behaviour tab: rows with their values / effect texts / counts (`GetBehaviourRow`), `SetBehaviourValue`, profiles (names, active, cycle, copy, rename, reset / delete) and the next-profile key. `GetFields`
 reads game memory (a few ms for a big record): call it when a record is opened, not every frame.
 
 ## 9. Known limits and open questions
@@ -403,13 +413,13 @@ reads game memory (a few ms for a big record): call it when a record is opened, 
 ## 10. Tests
 
 `tests\build_tests.ps1` builds and runs everything offline (exit 0 = all passed):
-- `aimod_tests.exe` (130 checks): synthetic Judy tries with every node family and the game's own offset tables, root
+- `aimod_tests.exe` (132 checks; +2 for the profile sections of the settings round trip, 2026-12-20): synthetic Judy tries with every node family and the game's own offset tables, root
   leaf, BranchL/B/U, Leaf3/4/7, LeafB1, immediates, DCD mismatches; reflection on synthetic TypeInfos and objects incl.
   the vtable-slot-5 getter pattern, parent chain, fixed / dynamic arrays, vectors, setter-only fields; path parsing;
   value conversion; the write guard refusing image, read-only and low addresses; page-checked reads (a no-access image
   page and a heap guard page read as false with a vectored handler counting zero exceptions); `CodeLooksHooked`;
   `NormalizeScales`; settings round trip; catalogue, names, the curves' sections / users, autofollow out of Teammates.
-- `engine_tests.exe` (129 checks): engine.cpp with `BPAI_TESTS` (a test interface `bpai::enginetest`; db test lookups for
+- `engine_tests.exe` (163 checks; 2026-12-20 `TestBehaviour`: umbrella x row on the fill-time curves, an override winning over a row, a row winning over the old slider, a profile switch putting back what the new profile does not change and re-applying, master off, "Game default" never edited, copy / rename / delete / reset of profiles, `HASH[i][j]` paths): engine.cpp with `BPAI_TESTS` (a test interface `bpai::enginetest`; db test lookups for
   objects by id and TypeInfos by hash) on synthetic records from the real catalogue: an override on an array element
   whose buffer the game replaces is never written through the old address (on the next pass nor on master off); a value
   the game resets 3 times is given up, reported as such, its later game value becomes the original and master off
@@ -428,7 +438,7 @@ reads game memory (a few ms for a big record): call it when a record is opened, 
   the override reads "write refused ...: the value set before is still in the game", it goes in once writable, and
   master off / Reset all put the game's value back after a refused pass; a refused fresh write tracks nothing and
   leaves no marker.
-- `ui_preview.exe` (42 checks): the menu with a fake `ui::Source` (the real catalogue's records, made-up fields): every
+- `ui_preview.exe` (54 checks; 2026-12-20: the Behaviour page with the real rows and presets -- a row's Right step, "My profile" made from "Game default", the effect text, the cluster slots text, the profile row cycling, page indices shifted by the new tab): the menu with a fake `ui::Source` (the real catalogue's records, made-up fields): every
   page drawn to `build\tests\preview_*.bmp` / `.png` (flat 1200 x 760 and the VR tab's 1800 x 1140), and driven by
   mouse (master switch, tabs, the All fields picker), keyboard (focus walk, Left / Right steps, Delete reset, typed value
   + Enter, a typed non-number then Set setting nothing, Ctrl+Tab, page digits, the two-click Reset all, the hotkey
@@ -455,7 +465,7 @@ reads game memory (a few ms for a big record): call it when a record is opened, 
   `Uninstall` the "VR" detour still runs every frame in both orders (vr-last: the entry stays on our hooked function)
   and the menu no longer draws.
 - `proxy_smoke.exe`: loads build\version.dll in a non-game process: forwarded exports agree with System32, the KERNEL32
-  forward works, `BpaiVersion` 0.3.0, the engine stays passive and logs nothing.
+  forward works, `BpaiVersion` 0.4.0, the engine stays passive and logs nothing.
 
 Not covered offline: the SteamVR tab (needs SteamVR initialised by the VR mod in the process), the controller (needs a
 pad), and everything in the game itself.
@@ -504,7 +514,7 @@ they are still ours. At process exit nothing is done for the UI.
   (`Item`: rect, the part inside its scroll pane, help line, activate / adjust(+-1, +-2) / drag(0..1) / reset). Design
   units 1200 x 760, the `Canvas` (a 32-bit top-down DIB section, GDI, Segoe UI) scales them: flat = the window's
   height / 1080 x Menu size (capped to fit the window, 0.3-3), VR tab = 1.5.
-- Pages: Main, Teammates, Enemies, All fields, Changes (single values + sliders off 1), Options. Every key of
+- Pages: Main, Behaviour (2026-12-20, section 12), Teammates, Enemies, All fields, Changes (single values + sliders off 1), Options. Every key of
   `bpai_settings.ini` is reachable: Enabled (title bar + Main), Hotkey (presets + capture), LogLevel, VrTab,
   MenuScale, MenuGamepad, BlockGameInput (Options), [Scales] (Main / Teammates / Enemies / Changes), [Overrides]
   (Teammates / Enemies / All fields / Changes).
@@ -635,3 +645,154 @@ they are still ours. At process exit nothing is done for the UI.
 - Not shared with the VR mod: its dashboard's overlay mutex is internal to dxgi.dll, so IVROverlay calls from the two
   mods aren't serialised against each other (vrclient's IPC client is expected to be thread-safe). The session lock
   only orders the tab's calls against the VR mod's `VR_InitInternal2` / `VR_ShutdownInternal` (section 9).
+
+## 12. The Behaviour tab (2026-12-20)
+
+The user, 2026-12-20: "Build it as a separate tab, and ensure that the settings are very human readable. The actual
+settings themselves are a bit difficult to parse what they are targeting. It would be good to make these as profiles that
+can be swapped between, so snipers can still go to the default assault behavior. For teammates, if we can create squad
+clusters, so we can tune individual behavior. Like designate 2 teammates as assaulters and make them stick together as they
+assault, that sort of thing." It builds the proposal's menu (PROPOSAL-2026-12-20.md section 3; engine work E1-E5).
+
+### Rows (behaviour.cpp)
+
+`behaviour::Row`: key (the ini key inside a profile), label (game terms), heading, parent (umbrella key), type, op
+(Mul / Div / MulX), range / step / default, experimental, description, details (the records and fields: shown only in
+the hover / focus help and the log), an effect format (four doubles: new / game value of two bases) and its targets.
+`behaviour::Target`: class hash, catalogue section (Teammates / Enemies / any), names (`A|B|Prefix*|!Excluded`), up to two
+handle hops (`via[0]` props on the record -> records, `via[1]` on those -> records), the leaves (field path patterns with
+`[*]`, or a curve's y / x) and `k` (Distance: metres written = value x k; Switch: the raw value written).
+
+| Heading | Row (key) | Records -> fields | Op | Conf. |
+|---|---|---|---|---|
+| Enemies - Perception | EnemyPerception | umbrella over the four below | | |
+| | EnemySightRange | enemy DBSoldierDetectorConfig 27ABB862 / 6659F264 -> DBSensorShapeCustom 101FFA55 -> XCurve: y | Mul | B |
+| | EnemyDetectionSpeed | enemy DBSoldierVisualDetectionConfig fill-time slots -> XCurve: y | Div | A/B |
+| | EnemyHearingRange | enemy DBSoldierSoundDetectionConfig 0ECB7703 / 4BC060BA / 2E793430 | Mul | C (exp.) |
+| | EnemyCloseAwareness | enemy visual CloseRange 3446C27D; 6thRange spheres 8CC2FC8B (shared 7 / 233: skipped) | Mul | C (exp.) |
+| | EnemyFieldOfView (no umbrella) | the sight curves: x (points, tangents), capped at 180 | MulX | B |
+| Enemies - Reaction & aim | EnemyReaction | umbrella | | |
+| | EnemyAimSpeed | DBSoldierAimingModifierConfig 23A37A00 / 1FAE4559 / 2C5C3B41 / 10510418 | Div | B (exp.) |
+| | EnemyReactionSpeed | DBAIChaseConfig MinLatencyDuration / MaxLatencyDuration | Div | A names (exp.) |
+| | EnemyEngagementRange | enemy DBWeaponUsageData FiringRangeMax / CE6561E5 | Mul | A names |
+| | EnemyAccuracy | XCurve TGT_SpreadDist_Fight / _Idle: y | Div | C (exp.) |
+| Enemies - Aggression | EnemyAggression | umbrella | | |
+| | EnemyGrenades | enemy DBSoldierGrenadeConfig MinCombatDuration | Div | A name |
+| | EnemyAssaultEagerness | DBAIAssaultConfig ArchetypeScore / AssaultCloseRange | Mul | C (exp.) |
+| | EnemyChaseDistance | DBAIChaseConfig 86E780B5 / D71E3BE8 | Mul | C (exp.) |
+| | EnemyNoAssault / EnemyNoChase / EnemyNoGrenades | CanAssault + CanAutoAssault / CanChase / CanUseGrenade = 0 | Switch | A |
+| Teammates - Positioning | SquadSpread | umbrella | | |
+| | FollowSpacing | TM8_FollowFormation_Idle_* / Default / Stealth_* / Regroup / InLine / Vanish*: 3B9AE62E[*][0..1], A403BFE9; Stealth ToLeader curve 8D4259DA: x | Mul | B |
+| | CombatSpacing | TM8_FollowFormation_Fight_* / Hold_Fight: same; Fight ToLeader curves 8D4259DA: x | Mul | B |
+| | HurryBackDistance | TM8_DBFollowSettings_* except _Assault: DEAFFA31[*].E435F207 / .B6514DD1 (owned bands) | Mul | B/C |
+| | CoverSearchRadius | DBCoverSearch_*_Teammate 6A713068; every DBLeaderOrderSettings EB8BCAEE.6A713068 / 10460B80.6A713068 (owned) | Mul | B/C |
+| | ReturnDistance | DBLeaderOrderSettings_Prudent_* / Regroup* / Retreat* 4040BA46 / 1B80E43D; DBAIFollowConfig_Teammate TeleportDistance | Mul | B |
+| | FormationShape | choice; writes 3B9AE62E[0..2] of Idle_* / Default / Stealth_* / Fight_* (below) | base | A (slots) |
+| Teammates - Squad clusters | Cluster1-3, ClusterA-C Place / Distance, ClusterGap | feed FormationShape = 5 | | |
+| Teammates - Firepower | TeammateFirepower | umbrella | | |
+| | TeammateEngagementRange | DBTeammateTargetConfig MaxTargetingRange; WeaponUsageData_NPCTeamMate* FiringRangeMax / CE6561E5 | Mul | A |
+| | TeammateSpottingSpeed | DBSoldierVisualDetectionConfig_Teammate fill-time slots -> Teammate_DetectionSpeed: y | Div | A/B |
+| | TeammateGrenades | DBSoldierGrenadeConfig_Teammates / _Thatcher MinCombatDuration | Div | A |
+| | ShootWhileFollowing | DBLeaderOrderSettings_Prudent_Fight (both) 73C00586 / AFAD18A0 / BCF9155B | Mul | C (exp.) |
+| Teammates - Revive | ReviveDistance / ReviveDelay / TeammatesNoRevive | DBSoldierRevivalConfig_Teammate ReviveDistance; Teammates_Revive_Delay y; CanRevive = 0 | Mul / Switch | A / B |
+| Cleared hot | ClearedHotReturn (m, game 500) | DBLeaderOrderSettings_Assault_Fight / _NoFight 4040BA46 = X, 1B80E43D = 1.5 X | Distance | B |
+| | ClearedHotHurryBack (m, game 500) | TM8_DBFollowSettings_Assault DEAFFA31[2] = 0.75 X .. X, [3] = 1.2 X .. 1.6 X | Distance | B/C |
+| | ClearedHotRadius (m, game 40) | TM8_FollowFormation_Assault A403BFE9 | Distance | B |
+| | ClearedHotEndDistance (m, game 120) | DB_OrderSetting_Assault 736A03A4[*].m_fDistance (owned conditions; only the distance condition has it) | Distance | C (exp.) |
+| | ClearedHotCoverNearYou | Assault_* EB8BCAEE.AF07CCE0 = 1 (enum; game 2) | Switch | C (exp.) |
+| | ClearedHotCalm | Assault_* E3CB79F7 = 2 (ESoldierAlertState; game 6) | Switch | C (exp.) |
+
+Correction from the static analysis (below): 4040BA46 / 1B80E43D are not a soft movement leash. +0xE8 is read by the
+distance check GRB+27AE170 / +27AE440, which teleports a teammate near its leader (+27A4620) when it is farther than
+that. +0xE4 is read live by GRB+276D3A0 (squared). The rows are labelled "brought back to you" accordingly.
+
+### Engine (engine.cpp, `GatherBehaviourLocked`)
+
+- Each pass: overrides first (`want`), then the Behaviour rows, then the old group sliders (`want.count` = skip). A row's
+  leaves come from `TargetRecords` (base records by class / section / names; hops via `HandleTargets`; minus shared
+  records and, for hops, any record the other side reaches the same way) and `TargetLeaves` (`[*]` expanded with
+  `reflect::ArrayCount`; curves: points' pos / previousTangent / nextTangent [1] or [0], minY / maxY for y). Factor and
+  Distance rows take float leaves only.
+- E1: a leaf belongs to the first row reaching it (`claimed`). Factor: `Desired{isScale, factor = umbrella x row, divide,
+  clampMax}`. Distance: raw = value x k (nothing at the game's value). Switch: raw = k while on.
+- E2: y multiply / divide and the x-axis op (MulX, `clampMax` 180 for the field of view).
+- E3: owned-pointer hops are in `reflect::Resolve` (section 3); the restore path re-resolves (`RestoreOne`,
+  `StillResolves`), and `ForgetRecordLocked` never writes through an old record's pointers (outside the object).
+- Formation shape (absolute writes, existing elements only): `behaviour::ShapeSlots` gives 3 vec2 (Wedge, Line abreast,
+  File, Tight, or the squad clusters). The slots `3B9AE62E[i][j]` (i < min(3, count): nothing allocated) of the shape's
+  formations become the BASE of the spacing rows' factor (`Desired.hasBase / base`; `ScaledRaw` uses it instead of the
+  original); slots no spacing row takes are written as they are. The original stays the game's value, so a restore
+  puts the game's slots back.
+- Intents (`Written.intentHasBase / intentBase / intentClamp`): a changed factor, base or cap counts as the user asking
+  for something new (the given-up state resets), as before.
+- Counts per row (`g_behStats`: records, values, active, skipped shared) for the menus; with the master switch off they
+  are refreshed every 5 s without writing. Logs: one summary line per row whose setting changes (`behaviour (profile
+  "X"): <label> = <value>: N value(s) in M record(s)`), the pass's `set <record>.<field> old -> new (behaviour <key>)`
+  lines (24 a pass at Normal, all of them at Everything), `restored ...`, `behaviour profile: "A" -> "B"`.
+
+### Profiles (settings.cpp, engine API)
+
+- `settings::Data`: `activeProfile`, `profileHotkey` ("None" = off), `profiles` (the user's saved ones). Shipped presets
+  (`behaviour::Presets`): Game default (empty), Close support, Overwatch / snipers, Hardcore enemies. A saved profile with
+  a preset's name is the edited preset (`ResetProfile` deletes it); "Game default" is never edited (the first change makes
+  "My profile" and puts it in effect).
+- Ini: `[Behaviour] Profile=, ProfileHotkey=` and `[Profile: <name>]` with one `Key=value ; label` line per row in the
+  tab's order, grouped by heading comments (`settings::ProfileLine` layout from the engine). At load: keys matched to the
+  rows in any case, values clamped, unknown keys kept; a missing active profile falls back to Game default (logged).
+- A profile switch changes `activeProfile` only: the next pass's `want` no longer has the old profile's leaves, and the
+  pass's "no longer set" restore puts them back. ResetAll also puts "Game default" in effect (saved profiles kept).
+- The next-profile key (ui.cpp): polled with `GetAsyncKeyState` while a window of the game is in front and the menu isn't
+  taking text / a key (the game still sees the key); `CycleProfile(+1)`; with the menu closed a 560 x 64 note is handed to
+  the overlay for 2.5 s (`overlay::ShowMenu`, no pointer, no input capture), with it open `Menu::Notify`.
+
+### Squad clusters: what the game allows (static analysis 2026-12-20, read-only Ghidra; files analysis\cluster_*)
+
+RVA = Ghidra address - 0x7ff6174c0000. Confidence A unless noted.
+
+- Teammate manager singleton `[GRB+0x5B5F190]` (writable data): +0x358 the current order object (order+0xB0 = handle ->
+  the DBLeaderOrderSettings in use), +0x600 DBTeammateManagerSettings_default (= `[GRB+0x5B5F1D0]`), +0x4A0 teammate
+  entries (stride 0x20, u16 count +0x4AA; +0x08 an entity reference resolved through a virtual registry call, not a plain
+  pointer), +0x4B8 leader entries (stride 0x18), +0x634 state index (5 = none), +0x128 + i x 8 a per-teammate handle to
+  class EF2BC10A (gear, not behaviour).
+- GRB+2763250 returns the current order's leader settings (else settings+0x1A0); ~40 teammate behaviour functions call it
+  live. One current order per manager: no per-teammate order or leader settings.
+- GRB+27AD630 (each manager update) picks the follow settings (+0x28/+0x40) and formation (+0x68/+0x70) of the current
+  leader settings (indoor variants by GRB+29EEE20; DBTeammateManagerSettings +0x1D8[state] / +0x18[state] override when
+  +0x634 != 5 -- per manager STATE, not per teammate) and sets the leader follow component's group channel 0 (GRB+2A19870
+  follow settings when different, GRB+2A197B0 formation every time). Channels 1/2/4/6 are the escort / hired-gun groups.
+- Formation slot = join order: GRB+2A10620 (add follower) sets follower+0x1C = the follower count. GRB+2A1EC70 copies
+  `formation.3B9AE62E[follower+0x1C]` into follower+0x60 (and the 4 DEAFFA31 bands into follower+0x1A0) when a follower
+  joins, when the follow-settings handle changes (an order change) and when the leader's mode changes. GRB+29B7620 uses
+  follower+0x60 while index < slot count, else the group's point list (why Assault, 0 slots, has no formation). Formation
+  +0x74 / +0x78 are read live (GRB+2A370D0, +2A37310). Caveat (C): with the leader mode comp+0x4F0 != 0xB the offset comes
+  from the per-mode table 3281BAD4 (empty in every TM8 formation) and the cached offset is not refreshed: the in-game test
+  shows whether slots apply in normal play.
+- Handle reference counts: +0x8 (GRB+213A80 acquire; release frees at 0 with +0xC at 0, GRB+215F30) and +0xC low 24 bits
+  (GRB+214810 acquire; release GRB+22CE60 queues an unload at 0 unless flag bit 26). Setters: interlocked increment of the
+  new, exchange, decrement of the old. A plain 8-byte swap leaks one ref on the old record and under-counts the new one:
+  a later release by the owner could unload a record still in use. Our own increments / decrements would race the game's
+  LOCKed operations. So repointing handles is NOT done.
+
+Verdict, as built:
+- Provably safe (heap data writes only) and built: the formation slot positions of the shared TM8_FollowFormation records
+  (Formation shape / Squad clusters): slot i = the i-th teammate to join. Applied by the game at the next order / state
+  change.
+- Plausible, not built (needs more reverse engineering, no proof yet): writing one teammate's cached offset
+  (follower+0x60) directly -- the walk from the player entity to its follow component (type 0x4C, IsA 0x62ECE9B0; the
+  game's component lookup GRB+278C390 would have to be mirrored as data reads) is not done; the game overwrites it only on
+  the events above. Repointing DB handle members (e.g. Assault.5346EEA6 -> Fight_Outdoor): see the ref counts.
+- Impossible without hooks or game calls: a different order / DBLeaderOrderSettings / DBFollowSettings / FollowFormation
+  per teammate (one per manager / leader group channel, rewritten every update); choosing slots by teammate identity.
+- Teammate names: not found statically (leads: M+0x4A0[i]+8 low dword = teammate index; the SC_TGT_Teammate_<Name> roots).
+  The cluster rows say "1st / 2nd / 3rd teammate to join your squad".
+
+### Menu (ui_menu.cpp)
+
+Page 1 "Behaviour" (pane kPaneBehaviour; the other pages moved one up: keys 1-7). Profile row (< >), Copy / Rename (flat:
+`textName` typing of any printable character, Enter renames, Esc / click elsewhere cancels) / Reset to preset or Delete
+(two clicks), the next-profile key (presets, "Set by key press" through the hotkey capture with `captureProfile`; never
+the menu's own key). Then per heading: umbrella rows full width, their rows indented 28 units; Factor / Distance =
+`SliderRow` (log scale, the reset button at 1 or the game's metres; label width 410), Switch = `ToggleRow` ("OFF = as the
+game"), Choice = `ChoiceRow`; the second line is the effect text, the right side the counts; help = description +
+"Details: ..." + counts. The SteamVR tab draws the same page (no rename / key capture there). The Main page notes the
+profile in effect; StatusText includes it.

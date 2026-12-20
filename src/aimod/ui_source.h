@@ -51,6 +51,21 @@ public:
     virtual bool BlockGameInput() = 0;
     virtual void SetBlockGameInput(bool on) = 0;
     virtual std::string NameOfHash(uint32_t hash) = 0;
+    // The Behaviour tab (2026-12-20; bpai_api.h). Defaults for a source without it (an empty tab).
+    virtual int BehaviourRowCount() { return 0; }
+    virtual bool GetBehaviourRow(int, api::BehaviourRow*) { return false; }
+    virtual bool SetBehaviourValue(const std::string&, double, std::string*) { return false; }
+    virtual std::vector<std::string> ProfileNames() { return {"Game default"}; }
+    virtual std::string ActiveProfile() { return "Game default"; }
+    virtual bool SetActiveProfile(const std::string&) { return false; }
+    virtual std::string CycleProfile(int) { return ActiveProfile(); }
+    virtual bool ProfileIsPreset(const std::string&) { return true; }
+    virtual bool ProfileEdited(const std::string&) { return false; }
+    virtual bool CopyProfile(const std::string&, std::string*) { return false; }
+    virtual bool RenameProfile(const std::string&, const std::string&, std::string*) { return false; }
+    virtual bool ResetProfile(const std::string&, std::string*) { return false; }
+    virtual std::string ProfileHotkey() { return "None"; }
+    virtual bool SetProfileHotkey(const std::string&) { return false; }
 };
 
 // The engine (bpai::api).

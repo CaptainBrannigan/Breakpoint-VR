@@ -477,11 +477,22 @@ void TestSettings()
     d.scales["EnemyAimTime"] = 0.5;
     d.overrides.push_back({0x000001BC67BF6D98ull, "0CCD405F", 20.0});
     d.overrides.push_back({0x0000007F18D6B789ull, "88588E15[2].37D0E5B8", -1.25});
-    CHECK(settings::Save(d, [](uint64_t, const std::string& p) { return catalogue::PathLabel(p); }));
+    // (2026-12-20) Behaviour profiles: [Behaviour] and [Profile: <name>] sections, in the given layout's order
+    d.activeProfile = "Assault pair";
+    d.profileHotkey = "None";
+    d.profiles.push_back({"Assault pair", {{"ClearedHotReturn", 40.0}, {"CombatSpacing", 0.6}, {"FutureKey", 2.0}}});
+    d.profiles.push_back({"Close support", {{"ClearedHotRadius", 15.0}}});
+    const std::vector<settings::ProfileLine> layout = {{"CombatSpacing", "Teammates - Positioning", "Spacing in combat"},
+                                                       {"ClearedHotReturn", "Cleared hot", "Cleared hot: bring teammates back"}};
+    CHECK(settings::Save(d, [](uint64_t, const std::string& p) { return catalogue::PathLabel(p); }, &layout));
     std::string note;
     const settings::Data e = settings::Load(&note);
     CHECK(e.enabled && e.hotkey == "Alt+F7" && e.scales.count("EnemyAimTime") && e.scales.at("EnemyAimTime") == 0.5);
     CHECK(e.overrides.size() == 2 && e.overrides[1].path == "88588E15[2].37D0E5B8" && e.overrides[1].value == -1.25);
+    CHECK(e.activeProfile == "Assault pair" && e.profileHotkey == "None" && e.profiles.size() == 2);
+    CHECK(e.profiles.size() == 2 && e.profiles[0].name == "Assault pair" && e.profiles[0].values.size() == 3 &&
+          e.profiles[0].values.at("ClearedHotReturn") == 40.0 && e.profiles[0].values.at("FutureKey") == 2.0 &&
+          e.profiles[1].name == "Close support" && e.profiles[1].values.at("ClearedHotRadius") == 15.0);
     DeleteFileA(settings::Path().c_str());
 }
 

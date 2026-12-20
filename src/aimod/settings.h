@@ -7,6 +7,8 @@
 //   [Scales]    one line per group scale (1 = the game's own values); at load the engine matches the keys in any case
 //               and keeps the values inside the sliders' ranges (NormalizeScales)
 //   [Overrides] <record id>:<field path>=<value>   e.g. 0x000001BC67BF6D98:0CCD405F=20
+//   [Behaviour] Profile (the active Behaviour profile), ProfileHotkey (next profile; "None" = off)       (2026-12-20)
+//   [Profile: <name>] <row key>=<value>, one line per Behaviour row, e.g. ClearedHotReturn=40
 
 #include <cstdint>
 #include <functional>
@@ -25,8 +27,27 @@ struct Override
     double value = 0.0;
 };
 
+// A Behaviour tab profile (2026-12-20): a name and every row's value (row key -> value; behaviour.h). Saved as
+// [Profile: <name>] sections with the rows' keys, in the tab's order, each with its label as a comment.
+struct Profile
+{
+    std::string name;
+    std::map<std::string, double> values;
+};
+
+// The order and comments of a profile section's lines: {key, heading, label} (the engine passes the Behaviour rows).
+struct ProfileLine
+{
+    std::string key, heading, label;
+};
+
 struct Data
 {
+    // Behaviour tab (2026-12-20): the profile in effect, the hotkey that switches to the next one ("None" = no hotkey),
+    // and the profiles the user saved (edited presets under the preset's name, copies under their own name).
+    std::string activeProfile = "Game default";
+    std::string profileHotkey = "Ctrl+F12";
+    std::vector<Profile> profiles;
     bool enabled = false;
     std::string hotkey = "Ctrl+F10"; // opens the in-game menu (flat screen)
     int logLevel = 1;
@@ -52,7 +73,8 @@ struct ScaleLimit
 };
 void NormalizeScales(Data* data, const std::vector<ScaleLimit>& limits, std::vector<std::string>* notes);
 // Rewrites the file (atomically: a temp file then a rename). label(id, path) gives the comment for an override line.
-bool Save(const Data& data, const std::function<std::string(uint64_t, const std::string&)>& label);
+bool Save(const Data& data, const std::function<std::string(uint64_t, const std::string&)>& label,
+          const std::vector<ProfileLine>* profileLayout = nullptr);
 
 // Hotkeys: "F10", "Ctrl+F10", "Ctrl+Shift+Insert", "0x7A"... mods: 1 Ctrl, 2 Shift, 4 Alt.
 bool ParseHotkey(const std::string& text, unsigned* vk, unsigned* mods);

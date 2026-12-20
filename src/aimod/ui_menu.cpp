@@ -28,6 +28,7 @@ const COLORREF kBackground = RGB(22, 24, 28), kRowA = RGB(30, 33, 38), kRowB = R
 enum Page
 {
     kMain,
+    kBehaviour, // (2026-12-20) the plain-language rows and profiles
     kTeam,
     kEnemy,
     kAll,
@@ -35,11 +36,12 @@ enum Page
     kOptions,
     kPageCount,
 };
-const char* const kPageNames[kPageCount] = {"Main", "Teammates", "Enemies", "All fields", "Changes", "Options"};
+const char* const kPageNames[kPageCount] = {"Main", "Behaviour", "Teammates", "Enemies", "All fields", "Changes", "Options"};
 
 enum PaneId
 {
     kPaneMain,
+    kPaneBehaviour,
     kPaneTeam,
     kPaneEnemy,
     kPaneAllRecords,
@@ -194,6 +196,10 @@ struct Menu::Impl
     std::string confirmId;
     ULONGLONG confirmUntil = 0;
     bool capture = false; // hotkey capture
+    bool captureProfile = false; // (2026-12-20) the capture is for the Behaviour tab's next-profile key
+    // (2026-12-20) the typed text is a profile's new name (flat menu), not a number
+    bool textName = false;
+    std::string renaming;
     // records (all of them, refreshed now and then)
     std::vector<api::RecordInfo> records;
     ULONGLONG recordsTick = 0;
@@ -465,7 +471,7 @@ struct Menu::Impl
     // A slider on a log scale between lo and hi (1 sits in the middle of 0.25..4), with - / + and a reset button.
     void SliderRow(Flow& f, int& parity, const std::string& id, const std::string& label, double value, double lo, double hi,
                    double step, double resetTo, std::function<void(double)> set, const std::string& valueText,
-                   const std::string& helpLine, const std::string& note, const std::string& help)
+                   const std::string& helpLine, const std::string& note, const std::string& help, float labelW = 300.0f)
     {
         const RectF r = RowRect(f, kSliderH);
         f.y += kSliderH;
@@ -475,7 +481,6 @@ struct Menu::Impl
         const RectF plusR{resetR.l - 6 - 34, r.t + 4, resetR.l - 6, r.t + 28};
         const RectF minusR{plusR.l - 4 - 34, r.t + 4, plusR.l - 4, r.t + 28};
         const RectF valueR{minusR.l - 10 - 70, r.t, minusR.l - 10, r.t + 32};
-        const float labelW = 300.0f;
         const RectF bar{r.l + 12 + labelW + 12, r.t + 6, valueR.l - 14, r.t + 26};
         const double logSpan = std::log(hi / lo);
         auto toT = [lo, logSpan](double v) { return static_cast<float>(std::log(std::max(v, lo) / lo) / logSpan); };
@@ -639,6 +644,7 @@ struct Menu::Impl
         switch (page)
         {
         case kMain: return kPaneMain;
+        case kBehaviour: return kPaneBehaviour;
         case kTeam: return kPaneTeam;
         case kEnemy: return kPaneEnemy;
         case kAll: return kPaneAllFields;
@@ -753,6 +759,24 @@ struct Menu::Impl
     // error is shown and stays until a new value is typed or picked: Set does nothing meanwhile).
     bool CommitText(bool apply)
     {
+        if (textName)
+        {
+            // (2026-12-20) a profile's new name: Enter renames, a click elsewhere cancels
+            textName = false;
+            textActive = false;
+            dirty = true;
+            if (apply && !renaming.empty())
+            {
+                std::string err;
+                if (src.RenameProfile(renaming, text, &err))
+                    Message("Profile renamed: \"" + src.ActiveProfile() + "\"", kGood);
+                else
+                    Message("Not renamed: " + err, kBad);
+            }
+            renaming.clear();
+            text.clear();
+            return true;
+        }
         if (!textActive)
             return !textError;
         textActive = false;
@@ -1028,6 +1052,9 @@ void Menu::Draw(Canvas& canvas)
                   "back at the next start -- but if the game ends while your values are in it without its window closing normally (a "
                   "crash), the next start has the switch off. Odd values (counts, unnamed fields, modes) can crash the game. Play solo (or as the host) in "
                   "PvE; never in Ghost War (PvP).");
+        s.Note(f, "Behaviour profile in effect: \"" + s.src.ActiveProfile() + "\" -- the Behaviour tab has the plain-language rows (enemy senses, aim, "
+                  "aggression; teammate spacing, firepower, cleared hot, squad clusters) and the profiles. The sliders below are the "
+                  "older group sliders: a Behaviour row on the same values wins.", kAccent);
         s.Header(f, "Teammates", "1 = the game's values");
         parity = 0;
         for (const api::ScaleInfo& si : scales)
@@ -1061,6 +1088,230 @@ void Menu::Draw(Canvas& canvas)
                     },
                     "Clears every group slider and every single value; the game's own values go back at once.", confirming ? kDanger : kButton);
         s.FinishPane(kPaneMain, f.y);
+        break;
+    }
+    case kBehaviour:
+    {
+        // (2026-12-20) The user: "Build it as a separate tab, and ensure that the settings are very human readable ... make
+        // these as profiles that can be swapped between ... squad clusters". Plain-language rows (behaviour.cpp) in the
+        // profile in effect; the records and fields each row writes are in its hover / focus help only.
+        s.BeginPane(kPaneBehaviour, content);
+        Flow f = s.PaneFlow(kPaneBehaviour);
+        int parity = 0;
+        const std::string active = s.src.ActiveProfile();
+        const bool preset = s.src.ProfileIsPreset(active), edited = s.src.ProfileEdited(active);
+        s.Header(f, "Behaviour profile", enabled ? "in effect now (master switch ON)" : "applies when the master switch is ON");
+        s.ChoiceRow(f, parity, "beh:profile", "Profile in effect", active + (edited ? "  (edited)" : ""),
+                    [&s](int dir) {
+                        const std::string n = s.src.CycleProfile(dir);
+                        s.Message("Behaviour profile: " + n, kGood);
+                        s.dirty = true;
+                    },
+                    "The set of Behaviour values in effect. Switching puts back every value the new profile doesn't change. Shipped: "
+                    "Game default (nothing changed), Close support, Overwatch / snipers, Hardcore enemies.");
+        {
+            // Copy / Rename / Reset or Delete
+            const RectF r = s.RowRect(f, kRowH + 4);
+            f.y += kRowH + 4;
+            if (s.InView(kPaneBehaviour, r))
+                canvas.Fill(r, (parity & 1) ? kRowB : kRowA);
+            ++parity;
+            const float bw = 200.0f, gap = 10.0f;
+            float x = r.l + 12;
+            s.Button(RectF{x, r.t + 4, x + bw, r.b - 2}, "beh:copy", "Copy this profile", kButton,
+                     [&s, active] {
+                         std::string n;
+                         if (s.src.CopyProfile(active, &n))
+                             s.Message("Copied to \"" + n + "\" (now in effect: change it as you like)", kGood);
+                     },
+                     kPaneBehaviour, "Makes a copy of this profile under a new name and puts the copy in effect.");
+            x += bw + gap;
+            if (s.host == Host::Flat)
+            {
+                const bool renamingNow = s.textName;
+                s.Button(RectF{x, r.t + 4, x + bw, r.b - 2}, "beh:rename", renamingNow ? "Type, then Enter" : "Rename",
+                                    renamingNow ? kSelected : kButton,
+                                    [&s, active] {
+                                        s.textActive = true;
+                                        s.textName = true;
+                                        s.textError = false;
+                                        s.renaming = active;
+                                        s.text = active;
+                                        s.dirty = true;
+                                    },
+                                    kPaneBehaviour,
+                                    preset ? "A shipped profile keeps its name: copy it, then rename the copy."
+                                           : "Type a new name for this profile; Enter renames, Esc cancels.",
+                                    true, !preset);
+                x += bw + gap;
+            }
+            const std::string resetId = "beh:reset";
+            const bool confirming = s.Confirming(resetId);
+            const std::string resetLabel = preset ? (confirming ? "Click again: shipped values" : "Reset to preset")
+                                                  : (confirming ? "Click again to delete" : "Delete this profile");
+            s.Button(RectF{x, r.t + 4, x + bw + 40, r.b - 2}, resetId, resetLabel, confirming ? kDanger : kButton,
+                     [&s, active, resetId] {
+                         if (!s.Confirm(resetId))
+                             return;
+                         std::string note;
+                         s.src.ResetProfile(active, &note);
+                         s.Message(note, kGood);
+                     },
+                     kPaneBehaviour,
+                     preset ? "Puts this shipped profile back to its shipped values (click twice)." : "Deletes this profile (click twice).",
+                     true, !preset || edited);
+        }
+        if (s.textName)
+        {
+            const RectF r = s.RowRect(f, 34);
+            f.y += 38;
+            if (s.InView(kPaneBehaviour, r))
+            {
+                const RectF box{r.l + 12, r.t + 2, r.r - 12, r.b - 2};
+                canvas.Fill(box, kSelected);
+                canvas.Frame(box, kAccent, 1.5f);
+                canvas.Text("New name: " + s.text + "|", RectF{box.l + 10, box.t, box.r - 10, box.b}, Font::Row, kText, DT_LEFT | DT_END_ELLIPSIS);
+            }
+        }
+        {
+            static const char* const kProfileKeys[] = {"None", "Ctrl+F12", "Ctrl+F11", "Ctrl+F9", "Ctrl+F8", "Ctrl+Shift+F10", "Ctrl+Shift+P", "Ctrl+End"};
+            const int count = static_cast<int>(sizeof(kProfileKeys) / sizeof(kProfileKeys[0]));
+            const std::string pk = s.src.ProfileHotkey();
+            int at = -1;
+            for (int i = 0; i < count; ++i)
+                if (_stricmp(kProfileKeys[i], pk.c_str()) == 0)
+                    at = i;
+            const bool capturing = s.capture && s.captureProfile;
+            s.ChoiceRow(f, parity, "beh:hotkey", "Key: switch to the next profile", capturing ? std::string("press a key...") : pk,
+                        [&s, at, count](int dir) {
+                            s.capture = false;
+                            s.captureProfile = false;
+                            for (int k = 1; k <= count; ++k)
+                            {
+                                const int next = at < 0 ? 0 : ((at + dir * k) % count + count) % count;
+                                if (_stricmp(kProfileKeys[next], s.src.Hotkey().c_str()) != 0)
+                                {
+                                    s.src.SetProfileHotkey(kProfileKeys[next]);
+                                    break;
+                                }
+                            }
+                            s.dirty = true;
+                        },
+                        "In the game (menu closed): this key switches to the next Behaviour profile and shows its name for a "
+                        "moment. None = no key. < > pick a common one.",
+                        s.host == Host::Flat ? (capturing ? "Esc cancels" : "Set by key press") : nullptr,
+                        [&s] {
+                            const bool on = !(s.capture && s.captureProfile);
+                            s.capture = on;
+                            s.captureProfile = on;
+                            s.dirty = true;
+                        },
+                        capturing);
+        }
+        s.Note(f, "Each row says what it changes in the game. Sliders: 1 = the game's value (x2 = twice, x0.5 = half). An umbrella "
+                  "row (e.g. Enemy perception) multiplies every row under it: game value x umbrella x row. Distances are in metres; "
+                  "at the game's value nothing is written. Point at a row for what it changes and the game data behind it. Rows "
+                  "marked (experimental) act on values whose effect is our reading. A single value (All fields) on the same field "
+                  "wins over a row; a row wins over the Main page's group sliders.");
+        if (state != api::State::Ready)
+            s.Note(f, "Waiting for the game's data: the counts appear once the game has loaded.", kAccent, Font::Row);
+        std::vector<api::BehaviourRow> rows;
+        for (int i = 0, n = s.src.BehaviourRowCount(); i < n; ++i)
+        {
+            api::BehaviourRow b;
+            if (s.src.GetBehaviourRow(i, &b))
+                rows.push_back(std::move(b));
+        }
+        std::string heading;
+        for (const api::BehaviourRow& b : rows)
+        {
+            if (b.heading != heading)
+            {
+                heading = b.heading;
+                s.Header(f, heading);
+                parity = 0;
+                if (heading.find("Squad clusters") != std::string::npos)
+                    s.Note(f, "Group the three teammates into clusters and place each cluster around you: e.g. the 1st and 2nd "
+                              "as a pair of assaulters ahead, the 3rd behind on overwatch. Set Formation shape (above) to "
+                              "\"Squad clusters\". The game gives each teammate the formation slot of the order it joined your "
+                              "squad in (it can't be picked by name), and copies the slots at the next order or state change. "
+                              "Each cluster can't have its own behaviour profile: the game runs one order and one set of order "
+                              "settings for all teammates (README: \"Squad clusters\"). Cleared hot uses no slots.",
+                           kDim);
+                if (heading.find("Cleared hot") != std::string::npos)
+                    s.Note(f, "Cleared hot (the Assault order) is built as \"go hunt\": teammates may roam 500 m, never hurry back "
+                              "and pick positions around the targets. These rows pull it in. Re-issue the order after a change.",
+                           kDim);
+            }
+            const std::string id = "beh:" + b.key;
+            std::string label = b.label + (b.experimental ? " (experimental)" : "");
+            std::string counts;
+            if (b.type != 0 && b.known && (b.values || b.skippedShared))
+                counts = Fmt("%d value(s) in %d record(s)", b.values, b.records) +
+                         (b.skippedShared ? Fmt(", %d shared skipped", b.skippedShared) : std::string());
+            else if (b.type != 0 && b.type != 4 && b.known && state == api::State::Ready && !b.details.empty() && b.records == 0)
+                counts = "not in memory right now";
+            const std::string help = b.label + ": " + b.description + (b.details.empty() ? "" : "   Details: " + b.details) +
+                                     (counts.empty() ? "" : "   (" + counts + ")");
+            Flow row = f;
+            if (!b.parent.empty())
+            {
+                row.x += 28.0f;
+                row.w -= 28.0f;
+            }
+            const std::string key = b.key;
+            switch (b.type)
+            {
+            case 0: // umbrella
+            case 1: // factor
+            case 2: // distance
+            {
+                const std::string line = !b.effectText.empty() ? b.effectText : b.description;
+                s.SliderRow(row, parity, id, label, b.value, b.minValue, b.maxValue, b.step, b.defaultValue,
+                            [&s, key](double v) {
+                                std::string note;
+                                s.src.SetBehaviourValue(key, v, &note);
+                                if (!note.empty())
+                                    s.Message(note, kAccent);
+                                s.dirty = true;
+                            },
+                            b.valueText, line, counts, help, 410.0f - (b.parent.empty() ? 0.0f : 28.0f));
+                break;
+            }
+            case 3: // switch
+                s.ToggleRow(row, parity, id, label, b.value != 0.0 ? b.description : "OFF = as the game", b.value != 0.0,
+                            [&s, key](bool on) {
+                                std::string note;
+                                s.src.SetBehaviourValue(key, on ? 1.0 : 0.0, &note);
+                                if (!note.empty())
+                                    s.Message(note, kAccent);
+                                s.dirty = true;
+                            },
+                            help);
+                break;
+            default: // choice
+            {
+                const int n = std::max(1, static_cast<int>(b.choices.size()));
+                const int cur = static_cast<int>(b.value);
+                s.ChoiceRow(row, parity, id, label, b.valueText,
+                            [&s, key, cur, n](int dir) {
+                                std::string note;
+                                s.src.SetBehaviourValue(key, static_cast<double>(((cur + dir) % n + n) % n), &note);
+                                if (!note.empty())
+                                    s.Message(note, kAccent);
+                                s.dirty = true;
+                            },
+                            help);
+                if (!b.effectText.empty() && (key == "FormationShape" || key == "Cluster3"))
+                    s.Note(row, b.effectText, kAccent, Font::Small, 24);
+                break;
+            }
+            }
+            f.y = row.y;
+        }
+        if (rows.empty())
+            s.Note(f, "No Behaviour rows in this build.", kDim, Font::Row);
+        s.FinishPane(kPaneBehaviour, f.y);
         break;
     }
     case kTeam:
@@ -1648,7 +1899,7 @@ void Menu::Draw(Canvas& canvas)
             for (int i = 0; i < kHotkeyPresetCount; ++i)
                 if (_stricmp(kHotkeyPresets[i], hk.c_str()) == 0)
                     at = i;
-            const std::string shown = s.capture ? std::string("press a key...") : hk;
+            const std::string shown = s.capture && !s.captureProfile ? std::string("press a key...") : hk;
             s.ChoiceRow(f, parity, "opt:hotkey", "Open / close the menu", shown,
                         [&s, at](int dir) {
                             const int next = at < 0 ? 0 : (at + dir + kHotkeyPresetCount) % kHotkeyPresetCount;
@@ -1660,10 +1911,11 @@ void Menu::Draw(Canvas& canvas)
                         "takes the next key you press.",
                         s.host == Host::Flat ? (s.capture ? "Esc cancels" : "Set by key press") : nullptr,
                         [&s] {
-                            s.capture = !s.capture;
+                            s.capture = !s.capture || s.captureProfile;
+                            s.captureProfile = false;
                             s.dirty = true;
                         },
-                        s.capture);
+                        s.capture && !s.captureProfile);
         }
         s.SliderRow(f, parity, "opt:menuscale", "Menu size", s.src.MenuScale(), settings::kMenuScaleMin, settings::kMenuScaleMax, 0.05, 1.0,
                     [&s](double v) { s.src.SetMenuScale(v); s.dirty = true; }, Fmt("%.0f%%", s.src.MenuScale() * 100.0),
@@ -1876,6 +2128,7 @@ void Menu::Key(unsigned vk, unsigned mods)
         if (vk == VK_ESCAPE)
         {
             s.capture = false;
+            s.captureProfile = false;
             s.dirty = true;
             return;
         }
@@ -1884,6 +2137,19 @@ void Menu::Key(unsigned vk, unsigned mods)
             return;
         const std::string text = settings::FormatHotkey(vk, mods);
         s.capture = false;
+        if (s.captureProfile)
+        {
+            // (2026-12-20) the Behaviour tab's next-profile key
+            s.captureProfile = false;
+            if (_stricmp(text.c_str(), s.src.Hotkey().c_str()) == 0)
+                s.Message("That key opens the menu: pick another one", kBad);
+            else if (s.src.SetProfileHotkey(text))
+                s.Message("Next-profile key: " + s.src.ProfileHotkey(), kGood);
+            else
+                s.Message("That key can't be used", kBad);
+            s.dirty = true;
+            return;
+        }
         if (s.src.SetHotkey(text))
             s.Message("Menu hotkey: " + s.src.Hotkey(), kGood);
         else
@@ -1898,6 +2164,8 @@ void Menu::Key(unsigned vk, unsigned mods)
         else if (vk == VK_ESCAPE)
         {
             s.textActive = false;
+            s.textName = false;
+            s.renaming.clear();
             s.dirty = true;
         }
         else if (vk == VK_BACK)
@@ -1940,6 +2208,14 @@ void Menu::Char(wchar_t ch)
     Impl& s = *m;
     if (!s.textActive)
         return;
+    if (s.textName)
+    {
+        // (2026-12-20) a profile name: printable characters
+        if (ch >= 32 && ch < 127 && ch != ';' && ch != '[' && ch != ']' && ch != '=' && s.text.size() < 40)
+            s.text.push_back(static_cast<char>(ch));
+        s.dirty = true;
+        return;
+    }
     if (ch == ',')
         ch = '.';
     if ((ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '+' || ch == 'e' || ch == 'E')
@@ -1987,9 +2263,16 @@ void Menu::Navigate(Nav nav)
         break;
     case Nav::Back:
         if (s.textActive)
+        {
             s.textActive = false;
+            s.textName = false;
+            s.renaming.clear();
+        }
         else if (s.capture)
+        {
             s.capture = false;
+            s.captureProfile = false;
+        }
         else
             s.closeRequest = true;
         s.dirty = true;
@@ -2067,7 +2350,10 @@ void Menu::OnClosed()
 {
     Impl& s = *m;
     s.textActive = false;
+    s.textName = false;
+    s.renaming.clear();
     s.capture = false;
+    s.captureProfile = false;
     s.dragPane = -1;
     s.dragSlider.clear();
     s.mouseIn = false;
@@ -2077,5 +2363,6 @@ void Menu::OnClosed()
 std::string Menu::HoverHelp() const { return m->HoverHelpText(); }
 int Menu::PageIndex() const { return m->page; }
 void Menu::SetPage(int page) { m->SetPage(page); }
+void Menu::Notify(const std::string& text) { m->Message(text, kGood); }
 
 } // namespace bpai::ui

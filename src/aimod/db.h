@@ -49,6 +49,9 @@ struct ObjectInfo
 };
 // vtable -> TypeInfo -> class hash (+ the id). False if any link is implausible.
 bool Inspect(uintptr_t obj, ObjectInfo* out, mem::PageCache* pages);
+// The same without the id (vtable, TypeInfo, class hash; id left 0): for the sub-objects a record owns through a pointer
+// (field paths hop into them, NOTES section 3), which the game never registers by id.
+bool InspectType(uintptr_t obj, ObjectInfo* out, mem::PageCache* pages);
 // Inspect + the class must be expectedClass + the id must be expectedId (or undeterminable: idUnknown set).
 bool Validate(uintptr_t obj, uint64_t expectedId, uint32_t expectedClass, ObjectInfo* out, bool* idUnknown, mem::PageCache* pages);
 

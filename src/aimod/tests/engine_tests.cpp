@@ -14,6 +14,7 @@
 //    and its original (marker, master off and Reset still account for it); a refused fresh write tracks nothing.
 // Build + run: src\aimod\tests\build_tests.ps1
 
+#include "../behaviour.h"
 #include "../bpai_api.h"
 #include "../catalogue.h"
 #include "../db.h"
@@ -360,6 +361,83 @@ void TestCurveScales()
     api::ResetAll();
 }
 
+// The Behaviour tab (2026-12-20): umbrella x row on the fill-time curves, an override wins over a row, a row wins over
+// the old group slider, a profile switch puts back what the new profile doesn't change, "Game default" is never edited.
+void TestBehaviour()
+{
+    enginetest::Reset();
+    uint8_t* teamCurve = MakeCurve(0.1f, 0.1f);
+    uint8_t* enemyCurve = MakeCurve(0.45f, 1.5f);
+    Place(kTeamCurve, teamCurve, g_curveTi);
+    Place(kEnemyCurve, enemyCurve, g_curveTi);
+    uint64_t* teamHandles = reinterpret_cast<uint64_t*>(Block(64));
+    uint64_t* enemyHandles = reinterpret_cast<uint64_t*>(Block(64));
+    for (int i = 0; i < 7; ++i)
+        teamHandles[i] = reinterpret_cast<uint64_t>(MakeHandle(teamCurve, kTeamCurve));
+    for (int i = 0; i < 7; ++i)
+        enemyHandles[i] = reinterpret_cast<uint64_t>(MakeHandle(enemyCurve, kEnemyCurve));
+    float th[7] = {50, 50, 50, 50, 50, 50, 50};
+    Place(kTeamVisual, MakeConfig(th, 7, teamHandles, 7), g_configTi);
+    Place(kFighterVisual, MakeConfig(th, 7, enemyHandles, 7), g_configTi);
+    uint8_t* tp = PointsOf(teamCurve);
+    uint8_t* ep = PointsOf(enemyCurve);
+    CHECK(api::ActiveProfile() == "Game default");
+    std::string note;
+    CHECK(api::SetBehaviourValue("EnemyPerception", 2.0, &note));
+    CHECK(api::ActiveProfile() == "My profile" && note.find("My profile") != std::string::npos);
+    CHECK(api::SetBehaviourValue("EnemyDetectionSpeed", 1.5, &note));
+    CHECK(api::SetBehaviourValue("TeammateSpottingSpeed", 2.0, &note));
+    CHECK(api::SetScale("EnemyDetectionSpeed", 0.5)); // (the old slider on the same curves: the row wins)
+    api::SetEnabled(true);
+    enginetest::Pass();
+    // enemies: 2 (umbrella) x 1.5 = 3 times as fast = a third of the seconds, every y; x untouched
+    CHECK(std::fabs(F(ep, 0x08) - 0.15f) < 1e-6f && std::fabs(F(ep, 0x28) - 0.5f) < 1e-6f && F(ep, 0x24) == 25.0f);
+    CHECK(std::fabs(F(enemyCurve, 0x28) - 1.0f / 3.0f) < 1e-6f);
+    CHECK(std::fabs(F(tp, 0x08) - 0.05f) < 1e-6f);
+    api::BehaviourRow row;
+    CHECK(api::GetBehaviourRow(behaviour::RowIndex("EnemyDetectionSpeed"), &row) && row.known && row.records == 1 && row.active > 0);
+    CHECK(row.effectText.find("x3.00 (with the umbrella's x2.00)") == 0);
+    // a single value on one leaf wins over the row
+    std::string err;
+    CHECK(api::SetOverride(kEnemyCurve, "17E626E4[0].80D9E6AC[1]", 0.7, &err));
+    enginetest::Pass();
+    CHECK(F(ep, 0x08) == 0.7f && std::fabs(F(ep, 0x28) - 0.5f) < 1e-6f);
+    CHECK(api::ClearOverride(kEnemyCurve, "17E626E4[0].80D9E6AC[1]"));
+    enginetest::Pass();
+    CHECK(std::fabs(F(ep, 0x08) - 0.15f) < 1e-6f);
+    // switching to "Game default" (the old slider back at 1 too): every curve goes back to the game's values
+    api::SetScale("EnemyDetectionSpeed", 1.0);
+    CHECK(api::SetActiveProfile("Game default"));
+    enginetest::Pass();
+    CHECK(std::fabs(F(ep, 0x08) - 0.45f) < 1e-6f && std::fabs(F(ep, 0x28) - 1.5f) < 1e-6f && F(enemyCurve, 0x28) == 1.0f);
+    CHECK(std::fabs(F(tp, 0x08) - 0.1f) < 1e-6f);
+    CHECK(enginetest::TrackedCount() == 0);
+    // and back: applied again; the master switch off puts everything back
+    CHECK(api::CycleProfile(-1) == "My profile");
+    enginetest::Pass();
+    CHECK(std::fabs(F(ep, 0x08) - 0.15f) < 1e-6f);
+    api::SetEnabled(false);
+    CHECK(std::fabs(F(ep, 0x08) - 0.45f) < 1e-6f && std::fabs(F(tp, 0x08) - 0.1f) < 1e-6f);
+    // copy / rename / delete; a shipped profile edited and reset
+    std::string copy;
+    CHECK(api::CopyProfile("My profile", &copy) && copy == "My profile copy" && api::ActiveProfile() == copy);
+    CHECK(api::RenameProfile(copy, "Assault pair", &err) && api::ActiveProfile() == "Assault pair");
+    CHECK(!api::RenameProfile("Close support", "X", &err));
+    CHECK(api::ResetProfile("Assault pair", &note) && api::ActiveProfile() == "Game default");
+    CHECK(api::SetActiveProfile("Close support"));
+    CHECK(api::SetBehaviourValue("ClearedHotReturn", 60.0, &note) && api::ActiveProfile() == "Close support" &&
+          api::ProfileEdited("Close support"));
+    CHECK(api::GetBehaviourRow(behaviour::RowIndex("ClearedHotReturn"), &row) && row.value == 60.0 && row.valueText == "60 m");
+    CHECK(api::ResetProfile("Close support", &note) && !api::ProfileEdited("Close support"));
+    CHECK(api::GetBehaviourRow(behaviour::RowIndex("ClearedHotReturn"), &row) && row.value == 40.0);
+    // paths into vector elements of arrays
+    std::vector<std::pair<uint32_t, int>> segs;
+    CHECK(reflect::ParsePath("3B9AE62E[2][1]", &segs) && segs.size() == 2 && segs[1].first == 0 && segs[1].second == 1);
+    CHECK(!reflect::ParsePath("3B9AE62E[2][1][0]", &segs));
+    api::ResetAll();
+    CHECK(api::ActiveProfile() == "Game default");
+}
+
 bool FileThere(const std::string& p) { return GetFileAttributesA(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 std::string FileText(const std::string& p)
@@ -618,6 +696,7 @@ int main()
     TestGiveUp();
     TestSharedBuffer();
     TestCurveScales();
+    TestBehaviour();
     TestSafeStart();
     TestRefusedWrite();
     printf("engine tests: %d passed, %d failed\n", g_pass, g_fail);

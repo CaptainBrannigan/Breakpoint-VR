@@ -202,6 +202,43 @@ Data Load(std::string* note)
             else
                 ++bad;
         }
+        else if (IEquals(section, "Behaviour"))
+        {
+            // (2026-12-20) the Behaviour tab: the active profile and the next-profile hotkey
+            if (IEquals(key, "Profile"))
+                d.activeProfile = value.empty() ? d.activeProfile : value;
+            else if (IEquals(key, "ProfileHotkey"))
+            {
+                unsigned vk, mods;
+                if (IEquals(value, "None") || value.empty())
+                    d.profileHotkey = "None";
+                else if (ParseHotkey(value, &vk, &mods))
+                    d.profileHotkey = FormatHotkey(vk, mods);
+                else
+                    ++bad;
+            }
+            else
+                ++bad;
+        }
+        else if (section.size() > 8 && _strnicmp(section.c_str(), "Profile:", 8) == 0)
+        {
+            const std::string name = Trim(section.substr(8));
+            if (name.empty() || !ParseDouble(value, &v))
+            {
+                ++bad;
+                continue;
+            }
+            Profile* p = nullptr;
+            for (Profile& e : d.profiles)
+                if (_stricmp(e.name.c_str(), name.c_str()) == 0)
+                    p = &e;
+            if (!p)
+            {
+                d.profiles.push_back(Profile{name, {}});
+                p = &d.profiles.back();
+            }
+            p->values[key] = v;
+        }
         else if (IEquals(section, "Scales"))
         {
             if (ParseDouble(value, &v))
@@ -244,10 +281,10 @@ Data Load(std::string* note)
     fclose(f);
     if (note)
     {
-        char b[160];
-        snprintf(b, sizeof(b), "bpai_settings.ini: master switch %s, %d scale(s), %d override(s)%s", d.enabled ? "ON" : "off",
-                 static_cast<int>(d.scales.size()), static_cast<int>(d.overrides.size()),
-                 bad ? " (some lines not understood, ignored)" : "");
+        char b[240];
+        snprintf(b, sizeof(b), "bpai_settings.ini: master switch %s, %d scale(s), %d override(s), %d saved behaviour profile(s)%s",
+                 d.enabled ? "ON" : "off", static_cast<int>(d.scales.size()), static_cast<int>(d.overrides.size()),
+                 static_cast<int>(d.profiles.size()), bad ? " (some lines not understood, ignored)" : "");
         *note = b;
     }
     return d;
@@ -296,7 +333,7 @@ void NormalizeScales(Data* d, const std::vector<ScaleLimit>& limits, std::vector
     d->scales.swap(out);
 }
 
-bool Save(const Data& d, const std::function<std::string(uint64_t, const std::string&)>& label)
+bool Save(const Data& d, const std::function<std::string(uint64_t, const std::string&)>& label, const std::vector<ProfileLine>* layout)
 {
     const std::string path = Path(), tmp = path + ".tmp";
     FILE* f = nullptr;
@@ -315,6 +352,33 @@ bool Save(const Data& d, const std::function<std::string(uint64_t, const std::st
         const std::string l = label ? label(o.id, o.path) : std::string();
         fprintf(f, "0x%016llX:%s=%.9g%s%s\n", static_cast<unsigned long long>(o.id), o.path.c_str(), o.value, l.empty() ? "" : " ; ",
                 l.c_str());
+    }
+    // (2026-12-20) the Behaviour tab
+    fprintf(f, "\n[Behaviour]\n; The Behaviour tab's profile in effect, and the key that switches to the next profile (None = no key).\n");
+    fprintf(f, "Profile=%s\nProfileHotkey=%s\n", d.activeProfile.c_str(), d.profileHotkey.c_str());
+    for (const Profile& p : d.profiles)
+    {
+        fprintf(f, "\n[Profile: %s]\n; Factors: 1 = the game's value (x2 = twice). Distances in metres. Switches: 0 = as the game, 1 = on.\n",
+                p.name.c_str());
+        std::string heading;
+        std::vector<std::string> done;
+        if (layout)
+            for (const ProfileLine& line : *layout)
+            {
+                auto it = p.values.find(line.key);
+                if (it == p.values.end())
+                    continue;
+                if (line.heading != heading)
+                {
+                    heading = line.heading;
+                    fprintf(f, "; -- %s --\n", heading.c_str());
+                }
+                fprintf(f, "%s=%.6g ; %s\n", line.key.c_str(), it->second, line.label.c_str());
+                done.push_back(line.key);
+            }
+        for (const auto& kv : p.values)
+            if (std::find(done.begin(), done.end(), kv.first) == done.end())
+                fprintf(f, "%s=%.6g\n", kv.first.c_str(), kv.second);
     }
     const bool ok = fflush(f) == 0;
     fclose(f);

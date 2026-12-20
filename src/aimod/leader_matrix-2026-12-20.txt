@@ -1,0 +1,124 @@
+﻿field                               P_Idle    P_Stealth P_Fight   P_Aggress A_NoFight A_Fight   Hold_Figh Regroup_F GoTo      GoTo_Figh Retreat_F Hold      Regroup  
+73C00586@138                      * 0         0         1         1         1.3       1.3       1.25      1.25      0.5       1.25      0.75      0.3       0.2      
+AFAD18A0@13C                      * 0         0         1         1         1.3       1.3       1         0.75      0.3       1         0.75      0.3       0        
+BCF9155B@88                       * 0         1         1         1         1.5       1.5       1.25      1.5       1         1.25      1         0.75      1        
+9CDC5C23@8C                         0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2      
+88D2E7D4@90                       * 10        10        10        10        10        10        10        10        1         10        10        1         1        
+5F43F4D1@94                       * 2         3         3         3         10        10        10        10        10        10        10        10        10       
+57687450@98                         0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2       0.2      
+19157403@9C                       * -5        -5        -5        -5        -15       -9        -5        -5        -5        -5        -5        -5        -5       
+D6E3B79E@A0                         -4        -4        -4        -4        -4        -4        -4        -4        -4        -4        -4        -4        -4       
+4BD426B8@A4                       * 10        10        10        10        -5        10        10        10        10        10        10        10        10       
+0BD289AE@A8                       * 1         1         1         1         -1        1         1         1         1         1         1         1         1        
+9E295D65@AC                       * -2.5      -2.5      -2.5      -2.5      -2.5      -2.5      -5        -2.5      -5        -5        -2.5      -5        -2.5     
+3C5110ED@B0[0]                      0         0         0         0         0         0         0         0         0         0         0         0         0        
+3C5110ED@B0[1]                      0         0         0         0         0         0         0         0         0         0         0         0         0        
+3C5110ED@B0[2]                      -1        -1        -1        -1        -1        -1        -1        -1        -1        -1        -1        -1        -1       
+3C5110ED@B0[3]                      0         0         0         0         0         0         0         0         0         0         0         0         0        
+3C5110ED@B0[4]                      0         0         0         0         0         0         0         0         0         0         0         0         0        
+3C5110ED@B0[5]                      0         0         0         0         0         0         0         0         0         0         0         0         0        
+3C5110ED@B0[6]                      -3        -3        -3        -3        -3        -3        -3        -3        -3        -3        -3        -3        -3       
+6D134494@CC                         -10       -10       -10       -10       -10       -10       -10       -10       -10       -10       -10       -10       -10      
+319220FB@D0                         30        30        30        30        30        30        30        30        30        30        30        30        30       
+079B9AED@D4                       * 10        10        10        10        0         10        10        10        10        10        10        10        10       
+34ABD225@D8                       * -55       -55       -55       -55       -50       -55       -55       -55       -55       -55       -55       -55       -55      
+C501EBA1@DC                       * -70       -70       -70       -70       -65       -70       -70       -70       -70       -70       -70       -70       -70      
+C7BD1394@E0                       * -74       -74       -74       -74       -70       -74       -74       -74       -74       -74       -74       -74       -74      
+A9E84D26@50                       * >DE_Prude >DE_Prude >DE_Prude >DE_Prude >DE_Assau >DE_Assau >DE_Prude >DE_Prude >DE_Prude >DE_Prude >DE_Prude >DE_Prude >DE_Prude
+4040BA46@E4                       * 120       120       120       80        500       500       1000      100       500       500       200       1000      100      
+1B80E43D@E8                       * 200       200       200       200       600       600       1500      200       600       600       200       1500      200      
+0DF7FF2D@60                       * >EI_Order >EI_Order >EI_Order >EI_Order >EI_Order >EI_Order >-        >EI_Order >EI_Order >EI_Order >-        >-        >EI_Order
+408559BF@14A                      * T         F         F         F         F         F         F         T         T         T         F         F         T        
+70EB982A@149                      * F         T         F         T         F         F         T         T         T         T         T         T         T        
+82909A39@148                      * F         T         F         T         F         F         T         T         T         T         T         T         T        
+4DD42D21@30                       * e4        e4        e4        e4        e3        e3        e0        e1        e1        e1        e1        e0        e1       
+A3D53803@EC                         30        30        30        30        30        30        30        30        30        30        30        30        30       
+EB8BCAEE@38                       * new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov
+EB8BCAEE.2228C91B@48              * T         T         T         T         T         T         F         F         F         F         F         F         F        
+EB8BCAEE.D753D5B1@49                F         F         F         F         F         F         F         F         F         F         F         F         F        
+EB8BCAEE.6A713068@2C              * 25        25        25        15        20        20        15        30        30        30        2         15        30       
+EB8BCAEE.EFE97075@30                0         0         0         0         0         0         0         0         0         0         0         0         0        
+EB8BCAEE.3A4EEFE7@4A                F         F         F         F         F         F         F         F         F         F         F         F         F        
+EB8BCAEE.DECAB78D@4B              * T         T         T         T         T         T         F         T         T         T         T         F         T        
+EB8BCAEE.9EE72AE5@34              * 10        40        10        10        20        20        8         10        10        10        2         8         10       
+EB8BCAEE.66E203D1@38                2         2         2         2         2         2         2         2         2         2         2         2         2        
+EB8BCAEE.0D9EF347@3C              * 10        10        10        10        10        10        5         15        15        15        5         5         15       
+EB8BCAEE.98BF093C@40                50        50        50        50        50        50        50        50        50        50        50        50        50       
+EB8BCAEE.73F17FCC@4C                T         T         T         T         T         T         T         T         T         T         T         T         T        
+EB8BCAEE.89627024@4D                F         F         F         F         F         F         F         F         F         F         F         F         F        
+EB8BCAEE.CC2796CE@18              * e0        e1        e0        e0        e0        e0        e0        e0        e0        e0        e0        e0        e0       
+EB8BCAEE.D900A647@4E                T         T         T         T         T         T         T         T         T         T         T         T         T        
+EB8BCAEE.AF07CCE0@1C              * e1        e0        e1        e1        e2        e2        e2        e0        e0        e0        e0        e2        e0       
+EB8BCAEE.094BBD5B@4F              * F         F         F         F         F         F         T         F         F         F         F         T         F        
+EB8BCAEE.B37A7DF3@44              * 50        50        50        50        50        50        20        50        50        50        50        50        50       
+EB8BCAEE.52A5EA8C@50              * T         T         T         T         T         T         T         F         F         F         T         T         F        
+EB8BCAEE.BB2D3C8C@51              * T         T         T         T         T         T         T         F         F         F         T         T         F        
+EB8BCAEE.8AD6987A@20              * >NPCOffen >NPCOffen >NPCOffen >NPCOffen >NPCOffen >NPCOffen >NPCOffen >0x0 [tag >0x0 [tag >0x0 [tag >NPCOffen >NPCOffen >0x0 [tag
+EB8BCAEE.60069ECA@28                e2        e2        e2        e2        e2        e2        e2        e2        e2        e2        e2        e2        e2       
+2C201658@147                      * T         T         T         T         F         F         T         T         T         T         T         T         T        
+10460B80@48                       * new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov new DBCov
+10460B80.2228C91B@48                T         T         T         T         T         T         T         T         T         T         T         T         T        
+10460B80.D753D5B1@49                F         F         F         F         F         F         F         F         F         F         F         F         F        
+10460B80.6A713068@2C                30        30        30        30        30        30        30        30        30        30        30        30        30       
+10460B80.EFE97075@30                0         0         0         0         0         0         0         0         0         0         0         0         0        
+10460B80.3A4EEFE7@4A                F         F         F         F         F         F         F         F         F         F         F         F         F        
+10460B80.DECAB78D@4B                F         F         F         F         F         F         F         F         F         F         F         F         F        
+10460B80.9EE72AE5@34                10        10        10        10        10        10        10        10        10        10        10        10        10       
+10460B80.66E203D1@38                2         2         2         2         2         2         2         2         2         2         2         2         2        
+10460B80.0D9EF347@3C                15        15        15        15        15        15        15        15        15        15        15        15        15       
+10460B80.98BF093C@40                50        50        50        50        50        50        50        50        50        50        50        50        50       
+10460B80.73F17FCC@4C                T         T         T         T         T         T         T         T         T         T         T         T         T        
+10460B80.89627024@4D                F         F         F         F         F         F         F         F         F         F         F         F         F        
+10460B80.CC2796CE@18                e0        e0        e0        e0        e0        e0        e0        e0        e0        e0        e0        e0        e0       
+10460B80.D900A647@4E                T         T         T         T         T         T         T         T         T         T         T         T         T        
+10460B80.AF07CCE0@1C                e1        e1        e1        e1        e1        e1        e1        e1        e1        e1        e1        e1        e1       
+10460B80.094BBD5B@4F                F         F         F         F         F         F         F         F         F         F         F         F         F        
+10460B80.B37A7DF3@44                50        50        50        50        50        50        50        50        50        50        50        50        50       
+10460B80.52A5EA8C@50                F         F         F         F         F         F         F         F         F         F         F         F         F        
+10460B80.BB2D3C8C@51                F         F         F         F         F         F         F         F         F         F         F         F         F        
+10460B80.8AD6987A@20                >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag >0x0 [tag
+10460B80.60069ECA@28                e2        e2        e2        e2        e2        e2        e2        e2        e2        e2        e2        e2        e2       
+08C132C3@142                      * F         F         F         F         F         F         T         T         T         T         T         T         T        
+F8C12F50@141                      * F         F         F         F         T         T         T         T         T         T         T         T         T        
+6ADFE27B@140                      * T         T         T         T         F         F         F         T         T         T         T         F         T        
+84E778A1@F0[0]                      1         1         1         1         1         1         1         1         1         1         1         1         1        
+84E778A1@F0[1]                      15        15        15        15        15        15        15        15        15        15        15        15        15       
+84E778A1@F0[2]                      20        20        20        20        20        20        20        20        20        20        20        20        20       
+84E778A1@F0[3]                      50        50        50        50        50        50        50        50        50        50        50        50        50       
+84E778A1@F0[4]                      14000     14000     14000     14000     14000     14000     14000     14000     14000     14000     14000     14000     14000    
+37D0E5B8@104                        10        10        10        10        10        10        10        10        10        10        10        10        10       
+C3E3AF29@108                        2.5       2.5       2.5       2.5       2.5       2.5       2.5       2.5       2.5       2.5       2.5       2.5       2.5      
+E54F7CE0@151                        T         T         T         T         T         T         T         T         T         T         T         T         T        
+F0B7103E@144                      * T         F         F         F         F         F         F         T         T         F         F         F         F        
+D451DCE1@14F                        T         T         T         T         T         T         T         T         T         T         T         T         T        
+01F32B68@10C                        15        15        15        15        15        15        15        15        15        15        15        15        15       
+5CA4D367@110                        15        15        15        15        15        15        15        15        15        15        15        15        15       
+B344F213@145                      * F         F         F         F         F         F         F         T         F         F         F         F         F        
+E5C8674F@14B                      * T         F         F         F         F         F         F         F         F         F         T         T         F        
+0F5545B8@14C                      * T         T         F         T         F         F         T         T         T         T         T         T         T        
+148A8EE6@14D                      * T         T         T         T         F         F         T         T         T         T         T         T         T        
+4107BDF0@14E                      * T         T         T         T         T         T         F         F         F         F         F         F         F        
+2E77A9BE@114                      * 30        30        30        30        30        30        10        10        10        10        10        10        10       
+C408877A@118                      * 15        15        15        15        20        20        25        25        25        25        25        25        25       
+06671DC8@152                      * T         T         F         T         F         F         T         T         T         T         T         T         T        
+E3CB79F7@34                       * e0        e0        e0        e2        e6        e6        e0        e0        e0        e0        e0        e0        e0       
+A3840181@5C                         e6        e6        e6        e6        e6        e6        e6        e6        e6        e6        e6        e6        e6       
+F98E929A@124                      * 0         0         0         5         0         0         0         0         0         0         0         5         0        
+02934667@143                        F         F         F         F         F         F         F         F         F         F         F         F         F        
+BFAAC044@11C                        25        25        25        25        25        25        25        25        25        25        25        25        25       
+641593A3@120                        30        30        30        30        30        30        30        30        30        30        30        30        30       
+D829518D@146                      * F         F         F         F         T         T         T         F         T         T         F         T         F        
+900CCC46@40                       * >FS_Idle_ >FS_Steal >FS_Fight >FS_Vanis >FS_Assau >FS_Assau >FS_Hold  >FS_Regro >-        >-        >FS_Retre >FS_Hold  >FS_Regro
+9A7F8112@28                       * >FS_Idle_ >FS_Steal >FS_Fight >FS_Fight >-        >-        >-        >-        >-        >-        >-        >-        >-       
+5346EEA6@70                       * >FF_Idle_ >FF_Steal >FF_Fight >FF_Vanis >FF_Assau >FF_Assau >FF_Hold_ >FF_Regro >-        >-        >FF_Retre >FF_Hold  >FF_Regro
+D74CBA81@68                       * >FF_Idle_ >FF_Steal >FF_Fight >FF_Fight >-        >-        >-        >-        >-        >-        >-        >-        >-       
+402CC171@58                       * e1        e1        e1        e1        e1        e1        e0        e1        e0        e0        e1        e0        e1       
+C179E0D1@128                        10        10        10        10        10        10        10        10        10        10        10        10        10       
+22D976AF@12C                        50        50        50        50        50        50        50        50        50        50        50        50        50       
+E9B600A2@130                        5         5         5         5         5         5         5         5         5         5         5         5         5        
+ACF02154@134                        7.5       7.5       7.5       7.5       7.5       7.5       7.5       7.5       7.5       7.5       7.5       7.5       7.5      
+10099BC9@150                        T         T         T         T         T         T         T         T         T         T         T         T         T        
+62EBB9DC@78                       * new 58BF7 new 58BF7 new 58BF7 new 58BF7 null      null      null      null      null      null      null      null      null     
+8D70326D@80                       * new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7 new 58BF7
+6B18DEEE@153                        T         T         T         T         T         T         T         T         T         T         T         T         T        
+48A3494F@154                      * T         T         T         T         T         T         T         T         F         T         T         F         T        

@@ -299,6 +299,11 @@ DWORD WINAPI Thread(void*)
     unsigned hotVk = VK_F10, hotMods = 1;
     bool block = true, gamepad = false;
     double menuScale = 1.0;
+    // (2026-12-20) the Behaviour tab's next-profile key and the short note it shows over the game
+    unsigned profVk = 0, profMods = 0;
+    bool profHeld = false, toastShown = false;
+    ULONGLONG lastProfileKey = 0, toastUntil = 0;
+    Canvas toast;
     std::string installNote = "In-game menu: waiting for the game window";
     std::vector<input::Event> events;
 
@@ -407,6 +412,8 @@ DWORD WINAPI Thread(void*)
             block = src.BlockGameInput();
             gamepad = src.MenuGamepad();
             menuScale = src.MenuScale();
+            if (!settings::ParseHotkey(src.ProfileHotkey(), &profVk, &profMods)) // ("None": no key)
+                profVk = 0;
         }
         // With SteamVR running the menu is the AI Tuner tab in the dashboard -- but only while that tab is actually there:
         // with the tab off (or not made) the in-game menu stays the way to reach the settings, drawn into the game image.
@@ -449,6 +456,52 @@ DWORD WINAPI Thread(void*)
                 said = true;
                 BPAI_LOG("menu: hotkey pressed, but the in-game menu can't show yet (%s)",
                          tabShown ? "the AI Tuner tab is in the SteamVR dashboard: use it there" : installNote.c_str());
+            }
+        }
+        // ---- (2026-12-20) the next-profile key: seen pressed with the game in front (the game sees the key too) ----
+        {
+            bool down = false;
+            if (profVk && focused && !menu.TextActive() && !menu.CapturingHotkey() && (GetAsyncKeyState(static_cast<int>(profVk)) & 0x8000))
+            {
+                const unsigned m = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) ? 1u : 0u) | ((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 2u : 0u) |
+                                   ((GetAsyncKeyState(VK_MENU) & 0x8000) ? 4u : 0u);
+                down = m == profMods && !(profVk == hotVk && profMods == hotMods);
+            }
+            if (down && !profHeld && now - lastProfileKey > 300)
+            {
+                lastProfileKey = now;
+                const std::string name = src.CycleProfile(1);
+                const std::string text = "Behaviour profile: " + name + (src.Enabled() ? "" : "   (AI changes are OFF)");
+                if (f.open)
+                    menu.Notify(text);
+                else if (flatOk && hwnd)
+                {
+                    // A small note at the top of the game image for 2.5 s (no input is taken)
+                    RECT cr{};
+                    GetClientRect(hwnd, &cr);
+                    const float sc = std::max(0.5f, std::min(3.0f, static_cast<float>(menuScale) * cr.bottom / 1080.0f));
+                    const int tw = static_cast<int>(std::lround(560 * sc)), th = static_cast<int>(std::lround(64 * sc));
+                    if (cr.right > tw && cr.bottom > th && toast.Resize(tw, th, sc))
+                    {
+                        toast.Fill(RectF{0, 0, 560, 64}, RGB(28, 31, 36));
+                        toast.Frame(RectF{0, 0, 560, 64}, RGB(214, 170, 72), 2.0f);
+                        toast.Text(text, RectF{14, 4, 546, 38}, Font::Header, RGB(230, 232, 236), DT_CENTER | DT_END_ELLIPSIS);
+                        toast.Text(src.ProfileHotkey() + ": next profile   |   " + src.Hotkey() + ": AI Tuner menu",
+                                   RectF{14, 36, 546, 60}, Font::Small, RGB(150, 156, 166), DT_CENTER | DT_END_ELLIPSIS);
+                        toast.Flush();
+                        overlay::SetPointer(false, 0, 0, 0);
+                        overlay::ShowMenu(toast.Bits(), tw, th, (cr.right - tw) / 2, cr.bottom / 12, cr.right, cr.bottom);
+                        toastShown = true;
+                        toastUntil = now + 2500;
+                    }
+                }
+            }
+            profHeld = down;
+            if (toastShown && (f.open || now >= toastUntil))
+            {
+                toastShown = false;
+                if (!f.open)
+                    overlay::HideMenu();
             }
         }
         if (f.open && !flatOk)

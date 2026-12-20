@@ -4,6 +4,7 @@
 
 #include "bpai_api.h"
 
+#include "behaviour.h"
 #include "catalogue.h"
 #include "db.h"
 #include "log.h"
@@ -18,8 +19,10 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -30,7 +33,7 @@ namespace bpai {
 
 namespace {
 
-constexpr const char* kVersion = "0.3.0";
+constexpr const char* kVersion = "0.4.0";
 constexpr DWORD kApplyIntervalMs = 1000;
 constexpr ULONGLONG kRescanMissingMs = 30000; // while some catalogued records are missing
 constexpr ULONGLONG kRescanAllMs = 120000;    // otherwise
@@ -131,6 +134,8 @@ struct Written
     bool intentScale = false, intentDivide = false;
     double intentFactor = 1.0;
     uint64_t intentRaw = 0;
+    bool intentHasBase = false; // (2026-12-20, Behaviour tab) a factor on a given base (a formation shape) instead of the original
+    double intentBase = 0.0, intentClamp = 0.0;
     int fights = 0;          // times the game wrote the field again within kFightWindowMs of the last time
     ULONGLONG lastFight = 0; // (rewrites further apart than kFightWindowMs are not a fight: e.g. a data reload)
     bool gaveUp = false;     // the game keeps rewriting it: left at the game's value, which is tracked as the original
@@ -148,6 +153,10 @@ struct Desired
     double factor = 1.0;
     bool divide = false;
     uint64_t raw = 0;
+    // (2026-12-20, Behaviour tab) isScale: the value is base (hasBase) or the game's original, times / divided by factor,
+    // then capped at clampMax (> 0)
+    bool hasBase = false;
+    double base = 0.0, clampMax = 0.0;
 };
 
 // Per scale, refreshed every engine pass: the records it changes (Fields: the matching records; Curves: the curves).
@@ -222,6 +231,16 @@ std::string Hex16(uint64_t v)
 }
 
 std::string OKey(uint64_t id, const std::string& path) { return Hex16(id) + ":" + path; }
+
+std::string Fmt(const char* fmt, ...)
+{
+    char b[512];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof(b), fmt, a);
+    va_end(a);
+    return b;
+}
 
 const char* RecName(int rec) { return rec >= 0 ? catalogue::At(rec).name : "?"; }
 
@@ -454,10 +473,14 @@ void ScaleLeaves(int rec, const ScaleDef& s, std::vector<std::pair<uintptr_t, st
     }
 }
 
-uint64_t ScaledRaw(uint64_t original, double factor, bool divide)
+// A scaled value: the game's original (or the Behaviour tab's base, e.g. a formation shape's slot) times / divided by the
+// factor, capped at clampMax when set.
+uint64_t ScaledRaw(uint64_t original, const Desired& d)
 {
-    double v = reflect::RawToDouble(0x0A, original);
-    v = divide ? v / factor : v * factor;
+    double v = d.hasBase ? d.base : reflect::RawToDouble(0x0A, original);
+    v = d.divide ? v / d.factor : v * d.factor;
+    if (d.clampMax > 0.0)
+        v = std::min(v, d.clampMax);
     uint64_t raw = original;
     reflect::DoubleToRaw(0x0A, v, &raw);
     return raw;
@@ -471,13 +494,388 @@ void SetIntent(Written& w, const Desired& d)
     w.intentFactor = d.factor;
     w.intentDivide = d.divide;
     w.intentRaw = d.raw;
+    w.intentHasBase = d.hasBase;
+    w.intentBase = d.base;
+    w.intentClamp = d.clampMax;
 }
 
 bool SameIntent(const Written& w, const Desired& d)
 {
     if (w.intentScale != d.isScale)
         return false;
-    return d.isScale ? std::fabs(w.intentFactor - d.factor) < 1e-9 && w.intentDivide == d.divide : w.intentRaw == d.raw;
+    return d.isScale ? std::fabs(w.intentFactor - d.factor) < 1e-9 && w.intentDivide == d.divide && w.intentHasBase == d.hasBase &&
+                           std::fabs(w.intentBase - d.base) < 1e-9 && std::fabs(w.intentClamp - d.clampMax) < 1e-9
+                     : w.intentRaw == d.raw;
+}
+
+// ======================================================================================================================
+// The Behaviour tab (2026-12-20). The user: "Build it as a separate tab, and ensure that the settings are very human
+// readable ... It would be good to make these as profiles that can be swapped between, so snipers can still go to the
+// default assault behavior. For teammates, if we can create squad clusters ..." The rows (behaviour.cpp) name records by
+// class / section / name and reach their fields through paths, handle hops and owned pointers; every leaf belongs to the
+// first row that reaches it; final = game value x umbrella x row. The values are the active profile's.
+// ======================================================================================================================
+
+struct BehStat
+{
+    bool known = false;
+    int records = 0, values = 0, skipped = 0, active = 0;
+};
+std::vector<BehStat> g_behStats;
+std::map<std::string, std::string> g_behLogged; // row key -> its last summary line (logged when it changes)
+ULONGLONG g_behStatsAt = 0;
+std::string g_behNote;
+
+const settings::Profile* SavedProfileLocked(const std::string& name)
+{
+    for (const settings::Profile& p : g_cfg.profiles)
+        if (_stricmp(p.name.c_str(), name.c_str()) == 0)
+            return &p;
+    return nullptr;
+}
+
+const settings::Profile& ProfileLocked(const std::string& name)
+{
+    if (const settings::Profile* p = SavedProfileLocked(name))
+        return *p;
+    for (const settings::Profile& p : behaviour::Presets())
+        if (_stricmp(p.name.c_str(), name.c_str()) == 0)
+            return p;
+    return behaviour::Presets()[0];
+}
+
+const settings::Profile& ActiveProfileLocked() { return ProfileLocked(g_cfg.activeProfile); }
+
+// "A|B|Prefix*|!Excluded": a name matches an entry (exact, or its prefix before '*') and no '!' entry.
+bool NameMatches(const char* names, const char* name)
+{
+    if (!names)
+        return true;
+    bool positive = false, hit = false;
+    const char* s = names;
+    while (*s)
+    {
+        const char* e = strchr(s, '|');
+        const size_t n = e ? static_cast<size_t>(e - s) : strlen(s);
+        std::string tok(s, n);
+        const bool neg = !tok.empty() && tok[0] == '!';
+        if (neg)
+            tok.erase(0, 1);
+        bool match;
+        if (!tok.empty() && tok.back() == '*')
+            match = strncmp(name, tok.c_str(), tok.size() - 1) == 0;
+        else
+            match = tok == name;
+        if (neg && match)
+            return false;
+        if (!neg)
+        {
+            positive = true;
+            hit = hit || match;
+        }
+        s += n;
+        if (*s == '|')
+            ++s;
+    }
+    return !positive || hit;
+}
+
+void BaseRecords(const behaviour::Target& t, const char* section, std::vector<int>* out)
+{
+    out->clear();
+    for (int i = 0; i < catalogue::Count() && i < static_cast<int>(g_recs.size()); ++i)
+    {
+        const catalogue::Row& row = catalogue::At(i);
+        if (row.classHash != t.classHash || !g_recs[i].found || (section && strcmp(row.section, section) != 0) ||
+            !NameMatches(t.names, row.name))
+            continue;
+        out->push_back(i);
+    }
+}
+
+// The records a target writes: its records, or the ones its handle hops reach -- minus records used by teammates and
+// other NPCs alike (shared) and, for hops, any record the other side's records reach the same way (skipped counts them).
+void TargetRecords(const behaviour::Target& t, std::vector<int>* out, int* skipped, mem::PageCache* pc)
+{
+    out->clear();
+    std::vector<int> base;
+    BaseRecords(t, t.section, &base);
+    if (!t.via[0][0])
+    {
+        for (int rec : base)
+        {
+            if (Shared(rec))
+                ++*skipped;
+            else
+                out->push_back(rec);
+        }
+        return;
+    }
+    auto follow = [&](const std::vector<int>& from, std::set<int>* reach) {
+        std::set<int> hop;
+        for (int rec : from)
+            HandleTargets(g_recs[rec].obj, g_recs[rec].ti, t.via[0], 4, &hop, pc);
+        if (!t.via[1][0])
+        {
+            *reach = hop;
+            return;
+        }
+        for (int j : hop)
+            if (g_recs[j].found)
+                HandleTargets(g_recs[j].obj, g_recs[j].ti, t.via[1], 4, reach, pc);
+    };
+    std::set<int> mine, theirs;
+    follow(base, &mine);
+    if (t.section)
+    {
+        std::vector<int> other;
+        BaseRecords(t, strcmp(t.section, "Teammates") == 0 ? "Enemies" : "Teammates", &other);
+        follow(other, &theirs);
+    }
+    for (int j : mine)
+    {
+        if (!g_recs[j].found)
+            continue;
+        if (theirs.count(j) || Shared(j))
+        {
+            ++*skipped;
+            continue;
+        }
+        out->push_back(j);
+    }
+}
+
+// Every concrete path of a pattern ("[*]" = each element of that array, read now).
+void ExpandPath(int rec, const std::string& pattern, std::vector<std::string>* out, mem::PageCache* pc, int depth = 0)
+{
+    const size_t star = pattern.find("[*]");
+    if (star == std::string::npos)
+    {
+        out->push_back(pattern);
+        return;
+    }
+    if (depth > 3)
+        return;
+    const std::string prefix = pattern.substr(0, star), rest = pattern.substr(star + 3);
+    uint32_t n = 0;
+    if (!reflect::ArrayCount(g_recs[rec].obj, g_recs[rec].ti, prefix, &n, pc))
+        return;
+    for (uint32_t i = 0; i < n && i < reflect::kMaxElements; ++i)
+        ExpandPath(rec, prefix + "[" + std::to_string(i) + "]" + rest, out, pc, depth + 1);
+}
+
+struct BehLeaf
+{
+    uintptr_t addr;
+    std::string path;
+    uint8_t kind;
+};
+
+void TargetLeaves(int rec, const behaviour::Target& t, std::vector<BehLeaf>* out, mem::PageCache* pc)
+{
+    const RecState& r = g_recs[rec];
+    auto add = [&](const std::string& path) {
+        reflect::Leaf leaf;
+        if (reflect::Resolve(r.obj, r.ti, path, &leaf, nullptr, pc) && leaf.editable)
+            out->push_back(BehLeaf{leaf.address, path, leaf.kind});
+    };
+    if (t.leaves == behaviour::Leaves::Paths)
+    {
+        const char* s = t.paths ? t.paths : "";
+        while (*s)
+        {
+            const char* e = strchr(s, '|');
+            const size_t n = e ? static_cast<size_t>(e - s) : strlen(s);
+            std::vector<std::string> paths;
+            ExpandPath(rec, std::string(s, n), &paths, pc);
+            for (const std::string& p : paths)
+                add(p);
+            s += n;
+            if (*s == '|')
+                ++s;
+        }
+        return;
+    }
+    if (catalogue::At(rec).classHash != kCurveClass)
+        return;
+    uint32_t count = 0;
+    if (!reflect::ArrayCount(r.obj, r.ti, PathOf(kCurvePoints), &count, pc))
+        return;
+    const int comp = t.leaves == behaviour::Leaves::CurveY ? 1 : 0;
+    for (uint32_t i = 0; i < count && i < kMaxCurvePoints; ++i)
+        for (uint32_t member : {kPointPos, kPointPrevTangent, kPointNextTangent})
+            add(PathOf(kCurvePoints, static_cast<int>(i)) + "." + PathOf(member, comp));
+    if (comp == 1)
+    {
+        add(PathOf(kCurveMinY));
+        add(PathOf(kCurveMaxY));
+    }
+}
+
+// The Behaviour rows' wanted values (apply) and their counts for the menus. want: the overrides' addresses are already in
+// it (an override wins); every Behaviour value is added to it (before the old group sliders, so a row wins over them).
+void GatherBehaviourLocked(std::map<uintptr_t, Desired>* want, const std::function<bool(int)>& isValid, mem::PageCache* pc)
+{
+    const std::vector<behaviour::Row>& rows = behaviour::Rows();
+    const settings::Profile& prof = ActiveProfileLocked();
+    std::vector<BehStat> stats(rows.size());
+    std::set<uintptr_t> claimed;
+    // The formation shape: the new base of the slots it writes (the spacing rows multiply it).
+    std::map<uintptr_t, std::pair<double, BehLeaf>> shapeBase;
+    std::map<uintptr_t, int> shapeRec;
+    float slots[3][2];
+    const int shapeRow = behaviour::RowIndex("FormationShape");
+    if (behaviour::ShapeSlots(prof, slots))
+    {
+        behaviour::Target t{};
+        t.classHash = 0x427EB427;
+        t.section = "Teammates";
+        t.names = behaviour::ShapeFormations();
+        std::vector<int> recs;
+        BaseRecords(t, t.section, &recs);
+        for (int rec : recs)
+        {
+            if (!isValid(rec))
+                continue;
+            uint32_t n = 0;
+            if (!reflect::ArrayCount(g_recs[rec].obj, g_recs[rec].ti, "3B9AE62E", &n, pc))
+                continue;
+            if (shapeRow >= 0)
+                ++stats[static_cast<size_t>(shapeRow)].records;
+            for (uint32_t i = 0; i < n && i < 3; ++i) // (existing elements only: nothing is ever allocated)
+                for (int j = 0; j < 2; ++j)
+                {
+                    const std::string path = "3B9AE62E[" + std::to_string(i) + "][" + std::to_string(j) + "]";
+                    reflect::Leaf leaf;
+                    if (reflect::Resolve(g_recs[rec].obj, g_recs[rec].ti, path, &leaf, nullptr, pc) && leaf.editable && leaf.kind == 0x0A)
+                    {
+                        shapeBase[leaf.address] = {slots[i][j], BehLeaf{leaf.address, path, leaf.kind}};
+                        shapeRec[leaf.address] = rec;
+                    }
+                }
+        }
+    }
+    for (size_t ri = 0; ri < rows.size(); ++ri)
+    {
+        const behaviour::Row& row = rows[ri];
+        BehStat& st = stats[ri];
+        st.known = true;
+        if (row.targets.empty())
+            continue;
+        const double value = behaviour::ValueOf(prof, row), factor = behaviour::EffectiveFactor(prof, row);
+        std::set<int> recsSeen;
+        for (const behaviour::Target& t : row.targets)
+        {
+            std::vector<int> recs;
+            TargetRecords(t, &recs, &st.skipped, pc);
+            for (int rec : recs)
+            {
+                if (!isValid(rec))
+                    continue;
+                std::vector<BehLeaf> leaves;
+                TargetLeaves(rec, t, &leaves, pc);
+                bool any = false;
+                for (const BehLeaf& leaf : leaves)
+                {
+                    if (row.type != behaviour::RowType::Switch && leaf.kind != 0x0A)
+                        continue; // (factors and distances: float fields only)
+                    if ((want && want->count(leaf.addr)) || !claimed.insert(leaf.addr).second)
+                        continue; // (a single value on it, or an earlier row owns it)
+                    any = true;
+                    ++st.values;
+                    Desired d;
+                    d.rec = rec;
+                    d.obj = g_recs[rec].obj;
+                    d.kind = leaf.kind;
+                    d.path = leaf.path;
+                    d.source = std::string("behaviour ") + row.key;
+                    bool active = false;
+                    if (row.type == behaviour::RowType::Factor)
+                    {
+                        auto sb = shapeBase.find(leaf.addr);
+                        d.isScale = true;
+                        d.factor = factor;
+                        d.divide = row.op == behaviour::Op::Div;
+                        d.clampMax = t.leaves == behaviour::Leaves::CurveX && row.clampX > 0.0 ? row.clampX : 0.0;
+                        if (sb != shapeBase.end())
+                        {
+                            d.hasBase = true;
+                            d.base = sb->second.first;
+                            shapeBase.erase(sb);
+                        }
+                        active = d.hasBase || std::fabs(factor - 1.0) >= 1e-6;
+                    }
+                    else if (row.type == behaviour::RowType::Distance)
+                    {
+                        active = std::fabs(value - row.defaultValue) >= 1e-6 && reflect::DoubleToRaw(leaf.kind, value * t.k, &d.raw);
+                    }
+                    else if (row.type == behaviour::RowType::Switch)
+                        active = value != 0.0 && reflect::DoubleToRaw(leaf.kind, t.k, &d.raw);
+                    if (active)
+                    {
+                        ++st.active;
+                        if (want)
+                            (*want)[leaf.addr] = d;
+                    }
+                }
+                if (any)
+                    recsSeen.insert(rec);
+            }
+        }
+        st.records = static_cast<int>(recsSeen.size());
+    }
+    // Shape slots no spacing row took: written as they are.
+    for (const auto& kv : shapeBase)
+    {
+        if ((want && want->count(kv.first)) || !claimed.insert(kv.first).second)
+            continue;
+        if (shapeRow >= 0)
+        {
+            ++stats[static_cast<size_t>(shapeRow)].values;
+            ++stats[static_cast<size_t>(shapeRow)].active;
+        }
+        if (!want)
+            continue;
+        Desired d;
+        d.rec = shapeRec[kv.first];
+        d.obj = g_recs[d.rec].obj;
+        d.kind = 0x0A;
+        d.path = kv.second.second.path;
+        d.source = "behaviour FormationShape";
+        d.isScale = true;
+        d.hasBase = true;
+        d.base = kv.second.first;
+        d.factor = 1.0;
+        (*want)[kv.first] = d;
+    }
+    g_behStats.swap(stats);
+    g_behStatsAt = GetTickCount64();
+    if (!want)
+        return;
+    // One summary line per row whose setting changed (the single writes are logged by the pass: set ... old -> new).
+    for (size_t ri = 0; ri < rows.size(); ++ri)
+    {
+        const behaviour::Row& row = rows[ri];
+        if (row.type == behaviour::RowType::Umbrella)
+            continue;
+        const BehStat& st = g_behStats[ri];
+        const double value = behaviour::ValueOf(prof, row);
+        const bool isDefault = std::fabs(value - row.defaultValue) < 1e-9 &&
+                               (row.type != behaviour::RowType::Factor || std::fabs(behaviour::EffectiveFactor(prof, row) - 1.0) < 1e-9);
+        const std::string line =
+            isDefault ? std::string()
+                      : behaviour::ValueText(row, row.type == behaviour::RowType::Factor ? behaviour::EffectiveFactor(prof, row) : value) +
+                            Fmt(": %d value(s) in %d record(s)", st.active, st.records) +
+                            (st.skipped ? Fmt(", %d shared record(s) skipped", st.skipped) : std::string());
+        std::string& last = g_behLogged[row.key];
+        if (line == last)
+            continue;
+        if (!line.empty())
+            BPAI_LOG("behaviour (profile \"%s\"): %s = %s", prof.name.c_str(), row.label, line.c_str());
+        else if (!last.empty())
+            BPAI_LOG("behaviour (profile \"%s\"): %s back to the game's values", prof.name.c_str(), row.label);
+        last = line;
+    }
 }
 
 std::string MarkerPath() { return GameFolder() + "bpai_session.lock"; }
@@ -715,10 +1113,18 @@ void ApplyLocked()
             RestoreAllLocked("master switch off", false);
         for (const settings::Override& o : g_cfg.overrides)
             g_overrideState[OKey(o.id, o.path)] = "master switch off";
+        g_behLogged.clear(); // (the Behaviour summaries are logged again when the switch goes on)
+        if (g_behStats.empty() || GetTickCount64() - g_behStatsAt > 5000)
+        {
+            // The Behaviour rows' counts for the menus (nothing written)
+            mem::PageCache spc;
+            GatherBehaviourLocked(nullptr, [](int rec) { return g_recs[rec].found; }, &spc);
+        }
         return;
     }
     mem::PageCache pc;
-    g_logBudget = kLogLinesPerPass;
+    // (every write and restore is logged at the "Everything" log level; otherwise kLogLinesPerPass a pass)
+    g_logBudget = g_logLevel >= 2 ? 1000000 : kLogLinesPerPass;
     std::vector<signed char> valid(g_recs.size(), -1);
     std::vector<int> lost;
     auto isValid = [&](int rec) {
@@ -778,6 +1184,9 @@ void ApplyLocked()
         want[leaf.address] = d;
         overrideAddr[key] = {leaf.address, rec};
     }
+    // The Behaviour tab's rows (2026-12-20): after the single values (an override on the same field wins), before the
+    // group sliders (a row wins over the Main page's slider on the same field).
+    GatherBehaviourLocked(&want, isValid, &pc);
     // Scales. Every scale's leaves are gathered (set or not) to find memory reached from both a teammate and an enemy
     // record (a buffer the game shares between them): such an address is skipped, as a shared record would be.
     struct Claim
@@ -936,7 +1345,7 @@ void ApplyLocked()
         w.path = d.path;
         w.source = d.source;
         touched.insert(addr);
-        const uint64_t target = d.isScale ? ScaledRaw(w.original, d.factor, d.divide) : d.raw;
+        const uint64_t target = d.isScale ? ScaledRaw(w.original, d) : d.raw;
         if (cur == target)
         {
             w.written = target;
@@ -1283,10 +1692,19 @@ void FlushSaveLocked(bool force)
     if (!g_saveDirty || (!force && GetTickCount64() < g_saveDue))
         return;
     g_saveDirty = false;
-    if (!settings::Save(g_cfg, [](uint64_t id, const std::string& path) {
-            const int rec = catalogue::Find(id);
-            return std::string(rec >= 0 ? catalogue::At(rec).name : "?") + "." + catalogue::PathLabel(path);
-        }))
+    static const std::vector<settings::ProfileLine> layout = [] {
+        std::vector<settings::ProfileLine> l;
+        for (const behaviour::Row& r : behaviour::Rows())
+            l.push_back({r.key, r.heading, std::string(r.label) + (r.experimental ? " (experimental)" : "")});
+        return l;
+    }();
+    if (!settings::Save(
+            g_cfg,
+            [](uint64_t id, const std::string& path) {
+                const int rec = catalogue::Find(id);
+                return std::string(rec >= 0 ? catalogue::At(rec).name : "?") + "." + catalogue::PathLabel(path);
+            },
+            &layout))
     {
         BPAI_ERROR("could not write %s", settings::Path().c_str());
         return;
@@ -1333,6 +1751,39 @@ void LoadSettingsLocked(std::vector<std::string>* notes)
     for (const ScaleDef& s : kScales)
         limits.push_back({s.key, s.minValue, s.maxValue});
     settings::NormalizeScales(&g_cfg, limits, notes);
+    // (2026-12-20) the profiles' keys matched to the Behaviour rows in any case (a key no row has is kept and written back,
+    // unused), values kept inside the rows' ranges
+    for (settings::Profile& p : g_cfg.profiles)
+    {
+        std::map<std::string, double> values;
+        for (const auto& kv : p.values)
+        {
+            const behaviour::Row* r = behaviour::FindRow(kv.first);
+            if (!r)
+            {
+                notes->push_back("bpai_settings.ini [Profile: " + p.name + "]: \"" + kv.first + "\" is not a Behaviour row of this version (kept, unused)");
+                values[kv.first] = kv.second;
+                continue;
+            }
+            const double c = behaviour::Clamp(*r, kv.second);
+            if (c != kv.second)
+                notes->push_back("bpai_settings.ini [Profile: " + p.name + "]: " + r->key + "=" + Fmt("%.6g", kv.second) + " outside its range: " +
+                                 Fmt("%.6g", c) + " used");
+            values[r->key] = c;
+        }
+        p.values.swap(values);
+    }
+    // (2026-12-20) the Behaviour profile in effect must exist
+    if (!SavedProfileLocked(g_cfg.activeProfile) && !behaviour::IsPresetName(g_cfg.activeProfile))
+    {
+        notes->push_back("bpai_settings.ini [Behaviour]: profile \"" + g_cfg.activeProfile + "\" doesn't exist: \"" +
+                         behaviour::kGameDefault() + "\" used");
+        g_cfg.activeProfile = behaviour::kGameDefault();
+    }
+    else
+        g_cfg.activeProfile = ProfileLocked(g_cfg.activeProfile).name; // (its own spelling)
+    notes->push_back("behaviour profile: \"" + g_cfg.activeProfile + "\" (" + std::to_string(g_cfg.profiles.size()) +
+                     " saved profile(s)); next-profile key " + g_cfg.profileHotkey);
     const std::string marker = MarkerPath();
     if (GetFileAttributesA(marker.c_str()) != INVALID_FILE_ATTRIBUTES)
     {
@@ -1511,7 +1962,7 @@ State GetState() { return static_cast<State>(g_state.load()); }
 std::string StatusText()
 {
     Guard g;
-    char b[256];
+    char b[400];
     switch (GetState())
     {
     case State::Starting: return "Starting (checking the game build)";
@@ -1530,9 +1981,9 @@ std::string StatusText()
         char extra[96] = "";
         if (gaveUp)
             snprintf(extra, sizeof(extra), ", %d left to the game (it keeps resetting them)", gaveUp);
-        snprintf(b, sizeof(b), "%s | %d of %d records found | %d override(s), %d scale(s) set | %d value(s) changed%s",
-                 g_cfg.enabled ? "ON" : "OFF (nothing changed)", g_found, catalogue::Count(), static_cast<int>(g_cfg.overrides.size()),
-                 scales, active, extra);
+        snprintf(b, sizeof(b), "%s | %d of %d records found | profile \"%s\" | %d override(s), %d scale(s) set | %d value(s) changed%s",
+                 g_cfg.enabled ? "ON" : "OFF (nothing changed)", g_found, catalogue::Count(), ActiveProfileLocked().name.c_str(),
+                 static_cast<int>(g_cfg.overrides.size()), scales, active, extra);
         return b;
     }
     }
@@ -1922,8 +2373,9 @@ void ResetAll()
     g_cfg.overrides.clear();
     g_cfg.scales.clear();
     g_overrideState.clear();
+    g_cfg.activeProfile = behaviour::kGameDefault(); // (the saved profiles are kept)
     RestoreAllLocked("reset", false);
-    BPAI_LOG("reset: every override and scale cleared");
+    BPAI_LOG("reset: every override and scale cleared, behaviour profile \"%s\" in effect", behaviour::kGameDefault());
     SaveLocked();
     Wake();
 }
@@ -2057,6 +2509,264 @@ void SetBlockGameInput(bool on)
 std::string NameOfHash(uint32_t hash) { return catalogue::HashLabel(hash); }
 std::string PathLabel(const std::string& path) { return catalogue::PathLabel(path); }
 
+// ---- the Behaviour tab (2026-12-20) ----
+
+int BehaviourRowCount() { return static_cast<int>(behaviour::Rows().size()); }
+
+bool GetBehaviourRow(int index, BehaviourRow* out)
+{
+    const std::vector<behaviour::Row>& rows = behaviour::Rows();
+    if (index < 0 || index >= static_cast<int>(rows.size()))
+        return false;
+    const behaviour::Row& r = rows[static_cast<size_t>(index)];
+    Guard g;
+    const settings::Profile& prof = ActiveProfileLocked();
+    BehaviourRow b;
+    b.key = r.key;
+    b.label = r.label;
+    b.heading = r.heading;
+    b.parent = r.parent ? r.parent : "";
+    b.type = static_cast<int>(r.type);
+    b.experimental = r.experimental;
+    b.isDiv = r.op == behaviour::Op::Div;
+    b.value = behaviour::ValueOf(prof, r);
+    b.minValue = r.minValue;
+    b.maxValue = r.maxValue;
+    b.step = r.step;
+    b.defaultValue = r.defaultValue;
+    b.valueText = behaviour::ValueText(r, b.value);
+    b.effectText = behaviour::EffectText(prof, r);
+    b.description = r.description;
+    b.details = r.details;
+    for (const char* c : r.choices)
+        b.choices.push_back(c);
+    if (index < static_cast<int>(g_behStats.size()))
+    {
+        const BehStat& st = g_behStats[static_cast<size_t>(index)];
+        b.known = st.known;
+        b.records = st.records;
+        b.values = st.values;
+        b.active = st.active;
+        b.skippedShared = st.skipped;
+    }
+    *out = b;
+    return true;
+}
+
+namespace {
+
+std::string UniqueProfileNameLocked(const std::string& base)
+{
+    std::string name = base;
+    for (int n = 2; SavedProfileLocked(name) || behaviour::IsPresetName(name); ++n)
+        name = base + " " + std::to_string(n);
+    return name;
+}
+
+// The profile in effect as one the user may edit: a shipped one becomes its saved copy; "Game default" is copied to a
+// new profile first (it stays the game's values, the baseline to compare with).
+settings::Profile* EditableActiveLocked(std::string* note)
+{
+    for (settings::Profile& p : g_cfg.profiles)
+        if (_stricmp(p.name.c_str(), g_cfg.activeProfile.c_str()) == 0)
+            return &p;
+    const settings::Profile& preset = ActiveProfileLocked();
+    settings::Profile copy;
+    copy.values = behaviour::FullSet(preset);
+    if (_stricmp(preset.name.c_str(), behaviour::kGameDefault()) == 0)
+    {
+        copy.name = UniqueProfileNameLocked("My profile");
+        if (note)
+            *note = "\"Game default\" stays the game's values: your change went into a new profile, \"" + copy.name + "\"";
+        BPAI_LOG("behaviour: \"Game default\" is never edited: new profile \"%s\" made and put in effect", copy.name.c_str());
+    }
+    else
+    {
+        copy.name = preset.name;
+        BPAI_LOG("behaviour: shipped profile \"%s\" edited (Reset to preset brings its shipped values back)", copy.name.c_str());
+    }
+    g_cfg.profiles.push_back(copy);
+    g_cfg.activeProfile = copy.name;
+    return &g_cfg.profiles.back();
+}
+
+} // namespace
+
+bool SetBehaviourValue(const std::string& key, double value, std::string* note)
+{
+    const behaviour::Row* r = behaviour::FindRow(key);
+    if (!r || !std::isfinite(value))
+        return false;
+    Guard g;
+    settings::Profile* p = EditableActiveLocked(note);
+    const double v = behaviour::Clamp(*r, value);
+    p->values[r->key] = v;
+    BPAI_DETAIL("behaviour (profile \"%s\"): %s = %s%s", p->name.c_str(), r->label, behaviour::ValueText(*r, v).c_str(),
+                g_cfg.enabled ? "" : " (applies when the master switch is on)");
+    SaveLocked();
+    Wake();
+    return true;
+}
+
+std::vector<std::string> ProfileNames()
+{
+    Guard g;
+    std::vector<std::string> names;
+    for (const settings::Profile& p : behaviour::Presets())
+        names.push_back(p.name);
+    for (const settings::Profile& p : g_cfg.profiles)
+        if (!behaviour::IsPresetName(p.name))
+            names.push_back(p.name);
+    return names;
+}
+
+std::string ActiveProfile()
+{
+    Guard g;
+    return ActiveProfileLocked().name;
+}
+
+bool SetActiveProfile(const std::string& name)
+{
+    Guard g;
+    if (!SavedProfileLocked(name) && !behaviour::IsPresetName(name))
+        return false;
+    const std::string from = ActiveProfileLocked().name, to = ProfileLocked(name).name;
+    if (from == to)
+        return true;
+    g_cfg.activeProfile = to;
+    BPAI_LOG("behaviour profile: \"%s\" -> \"%s\"%s", from.c_str(), to.c_str(),
+             g_cfg.enabled ? " (the fields the new profile doesn't change go back to the game's values next pass)"
+                           : " (applies when the master switch is on)");
+    SaveLocked();
+    Wake();
+    return true;
+}
+
+std::string CycleProfile(int dir)
+{
+    const std::vector<std::string> names = ProfileNames();
+    const std::string cur = ActiveProfile();
+    int at = 0;
+    for (size_t i = 0; i < names.size(); ++i)
+        if (_stricmp(names[i].c_str(), cur.c_str()) == 0)
+            at = static_cast<int>(i);
+    const int n = static_cast<int>(names.size());
+    const std::string next = names[static_cast<size_t>(((at + (dir >= 0 ? 1 : -1)) % n + n) % n)];
+    SetActiveProfile(next);
+    return next;
+}
+
+bool ProfileIsPreset(const std::string& name) { return behaviour::IsPresetName(name); }
+
+bool ProfileEdited(const std::string& name)
+{
+    Guard g;
+    return behaviour::IsPresetName(name) && SavedProfileLocked(name) != nullptr;
+}
+
+bool CopyProfile(const std::string& from, std::string* newName)
+{
+    Guard g;
+    if (!SavedProfileLocked(from) && !behaviour::IsPresetName(from))
+        return false;
+    const settings::Profile& src = ProfileLocked(from);
+    settings::Profile copy;
+    copy.name = UniqueProfileNameLocked(src.name + " copy");
+    copy.values = behaviour::FullSet(src);
+    g_cfg.profiles.push_back(copy);
+    g_cfg.activeProfile = copy.name;
+    BPAI_LOG("behaviour profile: \"%s\" copied to \"%s\" (now in effect)", src.name.c_str(), copy.name.c_str());
+    if (newName)
+        *newName = copy.name;
+    SaveLocked();
+    Wake();
+    return true;
+}
+
+bool RenameProfile(const std::string& from, const std::string& toIn, std::string* error)
+{
+    auto fail = [&](const char* why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    std::string to;
+    for (char c : toIn)
+        if (static_cast<unsigned char>(c) >= 32 && c != ';' && c != '[' && c != ']' && c != '=')
+            to.push_back(c);
+    while (!to.empty() && to.back() == ' ')
+        to.pop_back();
+    while (!to.empty() && to.front() == ' ')
+        to.erase(0, 1);
+    if (to.empty())
+        return fail("the name is empty");
+    if (to.size() > 40)
+        return fail("at most 40 characters");
+    Guard g;
+    if (behaviour::IsPresetName(from))
+        return fail("a shipped profile keeps its name (copy it first)");
+    settings::Profile* p = nullptr;
+    for (settings::Profile& e : g_cfg.profiles)
+        if (_stricmp(e.name.c_str(), from.c_str()) == 0)
+            p = &e;
+    if (!p)
+        return fail("no such profile");
+    if (behaviour::IsPresetName(to) || (SavedProfileLocked(to) && _stricmp(to.c_str(), from.c_str()) != 0))
+        return fail("that name is taken");
+    BPAI_LOG("behaviour profile renamed: \"%s\" -> \"%s\"", p->name.c_str(), to.c_str());
+    if (_stricmp(g_cfg.activeProfile.c_str(), p->name.c_str()) == 0)
+        g_cfg.activeProfile = to;
+    p->name = to;
+    SaveLocked();
+    return true;
+}
+
+bool ResetProfile(const std::string& name, std::string* note)
+{
+    Guard g;
+    for (size_t i = 0; i < g_cfg.profiles.size(); ++i)
+        if (_stricmp(g_cfg.profiles[i].name.c_str(), name.c_str()) == 0)
+        {
+            const std::string n = g_cfg.profiles[i].name;
+            g_cfg.profiles.erase(g_cfg.profiles.begin() + static_cast<long>(i));
+            const bool preset = behaviour::IsPresetName(n);
+            if (!preset && _stricmp(g_cfg.activeProfile.c_str(), n.c_str()) == 0)
+                g_cfg.activeProfile = behaviour::kGameDefault();
+            BPAI_LOG("behaviour profile \"%s\" %s", n.c_str(), preset ? "back to its shipped values" : "deleted");
+            if (note)
+                *note = preset ? "\"" + n + "\" is back to its shipped values" : "\"" + n + "\" deleted";
+            SaveLocked();
+            Wake();
+            return true;
+        }
+    if (note)
+        *note = behaviour::IsPresetName(name) ? "\"" + name + "\" has its shipped values already" : "no such profile";
+    return false;
+}
+
+std::string ProfileHotkey()
+{
+    Guard g;
+    return g_cfg.profileHotkey;
+}
+
+bool SetProfileHotkey(const std::string& text)
+{
+    unsigned vk, mods;
+    std::string v;
+    if (_stricmp(text.c_str(), "None") == 0 || text.empty())
+        v = "None";
+    else if (settings::ParseHotkey(text, &vk, &mods))
+        v = settings::FormatHotkey(vk, mods);
+    else
+        return false;
+    Guard g;
+    g_cfg.profileHotkey = v;
+    SaveLocked();
+    return true;
+}
+
 } // namespace api
 
 #ifdef BPAI_TESTS
@@ -2077,6 +2787,9 @@ void Reset()
     g_cleanCloseAt = 0;
     g_safeNote.clear();
     g_aliasLogged.clear();
+    g_behStats.clear();
+    g_behLogged.clear();
+    g_behStatsAt = 0;
     for (ScaleTargetSet& t : g_scaleTargets)
         t = ScaleTargetSet{};
     g_workerRunning = true; // (settings saves are only marked, never written)

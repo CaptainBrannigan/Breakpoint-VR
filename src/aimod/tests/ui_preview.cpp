@@ -3,6 +3,7 @@
 // them into PNGs), and clicks / keys / controller navigation driven through the menu with their effects checked.
 // Build + run: src\aimod\tests\build_tests.ps1
 
+#include "../behaviour.h"
 #include "../catalogue.h"
 #include "../ui_menu.h"
 
@@ -60,7 +61,7 @@ public:
     };
     int dumps = 0, resets = 0, getFields = 0;
 
-    const char* Version() override { return "0.3.0"; }
+    const char* Version() override { return "0.4.0"; }
     api::State GetState() override { return api::State::Ready; }
     std::string StatusText() override
     {
@@ -274,6 +275,153 @@ public:
     bool BlockGameInput() override { return block; }
     void SetBlockGameInput(bool on) override { block = on; }
     std::string NameOfHash(uint32_t hash) override { return catalogue::HashLabel(hash); }
+
+    // ---- the Behaviour tab (2026-12-20): the real rows and presets, profiles kept here ----
+    std::vector<settings::Profile> saved;
+    std::string active = "Game default", profileKey = "Ctrl+F12";
+    const settings::Profile& Prof()
+    {
+        for (const settings::Profile& p : saved)
+            if (p.name == active)
+                return p;
+        for (const settings::Profile& p : behaviour::Presets())
+            if (p.name == active)
+                return p;
+        return behaviour::Presets()[0];
+    }
+    int BehaviourRowCount() override { return static_cast<int>(behaviour::Rows().size()); }
+    bool GetBehaviourRow(int i, api::BehaviourRow* out) override
+    {
+        if (i < 0 || i >= BehaviourRowCount())
+            return false;
+        const behaviour::Row& r = behaviour::Rows()[static_cast<size_t>(i)];
+        api::BehaviourRow b;
+        b.key = r.key;
+        b.label = r.label;
+        b.heading = r.heading;
+        b.parent = r.parent ? r.parent : "";
+        b.type = static_cast<int>(r.type);
+        b.experimental = r.experimental;
+        b.value = behaviour::ValueOf(Prof(), r);
+        b.minValue = r.minValue;
+        b.maxValue = r.maxValue;
+        b.step = r.step;
+        b.defaultValue = r.defaultValue;
+        b.valueText = behaviour::ValueText(r, b.value);
+        b.effectText = behaviour::EffectText(Prof(), r);
+        b.description = r.description;
+        b.details = r.details;
+        for (const char* c : r.choices)
+            b.choices.push_back(c);
+        b.known = true;
+        b.records = r.targets.empty() ? 0 : 4;
+        b.values = r.targets.empty() ? 0 : 24;
+        *out = b;
+        return true;
+    }
+    bool SetBehaviourValue(const std::string& key, double v, std::string* note) override
+    {
+        const behaviour::Row* r = behaviour::FindRow(key);
+        if (!r)
+            return false;
+        settings::Profile* p = nullptr;
+        for (settings::Profile& e : saved)
+            if (e.name == active)
+                p = &e;
+        if (!p)
+        {
+            settings::Profile c{active == "Game default" ? "My profile" : active, behaviour::FullSet(Prof())};
+            if (note && active == "Game default")
+                *note = "\"Game default\" stays the game's values: your change went into a new profile, \"My profile\"";
+            saved.push_back(c);
+            p = &saved.back();
+            active = p->name;
+        }
+        p->values[r->key] = behaviour::Clamp(*r, v);
+        ++change;
+        return true;
+    }
+    std::vector<std::string> ProfileNames() override
+    {
+        std::vector<std::string> n;
+        for (const settings::Profile& p : behaviour::Presets())
+            n.push_back(p.name);
+        for (const settings::Profile& p : saved)
+            if (!behaviour::IsPresetName(p.name))
+                n.push_back(p.name);
+        return n;
+    }
+    std::string ActiveProfile() override { return active; }
+    bool SetActiveProfile(const std::string& name) override
+    {
+        active = name;
+        ++change;
+        return true;
+    }
+    std::string CycleProfile(int dir) override
+    {
+        const std::vector<std::string> n = ProfileNames();
+        int at = 0;
+        for (size_t i = 0; i < n.size(); ++i)
+            if (n[i] == active)
+                at = static_cast<int>(i);
+        const int c = static_cast<int>(n.size());
+        active = n[static_cast<size_t>(((at + dir) % c + c) % c)];
+        ++change;
+        return active;
+    }
+    bool ProfileIsPreset(const std::string& name) override { return behaviour::IsPresetName(name); }
+    bool ProfileEdited(const std::string& name) override
+    {
+        for (const settings::Profile& p : saved)
+            if (p.name == name && behaviour::IsPresetName(name))
+                return true;
+        return false;
+    }
+    bool CopyProfile(const std::string& from, std::string* newName) override
+    {
+        active = from;
+        settings::Profile c{from + " copy", behaviour::FullSet(Prof())};
+        saved.push_back(c);
+        active = c.name;
+        if (newName)
+            *newName = c.name;
+        return true;
+    }
+    bool RenameProfile(const std::string& from, const std::string& to, std::string* error) override
+    {
+        for (settings::Profile& p : saved)
+            if (p.name == from && !behaviour::IsPresetName(from))
+            {
+                p.name = to;
+                if (active == from)
+                    active = to;
+                return true;
+            }
+        if (error)
+            *error = "no such profile";
+        return false;
+    }
+    bool ResetProfile(const std::string& name, std::string* note) override
+    {
+        for (size_t i = 0; i < saved.size(); ++i)
+            if (saved[i].name == name)
+            {
+                saved.erase(saved.begin() + static_cast<long>(i));
+                if (!behaviour::IsPresetName(name) && active == name)
+                    active = "Game default";
+                if (note)
+                    *note = "reset";
+                return true;
+            }
+        return false;
+    }
+    std::string ProfileHotkey() override { return profileKey; }
+    bool SetProfileHotkey(const std::string& text) override
+    {
+        profileKey = text;
+        return true;
+    }
 };
 
 bool SaveBmp(const ui::Canvas& c, const std::string& path)
@@ -363,20 +511,79 @@ int main(int argc, char** argv)
     menu.MouseMove(1000, 22);
     CHECK(menu.HoverHelp().find("Master switch") != std::string::npos);
 
-    // Tabs: click "Teammates" (second tab).
+    // Tabs: click "Behaviour" (second tab, 2026-12-20), Ctrl+Tab -> Teammates.
     menu.MouseDown(120, 88);
     CHECK(menu.PageIndex() == 1);
-    Snap(menu, canvas, "teammates");
-    // Ctrl+Tab -> Enemies, the digit 6 -> Options, 4 -> All fields.
+    Snap(menu, canvas, "behaviour");
     menu.Key(VK_TAB, 1);
     CHECK(menu.PageIndex() == 2);
+    Snap(menu, canvas, "teammates");
+    // Ctrl+Tab -> Enemies, the digit 7 -> Options.
+    menu.Key(VK_TAB, 1);
+    CHECK(menu.PageIndex() == 3);
     Snap(menu, canvas, "enemies");
-    menu.Key('6', 0);
-    CHECK(menu.PageIndex() == 5);
+    menu.Key('7', 0);
+    CHECK(menu.PageIndex() == 6);
     Snap(menu, canvas, "options");
 
-    // Teammates: open a record (Follow group is open by default) and press "+" on its first field via the keyboard.
+    // Behaviour (2026-12-20): a row's slider takes Right; editing "Game default" makes "My profile"; the profile row
+    // cycles; the formation shape shows its slot positions; the cluster rows are there.
     menu.SetPage(1);
+    menu.Draw(canvas);
+    bool sight = false;
+    for (int i = 0; i < 40 && !sight; ++i)
+    {
+        menu.Navigate(ui::Nav::Down);
+        menu.Draw(canvas);
+        sight = menu.HoverHelp().find("Enemy sight range:") == 0;
+    }
+    CHECK(sight);
+    CHECK(menu.HoverHelp().find("Details: Enemy DBSoldierDetectorConfig") != std::string::npos);
+    menu.Navigate(ui::Nav::Right);
+    CHECK(src.ActiveProfile() == "My profile");
+    {
+        api::BehaviourRow b;
+        CHECK(src.GetBehaviourRow(behaviour::RowIndex("EnemySightRange"), &b) && std::fabs(b.value - 1.05) < 1e-9);
+        CHECK(b.effectText.find("sees you at 47 m instead of 45 m") != std::string::npos);
+    }
+    menu.Draw(canvas);
+    Snap(menu, canvas, "behaviour_edited");
+    src.SetBehaviourValue("FormationShape", 5, nullptr);
+    src.SetBehaviourValue("ClearedHotReturn", 40, nullptr);
+    {
+        api::BehaviourRow b;
+        CHECK(src.GetBehaviourRow(behaviour::RowIndex("FormationShape"), &b) && b.valueText == "Squad clusters (below)");
+        CHECK(b.effectText.find("1st: 8 m ahead") == 0);
+        CHECK(src.GetBehaviourRow(behaviour::RowIndex("ClearedHotReturn"), &b) && b.valueText == "40 m");
+    }
+    for (int i = 0; i < 8; ++i)
+        menu.Wheel(-3, 600, 400);
+    menu.Draw(canvas);
+    Snap(menu, canvas, "behaviour_clusters");
+    for (int i = 0; i < 12; ++i)
+        menu.Wheel(-3, 600, 400);
+    menu.Draw(canvas);
+    Snap(menu, canvas, "behaviour_clearedhot");
+    menu.Wheel(60, 600, 400);
+    menu.Draw(canvas);
+    bool profileRow = false;
+    for (int i = 0; i < 20 && !profileRow; ++i)
+    {
+        menu.Navigate(ui::Nav::Up);
+        menu.Draw(canvas);
+        profileRow = menu.HoverHelp().find("The set of Behaviour values in effect") == 0;
+    }
+    CHECK(profileRow);
+    menu.Navigate(ui::Nav::Right); // My profile -> Game default (wraps)
+    CHECK(src.ActiveProfile() == "Game default");
+    menu.Draw(canvas);
+    menu.Navigate(ui::Nav::Right);
+    CHECK(src.ActiveProfile() == "Close support");
+    menu.Draw(canvas);
+    Snap(menu, canvas, "behaviour");
+
+    // Teammates: open a record (Follow group is open by default) and press "+" on its first field via the keyboard.
+    menu.SetPage(2);
     menu.Draw(canvas);
     int got = src.getFields;
     // Walk the focus down until a record row of the Follow group is focused, open it with Right.
@@ -408,7 +615,7 @@ int main(int argc, char** argv)
     CHECK(src.overrides.empty());
 
     // All fields: pick the section, a group, a record and a field with the mouse; type a value; Enter applies it.
-    menu.SetPage(3);
+    menu.SetPage(4);
     Snap(menu, canvas, "all_empty");
     // Left list: the first group header is at the top of the left pane (y 150..178).
     menu.MouseDown(100, 163);
@@ -482,7 +689,7 @@ int main(int argc, char** argv)
     Snap(menu, canvas, "all_applied");
 
     // Changes page lists it; Delete clears it.
-    menu.SetPage(4);
+    menu.SetPage(5);
     Snap(menu, canvas, "changes");
     menu.Draw(canvas);
     bool cleared = false;
@@ -517,7 +724,7 @@ int main(int argc, char** argv)
     CHECK(src.resets == 1);
 
     // Options: hotkey capture takes the next key with its modifiers.
-    menu.SetPage(5);
+    menu.SetPage(6);
     menu.Draw(canvas);
     bool capturing = false;
     for (int i = 0; i < 20 && !capturing; ++i)
@@ -552,7 +759,7 @@ int main(int argc, char** argv)
     CHECK(!menu.TakeCloseRequest());
 
     // Scrolling: the Enemies page with every group open is longer than the pane; the wheel moves it.
-    menu.SetPage(2);
+    menu.SetPage(3);
     menu.Draw(canvas);
     for (int i = 0; i < 40; ++i)
     {
@@ -572,7 +779,7 @@ int main(int argc, char** argv)
     vr.SetHostStatus(hs);
     vr.Draw(vrCanvas);
     SaveBmp(vrCanvas, g_out + "preview_vr_main.bmp");
-    vr.SetPage(3);
+    vr.SetPage(4);
     vr.Draw(vrCanvas);
     vr.MouseDown(100, 163 * 1.0f);
     vr.Draw(vrCanvas);
@@ -586,7 +793,7 @@ int main(int argc, char** argv)
     // The tab's own on / off switch can't be used from the tab (it would take away the menu it is shown in); the
     // in-game menu has it.
     auto reachesTabSwitch = [&](ui::Menu& m, ui::Canvas& c) {
-        m.SetPage(5);
+        m.SetPage(6);
         m.Draw(c);
         bool seen = false;
         for (int i = 0; i < 30 && !seen; ++i)

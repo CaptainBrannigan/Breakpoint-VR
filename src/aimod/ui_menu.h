@@ -3,7 +3,8 @@
 // tab. Immediate mode: every Draw lays the page out again from the engine's current state (through ui::Source) and
 // records the clickable items; input is given in DESIGN units (the 1200 x 760 layout, whatever the canvas scale).
 //
-// Pages: Main (master switch, status, group sliders, Write AI configs, Reset all), Teammates and Enemies (the section's
+// Pages: Main (master switch, status, group sliders, Write AI configs, Reset all), Behaviour (2026-12-20: plain-language rows in
+// named profiles, squad clusters), Teammates and Enemies (the section's
 // sliders, then its records with their named values as direct controls), All fields (any record, any field: pick, set
 // a value, Apply / Clear), Changes (every single value and its state) and Options (hotkey, menu size, controller,
 // input blocking, SteamVR tab, log detail). Every setting in bpai_settings.ini is reachable from here.
@@ -87,7 +88,9 @@ public:
     void OnClosed();
     // A short help line for the item under the pointer / with the focus (shown in the footer; also for tests).
     std::string HoverHelp() const;
-    int PageIndex() const;     // 0 Main, 1 Teammates, 2 Enemies, 3 All fields, 4 Changes, 5 Options
+    int PageIndex() const;     // 0 Main, 1 Behaviour, 2 Teammates, 3 Enemies, 4 All fields, 5 Changes, 6 Options
+    // A line in the footer for a few seconds (e.g. the profile the next-profile key switched to).
+    void Notify(const std::string& text);
     void SetPage(int page);
 
 private:

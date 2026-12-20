@@ -348,6 +348,14 @@ uint64_t ObjectId(uintptr_t obj, mem::PageCache* pc)
 
 bool Inspect(uintptr_t obj, ObjectInfo* out, mem::PageCache* pc)
 {
+    if (!InspectType(obj, out, pc))
+        return false;
+    out->id = ObjectId(obj, pc);
+    return true;
+}
+
+bool InspectType(uintptr_t obj, ObjectInfo* out, mem::PageCache* pc)
+{
     *out = ObjectInfo{};
     uint64_t vt = 0, getter = 0;
     if (!mem::PlausibleHeapPointer(obj) || !R(obj, &vt, pc) || (vt & 7) || !mem::InConstData(vt) ||
@@ -376,7 +384,6 @@ bool Inspect(uintptr_t obj, ObjectInfo* out, mem::PageCache* pc)
     out->vtable = static_cast<uintptr_t>(vt);
     out->typeInfo = static_cast<uintptr_t>(ti);
     out->classHash = cls;
-    out->id = ObjectId(obj, pc);
     return true;
 }
 

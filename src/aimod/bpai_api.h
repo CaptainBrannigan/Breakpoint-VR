@@ -168,6 +168,39 @@ void SetMenuGamepad(bool on);
 bool BlockGameInput();                       // in-game menu: the game gets no mouse / keyboard while it is open
 void SetBlockGameInput(bool on);
 
+// ---- the Behaviour tab (2026-12-20): plain-language rows in named profiles (behaviour.h) ----
+struct BehaviourRow
+{
+    std::string key, label, heading, parent; // parent: the umbrella row's key ("" = none)
+    int type = 0;                            // 0 umbrella, 1 factor, 2 distance (metres), 3 switch, 4 choice
+    bool experimental = false;
+    bool isDiv = false;                      // a factor on a time (x2 = twice as fast)
+    double value = 1.0, minValue = 0.0, maxValue = 1.0, step = 0.05, defaultValue = 1.0;
+    std::string valueText;                   // "x1.50", "40 m", "ON", a choice's name
+    std::string effectText;                  // e.g. "x1.50 = sees you at 68 m instead of 45 m (idle, straight ahead)"
+    std::string description, details;       // the effect in a line; the records / fields it writes
+    std::vector<std::string> choices;
+    bool known = false;                      // counts below are from the game's data in memory
+    int records = 0, values = 0, active = 0, skippedShared = 0;
+};
+int BehaviourRowCount();
+bool GetBehaviourRow(int index, BehaviourRow* out);
+// Sets a row in the profile in effect. A shipped profile becomes the user's edited copy under its name ("Game default"
+// is never edited: a copy named "My profile" is made and switched to). note: what was done, for the menu.
+bool SetBehaviourValue(const std::string& key, double value, std::string* note);
+std::vector<std::string> ProfileNames(); // the shipped profiles first, then the user's own
+std::string ActiveProfile();
+bool SetActiveProfile(const std::string& name);
+std::string CycleProfile(int dir);       // the next (+1) / previous (-1) profile; returns its name
+bool ProfileIsPreset(const std::string& name);
+bool ProfileEdited(const std::string& name); // a shipped profile the user changed
+bool CopyProfile(const std::string& from, std::string* newName); // the copy becomes the profile in effect
+bool RenameProfile(const std::string& from, const std::string& to, std::string* error); // the user's own profiles only
+// A shipped profile: back to its shipped values. One of the user's own: deleted ("Game default" in effect if it was).
+bool ResetProfile(const std::string& name, std::string* note);
+std::string ProfileHotkey();                 // "Ctrl+F12", or "None"
+bool SetProfileHotkey(const std::string& text);
+
 // ---- names ----
 std::string NameOfHash(uint32_t hash); // CRC32 name or "HHHHHHHH"
 std::string PathLabel(const std::string& path);
