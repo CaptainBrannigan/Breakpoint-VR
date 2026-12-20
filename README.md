@@ -219,6 +219,19 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
     Effects that look past a pixel (the TAA's history, the AO) now meet the picture's edge just above the top row you
     see, as they already did at the other edges: watch for a thin band at the very top while looking up fast. Turn the
     row off to compare.
+- **Trim unseen columns (two views)** (left column, Rendering, right after "Trim unseen rows"; Off / Right eye / Both
+  eyes, default Right eye; new 2026-12-20, untested): the sideways twin of the row trim. Each eye's picture reached as
+  far toward the nose as the other eye reaches outward, so on a Quest 3 about 19.5% of each eye's columns (the inner
+  band, 749 of 3840 at render scale 2.0) were rendered and thrown away. With this on, the chosen eyes render only the
+  columns they show, plus 4 spare columns, at the same pixel size and in the same places: the picture is unchanged.
+  "Right eye" trims only the right eye: the game checks what the right eye sees against the left eye's depth picture,
+  so the left picture keeps its full width (an earlier test with the left cut lost things in the right eye's outer
+  band). "Both eyes" trims the left too: offered as a test, since that problem hasn't been seen lately. The note shows
+  the columns rendered or why it isn't acting. What comes with it: the HUD, world markers, ADS reticle layer, night
+  vision lens circles, frame synthesis, variable-rate shading, the sun tile fix and the AO fix follow each eye's own
+  picture. Side effects: with "Right eye" the two eyes' pictures differ in size, so the game keeps a set of render
+  targets for each (more video memory: watch the "video memory" log line); it needs "TAA history per eye" on (it stays
+  off otherwise and the note says so). Switching it makes the game build new render targets: one hitch.
 - **Sun tiles: eye's frustum** (left column, Rendering; on; moved here from Alternating eye (AER) on 2026-12-18, same
   setting): fixes a light leak and a box of small squares in the sun lighting when an eye's view isn't centred on
   straight ahead. That used to be AER only; with "Trim unseen rows" the normal stereo views are off-centre too (up and
@@ -1622,6 +1635,57 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
    immediate context around the command list that carries it (NVIDIA's NGX takes no other).
 
 ## Versions
+
+### Shoulder-swap block: cover only (2026-12-20, untested)
+- "Block automatic shoulder swaps" no longer guards the controller-state memory all the time (that cost ~900 exceptions a
+  frame on the game thread). The guard is armed only in cover and for 4 s after leaving it -- every automatic swap is the
+  cover system's. Outside cover, an automatic swap that gets through is set back once through the game's own toggle.
+- Log: `shoulder side guard: armed (cover) / off (not in cover: no cost)`; `shoulder side: ... set back`. With "Log frame
+  timing" on, the `guard faults` lines should only appear in and just after cover.
+
+### Audio direction, body turn (2026-12-20, untested)
+- **Audio listener at the eyes (test)** (Movement, off by default): the game's audio listener normally sits at the game
+  camera -- outside ADS its third-person shoulder spot -- facing the camera's smoothed yaw, so nearby voices can sound slightly
+  off to one side. On, it is placed at your eyes and turns with your head (one frame late). Log: `audio listener (10 s)` --
+  the listener's distance from the eyes (should be ~0) and its yaw against yours.
+- **Game camera follows the head: tight** (Movement, on by default): the game camera is steered to within 0.3 deg of your head
+  instead of 1.5 deg.
+- **Capsule faces the eyes (test)** (Movement, off): turns the player capsule to your head's yaw every frame. The trace says
+  the capsule doesn't feed the audio listener; this is here to rule it out. Log: `capsule faces eyes (2 s)` (kept / turned back).
+- The legs no longer spin the long way round when they flip between facing your movement and facing behind it: near-half
+  turns go the way that passes the chest.
+
+### Column trim (2026-12-20, untested)
+
+Built, not yet deployed or tested in game. User: "Trim the right eye's unused columns inside two-view ... build this".
+See "Trim unseen columns (two views)" under Stereo and image.
+
+- **"Trim unseen columns (two views)"** (Rendering, Off / Right eye / Both eyes, default Right eye): each trimmed eye
+  renders only the columns it shows (Quest 3: about 19.5% fewer pixels for that eye), with a projection made for exactly
+  those columns, so every pixel you see is the same as before. "Right eye" leaves the left eye whole (the right eye is
+  culled against the left eye's depth picture); "Both eyes" is a test of trimming the left too.
+- **What follows each eye's own picture:** the HUD (placed back on each eye's straight-ahead, with the layout's width),
+  world markers, the ADS reticle layer, the night vision lens circles (now placed per eye on the GPU), frame synthesis
+  (warps and samples only the columns rendered), variable-rate shading (its sharp centre on each eye's straight ahead),
+  the sun tile fix (matched against both eyes' pictures) and the AO fix (a copy per eye, chosen when the AO runs, by the
+  eye whose camera data it reads).
+- **Known side effects:** with "Right eye" the eyes' pictures differ in size: the game keeps render targets for each
+  size (more video memory) and needs "TAA history per eye" on (the trim stays off otherwise). Toggling the row makes
+  the game build new render targets: one hitch.
+- **Test** (normal stereo, render scale 2.0; "Log frame timing" on):
+  1. Frame rate: 30 s in one spot looking the same way with "Right eye", then "Off", then "Both eyes". Compare the fps
+     in the "frame timing" lines and the "video memory" lines (ignore the hitch at each switch).
+  2. With each setting, the same places: the compass, ammo and subtitles; a pinged marker on its spot with each eye
+     closed in turn; the ADS reticle; the picture in your optic; the night vision lens circles. Report anything that
+     moves sideways in one eye only, or is wider or narrower in one eye (the HUD correction assumes how the game lays
+     its HUD out for the narrower eye; the "hud per eye: column trim" lines say what it did).
+  3. The right eye's outer edge with "Both eyes": look for things popping in and out at the far right of the right eye
+     while turning (the culling problem). With "Right eye" there should be none.
+  4. The inner edges (toward your nose): look left and right fast: no line, band or flicker there.
+  5. Frame synthesis on (if you use it): no smear or band at the inner edges while turning.
+  6. AO and sun tiles: as in the row trim's test, toggling "AO: eye's frustum" / "Sun tiles: eye's frustum".
+  7. Send bpvr.log. Useful lines: "column trim", "render size", "hud per eye: column trim", "AO (SSBC) eye's frustum,
+     column trim", "sun tiles (column trim", "variable-rate shading: surface", "video memory".
 
 ### Phone watch and hand item browser (2026-12-19, diagnostic, untested)
 

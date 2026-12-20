@@ -1,5 +1,6 @@
 #include "vrs.h"
 
+#include "aerconst.h" // (2026-12-20, COLUMN TRIM: the context's pass view)
 #include "dxbc.h"
 #include "log.h"
 #include "settings.h"
@@ -74,7 +75,9 @@ struct Axis
     float cx2 = -1.0f; // >= 0: also an ellipse at this x (both eyes' axes: the eye wasn't known)
     int kind = 0;      // 0 centred (two views), 1 the left eye's axis, 2 the right eye's, 3 both, 4 two views trimmed (ROW TRIM)
 };
-constexpr const char* kKindNames[5] = {"centred (two views)", "left eye axis", "right eye axis", "both eyes' axes", "two views, trimmed"};
+// (2026-12-20, COLUMN TRIM: kind 5 = two views with columns trimmed, the view not known -- both views' axes)
+constexpr const char* kKindNames[6] = {"centred (two views)", "left eye axis", "right eye axis", "both eyes' axes", "two views, trimmed",
+                                       "two views, column trim: both views' axes"};
 bool SameAxis(const Axis& a, const Axis& b)
 {
     return a.cx == b.cx && a.cy == b.cy && a.sx == b.sx && a.sy == b.sy && a.cx2 == b.cx2 && a.kind == b.kind;
@@ -253,13 +256,60 @@ bool IsGBuffer(unsigned count, ID3D11RenderTargetView* const* views)
 // on is turned off at its next target change.
 // (2026-12-17, AER: EACH EYE'S OWN AXIS) Choose also picks the axis; false = not a stereo frame (no VRS). (2026-12-18: this is
 // ChooseAxis now; Choose below scales it for DLSS's render scale.)
-bool ChooseAxis(Axis* out)
+// (2026-12-20, COLUMN TRIM; user: "Trim the right eye's unused columns inside two-view ... build this") c / targetW: the G-buffer's
+// context and width -- with columns trimmed the two views render different frusta, so the axis is the bound view's: by its width
+// where the views' widths differ (stereo::ViewForWidth), else by the context's last pass constants (aerconst::ContextView), else
+// both views' axes on one surface (kind 5).
+bool ChooseAxis(Axis* out, ID3D11DeviceContext* c, unsigned targetW)
 {
     float fr[4];
     bool aer = false;
     if (!stereo::ViewFrustum(0, fr, &aer))
         return false;
     *out = Axis{};
+    if (!aer && stereo::ColumnTrim())
+    {
+        // COLUMN TRIM (above): each view's straight-ahead column / row and the half-size in its image's fractions -- the half's
+        // halfH (the whole half's, so the rings keep their angle as in the untrimmed views) over the view's own span.
+        float uv[2][4], fv[2][4];
+        bool ok = true;
+        for (int v = 0; v < 2 && ok; ++v)
+            ok = stereo::ViewRect(v, uv[v], nullptr) && stereo::ViewFrustum(v, fv[v], nullptr) && fv[v][1] - fv[v][0] > 0.1f &&
+                 fv[v][3] - fv[v][2] > 0.1f && uv[v][2] - uv[v][0] > 0.1f;
+        if (ok)
+        {
+            Axis a[2];
+            for (int v = 0; v < 2; ++v)
+            {
+                const float hl = fv[v][0], hr = fv[v][1], vb = fv[v][2], vt = fv[v][3];
+                const float fullSpan = (hr - hl) / (uv[v][2] - uv[v][0]); // (the whole half's 2 halfH)
+                if (hr + hl != 0.0f)
+                {
+                    a[v].cx = -hl / (hr - hl);
+                    a[v].sx = 0.5f * fullSpan / (hr - hl);
+                }
+                if (vt + vb != 0.0f)
+                {
+                    a[v].cy = vt / (vt - vb);
+                    a[v].sy = -vb / (vt - vb);
+                }
+                a[v].kind = 4;
+            }
+            int view = stereo::ViewForWidth(static_cast<float>(targetW));
+            if (view < 0)
+                view = aerconst::ContextView(c);
+            if (view >= 0 && view < 2)
+                *out = a[view];
+            else
+            {
+                *out = a[0];
+                if (a[1].cx != a[0].cx)
+                    out->cx2 = a[1].cx; // (both views' axes: the better rate of the two ellipses; same row)
+                out->kind = 5;
+            }
+            return true;
+        }
+    }
     if (!aer)
     {
         // TWO VIEWS (2026-12-18, ROW TRIM; stereo.cpp; user: "Trim it next"): both views render [hl, hr] x [vb, vt] =
@@ -331,9 +381,9 @@ bool ChooseAxis(Axis* out)
 // review: DLSS off leaves VRS exactly as before -- the game's own Temporal Injection, which also moves c, included), and c
 // quantised to 1/64 (that dynamic resolution moves c every frame of a ramp; each distinct value is a surface of its own,
 // SameAxis). c = 1 (off, DLAA at the eye's size, and whenever the lever doesn't hold) leaves the axis untouched, bit for bit.
-bool Choose(Axis* out)
+bool Choose(Axis* out, ID3D11DeviceContext* ctx, unsigned targetW)
 {
-    if (!ChooseAxis(out))
+    if (!ChooseAxis(out, ctx, targetW))
         return false;
     if (!dlss::Wanted())
         return true;
@@ -478,7 +528,7 @@ ID3D11NvShadingRateResourceView* Ready(ID3D11DeviceContext* c, ID3D11RenderTarge
         else
             snprintf(centre, sizeof(centre), "%.1f%% / %.1f%%", axis.cx * 100.0f, axis.cy * 100.0f);
         BPVR_LOG("variable-rate shading: surface for %ux%u (%ux%u tiles), centre %s (%s): full rate %.0f%%, 2x2 %.0f%%, 4x4 %.0f%% of the tiles; view %d",
-                 td.Width, td.Height, tw, th, centre, kKindNames[axis.kind >= 0 && axis.kind < 5 ? axis.kind : 0], 100.0f * counts[0] / total,
+                 td.Width, td.Height, tw, th, centre, kKindNames[axis.kind >= 0 && axis.kind < 6 ? axis.kind : 0], 100.0f * counts[0] / total,
                  100.0f * counts[1] / total,
                  100.0f * counts[2] / total, static_cast<int>(vs));
     }
@@ -533,7 +583,25 @@ void OnSetTargets(ID3D11DeviceContext* c, unsigned count, ID3D11RenderTargetView
     if (!c || (!settings::kVrs && g_onContexts.load(std::memory_order_relaxed) == 0))
         return;
     Axis axis;
-    const bool gbuffer = settings::kVrs && IsGBuffer(count, views) && Choose(&axis); // (STEREO FRAMES ONLY: Choose is false without stereo)
+    // (2026-12-20, COLUMN TRIM: the G-buffer's width names the view where the views' widths differ -- read only while it is on)
+    const bool gbufferTargets = settings::kVrs && IsGBuffer(count, views);
+    unsigned targetW = 0;
+    if (gbufferTargets && stereo::ColumnTrim())
+    {
+        ID3D11Resource* res = nullptr;
+        views[0]->GetResource(&res);
+        ID3D11Texture2D* rt = nullptr;
+        if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&rt))) && rt)
+        {
+            D3D11_TEXTURE2D_DESC td{};
+            rt->GetDesc(&td);
+            targetW = td.Width;
+            rt->Release();
+        }
+        if (res)
+            res->Release();
+    }
+    const bool gbuffer = gbufferTargets && Choose(&axis, c, targetW); // (STEREO FRAMES ONLY: Choose is false without stereo)
     if (!gbuffer && g_onContexts.load(std::memory_order_relaxed) == 0)
         return; // (nothing to turn off: no context lookup)
     const unsigned gen = g_slotGen.load(std::memory_order_acquire);

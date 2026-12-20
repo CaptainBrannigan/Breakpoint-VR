@@ -33,7 +33,11 @@ ID3D11PixelShader* TaaHistoryShader(ID3D11PixelShader* ps);
 // CSSetShader (culltrace.cpp), any thread -- the copy to bind in place of the game's SSBC object for the frustum rendering
 // now (stereo::ViewFrustum), null = bind the game's (setting off, not SSBC, a centred frustum, no copy).
 void PrepareSsbc(const float frusta[][4], int count);
-ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* gameShader);
+// (2026-12-20, COLUMN TRIM) view: -1 at the bind; 0 / 1 at the Dispatch (culltrace.cpp names it from the bound cb_g_Pass). At the
+// bind, *perView (optional) set = two views whose frusta differ: bind the game's object, decide at the Dispatch.
+ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* gameShader, int view = -1, bool* perView = nullptr);
+// The game's SSBC_ComputeAO_cs object (any of them).
+bool IsSsbc(ID3D11ComputeShader* cs);
 bool NightVisionOn();                     // the NV shader ran in the last 0.25 s
 bool ThermalOn();
 // LIGHTING PASS (2026-12-11): the HDR lighting variant a pixel shader is (-1 = none), and a draw with it (hudeye.cpp's draw

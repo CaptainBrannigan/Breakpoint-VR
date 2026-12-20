@@ -421,6 +421,38 @@ thread_local bool t_ownCopy = false;
 // each game dispatch is noted (NoteWork: what follows the TAA draw in its list), each CS UAV bind (NoteTargets: what the
 // list writes) and each game copy (NoteGameCopy, review the same day: a texture the list writes, and after its TAA draw a
 // copy into the TAA's inputs or out of its output; the mod's own copies -- t_ownCopy -- aren't the game's).
+// SSBC AO PER VIEW (2026-12-20, COLUMN TRIM; user: "Trim the right eye's unused columns inside two-view ... build this"). With
+// the two views' frusta different, CSSetShader can't tell which view's AO pass it binds for (nvg::SsbcShader sets perView): the
+// game's SSBC object is bound and remembered for this thread's context, and at each Dispatch on it the view is read from the
+// cb_g_Pass the AO reads (cb2 of SSBC_ComputeAO_cs: its reflection, analysis\shaders_all\SSBC_ComputeAO_cs.asm) -- the view whose
+// pass constants this context last uploaded into that buffer (aerconst::PassView) -- and that view's copy bound for it (the game's
+// object when the view isn't known). The binding stays the copy until the game binds another shader (its next CSSetShader).
+struct SsbcPending
+{
+    ID3D11DeviceContext* ctx = nullptr;
+    ID3D11ComputeShader* game = nullptr;  // the game's SSBC object it bound
+    ID3D11ComputeShader* bound = nullptr; // what is bound now (the game's or a copy)
+};
+thread_local SsbcPending t_ssbc;
+
+template <int K> void SsbcAtDispatch(ID3D11DeviceContext* c)
+{
+    if (t_ssbc.ctx != c || !t_ssbc.game)
+        return;
+    ID3D11Buffer* pass = nullptr;
+    c->CSGetConstantBuffers(2, 1, &pass);
+    const int view = pass ? aerconst::PassView(c, pass) : -1;
+    if (pass)
+        pass->Release();
+    ID3D11ComputeShader* copy = settings::kSsbcFix ? nvg::SsbcShader(t_ssbc.game, view, nullptr) : nullptr;
+    ID3D11ComputeShader* want = copy ? copy : t_ssbc.game;
+    if (want != t_ssbc.bound)
+    {
+        g_orig[K].shader(c, want, nullptr, 0);
+        t_ssbc.bound = want;
+    }
+}
+
 template <int K> void DispatchBody(ID3D11DeviceContext* c, UINT x, UINT y, UINT z);
 template <int K> void STDMETHODCALLTYPE DispatchDetour(ID3D11DeviceContext* c, UINT x, UINT y, UINT z)
 {
@@ -429,6 +461,7 @@ template <int K> void STDMETHODCALLTYPE DispatchDetour(ID3D11DeviceContext* c, U
         g_orig[K].dispatch(c, x, y, z);
         return;
     }
+    SsbcAtDispatch<K>(c); // (SSBC AO PER VIEW, above: only while this context has the game's SSBC object bound per view)
     if (dlss::Wanted())
         dlss::NoteWork(c); // (DLSS / DLAA: a game dispatch in this list)
     gradelog::OnDispatch(c); // (COLOUR AND GRAIN LOG: the game sharpening's constants, every 5 s; one atomic load otherwise)
@@ -454,6 +487,7 @@ template <int K> void STDMETHODCALLTYPE DispatchIndirectDetour(ID3D11DeviceConte
         g_orig[K].dispatchIndirect(c, args, off);
         return;
     }
+    SsbcAtDispatch<K>(c); // (SSBC AO PER VIEW)
     if (dlss::Wanted())
         dlss::NoteWork(c); // (DLSS / DLAA: a game dispatch in this list)
     gradelog::OnDispatch(c); // (COLOUR AND GRAIN LOG)
@@ -568,12 +602,21 @@ template <int K> void STDMETHODCALLTYPE CsShaderDetour(ID3D11DeviceContext* c, I
     // SSBC AO: EYE'S FRUSTUM (settings::kSsbcFix, 2026-12-18; the row trim, user: "Trim it next"): the AO shader's patched copy
     // (its view positions rebuilt for the off-centre frustum rendering now, nvg.cpp) in place of the game's; the heat shaders,
     // the census and the trace above keep the game's as bound, as the pixel shader hook keeps its TAA / vignette swaps.
+    // (2026-12-20, COLUMN TRIM: the views' frusta differ -> the game's object now, the view's copy at each Dispatch -- SSBC AO PER
+    // VIEW above; any other shader ends this context's pending SSBC.)
+    if (t_ssbc.ctx == c)
+        t_ssbc = SsbcPending{};
     if (settings::kSsbcFix)
-        if (ID3D11ComputeShader* copy = nvg::SsbcShader(sh))
+    {
+        bool perView = false;
+        if (ID3D11ComputeShader* copy = nvg::SsbcShader(sh, -1, &perView))
         {
             g_orig[K].shader(c, copy, ci, n);
             return;
         }
+        if (perView && n == 0)
+            t_ssbc = SsbcPending{c, sh, sh};
+    }
     g_orig[K].shader(c, sh, ci, n);
 }
 template <int K> void STDMETHODCALLTYPE CsCbDetour(ID3D11DeviceContext* c, UINT start, UINT n, ID3D11Buffer* const* b)

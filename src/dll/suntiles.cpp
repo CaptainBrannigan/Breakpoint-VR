@@ -74,7 +74,8 @@ thread_local int t_mapCount = 0;
 // The written data of a candidate on its way to the GPU: the sun tile constants here, the rest to aerconst.cpp. (2026-12-18,
 // AER: MOTION VECTORS PER EYE) dst = the buffer it goes to: aerconst keeps each cb_g_Pass buffer's last upload for its
 // diagnostic C (the G-buffer's bound cb2 looked up).
-void Dispatch(void* data, UINT size, bool viaUpdate, ID3D11Resource* dst);
+// (2026-12-20, COLUMN TRIM) ctx = the context it is written on: the view its pass belongs to (aerconst::ContextView).
+void Dispatch(void* data, UINT size, bool viaUpdate, ID3D11Resource* dst, ID3D11DeviceContext* ctx);
 
 // This 10 s window (any thread).
 std::atomic<long long> g_seen{0}, g_viaUpdate{0}, g_centred{0}, g_eye{0}, g_neither{0}, g_corrected{0}, g_noFrustum{0};
@@ -93,7 +94,15 @@ struct Constants
     float tileIDToTileFrustum[4]; // .xy offset, .zw scale (per tile)
 };
 
-void Process(void* data, bool viaUpdate)
+// COLUMN TRIM (2026-12-20; stereo.cpp; user: "Trim the right eye's unused columns inside two-view ... build this"). With a view's
+// columns trimmed its frustum is off-centre horizontally, and the two views' frusta differ ("Right eye": the left view centred
+// across, the right [hl1, halfH]; "Both eyes": mirrored). An upload is matched against BOTH views' frusta: the game writes the
+// centred offset for the view's own span, which names the view where the spans differ; where they are equal (Both eyes on a
+// symmetric headset: the same spans, opposite offsets) the view of the last pass constants recognised on this context
+// (aerconst::ContextView) decides, and with neither it is left alone (counted: "ambiguous").
+std::atomic<long long> g_ambiguous{0}, g_byContext{0};
+
+void Process(void* data, bool viaUpdate, ID3D11DeviceContext* ctx)
 {
     Constants* c = static_cast<Constants*>(data);
     g_candidates.fetch_add(1, std::memory_order_relaxed);
@@ -126,17 +135,52 @@ void Process(void* data, bool viaUpdate)
         g_lastGame[k].store(f[k], std::memory_order_relaxed);
     }
     float fr[4];
-    if (!stereo::ViewFrustum(0, fr, nullptr)) // (AER or two views: ROW TRIM above)
+    bool alternating = false;
+    if (!stereo::ViewFrustum(0, fr, &alternating)) // (AER or two views: ROW TRIM above)
     {
         g_noFrustum.fetch_add(1, std::memory_order_relaxed);
         return;
+    }
+    constexpr float kTolerance = 2e-3f;
+    // COLUMN TRIM (above): two views with columns trimmed -- the view this upload is for, by its centred offset, else by context.
+    if (!alternating && stereo::ColumnTrim())
+    {
+        float fv[2][4];
+        bool centredFor[2] = {}, eyeFor[2] = {};
+        const bool have1 = stereo::ViewFrustum(1, fv[1], nullptr);
+        memcpy(fv[0], fr, sizeof(fr));
+        for (int v = 0; v < (have1 ? 2 : 1); ++v)
+        {
+            const float cx = -(fv[v][1] - fv[v][0]) * 0.5f, cy = -(fv[v][3] - fv[v][2]) * 0.5f;
+            centredFor[v] = std::fabs(f[0] - cx) < kTolerance && std::fabs(f[1] - cy) < kTolerance;
+            eyeFor[v] = std::fabs(f[0] - fv[v][0]) < kTolerance && std::fabs(f[1] + fv[v][3]) < kTolerance;
+        }
+        int view = centredFor[0] != centredFor[1] ? (centredFor[0] ? 0 : 1) : -1;
+        if (view < 0 && centredFor[0] && centredFor[1])
+        {
+            view = aerconst::ContextView(ctx);
+            if (view >= 0)
+                g_byContext.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (view >= 0)
+            memcpy(fr, fv[view], sizeof(fr));
+        else if (centredFor[0] || centredFor[1])
+        {
+            g_ambiguous.fetch_add(1, std::memory_order_relaxed); // (centred for both, the view not known: left alone)
+            if (!eyeFor[0] && !eyeFor[1])
+            {
+                g_centred.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+        else if (eyeFor[1] && !eyeFor[0])
+            memcpy(fr, fv[1], sizeof(fr)); // (the eye's values already: counted as such below)
     }
     for (int k = 0; k < 4; ++k)
         g_lastFrustum[k].store(fr[k], std::memory_order_relaxed);
     const float hl = fr[0], hr = fr[1], vb = fr[2], vt = fr[3];
     const float centredX = -(hr - hl) * 0.5f, centredY = -(vt - vb) * 0.5f;
     const float eyeX = hl, eyeY = -vt;
-    constexpr float kTolerance = 2e-3f;
     const bool isCentred = std::fabs(f[0] - centredX) < kTolerance && std::fabs(f[1] - centredY) < kTolerance;
     const bool isEye = std::fabs(f[0] - eyeX) < kTolerance && std::fabs(f[1] - eyeY) < kTolerance;
     if (isEye)
@@ -161,12 +205,12 @@ MapFn g_deferredMap = nullptr;
 UnmapFn g_unmap[2] = {};
 UpdateFn g_update[2] = {};
 
-void Dispatch(void* data, UINT size, bool viaUpdate, ID3D11Resource* dst)
+void Dispatch(void* data, UINT size, bool viaUpdate, ID3D11Resource* dst, ID3D11DeviceContext* ctx)
 {
     if (size == kConstantsSize)
-        Process(data, viaUpdate);
+        Process(data, viaUpdate, ctx);
     else
-        aerconst::OnUpload(size, data, dst); // (AER CONSTANTS; 2026-12-18 MV PER EYE: and its buffer)
+        aerconst::OnUpload(size, data, dst, ctx); // (AER CONSTANTS; 2026-12-18 MV PER EYE: and its buffer; 2026-12-20 COLUMN TRIM: its context)
 }
 
 // DLSS / DLAA (2026-12-18; dlss.cpp): the Map / Unmap / UpdateSubresource made inside the mod's DLSS / NGX work
@@ -189,7 +233,7 @@ template <int K> void STDMETHODCALLTYPE UnmapDetour(ID3D11DeviceContext* c, ID3D
                     t_maps[j] = t_maps[j + 1];
                 --t_mapCount;
                 if (m.data)
-                    Dispatch(m.data, m.size, false, m.res);
+                    Dispatch(m.data, m.size, false, m.res, c);
                 break;
             }
     g_unmap[K](c, res, sub);
@@ -210,7 +254,7 @@ void STDMETHODCALLTYPE UpdateDetour(ID3D11DeviceContext* c, ID3D11Resource* dst,
         {
             alignas(16) unsigned char copy[kMaxCopy];
             memcpy(copy, src, size);
-            Dispatch(copy, size, true, dst);
+            Dispatch(copy, size, true, dst, c);
             g_update[K](c, dst, sub, box, copy, rowPitch, depthPitch);
             return;
         }
@@ -324,6 +368,12 @@ void OnPresent()
              "eye's %.4f %.4f). Matched the eye %lld, centred %lld, neither %lld, no stereo %lld; corrected %lld (fix %s)",
              seen, viaUpdate, t[0], t[1], t[2], t[3], g[0], g[1], g[2], g[3], fr[0], fr[1], fr[2], fr[3], -(fr[1] - fr[0]) * 0.5f,
              -(fr[3] - fr[2]) * 0.5f, fr[0], -fr[3], eye, centred, neither, noFrustum, corrected, settings::kSunTileFix ? "on" : "off");
+    // (2026-12-20, COLUMN TRIM) the views told apart by context where both views' centred offsets matched; left alone where not
+    const long long byContext = g_byContext.exchange(0), ambiguous = g_ambiguous.exchange(0);
+    if (byContext || ambiguous)
+        BPVR_DETAIL("sun tiles (column trim, 10 s): %lld uploads matched both views' centred offset -- %lld told apart by the context's pass view, %lld "
+                    "left alone (view unknown)",
+                    byContext + ambiguous, byContext, ambiguous);
 }
 
 } // namespace bpvr::suntiles

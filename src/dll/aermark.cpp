@@ -396,7 +396,10 @@ void Frame(bool stereoUp)
     // while hudeye's shared shift is off (the trim not in force, no UI target yet). (The review: in two views the trim's
     // setting alone -- the header.)
     const bool aerOn = settings::AerOn();
-    const bool want = aerOn ? settings::kAerMarkerFix : settings::kTrimRows;
+    // (2026-12-20, COLUMN TRIM) or the column trim's: with "Both eyes" the main view's projection is off-centre across too (off[0]
+    // = (hr + hl) / (hr - hl)), and hudeye puts the layout's centre back on the half's centre per view -- the same correction takes
+    // the marker's horizontal off-centre out (Corrected: dx = off[0] - ...); "Right eye" leaves the main view centred (off[0] 0).
+    const bool want = aerOn ? settings::kAerMarkerFix : (settings::kTrimRows || settings::kTrimColumns > 0);
     if (!want)
     {
         if (AnyHooked())

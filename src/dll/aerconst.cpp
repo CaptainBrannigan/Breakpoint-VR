@@ -1525,9 +1525,66 @@ void SamplePass(const unsigned char* d, const ViewPos* hit, const PassRec* rec, 
         g_s.tags[g_s.frames - 1] = "=jx?"[c];
 }
 
-// Returns the upload's status for diagnostic C (PassBufferStatus): 3 not a main-view upload, 1 rewritten (MV PER EYE), 2 not.
-int PassUpload(unsigned char* d)
+// COLUMN TRIM (2026-12-20; aerconst.h PassView / ContextView; user: "Trim the right eye's unused columns inside two-view ... build
+// this"). With the views' frusta different (the column trim), the per-view fixes that act on the render threads -- the AO copy
+// (culltrace.cpp, at the Dispatch), the sun tiles, VRS, the HUD -- need to know which view a pass belongs to. A cb_g_Pass upload
+// recognised by its eye position (the ring above) names its view; kept per (context, buffer) -- what a later dispatch on that
+// context reading that buffer sees: the last upload into it on that context (a deferred context records its own) -- and per
+// context (the last recognised one there). Two-view stereo only; an upload not recognised (a shadow pass, a flat frame) clears
+// its (context, buffer) entry. Small tables under their own lock; nothing in the game's data is touched.
+std::mutex g_pvMutex;
+struct PvEntry
 {
+    const void* ctx = nullptr;
+    const void* buf = nullptr;
+    int view = -1;
+    unsigned long long seq = 0;
+};
+constexpr int kPvEntries = 64, kPvContexts = 32;
+PvEntry g_pv[kPvEntries];             // (g_pvMutex) per (context, buffer)
+PvEntry g_pvCtx[kPvContexts];         // (g_pvMutex) per context (buf unused)
+unsigned long long g_pvSeq = 0;       // (g_pvMutex)
+std::atomic<bool> g_pvAny{false};     // some entry was ever written (the readers' quick no)
+std::atomic<long long> g_pvNoted{0};  // uploads recorded (10 s, the census line's "views" count)
+
+PvEntry* PvSlot(PvEntry* table, int n, const void* ctx, const void* buf)
+{
+    PvEntry* oldest = &table[0];
+    for (int i = 0; i < n; ++i)
+    {
+        if (table[i].ctx == ctx && table[i].buf == buf)
+            return &table[i];
+        if (table[i].seq < oldest->seq)
+            oldest = &table[i];
+    }
+    return oldest;
+}
+
+void NotePassView(const void* ctx, const void* buf, int view)
+{
+    if (!ctx)
+        return;
+    std::lock_guard<std::mutex> lock(g_pvMutex);
+    ++g_pvSeq;
+    if (buf)
+    {
+        PvEntry* e = PvSlot(g_pv, kPvEntries, ctx, buf);
+        *e = PvEntry{ctx, buf, view, g_pvSeq};
+    }
+    if (view >= 0)
+    {
+        PvEntry* c = PvSlot(g_pvCtx, kPvContexts, ctx, nullptr);
+        *c = PvEntry{ctx, nullptr, view, g_pvSeq};
+        g_pvNoted.fetch_add(1, std::memory_order_relaxed);
+    }
+    g_pvAny.store(true, std::memory_order_relaxed);
+}
+
+// Returns the upload's status for diagnostic C (PassBufferStatus): 3 not a main-view upload, 1 rewritten (MV PER EYE), 2 not.
+// (2026-12-20, COLUMN TRIM) *viewOut: the two-view view the upload was recognised as (0 main, 1 second), -1 otherwise.
+int PassUpload(unsigned char* d, int* viewOut)
+{
+    *viewOut = -1;
     g_passSeen.fetch_add(1, std::memory_order_relaxed);
     double eye[3];
     memcpy(eye, d, sizeof(eye));
@@ -1564,6 +1621,8 @@ int PassUpload(unsigned char* d)
     }
     if (!hit)
         return 3;
+    if (mvStereo && !mvAer && !hit->aer)
+        *viewOut = hit->view; // (COLUMN TRIM: two-view, this view's pass constants)
     g_passMain.fetch_add(1, std::memory_order_relaxed);
     if (dlssWanted)
         dlss::NotePassConstants(d, kPassSize); // (DLSS / DLAA, above: a stereo view's; dlss.cpp keeps a thread-local copy, no lock)
@@ -1939,7 +1998,7 @@ const char* TaaPixelShaderName(const void* code, size_t size)
 // ---- A3 / B ----
 bool Watches(unsigned byteWidth) { return byteWidth == kPassSize || byteWidth == kFrameSize || byteWidth == kTaaSize || byteWidth == kBentSize; }
 
-void OnUpload(unsigned byteWidth, void* data, const void* dst)
+void OnUpload(unsigned byteWidth, void* data, const void* dst, const void* ctx)
 {
     if (!data)
         return;
@@ -1948,7 +2007,12 @@ void OnUpload(unsigned byteWidth, void* data, const void* dst)
     {
     case kPassSize:
     {
-        const int status = PassUpload(d);
+        int view = -1;
+        const int status = PassUpload(d, &view);
+        // COLUMN TRIM (2026-12-20, above): which view this context's copy of this buffer now holds -- only while the column trim is
+        // on (the only time the per-view fixes ask; an entry left from an earlier trim is overwritten by the first uploads after it).
+        if (ctx && stereo::ColumnTrim())
+            NotePassView(ctx, dst, view);
         if (g_mvDiag.load(std::memory_order_relaxed)) // (MV PER EYE, diagnostic C, while AER runs: this buffer's last upload; an
         {                                             // upload while this thread's targets are the G-buffer, rendersize.cpp)
             if (dst)
@@ -2358,5 +2422,42 @@ void OnPresent()
 int PassBufferStatus(const void* buffer) { return buffer ? StatusGet(buffer) : 0; }
 
 bool MvDiagActive() { return g_mvDiag.load(std::memory_order_relaxed); }
+
+// ---- COLUMN TRIM (2026-12-20): the view a pass's constants belong to ----
+int PassView(const void* ctx, const void* buffer)
+{
+    if (!g_pvAny.load(std::memory_order_relaxed))
+        return -1;
+    std::lock_guard<std::mutex> lock(g_pvMutex);
+    if (ctx && buffer)
+        for (const PvEntry& e : g_pv)
+            if (e.ctx == ctx && e.buf == buffer && e.seq)
+                return e.view;
+    // (no upload into it on this context: the newest one into that buffer anywhere -- an immediate-context upload a deferred list
+    // reads -- else the context's last view)
+    const PvEntry* best = nullptr;
+    if (buffer)
+        for (const PvEntry& e : g_pv)
+            if (e.buf == buffer && e.seq && (!best || e.seq > best->seq))
+                best = &e;
+    if (best)
+        return best->view;
+    if (ctx)
+        for (const PvEntry& e : g_pvCtx)
+            if (e.ctx == ctx && e.seq)
+                return e.view;
+    return -1;
+}
+
+int ContextView(const void* ctx)
+{
+    if (!ctx || !g_pvAny.load(std::memory_order_relaxed))
+        return -1;
+    std::lock_guard<std::mutex> lock(g_pvMutex);
+    for (const PvEntry& e : g_pvCtx)
+        if (e.ctx == ctx && e.seq)
+            return e.view;
+    return -1;
+}
 
 } // namespace bpvr::aerconst

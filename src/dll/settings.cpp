@@ -71,6 +71,9 @@ const Entry kEntries[] = {
     // sun tile fix moved here from the AER group (same key, label and default): it now serves two views too, whose frustum the
     // trim makes off-centre vertically (suntiles.cpp).
     {"TrimRows", "Rendering", "Trim unseen rows (two views)", Column::Technical, Kind::Toggle, &kTrimRows, 0, 1, 1, 0, "", gTrimRowsNote},
+    // COLUMN TRIM (settings.h; stereo.cpp; 2026-12-20, user: "Trim the right eye's unused columns inside two-view ... build this")
+    {"TrimColumns", "Rendering", "Trim unseen columns (two views)", Column::Technical, Kind::Choice, &kTrimColumns, 0, 2, 1, 0, "", gTrimColumnsNote, 0,
+     10, kTrimColumnsNames},
     {"SunTileFix", "Rendering", "Sun tiles: eye's frustum", Column::Technical, Kind::Toggle, &kSunTileFix, 0, 1, 1, 0,
      "", "fixes light leak"},
     {"SsbcFix", "Rendering", "AO: eye's frustum", Column::Technical, Kind::Toggle, &kSsbcFix, 0, 1, 1, 0, "", gSsbcNote},
@@ -472,6 +475,7 @@ const Entry kEntries[] = {
     {"RightHandRoll", "Arm IK", "Right hand roll", Column::Body, Kind::Float, &kHandRollDeg[1], -180, 180, 1, 0, "deg", "about the fingers", 0, 5},
     {"LeftHanded", "Hands", "Left-handed", Column::Body, Kind::Toggle, &kLeftHanded, 0, 1, 1, 0, "", "the gun hand you start with"},
     {"GripSwitchHands", "Hands", "Grab the pistol grip to switch hands", Column::Body, Kind::Toggle, &kGripSwitchHands, 0, 1, 1, 0, "", "the game's shoulder swap"},
+    {"OffHandDrawsWeapons", "Hands", "Off hand draws weapons from slots", Column::Body, Kind::Toggle, &kOffHandDrawsWeapons, 0, 1, 1, 0, "", "it becomes the gun hand; not mid-reload"},
     {"MirrorControls", "Hands", "Mirror the controls with the gun hand", Column::Body, Kind::Toggle, &kMirrorControls, 0, 1, 1, 0, "", "sticks and buttons"},
     // FIRST PERSON (2026-12-13, user: "Move this to the first person section, disable for third person"): not per profile
     // (GlobalBodyRow) -- one switch for every first-person profile; hidden and masked in Third Person.
@@ -871,6 +875,12 @@ const Entry kEntries[] = {
      0.01f, 2, "", "radial; Body Follows' stick test too"},
     {"MoveFollowsHead", "Movement", "Stick forward = where you look", Column::Weapons, Kind::Toggle, &kMoveFollowsHead, 0, 1, 1, 0, "", nullptr},
     {"CameraFollowsHead", "Movement", "Game camera follows the head", Column::Weapons, Kind::Toggle, &kCameraFollowsHead, 0, 1, 1, 0, "", gCameraFollowNote},
+    {"CameraFollowTight", "Movement", "Game camera follows the head: tight", Column::Weapons, Kind::Toggle, &kCameraFollowTight, 0, 1, 1, 0, "",
+     "within 0.3 deg (audio direction)"},
+    {"CapsuleFacesEyes", "Movement", "Capsule faces the eyes (test)", Column::Weapons, Kind::Toggle, &kCapsuleFacesEyes, 0, 1, 1, 0, "",
+     "head bone, on foot; log 'capsule faces eyes'"},
+    {"AudioListenerAtEyes", "Movement", "Audio listener at the eyes (test)", Column::Weapons, Kind::Toggle, &kAudioListenerAtEyes, 0, 1, 1, 0, "",
+     "not the game camera's shoulder spot; log 'audio listener'"},
     // FOCUS FOLLOW (settings.h, 2026-12-15 batch 3): global; every steered profile, Third Person too (a camera-steer feature).
     // VIEW STEER (settings.h / viewsteer.h, 2026-12-16): the master toggle for everything that may turn the view, then each caller.
     {"ViewSteer", "Movement", "Let the game steer the view", Column::Weapons, Kind::Toggle, &kViewSteer, 0, 1, 1, 0, "", gViewSteerNote},

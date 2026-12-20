@@ -6469,6 +6469,17 @@ bool SlotGunHandOnly(int i)
     const int a = std::clamp(settings::kSlotAction[i], 0, settings::kSlotActionCount - 1);
     return a >= settings::kSlotActionFirstGame && a != settings::kSlotActionCustom && settings::GunHandGameId(settings::kSlotActionGameId[a]);
 }
+// OFF HAND DRAWS WEAPONS (settings::kOffHandDrawsWeapons; 2026-12-20, user: "can we grab grip slots and swap that hand to
+// primary?"): the off hand may take a weapon slot too -- it becomes the gun hand (the game's shoulder swap, as the pistol-grip
+// switch) and the weapon id is sent as for the gun hand. Not while a manual reload has the magazine out or a seat is pending:
+// the rule above was made for an off hand missing the pouch mid-reload.
+bool HandSwitchActive();
+void SetGunHand(int hand, const char* why);
+bool OffHandMayDraw()
+{
+    return settings::kOffHandDrawsWeapons && HandSwitchActive() && !g_mrMagOut.load(std::memory_order_relaxed) &&
+           !g_reloadSeatPending.load(std::memory_order_relaxed);
+}
 // side: the hand (0 left, 1 right) -- the gun-hand rule above; -1 = any hand (no rule: what the box alone would give).
 int SlotResolve(const IkShared& s, const float p[3], int side)
 {
@@ -6478,7 +6489,7 @@ int SlotResolve(const IkShared& s, const float p[3], int side)
     for (int i = 0; i < settings::kSlotCount; ++i)
     {
         const int score = settings::kSlotPriority[i] * (SlotActive(i) ? 1 : 0);
-        if (side >= 0 && side != s.weaponSide && score > bestScore && SlotGunHandOnly(i))
+        if (side >= 0 && side != s.weaponSide && score > bestScore && SlotGunHandOnly(i) && !OffHandMayDraw())
             continue;
         if (score > bestScore && SlotInside(s, i, p))
         {
@@ -6668,6 +6679,9 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     // A slot taken by a hand: the log, and its game action handed to SlotActionsFrame (a press edge -- or a hold that fell
     // through from the goggles).
     auto slotTaken = [&](int side, int i) {
+        // (OFF HAND DRAWS WEAPONS: the off hand took a weapon slot -- it is the gun hand from now, before the weapon id goes out)
+        if (side != s.weaponSide && SlotGunHandOnly(i) && OffHandMayDraw())
+            SetGunHand(side, "the off hand drew a weapon from a grip slot");
         bool hold = false;
         const int id = SlotGameId(i, &hold);
         static int logs = 0;
@@ -10949,6 +10963,9 @@ std::atomic<bool> g_busy{false};
 std::atomic<unsigned long long> g_nextTry{0};
 uintptr_t g_foreignCtrl = 0; // (frame thread) the controller whose node table wasn't the player tree-def's
 std::atomic<int> g_inCover{-1}; // (COVER WATCH) ctx+0x22B as last read, -1 unknown
+// (2026-12-20, SHOULDER GUARD IN COVER ONLY) ctx+0x68 as last read -- the gate of the cover side logic GRB.exe+34E9AE0's swap
+// branch (its `[[controller+0x90]+0x68] != 0`); -1 unknown.
+std::atomic<int> g_coverFound{-1};
 std::atomic<int> g_table{-1};   // the table's last answer for this controller (TableResult), -1 not asked
 std::atomic<unsigned> g_gen{0}; // bumped by Forget: Frame starts over even for a controller at the same address
 // NEAR COVER WATCH: the near-cover state (vtable GRB.exe+4A1FC30) of the controller g_nearFor, from the same table.
@@ -11098,11 +11115,13 @@ void WatchFrame(uintptr_t entity)
     if (!ctrl || !Read(ctrl + 0x90, &ctx) || ctx < 0x10000 || !Read(ctx + 0x22B, &in) || !Read(ctx + 0x68, &found))
     {
         g_inCover.store(-1, std::memory_order_relaxed);
+        g_coverFound.store(-1, std::memory_order_relaxed);
         return;
     }
     const unsigned long long now = GetTickCount64();
     const int inCover = in ? 1 : 0, f68 = found ? 1 : 0;
     g_inCover.store(inCover, std::memory_order_relaxed);
+    g_coverFound.store(f68, std::memory_order_relaxed);
     if (last22B >= 0 && inCover != last22B && lines22B < 2000)
     {
         ++lines22B;
@@ -11361,6 +11380,10 @@ std::atomic<int> g_sideNow{-1};
 // IkFrame drops the state when it is another body's, SideFlagFrame drops it and looks again at once.
 std::atomic<uintptr_t> g_sideEntity{0};
 bool HandSwitchActive() { return (settings::kFirstPerson || settings::kHeadBoneView) && settings::FirstPersonFeatures(); }
+// (2026-12-20, SHOULDER SAFETY NET) The side the player wants (set by the mod's own switches and by RB) and when the mod last
+// swapped: SideFlagFrame sets an automatic change back to it.
+std::atomic<int> g_wantSide{-1};
+std::atomic<unsigned long long> g_ourSwapMs{0};
 void SetGunHand(int hand, const char* why)
 {
     const uintptr_t st = g_sideState.load(std::memory_order_relaxed);
@@ -11368,8 +11391,10 @@ void SetGunHand(int hand, const char* why)
     if (!st || !Read(st + 0x18DC, &v))
         return;
     const uint32_t want = hand == 0 ? 1u : 0u;
+    g_wantSide.store(static_cast<int>(want), std::memory_order_relaxed);
     if (v == want)
         return;
+    g_ourSwapMs.store(GetTickCount64(), std::memory_order_relaxed);
     using ToggleFn = void (*)(uintptr_t);
     reinterpret_cast<ToggleFn>(Base() + 0x3603EE0)(st);
     uint32_t after = 0;
@@ -11424,7 +11449,28 @@ void SideFlagFrame(uintptr_t entity, uintptr_t gunItem)
     // Third Person included (IkFrame runs there for the head look), where the VEH blocks nothing -- it only fed the writer
     // log, at a guard fault + single-step trap + VirtualProtect per touch of the page. Now armed under exactly the VEH's
     // block condition; otherwise disarmed (the page back to its own protection).
-    const bool blockCan = settings::kBlockAutoShoulder && (settings::kFirstPerson || settings::kHeadBoneView) && settings::FirstPersonFeatures();
+    const bool blockOn = settings::kBlockAutoShoulder && (settings::kFirstPerson || settings::kHeadBoneView) && settings::FirstPersonFeatures();
+    // SHOULDER GUARD IN COVER ONLY (2026-12-20, user: "Replace it" -- the guard cost ~900 faults a frame, 24-36k/s, on the game
+    // thread: every touch of the 4 KB controller-state page). Every automatic swap is the cover system's: setter B's callers are
+    // all cover code (GRB.exe+34E1A40 / +34E7310 / +34E9AE0 / +350E490) and the exit undo (C / A) is the cover side logic's,
+    // whose swap branch runs only while [[controller+0x90]+0x68] is set (analysis/cover_fn_d.txt). So the guard is armed only
+    // while that gate or "in cover" (+0x22B) is set, and 4 s after both clear (the exit undo's timer); outside cover the page
+    // is the game's own -- no faults.
+    static unsigned long long coverSeenAt = 0;
+    const bool coverNow = coverblock::g_coverFound.load(std::memory_order_relaxed) == 1 || coverblock::g_inCover.load(std::memory_order_relaxed) == 1;
+    if (coverNow)
+        coverSeenAt = now;
+    const bool blockCan = blockOn && (coverNow || (coverSeenAt && now - coverSeenAt < 4000));
+    {
+        static int lastArmed = -1;
+        if (static_cast<int>(blockCan) != lastArmed && blockOn)
+        {
+            static int armLogs = 0;
+            if (armLogs++ < 400)
+                BPVR_LOG("shoulder side guard: %s", blockCan ? (coverNow ? "armed (cover)" : "armed (4 s after cover)") : "off (not in cover: no cost)");
+            lastArmed = static_cast<int>(blockCan);
+        }
+    }
     sidewatch::Watch(blockCan ? state + 0x18DC : 0); // (the block needs the guard)
     if (settings::kLogFrameTiming) // (the guard's cost, with the frame timing: every 5 s while it is hit)
     {
@@ -11466,9 +11512,42 @@ void SideFlagFrame(uintptr_t entity, uintptr_t gunItem)
         if (last != 0xFFFFFFFF)
         {
             const unsigned long long rb = g_rbPressMs.load();
-            BPVR_LOG("shoulder side: %u -> %u (%s)%s", last, v, v == 1 ? "left" : "right", rb && now - rb < 1500 ? " after an RB press" : " AUTOMATIC (no RB press)");
+            const unsigned long long ours = g_ourSwapMs.load(std::memory_order_relaxed);
+            const bool byRb = rb && now - rb < 1500, byUs = ours && now - ours < 500;
+            BPVR_LOG("shoulder side: %u -> %u (%s)%s", last, v, v == 1 ? "left" : "right",
+                     byUs ? " (the mod's own switch)" : byRb ? " after an RB press" : " AUTOMATIC (no RB press)");
+            if (byRb && !byUs)
+                g_wantSide.store(static_cast<int>(v), std::memory_order_relaxed); // (RB: the side you asked for)
+            // SHOULDER SAFETY NET (2026-12-20): an automatic change that got through (the guard is off outside cover, and the
+            // 12-20 log had two past it in cover) is set back once through the game's own toggle (SetGunHand), at most once in
+            // 2 s; a fight (the game swapping straight back) gives up after 3 in 10 s and logs it.
+            const int want = g_wantSide.load(std::memory_order_relaxed);
+            if (!byRb && !byUs && blockOn && want >= 0 && static_cast<int>(v) != want)
+            {
+                static unsigned long long lastRevert = 0, windowAt = 0;
+                static int inWindow = 0;
+                if (now - windowAt > 10000)
+                {
+                    windowAt = now;
+                    inWindow = 0;
+                }
+                if (now - lastRevert >= 2000 && inWindow < 3)
+                {
+                    lastRevert = now;
+                    ++inWindow;
+                    SetGunHand(want == 1 ? 0 : 1, "an automatic shoulder swap set back");
+                }
+                else if (inWindow == 3)
+                {
+                    ++inWindow;
+                    BPVR_LOG("shoulder side: the game keeps swapping back -- left to it for 10 s");
+                }
+            }
         }
         last = v;
+        uint32_t nowSide = v;
+        Read(state + 0x18DC, &nowSide); // (a revert just made: the next frame compares against it)
+        last = nowSide;
     }
 }
 
@@ -15997,10 +16076,15 @@ extern bool g_haveHips;
 struct TimedYaw
 {
     float from = 0.0f, to = 0.0f, out = 0.0f;
+    float delta = 0.0f; // (2026-12-20) the signed turn from 'from' to 'to' this segment (chosen once, then followed)
     bool have = false;
     std::chrono::steady_clock::time_point start, last;
 
-    float Update(float target, float seconds, float maxRate)
+    // via (optional; 2026-12-20, user: "when looking in one direction and moving so that the legs switch to behind ... the body
+    // spins the long way around rather than the short way"): a turn of about 180 deg (the legs flipping between the movement
+    // direction and its opposite) has two near-equal ways round; remainder() picked either. With via (the chest's facing) such a
+    // turn goes the way that passes the chest -- the legs swing under the body, never round its back.
+    float Update(float target, float seconds, float maxRate, const float* via = nullptr)
     {
         const auto now = std::chrono::steady_clock::now();
         const float turnS = std::fmax(0.0f, seconds);
@@ -16019,9 +16103,22 @@ struct TimedYaw
             from = out;
             to = target;
             start = now;
+            delta = std::remainder(to - from, 6.2831853f);
+            if (via && std::fabs(delta) > 2.4f)
+            {
+                // About half a turn: go the way whose arc holds 'via' (the arc from 'from' over delta contains via when via's
+                // offset from 'from' has delta's sign and is no larger).
+                const float dv = std::remainder(*via - from, 6.2831853f);
+                const bool viaOnArc = (dv >= 0.0f) == (delta >= 0.0f) && std::fabs(dv) <= std::fabs(delta);
+                if (!viaOnArc)
+                    delta = delta > 0.0f ? delta - 6.2831853f : delta + 6.2831853f;
+            }
         }
         else
+        {
+            delta += std::remainder(target - to, 6.2831853f); // a small move of the target: the segment's way kept
             to = target;
+        }
         float t = turnS > 0.0f ? static_cast<float>(std::chrono::duration<double>(now - start).count() / turnS) : 1.0f;
         t = std::fmin(1.0f, std::fmax(0.0f, t));
         switch (settings::kBodyTurnCurve)
@@ -16032,8 +16129,8 @@ struct TimedYaw
         case 4: t = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); break; // more steep
         default: break;                                                 // linear
         }
-        const float want = std::remainder(from + std::remainder(to - from, 6.2831853f) * t, 6.2831853f);
-        const float span = std::fabs(std::remainder(to - from, 6.2831853f));
+        const float want = std::remainder(from + delta * t, 6.2831853f);
+        const float span = std::fabs(delta);
         const float rate = turnS > 0.0f ? std::fmax(maxRate, 3.0f * span / turnS * 1.2f) : 1000.0f;
         const float step = std::remainder(want - out, 6.2831853f);
         const float maxStep = rate * std::fmax(dt, 0.001f);
@@ -17677,7 +17774,7 @@ void HeadBoneIk(IkShared& s)
                 legsHeld = C; // standing, twisted past the chest's limit: the feet turn to the chest
                 haveLegs = true;
             }
-            const float Lg = g_hbLegsTurn.Update(legsHeld, settings::kBodyTurnSeconds, 3.1416f);
+            const float Lg = g_hbLegsTurn.Update(legsHeld, settings::kBodyTurnSeconds, 3.1416f, &C); // (2026-12-20: half turns pass the chest)
             const float dRoot = std::remainder(Lg - capsuleYaw - animYaw, 6.2831853f);
             const float qz[4] = {0.0f, 0.0f, std::sin(0.5f * dRoot), std::cos(0.5f * dRoot)};
             float q[4];
@@ -18598,6 +18695,97 @@ float StaticGripBlend(IkShared& s, bool have, Xf* sRoot)
 bool SceneFrameActive();                                                                           // (below, SCENE HEAD FRAME)
 bool EngineWorldTransform(uintptr_t ent, double pos[3], float rows[12], uintptr_t* linkOut, uintptr_t* nodeOut); // (below)
 bool g_solveRotUsedRead = false; // (this solve took the read: the check's log counts it)
+
+// CAPSULE FACES THE EYES (settings::kCapsuleFacesEyes, test; 2026-12-20, user: "Go ahead and make this toggle so it's something
+// that can be ruled out entirely. The audio isn't always off ... It's really only noticeable with AI dialogue, sometimes it's
+// slightly off directionally"). The capsule (the player's transform block, a self node) is turned by the animation graph and
+// holds ~7-10 deg off the head look before catching up; if the game's audio places voices against the character, that is a
+// direction error. At the end of the pose job (after HeadBoneIk, so this frame is drawn as solved) the block's rotation is
+// turned about up by the headset's yaw less its own -- a heap data write, between writer-bit checks like the engine's readers.
+// Next frame SolveRotationFrame reads it, so the body's root counter-turn follows and the legs look the same. Whether the game
+// keeps the write or turns the capsule back is logged ("capsule faces eyes (2 s)": kept / turned back at the next frame).
+void CapsuleFacesEyes(IkShared& s)
+{
+    static float wroteYaw = 0.0f;
+    static bool wrote = false;
+    static int written = 0, kept = 0, back = 0, busy = 0;
+    static double sumOff = 0.0, sumBack = 0.0;
+    static float maxOff = 0.0f;
+    static unsigned long long nextLog = 0;
+    float head = 0.0f;
+    if (!settings::kCapsuleFacesEyes || !settings::FirstPersonFeatures() || !s.entity || vehicle::CurrentPhase() != vehicle::Phase::None ||
+        SceneFrameActive() || !HeadYawNow(&head))
+    {
+        wrote = false;
+        return;
+    }
+    double pos[3];
+    float rows[12], q[4], f[3];
+    uintptr_t link = 0, node = 0;
+    const float fwd[3] = {0.0f, 1.0f, 0.0f};
+    if (!EngineWorldTransform(s.entity, pos, rows, &link, &node) || !MatrixQuat(rows, g_frameColumns, q))
+    {
+        ++busy;
+        wrote = false;
+        return;
+    }
+    NormalizeQuat(q);
+    QuatRotate(q, fwd, f);
+    const float yaw = std::atan2(-f[0], f[1]);
+    if (wrote)
+    {
+        const float d = std::fabs(std::remainder(yaw - wroteYaw, 6.2831853f));
+        if (d < 0.0175f)
+            ++kept;
+        else
+        {
+            ++back;
+            sumBack += d;
+        }
+    }
+    const float off = std::remainder(head - yaw, 6.2831853f);
+    sumOff += std::fabs(off);
+    maxOff = std::fmax(maxOff, std::fabs(off));
+    const float qz[4] = {0.0f, 0.0f, std::sin(0.5f * off), std::cos(0.5f * off)};
+    float nq[4];
+    QuatMul(qz, q, nq);
+    NormalizeQuat(nq);
+    float m[12];
+    memcpy(m, rows, sizeof(m)); // (each row's 4th float kept)
+    for (int j = 0; j < 3; ++j)
+    {
+        const float axis[3] = {j == 0 ? 1.0f : 0.0f, j == 1 ? 1.0f : 0.0f, j == 2 ? 1.0f : 0.0f};
+        float v[3];
+        QuatRotate(nq, axis, v);
+        for (int i = 0; i < 3; ++i)
+            if (g_frameColumns)
+                m[4 * i + j] = v[i];
+            else
+                m[4 * j + i] = v[i];
+    }
+    uint32_t bits = 0;
+    if (!Read(node + 0x70, &bits) || (bits & 0x7FF00000u) != 0 || !WriteBytes(node + 0x40, m, sizeof(m)))
+    {
+        ++busy;
+        wrote = false;
+        return;
+    }
+    wroteYaw = head;
+    wrote = true;
+    ++written;
+    const unsigned long long now = GetTickCount64();
+    if (now >= nextLog)
+    {
+        nextLog = now + 2000;
+        if (written)
+            BPVR_LOG("capsule faces eyes (2 s): %d writes; the capsule was off the eyes by avg %.1f, max %.1f deg before each; at the next "
+                     "frame the game had kept %d and turned back %d (avg %.1f deg); block busy %d",
+                     written, sumOff / written * 57.2958, maxOff * 57.2958f, kept, back, back ? sumBack / back * 57.2958 : 0.0, busy);
+        written = kept = back = busy = 0;
+        sumOff = sumBack = 0.0;
+        maxOff = 0.0f;
+    }
+}
 unsigned long long g_refreshNoteAt = 0; // (RefreshHandTargets' last note; g_ikMutex)
 // (review 2026-12-16) Read through EngineWorldTransform -- the block's writer bits checked before and after, as the engine's
 // own readers wait on them -- so a capsule being written while the job runs is never mixed from two frames; not in a scene
@@ -18889,6 +19077,7 @@ void ApplyPoseEdits(int point)
         HbAdjustAnimation(s); // (ADJUST ANIMATION FOR: first, so the IK works on what is left)
         if (settings::kHeadBoneIk)
             HeadBoneIk(s);
+        CapsuleFacesEyes(s); // (2026-12-20, test: after the body solve, so this frame is drawn as solved; the next starts from it)
         if (!s.armsOn && !s.weaponOn)
             return;
     }
@@ -24072,6 +24261,31 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             // in), the snapshot for the hook, the calibration button, and the grip box moved to the calibrated grab point -- after
             // the box write above, before the grab test below (verify3 C1).
             StaticGripFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, wside);
+            // OFF-HAND PRESS WHY (2026-12-20, user: "is the offhand unable to grab as a primary? I can't get left hand grip to auto
+            // switch to left hand mode"; the 12-20 log had no grip line at all): each off-hand press is logged with every gate of the
+            // grip / pistol-grip switch below and how far the hand was from the pistol grip.
+            if (pressEdge[off])
+            {
+                float dPg = -1.0f;
+                if (s.gunGripValid && s.gunRootValid)
+                {
+                    const Xf root = XfOf(s.gunRoot, s.gunRoot + 3);
+                    float pg[3];
+                    QuatRotate(root.q, s.gunGrip, pg);
+                    float dd = 0.0f;
+                    for (int k = 0; k < 3; ++k)
+                        dd += (pg[k] + root.p[k] - s.target[off].grab[k]) * (pg[k] + root.p[k] - s.target[off].grab[k]);
+                    dPg = std::sqrt(dd) * 100.0f;
+                }
+                static int whyLogs = 0;
+                if (whyLogs++ < 400)
+                    BPVR_LOG("off-hand press (%s hand): two-handed grip setting %d, first person %d, support grip found %d, gun root %d, "
+                             "off hand tracked %d, gun hand tracked %d, gun drive %d; attachment busy %d, magazine busy %d, taken by %d; "
+                             "switch setting %d, switching on %d, pistol grip found %d, %.1f cm from it",
+                             off ? "right" : "left", settings::kTwoHandedGrip, settings::FirstPersonFeatures() || settings::kHeadBoneView,
+                             s.gunHandLeftValid, s.gunRootValid, s.target[off].valid, s.target[wside].valid, s.gunDriveBone >= 0, attachBusy,
+                             magBusy, static_cast<int>(s.pressBy[off]), settings::kGripSwitchHands, HandSwitchActive(), s.gunGripValid, dPg);
+            }
             if (pressEdge[off] && usable && !magBusy && !attachBusy)
             {
                 // WEAPON PROFILES: the off hand inside the secondary grip box (it replaced the barrel line's radius / reach).

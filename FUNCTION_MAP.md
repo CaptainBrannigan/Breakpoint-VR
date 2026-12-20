@@ -8700,6 +8700,137 @@ consumers, ssbc; decompiles + bpvr_hud_draws.txt 19:23:30 + bpvr.log), then a re
   shaders/nvg_cut.hlsl (comment only), nvg.cpp / .h, culltrace.cpp, aerconst.cpp.
 - Built with build.ps1 (no warnings or errors): dxgi.dll 2,873,856 bytes. Not deployed.
 
+## Audio listener (2026-12-20; static trace, analysis/audio_dec1..9.txt; fix built, untested)
+- Wwise is linked into GRB.exe, exports by name: SetPosition GRB.exe+3785630, SetDefaultListeners +3784D60, SetListeners
+  +3784F40, RenderAudio +3783B90, Query::GetListenerPosition +3788540.
+- Audio manager AM = [GRB.exe+5A65FF8]; init GRB.exe+1408430 -> GRB.exe+13799C0 registers L = [AM+0x2D8] ("*Default
+  Listener*") and L+0x30 ("*VoiceChat Listener*"), SetDefaultListeners({L}). The listener's AkGameObjectID is the address L;
+  slot cache 3 x 0x30 at L.
+- Per frame: the camera manager's final-pose writer GRB.exe+2444EA0 (writes cm+0x180/+0x190/+0x1C0.., cm+0x140 = active
+  camera vfunc +0x4B0) calls GRB.exe+1346AC0(comp), comp = [GRB.exe+5A67D90] (getter GRB.exe+1320F90) -> GRB.exe+13418A0
+  (comp+0x30) -> GRB.exe+140B500 -> GRB.exe+137F2E0 (changed?) -> GRB.exe+140AA40 -> SetPosition(L) (Y/Z swapped by
+  GRB.exe+1384D70). Photo mode path GRB.exe+108D230 calls it too.
+- comp: +0x38 mode (0 entity, 1 identity, else camera), +0x4C forward push, +0x54 smoothing time, +0x60/+0x70/+0x80 rows
+  (right / forward / up), +0x90 position, +0x110 smoothed quaternion, +0x120 smoothed position (float4), +0x140 slot.
+  Camera mode 3: target = cm+0x190 + R(cm+0x180) * (cm+0x140 + (0, d, 0)); +0x120 lerped, +0x110 slerped (GRB.exe+7D9FC0) by
+  t = min(dt / +0x54, 1); snaps on cuts / >= 10 m jumps. The player entity is used only in a branch (player in list
+  [mgr+0x7E], GRB.exe+13FCE90) believed not normal play.
+- Voices: character sound slots bone-attached (GRB.exe+12C7630 -> +12D6760, bone id slot+0x450), world positions, panned by
+  Wwise against L. Emitter update GRB.exe+1339730 skips moves < 0.1 m.
+- Timing: the listener is built before the camera -> view apply and before our frame callback: a write at callback N is used at
+  N+1. **Fix (audiolistener.cpp, kAudioListenerAtEyes):** comp+0x54 = 1e30 (t ~ 0, restored when off / stereo torn down),
+  comp+0x110 = the centre eye's rotation (rows -> quaternion; the forward row +0x70 checked the next frame, conjugated if it
+  doesn't match), comp+0x120 = the centre eye's position. Log "audio listener (10 s)".
+- **Capsule test (game.cpp CapsuleFacesEyes, kCapsuleFacesEyes):** after HeadBoneIk the player's transform block rows (+0x40,
+  writer bits +0x70 checked) turned about up to the headset yaw; log "capsule faces eyes (2 s)" says if the game keeps it.
+- **TimedYaw via (2026-12-20):** the legs' timed turn takes the chest's facing; a near-half turn (> 2.4 rad) goes the way whose
+  arc holds the chest (the legs no longer swing round the back).
+
+## Shoulder guard in cover only (2026-12-20)
+- Cost measured: the guard on the controller-state page (+0x18DC) faulted ~730-1200 times a frame (24-36k/s), each a guard
+  fault + single-step trap + VirtualProtect on the game thread.
+- Cover side logic GRB.exe+34E9AE0 (analysis/cover_fn_d.txt): its swap branch runs only while [[controller+0x90]+0x68] != 0
+  (the cover watch's "found" byte; +0x22B = in cover); in it setter B is called whenever the side differs from the cover's
+  wanted side (every frame while blocked); the other branch (+0x68 == 0) runs the exit undo: toggle C while a timer
+  (param_1+0x38, set on the swap) is pending, else the restore A when [GRB global +0xE18] is set. B's other callers are
+  cover code too.
+- Now (game.cpp SideFlagFrame): guard armed while +0x68 or +0x22B is set and 4 s after (coverblock::g_coverFound /
+  g_inCover); off otherwise. Safety net: an automatic +0x18DC change (no RB in 1.5 s, not SetGunHand within 0.5 s) is set
+  back to g_wantSide (SetGunHand / RB) through toggle C, at most once in 2 s, giving up after 3 in 10 s.
+
+## Column trim for two-view (2026-12-20; built, not deployed, untested)
+
+User: "Trim the right eye's unused columns inside two-view. That's about 19.5% of that eye's width rendered and never shown
+... build this". The row trim's horizontal twin. Setting `TrimColumns` "Trim unseen columns (two views)" (Rendering,
+Technical, after TrimRows; Choice Off / Right eye / Both eyes, append-only; default 1 Right eye; default_settings.h
+`TrimColumns=1`); note `gTrimColumnsNote`.
+
+### Producer (stereo.cpp)
+- `TrimColumnsFor(eyes, halfW, mode, out[2][2])`: halfH = the eyes' widest |tangent|; per view v (= eye v) {cl, cr} =
+  floor(halfW (gap / (2 halfH))) - 4 with gap = tanLeft + halfH (left side) / halfH - tanRight (right side); 0 under 8 or over
+  halfW / 4. Mode 1: view 1 only (the left/main view whole: the right view is Hi-Z tested against the left view's, "Off-centre
+  culling trace"); mode 2: both. Quest 3 at 7680 wide: right view cl = 749 (0.1951 x 3840 - 4), cr = 0; "Both eyes": left cr
+  749 too. Not in AER, without real tangents, with projection mode 2; and (a review point) not when the views' widths would
+  differ while Anti-aliasing is on and "TAA history per eye" off -- the game's one TAA object remakes its history whenever the
+  target size differs (slot 9 GRB.exe+37193B0, taa.cpp), so without the per-view state swap there would be no AA.
+- `EyeRectCols(x, cl, cr, k, W, H)`: x' = (x W + cl) / W, w' = (W/2 - cl - cr) / W (whole pixels: GRB.exe+6109C0 rounds
+  W x' and W w'); no column trim = EyeRect's floats bit for bit.
+- Job loop: hl = -halfH + 2 halfH cl / halfW, hr = halfH - 2 halfH cr / halfW (the kept columns' outer edges in the untrimmed
+  centred image); viewAspect = (halfW - cl - cr) / (H - k); aspectScale and the off-centre x from these (so the pixel density is
+  unchanged: (hr - hl) / w' px is 2 halfH / halfW). `g_viewFrustum[v]` = the trimmed frustum; `stamp.camTan` = the whole half
+  (hlFull / hrFull); `stamp.tanHalfH` = halfH, so the worker's crop (vr_runtime.cpp SubmitHeld u0 = (tanLeft / halfH + 1) / 2 =
+  0.1951 for the right eye) lies inside the rectangle (from 749 / 3840 = 0.1951 - 4 px). `stamp.fsTrimCols[e]` = {cl /
+  halfW, 1 - cr / halfW}.
+- Published with the frustum (same 250 ms liveness): `g_viewUv[v]` (u0, v0, u1, v1 of the half), `g_viewPx[v]` (w, h),
+  `g_colTrimOn`. API: `stereo::ViewRect(view, uv, px)`, `ColumnTrim()`, `ViewForWidth(w)` (the view of that pixel width when
+  the two differ, else -1). Teardown clears `g_colTrimOn`; the re-setup branch writes the main view's "Both eyes" columns too;
+  the no-head stamp crops while the main rect is narrower than the half or the second view's starts right of the middle (not
+  in AER).
+- Log `column trim (right eye|both eyes): left view renders columns a..b of its half ..., frusta ..., pixel width ...` /
+  `column trim: off (why)` on change (60); the 5 s `eyes:` line adds `column trim left cl|cr right cl|cr of halfW`.
+
+### View identity on the render threads (aerconst.cpp)
+- A cb_g_Pass upload recognised by its eye position (the view ring, NoteViews) names its view. While `ColumnTrim()`, each upload
+  is recorded per (context, buffer) -> view (-1 for an unrecognised upload, e.g. a shadow pass, clearing the entry) and per
+  context -> the last recognised view (`NotePassView`; 64 + 32 entries, LRU, own mutex). `aerconst::PassView(ctx, buffer)`:
+  exact (ctx, buffer), else the newest entry for that buffer, else the context's view; `ContextView(ctx)`. `OnUpload` gained
+  the context (suntiles.cpp's Unmap / UpdateSubresource detours pass theirs).
+
+### Consumers
+- AO (SSBC, nvg.cpp / culltrace.cpp): two-view frusta from the job loop (`viewFr`), `PrepareSsbc` count 2 when they differ.
+  `SsbcShader(cs, view, &perView)`: at the bind (view -1) with differing frusta -> perView, the game's object bound and
+  remembered in `t_ssbc` (thread-local {context, game object, bound}); `SsbcAtDispatch<K>` (Dispatch and DispatchIndirect
+  detours, after the DLSS own-work guard): `CSGetConstantBuffers(2)` (cb_g_Pass is cb2 in SSBC_ComputeAO_cs's reflection),
+  `PassView(c, cb2)`, that view's copy bound via the original CSSetShader if it differs from the bound one; view unknown ->
+  the game's (counted "differ"). Any other CSSetShader on that context clears `t_ssbc`. 10 s line `AO (SSBC) eye's frustum,
+  column trim (10 s): ... left view N, right view M; view unknown U`.
+- Sun tiles (suntiles.cpp): with `ColumnTrim()` an upload is matched against BOTH views' centred offsets (the game writes the
+  centred offset for the view's own span); equal spans ("Both eyes", symmetric) -> `ContextView(ctx)`; unknown -> left alone
+  (counted). Line `sun tiles (column trim, 10 s)`.
+- VRS (vrs.cpp): `ChooseAxis(out, c, targetW)`: per view cx = -hl / (hr - hl), sx = halfH / (hr - hl) (halfH from ViewRect: the
+  whole half's span over u1 - u0), cy / sy as the row trim; the view by the G-buffer's width (`ViewForWidth`), else
+  `ContextView(c)`, else both axes on one surface (kind 5 "two views, column trim: both views' axes").
+- HUD (hudeye.cpp): assumption (not decompiled, see Open): the Phoenix layout is the MAIN view's pixel size (manager rect, once
+  a frame), drawn per view with NDC over the viewport. So per view the HUD viewport becomes Wm wide (the main view's width)
+  with TopLeftX += W/4 - x0_v - Wm/2 (+ the HUD offset X x Wm): "Right eye" -> left view unchanged, right view {-cl, W/2}
+  (its pre-trim pixels exactly); "Both eyes" -> +-c/2. Scissors mapped the same way (x0 + (x - x0) Wm / w + dx). The view by
+  target width, else viewport width, else `ContextView` (equal widths only); unknown -> HUD offset only (counted).
+  `UiEye` also takes a left-edge viewport as wide as either view as kShared. `EyeWide` (half the back buffer, or either view's
+  width) in the eye-sized checks (final image, backdrop skip, Analyse). Up to two more UI textures (`g_uiTarget3/4`, picks 3
+  / 4 of the same search while the column trim is on; "Right eye": each view's own size); `IsUiTarget` in onUi, the lay-in
+  learning, the layer exclusion and `TwoViewShifting`. A change of the views' widths flushes the RTV cache, forgets the UI
+  textures and looks again in 1.5 s. Logs `hud per eye: two views, column trim: ...`, `hud per eye: column trim (5 s): N HUD
+  draws placed for the left view, M for the right, U with the view unknown`, `hud per eye: column trim: UI textures ...`.
+  Per-eye HUD shift (fx) in two views computed from the whole half (the trimmed frusta widened back).
+- Markers (aermark.cpp): installed with `kTrimRows || kTrimColumns > 0` in two views; the existing correction takes out the main
+  projection's off-centre x ("Both eyes": (hr + hl) / (hr - hl); "Right eye": 0).
+- NVG lens circles (nvgcut.cpp, shaders/nvg_cut.hlsl, nvg_cut_vs.h recompiled): Circle cbuffer +`cols` (80 bytes): per eye the
+  full-half frame across as fractions of the viewport (-u0 / (u1 - u0), 1 / (u1 - u0)); CircleVS takes the frame of the eye
+  it picked BEFORE the lens swap. `FillCircle(..., targetW)`: where the views' widths differ each view has its own depth /
+  lighting target, whose clear count can't tell the eyes apart -> the eye = `ViewForWidth(target width)`, passed as known.
+- Frame synthesis (fs.cpp, shaders/fs.hlsl, fs_capture_cs.h / fs_capture_packed_cs.h / fs_synth_cs.h recompiled): capture
+  checks FullRes.x against the view's kept columns (ViewRect) and maps x -> x - c0 (Src.x end column, Src.w first column);
+  FsSynth +`Cols[2]` (SynthCb 336 bytes): only columns c0..c1 warped / sampled, the edge clamp at the rectangle's sides.
+  (FsAlphaStatsCS, the one-shot alpha statistic, still counts the stale columns.)
+- Unchanged, checked: the worker crop (tanHalfH unchanged), scopeview (camTan = the whole half), sharpen / SMAA (whole halves;
+  the 4 guard columns), DLSS (features per eye slot by the run's own TAA sizes: EnsureFeature remakes on a size change),
+  TAA history (per view by taa.cpp's state swap -- required, above).
+
+### Open (live)
+- VRAM: "Right eye" makes the views different sizes, so the size-keyed pool keeps a set per size (the row trim kept "one k for
+  both" to share one); at 2.0 an eye set is ~2 GB (the 4.9 GB 7680x4320 set, 2026-12-14). Check the "video memory" line.
+- The HUD assumption: the right view's UI texture size (its own, or a shared wider one) and whether Phoenix lays out once in the
+  main view's size (then exact) or per view in the view's own size (then the right eye's HUD comes out 1.24x wide, centred).
+- The right eye's outer band with "Both eyes" (Hi-Z of the left view).
+- First frame after a toggle: the per-view tables are empty -> the AO / sun tiles / VRS / HUD use their fallbacks once.
+
+### Files
+- stereo.cpp / .h, settings.h / .cpp, default_settings.h, vr_runtime.h, aerconst.cpp / .h, suntiles.cpp, nvg.cpp / .h,
+  culltrace.cpp, vrs.cpp, hudeye.cpp, aermark.cpp, nvgcut.cpp, fs.cpp, shaders/nvg_cut.hlsl, nvg_cut_vs.h, fs.hlsl,
+  fs_capture_cs.h, fs_capture_packed_cs.h, fs_synth_cs.h; README.md.
+- Built with build.ps1 (no warnings or errors): dxgi.dll 3,326,464 bytes (with the main session's same-day game.cpp / stereo.cpp
+  / settings changes). Not deployed.
+
 ## DLSS / DLAA (2026-12-18; built, not deployed, untested)
 
 User: "have another task implementing DLSS, turned off by default" / "also try implementing DLAA separate, to see which

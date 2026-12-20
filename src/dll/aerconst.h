@@ -43,7 +43,15 @@ bool Watches(unsigned byteWidth);
 // The data of a watched constant buffer before it reaches the GPU (Unmap of a WRITE_DISCARD map, or UpdateSubresource's
 // copy): recognised, logged, and changed in place by the AER tests when they are on. (2026-12-18, MV PER EYE) dst = the
 // buffer it goes to (the ID3D11Resource / ID3D11Buffer pointer), nullptr when not known: diagnostic C's status table.
-void OnUpload(unsigned byteWidth, void* data, const void* dst = nullptr);
+// (2026-12-20, COLUMN TRIM) ctx = the context it was written on (Unmap / UpdateSubresource's), nullptr when not known.
+void OnUpload(unsigned byteWidth, void* data, const void* dst = nullptr, const void* ctx = nullptr);
+// COLUMN TRIM (2026-12-20; user: "Trim the right eye's unused columns inside two-view ... build this"). Two-view only, recorded
+// while the column trim is on: PassView = which view (0 main, 1 second) the cb_g_Pass contents in `buffer` belong to as context
+// `ctx` last uploaded them (else the newest upload into it on any context, else the context's last recognised view); -1 unknown
+// or not a view's (a shadow pass). ContextView = the view of the last recognised cb_g_Pass upload on that context, -1 unknown.
+// Any thread (a small lock).
+int PassView(const void* ctx, const void* buffer);
+int ContextView(const void* ctx);
 // Game thread, right after the stereo frame's UpdateMatrices (stereo.cpp): the views' positions this frame (main; the second
 // view in two-view), for recognising the main view's pass constants on the render threads.
 void NoteViews(uintptr_t mainView, uintptr_t secondView, bool aer, int eye);

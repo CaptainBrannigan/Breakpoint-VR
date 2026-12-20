@@ -113,6 +113,8 @@ struct FrameStamp
     uint64_t fsHeadSeq = 0;         // HeadSample::sequence of the head sample in `head` (AER: the pair's left sample)
     uint32_t fsFlags = 0;           // kFsFlag* below (AER: the pair's two frames OR'd)
     float fsTrimTop = 0.0f;         // two-view ROW TRIM: rows above each eye's rendered rectangle / the texture height (k / H)
+    float fsTrimCols[2][2] = {{0.0f, 1.0f}, {0.0f, 1.0f}}; // (2026-12-20) two-view COLUMN TRIM: per eye, the columns its view renders
+                                                            // as fractions of its half, first .. end (0, 1 = all)
     bool fsAuxValid = false;        // PublishFrame: this slot's aux texture holds both eyes' depth for this image (left at key 1)
     bool fsHaveScopeLeft = false;   // AER: fsScopeLeft is the left frame's optic (PublishEyes)
     ScopeStamp fsScopeLeft;         // AER: the optic as the pair's left frame had it (eye 0); two-view: unused (scope = both)

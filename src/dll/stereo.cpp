@@ -1,6 +1,7 @@
 #include "stereo.h"
 
 #include "aermark.h"
+#include "audiolistener.h"
 #include "crashlog.h"
 #include "game.h"
 #include "hudsrc.h"
@@ -83,7 +84,15 @@ std::atomic<unsigned long long> g_viewFrustumAt{0};
 // stored with g_viewFrustum (its timestamp says whether it is current).
 std::atomic<float> g_rowTrimFrac{0.0f};
 // ROW TRIM: the centred half-extents the last trimmed frame update was cut from (the no-head stamp's crop; g_stateMutex).
+// (2026-12-20, COLUMN TRIM: also the last column-trimmed one.)
 float g_trimHalfH = 0.0f, g_trimHalfV = 0.0f;
+// COLUMN TRIM (2026-12-20; ViewRect / ColumnTrim / ViewForWidth; user: "Trim the right eye's unused columns inside two-view ...
+// build this"): per view, the part of its half it renders this frame update -- u0, v0, u1, v1 as fractions of the half (0, 0,
+// 1, 1 = all; v0 = the row trim's k / H) -- and its pixel size (the engine's rounding of the rectangle: whole pixels by
+// construction), stored with g_viewFrustum (its timestamp says whether it is current). g_colTrimOn: some view's columns trimmed.
+std::atomic<float> g_viewUv[2][4];
+std::atomic<int> g_viewPx[2][2];
+std::atomic<bool> g_colTrimOn{false};
 // AER FRAME EYE (2026-12-17; AerFrameEye): the eye the latest callback set the main view up for (-1 not alternating), and when.
 std::atomic<int> g_aerFrameEye{-1};
 std::atomic<unsigned long long> g_aerFrameEyeAt{0};
@@ -583,6 +592,63 @@ bool EnsureRect(uintptr_t view, const float rect[4])
     return true;
 }
 
+// COLUMN TRIM (2026-12-20; settings::kTrimColumns; user: "Trim the right eye's unused columns inside two-view ... build this").
+// Why: the row trim's horizontal twin. Two views render each eye's half over the centred [-halfH, halfH] (halfH = the eyes'
+// widest tangent) and the worker crops each eye's own [tanLeft, tanRight] out of it (vr_runtime.cpp SubmitHeld: u from (tanLeft /
+// halfH + 1) / 2 to (tanRight / halfH + 1) / 2); on a Quest 3 (left eye -1.376..0.839, right -0.839..1.376) each eye's inner
+// ~19.5% of its half's columns was rendered and never submitted. What: per view, the columns its eye doesn't show are left out
+// of its rectangle -- cl at the half's left edge, cr at its right, each floor(halfW (gap / (2 halfH))) - 4 (the 4 guard columns
+// as the row trim's 4 guard rows: the compositor's bilinear tap at the crop's edge and the full-half passes' side taps, sharpen
+// / SMAA, stay off the stale columns), 0 under 8 -- and its projection covers exactly the columns kept: hl = -halfH + 2 halfH cl
+// / halfW, hr = halfH - 2 halfH cr / halfW, the tangents of those columns' edges in the untrimmed centred image (UpdateEyesLocked).
+// The engine rounds the rectangle to whole pixels (GRB.exe+6109C0: x = round(W rect.x), w = round(W rect.w); cl, cr and halfW
+// are whole, so both are exact) and builds the projection from that pixel size (GRB.exe+60BAE0; the aspect scale taken against
+// the rectangle's own pixel aspect, as the row trim does), so every column kept is the same pixel of the same image as before
+// and the crop needs no change. Which views (the setting): 1 "Right eye" -- the right (second) view only: it is occlusion-tested
+// against the left (main) view's Hi-Z (OCCLUSION in UpdateEyesLocked; FUNCTION_MAP "Off-centre culling trace"), so the left view
+// keeps covering the right eye's outer band; 2 "Both eyes" -- the left view too (a test). Never without the headset's real
+// tangents, in AER (its exact frustum fills the half), or with an exact horizontal (projection mode 2). The general form also
+// trims an eye's OUTER side on a headset whose eyes differ in outer reach (0 on a Quest 3). Nothing over a quarter of the half
+// per side (a bad tangent read). out[v] = {cl, cr} of view v (0 main = left eye, 1 second = right eye).
+void TrimColumnsFor(const vr::EyeInfo* eyes, float halfW, int mode, int out[2][2])
+{
+    out[0][0] = out[0][1] = out[1][0] = out[1][1] = 0;
+    float halfH = 0.0f, halfV = 0.0f;
+    for (int e = 0; e < 2; ++e)
+    {
+        halfH = std::fmax(halfH, std::fmax(std::fabs(eyes[e].tanLeft), std::fabs(eyes[e].tanRight)));
+        halfV = std::fmax(halfV, std::fmax(std::fabs(eyes[e].tanTop), std::fabs(eyes[e].tanBottom)));
+    }
+    if (mode <= 0 || halfH < 0.2f || halfV < 0.2f || !(halfW >= 64.0f)) // (UpdateEyesLocked's fallback: no real tangents)
+        return;
+    auto cut = [&](float gap) {
+        if (!(gap > 0.0f))
+            return 0;
+        const int c = static_cast<int>(std::floor(halfW * (gap / (2.0f * halfH)))) - 4;
+        return c >= 8 && c <= static_cast<int>(halfW * 0.25f) ? c : 0;
+    };
+    for (int v = 0; v < 2; ++v)
+    {
+        if (v == 0 && mode < 2)
+            continue; // ("Right eye": the main view whole)
+        out[v][0] = cut(eyes[v].tanLeft + halfH);
+        out[v][1] = cut(halfH - eyes[v].tanRight);
+    }
+}
+
+// COLUMN TRIM: a view's rectangle -- the half from x (0 / 0.5), columns cl .. halfW - cr of it, rows k.. of the output's outH. No
+// column trim: exactly EyeRect's (bit for bit the row trim's / SetRect's floats).
+void EyeRectCols(float x, int cl, int cr, int k, float outW, float outH, float rect[4])
+{
+    EyeRect(x, k, outH, rect);
+    if ((cl > 0 || cr > 0) && outW >= 64.0f)
+    {
+        const float halfW = outW * 0.5f;
+        rect[0] = (x * outW + static_cast<float>(cl)) / outW;
+        rect[2] = (halfW - static_cast<float>(cl + cr)) / outW;
+    }
+}
+
 // FLAT AT WINDOW SIZE (2026-11-27, user: menus drop the frame rate a lot at render scale 2.0). Flat, the engine renders
 // the main view over the whole 7680x4320 back buffer. Writing the game's resolution scale (display float +0xB0, 0.5)
 // changed nothing live: the engine only reads it when it builds its targets. But the view's own rectangle sizes its
@@ -719,6 +785,11 @@ void TeardownLocked(const char* why, bool resetup = false)
         return;
     g_steer = CamSteer{}; // (CAMERA STEER: the right stick back to the player)
     g_steerTick.store(0);
+    {
+        const double z3[3] = {};
+        const float zf[3] = {};
+        audiolistener::Frame(false, z3, zf, zf, zf); // (AUDIO LISTENER AT THE EYES: back to the game camera)
+    }
     static int teardownLogs = 0; // (batch 3 review L5: a session cap)
     if (g_focus.on && teardownLogs++ < 50)
         BPVR_LOG("view steer: %s off (stereo torn down: %s) -- %.1f deg adopted", viewsteer::Name(g_focus.caller), why ? why : "-",
@@ -782,13 +853,17 @@ void TeardownLocked(const char* why, bool resetup = false)
             // (2026-12-18, ROW TRIM) The size the NEXT set-up renders at: the trimmed left rectangle when it will be two
             // views with the trim on (the k its first frame update computes from the same eyes and output), else the whole
             // left half as before. (AER <-> two views now changes the eye's size anyway: the pool builds a set once there.)
+            // (2026-12-20, COLUMN TRIM) and the main view's trimmed columns when it will be two views with "Both eyes".
             {
                 vr::EyeInfo eyesNow[2];
                 float outSize[2] = {};
-                const bool trimNext = !settings::AerOn() && settings::kTrimRows && vr::GetEyes(eyesNow) &&
-                                      ReadBytes(g_output + kOutputSize, outSize, sizeof(outSize));
+                const bool twoNext = !settings::AerOn() && vr::GetEyes(eyesNow) && ReadBytes(g_output + kOutputSize, outSize, sizeof(outSize));
+                const bool trimNext = twoNext && settings::kTrimRows;
+                int cols[2][2] = {};
+                if (twoNext && settings::ProjectionMode() < 2)
+                    TrimColumnsFor(eyesNow, outSize[0] * 0.5f, settings::kTrimColumns, cols);
                 float rect[4];
-                EyeRect(0.0f, trimNext ? TrimRowsFor(eyesNow, outSize[1], nullptr) : 0, outSize[1], rect);
+                EyeRectCols(0.0f, cols[0][0], cols[0][1], trimNext ? TrimRowsFor(eyesNow, outSize[1], nullptr) : 0, outSize[0], outSize[1], rect);
                 WriteBytes(g_main + kViewRect, rect, sizeof(rect));
             }
             g_layoutSkipNext = true;
@@ -817,6 +892,7 @@ void TeardownLocked(const char* why, bool resetup = false)
     // literals (nvg.cpp SsbcShader), the NVG lens circles' trimmed frame (nvgcut.cpp), the HUD's shared shift, VRS's axis.
     // The next frame update after a set-up publishes them again (a re-setup: the frame between isn't shown).
     g_rowTrimFrac.store(0.0f, std::memory_order_relaxed);
+    g_colTrimOn.store(false, std::memory_order_relaxed); // (2026-12-20, COLUMN TRIM: the same)
     g_viewFrustumAt.store(0, std::memory_order_relaxed);
     g_setup = false;
     crashlog::SetNote("stereo off");
@@ -1193,8 +1269,13 @@ void UpdateEyesLocked()
         // ROW TRIM (2026-12-18): while the views still hold a trimmed rectangle (an earlier frame update's -- a set-up writes
         // whole halves), the rows above it are stale: the last real half-extents go into the stamp so the worker crops each
         // eye's tangents (all inside the rectangle) instead of submitting the whole half, stale band included.
-        float mainRect[4] = {};
-        if (g_trimHalfH > 0.0f && g_trimHalfV > 0.0f && ReadBytes(g_main + kViewRect, mainRect, sizeof(mainRect)) && mainRect[1] > 0.0f)
+        // (2026-12-20, COLUMN TRIM: the same while either view's rectangle leaves columns of its half out -- the main view's
+        // narrower than the half, the second view's starting right of the middle -- the stale columns beside it.)
+        float mainRect[4] = {}, rect2[4] = {};
+        const bool haveMainRect = ReadBytes(g_main + kViewRect, mainRect, sizeof(mainRect));
+        const bool colsTrimmed = !g_aerSkipping && ((haveMainRect && mainRect[2] < 0.5f) ||
+                                                    (ReadBytes(g_view2 + kViewRect, rect2, sizeof(rect2)) && rect2[0] > 0.5f)); // (AER: the second view is idle)
+        if (g_trimHalfH > 0.0f && g_trimHalfV > 0.0f && ((haveMainRect && mainRect[1] > 0.0f) || colsTrimmed))
         {
             stamp.tanHalfH = g_trimHalfH;
             stamp.tanHalfV = g_trimHalfV;
@@ -1798,14 +1879,19 @@ void UpdateEyesLocked()
         for (int a = 0; a < 2; ++a)
         {
             const float ae = std::fabs(err[a]);
-            if (ae > 0.026f)
+            // (2026-12-20, user: "Audio direction is not always accurate ... Add an option that makes game forward always equal eye
+            // forward") TIGHT: engaged past 0.3 deg (not 1.5), released under 0.1 (not 0.5), full stick at 2 deg off, so the game
+            // camera -- and what follows it, e.g. the audio's direction -- sits within a few tenths of a degree of the head.
+            const bool tight = settings::kCameraFollowTight;
+            if (ae > (tight ? 0.0052f : 0.026f))
                 g_steer.engaged[a] = true;
-            else if (ae < 0.009f)
+            else if (ae < (tight ? 0.0017f : 0.009f))
                 g_steer.engaged[a] = false;
             float u = 0.0f;
             if (g_steer.engaged[a])
             {
-                const float s = 0.25f + 0.75f * std::fmin(1.0f, ae / std::fmax(0.035f, settings::kCameraFollowFullDeg * 0.0174533f));
+                const float fullRad = tight ? 2.0f * 0.0174533f : std::fmax(0.035f, settings::kCameraFollowFullDeg * 0.0174533f);
+                const float s = 0.25f + 0.75f * std::fmin(1.0f, ae / fullRad);
                 // Yaw: a + error needs the camera turned left = the stick left (-x). Pitch: + = up = stick up (+y).
                 u = (a == 0 ? (err[a] > 0.0f ? -s : s) : (err[a] > 0.0f ? s : -s)) * g_steer.flip[a];
             }
@@ -3255,6 +3341,12 @@ void UpdateEyesLocked()
         headOffset = dblOffset;
     }
     const Vec3 right = RightOf(headRot), forward = ForwardOf(headRot), up = UpOf(headRot);
+    // AUDIO LISTENER AT THE EYES (2026-12-20, audiolistener.cpp): the game's listener to the centre eye, once a frame.
+    {
+        const double eyeC[3] = {anchor[0] + headOffset.x, anchor[1] + headOffset.y, anchor[2] + headOffset.z};
+        const float r3[3] = {right.x, right.y, right.z}, f3[3] = {forward.x, forward.y, forward.z}, u3[3] = {up.x, up.y, up.z};
+        audiolistener::Frame(true, eyeC, r3, f3, u3);
+    }
     // ADS POSITION TRACE (game.cpp AdsPosTrace): the eyes' centre and the game camera, relative to the player.
     {
         const GateInputs gate = ReadGate();
@@ -3330,6 +3422,25 @@ void UpdateEyesLocked()
     const float vtTrim = trimK > 0 ? halfV - 2.0f * halfV * static_cast<float>(trimK) / outH : halfV;
     const float trimAspect = trimK > 0 ? size[0] * 0.5f / (outH - static_cast<float>(trimK)) : eyeAspect;
     bool trimApplied = false; // (the main view got the trimmed rectangle this frame update)
+    // COLUMN TRIM (2026-12-20; TrimColumnsFor above; user: "Trim the right eye's unused columns inside two-view ... build this"):
+    // the columns each view leaves out of its half, {cl, cr} (0 = none), from the output width the engine sizes the rectangles
+    // with -- two views only, never from the made-up 1.0 nor with an exact horizontal (projection mode 2). Each trimmed view keeps
+    // the bottom -halfV and the row trim's top, gets hl / hr = the kept columns' outer edges and its own pixel aspect (W/2 - cl -
+    // cr) / (H - k); the stamp keeps the whole half's frame (camTan) and tanHalfH = halfH, so the worker's crop -- u from (tanLeft /
+    // halfH + 1) / 2 to (tanRight / halfH + 1) / 2 -- lies inside the rectangle, exactly as the row trim keeps tanHalfV.
+    const float outW = size[0], halfWpx = size[0] * 0.5f;
+    int colTrim[2][2] = {};
+    if (!aer && !noTangents && settings::ProjectionMode() < 2)
+        TrimColumnsFor(eyes, halfWpx, settings::kTrimColumns, colTrim);
+    // Views of DIFFERENT widths ("Right eye") need "TAA history per eye": the game's one TAA object serves both views, and its
+    // history check (slot 9, GRB.exe+37193B0) remakes its textures whenever the target's size differs -- without the per-view
+    // state swap (taa.cpp) it would do so at every view, every frame: no history, no AA. Then no column trim (said in the log).
+    const bool colTaaBlocked = settings::kAntiAliasing && !settings::kTaaPerEyeHistory &&
+                               colTrim[0][0] + colTrim[0][1] != colTrim[1][0] + colTrim[1][1];
+    if (colTaaBlocked)
+        memset(colTrim, 0, sizeof(colTrim));
+    bool colApplied[2] = {}; // (the view got its column-trimmed rectangle this frame update)
+    float viewFr[2][4] = {}; // (the frustum each two-view view renders this frame update: the AO copies below)
     float aspectLog = eyeAspect;
     float vfovLog = 0.0f;
     const uintptr_t views[2] = {g_main, g_view2};
@@ -3426,21 +3537,46 @@ void UpdateEyesLocked()
         const bool exactH = settings::ProjectionMode() >= 2, exactV = settings::ProjectionMode() >= 1;
         // ROW TRIM (above): a trimmed view's top is vtTrim and its pixel aspect the rectangle's (never on an exact vertical).
         const bool trimView = trimK > 0 && !exactV;
-        const float hl = exactH ? l : -halfH, hr = exactH ? r : halfH;
+        // COLUMN TRIM (above): this view's left-out columns (the job's view: 0 main, 1 second; AER: none).
+        const int vi = target == g_main ? 0 : 1;
+        const int cl = aer ? 0 : colTrim[vi][0], cr = aer ? 0 : colTrim[vi][1];
+        const bool colView = cl > 0 || cr > 0;
+        const float hlFull = exactH ? l : -halfH, hrFull = exactH ? r : halfH; // (the whole half's: the stamp's camTan)
+        const float hl = colView ? -halfH + 2.0f * halfH * static_cast<float>(cl) / halfWpx : hlFull;
+        const float hr = colView ? halfH - 2.0f * halfH * static_cast<float>(cr) / halfWpx : hrFull;
         const float vb = exactV ? b : -halfV, vt = exactV ? t : trimView ? vtTrim : halfV;
         const float vfov = 2.0f * std::atan((vt - vb) * 0.5f);
-        const float viewAspect = trimView ? trimAspect : eyeAspect;
+        // (COLUMN TRIM: the rectangle's own pixel aspect, its kept columns over its rows; untrimmed exactly as before)
+        const float viewAspect = colView ? (halfWpx - static_cast<float>(cl + cr)) / (outH - static_cast<float>(trimView ? trimK : 0))
+                                 : trimView ? trimAspect : eyeAspect;
         const float aspectScale = viewAspect > 0.01f ? ((hr - hl) / (vt - vb)) / viewAspect : 1.0f;
         const float offCenter[2] = {(hr + hl) / (hr - hl), (vt + vb) / (vt - vb)};
         // ROW TRIM: the view's rectangle -- rows k.. of its half when trimmed, else the whole half (AER: the main view's left
         // half) -- written only when it differs, before UpdateMatrices below, so rectangle and projection change together in
         // this frame update (also right after a set-up, which writes whole halves, and when the setting is switched).
+        // (2026-12-20, COLUMN TRIM: and only its kept columns of the half.)
         {
             float rect[4];
-            EyeRect(target == g_main ? 0.0f : 0.5f, trimView ? trimK : 0, outH, rect);
+            EyeRectCols(target == g_main ? 0.0f : 0.5f, cl, cr, trimView ? trimK : 0, outW, outH, rect);
             EnsureRect(target, rect);
             if (trimView && target == g_main)
                 trimApplied = true;
+            if (!aer)
+            {
+                colApplied[vi] = colView;
+                // (COLUMN TRIM: what the view renders, for ViewRect: its part of the half and its pixel size)
+                const float kRows = static_cast<float>(trimView ? trimK : 0);
+                g_viewUv[vi][0].store(static_cast<float>(cl) / halfWpx, std::memory_order_relaxed);
+                g_viewUv[vi][1].store(outH > 0.0f ? kRows / outH : 0.0f, std::memory_order_relaxed);
+                g_viewUv[vi][2].store(1.0f - static_cast<float>(cr) / halfWpx, std::memory_order_relaxed);
+                g_viewUv[vi][3].store(1.0f, std::memory_order_relaxed);
+                g_viewPx[vi][0].store(static_cast<int>(std::lround(halfWpx)) - cl - cr, std::memory_order_relaxed);
+                g_viewPx[vi][1].store(static_cast<int>(std::lround(outH)) - (trimView ? trimK : 0), std::memory_order_relaxed);
+                viewFr[vi][0] = hl;
+                viewFr[vi][1] = hr;
+                viewFr[vi][2] = vb;
+                viewFr[vi][3] = vt;
+            }
         }
         if (target == g_main)
         {
@@ -3519,8 +3655,8 @@ void UpdateEyesLocked()
         const float axes[9] = {right.x, right.y, right.z, forward.x, forward.y, forward.z, up.x, up.y, up.z};
         memcpy(stamp.camAxes[e], axes, sizeof(axes));
         // (ROW TRIM: the whole half's frame, -halfV..halfV -- scopeview maps camTan over the whole half, whose rows inside the
-        // rectangle are that frame's, unchanged.)
-        const float tan4[4] = {hl, hr, vb, trimView ? halfV : vt};
+        // rectangle are that frame's, unchanged. 2026-12-20, COLUMN TRIM: and -halfH..halfH across, the same way.)
+        const float tan4[4] = {hlFull, hrFull, vb, trimView ? halfV : vt};
         memcpy(stamp.camTan[e], tan4, sizeof(tan4));
         // FRAME SYNTHESIS (fs.h, 2026-12-19): this eye's centre (its position less its own offset turned with the view) and the
         // callbacks its rotation and position come from (AER: the right eye's rotation is the pair's left frame's).
@@ -3549,10 +3685,52 @@ void UpdateEyesLocked()
     // ROW TRIM: published with the frustum (RowTrim: the HUD shift, the NVG lens circles, hudeye's eye-sized checks); the
     // half-extents kept for the no-head stamp; a line and the dashboard note when it changes.
     g_rowTrimFrac.store(trimApplied ? static_cast<float>(trimK) / outH : 0.0f, std::memory_order_relaxed);
-    if (trimApplied)
+    // COLUMN TRIM (2026-12-20): published with the frustum too (ViewRect: sun tiles, VRS, the HUD, the lens circles, frame
+    // synthesis); the half-extents kept for the no-head stamp as the row trim's are.
+    const bool colAny = !aer && (colApplied[0] || colApplied[1]);
+    g_colTrimOn.store(colAny, std::memory_order_relaxed);
+    if (trimApplied || colAny)
     {
         g_trimHalfH = halfH;
         g_trimHalfV = halfV;
+    }
+    {
+        // why: 0 trimmed, 1 the setting off, 2 alternating eye, 3 no headset tangents, 4 nothing to trim, 5 exact horizontal
+        const int why = colAny ? 0 : aer ? 2 : settings::kTrimColumns <= 0 ? 1 : noTangents ? 3 : settings::ProjectionMode() >= 2 ? 5 : colTaaBlocked ? 6 : 4;
+        static int loggedWhy = -1, loggedC[2][2] = {{-1, -1}, {-1, -1}}, colLines = 0;
+        static float loggedW = -1.0f;
+        if (why != loggedWhy || (why == 0 && (memcmp(loggedC, colTrim, sizeof(loggedC)) != 0 || outW != loggedW)))
+        {
+            loggedWhy = why;
+            memcpy(loggedC, colTrim, sizeof(loggedC));
+            loggedW = outW;
+            if (why == 0)
+            {
+                const int hw = static_cast<int>(std::lround(halfWpx));
+                const int kept0 = hw - colTrim[0][0] - colTrim[0][1], kept1 = hw - colTrim[1][0] - colTrim[1][1];
+                if (colLines++ < 60)
+                    BPVR_LOG("column trim (%s): left view renders columns %d..%d of its half (%d of %d), right view %d..%d (%d of %d): %.1f%% fewer pixels "
+                             "across both; frusta left %.4f..%.4f, right %.4f..%.4f (eyes %.4f..%.4f / %.4f..%.4f), pixel width left %d, right %d",
+                             settings::kTrimColumns >= 2 ? "both eyes" : "right eye", colTrim[0][0], hw - colTrim[0][1], kept0, hw, colTrim[1][0],
+                             hw - colTrim[1][1], kept1, hw, 100.0f * static_cast<float>(2 * hw - kept0 - kept1) / static_cast<float>(2 * hw),
+                             viewFr[0][0], viewFr[0][1], viewFr[1][0], viewFr[1][1], eyes[0].tanLeft, eyes[0].tanRight, eyes[1].tanLeft,
+                             eyes[1].tanRight, kept0, kept1);
+                if (colTrim[0][0] || colTrim[0][1])
+                    snprintf(settings::gTrimColumnsNote, sizeof(settings::gTrimColumnsNote), "left %d-%d, right %d-%d of %d: %.0f%% fewer", colTrim[0][0],
+                             hw - colTrim[0][1], colTrim[1][0], hw - colTrim[1][1], hw, 100.0f * static_cast<float>(2 * hw - kept0 - kept1) / static_cast<float>(2 * hw));
+                else
+                    snprintf(settings::gTrimColumnsNote, sizeof(settings::gTrimColumnsNote), "right eye: columns %d-%d of %d (%.0f%% fewer)", colTrim[1][0],
+                             hw - colTrim[1][1], hw, 100.0f * static_cast<float>(hw - kept1) / static_cast<float>(hw));
+            }
+            else
+            {
+                static const char* const kWhy[7] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim", "projection mode 2: not used",
+                                                    "needs 'TAA history per eye' on (views of different widths)"};
+                if (colLines++ < 60)
+                    BPVR_LOG("column trim: off (%s)", kWhy[why]);
+                snprintf(settings::gTrimColumnsNote, sizeof(settings::gTrimColumnsNote), "%s", kWhy[why]);
+            }
+        }
     }
     {
         // why: 0 trimmed, 1 the setting off, 2 alternating eye, 3 no headset tangents, 4 under 8 rows to trim
@@ -3590,16 +3768,22 @@ void UpdateEyesLocked()
     {
         const bool exactH = settings::ProjectionMode() >= 2, exactV = settings::ProjectionMode() >= 1;
         const float vtCentred = trimApplied ? vtTrim : halfV;
-        const float frusta[2][4] = {
+        float frusta[2][4] = {
             {exactH ? eyes[0].tanLeft : -halfH, exactH ? eyes[0].tanRight : halfH, exactV ? eyes[0].tanTop : -halfV,
              exactV ? eyes[0].tanBottom : vtCentred},
             {exactH ? eyes[1].tanLeft : -halfH, exactH ? eyes[1].tanRight : halfH, exactV ? eyes[1].tanTop : -halfV,
              exactV ? eyes[1].tanBottom : vtCentred}};
+        // (2026-12-20, COLUMN TRIM) Two views: each view's own frustum as the job loop gave it (a column-trimmed view's hl / hr);
+        // untrimmed these are the same floats as above.
+        if (!aer)
+            memcpy(frusta, viewFr, sizeof(frusta));
         // (2026-12-18, the AO review) Two views: the bind can't tell the views' passes apart, so it uses a copy only while both
         // views render the same frustum (SsbcShader). With exact eyes that differ (projection mode 2, or mode 1 on a headset
         // whose eyes differ vertically) no copy would ever be bound -- none is made then (no compile on the game thread, no
         // cache slot taken).
-        const int ssbcCount = aer ? 2 : memcmp(frusta[0], frusta[1], sizeof(frusta[0])) == 0 ? 1 : 0;
+        // (2026-12-20, COLUMN TRIM) Now it can: culltrace.cpp swaps the copy in at the Dispatch, by the view whose pass constants
+        // the bound cb_g_Pass holds (aerconst::PassView) -- so two views whose frusta differ get a copy each.
+        const int ssbcCount = aer ? 2 : memcmp(frusta[0], frusta[1], sizeof(frusta[0])) == 0 ? 1 : 2;
         nvg::PrepareSsbc(frusta, ssbcCount);
     }
     g_viewFrustumAer.store(aer, std::memory_order_relaxed);
@@ -3709,6 +3893,13 @@ void UpdateEyesLocked()
                         (settings::FirstPersonFeatures() ? 0u : vr::kFsFlagThirdPerson); // (2026-12-19 review: fs holds every moving pixel)
     }
     stamp.fsTrimTop = trimApplied && outH > 0.0f ? static_cast<float>(trimK) / outH : 0.0f;
+    // (2026-12-20, COLUMN TRIM) the columns each eye's view renders, as fractions of its half (fs.cpp: the rendered rectangle)
+    for (int e = 0; e < 2 && !aer; ++e)
+        if (colApplied[e] && halfWpx > 0.0f)
+        {
+            stamp.fsTrimCols[e][0] = static_cast<float>(colTrim[e][0]) / halfWpx;
+            stamp.fsTrimCols[e][1] = 1.0f - static_cast<float>(colTrim[e][1]) / halfWpx;
+        }
     stamp.sourceHalf = aer ? 0 : -1; // alternating: the fresh eye is always in the main view's (left) half
     // Per axis: a centred axis is cropped by the worker, an exact one is submitted whole.
     stamp.tanHalfH = settings::ProjectionMode() >= 2 ? 0.0f : halfH;
@@ -3722,9 +3913,12 @@ void UpdateEyesLocked()
     {
         nextLog = now + 5000;
         // (ROW TRIM: the main view's own pixel aspect -- its rectangle's when trimmed -- and the rows trimmed)
-        BPVR_DETAIL("eyes: left vFOV %.1f deg, half aspect %.3f, game yaw %.1f, head yaw %.1f pitch %.1f, row trim %d of %.0f rows", vfovLog * 57.2958f,
-                 aspectLog, YawOf(cam.forward) * 57.2958f, YawOf(forward) * 57.2958f,
-                 std::asin(std::fmax(-1.0f, std::fmin(1.0f, forward.z))) * 57.2958f, trimApplied ? trimK : 0, outH);
+        // (2026-12-20, COLUMN TRIM: and the columns each view leaves out of its half, left | right side)
+        BPVR_DETAIL("eyes: left vFOV %.1f deg, half aspect %.3f, game yaw %.1f, head yaw %.1f pitch %.1f, row trim %d of %.0f rows, column trim left %d|%d "
+                    "right %d|%d of %.0f",
+                    vfovLog * 57.2958f, aspectLog, YawOf(cam.forward) * 57.2958f, YawOf(forward) * 57.2958f,
+                    std::asin(std::fmax(-1.0f, std::fmin(1.0f, forward.z))) * 57.2958f, trimApplied ? trimK : 0, outH, colApplied[0] ? colTrim[0][0] : 0,
+                    colApplied[0] ? colTrim[0][1] : 0, colApplied[1] ? colTrim[1][0] : 0, colApplied[1] ? colTrim[1][1] : 0, halfWpx);
     }
 }
 
@@ -4520,6 +4714,36 @@ bool RowTrim(float* topFrac)
     if (topFrac)
         *topFrac = f;
     return true;
+}
+
+// COLUMN TRIM (2026-12-20): the latest two-view frame update's rendered part of a view's half, with ViewFrustum's liveness.
+bool ViewRect(int view, float uv[4], int px[2])
+{
+    const unsigned long long at = g_viewFrustumAt.load(std::memory_order_relaxed);
+    if (!at || GetTickCount64() - at > 250 || g_viewFrustumAer.load(std::memory_order_relaxed) || view < 0 || view > 1)
+        return false;
+    if (uv)
+        for (int k = 0; k < 4; ++k)
+            uv[k] = g_viewUv[view][k].load(std::memory_order_relaxed);
+    if (px)
+        for (int k = 0; k < 2; ++k)
+            px[k] = g_viewPx[view][k].load(std::memory_order_relaxed);
+    return true;
+}
+
+bool ColumnTrim()
+{
+    const unsigned long long at = g_viewFrustumAt.load(std::memory_order_relaxed);
+    return at && GetTickCount64() - at <= 250 && !g_viewFrustumAer.load(std::memory_order_relaxed) && g_colTrimOn.load(std::memory_order_relaxed);
+}
+
+int ViewForWidth(float w)
+{
+    if (!ColumnTrim())
+        return -1;
+    const float w0 = static_cast<float>(g_viewPx[0][0].load(std::memory_order_relaxed)), w1 = static_cast<float>(g_viewPx[1][0].load(std::memory_order_relaxed));
+    const bool m0 = std::fabs(w - w0) < 1.5f, m1 = std::fabs(w - w1) < 1.5f;
+    return m0 != m1 ? (m0 ? 0 : 1) : -1;
 }
 
 // CAMERA STEER (above): the right stick the XInput hook sends instead of the player's turn stick. False = not steering

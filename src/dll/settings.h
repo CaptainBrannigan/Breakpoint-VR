@@ -73,6 +73,18 @@ inline char gTwoViewJitterNote[96] = "two views only";
 // correction (aermark.cpp) come with this setting.
 inline bool kTrimRows = true;
 inline char gTrimRowsNote[96] = "-";
+// COLUMN TRIM (2026-12-20; stereo.cpp; user: "Trim the right eye's unused columns inside two-view ... build this"). The row
+// trim's horizontal twin: two views render each eye's half over [-halfH, halfH], so each eye renders ~19.5% of its half's
+// columns (Quest 3: the left eye's inner 0.839..1.376, the right eye's -1.376..-0.839) that the worker crops away. On: that
+// view's rectangle covers only the columns its eye shows (+4 guard columns), at the same pixel density and the same pixel
+// positions, with an exact horizontal off-centre projection for it. "Right eye" (the default): the right view only -- the
+// right view is occlusion-tested against the left (main) view's Hi-Z (FUNCTION_MAP "Off-centre culling trace"), so the left
+// view keeps covering the right eye's outer band. "Both eyes": the left view too (a test: the user hasn't seen the right
+// eye's outer band culled lately). Two views only (AER renders each eye's exact frustum already). Choice names append-only.
+// The note: the columns each view renders.
+inline int kTrimColumns = 2;
+inline const char* const kTrimColumnsNames[3] = {"Off", "Right eye", "Both eyes"};
+inline char gTrimColumnsNote[96] = "-";
 // AO (SSBC) EYE'S FRUSTUM (2026-12-18; nvg.cpp, culltrace.cpp). The game's ambient occlusion (SSBC_ComputeAO_cs) rebuilds view
 // positions from a centred frustum; with an off-centre one (the row trim, AER) its AO is computed from wrong positions. On: a
 // patched copy of the shader with this frame's frustum is bound in its place. The note: copies made / binds.
@@ -1518,6 +1530,7 @@ inline bool kLeftHanded = false;           // weapon hand: RT on this hand's tri
 // the sticks and buttons.
 inline volatile int gWeaponHand = 1;
 inline bool kGripSwitchHands = true; // the off hand's grip on the gun's pistol grip makes it the gun hand
+inline bool kOffHandDrawsWeapons = true; // (2026-12-20) the off hand may take a weapon grip slot: it becomes the gun hand (game.cpp OffHandMayDraw)
 inline bool kMirrorControls = true;  // gun in the left hand: sticks, face buttons, stick clicks and bumpers swap sides
 // Skeleton tools (2026-11-27, user: "I need to be able to test this manually"; game.cpp SKELETON TOOLS, skelview.cpp).
 inline int kPoseSource = -1;               // the pose the eyes follow: -1 the animation graph's ([owner+0x1F8]); 0.. the
@@ -1623,6 +1636,16 @@ inline float kTurnSpeedDeg = 120.0f;
 // (2026-12-10, user: the world markers "are a bit slow to place themselves, fast head movement takes them away") How hard
 // the right stick chases the head: full stick at this far off (it was 25 deg).
 inline float kCameraFollowFullDeg = 8.0f;
+// (2026-12-20, user: "Audio direction is not always accurate, I'm guessing this is due to the difference in eye forward and game
+// forward") Steer the game camera tightly to the head: engaged past 0.3 deg, full stick at 2 deg (stereo.cpp CAMERA STEER).
+inline bool kCameraFollowTight = false;
+// CAPSULE FACES THE EYES (2026-12-20, user: "make this toggle so it's something that can be ruled out entirely ... It's really
+// only noticeable with AI dialogue, sometimes it's slightly off directionally"; game.cpp CapsuleFacesEyes): First Person Head
+// Bone, on foot -- the player capsule's rotation turned to the headset's yaw at the end of every pose job. Test.
+inline bool kCapsuleFacesEyes = false;
+// AUDIO LISTENER AT THE EYES (2026-12-20; audiolistener.cpp): the game's audio listener (Wwise's default listener, built from the
+// game camera's shoulder position and yaw) placed at the centre eye and turned with the headset. Test.
+inline bool kAudioListenerAtEyes = false;
 inline char gCameraFollowNote[96] = "";
 // FOCUS FOLLOW (stereo.cpp UpdateEyesLocked, game.cpp focuswatch; 2026-12-15 batch 3, user: "There is also a focus ability, it
 // used to set my yaw in the direction of whatever the focus could be but now it seems to do nothing. I'd like to re add that").

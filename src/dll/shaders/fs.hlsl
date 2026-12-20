@@ -21,7 +21,8 @@
 cbuffer FsCapture : register(b0)
 {
     uint4 Dst;  // x eye * EW2 (the eye's first aux column), y EW2, z AH, w eye
-    uint4 Src;  // x halfW, y H, z k = H - FullRes.y (the rows above the TAA's rectangle), w 0
+    uint4 Src;  // x the end column (halfW untrimmed), y H, z k = H - FullRes.y (the rows above the TAA's rectangle), w the first
+                // column (2026-12-20, COLUMN TRIM: a column-trimmed view's rectangle is columns w..x of the half; 0, halfW untrimmed)
     float4 Low; // x LowRes.x / FullRes.x, y LowRes.y / FullRes.y, z LowRes.x, w LowRes.y
 };
 
@@ -41,9 +42,9 @@ float CaptureValue(uint2 a)
     for (uint i = 0; i < 4; ++i)
     {
         const uint x = a.x * 2 + (i & 1), y = a.y * 2 + (i >> 1);
-        if (x >= Src.x || y >= Src.y || y < Src.z)
+        if (x >= Src.x || x < Src.w || y >= Src.y || y < Src.z)
             continue;
-        const int2 lo = min(int2(floor((float(x) + 0.5) * Low.x), floor((float(y - Src.z) + 0.5) * Low.y)), int2(Low.zw) - 1);
+        const int2 lo = min(int2(floor((float(x - Src.w) + 0.5) * Low.x), floor((float(y - Src.z) + 0.5) * Low.y)), int2(Low.zw) - 1);
         const float d = CapDepth.Load(int3(lo, 0)).x;
         if (d > 1e-4 && d < 1e30)
         {
@@ -121,6 +122,7 @@ cbuffer FsSynth : register(b0)
     float4 Dp[2];       // per eye: the target eye's position in SOURCE camera axes (m)
     float4 ScopeC[2];   // per eye: xy the optic's centre (eye uv), z on, w the |st|^2 limit
     float4 ScopeInv[2]; // per eye: eye uv offset -> st, rows xy / zw
+    float4 Cols[2];     // (2026-12-20, COLUMN TRIM) per eye: x the first column its view renders, y the end column (0, halfW = all)
 };
 
 Texture2D<float4> Colour : register(t0);   // the held slot (or the freeze copy): both eyes, W x H
@@ -324,7 +326,8 @@ void FsSynthCS(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         const float4 src = LoadColour(e, p);
         float4 c = src;
         const int k = int(Rows[e].x);
-        if (p.y >= k && Rows[e].y != 0.0)
+        const int c0 = int(Cols[e].x), c1 = int(Cols[e].y); // (COLUMN TRIM: the rendered columns; outside, the source pixel as above k)
+        if (p.y >= k && p.x >= c0 && p.x < c1 && Rows[e].y != 0.0)
         {
             const uint cls = ClassOf(e, p, src.a);
             if (cls != kWorld)
@@ -355,7 +358,7 @@ void FsSynthCS(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         uvS = Translate(e, dS, uvS, size, occluded, edgeZ, fillDir); // (above: the near-to-far march)
                 }
                 // The rendered rectangle (pixel centres): outside it (a frustum edge the turn reveals) clamped to its edge.
-                const float2 lo = float2(0.5, float(k) + 0.5), hi = size - 0.5;
+                const float2 lo = float2(float(c0) + 0.5, float(k) + 0.5), hi = float2(float(c1) - 0.5, size.y - 0.5);
                 const float2 sRaw = uvS * size;
                 const float2 sPx = clamp(sRaw, lo, hi);
                 oof = oof || any(sPx != sRaw);
@@ -376,7 +379,7 @@ void FsSynthCS(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                         [unroll]
                         for (int j = 0; j < 4; ++j)
                         {
-                            const int2 q = clamp(b + int2(j & 1, j >> 1), int2(0, k), int2(int(halfW) - 1, int(H) - 1));
+                            const int2 q = clamp(b + int2(j & 1, j >> 1), int2(c0, k), int2(c1 - 1, int(H) - 1));
                             const float4 qc = LoadColour(e, q);
                             if (ClassOf(e, q, qc.a) == kWorld)
                             {

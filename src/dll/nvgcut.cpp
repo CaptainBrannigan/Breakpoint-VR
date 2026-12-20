@@ -79,7 +79,9 @@ ID3D11VertexShader* g_vs = nullptr;
 ID3D11PixelShader* g_ps = nullptr;
 ID3D11BlendState* g_noColour = nullptr;
 ID3D11RasterizerState* g_rs = nullptr;
-ID3D11Buffer* g_circleCb = nullptr; // dynamic, 64 bytes
+// (2026-12-20, COLUMN TRIM: 20 floats -- the 16 before and the per-eye horizontal frame, nvg_cut.hlsl Circle.cols)
+constexpr int kCircleCbFloats = 20;
+ID3D11Buffer* g_circleCb = nullptr; // dynamic, 80 bytes
 ID3D11Buffer* g_clears = nullptr;   // the GPU's eye-clear count
 ID3D11UnorderedAccessView* g_clearsUav = nullptr;
 ID3D11ShaderResourceView* g_clearsSrv = nullptr;
@@ -94,7 +96,7 @@ struct Scope
 {
     std::atomic<ID3D11DeviceContext*> ctx{nullptr};
     ID3D11DepthStencilView* dsv = nullptr; // the target holding our circle (bound), null = no circle
-    float cb[16] = {};
+    float cb[kCircleCbFloats] = {};
     D3D11_VIEWPORT vp{};
     int bit = 7;
     // PER-CONTEXT DIRTY FLAG (2026-12-15, review NVGCUT-2: MarkDirty locked the global g_m and scanned g_ctx on every game
@@ -175,7 +177,7 @@ bool MakeShared(ID3D11Device* dev)
     r.DepthClipEnable = TRUE;
     ok = ok && SUCCEEDED(dev->CreateRasterizerState(&r, &g_rs));
     D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = 64;
+    cb.ByteWidth = kCircleCbFloats * 4; // (2026-12-20, COLUMN TRIM: 80 bytes -- the per-eye horizontal frame)
     cb.Usage = D3D11_USAGE_DYNAMIC;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -428,15 +430,59 @@ int SlotOf(ID3D11DepthStencilView* dsv)
 
 // The circle's constants: the viewport, both lenses, the eye (known, or -1 = the GPU's count of this target's clears),
 // swap, this target's clears a frame (K) and its counter slot.
-void FillCircle(float cb[16], const D3D11_VIEWPORT& vp, int aerEye, int slot)
+// COLUMN TRIM (2026-12-20; stereo.cpp; user: "Trim the right eye's unused columns inside two-view ... build this"). A column-
+// trimmed view renders only part of its half's width, so its viewport here is that narrower image, and the circles (x as % of the
+// viewport from its centre, nvg_cut.hlsl CircleVS) would move toward the kept columns' centre. Each eye's circle is placed in its
+// virtual full-half frame instead, horizontally: the constants carry per eye (cols, .xy left / .zw right) the frame's left edge
+// and width as fractions of the viewport -- -u0 / (u1 - u0) and 1 / (u1 - u0), u0..u1 = the columns the view renders
+// (stereo::ViewRect); 0, 1 untrimmed -- and the shader takes the frame of the eye it picked (BEFORE the lens swap: the frame is the
+// view's, the swap only exchanges the lens settings). Per eye in the shader because two views' circles are picked on the GPU (the
+// view counter). (Vertically the row trim's CircleFrame, unchanged.) targetW: the depth / lighting target's width -- where the
+// two views' widths differ ("Right eye") each view has targets of its own size, whose clear count no longer tells the eyes
+// apart (one view's clears only), so the eye is the view of that width (stereo::ViewForWidth), passed as known.
+void FillCircle(float cb[kCircleCbFloats], const D3D11_VIEWPORT& vp, int aerEye, int slot, unsigned targetW)
 {
     const int s = std::clamp(slot, 0, kSlots - 1);
-    const float data[16] = {vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height,
-                            settings::kNvgLensXL, settings::kNvgLensYL, settings::kNvgLensRadiusL, settings::kNvgLensLeft ? 1.0f : 0.0f,
-                            settings::kNvgLensXR, settings::kNvgLensYR, settings::kNvgLensRadiusR, settings::kNvgLensRight ? 1.0f : 0.0f,
-                            aerEye >= 0 ? static_cast<float>(aerEye) : -1.0f, settings::kNvgLensSwapEyes ? 1.0f : 0.0f,
-                            static_cast<float>(g_slotK[s].load(std::memory_order_relaxed)), static_cast<float>(s)};
+    float cols[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    int eyeKnown = aerEye;
+    if (aerEye < 0 && stereo::ColumnTrim())
+    {
+        for (int v = 0; v < 2; ++v)
+        {
+            float uv[4];
+            if (stereo::ViewRect(v, uv, nullptr) && uv[2] - uv[0] > 0.1f)
+            {
+                cols[2 * v] = -uv[0] / (uv[2] - uv[0]);
+                cols[2 * v + 1] = 1.0f / (uv[2] - uv[0]);
+            }
+        }
+        if (targetW)
+            eyeKnown = stereo::ViewForWidth(static_cast<float>(targetW));
+    }
+    const float data[kCircleCbFloats] = {vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height,
+                                         settings::kNvgLensXL, settings::kNvgLensYL, settings::kNvgLensRadiusL, settings::kNvgLensLeft ? 1.0f : 0.0f,
+                                         settings::kNvgLensXR, settings::kNvgLensYR, settings::kNvgLensRadiusR, settings::kNvgLensRight ? 1.0f : 0.0f,
+                                         eyeKnown >= 0 ? static_cast<float>(eyeKnown) : -1.0f, settings::kNvgLensSwapEyes ? 1.0f : 0.0f,
+                                         static_cast<float>(g_slotK[s].load(std::memory_order_relaxed)), static_cast<float>(s),
+                                         cols[0], cols[1], cols[2], cols[3]};
     memcpy(cb, data, sizeof(data));
+}
+
+// COLUMN TRIM: a depth view's texture width (0 when not a 2D texture).
+unsigned DsvWidth(ID3D11DepthStencilView* dsv)
+{
+    ID3D11Resource* r = nullptr;
+    dsv->GetResource(&r);
+    D3D11_TEXTURE2D_DESC td{};
+    ID3D11Texture2D* t = nullptr;
+    if (r && SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t)
+    {
+        t->GetDesc(&td);
+        t->Release();
+    }
+    if (r)
+        r->Release();
+    return td.Width;
 }
 
 bool SameViewport(const D3D11_VIEWPORT& a, const D3D11_VIEWPORT& b)
@@ -469,7 +515,7 @@ D3D11_VIEWPORT CircleFrame(const D3D11_VIEWPORT& vp)
 
 // The lens circle into the bound stencil target (set: our bit on inside it; else off again): our VS / PS, colour writes
 // off; the game's state put back. The viewport is the one the circle was made for.
-void WriteCircle(ID3D11DeviceContext* c, const float cbData[16], const D3D11_VIEWPORT& circleVp, int bit, bool set)
+void WriteCircle(ID3D11DeviceContext* c, const float cbData[kCircleCbFloats], const D3D11_VIEWPORT& circleVp, int bit, bool set)
 {
     ID3D11DepthStencilState* dss = CircleDss(bit);
     if (!dss || !g_circleCb || !g_clearsSrv)
@@ -477,7 +523,7 @@ void WriteCircle(ID3D11DeviceContext* c, const float cbData[16], const D3D11_VIE
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(c->Map(g_circleCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) || !m.pData)
         return;
-    memcpy(m.pData, cbData, 64);
+    memcpy(m.pData, cbData, kCircleCbFloats * 4);
     c->Unmap(g_circleCb, 0);
     // save
     ID3D11VertexShader* vs = nullptr;
@@ -801,7 +847,7 @@ void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn or
                     // (ROW TRIM, 2026-12-18: the circle in the eye's full-half frame -- CircleFrame; kept with the scope, so its
                     // clearing at the scope's end draws the same circle)
                     const D3D11_VIEWPORT cvp = CircleFrame(vp);
-                    FillCircle(s->cb, cvp, aerEye, slot);
+                    FillCircle(s->cb, cvp, aerEye, slot, DsvWidth(dsv)); // (COLUMN TRIM: the target's width)
                     s->vp = cvp;
                     s->bit = bit;
                     WriteCircle(c, s->cb, s->vp, bit, true);
@@ -1046,9 +1092,9 @@ bool LensSplitDraw(ID3D11DeviceContext* c, ID3D11PixelShader* outside, ID3D11Pix
     while (n < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT && rtvs[n])
         ++n;
     c->OMSetRenderTargets(n, rtvs, dsv);
-    float cb[16];
+    float cb[kCircleCbFloats];
     const D3D11_VIEWPORT cvp = CircleFrame(vp); // (ROW TRIM, 2026-12-18: the circles in the eye's full-half frame, as the lens cut's)
-    FillCircle(cb, cvp, aerEye, std::max(slot, 0));
+    FillCircle(cb, cvp, aerEye, std::max(slot, 0), w); // (COLUMN TRIM: the target's width)
     WriteCircle(c, cb, cvp, 0, true); // (bit 0 on inside the lens circles)
     t_own = true;
     c->OMSetDepthStencilState(g_splitDss, 0);

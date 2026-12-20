@@ -166,7 +166,7 @@ bool TexDesc(ID3D11Resource* r, D3D11_TEXTURE2D_DESC* d)
 struct CaptureCb
 {
     uint32_t dst[4]; // x eye * EW2, y EW2, z AH, w eye
-    uint32_t src[4]; // x halfW, y H, z k = H - FullRes.y, w 0
+    uint32_t src[4]; // x the end column (halfW), y H, z k = H - FullRes.y, w the first column (0; 2026-12-20, COLUMN TRIM)
     float low[4];    // x LowRes.x / FullRes.x, y LowRes.y / FullRes.y, z LowRes.x, w LowRes.y
 };
 static_assert(sizeof(CaptureCb) == 48, "FsCapture (fs.hlsl)");
@@ -377,8 +377,9 @@ struct SynthCb
     float dp[2][4];
     float scopeC[2][4];   // xy centre (eye uv), z on, w |st|^2 limit
     float scopeInv[2][4];
+    float cols[2][4];     // (2026-12-20, COLUMN TRIM) x the first column the eye's view renders, y the end column (0, halfW = all)
 };
-static_assert(sizeof(SynthCb) == 304, "FsSynth (fs.hlsl)");
+static_assert(sizeof(SynthCb) == 336, "FsSynth (fs.hlsl)");
 struct UnpackCb
 {
     uint32_t size[4]; // x AW, y AH
@@ -1189,6 +1190,21 @@ int Synthesize(ID3D11ShaderResourceView* colour, ID3D11ShaderResourceView* depth
     {
         EyeWarp(s, e, m, tauRot[e], tauPos[e], extra, extraOn, view != 0, k, &cb);
         EyeScope(s, e, halfW, H, &cb);
+        // COLUMN TRIM (2026-12-20; stereo.cpp; user: "Trim the right eye's unused columns inside two-view ... build this"): the
+        // columns this eye's view rendered (two-view; the rest of its half is stale, as the rows above k): only those are warped
+        // and sampled, the edge clamp at the rectangle's sides -- as the row trim's k at its top.
+        float c0 = 0.0f, c1 = static_cast<float>(halfW);
+        if (s.eye < 0)
+        {
+            const long a = std::lround(static_cast<double>(s.fsTrimCols[e][0]) * halfW), b = std::lround(static_cast<double>(s.fsTrimCols[e][1]) * halfW);
+            if (a >= 0 && b <= static_cast<long>(halfW) && b - a >= 16)
+            {
+                c0 = static_cast<float>(a);
+                c1 = static_cast<float>(b);
+            }
+        }
+        const float cols[4] = {c0, c1, 0.0f, 0.0f};
+        memcpy(cb.cols[e], cols, sizeof(cols));
     }
     const int idx = w.nextOut;
     w.nextOut = (w.nextOut + 1) % kOutputs;
@@ -1586,8 +1602,25 @@ void AfterTaaDraw(ID3D11DeviceContext* c)
     const unsigned halfW = bbW / 2, H = bbH;
     const float fullW = t_taa[kFullRes], fullH = t_taa[kFullRes + 1], lowW = t_taa[kLowRes], lowH = t_taa[kLowRes + 1];
     const bool finite = std::isfinite(fullW) && std::isfinite(fullH) && std::isfinite(lowW) && std::isfinite(lowH);
-    if (!finite || halfW < 16 || H < 16 || fullW < 16.0f || fullH < 16.0f || lowW < 16.0f || lowH < 16.0f || std::fabs(fullW - static_cast<float>(halfW)) > 1.0f ||
-        fullH > static_cast<float>(H) || lowW > fullW || lowH > fullH)
+    // COLUMN TRIM (2026-12-20; stereo.cpp; user: "Trim the right eye's unused columns inside two-view ... build this"): a
+    // column-trimmed view's TAA rectangle is its kept columns c0..c1 of the half (stereo::ViewRect), not the whole half: its width is
+    // checked against those, and the capture maps eye pixel x to the TAA's x - c0 (FsCaptureCS Src.w). Untrimmed: 0, halfW as before.
+    unsigned c0 = 0, c1 = halfW;
+    if (!rj.aer)
+    {
+        float uv[4];
+        if (stereo::ColumnTrim() && stereo::ViewRect(eye, uv, nullptr))
+        {
+            const long a = std::lround(static_cast<double>(uv[0]) * halfW), b = std::lround(static_cast<double>(uv[2]) * halfW);
+            if (a >= 0 && b <= static_cast<long>(halfW) && b - a >= 16)
+            {
+                c0 = static_cast<unsigned>(a);
+                c1 = static_cast<unsigned>(b);
+            }
+        }
+    }
+    if (!finite || halfW < 16 || H < 16 || fullW < 16.0f || fullH < 16.0f || lowW < 16.0f || lowH < 16.0f ||
+        std::fabs(fullW - static_cast<float>(c1 - c0)) > 1.0f || fullH > static_cast<float>(H) || lowW > fullW || lowH > fullH)
     {
         g_skSize.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1632,7 +1665,7 @@ void AfterTaaDraw(ID3D11DeviceContext* c)
         const unsigned k = H - static_cast<unsigned>(fullH);
         CaptureCb cb{};
         const uint32_t dst[4] = {static_cast<uint32_t>(eye) * ew2, ew2, ah, static_cast<uint32_t>(eye)};
-        const uint32_t src[4] = {halfW, H, k, 0};
+        const uint32_t src[4] = {c1, H, k, c0}; // (COLUMN TRIM: the end and first columns; halfW, 0 untrimmed)
         const float low[4] = {lowW / fullW, lowH / fullH, lowW, lowH};
         memcpy(cb.dst, dst, sizeof(dst));
         memcpy(cb.src, src, sizeof(src));

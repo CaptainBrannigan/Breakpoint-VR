@@ -121,6 +121,7 @@ struct Ctx
     ID3D11ShaderResourceView* srv[kSrvs] = {};
     int applied = 0; // 0 the game's viewport, 1 / 2 shifted for the left / right eye, 3 the two views' shared shift (ROW TRIM)
     float appliedDx = 0.0f, appliedDy = 0.0f;
+    float appliedW = 0.0f; // (2026-12-20, COLUMN TRIM: the viewport width given, 0 = the game's)
 };
 constexpr int kCtxSlots = 96;
 Ctx g_ctx[kCtxSlots];
@@ -163,9 +164,43 @@ bool EyeTall(unsigned h, unsigned bh)
     const unsigned t = g_trimH.load(std::memory_order_relaxed);
     return t && h == t;
 }
+// COLUMN TRIM (2026-12-20; stereo.cpp; user: "Trim the right eye's unused columns inside two-view ... build this"). A column-trimmed
+// view renders only the columns its eye shows: its rect is x0 .. x0 + Wv of its half (stereo::ViewRect), and its targets -- the UI
+// target and the final image included -- are Wv wide (the size-keyed pool; "Right eye": the two views now have DIFFERENT sizes,
+// so different targets). The HUD's layout comes from the Phoenix manager's screen rect, set once a frame from the MAIN view's
+// pixel size (Wm = the left view's width; GRB.exe+B16880, the row trim's notes), centred there, and each view's UI pass draws it
+// into its own UI target with the whole target as the viewport (NDC over the viewport). So, per view, the HUD is drawn over a
+// viewport Wm wide whose centre is the half's centre (straight ahead, tangent 0 -- where it was before any trim): TopLeftX +=
+// W/4 - x0 - Wm/2 and Width = Wm. "Right eye": the left view unchanged (x0 0, Wv = Wm = W/2), the right view's viewport starts
+// x0 columns left of its target (a negative TopLeftX: legal, D3D11 clips) -- exactly the pixels it drew before the trim. "Both
+// eyes" on a symmetric headset: Wv = Wm, so only the move -- the layout's centre back to the half's centre: +c/2 columns in the
+// left view, -c/2 in the right (c the columns each left out). Which view a draw is for: the viewport / target width where the views' widths differ,
+// else the context's last pass constants (aerconst::ContextView); unknown -> no horizontal term (counted). Untrimmed: nothing
+// here runs (bit for bit as before). g_colX0 / g_colW: per view; g_colWm the main view's width; g_colHalfW the half's.
+std::atomic<bool> g_colShift{false};
+std::atomic<int> g_colX0[2] = {}, g_colW[2] = {};
+std::atomic<int> g_colWm{0}, g_colHalfW{0};
+std::atomic<long long> g_colNoView{0}, g_colShifted[2] = {}; // (5 s counts)
+// An eye image's width: half the back buffer's, or a column-trimmed view's own width.
+bool EyeWide(unsigned w, unsigned bw)
+{
+    if (w * 2 == bw)
+        return true;
+    if (!g_colShift.load(std::memory_order_relaxed))
+        return false;
+    return (w == static_cast<unsigned>(g_colW[0].load(std::memory_order_relaxed))) || (w == static_cast<unsigned>(g_colW[1].load(std::memory_order_relaxed)));
+}
 // The textures the HUD is drawn into: the finished scene image, a pair the game swaps every frame (both found from the
 // back-buffer composite). The scene itself lands there as a non-indexed full-screen draw; the HUD draws are all indexed.
 std::atomic<ID3D11Resource*> g_uiTarget{nullptr}, g_uiTarget2{nullptr};
+// (2026-12-20, COLUMN TRIM) "Right eye": the two views have different sizes, so each has UI textures of its own -- two more picks
+// of the same search (Analyse), only while the column trim is on (cleared with the others and at every trim change).
+std::atomic<ID3D11Resource*> g_uiTarget3{nullptr}, g_uiTarget4{nullptr};
+bool IsUiTarget(const ID3D11Resource* r)
+{
+    return r && (r == g_uiTarget.load(std::memory_order_relaxed) || r == g_uiTarget2.load(std::memory_order_relaxed) ||
+                 r == g_uiTarget3.load(std::memory_order_relaxed) || r == g_uiTarget4.load(std::memory_order_relaxed));
+}
 std::atomic<bool> g_hudInGame{false};
 bool g_ready = false; // every hook in place (else the shift never turns on)
 
@@ -438,6 +473,13 @@ int UiEye(const Ctx& s)
     }
     if (std::fabs(v.Width - w) < 2.0f && std::fabs(v.TopLeftX) < 2.0f)
         return aer >= 0 ? aer : shared ? kShared : -1; // one eye a frame: the frame's; two views: -1 (trimmed: the shared shift)
+    // (2026-12-20, COLUMN TRIM) a viewport at the target's left edge as wide as one of the views (the right view's narrower one in
+    // a wider target, or the main view's layout width over the right view's narrower target): the shared shift too, its view by
+    // that width (BeforeDraw).
+    if (shared && g_colShift.load(std::memory_order_relaxed) && std::fabs(v.TopLeftX) < 2.0f &&
+        (std::fabs(v.Width - static_cast<float>(g_colW[0].load(std::memory_order_relaxed))) < 2.0f ||
+         std::fabs(v.Width - static_cast<float>(g_colW[1].load(std::memory_order_relaxed))) < 2.0f))
+        return kShared;
     return -1;
 }
 
@@ -878,7 +920,7 @@ void NoteFinalImage(ID3D11DeviceContext* c, Ctx& s)
                                 fmt == 91;
             // (an eye's size with two views; the whole back buffer's in case AER composites one; ROW TRIM, 2026-12-18: an eye's
             // image is the rows its view renders -- EyeTall)
-            if (colour && (w * 2 == bw || w == bw) && EyeTall(h, bh))
+            if (colour && (EyeWide(w, bw) || w == bw) && EyeTall(h, bh))
             {
                 int oldest = 0; // a free slot, else the one read longest ago
                 unsigned long long oldestTick = ~0ull;
@@ -898,9 +940,9 @@ void NoteFinalImage(ID3D11DeviceContext* c, Ctx& s)
                 static std::atomic<int> logs{0};
                 if (logs.fetch_add(1, std::memory_order_relaxed) < 24)
                     BPVR_LOG("conversation backdrop: final image %p (%ux%u fmt %u, t%d of the back-buffer composite) -- %s", static_cast<void*>(r), w, h, fmt, k,
-                             r == ui || r == ui2 ? "the UI target" : "NOT the UI target (followed for the backdrop skip)");
+                             r == ui || r == ui2 || IsUiTarget(r) ? "the UI target" : "NOT the UI target (followed for the backdrop skip)");
             }
-            else if (!colour && (w * 2 == bw || w == bw) && EyeTall(h, bh))
+            else if (!colour && (EyeWide(w, bw) || w == bw) && EyeTall(h, bh))
             {
                 // (verify.md: the fmt 41 one was t0 of the composite, so what it is stays worth seeing -- logged, once per texture
                 // in a row, 8 a session)
@@ -1057,12 +1099,12 @@ bool SkipConversationBackdrop(Ctx& s, char what, unsigned count)
         return false; // (the composite itself: never)
     ID3D11Resource* ui = g_uiTarget.load(std::memory_order_relaxed);
     ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
-    const bool watched = s.rtRes == ui || s.rtRes == ui2;
+    const bool watched = s.rtRes == ui || s.rtRes == ui2 || IsUiTarget(s.rtRes); // (2026-12-20, COLUMN TRIM: the other view's UI textures too)
     const bool finalImg = !watched && IsFinalImage(s.rtRes);
     const unsigned bw = g_backW.load(std::memory_order_relaxed), bh = g_backH.load(std::memory_order_relaxed);
     // (screen-sized: an eye's size with two views -- the 12-16 case -- or the back buffer's, as FINAL IMAGE takes; ROW TRIM,
     // 2026-12-18: an eye's height is the rows its view renders too -- EyeTall)
-    const bool eyeSized = bw && (s.rtW * 2 == bw || s.rtW == bw) && EyeTall(s.rtH, bh);
+    const bool eyeSized = bw && (EyeWide(s.rtW, bw) || s.rtW == bw) && EyeTall(s.rtH, bh);
     if (!watched && !finalImg && !eyeSized)
         return false;
     const bool target = watched || finalImg; // (the image you see)
@@ -1235,7 +1277,7 @@ bool NonIndexedHudLayer(ID3D11DeviceContext* c, const Ctx& s)
     {
         if (!g_convUp.load(std::memory_order_relaxed) && nvg::BokehStage(s.ps) == 0 &&
             nvg::LightingVariant(static_cast<ID3D11PixelShader*>(s.ps)) < 0 && r != g_uiTarget.load(std::memory_order_relaxed) &&
-            r != g_uiTarget2.load(std::memory_order_relaxed) && r != g_back.load(std::memory_order_relaxed) && !IsFinalImage(r))
+            r != g_uiTarget2.load(std::memory_order_relaxed) && !IsUiTarget(r) && r != g_back.load(std::memory_order_relaxed) && !IsFinalImage(r))
         {
             TexInfo(r, &w, &h, &fmt);
             // (review, as the check asked: a non-layer t0 the UI target's size is a whole-screen image -- the scene or a post
@@ -1277,7 +1319,7 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
     Ctx& s = Get(c);
     ID3D11Resource* ui = g_uiTarget.load(std::memory_order_relaxed);
     ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
-    const bool onUi = s.rtRes && (s.rtRes == ui || s.rtRes == ui2);
+    const bool onUi = s.rtRes && (s.rtRes == ui || s.rtRes == ui2 || IsUiTarget(s.rtRes)); // (2026-12-20, COLUMN TRIM: + targets 3 / 4)
     if (!onUi && !dumping && s.applied == 0)
         return;
     int eye = -1;
@@ -1331,6 +1373,34 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
     {
         float dx = g_fracX[eye].load(std::memory_order_relaxed) * s.vp[0].Width;
         float dy = g_fracY.load(std::memory_order_relaxed) * s.vp[0].Height;
+        float newW = 0.0f; // (COLUMN TRIM: the viewport width to give, 0 = the game's)
+        if (eye == kShared && g_colShift.load(std::memory_order_relaxed))
+        {
+            // COLUMN TRIM (2026-12-20, g_colShift above): this draw's view -- by its target's width, else its viewport's, else the
+            // context's last pass constants -- and the layout's viewport for it: Wm wide, centred on the half's centre.
+            const int w0 = g_colW[0].load(std::memory_order_relaxed), w1 = g_colW[1].load(std::memory_order_relaxed);
+            auto byWidth = [&](float w) {
+                const bool m0 = std::fabs(w - static_cast<float>(w0)) < 2.0f, m1 = std::fabs(w - static_cast<float>(w1)) < 2.0f;
+                return m0 != m1 ? (m0 ? 0 : 1) : -1;
+            };
+            int view = byWidth(static_cast<float>(s.rtW));
+            if (view < 0)
+                view = byWidth(s.vp[0].Width);
+            if (view < 0 && w0 == w1)
+                view = aerconst::ContextView(c);
+            const float wm = static_cast<float>(g_colWm.load(std::memory_order_relaxed));
+            const float halfW = static_cast<float>(g_colHalfW.load(std::memory_order_relaxed));
+            dx = g_fracX[kShared].load(std::memory_order_relaxed) * wm; // (the HUD offset X, of the layout's width: aermark's 0.02 / NDC)
+            if (view >= 0 && wm > 0.0f)
+            {
+                dx += halfW * 0.5f - static_cast<float>(g_colX0[view].load(std::memory_order_relaxed)) - wm * 0.5f;
+                if (std::fabs(s.vp[0].Width - wm) >= 0.5f)
+                    newW = wm;
+                g_colShifted[view].fetch_add(1, std::memory_order_relaxed);
+            }
+            else
+                g_colNoView.fetch_add(1, std::memory_order_relaxed);
+        }
         if (eye == kShared)
         {
             // (ROW TRIM) whole pixels: the game rounds its layout's core position ((int)(v + 0.5), GRB.exe+B165A0), so -k/2 rows
@@ -1338,11 +1408,15 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
             dx = std::round(dx);
             dy = std::round(dy);
         }
-        if (s.applied != eye + 1 || s.appliedDx != dx || s.appliedDy != dy)
+        if (s.applied != eye + 1 || s.appliedDx != dx || s.appliedDy != dy || s.appliedW != newW)
         {
             D3D11_VIEWPORT v = s.vp[0];
+            // (COLUMN TRIM) the layout's width: NDC over Wm, so a pixel p of the game's viewport goes to x + dx + (p - x) Wm / w
+            const float scaleX = newW > 0.0f && v.Width > 0.0f ? newW / v.Width : 1.0f;
             v.TopLeftX += dx;
             v.TopLeftY += dy;
+            if (newW > 0.0f)
+                v.Width = newW;
             o.viewports(c, 1, &v);
             if (s.nsc)
             {
@@ -1350,6 +1424,12 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
                 for (UINT k = 0; k < s.nsc && k < 2; ++k)
                 {
                     r[k] = s.sc[k];
+                    if (newW > 0.0f)
+                    {
+                        const float x0 = s.vp[0].TopLeftX;
+                        r[k].left = static_cast<LONG>(std::lround(x0 + (static_cast<float>(r[k].left) - x0) * scaleX));
+                        r[k].right = static_cast<LONG>(std::lround(x0 + (static_cast<float>(r[k].right) - x0) * scaleX));
+                    }
                     r[k].left += static_cast<LONG>(std::lround(dx));
                     r[k].right += static_cast<LONG>(std::lround(dx));
                     r[k].top += static_cast<LONG>(std::lround(dy));
@@ -1360,6 +1440,7 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
             s.applied = eye + 1;
             s.appliedDx = dx;
             s.appliedDy = dy;
+            s.appliedW = newW;
         }
         g_shifted.fetch_add(1, std::memory_order_relaxed);
         if (eye == kShared)
@@ -2193,6 +2274,8 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
     ID3D11Resource* back = g_back.load(std::memory_order_relaxed);
     ID3D11Resource* pick = nullptr;
     ID3D11Resource* pick2 = nullptr;
+    ID3D11Resource* pick3 = nullptr; // (COLUMN TRIM)
+    ID3D11Resource* pick4 = nullptr;
     char cand[900];
     size_t u = 0;
     cand[0] = 0;
@@ -2215,13 +2298,19 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
             // (2026-12-06: also an eye-sized texture with any indexed draw -- a nearly empty HUD, e.g. in Erewhon, drew only 2 into it
             // and the 4-draw minimum never picked it, so the HUD stayed unshifted all session.)
             // (ROW TRIM, 2026-12-18: an eye's height is the rows its view renders with two views trimmed -- EyeTall)
-            const bool eyeSized = bw && r.srvW[k] * 2 == bw && EyeTall(r.srvH[k], bh);
-            if ((real >= 4 || (eyeSized && real >= 1)) && r.srvRes[k] != pick && r.srvRes[k] != pick2)
+            // (COLUMN TRIM, 2026-12-20: or a column-trimmed view's width -- EyeWide; "Right eye" gives each view its own UI textures:
+            // two more picks, pick3 / pick4, while the column trim is on)
+            const bool eyeSized = bw && EyeWide(r.srvW[k], bw) && EyeTall(r.srvH[k], bh);
+            if ((real >= 4 || (eyeSized && real >= 1)) && r.srvRes[k] != pick && r.srvRes[k] != pick2 && r.srvRes[k] != pick3 && r.srvRes[k] != pick4)
             {
                 if (!pick)
                     pick = r.srvRes[k];
                 else if (!pick2)
                     pick2 = r.srvRes[k];
+                else if (g_colShift.load(std::memory_order_relaxed) && !pick3)
+                    pick3 = r.srvRes[k];
+                else if (g_colShift.load(std::memory_order_relaxed) && !pick4)
+                    pick4 = r.srvRes[k];
             }
         }
     }
@@ -2247,6 +2336,24 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
         else if (g_uiTarget2.load() == pick)
             g_uiTarget2.store(old != pick ? old : nullptr, std::memory_order_relaxed);
         g_uiTargetGen = gen;
+        // (COLUMN TRIM, 2026-12-20) the other view's UI textures ("Right eye": its own size), only while the column trim is on
+        if (g_colShift.load(std::memory_order_relaxed))
+        {
+            g_uiTarget3.store(pick3, std::memory_order_relaxed);
+            g_uiTarget4.store(pick4, std::memory_order_relaxed);
+            if (pick3)
+            {
+                static int colPickLogs = 0;
+                if (colPickLogs++ < 20)
+                    BPVR_LOG("hud per eye: column trim: UI textures %p, %p, %p, %p (the views have their own sizes)", static_cast<void*>(pick),
+                             static_cast<void*>(pick2), static_cast<void*>(pick3), static_cast<void*>(pick4));
+            }
+        }
+        else
+        {
+            g_uiTarget3.store(nullptr, std::memory_order_relaxed);
+            g_uiTarget4.store(nullptr, std::memory_order_relaxed);
+        }
     }
     // (2026-12-17, F3) THE SCENE'S LAY-IN: the pixel shaders of the non-indexed full-screen draws (3 or 6 vertices from 0, the
     // whole target as the viewport) into the UI target in this frame -- learnt only with no reticle layer composited in the
@@ -2264,7 +2371,7 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
         for (unsigned i = 0; i < n && quiet && ui; ++i)
         {
             const Rec& r = g_rec[i];
-            if ((r.kind != 'D' && r.kind != 'd') || r.a1 != 0 || (r.a0 != 3 && r.a0 != 6) || !r.ps || !r.rtRes || (r.rtRes != ui && r.rtRes != ui2))
+            if ((r.kind != 'D' && r.kind != 'd') || r.a1 != 0 || (r.a0 != 3 && r.a0 != 6) || !r.ps || !r.rtRes || (r.rtRes != ui && r.rtRes != ui2 && !IsUiTarget(r.rtRes)))
                 continue;
             if (std::fabs(r.x) > 2.0f || std::fabs(r.y) > 2.0f || std::fabs(r.w - static_cast<float>(r.rtW)) > 2.0f || std::fabs(r.h - static_cast<float>(r.rtH)) > 2.0f)
                 continue;
@@ -2535,7 +2642,37 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     const bool trimmed = stereo && stereo1 && !alternating && stereo::RowTrim(&topFrac) && topFrac > 0.0f && topFrac < 0.5f;
     const unsigned trimH =
         trimmed && height ? static_cast<unsigned>(std::lround(static_cast<double>(height) * (1.0 - static_cast<double>(topFrac)))) : 0u;
-    const bool shift2 = g_ready && trimmed && width > 0 && fr[3] - fr[2] > 0.1f;
+    // COLUMN TRIM (2026-12-20, g_colShift above): two views with some view's columns trimmed -- each view's place in its half and
+    // width, the main view's width (the layout's) -- turns the shared shift on too (its horizontal term per view, BeforeDraw).
+    bool colShift = false;
+    int colX0[2] = {}, colW[2] = {};
+    if (stereo && stereo1 && !alternating && stereo::ColumnTrim() && width > 0)
+    {
+        float uv[2][4];
+        int px[2][2];
+        colShift = stereo::ViewRect(0, uv[0], px[0]) && stereo::ViewRect(1, uv[1], px[1]) && px[0][0] > 16 && px[1][0] > 16;
+        for (int v = 0; v < 2 && colShift; ++v)
+        {
+            colX0[v] = static_cast<int>(std::lround(static_cast<double>(uv[v][0]) * (width / 2)));
+            colW[v] = px[v][0];
+        }
+    }
+    const bool shift2 = g_ready && (trimmed || colShift) && width > 0 && fr[3] - fr[2] > 0.1f;
+    // (COLUMN TRIM) the per-eye shift below maps each eye's whole half: the views' trimmed frusta widened back to it
+    if (colShift)
+    {
+        float* f[2] = {fr, fl};
+        for (int v = 0; v < 2; ++v)
+        {
+            float uv[4];
+            if (stereo::ViewRect(v, uv, nullptr) && uv[2] - uv[0] > 0.1f)
+            {
+                const float full = (f[v][1] - f[v][0]) / (uv[2] - uv[0]);
+                f[v][0] -= uv[0] * full;
+                f[v][1] = f[v][0] + full;
+            }
+        }
+    }
     bool on = false;
     float fx[2] = {}, fy = 0.0f;
     if (g_ready && settings::kHudPerEye && stereo && (aer ? haveEyes : stereo1 && !alternating) && hud && width > 0)
@@ -2584,6 +2721,14 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     g_fracY.store(fy, std::memory_order_relaxed);
     g_aerEye.store(on && aer ? (stamp.eye ^ 1) : -1, std::memory_order_relaxed);
     g_trimH.store(trimH, std::memory_order_relaxed);
+    for (int v = 0; v < 2; ++v) // (COLUMN TRIM: before the flag, so a reader that sees it on finds the values)
+    {
+        g_colX0[v].store(colX0[v], std::memory_order_relaxed);
+        g_colW[v].store(colW[v], std::memory_order_relaxed);
+    }
+    g_colWm.store(colW[0], std::memory_order_relaxed);
+    g_colHalfW.store(static_cast<int>(width / 2), std::memory_order_relaxed);
+    g_colShift.store(colShift && shift2, std::memory_order_relaxed);
     g_twoViewShift.store(shift2, std::memory_order_relaxed);
     g_on.store(on, std::memory_order_relaxed);
     // SHARED UI TARGET (2026-12-15, review HE-2): with two views the game draws its HUD into ONE eye-sized texture at full
@@ -2616,7 +2761,12 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         char trim[160] = "";
         if (shift2)
             snprintf(trim, sizeof(trim), "; two views, row trim: each view renders %u of %u rows -- the shared UI target moved %+.1f%% of its height, %+.1f%% "
-                     "of its width", trimH, height, fy * 100.0f, settings::kHudOffsetX);
+                     "of its width", trimH ? trimH : height, height, fy * 100.0f, settings::kHudOffsetX);
+        if (colShift) // (2026-12-20, COLUMN TRIM)
+            BPVR_LOG("hud per eye: two views, column trim: the left view renders columns %d..%d of its half, the right %d..%d (%u) -- the HUD laid out %d "
+                     "wide (the main view's) and drawn over a viewport that wide centred on each half's centre: left %+d, right %+d columns",
+                     colX0[0], colX0[0] + colW[0], colX0[1], colX0[1] + colW[1], width / 2, colW[0], static_cast<int>(width / 4) - colX0[0] - colW[0] / 2,
+                     static_cast<int>(width / 4) - colX0[1] - colW[0] / 2);
         BPVR_LOG("hud per eye: %s%s (left eye %+.1f%%, right eye %+.1f%% of the eye's width; %+.1f%% of its height; %s)%s", on ? "on" : "off",
                  on ? (aer ? ", alternating eye" : ", two views") : "", fx[0] * 100.0f, fx[1] * 100.0f, fy * 100.0f, depth, trim);
         // (2026-12-17, F4) The HUD up in the other mode than the last UI-target search ran in (AER switched with the HUD up, or
@@ -2650,9 +2800,35 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     {
         static bool lastStereo = false, lastAlt = false;
         static unsigned lastTrimH = 0;
-        if (stereo != lastStereo || alternating != lastAlt || trimH != lastTrimH)
+        // (2026-12-20, COLUMN TRIM: and the views' widths -- a change of them is handled as a row-trim change: the views' targets
+        // are re-made at the new sizes, the UI targets looked for again)
+        static int lastColW[2] = {};
+        const bool colChanged = colW[0] != lastColW[0] || colW[1] != lastColW[1];
+        if (stereo != lastStereo || alternating != lastAlt || trimH != lastTrimH || colChanged)
         {
             FlushRtvCache();
+            if (colChanged)
+            {
+                g_sharedShiftRes.store(nullptr, std::memory_order_relaxed);
+                g_uiTarget3.store(nullptr, std::memory_order_relaxed);
+                g_uiTarget4.store(nullptr, std::memory_order_relaxed);
+                if (lastStereo && stereo)
+                {
+                    g_uiTarget.store(nullptr, std::memory_order_relaxed);
+                    g_uiTarget2.store(nullptr, std::memory_order_relaxed);
+                }
+                if (on)
+                {
+                    passes = std::min(passes, 17);
+                    nextTry = now + 1500;
+                    static int colLogs = 0;
+                    if (colLogs++ < 20)
+                        BPVR_LOG("hud per eye: column trim now %d / %d columns (left / right view; was %d / %d): looking for the UI target again in 1.5 s",
+                                 colW[0], colW[1], lastColW[0], lastColW[1]);
+                }
+                lastColW[0] = colW[0];
+                lastColW[1] = colW[1];
+            }
             if (trimH != lastTrimH)
             {
                 // (2026-12-18, the review) No target counts as shifted until a draw at the new height is (TwoViewShifting). A change
@@ -3119,6 +3295,18 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
                      "(viewport not a half / whole), %lld full-screen left alone, %lld non-indexed shifted (5 s)",
                      ud, sh, shL, shR, shS, ne, full, nonIdx);
         }
+        // (2026-12-20, COLUMN TRIM) the shared-shift draws given their view's horizontal term, and those whose view wasn't known
+        {
+            const long long c0 = g_colShifted[0].exchange(0), c1 = g_colShifted[1].exchange(0), cn = g_colNoView.exchange(0);
+            static int colLines = 0;
+            if (on && (c0 || c1 || cn) && colLines < 60)
+            {
+                ++colLines;
+                BPVR_LOG("hud per eye: column trim (5 s): %lld HUD draws placed for the left view, %lld for the right, %lld with the view unknown (no "
+                         "horizontal term)",
+                         c0, c1, cn);
+            }
+        }
         // (2026-12-17, F5, log only) Present's prediction (stamp.eye ^ 1) on the UI draws against the eye of the frame being drawn
         // (taa::AerRenderEye, sampled 1 in 8 -- the comparison the switch rule reads; review) and the latest frame callback's (can
         // already be the next frame's when the render thread runs a frame behind).
@@ -3148,7 +3336,7 @@ bool TwoViewShifting()
         return false;
     ID3D11Resource* const shifted = g_sharedShiftRes.load(std::memory_order_relaxed);
     ID3D11Resource* const ui = g_uiTarget.load(std::memory_order_relaxed);
-    return ui && shifted && (shifted == ui || shifted == g_uiTarget2.load(std::memory_order_relaxed));
+    return ui && shifted && (shifted == ui || IsUiTarget(shifted)); // (2026-12-20, COLUMN TRIM: any of the UI textures)
 }
 
 } // namespace bpvr::hudeye

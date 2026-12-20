@@ -1947,34 +1947,81 @@ void PrepareSsbc(const float frusta[][4], int count)
 
 // SSBC AO: EYE'S FRUSTUM: every CSSetShader while the setting is on (culltrace.cpp), any thread -- the copy for the frustum
 // rendering now in place of the game's SSBC object, null = bind the game's.
-ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* cs)
+// (2026-12-20, COLUMN TRIM; user: "Trim the right eye's unused columns inside two-view ... build this") view: -1 at the bind
+// (CSSetShader), 0 / 1 at the Dispatch once culltrace.cpp has named the view from the bound cb_g_Pass (aerconst::PassView). At
+// the bind, two views whose frusta differ (the column trim: the right view off-centre across, or mirrored with "Both eyes") set
+// *perView and get the game's object for now -- the view is decided at the Dispatch. A view < 0 at the Dispatch (not known):
+// the game's AO for that pass (counted: "the two views' frusta differ").
+bool IsSsbc(ID3D11ComputeShader* cs)
 {
-    if (!cs || !settings::kSsbcFix)
-        return nullptr;
+    if (!cs)
+        return false;
     const int objects = g_ssbcGameCount.load(std::memory_order_acquire);
-    bool ssbc = false;
-    for (int k = 0; k < objects && !ssbc; ++k)
-        ssbc = g_ssbcGame[k].load(std::memory_order_relaxed) == cs;
-    if (!ssbc)
+    for (int k = 0; k < objects; ++k)
+        if (g_ssbcGame[k].load(std::memory_order_relaxed) == cs)
+            return true;
+    return false;
+}
+
+std::atomic<long long> g_ssbcBindsPerView[2] = {}; // (COLUMN TRIM: copies bound at the Dispatch, per view)
+
+ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* cs, int view, bool* perView)
+{
+    if (perView)
+        *perView = false;
+    if (!cs || !settings::kSsbcFix || !IsSsbc(cs))
         return nullptr;
     float fr[4] = {}, x = 0.0f, y = 0.0f;
     bool aer = false;
     uint64_t key = 0;
-    if (!g_ssbcReady.load(std::memory_order_acquire) || !stereo::ViewFrustum(0, fr, &aer) || !SsbcLiterals(fr, &x, &y, &key) || key == kSsbcGameKey)
+    if (!g_ssbcReady.load(std::memory_order_acquire) || !stereo::ViewFrustum(0, fr, &aer))
     {
-        g_ssbcBindsGame.fetch_add(1, std::memory_order_relaxed); // (no copies at all, no stereo, or a centred frustum)
+        g_ssbcBindsGame.fetch_add(1, std::memory_order_relaxed); // (no copies at all, no stereo)
         return nullptr;
     }
     if (!aer)
     {
-        // Two-view: which view's pass this is can't be told here -- the copy only while both views render the same frustum.
         float fr1[4] = {}, x1 = 0.0f, y1 = 0.0f;
-        uint64_t key1 = 0;
-        if (!stereo::ViewFrustum(1, fr1, nullptr) || !SsbcLiterals(fr1, &x1, &y1, &key1) || key1 != key)
+        uint64_t key0 = 0, key1 = 0;
+        const bool ok0 = SsbcLiterals(fr, &x, &y, &key0);
+        const bool ok1 = stereo::ViewFrustum(1, fr1, nullptr) && SsbcLiterals(fr1, &x1, &y1, &key1);
+        if (!ok0 || !ok1)
         {
-            g_ssbcBindsDiffer.fetch_add(1, std::memory_order_relaxed);
+            g_ssbcBindsGame.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
+        if (key1 != key0)
+        {
+            // Two-view, the frusta differ: the view decides (COLUMN TRIM, above).
+            if (view < 0)
+            {
+                if (perView)
+                    *perView = true;
+                else
+                    g_ssbcBindsDiffer.fetch_add(1, std::memory_order_relaxed);
+                return nullptr;
+            }
+            if (view > 1)
+            {
+                g_ssbcBindsDiffer.fetch_add(1, std::memory_order_relaxed);
+                return nullptr;
+            }
+            key = view == 0 ? key0 : key1;
+            x = view == 0 ? x : x1;
+            y = view == 0 ? y : y1;
+        }
+        else
+            key = key0;
+    }
+    else if (!SsbcLiterals(fr, &x, &y, &key))
+    {
+        g_ssbcBindsGame.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    if (key == kSsbcGameKey)
+    {
+        g_ssbcBindsGame.fetch_add(1, std::memory_order_relaxed); // (a centred frustum: the game's own)
+        return nullptr;
     }
     const int i = FindSsbcCopy(key);
     ID3D11ComputeShader* copy = i >= 0 ? g_ssbcCopy[i].copy.load(std::memory_order_relaxed) : nullptr;
@@ -1984,6 +2031,8 @@ ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* cs)
         return nullptr;
     }
     g_ssbcBindsCopy.fetch_add(1, std::memory_order_relaxed);
+    if (view >= 0 && view < 2)
+        g_ssbcBindsPerView[view].fetch_add(1, std::memory_order_relaxed); // (COLUMN TRIM: swapped in at the Dispatch)
     g_ssbcLastKey.store(key, std::memory_order_relaxed);
     return copy;
 }
@@ -2417,6 +2466,12 @@ void Frame()
                          "the frustum, %lld the two views' frusta differ); %d copies made this session, %d failed%s",
                          withCopy, lit, withGame + noCopy + differ, withGame, noCopy, differ, copies, entries - copies,
                          logs == 400 ? " -- the last of these lines this session" : "");
+            // (2026-12-20, COLUMN TRIM) the copies chosen per view at the Dispatch (the views' frusta differ)
+            const long long pv0 = g_ssbcBindsPerView[0].exchange(0), pv1 = g_ssbcBindsPerView[1].exchange(0);
+            if (settings::kSsbcFix && (pv0 || pv1 || differ) && logs < 400)
+                BPVR_LOG("AO (SSBC) eye's frustum, column trim (10 s): the views' frusta differ -- copy chosen at the Dispatch by the bound cb_g_Pass: left view "
+                         "%lld, right view %lld; view unknown (the game's AO) %lld",
+                         pv0, pv1, differ);
             }
             ran = binds > 0;
             char* note = settings::gSsbcNote;

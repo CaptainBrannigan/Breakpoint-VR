@@ -33,6 +33,14 @@ bool ViewFrustum(int view, float out[4], bool* alternating);
 // ROW TRIM (2026-12-18; settings::kTrimRows): true while the latest stereo frame (the same 250 ms as ViewFrustum) is two-view
 // with its top rows trimmed; *topFrac = the rows above each view's rectangle / the output's height (k / H). Any thread.
 bool RowTrim(float* topFrac);
+// COLUMN TRIM (2026-12-20; settings::kTrimColumns; user: "Trim the right eye's unused columns inside two-view ... build this").
+// ViewRect: true while the latest stereo frame (ViewFrustum's 250 ms) is two-view; uv = the part of its half view `view` renders
+// (u0, v0, u1, v1 fractions of the half: 0, 0, 1, 1 = all; v0 = the row trim's k / H), px = its pixel size (w, h). Either may be
+// null. ColumnTrim: true while some view's columns are trimmed. ViewForWidth: the view whose pixel width is w (within 1.5 px)
+// while the column trim is on, -1 when neither or both. Any thread.
+bool ViewRect(int view, float uv[4], int px[2]);
+bool ColumnTrim();
+int ViewForWidth(float w);
 // WORLD TO TRACKING (BODY SLOTS' view, any thread): a game-world point and rotation into SteamVR's tracking space, by this
 // frame's controller placement inverted (the hands land where the controllers are). False before stereo has run.
 bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3], float rot[4]);

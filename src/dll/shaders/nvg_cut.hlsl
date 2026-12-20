@@ -59,6 +59,9 @@ cbuffer Circle : register(b13)
     float4 lensR;
     float4 mode;  // x: the eye if known (alternating eye), -1 = from the view counter; y: swap the eyes; z: this target's clears a
                   // frame; w: its counter slot (0-7)
+    float4 cols;  // (2026-12-20, COLUMN TRIM; user: "Trim the right eye's unused columns inside two-view ... build this") per eye,
+                  // the eye's virtual full-half frame across: its left edge and width as fractions of vp's width (.xy the left
+                  // eye's, .zw the right's; 0, 1 = vp itself) -- a column-trimmed view's viewport is only the columns it renders
 };
 Buffer<uint> viewClears : register(t127);
 
@@ -81,11 +84,12 @@ CircleV CircleVS(uint id : SV_VertexID)
         const uint k = max((uint)mode.z, 1u);
         eye = n == 0 ? 0 : (int)min(1u, ((n - 1) * 2) / k);
     }
+    const float2 frameX = eye == 0 ? cols.xy : cols.zw; // (COLUMN TRIM: the view's own frame -- before the lens swap)
     if (mode.y > 0.5)
         eye = 1 - eye;
     const float4 lens = eye == 0 ? lensL : lensR;
     const float r = lens.w > 0.5 ? lens.z * 0.01 * vp.w : 0;
-    const float2 c = float2(vp.x + vp.z * (0.5 + lens.x * 0.01), vp.y + vp.w * (0.5 - lens.y * 0.01));
+    const float2 c = float2(vp.x + vp.z * (frameX.x + frameX.y * (0.5 + lens.x * 0.01)), vp.y + vp.w * (0.5 - lens.y * 0.01));
     const float2 p = c + kCorner[id % 6] * (r + 1);
     CircleV o;
     o.pos = float4((p.x - vp.x) / vp.z * 2 - 1, 1 - (p.y - vp.y) / vp.w * 2, 0, 1);
