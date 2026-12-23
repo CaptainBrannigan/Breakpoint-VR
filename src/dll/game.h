@@ -157,6 +157,7 @@ void ResetHeadBoneIkNeutral();                                                  
 // whether the body is decoupled from the view (HEAD DIRECTION).
 bool HeadBoneAnimRotation(float q[4], float* bodyYaw = nullptr, bool* decoupled = nullptr, int* baseKind = nullptr, float seatView[4] = nullptr, float frameRotUsed[4] = nullptr); // (baseKind: 0 animated head, 1 on foot decoupled, 2 the seat frame; frameRotUsed: the character rotation they were placed with)
 bool HeadBoneFrameRotation(float q[4]); // (the character rotation this frame callback placed the Head bone with)
+float HbAnimBoostShare(); // ACTION HEAD FRAME (2026-12-23): the full-animation boost's share now, 0..1 (0 when stale)
 bool HeadBoneBodyYaw(float* yaw); // HEAD DIRECTION: the chest's world yaw, when decoupled -- the game camera is steered there
 bool HeadBoneIkReach(float* metres); // BODY FOLLOWS (head bone): the head's horizontal reach in the body IK
 // HEAD POSITION LAG + HEAD HEIGHT CHECK (2026-12-17; stereo.cpp, settings::kHbHeadPosLagFix): what the last head bone solve

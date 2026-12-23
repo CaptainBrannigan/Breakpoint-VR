@@ -210,7 +210,15 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     if (stereo::CameraSteer(&steerX, &steerY))
     {
         pad.sThumbRX = ToThumb(steerX);
-        pad.sThumbRY = ToThumb(steerY);
+        if (settings::kThirdPersonMode)
+        {
+            // THIRD PERSON PITCH (2026-12-23, user: "Third person shouldn't have pitch input from headlook, only controller"):
+            // the steer leaves the pitch alone there -- the player's own right stick y passes through.
+            SHORT unusedX = 0;
+            apply(0.0f, vr.turnY, &unusedX, &pad.sThumbRY);
+        }
+        else
+            pad.sThumbRY = ToThumb(steerY);
     }
     else
         apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
@@ -842,7 +850,7 @@ HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* swapChain, UINT sync, UI
     return hr;
 }
 
-// ---- A swap chain buffer larger than the window (kRenderScale, windowed only) ----
+// ---- A swap chain buffer at SteamVR's per-eye size, not the window's (windowed only; 2026-12-23, before: kRenderScale) ----
 // Only a request for the window's own size (or 0 = "the window's size") is enlarged, so a buffer that is already
 // enlarged is never enlarged again. Windows scales the larger buffer down into the window for the desktop.
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -853,17 +861,101 @@ CreateSwapChainFn g_createSwapChain = nullptr;
 CreateSwapChainForHwndFn g_createSwapChainForHwnd = nullptr;
 ResizeBuffersFn g_resizeBuffers = nullptr;
 
-// (2026-12-19, FRAME-SEQUENTIAL: TWO-VIEW EYE SIZE, settings.h) the buffer's scale per axis: the frame-sequential pair when
-// it is in force this session, else the render scale on both axes.
-bool FseqSized() { return settings::gFseqScaleX != 1.0f || settings::gFseqScaleY != 1.0f; }
-float BufScaleX() { return FseqSized() ? settings::gFseqScaleX : settings::gActiveRenderScale; }
-float BufScaleY() { return FseqSized() ? settings::gFseqScaleY : settings::gActiveRenderScale; }
-bool BufEnlarged() { return FseqSized() || settings::gActiveRenderScale > 1.0f; }
+// RESOLUTION FROM STEAMVR'S REQUEST (2026-12-23; user: "We need the render scale to account for the current monitor resolution, as
+// not everyone has 4k monitors" ... "make resolution based on the requested SteamVR resolution" ... "It would be easiest to
+// understand if we leave render scale at 1 and simply use steamvr's resolution slider to dictate per eye size"; settings.h).
+// The buffer's ABSOLUTE size is chosen once, at the first request for the window's size (the swap chain's creation, game thread),
+// and latched for the session -- every later call (ResizeBuffers, the engine's window-size call) gets the same size; a restart
+// applies a new SteamVR slider value (live resizes broke the engine's sizes, 2026-11-25):
+//  - SteamVR's recommended per-eye size E (vr_runtime.cpp; VR is wanted early for it, and this waits up to 6 s): two views
+//    2 x Ew by Eh, frame-sequential Ew by Eh. Even pixel counts; a side over D3D11's 16384 scales both down (the aspect kept).
+//  - not known in time (SteamVR not running, slow to connect): the old way -- the window x Render scale (frame-sequential:
+//    width x scale / 2, height x scale), the same 16384 limit. Here the latched thing is the per-axis scale (as before), so a
+//    second window -- or a window-size change -- gets its own window x scale.
+// Then settings::gBufScaleX / Y = the buffer's size over the window's client size, per axis (the consumers' view of it).
+std::mutex g_sizeMutex;
+bool g_sizeLatched = false;                  // (under g_sizeMutex)
+bool g_sizeFallback = false;                 // (written once under g_sizeMutex, before g_sizeLatched's readers use it)
+float g_fallbackSX = 1.0f, g_fallbackSY = 1.0f; // (fallback: the latched per-axis scale)
+std::atomic<UINT> g_latchW{0}, g_latchH{0};  // the buffer's size for the window below
+std::atomic<UINT> g_scaleWinW{0}, g_scaleWinH{0}; // the window client size gBufScaleX / Y are against
+double g_vrW = 0.0, g_vrH = 0.0;              // (SteamVR's: the wanted buffer size, written once like g_sizeFallback)
 
+// w x h made a valid back buffer: a side over D3D11's 16384 scales both down (the aspect kept; logged once), even pixel counts;
+// nothing usable -> the window's own size.
+void FitBuffer(double w, double h, UINT cw, UINT ch, UINT* bw, UINT* bh)
+{
+    if (w > 16384.0 || h > 16384.0)
+    {
+        const double k = 16384.0 / (w > h ? w : h);
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            BPVR_LOG("resolution: %.0fx%.0f is over D3D11's 16384 px per side: x%.3f on both axes", w, h, k);
+        }
+        w *= k;
+        h *= k;
+    }
+    *bw = static_cast<UINT>(w + 0.5) & ~1u;
+    *bh = static_cast<UINT>(h + 0.5) & ~1u;
+    if (*bw > 16384)
+        *bw = 16384;
+    if (*bh > 16384)
+        *bh = 16384;
+    if (*bw < 2 || *bh < 2)
+    {
+        *bw = cw;
+        *bh = ch;
+    }
+}
+
+// The size's source, chosen on the first call (under g_sizeMutex). cw x ch = the window's client size now.
+void LatchBufferSize(UINT cw, UINT ch)
+{
+    std::lock_guard<std::mutex> lock(g_sizeMutex);
+    if (g_sizeLatched)
+        return;
+    g_sizeLatched = true;
+    const bool fseq = settings::FrameSeqWanted();
+    uint32_t ew = 0, eh = 0;
+    vr::WantForResolution();
+    const unsigned long long t0 = GetTickCount64();
+    while (!vr::RecommendedEyeSize(&ew, &eh) && GetTickCount64() - t0 < 6000)
+        Sleep(50);
+    const unsigned long long waited = GetTickCount64() - t0;
+    if (ew && eh)
+    {
+        g_vrW = fseq ? ew : 2u * ew;
+        g_vrH = eh;
+        UINT bw = 0, bh = 0;
+        FitBuffer(g_vrW, g_vrH, cw, ch, &bw, &bh);
+        const UINT pw = fseq ? bw : bw / 2; // per eye
+        BPVR_LOG("resolution: SteamVR recommends %ux%u per eye (after %llu ms); x1 -> back buffer %ux%u (per eye %ux%u, %s) on a %ux%u window",
+                 ew, eh, waited, bw, bh, pw, bh, fseq ? "frame-sequential: one eye a buffer" : "two views side by side", cw, ch);
+        snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote), "%ux%u per eye (SteamVR's resolution; restart after changing it)",
+                 pw, bh);
+        vr::SetSizedEyeSize(ew, eh); // (after the note: the worker's own note follows it)
+        return;
+    }
+    g_sizeFallback = true;
+    const float s = settings::kRenderScale > 0.1f ? settings::kRenderScale : 1.0f;
+    g_fallbackSX = fseq ? s * 0.5f : s;
+    g_fallbackSY = s;
+    UINT bw = 0, bh = 0;
+    FitBuffer(cw * static_cast<double>(g_fallbackSX), ch * static_cast<double>(g_fallbackSY), cw, ch, &bw, &bh);
+    const UINT pw = fseq ? bw : bw / 2;
+    BPVR_LOG("resolution: SteamVR's size not known at swap-chain creation (waited %llu ms): window x RenderScale used -- %ux%u window "
+             "x%.2f%s -> back buffer %ux%u (per eye %ux%u). Start SteamVR before the game for its size.",
+             waited, cw, ch, s, fseq ? " (frame-sequential: width x scale / 2)" : "", bw, bh, pw, bh);
+    snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote),
+             "%ux%u per eye: FALLBACK (SteamVR not ready at launch) -- start SteamVR first", pw, bh);
+    vr::SetSizedEyeSize(0, 0); // (after the note, as above)
+}
+
+// The swap chain's size for a request for the window's size: the latched size, and gBufScaleX / Y against this window.
 bool ScaleToWindow(HWND hwnd, UINT* w, UINT* h, const char* what)
 {
-    if (!BufEnlarged())
-        return false;
     RECT client{};
     if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0)
         return false;
@@ -874,23 +966,24 @@ bool ScaleToWindow(HWND hwnd, UINT* w, UINT* h, const char* what)
         BPVR_LOG("%s %ux%u: not the window's size (%ux%u), left as is", what, *w, *h, cw, ch);
         return false;
     }
-    // (2026-12-14, user: "remove the render scale cap" -- the dashboard went to 2.0. Now only D3D11's 16384 px per side
-    // limits it: a scale past that for this window is lowered to the largest that fits, for the whole session, instead of
-    // leaving the buffer at the window's size.)
-    {
-        const UINT longest = cw > ch ? cw : ch;
-        if (!FseqSized() && longest && static_cast<float>(longest) * settings::gActiveRenderScale > 16384.0f)
-        {
-            const float fit = std::floor(16384.0f / static_cast<float>(longest) * 100.0f) / 100.0f;
-            BPVR_LOG("%s: render scale %.2f would need a buffer over the GPU's 16384 px per side for a %ux%u window: x%.2f used", what,
-                     settings::gActiveRenderScale, cw, ch, fit);
-            settings::gActiveRenderScale = fit;
-        }
-    }
-    UINT sw = static_cast<UINT>(cw * BufScaleX() + 0.5f) & ~1u, sh = static_cast<UINT>(ch * BufScaleY() + 0.5f) & ~1u;
-    if (sw > 16384 || sh > 16384 || sw < 2 || sh < 2)
+    LatchBufferSize(cw, ch);
+    UINT sw = 0, sh = 0;
+    if (g_sizeFallback)
+        FitBuffer(cw * static_cast<double>(g_fallbackSX), ch * static_cast<double>(g_fallbackSY), cw, ch, &sw, &sh);
+    else
+        FitBuffer(g_vrW, g_vrH, cw, ch, &sw, &sh);
+    if (sw < 2 || sh < 2)
         return false;
-    BPVR_LOG("%s: %ux%u window -> %ux%u buffer (x%.2f wide, x%.2f tall)", what, cw, ch, sw, sh, BufScaleX(), BufScaleY());
+    g_latchW.store(sw);
+    g_latchH.store(sh);
+    // (the window-size call below reads these: scales first, then the window they are against)
+    settings::gBufScaleX = static_cast<float>(sw) / static_cast<float>(cw);
+    settings::gBufScaleY = static_cast<float>(sh) / static_cast<float>(ch);
+    g_scaleWinW.store(cw);
+    g_scaleWinH.store(ch);
+    BPVR_LOG("%s: %ux%u window -> %ux%u buffer (x%.3f wide, x%.3f tall)", what, cw, ch, sw, sh, settings::gBufScaleX, settings::gBufScaleY);
+    if (sw == cw && sh == ch && *w == cw && *h == ch)
+        return false; // (already the window's size: the request as it is)
     *w = sw;
     *h = sh;
     return true;
@@ -952,13 +1045,17 @@ BOOL WINAPI HookedEngineWindowRect(HWND hwnd, LPRECT rect)
 {
     BOOL ok = g_getWindowRectFn(hwnd, rect);
     const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    if (ok && rect && BufEnlarged() && g_swapChainWindowed.load() && reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + kWindowRectReturn)
+    // (RESOLUTION FROM STEAMVR'S REQUEST, 2026-12-23: only once the size is latched -- before the swap chain is made the engine is
+    // told the window's own size, and its per-frame check follows the buffer from the next frame. The window the scales are against
+    // gets the latched size exactly (no float round trip); another size, scaled per axis as before.)
+    if (ok && rect && settings::BufResized() && g_swapChainWindowed.load() && reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + kWindowRectReturn)
     {
         const LONG w = rect->right - rect->left, h = rect->bottom - rect->top;
         if (w > 0 && h > 0)
         {
-            rect->right = rect->left + static_cast<LONG>(static_cast<UINT>(w * BufScaleX() + 0.5f) & ~1u);
-            rect->bottom = rect->top + static_cast<LONG>(static_cast<UINT>(h * BufScaleY() + 0.5f) & ~1u);
+            const bool same = static_cast<UINT>(w) == g_scaleWinW.load() && static_cast<UINT>(h) == g_scaleWinH.load();
+            rect->right = rect->left + static_cast<LONG>(same ? g_latchW.load() : static_cast<UINT>(w * settings::gBufScaleX + 0.5f) & ~1u);
+            rect->bottom = rect->top + static_cast<LONG>(same ? g_latchH.load() : static_cast<UINT>(h * settings::gBufScaleY + 0.5f) & ~1u);
         }
     }
     return ok;
@@ -1060,7 +1157,8 @@ bool InstallPresent()
     //  2. the night vision's shader creation hooks (before the game makes its engine shaders);
     //  3. the other d3d11 hooks (readback, render size, HUD per eye, sun tiles, culling trace) -- they enable their own;
     //  4. Present last, in a pass of its own: as before, nothing presents through us before every installer has run.
-    if (BufEnlarged())
+    // (RESOLUTION FROM STEAMVR'S REQUEST, 2026-12-23: always -- the size is only known when the swap chain is made, and SteamVR's
+    // eye size is rarely the window's. Before: only with a render scale over 1 loaded.)
     {
         HookAt(resizeBuffers, reinterpret_cast<void*>(&HookedResizeBuffers), reinterpret_cast<void**>(&g_resizeBuffers), "ResizeBuffers");
         HookAt(createSwapChain, reinterpret_cast<void*>(&HookedCreateSwapChain), reinterpret_cast<void**>(&g_createSwapChain),

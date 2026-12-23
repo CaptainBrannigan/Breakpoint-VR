@@ -1756,7 +1756,7 @@ void OnPresent(ID3D11Device* device, const vr::FrameStamp& stamp, unsigned bbW, 
     }
     // The note while the worker isn't passing stereo images (menus, loading, stereo off): the worker writes it otherwise.
     if (settings::kFrameSynthesis != 0 && settings::FrameSeqWanted() && !g_failed.load())
-        SetNote("not with Frame-sequential (two textures)"); // (FRAME-SEQUENTIAL, 2026-12-19: Wanted above)
+        SetNote("not with AER / Stereo (two textures)"); // (FRAME-SEQUENTIAL, 2026-12-19: Wanted above; 2026-12-23: method names)
     else if (now - g_lastWorkerTick.load(std::memory_order_relaxed) > 1000)
     {
         if (!Wanted())

@@ -18,6 +18,15 @@ namespace bpvr::vr {
 void Start();                  // once, from the DLL's init thread
 void SetWanted(bool wanted);   // any thread
 bool IsConnected();
+// RESOLUTION FROM STEAMVR'S REQUEST (2026-12-23; user: "make resolution based on the requested SteamVR resolution" ... "It would
+// be easiest to understand if we leave render scale at 1 and simply use steamvr's resolution slider to dictate per eye size").
+// WantForResolution: the swap chain's creation (hooks.cpp) asks for the connection before the first Present, so SteamVR's
+// per-eye size can be read in time. RecommendedEyeSize: GetRecommendedRenderTargetSize as last read (its resolution slider
+// included), false until connected once. SetSizedEyeSize: the per-eye size the swap chain was latched at (0 x 0 = the
+// fallback); the worker compares SteamVR's size with it every 2 s and puts "restart to apply" in settings::gResolutionNote.
+void WantForResolution();
+bool RecommendedEyeSize(uint32_t* w, uint32_t* h);
+void SetSizedEyeSize(uint32_t w, uint32_t h);
 
 // Newest head pose from WaitGetPoses, SteamVR tracking space (column-major 3x4).
 struct HeadSample

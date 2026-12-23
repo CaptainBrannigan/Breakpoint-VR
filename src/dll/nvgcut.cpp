@@ -1075,9 +1075,31 @@ ID3D11DepthStencilView* SplitDsv(UINT w, UINT h)
 
 bool LensSplitDraw(ID3D11DeviceContext* c, ID3D11PixelShader* outside, ID3D11PixelShader* inside, UINT count, UINT start, DrawFn original, int aerEye)
 {
-    if ((!outside && !inside) || !original || !g_made.load(std::memory_order_relaxed) || !settings::kNvgLensCut || !settings::gNvgModelKey ||
-        !AnyLensOn(aerEye))
+    if ((!outside && !inside) || !original || !g_made.load(std::memory_order_relaxed) || !settings::kNvgLensCut || !settings::gNvgModelKey)
         return false;
+    // AER, THIS EYE'S LENS OFF (2026-12-23, user: "In AER the eye that has an nvg lens turned off is receiving the nvg effect"). One eye a
+    // frame: with this frame's eye's lens off, the split was skipped -- and the game's own draw is the NV variant over the whole eye. In
+    // two views the split runs whenever either lens is on and the off eye's circle has radius 0 (normal lighting everywhere); here the
+    // same: the normal variant over the whole eye while the other eye's lens is on. (Both lenses off: the game's draw, as before.
+    // The thermal fill -- outside null -- is the normal scene already: nothing to do.)
+    if (!AnyLensOn(aerEye))
+    {
+        if (aerEye < 0 || !outside || !AnyLensOn(-1))
+            return false;
+        ID3D11PixelShader* nvPs = nullptr;
+        c->PSGetShader(&nvPs, nullptr, nullptr);
+        c->PSSetShader(outside, nullptr, 0);
+        original(c, count, start); // the whole eye: the normal lighting
+        c->PSSetShader(nvPs, nullptr, 0);
+        if (nvPs)
+            nvPs->Release();
+        static std::atomic<bool> toldOff{false};
+        if (!toldOff.exchange(true))
+            BPVR_LOG("nv through the lenses: AER -- the %s eye's lens is off: its lighting pass drawn normal over the whole eye (2026-12-23)",
+                     (aerEye ^ (settings::kNvgLensSwapEyes ? 1 : 0)) == 0 ? "left" : "right");
+        g_splits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     const int slot = g_lensSlot.load(std::memory_order_relaxed);
     if (aerEye < 0 && slot < 0)
         return false; // (two views: no circle written yet -- the eye can't be picked)

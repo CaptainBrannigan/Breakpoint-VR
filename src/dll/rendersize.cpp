@@ -320,9 +320,9 @@ void OnPresent(unsigned backBufferWidth, unsigned backBufferHeight)
     // Against the output: in stereo each eye gets half the back buffer's width.
     const float perEyeW = backBufferWidth * 0.5f;
     BPVR_LOG("render size: the game renders the scene at %ux%u (G-buffer). Back buffer %ux%u, half of it %.0fx%u; "
-             "the game's supersampling %.2f, render scale %.2f",
+             "the game's supersampling %.2f, buffer vs window x%.3f wide x%.3f tall (2026-12-23: SteamVR's per-eye size; %s)",
              w, h, backBufferWidth, backBufferHeight, perEyeW, backBufferHeight, game::CurrentSupersampling(),
-             settings::gActiveRenderScale);
+             settings::gBufScaleX, settings::gBufScaleY, settings::gResolutionNote);
 }
 
 } // namespace bpvr::rendersize

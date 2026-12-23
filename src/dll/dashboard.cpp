@@ -26,6 +26,9 @@ constexpr int kColumnX[kColumnCount] = {30, 815, 1600};
 constexpr int kColumnWidth = 755;
 constexpr int kHeaderHeight = 42, kRowHeight = 36, kButtonWidth = 52, kButtonGap = 6, kToggleWidth = 120;
 constexpr int kLockWidth = 96, kResetWidth = 72; // (2026-12-14) the inline LOCK / RESET buttons (settings::Entry::lock / reset)
+// SUB-SECTIONS (settings::GroupIsSub, 2026-12-23, DASHBOARD REORGANISED): a smaller heading, the heading and rows indented; back in
+// the parent group after one, no second heading.
+constexpr int kSubHeaderHeight = 34, kSubIndent = 28;
 const char* const kColumnTitles[kColumnCount] = {"Technical", "Body", "Weapons and in-game"};
 // Each column scrolls on its own when its settings don't fit: the thumbstick / wheel over it, or its scroll bar (drag
 // the thumb, click the track to page).
@@ -263,10 +266,24 @@ void DrawButton(Canvas& c, const RECT& r, const char* text, HFONT f, COLORREF co
     c.Text(text, r, f, kText, DT_CENTER);
 }
 
+// SUB-SECTIONS: the heading a group change gets -- 0 none (untitled, or back in the parent after a sub-section), 1 a group's,
+// 2 a sub-section's. parent = the last group that isn't a sub-section, in this column.
+int HeadingKind(const char* last, const char* parent, const char* group)
+{
+    if (!group[0])
+        return 0; // (untitled: no header)
+    if (settings::GroupIsSub(group))
+        return 2;
+    if (last && settings::GroupIsSub(last) && parent && strcmp(parent, group) == 0)
+        return 0;
+    return 1;
+}
+
 // Each column's height: a header per group, a row per setting (the same walk DrawMenu does).
 void MeasureColumns()
 {
     const char* lastGroup[kColumnCount] = {};
+    const char* parentGroup[kColumnCount] = {};
     int gridPos[kColumnCount] = {};
     for (ScrollState& s : g_scroll)
         s.content = 0;
@@ -278,8 +295,10 @@ void MeasureColumns()
         const int col = static_cast<int>(e.column);
         if (!lastGroup[col] || strcmp(lastGroup[col], e.group) != 0)
         {
-            if (e.group[0]) // (untitled: no header)
-                g_scroll[col].content += kHeaderHeight;
+            const int heading = HeadingKind(lastGroup[col], parentGroup[col], e.group);
+            g_scroll[col].content += heading == 1 ? kHeaderHeight : heading == 2 ? kSubHeaderHeight : 0;
+            if (!settings::GroupIsSub(e.group))
+                parentGroup[col] = e.group;
             lastGroup[col] = e.group;
             gridPos[col] = 0;
         }
@@ -322,7 +341,7 @@ void DrawScrollBar(Canvas& c, int col)
 void DrawMenu(Canvas& c)
 {
     static HFONT title = MakeFont(34, FW_BOLD), column = MakeFont(28, FW_BOLD), header = MakeFont(24, FW_BOLD),
-                 row = MakeFont(22, FW_NORMAL), small = MakeFont(18, FW_NORMAL);
+                 row = MakeFont(22, FW_NORMAL), small = MakeFont(18, FW_NORMAL), subHeader = MakeFont(21, FW_BOLD);
     g_hits.clear();
     MeasureColumns();
     RECT all{0, 0, kWidth, kHeight};
@@ -331,14 +350,29 @@ void DrawMenu(Canvas& c)
     c.Fill(all, kBackground);
     RECT t{kColumnX[0], 0, kWidth - 30, kTitleHeight};
     c.Text("Breakpoint VR settings", t, title, kAccent, DT_LEFT);
-    RECT hint{kColumnX[0] + 420, 0, kWidth - 30, kTitleHeight};
-    c.Text("Changes apply and save immediately. A long column scrolls: thumbstick over it, or its bar", hint, small, kDim,
-           DT_LEFT);
+    // RESTART BANNER (2026-12-23, settings.h RestartReasons): yellow across the top while anything needs a game restart.
+    char restart[256];
+    settings::RestartReasons(restart, sizeof(restart));
+    if (restart[0])
+    {
+        RECT band{kColumnX[0] + 400, 6, kWidth - 20, kTitleHeight - 6};
+        c.Fill(band, RGB(255, 205, 0));
+        char text[320];
+        snprintf(text, sizeof(text), "  RESTART THE GAME TO APPLY: %s", restart);
+        c.Text(text, band, header, RGB(0, 0, 0), DT_LEFT);
+    }
+    else
+    {
+        RECT hint{kColumnX[0] + 420, 0, kWidth - 30, kTitleHeight};
+        c.Text("Changes apply and save immediately. A long column scrolls: thumbstick over it, or its bar", hint, small, kDim,
+               DT_LEFT);
+    }
 
     int y[kColumnCount];
     int width[kColumnCount];
     RECT area[kColumnCount];
     const char* lastGroup[kColumnCount] = {};
+    const char* parentGroup[kColumnCount] = {}; // (SUB-SECTIONS)
     int parity[kColumnCount] = {};
     int gridPos[kColumnCount] = {}, gridTop[kColumnCount] = {};
     for (int col = 0; col < kColumnCount; ++col)
@@ -355,17 +389,23 @@ void DrawMenu(Canvas& c)
             continue;
         const settings::Entry& e = settings::EntryAt(i);
         const int col = static_cast<int>(e.column);
-        const int x = kColumnX[col];
-        const int w = width[col];
+        // (SUB-SECTIONS: a sub-section's heading and rows indented)
+        const int indent = settings::GroupIsSub(e.group) ? kSubIndent : 0;
+        const int x = kColumnX[col] + indent;
+        const int w = width[col] - indent;
         c.Clip(&area[col]);
         g_clip = area[col];
         if (!lastGroup[col] || strcmp(lastGroup[col], e.group) != 0)
         {
-            RECT h{x, y[col] + 6, x + w, y[col] + kHeaderHeight};
-            if (e.group[0] && h.bottom > kContentTop && h.top < kContentBottom)
-                c.Text(e.group, h, header, kAccent, DT_LEFT);
-            if (e.group[0]) // (an untitled group -- the view profile's -- has no header)
-                y[col] += kHeaderHeight;
+            // (an untitled group -- the view profile's -- has no header; nor the parent group again after a sub-section)
+            const int heading = HeadingKind(lastGroup[col], parentGroup[col], e.group);
+            const int hh = heading == 1 ? kHeaderHeight : heading == 2 ? kSubHeaderHeight : 0;
+            RECT h{x, y[col] + 6, x + w, y[col] + hh};
+            if (heading != 0 && h.bottom > kContentTop && h.top < kContentBottom)
+                c.Text(e.group, h, heading == 2 ? subHeader : header, kAccent, DT_LEFT);
+            y[col] += hh;
+            if (!settings::GroupIsSub(e.group))
+                parentGroup[col] = e.group;
             lastGroup[col] = e.group;
             parity[col] = 0;
             gridPos[col] = 0;
@@ -443,16 +483,24 @@ void DrawMenu(Canvas& c)
         if (!toggle)
             snprintf(value, sizeof(value), "%.*f %s", e.kind == settings::Kind::Float ? e.decimals : 0, v, e.unit);
         // INLINE CONTROLS (settings::Entry::lock / reset): left of the step buttons; the value moves left of them.
-        const bool hasLock = !toggle && e.lock, hasReset = !toggle && e.reset;
+        // (2026-12-23, settings::Entry::lockIsToggle: the lock is the row's own ON / OFF, drawn left of the value instead.)
+        const bool hasOnOff = !toggle && e.lock && e.lockIsToggle;
+        const bool hasLock = !toggle && e.lock && !e.lockIsToggle, hasReset = !toggle && e.reset;
         const int controlsLeft = buttonsLeft - (hasLock ? kLockWidth + kButtonGap : 0) - (hasReset ? kResetWidth + kButtonGap : 0);
         const int valueLeft = toggle ? buttonsLeft : controlsLeft - 12 - c.TextWidth(value, row);
-        RECT label{x + 12, r.top, valueLeft - 12, r.bottom};
+        const int labelRight = hasOnOff ? valueLeft - 12 - kToggleWidth : valueLeft; // (left of the ON / OFF when there is one)
+        RECT label{x + 12, r.top, labelRight - 12, r.bottom};
         c.Text(e.label, label, row, kText, DT_LEFT | DT_END_ELLIPSIS);
         const int labelEnd = x + 12 + c.TextWidth(e.label, row);
-        if (e.note && labelEnd + 20 < valueLeft - 16)
+        if (e.note && labelEnd + 20 < labelRight - 16)
         {
-            RECT note{labelEnd + 20, r.top, valueLeft - 16, r.bottom};
+            RECT note{labelEnd + 20, r.top, labelRight - 16, r.bottom};
             c.Text(e.note, note, small, kDim, DT_RIGHT | DT_END_ELLIPSIS);
+        }
+        if (hasOnOff)
+        {
+            RECT ob{labelRight, top, labelRight + kToggleWidth, bottom};
+            DrawButton(c, ob, *e.lock ? "ON" : "OFF", row, *e.lock ? kOn : kButton, i, settings::kStepLock);
         }
         if (toggle)
         {
@@ -475,7 +523,7 @@ void DrawMenu(Canvas& c)
                 DrawButton(c, rr, "RESET", row, kButton, i, settings::kStepReset);
             }
         }
-        c.Text(value, valueRect, row, kText, DT_RIGHT);
+        c.Text(value, valueRect, row, hasOnOff && !*e.lock ? kDim : kText, DT_RIGHT); // (dimmed while its inline toggle is off)
         const char* labels[4] = {"--", "-", "+", "++"};
         const int steps[4] = {-e.bigStep, -1, 1, e.bigStep}; // settings::Entry::bigStep (10 unless set)
         for (int b = 0; b < 4; ++b)

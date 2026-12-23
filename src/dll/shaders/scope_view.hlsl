@@ -49,7 +49,10 @@ float3 GameReticle(float2 uv)
     float2 q = (uv - Reticle.xy) / float2(Params.w, Params.w * Params.x);
     if (abs(q.x) > 1.0 || abs(q.y) > 1.0)
         return float3(0.0, 0.0, 0.0);
-    float3 t = ReticleTex.SampleLevel(Linear, q * 0.5 + 0.5, 0).rgb * Extra.x;
+    // (2026-12-23, user: "The reticles are upside down". The game's reticle material textures are stored bottom-up -- the dumped
+    // t32 of a magnifier reticle, bpvr_layer_2/3_t32, has its drop dots ABOVE the centre ticks -- and the game's quad flips them
+    // upright. Sampled top-down here they were drawn upside down: v is flipped.)
+    float3 t = ReticleTex.SampleLevel(Linear, float2(q.x, -q.y) * 0.5 + 0.5, 0).rgb * Extra.x;
     return pow(saturate(t), 1.0 / 2.2);
 }
 float4 PSMain(VSOut i) : SV_Target

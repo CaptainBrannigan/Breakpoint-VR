@@ -172,7 +172,7 @@ Entity `+0x20` = position (3 doubles), `+0x40` = rotation rows.
 | **View viewport mode** | view `+0x10` (int) | ComputeViewport `GRB.exe+605CC0(rect, outputRect, mode)` rewrites the normalized rect from the mode: 0 = fill the output, 1/3 and 2 = fit to fixed aspect ratios (letterbox), **4 = leave the rect alone (custom)**. Run every frame by the view viewport update `GRB.exe+626900`. The UpdateMatrices helper `GRB.exe+623820` forces view `+0x10` to the output scene's mode `[[output+0x30]+0x1B4]`, then builds the **pixel rect `+0xC4` x, `+0xC8` y, `+0xCC` w, `+0xD0` h** from the normalized rect. Live (2026-11-05): writing the rect alone was undone within a frame. View `+0x28` looks like a pose-source view (its `+0xE0` pose is copied in when set) — unverified |
 | View UpdateMatrices | `GRB.exe+623F00(view)` | Builds the matrices from pose `+0xE0`, near/far `+0x30`/`+0x34`, vFOV `+0x44`, viewport `+0xA4`; lock at `+0xA98`. Call after writing a pose |
 | **Projection builder** | `GRB.exe+60BAE0(view, w, h, ...)` | aspect = pixel w/h x view `+0x38` (x 4:3 in mode 3). **View `+0xACC` = minimum aspect (default 16:9)**: a narrower viewport gets its vertical FOV widened to keep the 16:9 horizontal FOV (the first DLL test rendered 144 degrees for 114 asked). **View `+0x48` / `+0x4C` = off-centre x / y terms** written straight into the matrix: `(r+l)/(r-l)`, `(t+b)/(t-b)` with up-positive tangents, the form the builder uses for its own sub-window frusta (constants -2 and 0.5 confirmed in the dump). Nonzero offsets take the symmetric builder `GRB.exe+609E20` plus the offsets. The DLL uses these for exact per-eye frusta |
-| **Engine window size, per frame** | `GRB.exe+2BAD80` (window output) | Reads the window rectangle through `GRB.exe+76C5F0` (import slot `GRB.exe+4526E58`, returns to `GRB.exe+76C611`) for the HWND at output `+0x7E8`; if it differs from the output size it resizes the swap chain to the display setting (`[GRB.exe+610DC0]+0x8C/+0x90`, via `GRB.exe+7718C0`), then sets the output to the window size with `GRB.exe+61F750`. So the output always follows the window. The DLL reports a scaled rectangle to that one call to render larger than the window |
+| **Engine window size, per frame** | `GRB.exe+2BAD80` (window output) | Reads the window rectangle through `GRB.exe+76C5F0` (import slot `GRB.exe+4526E58`, returns to `GRB.exe+76C611`) for the HWND at output `+0x7E8`; if it differs from the output size it resizes the swap chain to the display setting (`[GRB.exe+610DC0]+0x8C/+0x90`, via `GRB.exe+7718C0`), then sets the output to the window size with `GRB.exe+61F750`. So the output always follows the window. The DLL reports a scaled rectangle to that one call to render larger than the window. **(2026-12-23, resolution from SteamVR's request)** the DLL now sizes the windowed swap chain (CreateSwapChain / CreateSwapChainForHwnd / ResizeBuffers, dxgi.dll's code, not the game's) to SteamVR's recommended per-eye size -- two views 2 x eyeW by eyeH, frame-sequential eyeW by eyeH -- latched at the first window-size request (`hooks.cpp LatchBufferSize`, waits up to 6 s for SteamVR, fallback window x `RenderScale`), and this call returns that latched size exactly for the window it was latched against (per-axis scales `settings::gBufScaleX/Y` otherwise). No new game calls or writes |
 | **Bone transforms** | `GRB.exe+A9FF70(pose, bone, float pos[4], float rot[4])` (world), `GRB.exe+A9FC40` (entity space) | Registered with the animation graph as `GetGlobalBoneTransform` (`GRB.exe+AE1640`), `GetEntitySpaceBoneTransform` (`GRB.exe+AE0C10`), `GetLocalBoneTransform` (`GRB.exe+AE29C0`), registry `[GRB.exe+50B6BD8]`, registration `GRB.exe+AF0AD0`. **Pose object:** world origin 3 doubles `+0x00`, rotation quaternion `+0x20`, flags `+0x9C` (bit 26 = bones already global), bones `+0x248` (count u16 `+0x252`), 0x20 bytes each: entity-space position float4 + quaternion. Animation instance → pose: `GRB.exe+AE2020` (instance `+0x08` / `+0x10` = poses). IK slot names table `GRB.exe+50BE710` (`IkConstraints`: Ik_Hips, Ik_Spine0, Ik_Spine2, **Ik_Head = slot 3**, ...). **Flags bit 26 = global pose: `A9FF70` returns the raw bone position (world), no origin added; otherwise origin + rotate(quaternion x,y,z,w at `+0x20`, bone).** Results are floats (world metres). **Live (2026-11-24): every pose in the local player's components had origin 0** (global poses): 1656 bones at `[[comp 57 (vtable GRB.exe+48DAEE0) +0xD28]+0x190]` = `[[comp 59 (GRB.exe+4967E20) +0x958]+0x190]`; 256 bones through comps 22-24 (vtable `GRB.exe+45E2BD0`) `+0xA88..+0xAA0`; another 256 bones through comps 51/52 (`GRB.exe+480E2C8` / `+4941768`) `+0x1C0..`; 25 bones at comp 5 (`GRB.exe+486B238`) `+0xB0`. A 62-bone local pose whose origin moved 0.85-1.47 m from the standing player is most likely the held weapon. The DLL now scores each candidate by its bones' world positions (a body cylinder around the player) on a background thread. **Second run:** no pose in the components 1.6 s after the load; the memory scan found a LOCAL pose (205 bones, origin exactly at the player) whose bones are **parent-relative** (heights -1.07..1.64 m; only root-level helpers such as bone 53 at 1.64 m come out right, so the eyes didn't follow the head). Local → global conversion `GRB.exe+AB9800(local, global, lod)` walks the skeleton at `[local+0x240]` (bone count u16 `+0x62`, 16-byte bone records from `+0x70` holding LOD bits and descendant counts; exact field layout not traced). **Animation instance:** `[inst+0x08]` = local pose, `[inst+0x10]` = global pose (made on demand by `GRB.exe+ACD620`), u16 `[inst+0x510]` = bone count, byte `+0x512` flags, `[inst+0]` = owner (`+0xB8` LOD bits, `+0x10`). **GetGlobalPose `GRB.exe+AE2EB0(inst)`** returns the global pose, converting only when the local pose is dirty (flags bit 27); GetLocalPose `GRB.exe+AE2020` is the reverse. The DLL finds the instance by scanning for pointers to the local pose and calls GetGlobalPose every frame. **Third run:** the origin-proximity memory scan latched onto 1403-entry blocks that weren't poses (bone values ~1e23): eyes at a hand, then off into space. **Structural chain (2026-11-25):** animation owner = `[inst+0]`; **`[owner+0x228]` = pose pool** (`GRB.exe+A81C20(pool, lodMask, alt, makeLocal)` hands out / recycles every pose of one skeleton): pool `+0x08` = skeleton (bone count u16 `+0x62`), `+0x10` = reference pose (alt: `[[pool+8]+0x38]`), `+0x18` = 16-byte entries (u16 flags, bit 15 = alt; u16 mask; pose pointer `+0x08`), count u16 `+0x22`; poses are 0x290 bytes (ctor `GRB.exe+A7D8E0(mem, skeleton, 0)`), initialised from the reference pose by `GRB.exe+A924A0`. GetGlobalPose's creation path `GRB.exe+ACD620` uses `[owner+0x1F0]` (or `[[owner+0x1E8]+0x38]`) as the reference. The DLL now goes player entity → components (≤ 2 pointers) → owner → instance (pointer scan for `[L]` = owner with `[L+8]` a local pose of that skeleton and u16 `[L+0x510]` = its bone count) → GetGlobalPose, and only uses the body test to choose among the player's own skeletons |
 | View SetPose | `GRB.exe+61FBF0(view, pose)` | Copies 0x50 bytes into `+0xE0`..`+0x12F` (position 4 doubles, then 3 float4 rows) |
 | View SetCamera | `GRB.exe+61FE80(view, &handle)` | Stores the entity handle at `+0x18`, takes near/far from the camera entity, sets dirty bit `+0xAF8` |
@@ -10741,3 +10741,85 @@ settings.h / .cpp, stereo.cpp, vr_runtime.h / .cpp, hooks.cpp, hudeye.cpp, prof.
 - NVG lens stencil eye order (O2 renders first), VRS axis, the AO frustum fix (not made while the exact frusta differ).
 - Whether the size-keyed pool shares one target set between the outputs at the same size (expected) and the fps against
   frame-sequential one eye a frame.
+
+## Vehicle view damping, seat pitch head, action head frame, item-use classes (2026-12-23; built, not deployed, untested)
+
+User (four items): "Can we add a damping to the xy axes of the head rotation, so that motion sick players can reduce how
+much the vehicles rotation affects the view?"; "seat:view pitch needs to affect the pitch of the head bone so that nvgs and
+other head meshes follow"; "the action animations for some things, such as picking up ground items or opening containers
+don't always match the forward ... my head will tilt to the right rather than forward"; "bandaging and syringe use aren't
+taking authoritative animation of the skeleton, arms especially so". No game code, no new game calls, no image writes.
+
+- **VEHICLE TILT FOLLOW** (stereo.cpp, First Person Head Bone seat frame, `hbKind == 2`; `settings::kVehicleTiltFollow`,
+  ini `VehicleTiltFollow`, a **Vehicle profile** row, so per vehicle (`V<key>.VehicleTiltFollow`; vehicles without their
+  own value take the default 1.0)). The seat frame `seatViewQ` (game.cpp SeatHeadRotation's root-as-animated frame,
+  already rebased onto this frame's character rotation) = `level` (yaw of its forward about world z) * `tilt`; the tilt is
+  split into pitch about x then roll about y (forward), both scaled by the setting, and `kSeat = conj(a0) * seatD *
+  seatPitch`. The view, the hands (`place = akz * undo`), the eye offset and (below) the head bone follow it; boarding /
+  leaving keep the seat frame's own blend (`kSeatFrom`, `lastAk`). Not with the seated hand-off at Everything (no seat
+  frame). Log: `vehicle tilt follow F: the seat's pitch P / roll R deg -> the view's ...` every 5 s (200 max).
+- **SEAT HEAD TILT** (stereo.cpp, after `localTurn`). The head bone = `a0 * localTurn` = view * conj(k) (game.cpp
+  HeadBoneIk step 4), so the view pitch (`kSeatViewPitchDeg`) and the tilt damping, both inside k, cancelled out of the
+  head: the head (and its NVG / helmet) stayed on the seat's forward while the view looked 10 deg down. Now `localTurn *= C`,
+  `C = k * conj(k0)`, `k0 = conj(a0) * seatQ` (undamped, unpitched): head = view * conj(k0). Eased in / out over
+  `kSeatTurnSeconds` (smoothstep), the last C kept while easing out after leaving the seat frame. C is the identity with
+  pitch 0 and follow 1 (no change from before then).
+- **ACTION HEAD FRAME** (stereo.cpp, before `headRot`; `settings::kHbActionHeadFrame`, ini `P<n>.HbActionHeadFrame`, per
+  profile, "Animation Damping" row "Full animation: head tilt follows your look"). Cause: view = akz * R (R = the headset's
+  turn in the animated head's own axes); the game animates the head's look-down relative to the BODY's forward, so with the
+  headset yawed left of it the pitch arrived as a roll. Fix: akz = Yb (twist about world z) * Tb (tilt); by the boost's
+  share, Tb -> Yr * Tb * conj(Yr) with Yr = the headset's yaw (twist of `headsetTurn` about z); `actE = conj(Tb) *
+  slerp(Tb, Yr Tb Yr*, w)`, `headRot = akz * actE * R`, `localTurn = k * zq * actE * R * conj(k)` (the head bone follows).
+  The animation's yaw and the headset's pitch / roll are unchanged. Weight: `HbAnimBoostShare()` (game.cpp, new:
+  `g_hbBoost` published with its tick by HbAdjustAnimation; 0 once 250 ms stale -- vehicles return before it, other
+  profiles don't run it), eased 0.15 s in stereo.cpp; on foot only (`hbKind != 2`, vehicle phase None). Log: `action head
+  frame: the animated head's tilt (T deg) turned Y deg to the headset's facing (share W)` every 3 s while > 0.5 (200 max).
+- **Item-use classes** (game.cpp `actionwatch::kClasses`): `GRB.exe+4A274C8` = **Use**, "LB item use (heal: bandage /
+  syringe)"; `GRB.exe+484FDD0` = **Use**, "LB item use (2)". Evidence, bpvr_prev.log (2026-12-23 10:35 session) 10:40-10:46:
+  every LB use (pad 0100, input id 4D, aim stance 1 while it ran) started `4A274C8` -- 18 runs, 1.9-20.9 s, preceded by the
+  holster `484E860` and followed by the draw `484F2A8`; `484FDD0` once (10:42:53, LB + 4D, 3.8 s). Both logged as
+  `[unknown: unknown]`, so `Kinds()` never had Use: no "using items: arms to the game ON" and no "adjust animation: special
+  move ON (using an item ...)" line in that session except the 11:05:42 pickup (4847B50, Interact). `4A280A0` / `4A27250`
+  (the earlier Use guesses) appear in neither 12-23 log. Which of the two is the bandage and which the syringe (or a
+  throwable) is not established; both are LB + 4D uses, so both are Use. The 20 s Use / Interact cut-off still applies
+  (one 4A274C8 run was 20.9 s).
+
+## Third-person pitch, view profiles trimmed, reticle flip, AER NVG eye (2026-12-23; built, not deployed, untested)
+
+User: "Third person shouldn't have pitch input from headlook, only controller"; "Get rid of the the other first person view
+modes"; "The reticles are upside down"; "In AER the eye that has an nvg lens turned off is receiving the nvg effect". No game
+code, no new game calls, no image writes.
+
+- **THIRD PERSON PITCH** (stereo.cpp CAMERA STEER, hooks.cpp XInput merge). In Third Person (`settings::kThirdPersonMode`)
+  the steer's pitch axis is skipped: `g_steer.engaged[1]` / `out[1]` 0, no live checks or flips on it. In hooks.cpp, while
+  `stereo::CameraSteer` is live and Third Person is on, `sThumbRY` = the player's own right stick y (`vr.turnY`, through the
+  same full-deflection scaling `apply`) instead of the steer's. Yaw steering is unchanged. The view's pitch is always the
+  headset's (the game camera is level-pitch + stick yaw for the eyes), so only the game camera / its reticle / its orbit
+  stop following the head's pitch.
+- **VIEW PROFILES TRIMMED** (settings.h `kViewProfileNames`, settings.cpp). Append-only: indices 1 (First Person Immersive)
+  and 2 (First Person Smoothed) now have empty names. They are stepped over like StereoMethod 1 (`skipEmpty` includes
+  "ViewProfile"). At Load, a profile that is removed or out of range becomes `kViewProfileHeadBone` (3), logged as `settings:
+  ViewProfile=N (...) -> 3`. That runs after the legacy pre-profile mapping (which can still produce 1 / 2) and before
+  ApplyProfile. Save labels P1 / P2 "(removed 2026-12-23)" and still writes their values. `kFirstPerson` / `kViewAnchor` are
+  only forced on by ForceProfile(1 / 2), so they are now always off. EntryVisible's `p == 1` / `p == 2` rules are dead. The
+  rows that only those profiles showed are unreachable (no rule change needed): EyeForwardCm, EyeUpCm,
+  StandingHeightCm, ViewAnchor, ViewAnchorSmoothMs, RootFacesCamera, ChestDampNearCm / FarCm, PoseSource, "Preserve
+  Animation For:", "Head look", and Body's BodyRight / Up / Forward / TorsoTurn. AutoStandingHeight, RecentreCreepS and
+  PositionalHead stay in Third Person. Not touched: First Person Head Bone hides StandingHeightCm, as before.
+- **GAME RETICLE V FLIP** (shaders/scope_view.hlsl GameReticle; scope_view_ps.h rebuilt, the VS header unchanged). The
+  reticle material textures (the reticle draw's t32, 128x128 B8G8R8A8_UNORM_SRGB) are stored bottom-up. In the dump
+  bpvr_layer_2/3_t32 (magnifier reticle), the drop dots sit above the 3 / 9 o'clock centre ticks. The game's reticle quad
+  maps them upright, and the 13:41 readback of the composited layer had the drop line below. GameReticle sampled `q * 0.5 + 0.5`
+  (v down), so the image came out upside down. It now samples `(q.x, -q.y)`. The x mirror is not established: the dumped
+  reticles are left-right symmetric. Same path in every stereo method (scopeview.cpp's full-frame / half regions only change
+  the viewport and Params.x, never the sign).
+- **AER NVG EYE** (nvgcut.cpp LensSplitDraw, hudeye.cpp `g_nvAerEye`). Cause 1: in AER, `AnyLensOn(aerEye)` false for the
+  frame's eye (its lens off) returned false from LensSplitDraw, so the game's own lighting draw ran, and with the NVG down
+  that is the _NV variant over the whole eye. Two views never hit this (aerEye -1: split whenever either lens is on, the off
+  eye's circle radius 0). Now, with aerEye >= 0, that eye's lens off, the other on and an `outside` (normal) shader, the
+  pass is drawn once with the normal variant and the NV shader is put back (log once: `nv through the lenses: AER -- the
+  ... eye's lens is off`). The thermal fill (outside null) is unchanged: its game draw is already the normal scene. Cause 2:
+  the eye passed to the lens cut / split was `g_aerEye`, -1 unless the HUD shift is on (`kHudPerEye`, in-game HUD up, eyes
+  known). With -1 in AER (one eye-target clear a frame, K 1) the shader's view counter `((n - 1) * 2) / K` gives 0, the left
+  lens, for both eyes. The new `g_nvAerEye` = `stamp.eye ^ 1` whenever the presented stamp is AER, whatever the HUD state.
+  `g_aerEye` is kept for the HUD shift.

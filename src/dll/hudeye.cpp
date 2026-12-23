@@ -134,6 +134,11 @@ constexpr int kShared = 2;
 std::atomic<bool> g_on{false};
 std::atomic<float> g_fracX[3] = {}, g_fracY{0.0f};
 std::atomic<int> g_aerEye{-1}; // alternating eye: the eye the frame being drawn renders (-1: two views, each half its eye)
+// AER NVG EYE (2026-12-23, user: "In AER the eye that has an nvg lens turned off is receiving the nvg effect"): the same eye for the
+// NVG lens cut / NV-through-the-lenses split, but NOT gated on the HUD shift being on (g_aerEye is -1 whenever "HUD placed per eye"
+// is off or the in-game HUD is down -- then the lens circle's eye fell back to the GPU clear count, which in AER (one clear a frame,
+// K 1) always picks the LEFT eye's lens).
+std::atomic<int> g_nvAerEye{-1};
 // FRAME-SEQUENTIAL (2026-12-19; stereo.cpp SetupFrameSeqLocked): the frame's one eye fills the whole back buffer -- no half-width
 // UI draw is an eye's then (UiEye); the full-width rule gives the frame's eye.
 std::atomic<bool> g_fullFrame{false};
@@ -1998,11 +2003,11 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
         nvg::OnLightingDraw(c, lv, count, 'D'); // (LIGHTING PASS LOG)
         // NV ONLY THROUGH THE LENSES: the NV / thermal lighting inside the lens circles, the normal lighting around them
         if (settings::kNvgLensView && nvg::IsLensVariant(lv) &&
-            nvgcut::LensSplitDraw(c, nvg::NormalFor(lv), nullptr, count, start, g_orig[K].draw, g_aerEye.load(std::memory_order_relaxed)))
+            nvgcut::LensSplitDraw(c, nvg::NormalFor(lv), nullptr, count, start, g_orig[K].draw, g_nvAerEye.load(std::memory_order_relaxed)))
             return;
         // THERMAL COLOUR FILL: the scene rendered normally (thermal flag cleared), the thermal palette inside the lenses
         if (settings::gThermalWanted && nvg::IsFillVariant(lv) &&
-            nvgcut::LensSplitDraw(c, nullptr, nvg::ThermalFor(lv), count, start, g_orig[K].draw, g_aerEye.load(std::memory_order_relaxed)))
+            nvgcut::LensSplitDraw(c, nullptr, nvg::ThermalFor(lv), count, start, g_orig[K].draw, g_nvAerEye.load(std::memory_order_relaxed)))
             return;
     }
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
@@ -2068,7 +2073,7 @@ void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c
     if (nvgcut::Active() && nvgcut::IsCutBuffer(args))
     {
         // NVG LENS CUT: the slot pass, the lens circle, the game's draw and ours
-        nvgcut::Draw(c, args, off, g_origIndirect[K].dii, g_aerEye.load(std::memory_order_relaxed));
+        nvgcut::Draw(c, args, off, g_origIndirect[K].dii, g_nvAerEye.load(std::memory_order_relaxed)); // (AER NVG EYE, 2026-12-23)
         return;
     }
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
@@ -2745,6 +2750,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     g_fracX[kShared].store(shift2 ? settings::kHudOffsetX * 0.01f : 0.0f, std::memory_order_relaxed);
     g_fracY.store(fy, std::memory_order_relaxed);
     g_aerEye.store(on && aer ? (stamp.eye ^ 1) : -1, std::memory_order_relaxed);
+    g_nvAerEye.store(aer ? (stamp.eye ^ 1) : -1, std::memory_order_relaxed); // (AER NVG EYE: with or without the HUD shift)
     // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: the main output holds the left eye whole too -- no half-width UI draw is an
     // eye's; the right eye renders in our second output, which has no game HUD)
     g_fullFrame.store(on && (aer || (haveStamp && stamp.bothEyes)) && stamp.fullFrame, std::memory_order_relaxed); // (FRAME-SEQUENTIAL)

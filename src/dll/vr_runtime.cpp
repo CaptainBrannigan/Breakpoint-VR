@@ -86,6 +86,60 @@ void LockedShutdown()
 
 std::atomic<bool> g_wanted{false};
 std::atomic<bool> g_connected{false};
+// RESOLUTION FROM STEAMVR'S REQUEST (2026-12-23, vr_runtime.h): SteamVR's recommended per-eye size as last read, and the size
+// the swap chain was latched at (0 = not latched / the fallback).
+std::atomic<uint32_t> g_recW{0}, g_recH{0};
+std::atomic<uint32_t> g_sizedW{0}, g_sizedH{0};
+std::atomic<bool> g_sizedSet{false};
+
+// (RESOLUTION FROM STEAMVR'S REQUEST) every 2 s: SteamVR's recommended size read again; a change against the latched size
+// (the user moved SteamVR's resolution slider) is logged once and said in the dashboard -- the buffer stays (restart).
+void CheckRecommendedSize(::vr::IVRSystem* system)
+{
+    uint32_t w = 0, h = 0;
+    system->GetRecommendedRenderTargetSize(&w, &h);
+    if (!w || !h)
+        return;
+    const uint32_t oldW = g_recW.exchange(w), oldH = g_recH.exchange(h);
+    if (!g_sizedSet.load())
+        return;
+    const uint32_t sw = g_sizedW.load(), sh = g_sizedH.load();
+    static uint32_t notedW = 0, notedH = 0;
+    if (!sw || !sh)
+    {
+        // (the session was sized by the fallback, window x Render scale: SteamVR came too late -- say once that a restart uses it)
+        if (w != notedW || h != notedH)
+        {
+            notedW = w;
+            notedH = h;
+            BPVR_LOG("resolution: SteamVR recommends %ux%u per eye, but this session's swap chain used the fallback: restart the game to apply it", w, h);
+            snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote),
+                     "FALLBACK this session; SteamVR asks %ux%u per eye: restart to apply SteamVR's resolution", w, h);
+            settings::gResolutionRestart = true; // (RESTART BANNER, 2026-12-23)
+        }
+        return;
+    }
+    if (w != sw || h != sh)
+    {
+        if (w != notedW || h != notedH)
+        {
+            notedW = w;
+            notedH = h;
+            BPVR_LOG("resolution: SteamVR now recommends %ux%u per eye (the swap chain was sized for %ux%u): restart the game to apply it", w, h,
+                     sw, sh);
+            snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote),
+                     "%ux%u per eye now; SteamVR asks %ux%u: restart to apply SteamVR's new resolution", sw, sh, w, h);
+            settings::gResolutionRestart = true; // (RESTART BANNER, 2026-12-23)
+        }
+    }
+    else if ((oldW != w || oldH != h) && (notedW || notedH))
+    {
+        notedW = notedH = 0;
+        settings::gResolutionRestart = false; // (RESTART BANNER: back to the session's size)
+        BPVR_LOG("resolution: SteamVR recommends %ux%u per eye again (the swap chain's size)", w, h);
+        snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote), "%ux%u per eye (SteamVR's resolution; restart after changing it)", sw, sh);
+    }
+}
 
 std::mutex g_headMutex;
 HeadSample g_head;
@@ -802,6 +856,8 @@ void RunSession()
         uint32_t w = 0, h = 0;
         system->GetRecommendedRenderTargetSize(&w, &h);
         BPVR_LOG("SteamVR connected: it recommends %ux%u per eye", w, h);
+        // (RESOLUTION FROM STEAMVR'S REQUEST, 2026-12-23: published at once -- the swap chain's creation may be waiting for it)
+        CheckRecommendedSize(system);
     {
         // MOTION SMOOTHING CHECK (2026-12-14, user: Steam Link has motion smoothing disabled -- can it be forced on?). For
         // drivers in driver direct mode (wireless streaming) SteamVR only passes the motion smoothing state to the driver
@@ -1021,6 +1077,7 @@ void RunSession()
         {
             nextEyes = now + 2000;
             RefreshEyes(system);
+            CheckRecommendedSize(system); // (RESOLUTION FROM STEAMVR'S REQUEST: the slider moved -> "restart to apply")
         }
         // FRAME-SEQUENTIAL (2026-12-19; user: "... two render targets, one for each eye ..."): every 10 s while frame-sequential eyes
         // were presented -- the eyes presented a second, the pairs published (broken, dropped), the pairs submitted, and how old each
@@ -1191,6 +1248,31 @@ void SetWanted(bool wanted)
 bool IsConnected()
 {
     return g_connected.load();
+}
+
+// RESOLUTION FROM STEAMVR'S REQUEST (2026-12-23, vr_runtime.h). VR is otherwise wanted from the first Present (stereo.cpp), which
+// comes after the swap chain is made; the swap chain needs SteamVR's per-eye size first, so its creation wants the connection.
+void WantForResolution()
+{
+    if (!g_wanted.exchange(true))
+        BPVR_LOG("VR wanted early: SteamVR's per-eye size is needed to size the swap chain");
+}
+
+bool RecommendedEyeSize(uint32_t* w, uint32_t* h)
+{
+    const uint32_t rw = g_recW.load(), rh = g_recH.load();
+    if (!rw || !rh)
+        return false;
+    *w = rw;
+    *h = rh;
+    return true;
+}
+
+void SetSizedEyeSize(uint32_t w, uint32_t h)
+{
+    g_sizedW.store(w);
+    g_sizedH.store(h);
+    g_sizedSet.store(true);
 }
 
 bool LatestHead(HeadSample* out)
@@ -1748,7 +1830,7 @@ struct SecondImage
     bool bothSizeLogged = false;
 };
 SecondImage g_second;
-const char* CheckName() { return g_second.checkBoth ? "frame-sequential both eyes" : "two images"; }
+const char* CheckName() { return g_second.checkBoth ? "Stereo" : "two images"; } // (2026-12-23: method names)
 // (2026-12-19 review: a frozen right eye instead of a fallback) 1 / 2 = no usable right eye (TakeSecondImageUnusable), 0 none.
 std::atomic<int> g_secondUnusable{0};
 

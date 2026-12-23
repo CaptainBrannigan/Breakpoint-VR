@@ -24,8 +24,8 @@ inline bool kStereo = true;                // engine two-view stereo (off: the g
 // FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render targets,
 // one for each eye, at the game's native 4k resolution. There should be no element of the split screen code from the engine tainting
 // the pipeline"; spec fseq/spec.md): 2 = one eye a frame in the game's own main view alone -- no second view, no viewport mode 4, no
-// view rectangle, no second output -- each frame the whole back buffer at the window's size (the render scale isn't applied from the
-// launch it is loaded at: settings.cpp Load), copied at Present into that eye's own texture, both submitted to SteamVR as two
+// view rectangle, no second output -- each frame the whole back buffer (2026-12-23: SteamVR's per-eye size, RESOLUTION FROM STEAMVR'S
+// REQUEST below; before, the window x Render scale), copied at Present into that eye's own texture, both submitted to SteamVR as two
 // textures. It is one eye a frame, so AerOn() is true with it (every AER-keyed subsystem follows).
 // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the same
 // frame? That was my original intention. But frame sequential AER performs better than two view AER by nearly 10 fps"): 3 = the
@@ -43,8 +43,13 @@ inline bool kStereo = true;                // engine two-view stereo (off: the g
 inline int kStereoMethod = 0;
 constexpr int kStereoMethodFrameSeq = 2;
 constexpr int kStereoMethodFrameSeqBoth = 3;
-inline const char* const kStereoMethodNames[4] = {"Two views in one image", "", "Frame-sequential (no split screen)",
-                                                  "Frame-sequential, both eyes per frame"};
+// (2026-12-23, DASHBOARD REORGANISED; user: "frame sequential needs renaming to AER ... The single frame render should be called
+// stereo and the two view should be called splitscreen stereo") Names only -- the values keep their meanings: 0 two views
+// ("Splitscreen Stereo"), 2 frame-sequential one eye a frame ("AER"), 3 frame-sequential both eyes per frame ("Stereo").
+inline const char* const kStereoMethodNames[4] = {"Splitscreen Stereo", "", "AER", "Stereo"};
+// The dashboard's "AER" rows: shown while AER is the chosen method (the dashboard's value, so it can be set up before the restart
+// that applies it) or in force (AerOn(), e.g. "Stereo" fallen back to one eye a frame). (settings.cpp EntryVisible)
+inline bool AerChosen();
 // STEREO METHOD LATCHED AT LAUNCH (2026-12-23, user: "Changing the render option crashed the game from character menu" -- a crash
 // in the NVIDIA driver ~2 s after switching to frame-sequential in the character menu): every method needs its own swap-chain size,
 // fixed at startup, so no live switch was ever valid. gActiveStereoMethod = kStereoMethod as loaded (settings.cpp Load); the
@@ -56,15 +61,30 @@ inline bool FrameSeqBothWanted() { return gActiveStereoMethod == kStereoMethodFr
 // usable this session: AerOn() follows it.
 inline bool gFseqBothFallback = false;
 inline char gStereoMethodNote[96] = "-";
-inline float kRenderScale = 1.65f;          // render buffer vs window (windowed); the dashboard value, used from the next launch
+// RESOLUTION FROM STEAMVR'S REQUEST (2026-12-23; user: "We need the render scale to account for the current monitor resolution, as
+// not everyone has 4k monitors" ... "It would be easiest to understand if we leave render scale at 1 and simply use steamvr's
+// resolution slider to dictate per eye size"). The swap chain is no longer the window x Render scale: each eye is exactly the
+// per-eye size SteamVR recommends (GetRecommendedRenderTargetSize, its resolution slider included) -- two views: a buffer of
+// 2 x eyeW by eyeH; frame-sequential: eyeW by eyeH -- whatever the monitor. Sized at the swap chain's creation (hooks.cpp
+// LatchBufferSize; it waits up to 6 s for SteamVR) and latched for the session: a restart applies a new slider value.
+// kRenderScale is now ONLY the fallback when SteamVR's size isn't known at the swap chain's creation (window x Render scale, as
+// before; frame-sequential width x scale / 2, height x scale); its dashboard row is hidden, its ini key still read.
+inline float kRenderScale = 1.65f;          // FALLBACK ONLY (above): render buffer vs window (windowed), used from the next launch
 // FRAME-SEQUENTIAL: TWO-VIEW EYE SIZE (2026-12-19; user: "For now just make it a toggle to match the two view mode"). With it
 // on (latched at startup like the render scale), the frame-sequential swap chain is sized like ONE two-view eye at the render
 // scale: width x (scale / 2), height x scale -- 3840x4320 per eye on a 3840x2160 window at render scale 2.0 (two-view renders
 // 3840 x 4320 per eye too, before its row trim). Per axis, so the engine still sees one view filling one buffer: no split screen.
 inline bool kFrameSeqTwoViewSize = false;
-inline float gFseqScaleX = 1.0f, gFseqScaleY = 1.0f; // the per-axis buffer scale in effect this session (1 / 1: native)
-inline float gActiveRenderScale = 1.5f;    // the scale in effect: kRenderScale as loaded at startup (live changes broke the
-                                           // engine's sizes: wrong eye offset, slow; 2026-11-25)
+// (RESOLUTION FROM STEAMVR'S REQUEST, 2026-12-23: gActiveRenderScale and gFseqScaleX / Y are replaced by these.) The swap chain's
+// size this session as per-axis scales against the window's client size (1 / 1: the window's own size; below 1 when SteamVR asks
+// for fewer pixels than the window has). Set by hooks.cpp when the size is latched (and again if the window's size changes: the
+// buffer's absolute size never does -- live resizes broke the engine's sizes, 2026-11-25). Not uniform in general: the buffer
+// takes SteamVR's eye shape, the window keeps the monitor's. 1 / 1 until the swap chain is made.
+inline float gBufScaleX = 1.0f, gBufScaleY = 1.0f;
+inline bool BufResized() { return gBufScaleX != 1.0f || gBufScaleY != 1.0f; }
+// Where this session's size came from, for the dashboard (hooks.cpp; vr_runtime.cpp adds "restart to apply" when SteamVR's
+// recommended size changes later).
+inline char gResolutionNote[128] = "set when the swap chain is made";
 // EYE LEAD (2026-12-14; stereo.cpp; user: the camera falls behind the body on the motorcycle, and drifts off the head
 // while parachuting or running). The eyes are placed from the character's position at the frame callback; if the body is
 // drawn where the character is a moment later, the eyes trail it by the movement of a frame -- at 14 m/s and 42 fps,
@@ -407,6 +427,7 @@ inline bool AerOn()
     return gActiveStereoMethod == kStereoMethodFrameSeq;
 }
 inline int ProjectionMode() { return AerOn() ? 2 : 0; }
+inline bool AerChosen() { return kStereoMethod == kStereoMethodFrameSeq || AerOn(); } // (2026-12-23: the dashboard's "AER" rows)
 inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbacks (Map READ on the immediate context) wait
                                            // for the GPU instead of coming back "still drawing" and being skipped. Fixes
                                            // the AER pop-in (live 2026-11-26, no fps cost seen; readback.cpp)
@@ -492,15 +513,21 @@ inline char gDofNote[32] = "";
 // DEPTH RANGE BLUR (2026-12-10, user: a conversation "created a blur field that I think is meant to blur out everything
 // except the character and player ... doesn't work correctly with our mod"; postfx.cpp): the game's PFX_DepthRangeBlur
 // (class vtable GRB.exe+4A580B0), a separate effect from the depth of field. Off = its pass is never added.
+// (2026-12-23, DASHBOARD REORGANISED; user: "For Game Effects, we can remove the first person+scenes, 1st person conversation
+// camera and forget the learnt backdrop passes settings") kDepthRangeBlur, kConversationBackdrop and kConversationCamera have no
+// dashboard row any more: fixed at their defaults (off), their old ini keys ignored. The "Forget the learnt backdrop passes"
+// button is gone too (settings::ConsumeForgetBackdropButton never fires now).
 inline bool kDepthRangeBlur = false;
 // CONVERSATION BACKDROP (hudeye.cpp, 2026-12-13): the NPC conversation's blurred backdrop (a full-screen pass into the final
-// image that only draws during a conversation); off = skipped.
+// image that only draws during a conversation); off = skipped. (2026-12-23: no row, fixed off -- above.)
 inline bool kConversationBackdrop = false;
 // CONVERSATIONS IN THIRD PERSON (2026-12-13, user: "enable third person for those conversations we disabled that blur on for
 // now, and allow the camera director to do its thing"): while an NPC conversation (menu page 0x17) is up, the Third Person
 // view profile is put in force over the user's own -- so the game's dialogue camera, depth blur and backdrop all run as
 // the game means them (the three "1st person: conversation ..." settings are first-person-only and drop out by
 // themselves) -- and the user's profile comes back when it closes. Never saved as the user's profile.
+// (2026-12-23, user: "We can hide the conversations in 3rd person as that should be default") Its row is hidden (EntryVisible);
+// on by default, its ini key still read and saved.
 inline bool kConversationThirdPerson = true;
 void SetTemporaryViewProfile(int p); // p = a view profile to put in force for now, -1 = back to the user's own
 inline volatile bool gTemporaryProfile = false; // a view profile is in force for now (a conversation): the game runs the scene whole
@@ -533,6 +560,9 @@ inline char gCutsceneNote[96] = "";
 // the user's own first-person profile hides are hidden. kSceneHeadAnim: the animated head's rotation is the view's base
 // (the headset's turn on top), or only its position -- the base is then the head's level facing when the head view began.
 // Only when the user's own view profile is a first-person one.
+// (2026-12-23, user: 'Rename the scenes: stay in your head when close to "Scenes: First Person View Within" with an inline toggle
+// and the distance number afterwards') One dashboard row: kSceneHeadMeters's, with kSceneHeadView as its inline toggle
+// (Entry::lock + lockIsToggle); kSceneHeadView's own row is hidden and only saves it (same key).
 inline bool kSceneHeadView = true;
 inline float kSceneHeadMeters = 3.0f;
 inline bool kSceneHeadAnim = true;
@@ -547,6 +577,7 @@ inline char gSceneHeadNote[64] = "";
 // conversation in third person, measures "Scenes: close = camera within" from its head; with third person off the eyes are
 // always in its head. The pieces the user's profile hides on their own head are hidden on it while the eyes are inside.
 // Nothing found: the player's own head, as before.
+// (2026-12-23, user: 'Hide the "conversations: view from the scene double" setting') Row hidden; on by default, key still read.
 inline bool kConversationSceneDouble = true;
 inline volatile bool gSceneDoubleEyes = false;  // the eyes are in the scene double's head now (stereo.cpp)
 inline volatile bool gConvDoubleWanted = false; // a third-person-off conversation is up (held 0.5 s through the page's drops)
@@ -554,6 +585,7 @@ inline char gSceneDoubleNote[64] = "";
 inline float gUserEyeCm[3] = {0.0f, 9.25f, 6.15f}; // the user's own profile's eye offset from the Head bone (right / forward / up)
 int UserViewProfile(); // the user's own view profile (also while a temporary one is in force)
 // CONVERSATION CAMERA (game.cpp dlgcam): the game's dialogue camera (its shots, position, FOV); off = its update skipped.
+// (2026-12-23: no row, fixed off -- DEPTH RANGE BLUR above.)
 inline bool kConversationCamera = false;
 inline char gDrbNote[32] = "";
 inline bool kGlobalIllumination = true;    // global illumination (not in the menu; off = 0, logged presets show its scale)
@@ -751,10 +783,13 @@ inline int kSlotEdit = 0;            // the dashboard's slot selector (which slo
 // (2026-12-14, user: move the gun grip settings "(per gun still) into the grip slot section") The selector also picks the
 // gun's two boxes (kSlotCount = magazine box, kSlotCount + 1 = grip box); their rows stay per weapon (settings.cpp PerWeapon).
 // (2026-12-15 batch 2: the gun's boxes after the rear hips -- a saved SlotEdit of 9 / 10 now selects a rear hip: only the selector.)
+// (2026-12-23, DASHBOARD REORGANISED; user: "Make the NVG settings appear only when the NVG grip box is selected in Grip Slots")
+// kSlotCount + 2 = the NVG grab box: the NVG grab rows show only with it selected (settings.cpp EntryVisible). Appended.
+constexpr int kSlotEditNvg = kSlotCount + 2;
 inline const char* const kSlotEditNames[] = {"Left stomach", "Right stomach", "Left chest", "Right chest", "Left hip", "Right hip",
                                              "Left shoulder", "Right shoulder", "Magazine pouch", "Left hip rear", "Right hip rear",
-                                             "Gun: magazine box (this gun)", "Gun: grip box (this gun)"};
-static_assert(sizeof(kSlotEditNames) / sizeof(kSlotEditNames[0]) == kSlotCount + 2, "the slots, then the gun's two boxes");
+                                             "Gun: magazine box (this gun)", "Gun: grip box (this gun)", "NVG grab box"};
+static_assert(sizeof(kSlotEditNames) / sizeof(kSlotEditNames[0]) == kSlotCount + 3, "the slots, the gun's two boxes, the NVG grab box");
 // MOVABLE ATTACHMENTS (2026-12-14, v0.1; game.cpp ATTACHMENTS; user: "if a player grabs the grip box of an attachment
 // wherever they move that socket to becomes that rifle's new attachment point. On rails only allows forward/backward
 // movement from the current position, free allows any position"). With kAttachMove on, each attachment socket the gun
@@ -1148,8 +1183,9 @@ inline float kHudDistanceM = 0.6f;
 // infinity; AER converged its HUD at "HUD distance". 0 "HUD distance" = as before; 1 "Infinity (as normal stereo)" = each eye's
 // HUD centred on that eye's straight-ahead with no IPD term -- the depth normal stereo shows, and the HUD's outer edge no
 // longer falls outside the other eye's frustum. AER only; normal stereo is unchanged.
-inline int kHudAerDepth = 1;
-inline const char* const kHudAerDepthNames[2] = {"HUD distance", "Infinity (as normal stereo)"};
+// (2026-12-23, DASHBOARD REORGANISED; user: "Get rid of the AER HUD DEpth setting as it should be standard") Hard-wired to 1, the
+// standard (Splitscreen Stereo's) depth: no row, the old "HudAerDepth" ini key ignored.
+constexpr int kHudAerDepth = 1;
 inline char gHudNote[96] = "-";
 // HUD PER EYE NOTE (2026-12-15, review HE-2): what the per-eye placement does now -- in two views the game draws its HUD
 // into ONE full-width UI target laid into both halves, so nothing can be shifted per eye there (it works in AER).
@@ -1306,6 +1342,12 @@ inline float kStickThrowCm = 8.0f;     // flight stick: the hand moved this far 
 inline float kStickTwistDeg = 35.0f;   // flight stick: twisted this far = full right stick x (0 = off)
 inline float kCollectiveCm = 12.0f;    // flight stick, left hand: up / down this far = full RT / LT (0 = off)
 inline float kVehicleDeadzone = 0.06f; // of full input
+// VEHICLE TILT FOLLOW (2026-12-23, stereo.cpp seat frame, First Person Head Bone; user: "Can we add a damping to the xy axes of the
+// head rotation, so that motion sick players can reduce how much the vehicles rotation affects the view?"). Per vehicle: how much
+// of the seat frame's pitch and roll (the vehicle tilting over terrain, banking) reaches the view -- 1 = all of it (as before),
+// 0 = the horizon stays level and only the vehicle's yaw turns the view. The hands, the head bone and the eye offset follow the
+// view. Not with the seated hand-off at Everything (no seat frame: the view rides the animated head).
+inline float kVehicleTiltFollow = 1.0f;
 inline char gVehicleProfileNote[96] = "not in a vehicle";
 inline char gVehicleNote[96] = "not in a vehicle";
 // The vehicle the player sits in (game thread): its profile into the settings. 0 = none / unknown.
@@ -1469,6 +1511,12 @@ inline float kHbAnimBoostSeconds = 0.3f;
 // throw) or Interact (loot, pick up) runs. Move = the special moves above (kHbAnimBoost).
 inline bool kHbAnimBoostUse = true;
 inline bool kHbAnimBoostInteract = true;
+// ACTION HEAD FRAME (2026-12-23, stereo.cpp; user: "the action animations for some things, such as picking up ground items or
+// opening containers don't always match the forward, as in if I'm looking to the left of the object when the animation plays, my
+// head will tilt to the right rather than forward"). While the full-animation boost is on (its share), the animated head's tilt
+// (pitch / roll, e.g. the look-down at the item) is applied about where the headset faces instead of about the body's forward; its
+// yaw and the headset's own pitch / roll are unchanged. On foot only. Per profile (First Person Head Bone's rows).
+inline bool kHbActionHeadFrame = true;
 inline char gHbAnimNote[96] = "";
 // (2026-12-12, user: in First Person Head Bone "ADS isn't cancelled out in any way and reticle appears": the head bone mode is
 // first person -- the ADS / reload animation blocks, fire ready, manual reload and the shoulder-swap block apply there too;
@@ -1486,8 +1534,13 @@ inline bool FirstPersonFeatures() { return !kThirdPersonMode; }
 constexpr int kViewProfileCount = 4;
 inline int kViewProfile = 3; // (2026-12-13 alpha 3, user: First Person Head Bone is the default; earlier First Person Smoothed)
 inline bool kRecenterOnMenuExit = false; // (per profile) recenter + standing height when a menu closes (stereo.cpp)
-inline const char* const kViewProfileNames[kViewProfileCount] = {"Third Person", "First Person Immersive", "First Person Smoothed",
-                                                                 "First Person Head Bone"};
+// (2026-12-23, user: "Get rid of the other first person view modes") Only Third Person (0) and First Person Head Bone (3) are
+// left. Append-only: the indices keep their meaning; 1 (First Person Immersive) and 2 (First Person Smoothed) are empty names,
+// stepped over by the dashboard (settings.cpp skipEmpty), and an ini at 1 / 2 is moved to 3 at load (logged). Their code paths
+// stay (kFirstPerson / kViewAnchor are only ever on in those profiles, so they are now always off); their rows -- shown only
+// in those profiles -- are unreachable.
+constexpr int kViewProfileHeadBone = 3;
+inline const char* const kViewProfileNames[kViewProfileCount] = {"Third Person", "", "", "First Person Head Bone"};
 // VIEW ANCHOR (2026-12-06, user: "I want to always ensure the head is lined up exactly with the camera every single
 // time, that it doesn't bounce around the camera with animation, and that the body can be moved out from under the
 // camera"; "a separate setting that doesn't turn off our settings in the ini but functionally turns them off so they
@@ -1552,6 +1605,10 @@ inline bool kShooterStance = false;
 //     the turn; smoothed over kTpHeadSeconds. Fades out in special moves (ACTION WATCH), when the chest isn't upright
 //     (prone, climbing) and with the hand-off at Everything.
 inline bool kTpHeadLook = true;
+// (2026-12-23, user: "Let's make third person yaw input an optional toggle. You can also unhide the firing reticle and restore the
+// regular shooting behavior when it third person") Third Person: the headset's yaw steers the game camera (on) or the right stick
+// alone aims (off, the game's own behaviour). Pitch is always the stick's. Recoil, spread and the ADS camera are the game's there.
+inline bool kTpYawFollowsHead = false;
 inline float kTpHeadYawDeg = 80.0f, kTpHeadPitchDeg = 50.0f;
 inline float kTpNeckShare = 0.35f;
 inline float kTpHeadSeconds = 0.12f;
@@ -1837,7 +1894,21 @@ struct Entry
     bool* lock = nullptr;
     bool reset = false;
     float resetTo = 0.0f;
+    // (2026-12-23, DASHBOARD REORGANISED; user: '"Scenes: First Person View Within" with an inline toggle and the distance number
+    // afterwards') With lock set: it is the row's own on / off -- drawn ON / OFF left of the value (the value dimmed while off),
+    // not LOCK / LOCKED right of it. Same Adjust step (kStepLock) and the same hidden row saving the bool.
+    bool lockIsToggle = false;
 };
+// SUB-SECTIONS (2026-12-23, DASHBOARD REORGANISED): a group drawn as a sub-section of the group above it -- a smaller, indented
+// heading and indented rows; when the rows return to the parent group no second heading is drawn ("AER" under Rendering's Stereo
+// method, "Animation Damping" in Skeleton IK).
+bool GroupIsSub(const char* group);
+// RESTART BANNER (2026-12-23, user: "I did not see a note on resolution change in the mod settings overlay indicating a restart
+// required. It should be a banner across the top, flagged in yellow. It should also appear whenever other settings requiring a
+// restart are switched"): what this session can't apply without a restart -- empty when nothing. dashboard.cpp draws it.
+inline volatile bool gResolutionRestart = false; // (vr_runtime.cpp: SteamVR's requested size differs from the session's)
+inline volatile bool gGfxBaselineRestart = false; // (the graphics baseline was applied to GRB.ini this session)
+void RestartReasons(char* out, size_t size);
 // settings::Adjust step codes for the inline controls (dashboard.cpp)
 constexpr int kStepLock = 1 << 29, kStepReset = (1 << 29) + 1;
 int EntryCount();

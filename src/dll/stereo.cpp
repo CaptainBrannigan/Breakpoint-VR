@@ -402,7 +402,8 @@ bool g_skipFlatOnce = false;           // (under g_stateMutex) no flat rectangle
 int g_resetupPending = 0;              // (under g_stateMutex) frame updates left for the set-up after an ALTERNATING EYE SWITCHED teardown
 bool g_convSceneHeld = false;         // (under g_stateMutex) CONVERSATION UP: the conversation's scene was on last frame (held through page drops)
 std::atomic<bool> g_flatApplied{false}; // (FLAT AT WINDOW SIZE in force)
-std::atomic<float> g_flatF{1.0f};
+std::atomic<float> g_flatF{1.0f};  // (the width's share)
+std::atomic<float> g_flatFV{1.0f}; // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: the height's share -- per axis now)
 // FLAT AT WINDOW SIZE: the game's own modes it saved (FlatViewRect; namespace scope since 2026-12-19 so FRAME-SEQUENTIAL's
 // FlatRelease can put them back).
 int g_flatSavedView = 0, g_flatSavedScene = 0;
@@ -689,13 +690,16 @@ void FlatViewRect(bool flat)
     int& savedView = g_flatSavedView;   // the game's own modes (stereo's own save/restore may hand 4 back)
     int& savedScene = g_flatSavedScene;
     const bool applied = g_flatApplied.load();
-    const float scale = settings::gActiveRenderScale;
-    const bool want = flat && settings::kFlatAtWindowSize && scale > 1.001f;
+    // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST, settings.h: the buffer is SteamVR's eye size, not window x one scale, so the
+    // window's share is per axis -- fu wide, fv tall, each the window over the buffer (1 on an axis where the buffer isn't larger).
+    // The region is the window's own pixel size and aspect. Frame-sequential stays inert, as it was (its sessions latched 1.0).)
+    const float fu = settings::gBufScaleX > 1.001f ? 1.0f / settings::gBufScaleX : 1.0f;
+    const float fv = settings::gBufScaleY > 1.001f ? 1.0f / settings::gBufScaleY : 1.0f;
+    const bool want = flat && settings::kFlatAtWindowSize && !settings::FrameSeqWanted() && (fu < 1.0f || fv < 1.0f);
     uintptr_t camSys = 0, main = 0, output = 0, scene = 0;
     if (!Read(Base() + kCamSys, &camSys) || !camSys || !Read(camSys + 0x68, &main) || !main || !Read(Base() + kMainOutput, &output) ||
         !output || !Read(output + kOutputScene, &scene) || !scene)
         return;
-    const float f = 1.0f / scale;
     if (want)
     {
         int viewMode = 0, sceneMode = 0;
@@ -713,13 +717,14 @@ void FlatViewRect(bool flat)
         }
         float rect[4] = {};
         ReadBytes(main + kViewRect, rect, sizeof(rect));
-        if (rect[0] != 0.0f || rect[1] != 0.0f || rect[2] != f || rect[3] != f)
-            SetRect(main, 0.0f, f, f);
-        g_flatF.store(f);
+        if (rect[0] != 0.0f || rect[1] != 0.0f || rect[2] != fu || rect[3] != fv)
+            SetRect(main, 0.0f, fu, fv);
+        g_flatF.store(fu);
+        g_flatFV.store(fv);
         if (!applied)
         {
             g_flatApplied.store(true);
-            BPVR_LOG("flat at window size: the main view renders the top-left %.2f x %.2f of the back buffer", f, f);
+            BPVR_LOG("flat at window size: the main view renders the top-left %.3f x %.3f of the back buffer", fu, fv);
         }
     }
     else if (applied)
@@ -920,7 +925,7 @@ bool FailTwoImages(const char* why)
     if (settings::FrameSeqBothWanted())
     {
         BPVR_ERROR("frame-sequential both eyes: our second output off for this session: %s -- frame-sequential one eye a frame used", why);
-        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "both eyes off: %s (one eye a frame used)", why);
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Stereo off: %s (AER used)", why); // (2026-12-23: method names)
         return false;
     }
     // (2026-12-20, merged to master: two images removed -- only reached when the method was switched away from 3 meanwhile)
@@ -1627,23 +1632,16 @@ bool SetupFrameSeqLocked(const GateInputs& gate, uintptr_t output, uintptr_t mai
     // user asked for, and any timing taken that way would mislead.) The render scale is latched at startup (settings.cpp Load leaves
     // it at 1.0 only when the session STARTS in this method), so in an enlarged session frame-sequential doesn't start: stereo stays
     // flat with the dashboard note and a log line saying to restart. Likewise after the right-eye textures failed (g_fseqOff).
-    const float latched = settings::gActiveRenderScale;
-    if (latched > 1.001f || g_fseqOff)
+    // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST, settings.h: the "render scale latched over 1" refusal is gone -- the buffer is
+    // sized for the latched Stereo method itself (frame-sequential: one eye, SteamVR's per-eye size), and a session can only set up
+    // the method it was launched in (STEREO METHOD LATCHED AT LAUNCH), so a two-view-sized buffer never reaches here.)
+    if (g_fseqOff)
     {
-        if (latched > 1.001f)
-            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote),
-                     "frame-sequential: restart the game (render scale x%.2f this session; needs the window-size buffer)", latched);
-        else
-            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "frame-sequential off: %s", g_fseqOff);
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "AER / Stereo off: %s", g_fseqOff); // (2026-12-23: method names)
         if (now >= nextLog)
         {
             nextLog = now + 30000;
-            if (latched > 1.001f)
-                BPVR_LOG("frame-sequential not started: this session's buffer is at render scale x%.2f (latched at startup) -- restart the "
-                         "game with Stereo method Frame-sequential for the native window-size buffer; stereo stays flat until then",
-                         latched);
-            else
-                BPVR_ERROR("frame-sequential not started: %s -- stereo stays flat; choose another Stereo method", g_fseqOff);
+            BPVR_ERROR("frame-sequential not started: %s -- stereo stays flat; choose another Stereo method", g_fseqOff);
         }
         return false;
     }
@@ -1798,8 +1796,8 @@ bool SetupFrameSeqLocked(const GateInputs& gate, uintptr_t output, uintptr_t mai
     ++g_setupCount; // (AER PAIR RESET: a fresh left eye first)
     crashlog::SetNote("stereo on");
     // The dashboard note and THE SET-UP LINE: what is in force, read back, and what was not done.
-    const float scale = settings::gActiveRenderScale;
-    const bool native = scale <= 1.001f;
+    // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: no "render scale latched over 1" case any more -- the buffer is the eye size
+    // this session was sized at; the note says where that came from, settings::gResolutionNote)
     float outSize[2] = {}, rect[4] = {};
     int vm = -1, sm = -1;
     ReadBytes(output + kOutputSize, outSize, sizeof(outSize));
@@ -1824,34 +1822,30 @@ bool SetupFrameSeqLocked(const GateInputs& gate, uintptr_t output, uintptr_t mai
             Read(o2List, &o2First);
         ReadBytes(g_o2 + kOutputSize, o2Size, sizeof(o2Size));
         Read(output + kOutputCount, &mainViews);
-        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "both eyes per frame: %ux%u each (O2 %.0fx%.0f)", bw, bh,
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Stereo: %ux%u each eye (O2 %.0fx%.0f)", bw, bh, // (2026-12-23: method names)
                  o2Size[0], o2Size[1]);
         BPVR_LOG("stereo ON (frame-sequential, both eyes per frame): LEFT eye = main view %p alone on output %p (%u view, output %.0fx%.0f, "
                  "view mode %d, scene mode %d, rect %.3f %.3f %.3f %.3f -- the game's: no mode 4, no rect, no second view there); RIGHT eye = "
                  "our second view %p alone on O2 %p (%u view, first %p, %.0fx%.0f, primary 0, the main view's camera); both eyes every frame "
-                 "from one pose, %ux%u each%s; AddView ok, main camera re-applied %s, first-time setup %s",
+                 "from one pose, %ux%u each (resolution: %s); AddView ok, main camera re-applied %s, first-time setup %s",
                  reinterpret_cast<void*>(main), reinterpret_cast<void*>(output), mainViews, outSize[0], outSize[1], vm, sm, rect[0], rect[1],
                  rect[2], rect[3], reinterpret_cast<void*>(g_view2), reinterpret_cast<void*>(g_o2), o2Views, reinterpret_cast<void*>(o2First),
-                 o2Size[0], o2Size[1], bw, bh, native ? "" : " (render scale latched over 1: restart for the window-size buffer)",
+                 o2Size[0], o2Size[1], bw, bh, settings::gResolutionNote,
                  camReapplied ? "ok" : "FAULTED", initBefore ? "done before" : firstInit ? "run" : "FAULTED");
         return true;
     }
     if (bothWanted) // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: fell back, above)
-        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "both eyes off (%s): one eye a frame, %ux%u",
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Stereo off (%s): AER used, %ux%u", // (2026-12-23: method names)
                  bothOff ? bothOff : "-", bw, bh);
-    else if (native)
-        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "frame-sequential: %ux%u native", bw, bh);
     else
-        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote),
-                 "frame-sequential: %ux%u (render scale x%.2f this session: native from the next launch)", bw, bh, scale);
-    char res[96] = "native", second[64] = "none created this session";
-    if (!native)
-        snprintf(res, sizeof(res), "render scale x%.2f latched at startup -- native from the next launch", scale);
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "AER: %ux%u an eye", bw, bh); // (2026-12-23: method names)
+    char res[128] = "", second[64] = "none created this session";
+    snprintf(res, sizeof(res), "%s", settings::gResolutionNote);
     if (g_view2)
         snprintf(second, sizeof(second), "an earlier one %p kept out of every output", reinterpret_cast<void*>(g_view2));
     BPVR_LOG("stereo ON (frame-sequential, no split screen): main view %p alone on output %p (%u view, output %.0fx%.0f); one eye a frame at %ux%u "
              "(%s). NOT done: no second view (%s), no mode 4 (view mode %d, scene mode %d -- the game's), no rect (%.3f %.3f %.3f %.3f -- the "
-             "game's), no render-scale buffer, no second output (O2 %s)",
+             "game's), no second output (O2 %s)",
              reinterpret_cast<void*>(main), reinterpret_cast<void*>(output), count, outSize[0], outSize[1], bw, bh, res, second, vm, sm, rect[0],
              rect[1], rect[2], rect[3], g_o2 ? "parked from earlier" : "none");
     // (2026-12-19 review: AerOn() is true in this method, so AER's one-view-a-frame extras run too -- for an A/B against two views the
@@ -1957,12 +1951,9 @@ bool SetupLocked(const GateInputs& gate)
     {
         // (FRAME-SEQUENTIAL, 2026-12-19 review: a session launched in frame-sequential latched render scale 1.0 -- two views here then
         // render each eye at half the window's width; said in the note so the comparison isn't misread)
-        if (settings::gActiveRenderScale < settings::kRenderScale - 0.001f)
-            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote),
-                     "two views in one image (render scale x%.2f this session, not x%.2f: restart for it)", settings::gActiveRenderScale,
-                     settings::kRenderScale);
-        else
-            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "two views in one image");
+        // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: no render-scale mismatch case any more -- the buffer was sized for this
+        // method at launch; the resolution row says from what)
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Splitscreen Stereo"); // (2026-12-23: method names)
     }
     RecentreAtStereoStart(); // RECENTRE AT STEREO START (above): the reference kept, or taken again at the first head pose.
     ++g_setupCount; // (AER PAIR RESET)
@@ -2714,7 +2705,10 @@ void UpdateEyesLocked()
     // gSceneView is set, so the steer kept pushing the virtual right stick against the conversation's camera -- 19:44:40 "the
     // game camera didn't move with the horizontal stick for 1.2 s: the game holds it" -- input into the conversation UI. Paused
     // for the conversation page and its short drops in every profile now, as it already is for scenes.)
-    const bool steering = (settings::kCameraFollowsHead || settings::kThirdPersonMode) && !settings::gTemporaryProfile && !settings::gSceneView && !steerHeld &&
+    // (2026-12-23, user: "Let's make third person yaw input an optional toggle": in Third Person the head turns the game camera only
+    // with "Third Person: head look turns the camera" on (kTpYawFollowsHead); off, the right stick alone aims, as the game does.)
+    const bool steering = (settings::kThirdPersonMode ? settings::kTpYawFollowsHead : settings::kCameraFollowsHead) && !settings::gTemporaryProfile &&
+                          !settings::gSceneView && !steerHeld &&
                           !focusFollow && !settings::gConversation; // (a conversation / cutscene: the camera director's; FOCUS FOLLOW: paused)
     // (2026-12-13 10:07:37: the conversation cut its camera 78 deg in a frame and W followed it -- user: the camera "stops at
     // wherever I press the talk button", then had to be turned back.) FIRST PERSON HEAD BONE on foot: a game camera jump
@@ -2892,8 +2886,19 @@ void UpdateEyesLocked()
         }
         const float err[2] = {std::remainder(wantYaw - camYawRaw, 6.2831853f), wantPitch - camPitch};
         const float camNow[2] = {camYawRaw, camPitch};
+        // THIRD PERSON PITCH (2026-12-23, user: "Third person shouldn't have pitch input from headlook, only controller"): in
+        // Third Person only the yaw is steered to the head; the pitch axis is left alone (no stick out, no live checks) and the
+        // player's own right stick y goes to the game (hooks.cpp CAMERA STEER).
+        const bool steerPitch = !settings::kThirdPersonMode;
         for (int a = 0; a < 2; ++a)
         {
+            if (a == 1 && !steerPitch)
+            {
+                g_steer.engaged[1] = false;
+                g_steer.out[1] = 0.0f;
+                g_steer.winTime[1] = 0.0f;
+                continue;
+            }
             const float ae = std::fabs(err[a]);
             // (2026-12-20, user: "Audio direction is not always accurate ... Add an option that makes game forward always equal eye
             // forward") TIGHT: engaged past 0.3 deg (not 1.5), released under 0.1 (not 0.5), full stick at 2 deg off, so the game
@@ -3787,6 +3792,8 @@ void UpdateEyesLocked()
             // recenter clears it (the recenter is the zero then). Not with the seated hand-off at Everything (no seat frame: the view
             // rides the animated head) -- logged once per attach. Gate: kSeatZeroYaw && FirstPersonFeatures().
             Quat zq = Q(0.0f, 0.0f, 0.0f, 1.0f);
+            Quat seatHeadK0 = Q(0.0f, 0.0f, 0.0f, 1.0f); // (SEAT HEAD TILT, 2026-12-23: K without the view pitch / tilt damping)
+            bool seatHeadK0Valid = false;
             {
                 static bool seatK = false;
                 static Quat kSeatFrom = Q(0.0f, 0.0f, 0.0f, 1.0f);
@@ -3843,7 +3850,46 @@ void UpdateEyesLocked()
                     // forward tilted about its own right axis by settings::kSeatViewPitchDeg (negative = down); it turns in with
                     // the seat frame, and the hands / head bone go through k, so they stay with the view.
                     const Quat seatPitch = FromAxisAngle(V3(1.0f, 0.0f, 0.0f), settings::kSeatViewPitchDeg * 0.0174533f);
-                    const Quat kSeat = NormalizeQ(Mul(Mul(Conjugate(a0), NormalizeQ(Q(seatViewQ[0], seatViewQ[1], seatViewQ[2], seatViewQ[3]))), seatPitch));
+                    const Quat seatQ = NormalizeQ(Q(seatViewQ[0], seatViewQ[1], seatViewQ[2], seatViewQ[3]));
+                    // VEHICLE TILT FOLLOW (settings::kVehicleTiltFollow, per vehicle; 2026-12-23, user: "Can we add a damping to the xy
+                    // axes of the head rotation, so that motion sick players can reduce how much the vehicles rotation affects the
+                    // view?"). The seat frame = its yaw about world up (the forward's heading) * its tilt; the tilt, split into a pitch
+                    // about the yawed right axis then a roll about the pitched forward, is scaled by the setting (1 = as before, 0 = the
+                    // horizon level: only the vehicle's yaw turns the view). The yaw is never touched. Everything built on kSeat -- the
+                    // view, the hands / grip slots / head IK (place = akz * undo), the eye offset and the head bone (SEAT HEAD TILT
+                    // below) -- follows the damped frame; the seat frame's own blend (kSeatFrom) and the kept view on leaving (lastAk)
+                    // still turn it in and out without a snap. A slider change applies at once (the setting is the user's hand).
+                    Quat seatD = seatQ;
+                    const float tiltFollow = std::clamp(settings::kVehicleTiltFollow, 0.0f, 1.0f);
+                    if (tiltFollow < 0.999f && settings::FirstPersonFeatures())
+                    {
+                        const Vec3 f = Rotate(seatQ, V3(0.0f, 1.0f, 0.0f));
+                        if (f.x * f.x + f.y * f.y > 1e-4f) // (a forward straight up / down has no heading: left as it is)
+                        {
+                            const Quat level = FromAxisAngle(zAxis, YawOf(f));
+                            const Quat tilt = NormalizeQ(Mul(Conjugate(level), seatQ)); // (its forward has no x: pitch, then roll)
+                            const Vec3 tf = Rotate(tilt, V3(0.0f, 1.0f, 0.0f));
+                            const float pitch = std::atan2(tf.z, std::sqrt(tf.x * tf.x + tf.y * tf.y));
+                            const Quat pq = FromAxisAngle(V3(1.0f, 0.0f, 0.0f), pitch);
+                            const Quat rq = NormalizeQ(Mul(Conjugate(pq), tilt)); // (about y, the forward)
+                            const float roll = std::remainder(2.0f * std::atan2(rq.y, rq.w), 6.2831853f);
+                            seatD = NormalizeQ(Mul(level, Mul(FromAxisAngle(V3(1.0f, 0.0f, 0.0f), pitch * tiltFollow),
+                                                               FromAxisAngle(V3(0.0f, 1.0f, 0.0f), roll * tiltFollow))));
+                            static unsigned long long tiltLogAt = 0;
+                            static int tiltLogs = 0;
+                            if (nowSeat - tiltLogAt > 5000 && tiltLogs < 200)
+                            {
+                                tiltLogAt = nowSeat;
+                                ++tiltLogs;
+                                BPVR_LOG("vehicle tilt follow %.2f: the seat's pitch %.1f / roll %.1f deg -> the view's %.1f / %.1f", tiltFollow, pitch * 57.2958f,
+                                         roll * 57.2958f, pitch * tiltFollow * 57.2958f, roll * tiltFollow * 57.2958f);
+                            }
+                        }
+                    }
+                    const Quat kSeat = NormalizeQ(Mul(Mul(Conjugate(a0), seatD), seatPitch));
+                    // SEAT HEAD TILT (2026-12-23, below): the head bone's own offset from the view -- the seat frame as it is, no pitch.
+                    seatHeadK0 = NormalizeQ(Mul(Conjugate(a0), seatQ));
+                    seatHeadK0Valid = true;
                     if (!seatK || resetAsked)
                     {
                         kSeatFrom = k;
@@ -3919,7 +3965,56 @@ void UpdateEyesLocked()
             const Quat akz = NormalizeQ(Mul(ak, zq)); // (SEAT ZERO: zq is the identity outside the seat frame)
             lastKind = hbKind;
             lastAk = akz;
-            headRot = NormalizeQ(Mul(akz, headsetTurn));
+            // ACTION HEAD FRAME (settings::kHbActionHeadFrame; 2026-12-23, user: "the action animations for some things, such as
+            // picking up ground items or opening containers don't always match the forward, as in if I'm looking to the left of the
+            // object when the animation plays, my head will tilt to the right rather than forward"). The view is akz * R: the
+            // animated head (its frame akz) with the headset's turn R layered on in the head's own axes. akz = its yaw Yb about
+            // world up * its tilt Tb (pitch / roll: the animation's look-down at the item, relative to the BODY's forward -- the
+            // game animates the head as if you faced the body). With the headset turned 40 deg left of that forward, R's yaw sat
+            // on top of a head already pitched about the body's right axis: the look-down reached the eyes as a roll. Now, by the
+            // full-animation boost's share (game.cpp HbAnimBoostShare: special moves, using items, interacting -- eased over
+            // its blend time), the tilt is turned to where the headset faces: Tb -> Yr * Tb * conj(Yr), Yr = the headset's yaw (its
+            // twist about up), so the look-down pitches the view about its own right axis. The animation's yaw and the headset's
+            // own pitch / roll are unchanged; the head bone follows the view (localTurn below), the hands don't use the view.
+            // On foot only (the seat frame has its own tilt -- VEHICLE TILT FOLLOW); its own ease (0.15 s) so a profile, vehicle
+            // or setting change never snaps.
+            Quat actE = Q(0.0f, 0.0f, 0.0f, 1.0f);
+            {
+                static float actW = 0.0f;
+                static LARGE_INTEGER actFreq = {}, actLast = {};
+                LARGE_INTEGER actNow;
+                QueryPerformanceCounter(&actNow);
+                if (!actFreq.QuadPart)
+                    QueryPerformanceFrequency(&actFreq);
+                const float actDt = actLast.QuadPart ? static_cast<float>(std::clamp(static_cast<double>(actNow.QuadPart - actLast.QuadPart) / static_cast<double>(actFreq.QuadPart), 0.0, 0.1)) : 0.0f;
+                actLast = actNow;
+                const bool actOn = settings::kHbActionHeadFrame && settings::FirstPersonFeatures() && hbKind != 2 && vehicle::CurrentPhase() == vehicle::Phase::None;
+                const float actTarget = actOn ? std::clamp(HbAnimBoostShare(), 0.0f, 1.0f) : 0.0f;
+                actW += (actTarget - actW) * std::fmin(1.0f, actDt / 0.15f);
+                if (actW > 0.001f)
+                {
+                    auto twistZ = [](const Quat& q) {
+                        const float l = std::sqrt(q.z * q.z + q.w * q.w);
+                        return l > 1e-4f ? Q(0.0f, 0.0f, q.z / l, q.w / l) : Q(0.0f, 0.0f, 0.0f, 1.0f);
+                    };
+                    const Quat yb = twistZ(akz);
+                    const Quat tb = NormalizeQ(Mul(Conjugate(yb), akz));
+                    const Quat yr = twistZ(headsetTurn);
+                    const Quat tbLook = NormalizeQ(Mul(Mul(yr, tb), Conjugate(yr)));
+                    actE = NormalizeQ(Mul(Conjugate(tb), NormalizeQ(Slerp(tb, tbLook, actW)))); // (akz * actE = yb * the blended tilt)
+                    static unsigned long long actLogAt = 0;
+                    static int actLogs = 0;
+                    const unsigned long long actMs = GetTickCount64();
+                    if (actW > 0.5f && actMs - actLogAt > 3000 && actLogs < 200)
+                    {
+                        actLogAt = actMs;
+                        ++actLogs;
+                        BPVR_LOG("action head frame: the animated head's tilt (%.0f deg) turned %.0f deg to the headset's facing (share %.2f)",
+                                 AngleBetween(tb, Q(0.0f, 0.0f, 0.0f, 1.0f)) * 57.2958f, 2.0f * std::atan2(yr.z, yr.w) * 57.2958f, actW);
+                    }
+                }
+            }
+            headRot = NormalizeQ(Mul(Mul(akz, actE), headsetTurn));
             // AER PAIR in this mode (2026-12-14, user: AER "frame to frame it felt very choppy", normal stereo "feels
             // dramatically better"). The pair hold above keeps the right eye on the left eye's rotation, because SteamVR on
             // Steam Link applies eye 0's submitted pose to both eyes -- but this block replaced the rotation afterwards with
@@ -3958,7 +4053,33 @@ void UpdateEyesLocked()
             }
             g_lastViewFwd = Rotate(headRot, V3(0, 1, 0));
             g_lastViewFwdValid = true;
-            localTurn = NormalizeQ(Mul(Mul(k, Mul(zq, headsetTurn)), Conjugate(k))); // (SEAT ZERO: zq here too -- the head bone neutral at the zero)
+            // (ACTION HEAD FRAME: actE here too -- the head bone stays the view's * conj(k))
+            localTurn = NormalizeQ(Mul(Mul(k, Mul(zq, Mul(actE, headsetTurn))), Conjugate(k))); // (SEAT ZERO: zq here too -- the head bone neutral at the zero)
+            // SEAT HEAD TILT (2026-12-23, user: "seat:view pitch needs to affect the pitch of the head bone so that nvgs and other head
+            // meshes follow"). The head bone (game.cpp HeadBoneIk: the base head * localTurn) = the view * conj(k) -- and in the seat
+            // frame k = conj(a0) * the seat * the view pitch, so the pitch (kSeatViewPitchDeg) and the tilt damping (VEHICLE TILT
+            // FOLLOW) cancelled out of the head: the view looked 10 deg down, the head and its NVG / helmet stayed on the seat's
+            // forward. The head is now the view * conj(k0), k0 = conj(a0) * the seat as it is (the head's true offset from the view,
+            // as without either): localTurn * C, C = k * conj(k0) in the head's own axes (the identity when neither is set). Eased
+            // in with the seat frame (kSeatTurnSeconds) and out after it with the last C, so the head never snaps on boarding / leaving.
+            {
+                static Quat seatC = Q(0.0f, 0.0f, 0.0f, 1.0f);
+                static float seatCW = 0.0f;
+                static unsigned long long seatCAt = 0;
+                const unsigned long long cNow = GetTickCount64();
+                const float cDt = seatCAt ? std::fmin(0.1f, static_cast<float>(cNow - seatCAt) * 0.001f) : 0.0f;
+                seatCAt = cNow;
+                const float cStep = settings::kSeatTurnSeconds > 0.01f ? cDt / settings::kSeatTurnSeconds : 1.0f;
+                if (hbKind == 2 && seatHeadK0Valid)
+                {
+                    seatC = NormalizeQ(Mul(k, Conjugate(seatHeadK0)));
+                    seatCW = std::fmin(1.0f, seatCW + cStep);
+                }
+                else
+                    seatCW = std::fmax(0.0f, seatCW - cStep);
+                if (seatCW > 0.0f)
+                    localTurn = NormalizeQ(Mul(localTurn, NormalizeQ(Slerp(Q(0.0f, 0.0f, 0.0f, 1.0f), seatC, seatCW * seatCW * (3.0f - 2.0f * seatCW)))));
+            }
             // (2026-12-12: decoupled, room -> world is a pure turn -- our yaw W, as in the other profiles -- not through the
             // animated head: its turn since the recenter (the shooter stance turns it a lot) swung the hands and the gun
             // round the eyes; user: the gun aim "90 degrees left", the hands' offset "doesn't make any sense". In a
@@ -4772,7 +4893,7 @@ void UpdateEyesLocked()
             else
             {
                 static const char* const kWhy[8] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim", "projection mode 2: not used",
-                                                    "needs 'TAA history per eye' on (views of different widths)", "frame-sequential: not used"};
+                                                    "needs 'TAA history per eye' on (views of different widths)", "AER / Stereo: not used"};
                 if (colLines++ < 60)
                     BPVR_LOG("column trim: off (%s)", kWhy[why]);
                 snprintf(settings::gTrimColumnsNote, sizeof(settings::gTrimColumnsNote), "%s", kWhy[why]);
@@ -4803,7 +4924,7 @@ void UpdateEyesLocked()
             else
             {
                 static const char* const kWhy[6] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim",
-                                                    "frame-sequential: not used"};
+                                                    "AER / Stereo: not used"}; // (2026-12-23: method names)
                 if (trimLines++ < 60)
                     BPVR_LOG("row trim: off (%s)", kWhy[why]);
                 snprintf(settings::gTrimRowsNote, sizeof(settings::gTrimRowsNote), "%s", kWhy[why]);
@@ -5130,7 +5251,10 @@ bool GuardedSceneRendererFirstInit(uintptr_t view)
 void SyncOutputSize()
 {
     const unsigned w = g_backBufferW.load(), h = g_backBufferH.load();
-    if (settings::gActiveRenderScale <= 1.0f || !w || !h)
+    // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: whenever the buffer isn't the window's size, either way and per axis -- before,
+    // only with a render scale over 1. Frame-sequential stays as it was: not here (its sessions latched 1.0; the engine follows the
+    // window-size call there).)
+    if (!settings::BufResized() || settings::FrameSeqWanted() || !w || !h)
         return;
     uintptr_t output = 0;
     float size[2] = {};
@@ -5305,7 +5429,10 @@ void RecordLayout()
     l.skip = g_layoutSkipNext;
     g_layoutSkipNext = false;
     if (!g_setup && g_flatApplied.load())
-        l.u = l.v = g_flatF.load();
+    {
+        l.u = g_flatF.load();
+        l.v = g_flatFV.load(); // (2026-12-23: per axis)
+    }
     {
         std::lock_guard<std::mutex> lock(g_stampMutex);
         l.seq = ++g_layoutSeq;
@@ -6087,7 +6214,10 @@ bool StampForPresent(vr::FrameStamp* out)
         std::lock_guard<std::mutex> lock(g_stateMutex);
         lay.stereo = g_setup;
         if (!g_setup && g_flatApplied.load())
-            lay.u = lay.v = g_flatF.load();
+        {
+            lay.u = g_flatF.load();
+            lay.v = g_flatFV.load(); // (2026-12-23: per axis)
+        }
     }
     out->skip = lay.skip;
     out->screenU = lay.u;

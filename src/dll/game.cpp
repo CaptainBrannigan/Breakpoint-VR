@@ -3243,6 +3243,14 @@ const ClassInfo kClasses[] = {
     {0x484B490, kKindMove, "prone (3)"},
     {0x4A280A0, kKindUse, "LB item use / throw"},
     {0x4A27250, kKindUse, "LB item use / throw (sibling)"},
+    // ITEM USE CLASSES (2026-12-23, user: "bandaging and syringe use aren't taking authoritative animation of the skeleton, arms
+    // especially so"). bpvr_prev.log 10:40-10:46 (that session's item uses): every LB use (pad 0100, input id 4D, aim stance 1 while
+    // it runs) started GRB.exe+4A274C8 -- 18 times, 1.9-20.9 s, the gun holstered (484E860) before it and drawn (484F2A8) after --
+    // and once GRB.exe+484FDD0 (10:42:53, LB + 4D, 3.8 s). Neither was in this table ("unknown"), so the boost and the arms'
+    // hand-off never saw a Use: no "using items: arms to the game ON" line in that session but the 11:05:42 pickup. 4A274C8 sits
+    // between 4A27250 and 4A280A0 (the factory siblings above, never seen in these logs).
+    {0x4A274C8, kKindUse, "LB item use (heal: bandage / syringe)"},
+    {0x484FDD0, kKindUse, "LB item use (2)"},
     {0x4848008, kKindInteract, "interact / loot"},
     {0x4847B50, kKindInteract, "short pickup / loot"},
     {0x4A3A428, kKindInteract, "weapon pickup"},
@@ -7105,8 +7113,10 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             for (int side = 0; side < 2; ++side)
                 hoverNvg |= s.target[side].valid && InGunBox(s.nvgCenter, s.nvgQ, settings::kNvgGrabSizeCm, s.target[side].grab);
             const unsigned long long tapAt = g_nvgGrabTapAt.load(std::memory_order_relaxed);
+            // (2026-12-23: "NVG grab box" picked in the dashboard's slot selector = shown as edited, like the slots)
             b.state = s.slotHeld[0] == kSlotNvg || s.slotHeld[1] == kSlotNvg || (tapAt && nowTick - tapAt < 300) ? slotview::kHeld
                       : hoverNvg                                                                           ? slotview::kHover
+                      : settings::kSlotEdit == settings::kSlotEditNvg                                      ? slotview::kEdited
                                                                                                            : slotview::kReady;
         }
     }
@@ -8766,7 +8776,7 @@ void NoSpreadFrame()
     float v = 0.0f;
     if (!Read(rec + 0x24, &v))
         return;
-    if (settings::kNoSpread)
+    if (settings::kNoSpread && settings::FirstPersonFeatures()) // (2026-12-23: the game's spread in Third Person)
     {
         if (v != 0.0f)
         {
@@ -8800,7 +8810,7 @@ std::atomic<float> g_recoilMaxDeg{0.0f};
 
 void NoRecoilFrame()
 {
-    if (!settings::kNoRecoil)
+    if (!settings::kNoRecoil || !settings::FirstPersonFeatures()) // (2026-12-23: the game's recoil in Third Person)
         return;
     const uintptr_t iface = LiveAimIface(); // (LIVE AIM INTERFACE, 2026-12-15 review: never the old player's)
     if (!iface)
@@ -10668,7 +10678,9 @@ std::atomic<uintptr_t> g_state{0};
 
 bool EntryTest(void* state)
 {
-    if (!(settings::kNoAutoCover && settings::FirstPersonFeatures()) || !g_orig)
+    // (2026-12-23, DASHBOARD REORGANISED; user: "allow it for both first person or third person": no FirstPersonFeatures() gate any
+    // more -- here, in BlockStatus, WatchFrame and the note)
+    if (!settings::kNoAutoCover || !g_orig)
         return g_orig ? g_orig(state) : false;
     uintptr_t ctrl = 0, ctx = 0;
     if (ReadBytes(reinterpret_cast<uintptr_t>(state) + 8, &ctrl, 8) && ctrl && ReadBytes(ctrl + 0x90, &ctx, 8) && ctx)
@@ -10978,7 +10990,7 @@ int BlockStatus(uintptr_t ctrl)
     uintptr_t cur = 0;
     if (!st || !ctrl || !Read(st, &cur) || cur != reinterpret_cast<uintptr_t>(&g_copy[1]) || !g_orig)
         return 0;
-    return settings::kNoAutoCover && settings::FirstPersonFeatures() ? 2 : 1;
+    return settings::kNoAutoCover ? 2 : 1; // (2026-12-23: every profile)
 }
 
 const char* BlockStatusText(uintptr_t ctrl)
@@ -11025,7 +11037,7 @@ void Forget()
 // (2026-12-14 night, the review: +0x68 and +0x22B shared one 2000-line cap, and +0x68 changes all the time wherever the
 // game's own detection runs -- so an hour near walls silenced "cover ENTERED". Now separate caps, 2000 for +0x22B and 300
 // for +0x68, and +0x68 only while the block is on (kNoAutoCover && FirstPersonFeatures(): in Third Person it is ordinary
-// gameplay). entity: the player's body, for NEAR COVER WATCH's distance.)
+// gameplay; 2026-12-23: kNoAutoCover alone -- the block acts in Third Person too). entity: the player's body, for NEAR COVER WATCH's distance.)
 // NEAR COVER WATCH (2026-12-14 night; cover-pull review, cover-path verifier): the near-cover state (vtable
 // GRB.exe+4A1FC30, ctor GRB.exe+34799E0, 0x80 bytes) is cover's SIBLING in the same container (table index 400 by the
 // static count), so it runs outside cover, and the block doesn't touch it. Its entry test GRB.exe+34906F0 runs its own
@@ -11108,7 +11120,7 @@ void WatchFrame(uintptr_t entity)
         last22B = last68 = -1;
         changes68 = 0;
     }
-    const bool blockOn = settings::kNoAutoCover && settings::FirstPersonFeatures();
+    const bool blockOn = settings::kNoAutoCover; // (2026-12-23: every profile)
     NearWatchFrame(ctrl, entity, blockOn); // NEAR COVER WATCH
     uintptr_t ctx = 0;
     uint8_t in = 0, found = 0;
@@ -11337,7 +11349,7 @@ void Frame(uintptr_t ctrl)
     }
     static long long lastRefused = 0;
     const long long r = g_refused.load(std::memory_order_relaxed);
-    const bool on = settings::kNoAutoCover && settings::FirstPersonFeatures();
+    const bool on = settings::kNoAutoCover; // (2026-12-23: every profile)
     // (2026-12-14 evening) The search's state, and cover entered past an installed block (COVER WATCH).
     // (2026-12-14 night) The table's: waiting for the state tree; the walk only after the table missed.
     if (state)
@@ -16825,7 +16837,25 @@ void QExp(const float v[3], float q[4])
     q[3] = std::cos(0.5f * a);
 }
 float g_hbBoost = 0.0f;
+// ACTION HEAD FRAME (2026-12-23; stereo.cpp, settings::kHbActionHeadFrame): g_hbBoost published for the render thread, with the
+// time it was last computed (HbAdjustAnimation returns before it in a vehicle, and doesn't run in other profiles).
+std::atomic<float> g_hbBoostPub{0.0f};
+std::atomic<unsigned long long> g_hbBoostTick{0};
 } // namespace
+} // namespace
+} // namespace (ACTION HEAD FRAME: HbAnimBoostShare is called from stereo.cpp)
+
+// ACTION HEAD FRAME (2026-12-23): the full-animation boost's share now, 0..1 -- 0 once its last computation is 250 ms old.
+float HbAnimBoostShare()
+{
+    const unsigned long long t = g_hbBoostTick.load(std::memory_order_relaxed);
+    if (!t || GetTickCount64() - t > 250)
+        return 0.0f;
+    return g_hbBoostPub.load(std::memory_order_relaxed);
+}
+namespace {
+
+namespace {
 
 void HbAdjustAnimation(IkShared& s)
 {
@@ -16875,6 +16905,8 @@ void HbAdjustAnimation(IkShared& s)
         const bool special = on && vehicle::CurrentPhase() == vehicle::Phase::None;
         const float tau = std::fmax(0.01f, settings::kHbAnimBoostSeconds);
         g_hbBoost += ((special ? 1.0f : 0.0f) - g_hbBoost) * std::fmin(1.0f, dt / tau);
+        g_hbBoostPub.store(g_hbBoost, std::memory_order_relaxed); // (ACTION HEAD FRAME, 2026-12-23)
+        g_hbBoostTick.store(GetTickCount64(), std::memory_order_relaxed);
         static unsigned lastOn = ~0u;
         static int logs = 0;
         const char* what = on == actionwatch::kKindUse ? "using an item" : on == actionwatch::kKindInteract ? "interacting" : "special move";
@@ -20950,7 +20982,8 @@ uintptr_t AimDescHook(void* object, uintptr_t owner, uintptr_t* descriptor, void
         g_aimDescRight.store(picked, std::memory_order_relaxed);
     const uintptr_t right = g_aimDescRight.load(std::memory_order_relaxed);
     const bool swapped = settings::kHoldShoulderCamera && right && picked && !ads && picked != right;
-    const bool hold = (settings::kCancelAdsCamera && ads && hip && picked && picked != hip) || swapped; // (third person too, 2026-12-06)
+    // (2026-12-23, user: "restore the regular shooting behavior when it third person": the ADS camera is the game's in Third Person)
+    const bool hold = (settings::kCancelAdsCamera && settings::FirstPersonFeatures() && ads && hip && picked && picked != hip) || swapped;
     const uintptr_t holdTo = settings::kHoldShoulderCamera && right ? right : hip;
     if (!ads && picked)
         g_aimDescHip.store(picked, std::memory_order_relaxed);

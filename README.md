@@ -1,4 +1,4 @@
-# Breakpoint VR (beta 1, 2026-12-17)
+# Breakpoint VR (Beta 2, 2026-12-23)
 
 A VR mod for Ghost Recon Breakpoint (`GRB.exe`, DX11) on SteamVR. The game renders in stereo, and in first person you
 get a body that follows the headset and controllers, shots that follow the gun, manual reloads, working optics,
@@ -14,12 +14,32 @@ built but not yet tested in game.
 
 ## Visual quality: resolution first
 
-**Render scale is by far the biggest thing for how the game looks in the headset, far more than anti-aliasing,
-sharpening or any graphics setting.** Set it before anything else: left column, Rendering, "Render scale (windowed)",
-1.0× up to 8.0×. Only the GPU's limit of 16384 px per side stops it: about 4.2× for a 3840-wide window, and a
-value past that is lowered to the largest that fits. It applies after a game restart and needs a windowed swap chain
-(see Setup). The built-in default is 2.0×. If you need frame rate back, lower the game's own graphics settings before
-you lower the render scale.
+**Resolution is by far the biggest thing for how the game looks in the headset, far more than anti-aliasing,
+sharpening or any graphics setting.** Set it before anything else.
+
+**Since 2026-12-23 the resolution comes from SteamVR's resolution slider, not from your monitor.** Each eye is rendered
+at exactly the per-eye size SteamVR recommends (its "Render resolution" slider), whatever the monitor or window size --
+a 1080p monitor gets the same headset image as a 4K one. The mod has no resolution setting of its own any more (the
+old "Render scale" row is hidden; see below).
+
+- **How to set it:** SteamVR -> Settings -> Video -> Render resolution: set it to **Custom** (not Auto: Auto picks a
+  value from your GPU and can change between launches) and move the slider. Either globally, or for Breakpoint only
+  under "Per-application video settings" (Breakpoint shows up there once it has been run with the mod). The dashboard's
+  "Resolution per eye (SteamVR's slider)" row (left column, Rendering) shows the size this session uses.
+- **Restart the game after moving the slider.** The size is fixed when the game makes its swap chain at launch (live
+  resizes broke the engine's sizes before). If you move it while playing, the log and the row say "restart to apply
+  SteamVR's new resolution".
+- **Start SteamVR before the game.** The mod reads SteamVR's size when the game makes its swap chain and waits up to
+  6 s for it. If SteamVR isn't running by then, that session falls back to the old way (the window size x the hidden
+  "RenderScale" ini value, 2.0 by default) and the row says "FALLBACK". Restart with SteamVR running.
+- **Matching the old default look.** The old default (4K window, render scale 2.0) rendered 3840 x 4320 per eye. SteamVR's
+  percentage counts *pixels* (area), not width: 200% is about 1.41x on each side. On a Quest 3, whose 100% is about
+  2064 x 2208 per eye, 3840 x 4320 is about 3.64x the pixels, so **roughly 360-370%** gives the same pixel count (about
+  346% matches the old width, about 383% the old height; SteamVR keeps its own aspect, so no single value matches both).
+  Check the log line "resolution: SteamVR recommends WxH per eye" and adjust; your headset's and SteamVR's 100% may
+  differ. The old default on a 1080p monitor was only 1920 x 2160 per eye, a little under a Quest 3's 100%.
+- **The cost is the pixel count.** If you need frame rate back, lower the game's own graphics settings before you lower
+  the slider.
 
 - **Anti-aliasing can't make up for resolution.** The game's TAA blends each frame with the previous ones. At low
   resolution that only trades jagged edges for blur and a smeared, shimmering image; at high resolution there is
@@ -73,9 +93,9 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
 
 - **The game's ADS view option must be first person** (not over the shoulder). The ADS features were built and tested
   with first-person ADS only.
-- **Window Borderless (a windowed swap chain) is needed for render scale.** The mod renders larger than the window by
-  enlarging a windowed swap chain; in exclusive fullscreen the buffer stays at the real size and render scale does
-  nothing. The log's first `Present:` line says `windowed` or `fullscreen`.
+- **Window Borderless (a windowed swap chain) is needed for SteamVR's resolution.** The mod sizes a windowed swap chain
+  to SteamVR's per-eye size (larger or smaller than the window); in exclusive fullscreen the buffer stays at the
+  monitor's size whatever SteamVR asks. The log's first `Present:` line says `windowed` or `fullscreen`.
 - **Game graphics baseline** (left column, Rendering, "Apply the game graphics baseline"): writes the author's game
   graphics settings (`configs/defaults-2026-12-18/GRB.ini`) into `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`,
   then restart the game. Graphics only: the whole `[Quality And Performance]` section plus Temporal Injection and Fog
@@ -301,7 +321,9 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   game's tiny per-frame image shift (the TAA jitter) is handed to DLSS. Handed the wrong way round, a still image shakes
   or crawls slightly in place. "Negated (expected)" is NVIDIA's convention; if the picture isn't steady while you stand
   still, try "As the game's", "X negated only" and "Y negated only", and keep the steady one.
-- **Render scale** 1.0× to 8.0× (see above), **IPD offset**, and **Near clip plane** (1 cm by default, close enough
+- **Resolution per eye (SteamVR's slider)** (2026-12-23): shows the per-eye size this session was sized at and where it
+  came from (see "Visual quality: resolution first"). **Render scale** is hidden since then: its `RenderScale` ini key is
+  only the fallback when SteamVR's size isn't known at launch. **IPD offset**, and **Near clip plane** (1 cm by default, close enough
   to show a hat brim or glasses in first person; 0 = the game camera's).
 - **Submit with render pose:** each frame goes to SteamVR with the head pose it was rendered for ("Render pose lag"
   sets how many frames lie between the two).
@@ -612,15 +634,14 @@ screen)".
     eye. When the right eye of a pair arrives, both go to SteamVR as **two separate textures**: Submit per eye with its own
     texture, bounds 0..1 and its render pose.
   - The window (TV) shows the left eye.
-- **Native resolution.** With this method the render scale isn't applied: the swap chain is the window's size,
-  3840 x 2160 on a 4K window. Each eye is a full 3840 x 2160 frame.
-- **How to switch:** left column, Rendering, **"Stereo method"** = **"Frame-sequential (no split screen)"** (key
-  `StereoMethod` = 2). **Restart the game after choosing it.** The render scale is latched at startup, so the
-  window-size buffer only comes at the next launch. (2026-12-19 review) In a session that started at a render scale above
-  1 the method doesn't start: stereo stays flat, the row's note says "frame-sequential: restart the game (render scale
-  x2.00 this session ...)" and the log says why every 30 s -- it would otherwise render each eye at 7680 x 4320, which is
-  neither native 4K nor a fair comparison. Switching back to two views in a session that started in this method gives
-  two views at render scale 1 (1920 per eye) until the next launch; the row's note says so.
+- **Resolution (2026-12-23).** The swap chain is ONE eye at SteamVR's recommended per-eye size (its resolution slider),
+  e.g. about 2064 x 2208 on a Quest 3 at 100% -- the eye's own shape, so the pixel-density note below no longer applies
+  in that form. (Fallback when SteamVR's size isn't known at launch: the window x RenderScale / 2 wide, x RenderScale
+  tall, as on 2026-12-23 before this change.)
+- **How to switch:** left column, Rendering, **"Stereo method"** = **"AER"** ("Frame-sequential (no split screen)" until 2026-12-23) (key
+  `StereoMethod` = 2). **Restart the game after choosing it.** The method is latched at startup with the swap chain's
+  size, so it only comes at the next launch. (2026-12-23: the old "restart the game (render scale x2.00 this session)"
+  refusal is gone -- a session only ever runs the method it was launched in, sized for it.)
 - **If the right-eye textures fail** (made on the game's device or opened on the SteamVR worker's), the method goes off
   and stereo goes flat with an error line ("frame-sequential off: ...") instead of a frozen headset image. Choosing
   another method and back retries; a restart is the sure way.
@@ -705,11 +726,10 @@ two view AER by nearly 10 fps". The engine side is in FUNCTION_MAP.md, "Frame-se
     switch from O2's command lists to the main output's, as in two images. SMAA, sharpening and the optic's window run
     for each eye.
   - **To SteamVR** both go as two separate textures, as frame-sequential does. The window (TV) shows the left eye.
-- **How to switch:** left column, Rendering, **"Stereo method"** = **"Frame-sequential, both eyes per frame"** (key
-  `StereoMethod` = 3). **Restart the game after choosing it** (as frame-sequential: the window-size buffer is latched at
-  startup; in a session started at a render scale over 1 it stays flat and says to restart).
-  - "Frame-sequential: two-view eye size" applies to it too: next launch, each eye at two-view's eye size, e.g.
-    3840 x 4320 on a 4K window at render scale 2.0. O2 follows the main buffer's size.
+- **How to switch:** left column, Rendering, **"Stereo method"** = **"Stereo"** ("Frame-sequential, both eyes per frame" until 2026-12-23) (key
+  `StereoMethod` = 3). **Restart the game after choosing it** (as frame-sequential: the buffer is latched at startup).
+  - (2026-12-23) Each eye is SteamVR's recommended per-eye size (its resolution slider), as frame-sequential one eye a
+    frame. O2 follows the main buffer's size (it is kept at the main output's size every frame update).
 - **Not one eye a frame** (the AER rows don't apply unless it fell back, below). TAA history
   needs no per-eye juggling here: each eye has its own output and its own TAA object (O2's is hooked as in two images).
   DLSS / DLAA, the motion vectors and the HUD key the right eye by its view, as in two images.
@@ -759,8 +779,8 @@ yourself.
 
 ### View profiles
 
-"View profile" (centre column, top) picks one of four: **Third Person**, **First Person Immersive**, **First Person
-Smoothed** and **First Person Head Bone** (the default). Each keeps its own values for the centre column, and the
+"View profile" (centre column, top) picks **Third Person** or **First Person Head Bone** (the default). First Person
+Immersive and First Person Smoothed were removed on 2026-12-23, and an ini saved on either starts in First Person Head Bone. Each keeps its own values for the centre column, and the
 column only shows the rows that profile uses. Two sections there hold one value for every profile: "First person" and
 "Hand-off to the game". "Recenter + set standing height" recenters and takes your height; "Recenter + standing height
 after menus" does it whenever a menu closes.
@@ -815,7 +835,7 @@ after menus" does it whenever a menu closes.
     doesn't count.
   - The left stick moves you where you look. The game camera is steered to where you look (yaw and pitch), so world
     markers stay on their targets and other players see where you look.
-- **Adjust animation for:** per body part (root, hips, legs, torso, neck/head, face, each arm, gear/weapon, each
+- **Animation Damping** (was "Adjust animation for:"; a sub-section of Skeleton IK since 2026-12-23): per body part (root, hips, legs, torso, neck/head, face, each arm, gear/weapon, each
   hand's fingers), how much of the game's animation gets through: rotation about X / Y / Z and position X / Y / Z,
   each from 0 (held at the reference pose) to 1 (as animated), in steps of 0.01. "Rotation Smoothing" and "Position
   Smoothing" (a time in seconds) filter fast jitter.
@@ -842,15 +862,16 @@ Remade since alpha 3 on top of the first-person work, and untested in game so fa
   goes back to the animation. It also lets go in special moves, when the character isn't upright, and when a vehicle
   has the whole body. Since 2026-12-16 the action watch also runs here, so jumps and vaults let go for their length.
 - **Aiming is the game's own:** its reticle, its ADS and its shots through the camera. The game camera is steered to
-  your head, so the reticle goes where you look, and the turn stick still turns the view. "Cancel ADS camera" still
+  your head sideways only, so the reticle follows where you look left and right. Up / down is the right stick's alone
+  (2026-12-23). The turn stick still turns the view. "Cancel ADS camera" still
   applies if you have it on.
 - The first-person features are masked in this profile, not changed: arm IK, the gun on the controller, shots from
   the gun, ADS from lining up the sights, the optic picture, Shooter Stance and No auto cover all come back with your
   own values when you switch profile.
 
-### First Person Smoothed and First Person Immersive
+### First Person Smoothed and First Person Immersive (REMOVED 2026-12-23)
 
-The two earlier first-person modes. Both put the eyes at the head and use the older body settings (Skeleton, Preserve
+No longer selectable. Kept here for reference. The two earlier first-person modes. Both put the eyes at the head and use the older body settings (Skeleton, Preserve
 Animation For:, Head look, Body).
 
 - **Smoothed** pins the head ("View anchor (head pinned)", with a smoothing time), so walking doesn't bob the view.
@@ -892,7 +913,8 @@ Animation For:, Head look, Body).
 
 ### Lean and positional movement
 
-Right column, Lean; every view profile.
+Centre column, Skeleton IK (after the head bone IK rows; the right column's "Lean" section until 2026-12-23); every view
+profile, one value for all of them.
 
 - **Upper body lean:** the upper body leans with your head up to the lean radius ("Head moves the camera up to").
 - **Positional movement:** Off, Lean to move (past the lean, the lean walks you; its start / full / curve rows show
@@ -935,7 +957,7 @@ Right column, Lean; every view profile.
 
 - **Gun** (right column): "Gun follows the controller", "Hold the gun by its grip", and "Two-handed grip (off-hand
   grip)": with the off hand in the weapon's grip box, the gun turns about its grip toward that hand.
-- **Arms follow the controllers** (Arm IK): two-bone IK to each controller.
+- **Arm IK: arms follow the controllers** (Hands; the Arm IK section until 2026-12-23): two-bone IK to each controller.
 - **Hands at the solve** (2026-12-16, First Person Head Bone, on foot; Arm IK rows "Hands from the newest controller
   pose" and "Solve with this frame's body turn", both on): the hands are placed again from the newest controller
   sample at the moment the body is posed, on the head bone your eyes ride, and the pose is solved with the body's
@@ -990,7 +1012,7 @@ Right column, Lean; every view profile.
 
 ### Aiming
 
-Right column, Aiming; first person.
+Right column, the bottom of Gun (the Aiming section until 2026-12-23); first person.
 
 - "Shots follow the gun", with optional "No weapon spread" and "No recoil".
 - "ADS when the sights line up": lining the sights up with an eye ("Lined up within") is the ADS.
@@ -1009,9 +1031,11 @@ the stock per gun. Normally a two-handed gun is turned so its own grip-to-foregr
 that line sits 11-23 degrees off the bore depending on the gun, which is why guns aim differently.
 
 - **Calibrate once:** hold any gun two-handed on the stock, aim it where you want, and press "Calibrate from this gun"
-  (Static grip, right column). Keep still for about 2 s within the 30 s window. That stores the bore's line in your
+  (Gunstock Calibration, right column -- "Static grip" until 2026-12-23; the button shows once one of its two toggles is
+  on). Keep still for about 2 s within the 30 s window. That stores the bore's line in your
   weapon controller's frame.
-- **Then:** turn on "Static secondary grip (gunstock)" in a gun's weapon profile, or "Static grip on every gun" (not
+- **Then:** turn on "Gunstock calibration (this gun)" (per gun; was "Static secondary grip (gunstock)" in the weapon
+  profile), or "Gunstock calibration on every gun" (was "Static grip on every gun") (not
   pistols). The gun's bore is put on the line from your weapon hand through the calibrated point, steered by where your
   off hand is (your idea: the off hand is kept at the calibrated distance from the line). The off hand's IK goes onto
   the gun's own foregrip, even if that's away from your controller. The per-gun rotation offsets are ignored; the
@@ -1147,7 +1171,7 @@ SteamVR overlays.
 
 ### Stowed primary (2026-12-15, untested)
 
-Right column, "Stowed primary". **"Primary on the stomach"** (on, first person): the slung primary is moved from the
+Right column, Gun (the "Stowed primary" section until 2026-12-23). **"Primary on the stomach"** (on, first person): the slung primary is moved from the
 back to across the stomach, where the stomach slots draw it. Its place and turn are rows ("Stowed primary right /
 forward / up", cm, and "pitch / yaw / roll", degrees); the default hangs it diagonally, barrel down to the left,
 stock at the right chest. With the gun in your left hand it mirrors. Only the primary moves; the secondary stays on
@@ -1235,7 +1259,7 @@ Left column, Game effects.
 - **The scene double (2026-12-17, built, untested):** for a conversation the game hides and freezes your character
   and plays the talk on a stand-in it makes a moment later. The stand-in has your body and face but no headgear (the
   12-17 log: 588 bones to your 596, 17 of your own pieces, 1-2 m from where you stood; in a theater part a 518-bone
-  one). Your eyes used to stay in the frozen head. **"Conversations: view from the scene double"** (Game effects, on):
+  one). Your eyes used to stay in the frozen head. **"Conversations: view from the scene double"** (Game effects, on; its row hidden since 2026-12-23):
   once the mod finds the stand-in (a background search, usually within a few seconds), your eyes go into its head and
   follow its animation, with your headset's look on top. The pieces your profile hides on your own head (face, eyes,
   hair) are hidden on it while you're inside, and shown again after.
@@ -1308,7 +1332,8 @@ Left column, Game effects. New 2026-12-14, untested.
 - The "Scenes:" rows apply to cutscenes and to conversations in third person:
   - **"Scenes: headset look on top"** (on by default): your head's turn and movement since the scene began are added
     on top of the scene camera, so you can look around the shot. Off = the eyes are the scene camera exactly.
-  - **"Scenes: stay in your head when close"** (on by default; tested in cutscenes): while the scene camera is within
+  - **"Scenes: First Person View Within"** (was "Scenes: stay in your head when close" + "Scenes: close = camera within",
+    one row since 2026-12-23: its inline ON / OFF, then the distance; on by default; tested in cutscenes): while the scene camera is within
     "Scenes: close = camera within" (3 m) of your character's head, your eyes stay on the Head bone, as in first
     person; further away, the scene camera takes over again. "Scenes: head animation turns the view" (on) lets the
     head's animation turn the view; off, only the head's position is used and the view keeps the level facing the head
@@ -1325,16 +1350,18 @@ Left column, Game effects. New 2026-12-14, untested.
 
 ### Cover and shoulder swaps
 
-- **"No auto cover"** (centre column, First person; on by default; new, untested): the game's automatic cover never
+- **"No auto cover"** (centre column, under "View profile"; every profile, Third Person too since 2026-12-23; on by
+  default; new, untested): the game's automatic cover never
   takes hold of you in first person. It used to grab the player, break the two-handed hold on a rifle and could drop
-  the first-person view. Teammates and enemies keep theirs. Off, or in Third Person, it's the game's own.
+  the first-person view. Teammates and enemies keep theirs. Off, it's the game's own (before 2026-12-23: also in Third
+  Person; now the block acts in every profile).
   - **Finding cover (2026-12-14 evening, untested):** the mod now looks up the game's cover state in the game's own
     table of the body's states, so the block should be in place within about a second of a spawn or redeploy. The
     old memory search is only a last resort, and it no longer gives up after 6 tries. The row's note shows where it
     stands: "on", "on -- but IN COVER (see the log)", "waiting for the body's state tree", or a search in progress.
   - The log's "cover watch" lines record each time cover is entered or left, and whether the block was in place.
     The game's "near cover" state is only logged, not blocked.
-- **"Block automatic shoulder swaps"** (right column, Aiming; on by default): the left / right shoulder swaps that
+- **"Block automatic shoulder swaps"** (right column, Gun; on by default): the left / right shoulder swaps that
   cover triggers are blocked in first person. RB's own swap still works.
 
 ### HUD and world markers
@@ -1352,14 +1379,14 @@ Left column, Game effects. New 2026-12-14, untested.
 - **The HUD in AER** (2026-12-17, untested). Normal stereo can't move its HUD per eye (both eyes share one HUD
   picture), so there the HUD and the markers look infinitely far away, and the markers sit on their targets. AER now
   matches that:
-  - **"AER: HUD depth"** (left column, HUD; "Infinity (as normal stereo)" by default): each eye's HUD sits on that
+  - **AER HUD depth** (its row "AER: HUD depth" removed 2026-12-23: always "Infinity (as normal stereo)"): each eye's HUD sits on that
     eye's own straight-ahead, so the HUD looks as far away as in normal stereo. "HUD distance" is the old AER
     behaviour: the HUD converges at "HUD distance". With "Infinity" the HUD's outer edge also no longer gets cut off in
     the other eye.
   - **The aiming reticle and other HUD layers** the game lays over the picture in one piece (the ADS reticle layer) now
     move with the rest of the HUD in AER. Before, they stayed at the eye picture's centre, about 15° to the side and 13°
     low, so they looked doubled. The game's own picture laid into the same texture is recognised and never moved.
-  - **"AER: correct world markers per eye"** (left column, Alternating eye (AER); on by default, untested live; turn off
+  - **"AER: correct world markers per eye"** (left column, the AER sub-section under "Stereo method"; on by default, untested live; turn off
     if markers look wrong in AER): the game works out
     each marker's screen position with the current eye's off-centre view, and the HUD shift then moved it a second
     time, so markers sat off their targets (to the side and high), differently in each eye. Now each marker's
@@ -1380,7 +1407,7 @@ Left column, Game effects. New 2026-12-14, untested.
 
 ### VR HUD (untested)
 
-Right column, VR HUD (under Reload). New 2026-12-16, not yet tried in the headset. **On by default**, with all its
+Left column, "InGame Hud Screens" under HUD (the right column's "VR HUD" until 2026-12-23). New 2026-12-16, not yet tried in the headset. **On by default**, with all its
 panels on (prompts, ammo, the compass watch and the wrist screen); turning "VR HUD" off removes every panel. The mod
 draws its own small panels as SteamVR overlays attached to the controllers. **The game's own HUD is not changed, and
 world markers are never touched**: if you want, turn the duplicates off in the game's own HUD / Interface options.
@@ -1578,17 +1605,23 @@ keeps the game's HUD.
 ## The dashboard
 
 Every setting is in the SteamVR dashboard tab "Breakpoint VR"; there are no ini-only settings. Changes apply at once
-(render scale and the graphics baseline at the next launch) and are saved to `bpvr_settings.ini` in the game folder.
+(the stereo method and the graphics baseline at the next launch; the resolution is SteamVR's slider, also at the next launch) and are saved to `bpvr_settings.ini` in the game folder.
 All of them live in `settings.h` / `settings.cpp`.
 
-- **Left column, technical:** Rendering, Frame synthesis (2026-12-19; its other rows show only while it is on), HUD,
-  Night vision, NVG profile, Diagnostics, Bug fixes, Alternating eye (AER), Game effects, Gates, Log.
-- **Centre column, the view profile:** the profile, recenter, then the profile's own rows. In First Person Head Bone:
-  the eye offsets, Head bone IK, Adjust animation for:, Shooter Stance and the body-turn rows, the shoulder offsets,
-  Arm IK, Hands. In Third Person: the Third person section. Then, for every profile: First person (not in Third
-  Person), Hand-off to the game, Hide body meshes, Skeleton tools.
-- **Right column, weapons and in-game:** Gun, Weapon profile, Optic profile, Reload, VR HUD, Controls, Movement, Lean,
-  Grip Slots, Aiming, Vehicle profile.
+(Layout as reorganised on 2026-12-23 -- see Versions, "Dashboard reorganised".)
+
+- **Left column, technical:** Rendering (with the **AER** sub-section right under "Stereo method", shown only while
+  "Stereo method" is AER), Frame synthesis (its other rows show only while it is on), Game effects, HUD, InGame Hud
+  Screens, Night vision, NVG profile, Diagnostics, Bug fixes, Gates, Log.
+- **Centre column, the view profile:** the profile, "No auto cover" (every profile, Third Person too), recenter, then the
+  profile's own rows: the eye offsets and view rows; **Skeleton IK** (Shooter Stance and the body-turn rows; in First
+  Person Head Bone the **Animation Damping** sub-section and the head bone IK rows; then the lean / positional movement
+  rows, every profile); Preserve Animation For:, Head look, Body (shoulder offsets), **Hands** (the old Arm IK rows
+  first). In Third Person: the Third person section. Then, for every profile: Hand-off to the game, Hide body meshes,
+  Skeleton tools.
+- **Right column, weapons and in-game:** Grip Slots (the NVG grab rows only with "Slot" = "NVG grab box"), **Gun** (with
+  the stowed primary rows and, at its bottom, the aiming rows), Weapon profile, **Gunstock Calibration**, Attachments,
+  Optic profile, Reload, Controls, Movement, Vehicle profile.
 
 Profiles are kept per thing and picked automatically: view profiles (`P<n>.` keys in the ini), weapons (`W<id>.`),
 optics (`O<id>.`), NVG models (`N<id>.`) and vehicles (`V<id>.`). Each profile section has a "Reset … to the default"
@@ -1629,7 +1662,7 @@ the Steam Frame controllers use their own d-pad, bumpers and menu / view buttons
 
 ## Known issues
 
-- **Render scale and AA:** see "Visual quality" above. At low render scale the TAA blurs and shimmers, most of all on
+- **Resolution and AA:** see "Visual quality" above. At low resolution (SteamVR's slider) the TAA blurs and shimmers, most of all on
   head rotation. The near-object motion the TAA uses probably comes from the game camera rather than the eyes;
   feeding it each eye's rotation is not done.
 - **Untested:** much of what is listed under [beta](#beta-2026-12-14) (see its marks), and everything under
@@ -1708,7 +1741,7 @@ the Steam Frame controllers use their own d-pad, bumpers and menu / view buttons
   movement animation (by design).
 - **HUD elements** can't be placed one by one yet.
 - **Co-op is untested:** whether the shots from the gun are authoritative for other players is unknown.
-- **Render scale and the graphics baseline** apply after a game restart. The baseline looks for GRB.ini under
+- **SteamVR's resolution slider and the graphics baseline** apply after a game restart. The baseline looks for GRB.ini under
   `%USERPROFILE%\Documents`, so a redirected Documents folder isn't found.
 
 **Planned:** the game's own turn in place for exact body turning; weapon selection from the grip slots without
@@ -1989,6 +2022,164 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
    immediate context around the command list that carries it (NVIDIA's NGX takes no other).
 
 ## Versions
+
+### Beta 2 (2026-12-23)
+Everything since Beta 1 (2026-12-17); the dated entries below have the details and tests.
+- **Stereo methods:** Splitscreen Stereo (two views), **AER** (one eye a frame, now the default) and **Stereo** (both eyes a
+  frame through a second off-screen output). The old two-view AER and "Two images" are gone. The method is fixed at launch;
+  a change on the dashboard shows the restart banner.
+- **Resolution from SteamVR:** each eye renders at exactly SteamVR's requested size, on any monitor -- set it with SteamVR's
+  resolution slider (per application for Breakpoint; ~360% on a Quest 3 matches the old 4K + render scale 2.0). Render scale is
+  only a fallback now; game supersampling was tried and dropped.
+- **Restart banner:** a yellow banner across the top of the settings overlay whenever something needs a game restart
+  (stereo method, SteamVR resolution changed, graphics baseline applied).
+- **Performance:** column trim (Both eyes, ~8-9%), row trim, the cover-only shoulder-swap guard (was ~900 exceptions a frame),
+  DLSS / DLAA in every method.
+- **Audio:** the game's listener at your eyes; tight camera follow.
+- **Body and hands:** legs turn the short way; off hand draws weapons from grip slots; pick-up head tilt follows your look;
+  bandages / syringes hand the arms to the game; seat view pitch tilts the head bone (NVGs follow).
+- **Vehicles:** "View follows vehicle tilt" (per vehicle; default 0 = level horizon).
+- **Weapons:** block automatic reload on empty (no code patch); reticles upright in optics.
+- **NVG:** monocular profiles correct in AER.
+- **Third Person:** camera pitch from the right stick only. View profiles trimmed to First Person Head Bone and Third Person.
+- **Dashboard:** reorganised (Skeleton IK, Animation Damping, Game Authoritative Skeleton, Gunstock Calibration, InGame Hud
+  Screens ...).
+- **New defaults:** the author's settings and graphics of 2026-12-23 (configs/defaults-2026-12-23).
+- **AI Tuner 0.4.0** (separate optional version.dll): Behaviour tab, profiles, squad clusters.
+### Third-person pitch, view profiles trimmed, reticles, AER NVG eye (2026-12-23, untested)
+Built clean (0 warnings); not deployed, not tested in the headset.
+- **Third Person: pitch from the controller only.** The game camera is still steered to where you look, but only
+  sideways (yaw). Looking up or down no longer pitches the game camera (or its reticle). Your right stick's up / down goes
+  straight to the game. On the dashboard, "following: X / Y deg off" still shows the pitch difference, which is now expected.
+- **View profiles: only Third Person and First Person Head Bone.** First Person Immersive and First Person Smoothed are
+  gone from the "View profile" choice. A saved ini on one of them starts in First Person Head Bone (log: `settings:
+  ViewProfile=1 (First Person Immersive, removed) -> 3`). Their saved `P1.` / `P2.` values stay in the ini unused. The rows
+  only those two profiles showed are now never shown: "Eyes forward of the head", "Eyes above the head", "Standing eye
+  height", "View anchor (head pinned)" and its smoothing, "Body faces", "Split: chest holds
+  with a hand within" / "free again past", "Pose source", the "Preserve Animation For:" and "Head look" sections, and
+  "Body right / up / forward" and "Torso turn from the stomach". Their code paths are kept but never run.
+- **Game reticles in our optics were upside down.** The game stores its reticle textures bottom-up and flips them on its
+  own quad. Our optic window sampled them top-down. A magnifier reticle's dump shows its drop dots above the centre ticks.
+  Now flipped back (shaders/scope_view.hlsl). Our own dot and crosshair are symmetric and unchanged.
+- **AER: the eye with its NVG lens off got night vision.** With one eye a frame, the lens split was skipped for the eye
+  whose lens is off, so the game's own night-vision lighting covered that whole eye. That eye now gets the normal lighting
+  over the whole eye, which is what two views already did. Also, the lens circles in AER used to take their eye from the
+  HUD shift and fell back to the left eye's lens whenever "HUD placed per eye" was off or the in-game HUD was down. They now
+  use the frame's eye whatever the HUD is doing.
+
+Tests:
+1. Third Person: look up and down with your head. The game camera (and its reticle) should not pitch. Look left and
+   right: it still follows. Push the right stick up / down: the camera pitches. Aim (LT) and shoot at something above
+   you using the stick.
+2. View profile: step through "View profile". Only Third Person and First Person Head Bone should come up. Report if a
+   blank name ever shows.
+3. Reticles: use an optic with "Reticle" on "Game's (learnt)", ideally a magnifier with drop dots or a chevron. The drops
+   should be below the centre and the chevron should point up. Check in AER, Splitscreen Stereo and Stereo.
+4. AER NVG: on a monocular NVG profile (one lens off), lower the goggles. The off eye should see the normal picture and
+   the on eye NV through its lens. Swap which lens is off. Repeat with the in-game HUD hidden. Log: `nv through the lenses:
+   AER -- the left / right eye's lens is off: its lighting pass drawn normal over the whole eye`.
+
+### Vehicle view damping, seat pitch head, action head frame, item-use animation (2026-12-23, untested)
+Built clean (0 warnings); not deployed, not tested in the headset. All First Person Head Bone.
+- **"View follows vehicle tilt"** (Vehicle profile, per vehicle, 0-1, default 1 = as before). How much of the vehicle's
+  pitch and roll (terrain, banking) reaches the view. 0 = the horizon stays level and only the vehicle's turning (yaw)
+  turns the view. The hands and the head follow the view. Only with "In a vehicle seat" below Everything (with Everything
+  the view rides the game's animated head and this row does nothing).
+- **Seat: view pitch now pitches the head bone too**, so NVGs and the helmet follow the view. Before, only the view
+  was pitched and the head stayed on the seat's forward. The head eases in and out with the seat's turn time.
+- **Full animation: the head's look-down follows where you look** (Animation Damping, new toggle "Full animation: head
+  tilt follows your look", on). During the full-animation moments (special moves, using items, interacting), the game
+  tilts the head toward the item relative to the body's forward. Looking left of the item turned that look-down into a
+  sideways tilt. Now the animated tilt is turned to your headset's facing, so it pitches the view down. The animation's
+  turn and your own head tilt are unchanged.
+- **Bandage / syringe use now hands the arms to the game.** The logs showed the LB item uses run action classes
+  `4A274C8` (every LB use in the 10:40 session) and `484FDD0`. Neither was in the "use" list, so neither "Full animation
+  when using items" nor "Using items: arms to the game" ever turned on. Both are in the list now.
+
+Tests:
+1. Vehicle tilt: drive over rough ground with "View follows vehicle tilt" at 1, then 0, then 0.5. At 0 the horizon
+   should stay level while the car pitches and rolls, the view should still turn with the car, and the hands should
+   stay on the wheel. No snap on getting in or out. Log: `vehicle tilt follow`.
+2. Seat pitch head: wear NVGs in a seat and lower them. The tubes should sit where they do on foot (not 10 deg high).
+   Change "Seat: view pitch" and the NVGs should move with the view.
+3. Action head: stand to one side of a ground item, look about 40 deg away from it, and pick it up. Do the same with a
+   container. The view should dip forward, not roll. Turn the toggle off to compare. Log: `action head frame`.
+4. Items: use a bandage and a syringe (LB). Expect `action watch: + class GRB.exe+4A274C8 [use]` (or 484FDD0), `using
+   items: arms to the game ON (item use ...)` and `adjust animation: special move ON: fuller (using an item ...)`. The
+   game's arms should do the whole animation and the gun should go to the game. Report any other `NEW class ... [unknown]`
+   line that appears on LB, and which item it was.
+
+### Dashboard reorganised (2026-12-23)
+User's list (the dashboard tab only: every ini key is unchanged, so a saved `bpvr_settings.ini` loads the same values,
+except the four removed rows below). Built clean; not yet looked at in the headset.
+- **Stereo method names:** "Two views in one image" is now **Splitscreen Stereo**, "Frame-sequential (no split screen)"
+  (one eye a frame) is **AER**, "Frame-sequential, both eyes per frame" is **Stereo**. Same `StereoMethod` values (0, 2,
+  3). The method's row notes and some log lines use the new names.
+- **AER sub-section** (left column, right under "Stereo method", indented): only while the dashboard's "Stereo method"
+  is AER (so it can be set before the restart that applies it) or AER is in force. Rows: Wait for GPU readbacks, GPU
+  readbacks: wait at most, AER pair position, AER: TAA ignores motion vectors, AER: motion vectors per eye, AER: jitter
+  pattern, AER: bent-normal history off, AER: correct world markers per eye, DLSS in AER: stretch object motion (moved
+  in from Rendering). **"TAA history per eye"** also serves Splitscreen Stereo (its TAA jitter and column trim), so it
+  stays visible in Rendering, above "TAA history in motion". Frame synthesis's "AER: both eyes at one moment" shows only
+  with AER too.
+- **"AER: HUD depth" removed:** always the standard depth ("Infinity (as normal stereo)", the default it had).
+- **Game effects** moved above HUD. Removed: "1st person + scenes: depth blur", "1st person + scenes: backdrop", "1st
+  person: conversation camera" (all off, their defaults, now fixed) and the "Forget the learnt backdrop passes" button.
+  Hidden (still saved, on by default): "Conversations in third person" and "Conversations: view from the scene double".
+  "Scenes: stay in your head when close" + "Scenes: close = camera within" are one row, **"Scenes: First Person View
+  Within"**: an inline ON / OFF, then the distance (dimmed while off).
+- **InGame Hud Screens** (was "VR HUD", right column) is now in the left column right under HUD; its on / off row is
+  labelled "InGame Hud Screens".
+- **Centre column:** "No auto cover" (was the "First person" section) sits under "View profile" and now shows and acts
+  in Third Person too. "Skeleton" is **Skeleton IK**; it ends with the **Animation Damping** sub-section (was "Adjust
+  animation for:"; First Person Head Bone), then the head bone IK rows without a heading of their own (the first is
+  labelled "Head Bone IK: real head movement moves the body"), then the lean / positional movement rows (moved from the
+  right column; still one value for every profile and shown in every profile, as before). The Arm IK rows are the
+  first rows of **Hands** (the first labelled "Arm IK: arms follow the controllers").
+- **Right column:** Grip Slots, **Gun** (its rows, then the stowed primary rows -- the "Stowed primary" heading is gone
+  -- then the aiming rows -- the "Aiming" heading is gone), Weapon profile, **Gunstock Calibration** (was "Static grip"
+  plus the weapon profile's "Static secondary grip (gunstock)" row, now "Gunstock calibration (this gun)", still per
+  weapon), Attachments, Optic profile, Reload, Controls, Movement, Vehicle profile.
+- **Gunstock Calibration** shows only its two toggles ("this gun", "on every gun") while both are off; the calibration
+  button and the tuning rows appear with either on (before: also whenever a calibration existed).
+- **NVG grab rows** (Grip Slots) show only with **"Slot" = "NVG grab box"** (a new last entry in the slot selector;
+  its box is drawn as the edited one then, with "Show grip slots" on).
+
+### Resolution from SteamVR's request (2026-12-23, untested)
+User: "We need the render scale to account for the current monitor resolution, as not everyone has 4k monitors" ... "It
+would be easiest to understand if we leave render scale at 1 and simply use steamvr's resolution slider to dictate per eye
+size".
+- **Each eye is exactly SteamVR's recommended per-eye size** (its resolution slider), whatever the monitor: two views =
+  a back buffer of 2 x eyeW by eyeH, frame-sequential (both methods) = eyeW by eyeH. A side over 16384 px scales both
+  down (aspect kept). Sized when the game makes its swap chain (the mod asks SteamVR for the connection early and waits
+  up to 6 s), fixed for the session: **restart after moving the slider** (the row and log say so if it moved).
+- **Render scale is hidden.** No mod multiplier: SteamVR's slider is the only control. The `RenderScale` ini key is kept
+  as the fallback only (SteamVR not ready at launch: the window x RenderScale, as before; the row says "FALLBACK").
+- **New row:** left column, Rendering, "Resolution per eye (SteamVR's slider)": shows the session's per-eye size.
+- The buffer now has SteamVR's eye shape, not the monitor's 16:9: the desktop window shows it stretched (the headset
+  isn't affected), and "Flat at window size" uses the window's exact pixel size per axis.
+- The frame-sequential "restart the game (render scale x2.00 this session)" refusal is gone (a session only runs the
+  method it was launched in).
+
+**Test** (Log level at least "events"):
+1. SteamVR running, two views, SteamVR's resolution on Custom 100%: launch. Expect "VR wanted early: ...", "resolution:
+   SteamVR recommends WxH per eye (after N ms); x1 -> back buffer (2W)xH ..." and "CreateSwapChain...: ... window ->
+   (2W)xH buffer". The "Resolution per eye" row shows WxH. Stereo, menus (flat screen in the headset not cut off or
+   squashed), the HUD per eye, row and column trim, a scope, NVG -- all as before.
+2. **1080p window test:** set the game to a 1920x1080 window (or a 1080p monitor), same SteamVR setting: the same
+   back buffer size and headset sharpness as on 4K. Then a **1440p window** (2560x1440): the same again. The flat menu
+   screen in the headset stays 16:9.
+3. SteamVR slider to about 365% (Quest 3: about 3940 x 4210 per eye, near the old 4K + render scale 2.0): restart,
+   compare sharpness and fps with the old build at render scale 2.0.
+4. Move the slider while playing: within about 2 s the log says "SteamVR now recommends ... restart the game to apply
+   it" and the row says "restart to apply SteamVR's new resolution"; nothing changes live. Restart: the new size.
+5. Start the game with SteamVR NOT running: after 6 s "resolution: SteamVR's size not known at swap-chain creation ...
+   window x RenderScale used" and the row says FALLBACK. Start SteamVR: the row says "FALLBACK this session; SteamVR asks
+   ...: restart".
+6. Frame-sequential (and both eyes per frame): launch in it; expect "back buffer WxH (per eye WxH, frame-sequential...)",
+   stereo ON without any "restart the game" note; O2's size in the both-eyes set-up line = the main output's.
+7. Check the game's startup: the window may hang for up to 6 s at launch while SteamVR connects (only when SteamVR is
+   slow or not running).
 
 ### Stereo method at launch, frame-sequential from render scale (2026-12-23)
 - **Stereo method is fixed at launch** (like render scale): a dashboard change shows "restart the game to switch" and applies at

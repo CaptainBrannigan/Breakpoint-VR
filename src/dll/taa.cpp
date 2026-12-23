@@ -1041,7 +1041,7 @@ void BeforeUpdateMatrices(uintptr_t mainView, uintptr_t secondView, bool aer, in
             if (tvState == 0)
                 snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "the game's: both eyes the same offset");
             else if (tvState == 1)
-                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "two views only (AER: its own row)");
+                snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "Splitscreen Stereo only (AER: its own row)");
             else if (tvState == 2)
                 snprintf(settings::gTwoViewJitterNote, sizeof(settings::gTwoViewJitterNote), "Anti-aliasing is off: no jitter");
             else if (tvState == 3)
