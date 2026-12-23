@@ -21,6 +21,7 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -128,7 +129,29 @@ struct Slots
     HANDLE auxShared[kSlots] = {};
     D3D11_TEXTURE2D_DESC auxDesc{};
     bool auxFailed = false; // making them failed for these slots (not tried again until the slots are remade)
+    // FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render
+    // targets, one for each eye, at the game's native 4k resolution"): per slot, the right eye's texture of a published pair (tex =
+    // the left eye's), the colour slot's desc, keyed and shared the same way and handed over with it (the stamp's twoTextures says
+    // it holds this image). Made only once a pair is published (PublishFramePair) -- two views, AER and two images never make them.
+    ID3D11Texture2D* tex2[kSlots] = {};
+    IDXGIKeyedMutex* km2[kSlots] = {};
+    HANDLE shared2[kSlots] = {};
+    bool pairFailed = false; // making them failed for these slots (not tried again until the slots are remade)
 } g_slots;
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; spec
+// twoout/spec.md 3.2): the vtable of an ID3D11Texture2D on the game's device, for stereo.cpp's search of our second output's final
+// colour target (Texture2DVtable). A texture the device MADE (the hand-off slots, CreateTexture2D like the engine's own targets) is
+// preferred over the back buffer's, in case the swap chain's buffers are another class. Plain data reads, no D3D call.
+std::atomic<uintptr_t> g_tex2dVtMade{0}, g_tex2dVtBack{0};
+// FRAME-SEQUENTIAL (2026-12-19): counts for the 10 s headset line (RunSession) -- eyes presented (PublishEyes), pairs published,
+// right eyes without their left, pairs dropped for want of a slot (PublishFramePair), pairs the worker couldn't submit (SubmitHeld).
+std::atomic<long long> g_fsqPresented[2] = {}, g_fsqPairs{0}, g_fsqBroken{0}, g_fsqSlotDrops{0}, g_fsqSkipped{0};
+std::atomic<bool> g_fsqSeen{false}; // a frame-sequential eye was presented since the last 10 s line
+std::atomic<bool> g_fsqBothSeen{false}; // (2026-12-20) ... of them a both-eyes-per-frame pair (Stereo method 3): named in that line
+// FRAME-SEQUENTIAL (2026-12-19 review: no fallback when the right-eye textures are missing -- stereo stayed "on" with nothing reaching
+// SteamVR): 1 = the right-eye textures could not be made on the game's device, 2 = not opened on the worker's. stereo.cpp takes it
+// (TakeFrameSeqUnusable) and goes flat with an error line instead of a frozen headset image.
+std::atomic<int> g_fsqUnusable{0};
 
 template <typename T> void SafeRelease(T*& p)
 {
@@ -290,7 +313,23 @@ struct OwnSlots
     ID3D11Texture2D* auxTex[kSlots] = {};
     IDXGIKeyedMutex* auxKm[kSlots] = {};
     bool heldAux = false;
+    // FRAME-SEQUENTIAL (2026-12-19): the right-eye textures opened here (none until a pair was published), and whether the worker holds
+    // the held slot's at key 1 (then SubmitHeld submits it as the right eye).
+    ID3D11Texture2D* tex2[kSlots] = {};
+    IDXGIKeyedMutex* km2[kSlots] = {};
+    bool heldPair = false;
 };
+
+// FRAME-SEQUENTIAL (above)
+void ReleaseOwnPair(OwnSlots& own)
+{
+    for (int i = 0; i < kSlots; ++i)
+    {
+        SafeRelease(own.km2[i]);
+        SafeRelease(own.tex2[i]);
+    }
+    own.heldPair = false;
+}
 
 void ReleaseOwnAux(OwnSlots& own)
 {
@@ -310,6 +349,7 @@ void ReleaseOwnTextures(OwnSlots& own)
         SafeRelease(own.tex[i]);
     }
     ReleaseOwnAux(own); // (FRAME SYNTHESIS: the aux slots go with their colour slots)
+    ReleaseOwnPair(own); // (FRAME-SEQUENTIAL: the right-eye textures too)
     own.held = -1;
     own.heldSeq = 0;
 }
@@ -372,6 +412,28 @@ bool SyncOwnSlotsLocked(OwnSlots& own)
             BPVR_LOG("frame synthesis: aux slots opened on the worker device (%ux%u, format %d)", g_slots.auxDesc.Width, g_slots.auxDesc.Height,
                      g_slots.auxDesc.Format);
     }
+    // FRAME-SEQUENTIAL (2026-12-19): the right-eye textures of this generation, opened the same way. A failure leaves them closed
+    // (pair images are then not submitted); the colour slots stay.
+    if (g_slots.shared2[0])
+    {
+        for (int i = 0; i < kSlots; ++i)
+        {
+            HRESULT hr = g_slots.shared2[i] ? own.device->OpenSharedResource(g_slots.shared2[i], __uuidof(ID3D11Texture2D),
+                                                                             reinterpret_cast<void**>(&own.tex2[i]))
+                                            : E_POINTER;
+            if (SUCCEEDED(hr))
+                hr = own.tex2[i]->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&own.km2[i]));
+            if (FAILED(hr))
+            {
+                BPVR_LOG("frame-sequential: right-eye texture %d could not be opened on the worker device: hr=0x%08lX -- pairs not submitted", i, hr);
+                ReleaseOwnPair(own);
+                g_fsqUnusable.store(2, std::memory_order_relaxed); // (stereo.cpp goes flat: TakeFrameSeqUnusable)
+                break;
+            }
+        }
+        if (own.km2[kSlots - 1])
+            BPVR_LOG("frame-sequential: right-eye textures opened on the worker device");
+    }
     BPVR_LOG("hand-off slots opened on the worker device (%ux%u, format %d)", g_slots.desc.Width, g_slots.desc.Height,
              g_slots.desc.Format);
     return true;
@@ -386,12 +448,16 @@ bool TakeNewest(OwnSlots& own)
     // FRAME SYNTHESIS (fs.h, 2026-12-19): per slot, whether its aux sits at key 1 for its image (read with the slot's state; the
     // aux keys follow the colour keys -- recycled after the colour, taken after the colour, the previous one's handed back first).
     bool auxValid[kSlots] = {};
+    bool pairValid[kSlots] = {}; // (FRAME-SEQUENTIAL, 2026-12-19: its right-eye texture sits at key 1 for its image -- the aux pattern)
     {
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         if (!SyncOwnSlotsLocked(own))
             return false;
         for (int i = 0; i < kSlots; ++i)
+        {
             auxValid[i] = g_slots.stamp[i].fsAuxValid;
+            pairValid[i] = g_slots.stamp[i].twoTextures;
+        }
         for (int i = 0; i < kSlots; ++i)
             if (g_slots.state[i] == SlotState::Published && g_slots.seq[i] > own.heldSeq &&
                 (newest < 0 || g_slots.seq[i] > g_slots.seq[newest]))
@@ -409,6 +475,8 @@ bool TakeNewest(OwnSlots& own)
         bool ok = own.km[i]->AcquireSync(1, 0) == S_OK && own.km[i]->ReleaseSync(0) == S_OK;
         if (ok && auxValid[i] && own.auxKm[i] && own.auxKm[i]->AcquireSync(1, 0) == S_OK) // (FRAME SYNTHESIS: its aux back to key 0)
             own.auxKm[i]->ReleaseSync(0);
+        if (ok && pairValid[i] && own.km2[i] && own.km2[i]->AcquireSync(1, 0) == S_OK) // (FRAME-SEQUENTIAL: its right eye back to key 0)
+            own.km2[i]->ReleaseSync(0);
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         g_slots.state[i] = ok ? SlotState::Free : SlotState::Published;
         if (ok)
@@ -421,6 +489,10 @@ bool TakeNewest(OwnSlots& own)
         own.heldAux = auxValid[newest] && own.auxKm[newest] && own.auxKm[newest]->AcquireSync(1, 0) == S_OK;
         if (previous >= 0 && previousHeldAux && own.auxKm[previous])
             own.auxKm[previous]->ReleaseSync(0);
+        const bool previousHeldPair = own.heldPair; // (FRAME-SEQUENTIAL: as the aux)
+        own.heldPair = pairValid[newest] && own.km2[newest] && own.km2[newest]->AcquireSync(1, 0) == S_OK;
+        if (previous >= 0 && previousHeldPair && own.km2[previous])
+            own.km2[previous]->ReleaseSync(0);
         if (previous >= 0)
             own.km[previous]->ReleaseSync(0);
         std::lock_guard<std::mutex> lock(g_slots.mutex);
@@ -606,6 +678,59 @@ void SubmitHeld(::vr::IVRCompositor* compositor, OwnSlots& own, ID3D11Texture2D*
         memcpy(eyes, g_eyes, sizeof(eyes));
     }
     auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v; };
+    // FRAME-SEQUENTIAL (2026-12-19; user: "... we get two render targets, one for each eye, at the game's native 4k resolution"): a
+    // pair of whole-frame eyes -- the left eye is the slot's texture, the right its second texture, each submitted on its own with
+    // its own render pose and the whole texture (exact frusta: tanHalf 0 -> bounds 0..1 / 0..1). No synthesized image here.
+    if (s.twoTextures)
+    {
+        if (!own.heldPair || own.held < 0 || !own.tex2[own.held] || image)
+        {
+            // (2026-12-19 review) right-eye textures not opened on this device for this generation (they aren't tried again until the
+            // slots are remade): stereo.cpp goes flat (TakeFrameSeqUnusable) instead of a frozen headset image.
+            if (!image && own.held >= 0 && !own.tex2[own.held])
+                g_fsqUnusable.store(2, std::memory_order_relaxed);
+            g_fsqSkipped.fetch_add(1, std::memory_order_relaxed);
+            static int skippedLines = 0;
+            if (skippedLines++ < 20)
+                BPVR_LOG("frame-sequential: a pair not submitted (its right-eye texture isn't held on the worker device)");
+            return;
+        }
+        for (int e = 0; e < 2; ++e)
+        {
+            float u0 = 0.0f, u1 = 1.0f, v0 = 0.0f, v1 = 1.0f;
+            if (s.tanHalfH > 0.0f)
+            {
+                u0 = clamp01((eyes[e].tanLeft / s.tanHalfH + 1.0f) * 0.5f);
+                u1 = clamp01((eyes[e].tanRight / s.tanHalfH + 1.0f) * 0.5f);
+            }
+            if (s.tanHalfV > 0.0f)
+            {
+                v0 = clamp01((1.0f - eyes[e].tanBottom / s.tanHalfV) * 0.5f);
+                v1 = clamp01((1.0f - eyes[e].tanTop / s.tanHalfV) * 0.5f);
+            }
+            ::vr::VRTextureBounds_t bounds;
+            bounds.uMin = u0;
+            bounds.uMax = u1;
+            bounds.vMin = v0;
+            bounds.vMax = v1;
+            ::vr::VRTextureWithPose_t tex{};
+            tex.handle = e == 0 ? own.tex[own.held] : own.tex2[own.held];
+            tex.eType = ::vr::TextureType_DirectX;
+            tex.eColorSpace = ::vr::ColorSpace_Auto;
+            memcpy(tex.mDeviceToAbsoluteTracking.m, s.eyeHead[e], sizeof(s.eyeHead[e]));
+            const bool withPose = settings::kSubmitWithPose && s.valid;
+            ::vr::EVRCompositorError err = compositor->Submit(e == 0 ? ::vr::Eye_Left : ::vr::Eye_Right, &tex, &bounds,
+                                                              withPose ? ::vr::Submit_TextureWithPose : ::vr::Submit_Default);
+            static int lastErr[2] = {-1, -1};
+            if (err != lastErr[e])
+            {
+                BPVR_LOG("Submit(%s) = %d, bounds u %.3f-%.3f v %.3f-%.3f (own texture)", e == 0 ? "left" : "right", err, bounds.uMin, bounds.uMax,
+                         bounds.vMin, bounds.vMax);
+                lastErr[e] = err;
+            }
+        }
+        return;
+    }
     for (int e = 0; e < 2; ++e)
     {
         // Per axis: a centred axis has each eye's exact tangents cropped out of it; an off-centre (exact) axis is
@@ -709,6 +834,12 @@ void RunSession()
     unsigned long long nextEyes = GetTickCount64() + 2000, nextStats = GetTickCount64() + 5000;
     uint64_t sequence = 0, submitted = 0;
     uint64_t synthesized = 0, unsubmitted = 0; // (FRAME SYNTHESIS / RESUBMIT HELD: the worker line's counts)
+    // FRAME-SEQUENTIAL (2026-12-19): the 10 s headset line's worker counts -- pairs submitted new / again, image age per eye (ms)
+    long long fsqNew = 0, fsqAgain = 0;
+    double fsqAgeSum[2] = {}, fsqAgeMax[2] = {};
+    long long fsqAgeN[2] = {};
+    unsigned long long fsqNext = GetTickCount64() + 10000;
+    int fsqLines = 0;
     // FRAME TIMINGS (FRAME SYNTHESIS M0, 2026-12-19; user: "So motion smoothing doesn't say disabled, it says not supported. So I would
     // first see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis"). SteamVR's own
     // per-frame timings, read every second (GetFrameTimings: the newest frames, oldest first; each frame counted once by its
@@ -786,7 +917,38 @@ void RunSession()
             in.newImage = own.heldSeq != seqBefore;
             in.now = passStart;
             ID3D11Texture2D* synth = nullptr;
-            if (fs::WorkerPass(in, &synth) == fs::Submit::Output && synth)
+            if (own.heldStamp.twoTextures)
+            {
+                // FRAME-SEQUENTIAL (2026-12-19): two textures -- no frame synthesis on them in this build; the held pair again
+                // (ResubmitHeld) or nothing. Each new pair's image age (its frame callback -> this Submit) per eye, for the 10 s line.
+                if (in.newImage || settings::kResubmitHeld)
+                {
+                    const long long skippedBefore = g_fsqSkipped.load(std::memory_order_relaxed);
+                    SubmitHeld(compositor, own);
+                    if (g_fsqSkipped.load(std::memory_order_relaxed) == skippedBefore)
+                    {
+                        ++submitted;
+                        if (in.newImage)
+                        {
+                            ++fsqNew;
+                            const long long nowTicks = perf::Now();
+                            for (int e = 0; e < 2; ++e)
+                                if (own.heldStamp.fsEyePosTime[e])
+                                {
+                                    const double age = perf::ToMs(nowTicks - own.heldStamp.fsEyePosTime[e]);
+                                    fsqAgeSum[e] += age;
+                                    fsqAgeMax[e] = std::max(fsqAgeMax[e], age);
+                                    ++fsqAgeN[e];
+                                }
+                        }
+                        else
+                            ++fsqAgain;
+                    }
+                }
+                else
+                    ++unsubmitted;
+            }
+            else if (fs::WorkerPass(in, &synth) == fs::Submit::Output && synth)
             {
                 SubmitHeld(compositor, own, synth);
                 fs::AfterSubmit();
@@ -860,6 +1022,41 @@ void RunSession()
             nextEyes = now + 2000;
             RefreshEyes(system);
         }
+        // FRAME-SEQUENTIAL (2026-12-19; user: "... two render targets, one for each eye ..."): every 10 s while frame-sequential eyes
+        // were presented -- the eyes presented a second, the pairs published (broken, dropped), the pairs submitted, and how old each
+        // eye's image was at its Submit (its frame callback -> Submit; both QPC). Event for 300 lines a session, then Detail.
+        if (now >= fsqNext)
+        {
+            const double secs = 10.0 + static_cast<double>(now - fsqNext) / 1000.0;
+            fsqNext = now + 10000;
+            if (g_fsqSeen.exchange(false))
+            {
+                const long long l = g_fsqPresented[0].exchange(0), r = g_fsqPresented[1].exchange(0);
+                const long long pairs = g_fsqPairs.exchange(0), broken = g_fsqBroken.exchange(0), drops = g_fsqSlotDrops.exchange(0);
+                const long long skipped = g_fsqSkipped.exchange(0);
+                // (2026-12-20, both eyes per frame: left = right = pairs = the game's fps; "without their left" counts frames whose
+                // right eye from our second output wasn't usable)
+                BPVR_LOG_AT(fsqLines++ < 300 ? LogLevel::Event : LogLevel::Detail,
+                            "frame-sequential%s (10 s, headset): eyes presented %.1f/s (left %.1f, right %.1f), pairs published %lld (%lld right eyes "
+                            "without their left, %lld slot drops), submitted %lld new + %lld again (%lld not submitted: no right-eye texture), image "
+                            "age at submit (frame callback -> Submit) left %.1f ms avg / %.1f max, right %.1f / %.1f",
+                            g_fsqBothSeen.exchange(false) ? ", both eyes per frame" : "", (l + r) / secs, l / secs, r / secs, pairs, broken, drops,
+                            fsqNew, fsqAgain, skipped,
+                            fsqAgeN[0] ? fsqAgeSum[0] / fsqAgeN[0] : 0.0, fsqAgeMax[0], fsqAgeN[1] ? fsqAgeSum[1] / fsqAgeN[1] : 0.0, fsqAgeMax[1]);
+            }
+            else
+            {
+                for (auto& c : g_fsqPresented)
+                    c.store(0);
+                g_fsqPairs.store(0);
+                g_fsqBroken.store(0);
+                g_fsqSlotDrops.store(0);
+                g_fsqSkipped.store(0);
+            }
+            fsqNew = fsqAgain = 0;
+            fsqAgeSum[0] = fsqAgeSum[1] = fsqAgeMax[0] = fsqAgeMax[1] = 0.0;
+            fsqAgeN[0] = fsqAgeN[1] = 0;
+        }
         if (now >= nextStats)
         {
             nextStats = now + 5000;
@@ -892,7 +1089,8 @@ void RunSession()
                         BPVR_LOG("SteamVR frame timings (30 s, %s, %u frames): app loop %.1f ms avg; Submit %.2f ms avg / %.2f max; WaitGetPoses called %.1f ms "
                                  "and new poses ready %.1f ms after the vsync (avg); compositor GPU %.2f ms avg / %.2f max, idle CPU %.2f ms avg; transfer "
                                  "latency %.1f ms avg / %.1f max; mis-presented %u, dropped %u, frames shown more than once %u; resubmit every headset frame %s",
-                                 !own.heldStamp.stereo ? "flat" : own.heldStamp.eye >= 0 ? "AER" : "two-view", s.frames, s.intervalSum / f, s.submitSum / f,
+                                 !own.heldStamp.stereo ? "flat" : own.heldStamp.twoTextures ? "frame-sequential" : own.heldStamp.eye >= 0 ? "AER" : "two-view",
+                                 s.frames, s.intervalSum / f, s.submitSum / f,
                                  s.submitMax, s.waitCalledSum / f, s.posesReadySum / f, s.gpuSum / f, s.gpuMax, s.idleSum / f, s.transferSum / f,
                                  s.transferMax, s.misPresented, s.dropped, s.shownAgain, settings::kResubmitHeld ? "on" : "off");
                     }
@@ -913,6 +1111,9 @@ void RunSession()
             if (own.heldAux && own.auxKm[own.held]) // (FRAME SYNTHESIS: its aux back to key 0 first)
                 own.auxKm[own.held]->ReleaseSync(0);
             own.heldAux = false;
+            if (own.heldPair && own.km2[own.held]) // (FRAME-SEQUENTIAL: its right eye back to key 0 too)
+                own.km2[own.held]->ReleaseSync(0);
+            own.heldPair = false;
             own.km[own.held]->ReleaseSync(0);
             g_slots.state[own.held] = SlotState::Free;
         }
@@ -1051,28 +1252,29 @@ bool ConsumeRecenter()
     return press || fromFlat;
 }
 
-void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp)
+namespace {
+// (FRAME-SEQUENTIAL, 2026-12-19: PublishFrame's claim -- the slots made / remade when needed, a free one taken -- as a function of
+// its own, for PublishFramePair too; PublishFrame's behaviour is unchanged through it.) Under g_slots.mutex. wantPair: the right-eye
+// textures are wanted with the slots -- made in a remake once wanted, and kept through later remakes. The slot taken is Writing;
+// -1 = none (dropped, failed, or a pair publish without right-eye textures).
+int ClaimSlotLocked(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool wantAux, const D3D11_TEXTURE2D_DESC& auxWant, bool wantPair)
 {
-    if (!g_connected.load() || !device || !context || !backBuffer)
-        return;
-    D3D11_TEXTURE2D_DESC desc;
-    backBuffer->GetDesc(&desc);
-    // FRAME SYNTHESIS (fs.h, 2026-12-19): the aux slots this back buffer wants (none while synthesis is off or its format is
-    // undecided). Wanted and missing / different: the slots are remade with them (turning it on mid-session remakes them once).
-    D3D11_TEXTURE2D_DESC auxWant{};
-    const bool wantAux = fs::AuxDesc(desc.Width, desc.Height, &auxWant);
     int slot = -1;
     {
-        std::lock_guard<std::mutex> lock(g_slots.mutex);
         bool remake = !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width ||
                       g_slots.desc.Height != desc.Height || g_slots.desc.Format != desc.Format ||
                       (wantAux && !g_slots.auxFailed &&
                        (!g_slots.aux[0] || g_slots.auxDesc.Width != auxWant.Width || g_slots.auxDesc.Height != auxWant.Height ||
-                        g_slots.auxDesc.Format != auxWant.Format));
+                        g_slots.auxDesc.Format != auxWant.Format)) ||
+                      (wantPair && !g_slots.tex2[0] && !g_slots.pairFailed); // (FRAME-SEQUENTIAL: the right-eye textures wanted)
         if (remake)
         {
+            const bool makePair = wantPair || g_slots.tex2[0] != nullptr; // (FRAME-SEQUENTIAL)
             for (int i = 0; i < kSlots; ++i)
             {
+                SafeRelease(g_slots.km2[i]); // (FRAME-SEQUENTIAL: the right-eye textures with them)
+                SafeRelease(g_slots.tex2[i]);
+                g_slots.shared2[i] = nullptr;
                 SafeRelease(g_slots.km[i]);
                 SafeRelease(g_slots.tex[i]);
                 g_slots.shared[i] = nullptr;
@@ -1083,6 +1285,7 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
                 g_slots.auxShared[i] = nullptr;
             }
             g_slots.auxFailed = false;
+            g_slots.pairFailed = false;
             if (g_slots.device != device)
             {
                 SafeRelease(g_slots.adapter);
@@ -1125,7 +1328,43 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
                     SafeRelease(g_slots.km[i]);
                     SafeRelease(g_slots.tex[i]);
                 }
-                return;
+                return -1;
+            }
+            g_tex2dVtMade.store(*reinterpret_cast<const uintptr_t*>(g_slots.tex[0]), std::memory_order_relaxed); // (TWO IMAGES)
+            // FRAME-SEQUENTIAL (2026-12-19): the right-eye textures, in this same remake (this generation), exactly like the colour
+            // slots. A failure leaves them out until the slots are remade (pairs then aren't published); the colour slots stay.
+            if (makePair)
+            {
+                bool pairOk = true;
+                for (int i = 0; i < kSlots && pairOk; ++i)
+                {
+                    pairOk = SUCCEEDED(device->CreateTexture2D(&d, nullptr, &g_slots.tex2[i])) &&
+                             SUCCEEDED(g_slots.tex2[i]->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&g_slots.km2[i])));
+                    IDXGIResource* res = nullptr;
+                    if (pairOk && SUCCEEDED(g_slots.tex2[i]->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void**>(&res))))
+                    {
+                        pairOk = SUCCEEDED(res->GetSharedHandle(&g_slots.shared2[i]));
+                        res->Release();
+                    }
+                    else
+                        pairOk = false;
+                }
+                if (pairOk)
+                    BPVR_LOG("hand-off slots made: %ux%u format %d + right-eye textures (frame-sequential: two textures a pair)", desc.Width, desc.Height,
+                             desc.Format);
+                else
+                {
+                    for (int i = 0; i < kSlots; ++i)
+                    {
+                        SafeRelease(g_slots.km2[i]);
+                        SafeRelease(g_slots.tex2[i]);
+                        g_slots.shared2[i] = nullptr;
+                    }
+                    g_slots.pairFailed = true;
+                    g_fsqUnusable.store(1, std::memory_order_relaxed); // (stereo.cpp goes flat: TakeFrameSeqUnusable)
+                    BPVR_ERROR("hand-off slots: the right-eye textures could not be made (%ux%u format %d): frame-sequential pairs not published",
+                               desc.Width, desc.Height, desc.Format);
+                }
             }
             // FRAME SYNTHESIS (fs.h, 2026-12-19): the aux slots, in this same remake (this generation), keyed and shared like the
             // colour slots. A failure turns synthesis off for the session; the colour slots stay.
@@ -1163,16 +1402,40 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
                 }
             }
         }
+        if (wantPair && !g_slots.tex2[0])
+            return -1; // (FRAME-SEQUENTIAL: no right-eye textures -- they failed)
         for (int i = 0; i < kSlots && slot < 0; ++i)
             if (g_slots.state[i] == SlotState::Free)
                 slot = i;
         if (slot < 0)
         {
             ++g_slots.dropped;
-            return;
+            return -1;
         }
         g_slots.state[slot] = SlotState::Writing;
     }
+    return slot;
+}
+} // namespace
+
+void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp)
+{
+    if (!g_connected.load() || !device || !context || !backBuffer)
+        return;
+    D3D11_TEXTURE2D_DESC desc;
+    backBuffer->GetDesc(&desc);
+    g_tex2dVtBack.store(*reinterpret_cast<const uintptr_t*>(backBuffer), std::memory_order_relaxed); // (TWO IMAGES: Texture2DVtable)
+    // FRAME SYNTHESIS (fs.h, 2026-12-19): the aux slots this back buffer wants (none while synthesis is off or its format is
+    // undecided). Wanted and missing / different: the slots are remade with them (turning it on mid-session remakes them once).
+    D3D11_TEXTURE2D_DESC auxWant{};
+    const bool wantAux = fs::AuxDesc(desc.Width, desc.Height, &auxWant);
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_slots.mutex);
+        slot = ClaimSlotLocked(device, desc, wantAux, auxWant, false); // (FRAME-SEQUENTIAL, 2026-12-19: the claim as it was, factored)
+    }
+    if (slot < 0)
+        return;
     bool ok = g_slots.km[slot]->AcquireSync(0, 0) == S_OK;
     bool auxOk = false; // (FRAME SYNTHESIS: this slot's aux holds this image's depth, released to key 1)
     if (ok)
@@ -1210,22 +1473,139 @@ void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Text
         g_slots.state[slot] = SlotState::Free;
 }
 
+void PublishFramePair(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* left, ID3D11Texture2D* right,
+                      const FrameStamp& stamp)
+{
+    // FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render targets,
+    // one for each eye, at the game's native 4k resolution"): both eyes of a pair into one hand-off slot, each into its own keyed
+    // texture (the slot's colour = left, its right-eye texture = right), published together with the pair's stamp. Never waits.
+    if (!g_connected.load() || !device || !context || !left || !right)
+        return;
+    D3D11_TEXTURE2D_DESC desc;
+    left->GetDesc(&desc);
+    const D3D11_TEXTURE2D_DESC noAux{};
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_slots.mutex);
+        slot = ClaimSlotLocked(device, desc, false, noAux, true);
+        if (g_slots.pairFailed) // (2026-12-19 review: not made for these slots -- stereo.cpp goes flat, TakeFrameSeqUnusable)
+            g_fsqUnusable.store(1, std::memory_order_relaxed);
+    }
+    if (slot < 0)
+    {
+        g_fsqSlotDrops.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    bool ok = g_slots.km[slot]->AcquireSync(0, 0) == S_OK;
+    // (the slot is Writing: the worker can't hold it, so a right-eye texture left at key 1 -- a recycle that couldn't hand it back --
+    // is taken at key 1 too, as the aux is)
+    IDXGIKeyedMutex* km2 = g_slots.km2[slot];
+    bool ok2 = ok && km2 && (km2->AcquireSync(0, 0) == S_OK || km2->AcquireSync(1, 0) == S_OK);
+    if (ok && !ok2)
+    {
+        g_slots.km[slot]->ReleaseSync(0);
+        ok = false;
+    }
+    if (ok)
+    {
+        context->CopyResource(g_slots.tex[slot], left);
+        context->CopyResource(g_slots.tex2[slot], right);
+        ok2 = km2->ReleaseSync(1) == S_OK;
+        ok = g_slots.km[slot]->ReleaseSync(1) == S_OK && ok2;
+    }
+    std::lock_guard<std::mutex> lock(g_slots.mutex);
+    if (ok)
+    {
+        g_slots.state[slot] = SlotState::Published;
+        g_slots.seq[slot] = g_slots.nextSeq++;
+        g_slots.stamp[slot] = stamp;
+        g_slots.stamp[slot].twoTextures = true;
+        g_slots.stamp[slot].fsAuxValid = false;
+        g_fsqPairs.fetch_add(1, std::memory_order_relaxed);
+    }
+    else
+    {
+        g_slots.state[slot] = SlotState::Free;
+        ++g_slots.dropped;
+        g_fsqSlotDrops.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 // ALTERNATING EYE pairs (Present thread). SteamVR on Steam Link applies eye 0's submitted pose to BOTH eyes and
-// ignores eye 1's (MOHW, live 2026-09-25), so the two eyes must reach it as one pair rendered from one head pose: the
-// left frame's half waits in this texture until its pair's right half arrives, then the pair is published as an
-// ordinary side-by-side frame.
+// ignores eye 1's (MOHW, live 2026-09-25), so the two eyes must reach it as one pair rendered from one head pose.
+// (2026-12-20, frame-sequential merged to master; user: "I would like to remove the two view AER and the two image (experimental),
+// and merge in the sequential frame rendering to master": two-view AER's half-texture pairing -- PairBuffer, each frame's eye half
+// collected into a side-by-side pair texture -- removed with it. Frame-sequential pairs whole-frame eyes in EyeImages below.)
 namespace {
-struct PairBuffer
+
+// FRAME SYNTHESIS (fs.h, 2026-12-19): the pair's left eye kept with the right frame's stamp (its camera, times, optic). (FRAME-
+// SEQUENTIAL, 2026-12-19: a function of its own, for both pairings; the AER path's merge unchanged.)
+void MergeLeft(FrameStamp& merged, const FrameStamp& l)
+{
+    merged.camValid[0] = l.camValid[0];
+    memcpy(merged.camPos[0], l.camPos[0], sizeof(merged.camPos[0]));
+    memcpy(merged.camAxes[0], l.camAxes[0], sizeof(merged.camAxes[0]));
+    memcpy(merged.camTan[0], l.camTan[0], sizeof(merged.camTan[0]));
+    memcpy(merged.fsCentre[0], l.fsCentre[0], sizeof(merged.fsCentre[0]));
+    merged.fsEyeRotTime[0] = l.fsEyeRotTime[0];
+    merged.fsEyePosTime[0] = l.fsEyePosTime[0];
+    merged.fsFlags |= l.fsFlags;
+    merged.fsScopeLeft = l.scope;
+    merged.fsHaveScopeLeft = true;
+}
+
+// FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render targets,
+// one for each eye, at the game's native 4k resolution"): the two per-eye render targets -- each frame's back buffer (that eye,
+// whole) copied into its eye's texture at Present; the latest of each kept, a matched pair published as two textures.
+struct EyeImages
 {
     ID3D11Device* device = nullptr;
-    ID3D11Texture2D* tex = nullptr;
+    ID3D11Texture2D* tex[2] = {};
     D3D11_TEXTURE2D_DESC desc{};
-    uint64_t leftPair = 0;
-    bool haveLeft = false;
-    long long pairs = 0, broken = 0;
-    FrameStamp leftStamp; // (FRAME SYNTHESIS, fs.h 2026-12-19: the pair's left frame's stamp -- its camera, times, optic)
+    bool have[2] = {};
+    // (2026-12-19 review: a right eye without its left showed the right eye on the TV for that frame) tex[0] holds a left eye --
+    // the latest, from this pair or an earlier one -- for the window's copy; only a remake clears it (have[0] is the pairing's).
+    bool tvLeft = false;
+    uint64_t pair[2] = {};
+    FrameStamp st[2];
+    // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20): BeginBothEyes put this Present's left eye into tex[0] (PublishEyes takes it)
+    bool bothLeft = false;
 };
-PairBuffer g_pair;
+EyeImages g_eyes2;
+
+// (2026-12-20: a function of its own, for both frame-sequential methods; the one-eye path's behaviour unchanged) The two eye textures
+// at the back buffer's desc (SRV only, as the pair texture), remade on a device / size / format change. False = none.
+bool EnsureEyeImages(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc)
+{
+    EyeImages& ei = g_eyes2;
+    if (ei.tex[0] && ei.tex[1] && ei.device == device && ei.desc.Width == desc.Width && ei.desc.Height == desc.Height &&
+        ei.desc.Format == desc.Format)
+        return true;
+    SafeRelease(ei.tex[0]);
+    SafeRelease(ei.tex[1]);
+    D3D11_TEXTURE2D_DESC d = desc;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.SampleDesc.Count = 1;
+    d.SampleDesc.Quality = 0;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    d.CPUAccessFlags = 0;
+    d.MiscFlags = 0;
+    const bool ok = SUCCEEDED(device->CreateTexture2D(&d, nullptr, &ei.tex[0])) && SUCCEEDED(device->CreateTexture2D(&d, nullptr, &ei.tex[1]));
+    ei.device = device;
+    ei.desc = desc;
+    ei.have[0] = ei.have[1] = false;
+    ei.tvLeft = false;
+    ei.bothLeft = false;
+    BPVR_LOG("frame-sequential: eye textures %s %ux%u (format %d)", ok ? "made" : "FAILED", desc.Width, desc.Height, desc.Format);
+    if (!ok)
+    {
+        SafeRelease(ei.tex[0]);
+        SafeRelease(ei.tex[1]);
+    }
+    return ok;
+}
 } // namespace
 
 void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp)
@@ -1237,79 +1617,519 @@ void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
             backBuffer->GetDesc(&bd);
         fs::OnPresent(device, stamp, backBuffer ? bd.Width : 0, backBuffer ? bd.Height : 0);
     }
-    if (!stamp.stereo || stamp.eye < 0 || !device || !context || !backBuffer)
+    // FRAME-SEQUENTIAL (above, EyeImages): one eye, the whole back buffer -> that eye's own texture; the right eye of a matched pair
+    // publishes both as two textures. The window (the TV) keeps showing the left eye. A full-frame stamp without an eye (no head
+    // pose yet) isn't shown.
+    // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the same
+    // frame? That was my original intention"): BeginBothEyes kept this frame's left eye (after its passes) in tex[0] and put our second
+    // output's image -- the right eye, from the same frame and pose -- over the back buffer, where its passes ran. Here: the right eye
+    // into tex[1], the left eye back over the back buffer (the window / TV shows the left eye), and both handed over as two textures
+    // with the frame's one head pose. Nothing waits for a next frame: every frame is a pair.
+    if (stamp.stereo && stamp.bothEyes)
     {
-        g_pair.haveLeft = false;
-        PublishFrame(device, context, backBuffer, stamp);
+        EyeImages& ei = g_eyes2;
+        const bool left = ei.bothLeft;
+        ei.bothLeft = false;
+        if (!left || !device || !context || !backBuffer || !ei.tex[0] || !ei.tex[1] || ei.device != device)
+        {
+            g_fsqBroken.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        context->CopyResource(ei.tex[1], backBuffer);
+        context->CopyResource(backBuffer, ei.tex[0]);
+        ei.tvLeft = true;
+        g_fsqPresented[0].fetch_add(1, std::memory_order_relaxed);
+        g_fsqPresented[1].fetch_add(1, std::memory_order_relaxed);
+        g_fsqSeen.store(true, std::memory_order_relaxed);
+        g_fsqBothSeen.store(true, std::memory_order_relaxed);
+        FrameStamp m = stamp;
+        m.twoTextures = true;
+        memcpy(m.eyeHead[0], stamp.head, sizeof(m.eyeHead[0]));
+        memcpy(m.eyeHead[1], stamp.head, sizeof(m.eyeHead[1]));
+        PublishFramePair(device, context, ei.tex[0], ei.tex[1], m);
         return;
     }
-    D3D11_TEXTURE2D_DESC desc;
-    backBuffer->GetDesc(&desc);
-    if (!g_pair.tex || g_pair.device != device || g_pair.desc.Width != desc.Width || g_pair.desc.Height != desc.Height ||
-        g_pair.desc.Format != desc.Format)
+    if (stamp.stereo && stamp.fullFrame)
     {
-        SafeRelease(g_pair.tex);
-        D3D11_TEXTURE2D_DESC d = desc;
-        d.MipLevels = 1;
-        d.ArraySize = 1;
-        d.SampleDesc.Count = 1;
-        d.SampleDesc.Quality = 0;
+        if (stamp.eye < 0 || stamp.eye > 1 || !device || !context || !backBuffer)
+            return;
+        D3D11_TEXTURE2D_DESC desc;
+        backBuffer->GetDesc(&desc);
+        EyeImages& ei = g_eyes2;
+        if (!EnsureEyeImages(device, desc))
+            return;
+        const int e = stamp.eye;
+        context->CopyResource(ei.tex[e], backBuffer);
+        ei.have[e] = true;
+        ei.pair[e] = stamp.pairId;
+        ei.st[e] = stamp;
+        if (e == 0)
+            ei.tvLeft = true;
+        g_fsqPresented[e].fetch_add(1, std::memory_order_relaxed);
+        g_fsqSeen.store(true, std::memory_order_relaxed);
+        if (e == 1)
+        {
+            if (ei.tvLeft)
+                context->CopyResource(backBuffer, ei.tex[0]); // (the window / TV keeps showing the left eye, the latest one)
+            if (ei.have[0] && ei.pair[0] == stamp.pairId)
+            {
+                FrameStamp m = stamp;
+                MergeLeft(m, ei.st[0]);
+                m.twoTextures = true;
+                memcpy(m.eyeHead[0], ei.st[0].head, sizeof(m.eyeHead[0]));
+                memcpy(m.eyeHead[1], stamp.head, sizeof(m.eyeHead[1]));
+                PublishFramePair(device, context, ei.tex[0], ei.tex[1], m);
+            }
+            else
+                g_fsqBroken.fetch_add(1, std::memory_order_relaxed);
+            ei.have[0] = false;
+        }
+        return;
+    }
+    // (2026-12-20, merged to master: an eye-of-a-pair stamp in a half -- two-view AER's -- is no longer made, stereo.cpp; one that
+    // still came would not be a whole frame: not shown, logged once)
+    if (stamp.stereo && stamp.eye >= 0)
+    {
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            BPVR_LOG("hand-off: a one-eye stamp without a full frame (two-view AER, removed) -- not shown");
+        }
+        return;
+    }
+    PublishFrame(device, context, backBuffer, stamp);
+}
+
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; earlier: "a
+// generic addition of a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls
+// than 1 call at 8k"; spec twoout/spec.md 3.2-3.4)
+// What: with "Stereo method" = two images the right eye's view renders alone in our off-screen output O2 (stereo.cpp), which finds
+// O2's final colour target and hands it over here (SetSecondImage). At Present that image goes into the back buffer's right half,
+// rows k.. -- exactly where two-view's right view renders (ComposeSecondImage) -- before SMAA, the sharpening, the optic's window
+// and PublishEyes, so all of them, the hand-off slot copy, the worker's crop and the TV work unchanged (spec 0.8).
+// Why a hold texture (spec 0.9): the graph renders O2 first, the main output after it; the window output presents in its
+// PostRenderer or, with the deferred-present byte GRB.exe+59B8312 set, in the NEXT frame's PreRenderer -- after that frame's O2
+// lists have drawn O2's target again. prof.cpp copies the image into the hold at the switch from O2's command lists to the main
+// output's (CaptureSecondImage: this frame's right eye); the compose takes the hold when one was captured since the last
+// compose, else O2's image itself. An image that isn't copy-compatible with the back buffer is logged and not composed (no blit
+// in this build); (2026-12-19 review) such frames, and frames without an image, aren't shown, and two images hand over to two views
+// (TakeSecondImageUnusable) -- never a frozen right eye. How verified: not yet live -- the 10 s "two images" line counts both paths, and the one-time image check (3.4)
+// compares the two halves and writes small BMPs of both next to the DLL.
+// (2026-12-20, merged to master: two images itself -- the compose into the right half -- is REMOVED; this machinery is now frame-
+// sequential both eyes per frame's right eye only: SetSecondImage, the hold / CaptureSecondImage, BeginBothEyes, the image check.)
+namespace {
+struct SecondImage
+{
+    std::mutex m;
+    ID3D11Texture2D* image = nullptr; // O2's final colour target (AddRef'd)
+    ID3D11Texture2D* hold = nullptr;  // its copy taken at the switch (same desc, DEFAULT, no bind flags)
+    ID3D11Device* device = nullptr;   // the image's device (identity only: no reference kept -- the image keeps it alive)
+    D3D11_TEXTURE2D_DESC desc{};
+    bool holdFresh = false;           // the hold was captured since the last compose
+    // (10 s line #13)
+    int composed = 0, fromHold = 0, direct = 0, noSource = 0, captures = 0;
+    unsigned long long nextLog = 0;
+    int consecutiveNoSource = 0;      // two-image stereo frames in a row without a source (13b)
+    uintptr_t incompatibleFor = 0;    // the image the "not copy-compatible" line was written for
+    bool deviceMismatchLogged = false;
+    // IMAGE CHECK (3.4)
+    uintptr_t checkedImage = 0;       // the image the check ran / runs for (identity only)
+    ID3D11Texture2D* check[2] = {};   // STAGING copies of the composed rectangle: [0] the left eye's, [1] the right eye's
+    int checkTries = 0;
+    UINT checkW = 0, checkH = 0;
+    bool checkBgra = false;
+    // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; BeginBothEyes): the check runs for that method (left = the left eye's own
+    // texture), its lines and note named after it; and the 10 s line's counters there
+    bool checkBoth = false;
+    int bothTaken = 0, bothFromHold = 0, bothDirect = 0, bothNoSource = 0, bothSize = 0;
+    int bothConsecutive = 0; // (frames in a row without a usable right eye: ComposeSecondImage's own count is two images')
+    unsigned long long bothNextLog = 0;
+    bool bothSizeLogged = false;
+};
+SecondImage g_second;
+const char* CheckName() { return g_second.checkBoth ? "frame-sequential both eyes" : "two images"; }
+// (2026-12-19 review: a frozen right eye instead of a fallback) 1 / 2 = no usable right eye (TakeSecondImageUnusable), 0 none.
+std::atomic<int> g_secondUnusable{0};
+
+// Copy-compatible for CopySubresourceRegion: the same format, or the same typeless family.
+int FormatFamily(DXGI_FORMAT f)
+{
+    const int v = static_cast<int>(f);
+    if (v >= 27 && v <= 29)
+        return 1; // R8G8B8A8
+    if (v == 87 || v == 90 || v == 91)
+        return 2; // B8G8R8A8
+    if (v >= 23 && v <= 25)
+        return 3; // R10G10B10A2
+    if (v >= 9 && v <= 14)
+        return 4; // R16G16B16A16
+    return 0;
+}
+
+bool CopyCompatible(const D3D11_TEXTURE2D_DESC& src, const D3D11_TEXTURE2D_DESC& dst)
+{
+    if (src.SampleDesc.Count != dst.SampleDesc.Count)
+        return false;
+    if (src.Format == dst.Format)
+        return true;
+    const int a = FormatFamily(src.Format);
+    return a != 0 && a == FormatFamily(dst.Format);
+}
+
+// IMAGE CHECK: a mapped 8-bit RGBA / BGRA copy, every 8th pixel each way: the mean R, G, B and the % of pixels lit (any channel
+// over 8).
+struct CheckStats
+{
+    double mean[3] = {};
+    double lit = 0.0;
+};
+CheckStats SampleCheck(const D3D11_MAPPED_SUBRESOURCE& map, UINT w, UINT h, bool bgra)
+{
+    CheckStats s;
+    double sum[3] = {};
+    long long n = 0, lit = 0;
+    for (UINT y = 0; y < h; y += 8)
+    {
+        const unsigned char* row = static_cast<const unsigned char*>(map.pData) + static_cast<size_t>(y) * map.RowPitch;
+        for (UINT x = 0; x < w; x += 8)
+        {
+            const unsigned char* p = row + static_cast<size_t>(x) * 4;
+            const unsigned r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
+            sum[0] += r;
+            sum[1] += g;
+            sum[2] += b;
+            if (r > 8 || g > 8 || b > 8)
+                ++lit;
+            ++n;
+        }
+    }
+    if (n)
+    {
+        for (int k = 0; k < 3; ++k)
+            s.mean[k] = sum[k] / static_cast<double>(n);
+        s.lit = 100.0 * static_cast<double>(lit) / static_cast<double>(n);
+    }
+    return s;
+}
+
+// IMAGE CHECK: every 4th pixel each way as a 24-bit BMP (bottom-up rows), from the same mapped copy.
+bool WriteCheckBmp(const std::string& path, const D3D11_MAPPED_SUBRESOURCE& map, UINT w, UINT h, bool bgra)
+{
+    const UINT ow = (w + 3) / 4, oh = (h + 3) / 4;
+    const UINT stride = (ow * 3 + 3) & ~3u;
+    const uint32_t pixelBytes = stride * oh;
+    unsigned char header[54] = {};
+    auto put32 = [&](int at, uint32_t v) { memcpy(header + at, &v, 4); };
+    auto put16 = [&](int at, uint16_t v) { memcpy(header + at, &v, 2); };
+    header[0] = 'B';
+    header[1] = 'M';
+    put32(2, 54 + pixelBytes); // file size
+    put32(10, 54);             // pixel data offset
+    put32(14, 40);             // BITMAPINFOHEADER
+    put32(18, ow);
+    put32(22, oh);             // positive: bottom-up
+    put16(26, 1);
+    put16(28, 24);
+    put32(34, pixelBytes);
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f)
+        return false;
+    std::unique_ptr<unsigned char[]> row(new unsigned char[stride]());
+    bool ok = fwrite(header, 1, sizeof(header), f) == sizeof(header);
+    for (UINT r = 0; r < oh && ok; ++r)
+    {
+        const UINT y = (oh - 1 - r) * 4;
+        const unsigned char* src = static_cast<const unsigned char*>(map.pData) + static_cast<size_t>(y) * map.RowPitch;
+        for (UINT c = 0; c < ow; ++c)
+        {
+            const unsigned char* p = src + static_cast<size_t>(c) * 16; // (every 4th pixel, 4 bytes each)
+            row[c * 3 + 0] = bgra ? p[0] : p[2]; // B
+            row[c * 3 + 1] = p[1];               // G
+            row[c * 3 + 2] = bgra ? p[2] : p[0]; // R
+        }
+        ok = fwrite(row.get(), 1, stride, f) == stride;
+    }
+    fclose(f);
+    return ok;
+}
+
+// Under g_second.m.
+void EndImageCheck()
+{
+    SafeRelease(g_second.check[0]);
+    SafeRelease(g_second.check[1]);
+    g_second.checkTries = 0;
+}
+
+// IMAGE CHECK (spec 3.4), under g_second.m, right after the first compose of an image: the composed right-eye rectangle and the
+// left eye's at the same rows copied into two STAGING textures; read back by ImageCheckStep at the next Presents without waiting.
+// (2026-12-20, FRAME-SEQUENTIAL, BOTH EYES PER FRAME: leftSrc -- the left eye's rectangle from that texture at (0, y) instead of the
+// back buffer's; both = the check is that method's)
+void StartImageCheck(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const D3D11_TEXTURE2D_DESC& bd,
+                     UINT x, UINT y, UINT w, UINT h, ID3D11Texture2D* leftSrc = nullptr, bool both = false)
+{
+    g_second.checkedImage = reinterpret_cast<uintptr_t>(g_second.image); // (once per image, whatever the outcome)
+    EndImageCheck();
+    g_second.checkBoth = both;
+    const int family = FormatFamily(bd.Format);
+    if ((family != 1 && family != 2) || bd.SampleDesc.Count != 1 || !w || !h)
+    {
+        BPVR_LOG("%s: image check skipped (the back buffer is DXGI %u, not 8-bit RGBA / BGRA)", CheckName(), static_cast<unsigned>(bd.Format));
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "%s: right eye %ux%u, check %s", CheckName(), w, h, "skipped");
+        return;
+    }
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w;
+    d.Height = h;
+    d.MipLevels = 1;
+    d.ArraySize = 1;
+    d.Format = bd.Format;
+    d.SampleDesc.Count = 1;
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    dlss::Guard guard;
+    for (int i = 0; i < 2; ++i)
+        if (FAILED(device->CreateTexture2D(&d, nullptr, &g_second.check[i])))
+        {
+            g_second.check[i] = nullptr;
+            BPVR_LOG("%s: image check: the staging copies (%ux%u) could not be made", CheckName(), w, h);
+            EndImageCheck();
+            return;
+        }
+    const D3D11_BOX left{0, y, 0, w, y + h, 1};
+    const D3D11_BOX right{x, y, 0, x + w, y + h, 1};
+    context->CopySubresourceRegion(g_second.check[0], 0, 0, 0, 0, leftSrc ? leftSrc : backBuffer, 0, &left);
+    context->CopySubresourceRegion(g_second.check[1], 0, 0, 0, 0, backBuffer, 0, &right);
+    g_second.checkW = w;
+    g_second.checkH = h;
+    g_second.checkBgra = family == 2;
+}
+
+// IMAGE CHECK, under g_second.m, every Present while a check is pending: both copies mapped without waiting (120 tries), then the
+// means, the pictures and the verdict -- plausible when the right eye is lit over at least 20% of its samples and each of its
+// mean channels is within 0.5x - 2x of the left eye's (both under 4: dark alike).
+void ImageCheckStep(ID3D11DeviceContext* context)
+{
+    if (!g_second.check[0] || !g_second.check[1])
+        return;
+    dlss::Guard guard;
+    D3D11_MAPPED_SUBRESOURCE m[2] = {};
+    const bool mapped0 = context->Map(g_second.check[0], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m[0]) == S_OK;
+    const bool mapped1 = mapped0 && context->Map(g_second.check[1], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m[1]) == S_OK;
+    if (!mapped1)
+    {
+        if (mapped0)
+            context->Unmap(g_second.check[0], 0);
+        if (++g_second.checkTries >= 120)
+        {
+            BPVR_LOG("%s: image check gave up (the copies weren't ready within 120 Presents)", CheckName());
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "%s: right eye %ux%u, check %s", CheckName(), g_second.checkW,
+                     g_second.checkH, "not read");
+            EndImageCheck();
+        }
+        return;
+    }
+    const UINT w = g_second.checkW, h = g_second.checkH;
+    const bool bgra = g_second.checkBgra;
+    const CheckStats L = SampleCheck(m[0], w, h, bgra), R = SampleCheck(m[1], w, h, bgra);
+    const bool bmpL = WriteCheckBmp(ModuleFolder() + "bpvr_twoimages_left.bmp", m[0], w, h, bgra);
+    const bool bmpR = WriteCheckBmp(ModuleFolder() + "bpvr_twoimages_right.bmp", m[1], w, h, bgra);
+    context->Unmap(g_second.check[1], 0);
+    context->Unmap(g_second.check[0], 0);
+    EndImageCheck();
+    auto within = [](double r, double l) { return (l < 4.0 && r < 4.0) || (r >= 0.5 * l && r <= 2.0 * l); };
+    const bool plausible = R.lit >= 20.0 && within(R.mean[0], L.mean[0]) && within(R.mean[1], L.mean[1]) && within(R.mean[2], L.mean[2]);
+    const char* verdict = plausible ? "plausible" : "SUSPECT";
+    BPVR_LOG("%s: image check: right eye mean %.0f %.0f %.0f, %.0f%% lit; left eye mean %.0f %.0f %.0f, %.0f%% lit -- %s; pictures "
+             "bpvr_twoimages_left.bmp / bpvr_twoimages_right.bmp%s",
+             CheckName(), R.mean[0], R.mean[1], R.mean[2], R.lit, L.mean[0], L.mean[1], L.mean[2], L.lit, verdict,
+             bmpL && bmpR ? "" : " (NOT all written)");
+    snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "%s: right eye %ux%u, check %s", CheckName(), w, h, verdict);
+}
+} // namespace
+
+void SetSecondImage(ID3D11Texture2D* image)
+{
+    std::lock_guard<std::mutex> lock(g_second.m);
+    if (image == g_second.image)
+        return;
+    const bool had = g_second.image != nullptr;
+    g_second.bothConsecutive = 0; // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: counted again for a new / no image)
+    SafeRelease(g_second.hold);
+    SafeRelease(g_second.image);
+    g_second.device = nullptr;
+    g_second.holdFresh = false;
+    if (!image)
+    {
+        if (had)
+            BPVR_LOG("two images: right eye source cleared");
+        return;
+    }
+    image->AddRef();
+    g_second.image = image;
+    image->GetDesc(&g_second.desc);
+    ID3D11Device* dev = nullptr;
+    image->GetDevice(&dev);
+    HRESULT hr = E_FAIL;
+    if (dev)
+    {
+        g_second.device = dev;
+        D3D11_TEXTURE2D_DESC d = g_second.desc;
         d.Usage = D3D11_USAGE_DEFAULT;
-        d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        d.BindFlags = 0;
         d.CPUAccessFlags = 0;
         d.MiscFlags = 0;
-        const bool ok = SUCCEEDED(device->CreateTexture2D(&d, nullptr, &g_pair.tex));
-        g_pair.device = device;
-        g_pair.desc = desc;
-        g_pair.haveLeft = false;
-        BPVR_LOG("alternating eye: pair texture %s (%ux%u)", ok ? "made" : "FAILED", desc.Width, desc.Height);
-        if (!ok)
-            return;
+        {
+            dlss::Guard guard;
+            hr = dev->CreateTexture2D(&d, nullptr, &g_second.hold);
+        }
+        dev->Release(); // (identity only from here: the image holds its device)
     }
-    const UINT half = desc.Width / 2;
-    const UINT src = (stamp.sourceHalf >= 0 ? stamp.sourceHalf : stamp.eye) == 0 ? 0 : half;
-    const UINT dst = stamp.eye == 0 ? 0 : half;
-    D3D11_BOX box{src, 0, 0, src + half, desc.Height, 1};
-    context->CopySubresourceRegion(g_pair.tex, 0, dst, 0, 0, backBuffer, 0, &box);
-    // The window (the TV) would otherwise show the left half swapping between the eyes every frame and a stale right
-    // half: before the game's Present it gets both eyes from this texture instead, each in its own half (one GPU copy;
-    // the frame pacing stays the game's -- MOHW skipped the right-eye Presents instead).
-    context->CopyResource(backBuffer, g_pair.tex);
-    if (stamp.eye == 0)
-    {
-        g_pair.leftPair = stamp.pairId;
-        g_pair.haveLeft = true;
-        g_pair.leftStamp = stamp; // (FRAME SYNTHESIS)
-        return;
-    }
-    if (g_pair.haveLeft && g_pair.leftPair == stamp.pairId)
-    {
-        FrameStamp merged = stamp; // FRAME SYNTHESIS (fs.h, 2026-12-19): the pair's left eye kept with it (its camera, times, optic)
-        const FrameStamp& l = g_pair.leftStamp;
-        merged.camValid[0] = l.camValid[0];
-        memcpy(merged.camPos[0], l.camPos[0], sizeof(merged.camPos[0]));
-        memcpy(merged.camAxes[0], l.camAxes[0], sizeof(merged.camAxes[0]));
-        memcpy(merged.camTan[0], l.camTan[0], sizeof(merged.camTan[0]));
-        memcpy(merged.fsCentre[0], l.fsCentre[0], sizeof(merged.fsCentre[0]));
-        merged.fsEyeRotTime[0] = l.fsEyeRotTime[0];
-        merged.fsEyePosTime[0] = l.fsEyePosTime[0];
-        merged.fsFlags |= l.fsFlags;
-        merged.fsScopeLeft = l.scope;
-        merged.fsHaveScopeLeft = true;
-        PublishFrame(device, context, g_pair.tex, merged);
-        ++g_pair.pairs;
-    }
+    if (FAILED(hr))
+        g_second.hold = nullptr;
+    char holdText[96];
+    if (SUCCEEDED(hr))
+        snprintf(holdText, sizeof(holdText), "made");
     else
-        ++g_pair.broken;
-    g_pair.haveLeft = false;
-    static unsigned long long nextLog = 0;
-    const unsigned long long now = GetTickCount64();
-    if (now >= nextLog)
+        snprintf(holdText, sizeof(holdText), "FAILED (0x%08lX): composed straight from O2's image", static_cast<unsigned long>(hr));
+    BPVR_LOG("two images: right eye source %p (%ux%u DXGI %u), hold texture %s", static_cast<void*>(image), g_second.desc.Width,
+             g_second.desc.Height, static_cast<unsigned>(g_second.desc.Format), holdText);
+}
+
+int TakeSecondImageUnusable() { return g_secondUnusable.exchange(0, std::memory_order_relaxed); }
+int TakeFrameSeqUnusable() { return g_fsqUnusable.exchange(0, std::memory_order_relaxed); } // (FRAME-SEQUENTIAL, above)
+
+uintptr_t Texture2DVtable()
+{
+    const uintptr_t made = g_tex2dVtMade.load(std::memory_order_relaxed);
+    return made ? made : g_tex2dVtBack.load(std::memory_order_relaxed);
+}
+
+void CaptureSecondImage(ID3D11DeviceContext* immediate)
+{
+    if (!immediate)
+        return;
+    std::lock_guard<std::mutex> lock(g_second.m);
+    if (!g_second.image || !g_second.hold)
+        return;
+    ID3D11Device* dev = nullptr;
+    immediate->GetDevice(&dev);
+    if (dev)
+        dev->Release();
+    if (dev != g_second.device)
+        return; // (another device's context: never a cross-device copy)
     {
-        nextLog = now + 10000;
-        BPVR_DETAIL("alternating eye: %lld pairs published, %lld right eyes without their left (in 10 s)", g_pair.pairs, g_pair.broken);
-        g_pair.pairs = g_pair.broken = 0;
+        dlss::Guard guard;
+        immediate->CopyResource(g_second.hold, g_second.image);
     }
+    g_second.holdFresh = true;
+    ++g_second.captures;
+}
+
+// (2026-12-20, frame-sequential merged to master; user: "I would like to remove the two view AER and the two image (experimental), and
+// merge in the sequential frame rendering to master": two images' ComposeSecondImage -- O2's image into the back buffer's right half
+// -- removed with the method. What both eyes per frame shares of it stays: SetSecondImage, the hold and its capture, the image check
+// stepped here every Present.)
+void SecondImageCheckStep(ID3D11DeviceContext* context)
+{
+    if (!context)
+        return;
+    std::lock_guard<std::mutex> lock(g_second.m);
+    ImageCheckStep(context); // (a pending image check, at any Present)
+}
+
+// FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the same
+// frame? That was my original intention. But frame sequential AER performs better than two view AER by nearly 10 fps")
+// What: Stereo method 3's right eye. The main view rendered the left eye over the whole back buffer (frame-sequential, no split
+// screen) and the right eye's view rendered alone in our second output O2 in the same game frame, O2 at the back buffer's size
+// (stereo.cpp SetupFrameSeqLocked). Its image comes through two images' machinery unchanged: found by stereo.cpp FindSecondImage,
+// copied into the hold at the switch from O2's command lists to the main output's (prof.cpp, CaptureSecondImage). Here, after the
+// left eye's Present-side passes: the left eye kept in its own texture (EyeImages tex[0]), the right eye copied over the whole back
+// buffer -- the same size and copy family, so one CopyResource -- for its own passes (hooks.cpp), then PublishEyes.
+// A frame without a usable right eye isn't shown (the back buffer stays the left eye; never a stale right eye); 30 in a row and
+// stereo.cpp falls back to frame-sequential one eye a frame for the session (TakeSecondImageUnusable). How verified: build only --
+// the "frame-sequential both eyes (10 s, Present)" line and the one-time image check (bpvr_twoimages_left / _right.bmp).
+bool BeginBothEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp)
+{
+    if (!(stamp.stereo && stamp.bothEyes))
+        return true;
+    g_eyes2.bothLeft = false;
+    if (!device || !context || !backBuffer)
+        return false;
+    // (the texture vtable for FindSecondImage's look: two images stores it in its compose, the hand-off slots once a pair is published
+    // -- here neither has happened before the first right eye is found)
+    g_tex2dVtBack.store(*reinterpret_cast<const uintptr_t*>(backBuffer), std::memory_order_relaxed);
+    D3D11_TEXTURE2D_DESC bd{};
+    backBuffer->GetDesc(&bd);
+    std::lock_guard<std::mutex> lock(g_second.m);
+    ID3D11Texture2D* src = g_second.holdFresh && g_second.hold ? g_second.hold : g_second.image;
+    if (src && g_second.device != device)
+    {
+        if (!g_second.deviceMismatchLogged)
+        {
+            g_second.deviceMismatchLogged = true;
+            BPVR_LOG("frame-sequential both eyes: O2's image is on device %p, the swap chain's is %p -- no right eye", static_cast<void*>(g_second.device),
+                     static_cast<void*>(device));
+        }
+        src = nullptr;
+    }
+    const D3D11_TEXTURE2D_DESC& sd = g_second.desc;
+    // Not the back buffer's size (O2 follows the main output's size a frame late, stereo.cpp EnsureO2Size) or format family: not now.
+    const bool sizeOk = src && sd.Width == bd.Width && sd.Height == bd.Height && CopyCompatible(sd, bd);
+    if (src && !sizeOk)
+    {
+        ++g_second.bothSize;
+        if (!g_second.bothSizeLogged)
+        {
+            g_second.bothSizeLogged = true;
+            BPVR_LOG("frame-sequential both eyes: O2's image is %ux%u DXGI %u, the back buffer %ux%u DXGI %u -- not taken while they differ",
+                     sd.Width, sd.Height, static_cast<unsigned>(sd.Format), bd.Width, bd.Height, static_cast<unsigned>(bd.Format));
+        }
+    }
+    if (!sizeOk)
+    {
+        ++g_second.bothNoSource;
+        if (g_second.bothConsecutive == 30)
+        {
+            BPVR_LOG("frame-sequential both eyes: no usable right-eye image for %d frames -- %s: one eye a frame from here",
+                     g_second.bothConsecutive, !g_second.image ? "O2's image not found" : src ? "O2's image isn't the back buffer's size / format"
+                                                                                              : "O2's image is on another device");
+            g_secondUnusable.store(src ? 2 : 1, std::memory_order_relaxed);
+        }
+        ++g_second.bothConsecutive;
+        return false;
+    }
+    g_second.bothConsecutive = 0;
+    if (!EnsureEyeImages(device, bd))
+        return false;
+    const bool fromHold = src == g_second.hold;
+    {
+        dlss::Guard guard;
+        context->CopyResource(g_eyes2.tex[0], backBuffer); // the left eye, after its passes
+        context->CopyResource(backBuffer, src);            // the right eye, whole, for its passes
+    }
+    g_eyes2.bothLeft = true;
+    g_second.holdFresh = false;
+    ++g_second.bothTaken;
+    ++(fromHold ? g_second.bothFromHold : g_second.bothDirect);
+    if (g_second.checkedImage != reinterpret_cast<uintptr_t>(g_second.image))
+        StartImageCheck(device, context, backBuffer, bd, 0, 0, bd.Width, bd.Height, g_eyes2.tex[0], true);
+    const unsigned long long now = GetTickCount64();
+    if (now >= g_second.bothNextLog)
+    {
+        static int lines = 0;
+        if (g_second.bothNextLog && lines < 600)
+            BPVR_LOG_AT(lines++ < 300 ? LogLevel::Event : LogLevel::Detail,
+                        "frame-sequential both eyes (10 s, Present): right eye from O2 in %d frames (%d from the capture at the switch, %d straight "
+                        "from O2 at Present), %d frames without one (%d of them a size / format mismatch), %d capture copies; each eye %ux%u",
+                        g_second.bothTaken, g_second.bothFromHold, g_second.bothDirect, g_second.bothNoSource, g_second.bothSize, g_second.captures,
+                        bd.Width, bd.Height);
+        g_second.bothNextLog = now + 10000;
+        g_second.bothTaken = g_second.bothFromHold = g_second.bothDirect = g_second.bothNoSource = g_second.bothSize = g_second.captures = 0;
+    }
+    return true;
 }
 
 } // namespace bpvr::vr

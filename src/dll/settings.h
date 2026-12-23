@@ -15,7 +15,54 @@ namespace bpvr::settings {
 
 // ---- LEFT: technical ----
 inline bool kStereo = true;                // engine two-view stereo (off: the game flat on the headset screen)
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; earlier: "a
+// generic addition of a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls
+// than 1 call at 8k"; spec twoout/spec.md): how the two eyes are rendered. 0 = two views side by side in the main output (today's;
+// nothing of the new path runs); 1 = the right eye's view alone in an off-screen output of our own (the engine's render-to-texture
+// recipe, GRB.exe+513790), its image copied into the right half at Present. AER always uses one view. Applies at once: stereo is
+// set up again at the next frame (as the AER switch). Names append-only.
+// FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render targets,
+// one for each eye, at the game's native 4k resolution. There should be no element of the split screen code from the engine tainting
+// the pipeline"; spec fseq/spec.md): 2 = one eye a frame in the game's own main view alone -- no second view, no viewport mode 4, no
+// view rectangle, no second output -- each frame the whole back buffer at the window's size (the render scale isn't applied from the
+// launch it is loaded at: settings.cpp Load), copied at Present into that eye's own texture, both submitted to SteamVR as two
+// textures. It is one eye a frame, so AerOn() is true with it (every AER-keyed subsystem follows).
+// FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the same
+// frame? That was my original intention. But frame sequential AER performs better than two view AER by nearly 10 fps"): 3 = the
+// main view renders the LEFT eye exactly as 2 does (the whole buffer, no mode 4, no rectangle, no second view in the main output)
+// and the right eye's view renders alone in our off-screen output O2 (1's machinery, O2 the main buffer's size) -- both eyes every
+// frame from one pose, submitted as two textures as 2 does. Not one eye a frame: AerOn() is false with it (unless it fell back to
+// 2's one eye a frame because O2's image isn't usable: gFseqBothFallback). FrameSeqWanted() covers 2 and 3 (the window-size
+// buffer, the main view's own modes and rectangle).
+// MERGED TO MASTER (2026-12-20; user: "I would like to remove the two view AER and the two image (experimental), and merge in the
+// sequential frame rendering to master"): 1 (two images) is REMOVED -- its name is empty, so the dashboard steps over it
+// (settings.cpp Press), and a loaded 1 is mapped at Load (to 0, or to 2 when the ini had AlternatingEye=1: two images never ran
+// with AER on). Indices stay as they were (append-only): 0 two views, 2 frame-sequential one eye a frame, 3 frame-sequential both
+// eyes. The old two-view AER (the "Alternating-eye rendering" row, AlternatingEye) is gone too: AER now means 2 -- an ini with
+// AlternatingEye=1 and StereoMethod 0 is moved to 2 at Load (settings.cpp MigrateStereoMethod).
+inline int kStereoMethod = 0;
+constexpr int kStereoMethodFrameSeq = 2;
+constexpr int kStereoMethodFrameSeqBoth = 3;
+inline const char* const kStereoMethodNames[4] = {"Two views in one image", "", "Frame-sequential (no split screen)",
+                                                  "Frame-sequential, both eyes per frame"};
+// STEREO METHOD LATCHED AT LAUNCH (2026-12-23, user: "Changing the render option crashed the game from character menu" -- a crash
+// in the NVIDIA driver ~2 s after switching to frame-sequential in the character menu): every method needs its own swap-chain size,
+// fixed at startup, so no live switch was ever valid. gActiveStereoMethod = kStereoMethod as loaded (settings.cpp Load); the
+// dashboard's value applies from the next launch (the row's note says so). Everything below reads the latched value.
+inline int gActiveStereoMethod = 0;
+inline bool FrameSeqWanted() { return gActiveStereoMethod == kStereoMethodFrameSeq || gActiveStereoMethod == kStereoMethodFrameSeqBoth; }
+inline bool FrameSeqBothWanted() { return gActiveStereoMethod == kStereoMethodFrameSeqBoth; }
+// (stereo.cpp SetupFrameSeqLocked) Stereo method 3 set up as 2 -- one eye a frame -- because our second output or its image isn't
+// usable this session: AerOn() follows it.
+inline bool gFseqBothFallback = false;
+inline char gStereoMethodNote[96] = "-";
 inline float kRenderScale = 1.65f;          // render buffer vs window (windowed); the dashboard value, used from the next launch
+// FRAME-SEQUENTIAL: TWO-VIEW EYE SIZE (2026-12-19; user: "For now just make it a toggle to match the two view mode"). With it
+// on (latched at startup like the render scale), the frame-sequential swap chain is sized like ONE two-view eye at the render
+// scale: width x (scale / 2), height x scale -- 3840x4320 per eye on a 3840x2160 window at render scale 2.0 (two-view renders
+// 3840 x 4320 per eye too, before its row trim). Per axis, so the engine still sees one view filling one buffer: no split screen.
+inline bool kFrameSeqTwoViewSize = false;
+inline float gFseqScaleX = 1.0f, gFseqScaleY = 1.0f; // the per-axis buffer scale in effect this session (1 / 1: native)
 inline float gActiveRenderScale = 1.5f;    // the scale in effect: kRenderScale as loaded at startup (live changes broke the
                                            // engine's sizes: wrong eye offset, slow; 2026-11-25)
 // EYE LEAD (2026-12-14; stereo.cpp; user: the camera falls behind the body on the motorcycle, and drifts off the head
@@ -118,6 +165,14 @@ inline const char* const kDlssPresetNames[5] = {"DLSS's default", "J", "K", "L",
 // passed as DLSS's jitter offset -- 0 negated on both axes (NVIDIA's convention: the expected one), 1 as the game's, 2 / 3
 // only X / only Y negated. Names append-only.
 inline int kDlssJitterSign = 0;
+// DLSS IN AER: STRETCH OBJECT MOTION (2026-12-20; user: "dlaa and dlss both add a slight hitchiness to the visuals, mainly motion
+// on screen I think, like AI walking by and trees blowing in the wind"). In AER / frame-sequential an eye's DLSS history is that
+// eye's frame two game frames back; 'AER: motion vectors per eye' gives the vectors' CAMERA part that span, but each object's own
+// motion (its previous transform / bones / wind time) is still one game frame -- the other eye's. So walking AI and wind-moved
+// foliage carry about half their motion. With this on, DLSS's motion pass (shaders/dlss.hlsl MotionCS) stretches an object
+// pixel's own part x2: v' = v_cam + 2 (v - v_cam), only for AER runs with the eye's own previous frame, 'motion vectors per eye'
+// on and 'TAA ignores motion vectors' off; under 0.25 render px of object motion, and the 1e-5 'no motion' value, are left as is.
+inline bool kDlssAerStretch = true;
 inline const char* const kDlssJitterSignNames[4] = {"Negated (expected)", "As the game's", "X negated only", "Y negated only"};
 // FRAME SYNTHESIS (fs.cpp, vr_runtime.cpp, stereo.cpp, hudeye.cpp, aerconst.cpp, sharpen.cpp; 2026-12-19; user: "So motion smoothing
 // doesn't say disabled, it says not supported. So I would first see if we can support motion smoothing for steamvr, and if not then
@@ -171,15 +226,15 @@ inline char gTerrainHoldNote[96] = "stereo only";
 inline volatile int gFrameLatencyNow = 0, gFrameLatencyGame = 0; // (hooks.cpp -> the terrain tile counters' log; 0 = not read yet)
 inline float kIpdOffsetMm = 0.0f;          // mm added to the headset's IPD (half outward on each eye; negative = closer)
 // Alternating eye (AER) and what it depends on.
-inline bool kAlternatingEye = true;       // alternating-eye rendering: one eye per frame (the other view skipped, view
-                                           // +0x92), pairs sharing one head pose published together (stereo.cpp)
+// (2026-12-20, frame-sequential merged to master; user: "I would like to remove the two view AER and the two image (experimental),
+// and merge in the sequential frame rendering to master") The two-view AER switches are REMOVED: kAlternatingEye ("Alternating-eye
+// rendering", AlternatingEye) and kAerInVehicles ("Alternating eye in vehicles", AerInVehicles; it switched two-view to AER while
+// in a vehicle -- frame-sequential can't be switched to mid-session: its window-size buffer is latched at launch). AER = Stereo
+// method 2 (frame-sequential one eye a frame), or 3 fallen back to it. An ini's AlternatingEye=1 is migrated at Load (above).
 // OFF-CENTRE PROJECTION (no longer a setting, 2026-12-06, user: AER on -> 2, AER off -> 0):
 // 0 centred + crop; 1 off-centre up/down only (unused); 2 off-centre both axes (two-view mode 2 once had the right eye's outer
-// edge occlusion-culled, live 2026-11-25).
-// ALTERNATING EYE IN VEHICLES (2026-12-10, user: boarding a helicopter crashes in two-view, "it actually doesn't crash
-// in AER"; GRB.exe+6E8360, FUNCTION_MAP): alternating eye while the player entity is attached to a vehicle (game.cpp
-// sets gInVehicle from its attachment link).
-inline bool kAerInVehicles = true;
+// edge occlusion-culled, live 2026-11-25). (2026-12-20: two views always 0; frame-sequential always exact, stereo.cpp.)
+// gInVehicle (game.cpp, from the player's attachment link) is still kept: other code reads it.
 // NVG BUTTON TRACE (nvg.cpp, diagnostics 2026-12-10): d-pad right held back 0.5 s, the pixel shaders new after it logged
 // with the game code that binds them.
 inline const char* const kTraceButtonNames[3] = {"Off", "D-pad right (NVG)", "RB (shoulder swap)"};
@@ -187,6 +242,11 @@ inline int kTraceButton = 0; // (2026-12-11: off -- NVG (main view +0x98 / +0x9C
 // FRAME TIMING (perf.h, 2026-12-14): every 5 s while stereo runs, the frame pacing and the mod's own time per frame.
 inline bool kLogFrameTiming = true;
 inline char gFrameTimingNote[96] = "-";
+// GPU TIME PER VIEW (prof.cpp, 2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance
+// comparisons"; spec twoout/spec.md M1): GPU timestamps around every command list, every 10 s the frame's shared cost, each
+// view's and the 8K-only work in ms (bpvr.log "gpu time").
+inline bool kLogGpuTime = true;
+inline char gGpuTimeNote[96] = "-";
 // WEAPON SELECT WATCH (game.cpp weaponwatch, diagnostic): 3 s after a key 1 / 2 / 3 or pad Y, the writes into the player's
 // weapon component are logged with their writers.
 inline bool kWatchWeaponSelect = true;
@@ -336,7 +396,16 @@ inline bool kNvgLensSwapEyes = false; // two views: which stencil target is the 
 inline int kNvgStencilBit = 7;        // the stencil bit the circles use (one the game leaves alone)
 inline char gNvgCutNote[128] = "learn the NVG's parts first";
 inline volatile bool gNvgLearning = false; // (culltrace.cpp) a learning or trace run is reading the game's args: the cut stands aside
-inline bool AerOn() { return kAlternatingEye || (kAerInVehicles && gInVehicle); }
+// (FRAME-SEQUENTIAL, 2026-12-19: Stereo method 2 is one eye a frame too)
+// (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the same
+// frame?": Stereo method 3 is never one eye a frame -- the alternating-eye switches don't apply to it -- unless it fell back to 2)
+// (2026-12-20, merged to master: the two-view AER switches removed -- AER is frame-sequential's one eye a frame only)
+inline bool AerOn()
+{
+    if (gActiveStereoMethod == kStereoMethodFrameSeqBoth)
+        return gFseqBothFallback;
+    return gActiveStereoMethod == kStereoMethodFrameSeq;
+}
 inline int ProjectionMode() { return AerOn() ? 2 : 0; }
 inline bool kWaitForGpuReadbacks = true;   // the game's do-not-wait GPU readbacks (Map READ on the immediate context) wait
                                            // for the GPU instead of coming back "still drawing" and being skipped. Fixes
@@ -888,6 +957,13 @@ inline int kDroppedMag = 2;
 // (GRB.exe+22F2CC0) asks for the animation with signal 0x760BE06 through [animation component+0x110] slot +0x28; that
 // object gets a vtable copy dropping it after our pull. The action (ammo, replication) still runs and ends at the seat.
 inline bool kReloadAnimBlock = true;
+// BLOCK AUTOMATIC RELOAD ON EMPTY (2026-12-20, user: "I would like you to create a toggle blocking automatic reloads on empty";
+// game.cpp AutoReloadOptionFrame / AutoReloadHoldTrigger). The game's reload decision GRB.exe+34FDD10 starts a reload
+// unasked only while the gun is empty (magazine and chamber 0): when its per-weapon-class byte [[GRB.exe+5B544C8]+0xAB+class]
+// is set, or when the trigger (input 0x60, RT) is pulled. On: those bytes held at 0 (the game's values put back when turned
+// off), and the trigger held back from the game while the gun in the hands is empty. X, the pad / slot reload actions and the
+// manual reload still reload. Works in every profile (input level), not in a vehicle or a menu.
+inline bool kBlockAutoReload = true;
 inline char gDropNote[96] = "0 leave, 1 in the hand, 2 hide";
 // RELOAD TRACE (test, game.cpp ReloadTraceFrame): the gun, its components, the weapon item and the player entity get
 // vtable copies that log, from the magazine pull for 3 s, each function the reload calls that wasn't called before.

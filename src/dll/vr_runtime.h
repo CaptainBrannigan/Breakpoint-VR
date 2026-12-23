@@ -118,6 +118,16 @@ struct FrameStamp
     bool fsAuxValid = false;        // PublishFrame: this slot's aux texture holds both eyes' depth for this image (left at key 1)
     bool fsHaveScopeLeft = false;   // AER: fsScopeLeft is the left frame's optic (PublishEyes)
     ScopeStamp fsScopeLeft;         // AER: the optic as the pair's left frame had it (eye 0); two-view: unused (scope = both)
+    // FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render targets,
+    // one for each eye, at the game's native 4k resolution"; stereo.cpp SetupFrameSeqLocked)
+    bool fullFrame = false;      // this frame's one eye fills the whole back buffer (no halves)
+    bool twoTextures = false;    // a published pair: the slot's texture = the left eye, its second texture = the right eye, each whole
+    float eyeHead[2][3][4] = {}; // twoTextures: each eye's render pose (the pair's: today both = the left frame's head)
+    // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the
+    // same frame? That was my original intention"; settings::kStereoMethod 3): this frame holds BOTH eyes -- the back buffer the left
+    // eye whole (fullFrame), our second output's image the right eye whole -- from one pose (eye stays -1: not one eye a frame).
+    // hooks.cpp runs the Present-side passes for each eye (BeginBothEyes swaps the right eye in), PublishEyes hands both over.
+    bool bothEyes = false;
 };
 
 // FRAME SYNTHESIS: FrameStamp::fsFlags bits (stereo.cpp, per frame callback).
@@ -134,12 +144,49 @@ constexpr uint32_t kFsFlagThirdPerson = 32;       // the Third Person profile (!
 void PublishFrame(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer,
                   const FrameStamp& stamp);
 
+// FRAME-SEQUENTIAL (2026-12-19): Present thread. A finished pair of whole-frame eye images into a hand-off slot as two keyed textures
+// (left, right; same size and format), with its stamp (twoTextures set here). Never waits.
+void PublishFramePair(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* left, ID3D11Texture2D* right,
+                      const FrameStamp& stamp);
+
 // Present thread. Both-eye frames go straight to PublishFrame; an alternating-eye frame's fresh half is collected into
-// a pair texture, published once its pair's right eye arrives.
+// a pair texture, published once its pair's right eye arrives. (FRAME-SEQUENTIAL: a full-frame eye is copied whole into its own
+// texture; a pair goes to PublishFramePair.)
 void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer,
                  const FrameStamp& stamp);
 
 // True once per press of the Recenter action.
 bool ConsumeRecenter();
+
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; earlier: "a
+// generic addition of a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls
+// than 1 call at 8k"; spec twoout/spec.md)
+// Game thread (stereo.cpp): our second output's final image (AddRef'd here, the previous released; nullptr = none). Makes the hold
+// texture (same desc, DEFAULT, no bind flags) on the image's device.
+void SetSecondImage(ID3D11Texture2D* image);
+// Any thread: the vtable of an ID3D11Texture2D on the game's device (the back buffer's / a hand-off slot's), 0 until a Present saw one.
+uintptr_t Texture2DVtable();
+// The immediate context's thread, between command lists (prof.cpp, at the switch from the second output's lists to the main
+// output's): the image copied into the hold texture -- this frame's right eye, before anything can redraw it.
+void CaptureSecondImage(ID3D11DeviceContext* immediate);
+// Present thread (hooks.cpp OnPresent, every Present): a pending one-time image check of our second output's right eye stepped
+// (frame-sequential both eyes per frame). (2026-12-20, merged to master: replaces two images' ComposeSecondImage, removed with it.)
+void SecondImageCheckStep(ID3D11DeviceContext* context);
+// Game thread (stereo.cpp frame update; 2026-12-19 review): non-zero once both-eyes frames can't get a right eye from our second
+// output -- 1 none for 30 frames in a row, 2 not the back buffer's size / format -- and cleared. stereo.cpp then falls back to
+// frame-sequential one eye a frame for the session (the frames until then aren't shown).
+int TakeSecondImageUnusable();
+// FRAME-SEQUENTIAL (2026-12-19 review: no fallback when the right-eye textures are missing): game thread (stereo.cpp frame update);
+// non-zero once the right-eye hand-off textures failed -- 1 not made on the game's device, 2 not opened on the worker's -- and
+// cleared. stereo.cpp then goes flat with an error line (frame-sequential off until the method is changed).
+int TakeFrameSeqUnusable();
+// FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; FrameStamp::bothEyes): Present thread (hooks.cpp OnPresent, after the left
+// eye's SMAA / sharpening / optic window): the back buffer -- the left eye, finished -- kept in the left eye's own texture, then our
+// second output's image (the hold captured at the switch, else the image itself; the same machinery as two images) copied over the
+// whole back buffer, so the same passes run for the right eye and PublishEyes hands both over. True for any other stamp. False = no
+// usable right eye this frame (not found yet, another device's, not the back buffer's size / format): the back buffer is left as
+// the left eye and the frame isn't shown; after 30 such frames in a row TakeSecondImageUnusable says so (stereo.cpp then sets up
+// frame-sequential one eye a frame for the session).
+bool BeginBothEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp);
 
 } // namespace bpvr::vr

@@ -23,6 +23,7 @@
 #include "shaders/bokeh_copy_ps.h" // g_bokehCopyPs (fxc /Fh, shaders/build_bokeh_copy.cmd; after the Windows types)
 #include "dlss.h"                  // (DLSS / DLAA, 2026-12-18: the own-work guard, the game's draws, its TAA draw, the list boundaries)
 #include "fs.h"                    // (FRAME SYNTHESIS, 2026-12-19: the depth capture at the game's TAA draw)
+#include "prof.h"                  // (GPU TIME PER VIEW, 2026-12-19: each list's view / output / target tags, a timestamp per executed list)
 
 #include <algorithm>
 #include <atomic>
@@ -133,6 +134,9 @@ constexpr int kShared = 2;
 std::atomic<bool> g_on{false};
 std::atomic<float> g_fracX[3] = {}, g_fracY{0.0f};
 std::atomic<int> g_aerEye{-1}; // alternating eye: the eye the frame being drawn renders (-1: two views, each half its eye)
+// FRAME-SEQUENTIAL (2026-12-19; stereo.cpp SetupFrameSeqLocked): the frame's one eye fills the whole back buffer -- no half-width
+// UI draw is an eye's then (UiEye); the full-width rule gives the frame's eye.
+std::atomic<bool> g_fullFrame{false};
 std::atomic<ID3D11Resource*> g_back{nullptr};
 std::atomic<unsigned> g_backW{0}, g_backH{0};
 // ROW TRIM (2026-12-18, user: "Trim it next"; stereo.cpp's row trim). With two views each view now renders only the rows its
@@ -466,6 +470,8 @@ int UiEye(const Ctx& s)
     }
     if (std::fabs(v.Width - w * 0.5f) < 2.0f)
     {
+        if (g_fullFrame.load(std::memory_order_relaxed))
+            return -1; // (FRAME-SEQUENTIAL: no halves in a full-frame eye)
         const int half = std::fabs(v.TopLeftX) < 2.0f ? 0 : std::fabs(v.TopLeftX - w * 0.5f) < 2.0f ? 1 : -1;
         if (half < 0)
             return -1;
@@ -1945,6 +1951,7 @@ void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UIN
         g_orig[K].drawIndexed(c, count, start, base);
         return;
     }
+    prof::OnDraw(c, count); // (GPU TIME PER VIEW, prof.h 2026-12-19: the list's tags; TWO IMAGES: a capture before a composite)
     const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-indexed, checked here too)
     if (count == 6)
         NoteFinalImage(c, Get(c)); // (FINAL IMAGE: a 6-index quad into the back buffer is a composite too)
@@ -1968,6 +1975,7 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
         g_orig[K].draw(c, count, start);
         return;
     }
+    prof::OnDraw(c, count); // (GPU TIME PER VIEW, prof.h 2026-12-19: the list's tags; TWO IMAGES: a capture before a composite)
     const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; true = the game's TAA draw)
     {
         Ctx& rs = Get(c);
@@ -2012,6 +2020,7 @@ void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT c
         g_orig[K].drawIndexedInstanced(c, count, inst, start, base, startInst);
         return;
     }
+    prof::OnDraw(c, count); // (GPU TIME PER VIEW, prof.h 2026-12-19)
     const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-indexed, checked here too)
     reticlelayer::OnDraw(c, Get(c), 'i', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'i', count, start, inst);
@@ -2029,6 +2038,7 @@ void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* c, UINT count, U
         g_orig[K].drawInstanced(c, count, inst, start, startInst);
         return;
     }
+    prof::OnDraw(c, count); // (GPU TIME PER VIEW, prof.h 2026-12-19)
     const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-instanced, checked here too)
     reticlelayer::OnDraw(c, Get(c), 'd', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'd', count, start, inst);
@@ -2050,6 +2060,7 @@ void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c
         g_origIndirect[K].dii(c, args, off);
         return;
     }
+    prof::OnDraw(c, 0); // (GPU TIME PER VIEW, prof.h 2026-12-19; the count is in the args buffer)
     if (dlss::Wanted())
         dlss::NoteWork(c); // (DLSS / DLAA: a game draw in this list)
     culltrace::OnIndirectDraw(c, args, off); // (CULLING TRACE: the frame's args slots, while a trace runs)
@@ -2072,6 +2083,7 @@ void STDMETHODCALLTYPE DrawInstancedIndirectDetour(ID3D11DeviceContext* c, ID3D1
         g_origIndirect[K].di(c, args, off);
         return;
     }
+    prof::OnDraw(c, 0); // (GPU TIME PER VIEW, prof.h 2026-12-19; the count is in the args buffer)
     if (dlss::Wanted())
         dlss::NoteWork(c); // (DLSS / DLAA: a game draw in this list)
     reticlelayer::OnDraw(c, Get(c), 'Y', off); // (RETICLE LAYER: an indirect draw into it)
@@ -2148,7 +2160,10 @@ HRESULT STDMETHODCALLTYPE FinishDetour(ID3D11DeviceContext* c, BOOL restore, ID3
         Restore(c, s, g_orig[K]);
     const HRESULT hr = g_orig[K].finish(c, restore, list);
     if (SUCCEEDED(hr) && list && *list)
+    {
         dlss::OnFinish(c, restore, *list); // (DLSS / DLAA, always: this list's TAA record, if it has one, goes with the list)
+        prof::OnFinish(c, *list);          // (GPU TIME PER VIEW, prof.h 2026-12-19: the list's tags go with it, to its Execute)
+    }
     if (!restore)
         Reset(s);
     return hr;
@@ -2166,11 +2181,18 @@ void STDMETHODCALLTYPE ExecuteDetour(ID3D11DeviceContext* c, ID3D11CommandList* 
     // by the two kinds of context), so it asks.
     const bool immediate = K == 0 && c->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
     nvgcut::OnExecute(c); // (NVG LENS CUT)
+    // (GPU TIME PER VIEW, prof.h 2026-12-19: the list's record taken -- TWO IMAGES: the right eye captured here, before DLSS's work,
+    // at the switch from our second output's lists to the main output's -- a timestamp before the list (review: idle apart) and
+    // after the list and DLSS's work for it.)
+    if (immediate)
+        prof::BeforeExecute(c, list);
     if (immediate)
         dlss::BeforeExecute(c, list); // (its TAA inputs made in earlier lists: evaluated now, the list's own copy draw puts it in)
     g_orig[K].execute(c, list, restore);
     if (immediate)
         dlss::AfterExecute(c, list); // (its TAA draw the list's last: evaluated now, copied into the TAA's output)
+    if (immediate)
+        prof::AfterExecute(c, list);
     if (!restore)
         Reset(Get(c));
 }
@@ -2188,6 +2210,8 @@ void STDMETHODCALLTYPE RtsUavsDetour(ID3D11DeviceContext* c, UINT n, ID3D11Rende
         const bool keepRt = n == D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, keepUav = un == D3D11_KEEP_UNORDERED_ACCESS_VIEWS;
         dlss::NoteTargets(c, keepRt ? 0 : n, keepRt ? nullptr : v, keepUav ? 0 : un, keepUav ? nullptr : u);
     }
+    if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+        prof::OnSetTargets(c, n, v); // (GPU TIME PER VIEW, prof.h 2026-12-19: render target 0, G-buffer binds, the list's tags)
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         nvgcut::OnSetTargets(c, d); // (NVG LENS CUT: a new depth target ends the circle's scope)
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
@@ -2521,6 +2545,7 @@ void Install(ID3D11Device* device, ID3D11DeviceContext* immediate)
 
 void OnSetTargets(ID3D11DeviceContext* c, int /*kind*/, unsigned count, ID3D11RenderTargetView* const* views)
 {
+    prof::OnSetTargets(c, count, views); // (GPU TIME PER VIEW, prof.h 2026-12-19: rendersize.cpp's OMSetRenderTargets detours, after their DLSS guard)
     if (!g_on.load(std::memory_order_relaxed) && !g_dumping.load(std::memory_order_relaxed) && !reticlelayer::g_layer.load(std::memory_order_relaxed) &&
         !g_convUp.load(std::memory_order_relaxed) && !g_baseLearn.load(std::memory_order_relaxed))
         return; // bound again many times a frame: picked up once the shift / dump is on (or the conversation backdrop needs them)
@@ -2720,6 +2745,9 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     g_fracX[kShared].store(shift2 ? settings::kHudOffsetX * 0.01f : 0.0f, std::memory_order_relaxed);
     g_fracY.store(fy, std::memory_order_relaxed);
     g_aerEye.store(on && aer ? (stamp.eye ^ 1) : -1, std::memory_order_relaxed);
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: the main output holds the left eye whole too -- no half-width UI draw is an
+    // eye's; the right eye renders in our second output, which has no game HUD)
+    g_fullFrame.store(on && (aer || (haveStamp && stamp.bothEyes)) && stamp.fullFrame, std::memory_order_relaxed); // (FRAME-SEQUENTIAL)
     g_trimH.store(trimH, std::memory_order_relaxed);
     for (int v = 0; v < 2; ++v) // (COLUMN TRIM: before the flag, so a reader that sees it on finds the values)
     {

@@ -5952,6 +5952,31 @@ void NoteGun(uintptr_t item, uintptr_t comp)
     g_gunTick.store(GetTickCount64(), std::memory_order_relaxed);
 }
 
+// BLOCK AUTOMATIC RELOAD ON EMPTY (2026-12-20, user: "I would like you to create a toggle blocking automatic reloads on empty"):
+// reads only (Dec reads twice and checks; Resolve validates the handle), no lock, no g_ammo (Frame's alone).
+bool HeldGunRounds(int* mag0, int* ch0, int* loaded)
+{
+    const unsigned long long now = GetTickCount64(), tick = g_gunTick.load(std::memory_order_relaxed);
+    const uintptr_t item = g_gunItem.load(std::memory_order_relaxed), comp = g_gunComp.load(std::memory_order_relaxed);
+    if (!item || !comp || !tick || Age(now, tick) > kFreshMs)
+        return false;
+    int m = 0, c = 0;
+    if (!Dec(item + 0x1E8, &m) || !Dec(item + 0x198, &c))
+        return false;
+    int l = -1;
+    for (int k = 0; k < 3 && l < 0; ++k)
+        if (Resolve(comp + kSlotHandle[k]) == item)
+        {
+            uint8_t v = 0;
+            if (Read(comp + kSlotRecord[k] + 0x42, &v))
+                l = v;
+        }
+    *mag0 = m;
+    *ch0 = c;
+    *loaded = l;
+    return true;
+}
+
 void NoteMagazine(bool valid, int mode, const float rel7[7], const float magML7[7])
 {
     std::lock_guard<std::mutex> lock(g_magMutex);

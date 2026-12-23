@@ -208,7 +208,10 @@ bool Project(const vr::FrameStamp& st, int e, const double p[3], float uv[2])
 
 // One eye's constants (shaders/scope_view.hlsl): false when the window isn't in front of that eye.
 // box (magnified only): the copy's uv the picture can sample -- see SOURCE REGION COPY in Draw.
-bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, float halfPxH, float out[32], bool* magnified, float box[4])
+// (FRAME-SEQUENTIAL, 2026-12-19: the eye's region of the back buffer is x0..x0 + w in u -- a half, or the whole frame for a
+// full-frame eye, whose round marks are then round in angle: its ~square field fills a 16:9 frame)
+bool EyeConstants(const vr::FrameStamp& st, int e, float x0, float w, bool full, float halfPxW, float halfPxH, float out[32], bool* magnified,
+                  float box[4])
 {
     const vr::ScopeStamp& s = st.scope;
     double right[3], up[3];
@@ -227,9 +230,9 @@ bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, floa
     const float mag = s.type == 2 ? std::fmax(1.0f, s.mag) : 1.0f;
     const float k = 1.0f - 1.0f / mag;
     // Map: the half's uv -> the back buffer copy's uv, magnified about the zero point.
-    out[0] = 0.5f / mag;
+    out[0] = w / mag;
     out[1] = 1.0f / mag;
-    out[2] = 0.5f * static_cast<float>(half) + 0.5f * z[0] * k;
+    out[2] = x0 + w * z[0] * k;
     out[3] = z[1] * k;
     // Centre, Inverse.
     out[4] = c[0];
@@ -248,6 +251,8 @@ bool EyeConstants(const vr::FrameStamp& st, int e, int half, float halfPxW, floa
     out[15] = s.type == 2 ? 2.0f : 1.0f;
     // Params: uv y per uv x for a round mark; y = the objective below is on.
     out[16] = halfPxH > 0.0f ? halfPxW / halfPxH : 1.0f;
+    if (full && t[3] - t[2] > 1e-4f)
+        out[16] = (t[1] - t[0]) / (t[3] - t[2]); // (FRAME-SEQUENTIAL: round in angle across the whole frame)
     out[17] = out[18] = out[19] = 0.0f;
     // (Params.z / .w / Extra.x are set below, after the loop that clears 20..31)
     for (int i = 20; i < 32; ++i)
@@ -323,13 +328,22 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     D3D11_TEXTURE2D_DESC bb{};
     backBuffer->GetDesc(&bb);
     const float halfW = bb.Width * 0.5f, halfH = static_cast<float>(bb.Height);
+    // FRAME-SEQUENTIAL (2026-12-19; stamp.fullFrame): the frame's one eye over the whole back buffer -- region u 0..1, not a half.
+    const bool full = stamp.fullFrame;
+    float x0s[2] = {}, ws[2] = {};
+    for (int i = 0; i < n; ++i)
+    {
+        x0s[i] = full ? 0.0f : 0.5f * static_cast<float>(halves[i]);
+        ws[i] = full ? 1.0f : 0.5f;
+    }
     float constants[2][32];
     float boxes[2][4] = {};
     bool any = false, anyMagnified = false, draw[2] = {}, mag[2] = {};
     for (int i = 0; i < n; ++i)
     {
         bool magnified = false;
-        if (stamp.camValid[eyes[i]] && EyeConstants(stamp, eyes[i], halves[i], halfW, halfH, constants[i], &magnified, boxes[i]))
+        if (stamp.camValid[eyes[i]] &&
+            EyeConstants(stamp, eyes[i], x0s[i], ws[i], full, full ? static_cast<float>(bb.Width) : halfW, halfH, constants[i], &magnified, boxes[i]))
         {
             draw[i] = true;
             mag[i] = magnified;
@@ -386,7 +400,8 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     {
         if (!draw[i])
             continue;
-        const D3D11_VIEWPORT viewport{halfW * halves[i], 0.0f, halfW, halfH, 0.0f, 1.0f};
+        // (FRAME-SEQUENTIAL: the region x0..x0 + w of the back buffer)
+        const D3D11_VIEWPORT viewport{full ? 0.0f : halfW * halves[i], 0.0f, full ? static_cast<float>(bb.Width) : halfW, halfH, 0.0f, 1.0f};
         context->UpdateSubresource(g_res.constants, 0, nullptr, constants[i], 0, 0);
         context->RSSetViewports(1, &viewport);
         context->Draw(3, 0);

@@ -66,6 +66,9 @@ struct TaaObject
     uintptr_t current = 0; // the view whose state is in the object
     ViewState views[kMaxViews];
     std::atomic<long long> swaps{0}, fresh{0}, runs{0};
+    // TWO IMAGES (2026-12-19; HookOutputTaa): our second output's TAA object, hooked without a scan. Left out of OnStereoFrame's
+    // "is any of ours still hooked" test, so a rebuilt main TAA object is still searched for while this one stays hooked.
+    std::atomic<bool> direct{false};
 };
 
 TaaObject g_objects[kMaxObjects];
@@ -95,6 +98,7 @@ void ResetEntry(TaaObject& t, uintptr_t object)
     t.swaps.store(0, std::memory_order_relaxed);
     t.fresh.store(0, std::memory_order_relaxed);
     t.runs.store(0, std::memory_order_relaxed);
+    t.direct.store(false, std::memory_order_relaxed);
     t.object = object;
 }
 
@@ -678,6 +682,51 @@ int ScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t found[kMaxObjects], un
     return count;
 }
 
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; spec
+// twoout/spec.md 2.6): Scan's per-object body, shared with HookOutputTaa (our second output's TAA object, found by its owner
+// instead of a scan) -- under g_adoptMutex, since Scan runs on a background thread and HookOutputTaa on the game thread. Unchanged
+// otherwise. True when this call put our vtable on p (false: not the TAA class vtable now -- ours already, or gone -- or no entry).
+std::mutex g_adoptMutex;
+bool AdoptObject(uintptr_t p, uintptr_t vt, uintptr_t shadow, bool direct)
+{
+    std::lock_guard<std::mutex> lock(g_adoptMutex);
+    uintptr_t v = 0;
+    if (!Read(p, &v) || v != vt)
+        return false; // (ours already, or gone)
+    // (2026-12-15, review TAA-1) An entry for it: its own (the same address made again: its old views forgotten), a
+    // free one, or -- the table full -- one whose object no longer carries our vtable (rebuilt / freed). Before, the
+    // table was never pruned and a fifth TAA object was never hooked.
+    TaaObject* t = Find(p);
+    if (!t)
+    {
+        const int k = g_objectCount.load();
+        if (k < kMaxObjects)
+        {
+            ResetEntry(g_objects[k], p);
+            g_objectCount.store(k + 1, std::memory_order_release);
+            t = &g_objects[k];
+        }
+        else
+            for (int j = 0; j < kMaxObjects && !t; ++j)
+            {
+                uintptr_t ov = 0;
+                if (!Read(g_objects[j].object, &ov) || ov != shadow)
+                    t = &g_objects[j];
+            }
+        if (!t)
+        {
+            static int told = 0;
+            if (told++ < 3)
+                BPVR_LOG("TAA per eye: object %p found but all %d entries hold hooked objects: not hooked", reinterpret_cast<void*>(p), kMaxObjects);
+            return false;
+        }
+    }
+    ResetEntry(*t, p);
+    t->direct.store(direct, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release); // (the entry is ready before our vtable can call into it)
+    return Write(p, shadow);
+}
+
 // Background thread.
 void Scan()
 {
@@ -694,37 +743,7 @@ void Scan()
         uintptr_t v = 0;
         if (!Read(p, &v) || v != vt)
             continue; // (ours already, or gone)
-        // (2026-12-15, review TAA-1) An entry for it: its own (the same address made again: its old views forgotten), a
-        // free one, or -- the table full -- one whose object no longer carries our vtable (rebuilt / freed). Before, the
-        // table was never pruned and a fifth TAA object was never hooked.
-        TaaObject* t = Find(p);
-        if (!t)
-        {
-            const int k = g_objectCount.load();
-            if (k < kMaxObjects)
-            {
-                ResetEntry(g_objects[k], p);
-                g_objectCount.store(k + 1, std::memory_order_release);
-                t = &g_objects[k];
-            }
-            else
-                for (int j = 0; j < kMaxObjects && !t; ++j)
-                {
-                    uintptr_t ov = 0;
-                    if (!Read(g_objects[j].object, &ov) || ov != shadow)
-                        t = &g_objects[j];
-                }
-            if (!t)
-            {
-                static int told = 0;
-                if (told++ < 3)
-                    BPVR_LOG("TAA per eye: object %p found but all %d entries hold hooked objects: not hooked", reinterpret_cast<void*>(p), kMaxObjects);
-                continue;
-            }
-        }
-        ResetEntry(*t, p);
-        std::atomic_thread_fence(std::memory_order_release); // (the entry is ready before our vtable can call into it)
-        if (Write(p, shadow))
+        if (AdoptObject(p, vt, shadow, false))
         {
             ++hookedNow;
             int mode = 0;
@@ -790,13 +809,15 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
     if (!settings::kTaaPerEyeHistory || !ShadowReady())
         return;
     const unsigned long long now = GetTickCount64();
-    // Hooked objects can be rebuilt (graphics settings): look again when none of ours is still hooked.
+    // Hooked objects can be rebuilt (graphics settings): look again when none of ours is still hooked. (TWO IMAGES, 2026-12-19:
+    // our second output's own TAA object, hooked directly by HookOutputTaa, doesn't count -- it would stop the search for a
+    // rebuilt main one. Two views never have such an entry: unchanged there.)
     bool hooked = false;
     const uintptr_t shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
     for (int i = 0, n = g_objectCount.load(); i < n; ++i)
     {
         uintptr_t v = 0;
-        if (Read(g_objects[i].object, &v) && v == shadow)
+        if (!g_objects[i].direct.load(std::memory_order_relaxed) && Read(g_objects[i].object, &v) && v == shadow)
             hooked = true;
     }
     if (!hooked && !g_scanning.load() && (!g_lastScan || now - g_lastScan > g_scanEveryMs.load())) // (SCAN BACKOFF)
@@ -823,9 +844,10 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
                 left |= s.view == mainView;
                 right |= s.view == secondView || s.view == (mainView ^ 1);
             }
-        BPVR_DETAIL("TAA per eye: object %p %s, %lld runs, %lld swaps, %lld new histories in 10 s; %d view(s) served%s%s",
+        BPVR_DETAIL("TAA per eye: object %p %s, %lld runs, %lld swaps, %lld new histories in 10 s; %d view(s) served%s%s%s",
                  reinterpret_cast<void*>(t.object), v == shadow ? "hooked" : "NOT hooked", t.runs.exchange(0),
-                 t.swaps.exchange(0), t.fresh.exchange(0), served, left ? ", left" : "", right ? ", right" : "");
+                 t.swaps.exchange(0), t.fresh.exchange(0), served, left ? ", left" : "", right ? ", right" : "",
+                 t.direct.load(std::memory_order_relaxed) ? " (our second output's)" : "");
     }
     for (ViewDiag& d : g_diag)
     {
@@ -872,6 +894,49 @@ void OnStereoFrame(uintptr_t mainView, uintptr_t secondView)
                     "view pattern %d = %s, jitter %d; second view %d = %s, jitter %d)",
                     what, tvUpdate, tvSetup, g0, PatternName(g0), on0, g1, PatternName(g1), on1);
     }
+}
+
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; earlier: "a
+// generic addition of a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls
+// than 1 call at 8k"; spec twoout/spec.md 0.7 / 2.6). Why: the TAA object is per OUTPUT (the output base ctor GRB.exe+5FF5C0
+// leaves the post-process owner +0x48 to be made later; the TAA sits at owner+0x20), so our second output O2 has its own, and
+// OnStereoFrame only scans while none of ours is hooked -- O2's would run unhooked: no CurrentRunJitter for the right eye's runs,
+// so DLSS / DLAA (keyed by view pointer, dlss.cpp) would skip the right eye. What: O2's TAA object taken from its owner, checked
+// as the scan checks (LooksLikeTaa) and hooked through the same AdoptObject (no scan); per-eye history needs no swap there (one
+// view). With "TAA history per eye" off nothing is hooked, as for the main output. How verified: not yet live -- the line below
+// and the 10 s DETAIL "TAA per eye" lines (two objects, one view each). Game thread, every frame while O2 renders (cheap reads).
+bool HookOutputTaa(uintptr_t output)
+{
+    if (!output || !settings::kTaaPerEyeHistory || !ShadowReady())
+        return false;
+    const uintptr_t vt = Base() + kTaaVtable;
+    const uintptr_t shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
+    uintptr_t owner = 0, taa = 0, v = 0;
+    if (!Read(output + 0x48, &owner) || !owner || !Read(owner + 0x20, &taa) || !taa || !Read(taa, &v))
+        return false; // (not made yet: quiet)
+    if (v == shadow)
+    {
+        if (TaaObject* t = Find(taa)) // (a scan may have taken it first: it is still our second output's)
+            t->direct.store(true, std::memory_order_relaxed);
+        return true;
+    }
+    if (!LooksLikeTaa(taa, vt, shadow))
+    {
+        static uintptr_t toldFor = 0;
+        static int told = 0;
+        if (toldFor != taa && told < 5)
+        {
+            toldFor = taa;
+            ++told;
+            BPVR_LOG("TAA per eye: our second output's post-process owner %p +0x20 = %p is not a TAA object", reinterpret_cast<void*>(owner),
+                     reinterpret_cast<void*>(taa));
+        }
+        return false;
+    }
+    if (!AdoptObject(taa, vt, shadow, true))
+        return false;
+    BPVR_LOG("TAA per eye: our second output's TAA object %p hooked (owner %p)", reinterpret_cast<void*>(taa), reinterpret_cast<void*>(owner));
+    return true;
 }
 
 void SetAlternating(uintptr_t view, int eye)

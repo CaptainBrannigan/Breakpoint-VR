@@ -9975,3 +9975,769 @@ The README has the user's session steps.
 - New: phonewatch.cpp, phonewatch.h.
 - Changed: game.cpp, hudsrc.cpp, settings.h / .cpp, default_settings.h, build.ps1 (phonewatch.cpp after fs.cpp).
 - Built with build.ps1: dxgi.dll 3,301,888 bytes. Not deployed.
+
+## Block automatic reload on empty (2026-12-20; built, not deployed, untested)
+
+User: "I would like you to create a toggle blocking automatic reloads on empty". Static trace (analysis\autoreload_a..f.txt,
+autoreload_dis.txt, autoreload_isactive.txt); Ghidra base 0x7FF6174C0000.
+
+- **Player weapon state update** `GRB.exe+353E140` (this = the state; +0x58 weapon component, +0x68 weapon item): each update
+  `GRB.exe+21449E0(item, +0x94, +0x98, +0x9C, +0xA0, +0xA4)` copies the current slot's counts: +0x94 = magazine (item +0x1E8 +
+  slot*0x28), +0x98 = chamber (+0x198), +0x9C the sum, +0xA0 u16 reserve, +0xA4. Then (unless +0xA8) the reload step
+  `GRB.exe+354C470`.
+- **Reload step** `GRB.exe+354C470`: pressed = IsActive(0x5F) (X; only in input context 0 / 0x27), stored to the blackboard id
+  0xCB; `GRB.exe+34FDD10(state, pressed)` decides; on yes +0x90 = the reload type (weapon component +0x3C8 when not 5;
+  else 1 when the trigger asked (+0xA9), 2 = per-round feed kinds 1..3 with room; else 0), blackboard 0xCD / 0xCC, and
+  `GRB.exe+3549880` starts it (the reload action GRB.exe+484E0F8, through the state's action list id 9; +0x8C = its id).
+- **Reload decision** `GRB.exe+34FDD10` (ShouldReload): empty = (+0x98 == 0 && +0x94 == 0) -- the cmp at
+  **GRB.exe+34FDD2F** (`83 B9 94 00 00 00 00 75 05 41 B6 01 EB 03 45 32 F6`; the Nexus "no automatic reload" patch makes
+  the jne a jmp: empty always false). Gate: blackboard 0x109 (default 1) and `GRB.exe+215CD40(item)` (reloadable). Yes when
+  any of: pressed; blackboard 0x108; +0xAA; `GRB.exe+35478F0` (per-round feed kinds: room left with rounds in the
+  magazine); weapon component +0x3C8 != 5 (a pending request); and **only when empty**: (a) kind
+  `GRB.exe+21529D0(item)` == 6 with no room, else the byte **[[GRB.exe+5B544C8] + 0xAB + class]**, class =
+  `GRB.exe+214F820(item)` (weapon data vt+0x148) < 3; (b) **IsActive(0x60)** while +0x8C == 0 (0x60 is bound to RT, pad code
+  12, as FIRE 0x04; sets +0xA9 = reload type 1). No when +0xAC.
+- `[GRB.exe+5B544C8]` = the gameplay options object (ctor GRB.exe+2010A90, vtable GRB.exe+47FD4F0; floats +0x40.. sensitivity
+  style, +0x4C.. 10 per-mode floats read by GRB.exe+32F6090; +0xAB..+0xAD zeroed at construction). No other reader of the
+  global touches +0xAB..+0xAD (the 15 readers checked). Which game option sets them is not known (logged live).
+- The state's +0x94 / +0x98 can't be held from outside (the game thread rewrites them right before the decision), so:
+  - `AutoReloadOptionFrame` (game.cpp, GunSystemsFrame, every profile): validates the global (heap, vtable +47FD4F0), logs
+    the three bytes once per object, and with `kBlockAutoReload` writes them 0 when set (the game's values kept; put back when
+    the setting goes off).
+  - `AutoReloadHoldTrigger` (game.cpp, called by hooks.cpp AddVrPad on foot after the manual reload's X): the gun NoteGun named
+    in the last 150 ms read now by `hudsrc::HeldGunRounds` (Dec of item +0x1E8 / +0x198, slot 0; the weapon component's record
+    +0x42 rounds in the gun, -1 unread); magazine 0, chamber 0 and record <= 0, no menu page (-1 unknown counts as none), no
+    scene -> RT = 0 on the pad. X is never touched.
+- Not covered: the kind-6 branch of (a); blackboard 0x108 / +0xAA / weapon component +0x3C8 requests (other code asking for a
+  reload, not "on empty"). Slot 0 only: an underbarrel launcher selected with the rifle empty has its trigger held back.
+- Log: `auto reload on empty: the game's automatic reload bytes (options P +0xAB ...) read a b c`, `... set to 0: blocked`,
+  `the gun is empty (...): the trigger is held back`, `blocked (no reload asked for): the trigger pulled on the empty gun`,
+  `reload allowed -- X pressed on the empty gun (asked for)`, `the gun has rounds again (magazine M, chamber C)`.
+- Settings: `BlockAutoReload` (Reload group, "Block automatic reload on empty", default 1; default_settings.h).
+
+## Merged to master: frame-sequential in, two-view AER and two images out (2026-12-20; built, not deployed, untested)
+
+User: "I would like to remove the two view AER and the two image (experimental), and merge in the sequential frame rendering to
+master". The three sections below are the branch's notes, ported (not a git merge) onto master's column trim / audio listener /
+shoulder guard / auto-reload work. What changed on master against them:
+
+- **Stereo method** (settings.h `kStereoMethod`, append-only): 0 two views, 2 frame-sequential one eye a frame, 3 frame-sequential
+  both eyes. 1 (two images) has an empty name, stepped over by the dashboard (settings.cpp Press, `skipEmpty`), mapped at Load.
+- **AER** = `settings::AerOn()` = method 2, or 3 fallen back (`gFseqBothFallback`). `kAlternatingEye` / `kAerInVehicles` and their
+  rows removed; Load reads the user's `AlternatingEye=1` and moves method 0 (or 1) to 2 before the render scale is latched
+  (settings.cpp, "MIGRATE STEREO METHOD"). stereo.cpp UpdateEyesLocked: `aer = fseq && !both` (never one eye a frame in two views).
+- **Removed code:** stereo.cpp -- two images' set-up in SetupLocked (O2 for method 1), `WantTwoImages`, its O2 rectangle in the
+  eye loop, `stamp.secondImage`, the AER switch block in FrameUpdate (the method block re-sets up), two-view AER's second-view
+  skip (+0x92) write; vr_runtime.cpp -- `ComposeSecondImage` (now `SecondImageCheckStep`: only the image check step), two-view
+  AER's half pairing (`PairBuffer`) in PublishEyes; game.cpp -- the vehicle line's AER wording. gInVehicle stays (other readers).
+- **Kept for frame-sequential:** O2 (CreateOutput GRB.exe+60C200 once per level, park / gone / re-made, FindSecondImage,
+  MirrorPostFx, HookOutputTaa), SetSecondImage / the hold / CaptureSecondImage / BeginBothEyes / the image check, the eye
+  textures and two-texture hand-off, aerconst / taa / dlss AER slots / aermark / AER pair position / render-pose stamping, prof.
+- **Interactions with master's newer work:** column trim is never applied in frame-sequential (TrimColumnsFor gated by `!fseq`;
+  the SSBC frusta use the exact eyes there, not two views' `viewFr`; the column-trim note says "frame-sequential: not used").
+  NVG circle constants: 24 floats -- master's `cols` at 16..19, frame-sequential's `shape` at 20 (nvg_cut.hlsl CircleVSA /
+  CirclePSA regenerated; CircleVS / CirclePS unchanged).
+
+## Two images: the right eye in its own output (2026-12-19; branch stereo-two-output; built, not deployed, untested)
+(REMOVED 2026-12-20 as a method -- see the section above; O2 serves frame-sequential both eyes.)
+
+User: "Get started on the stereo branch, I'll worry about the performance comparisons" (earlier: "a generic addition of
+a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls than 1 call
+at 8k"). Setting `StereoMethod` 1 moves the right eye's view (view2) out of the main output into an off-screen output
+of the mod's own, O2, made with the engine's own render-to-texture recipe; O2's final image goes into the back buffer's
+right half at Present. 0 (the default) is today's two views and runs nothing of the new path.
+
+Basis:
+- **The design:** two readers, the engine's render frame and a performance hypothesis, from static decompiles and the
+  day's bpvr.log. Their new decompiles are analysis\es_render_frame.txt to es_render_frame5.txt, es_outmgr_vcalls.txt,
+  es_callers.txt and es_callers2.txt.
+- **A build spec** for milestones M1 (GPU profiler), M2 (view2 in O2) and M3 (O2's image into the right eye). Its new
+  decompiles are analysis\twoout_spec.txt, twoout_spec2.txt and twoout_bytes.txt.
+- **Two implementers:** PROFILER (prof.*, the hook lines in hudeye.cpp and hooks.cpp) and TWOOUT (stereo.cpp,
+  vr_runtime.*, taa.*, settings).
+- **A review and fix pass.**
+
+The code's comments cite "spec twoout/spec.md" by section number. That spec was a working file outside the repo, so
+this section is its record:
+- 0.x = "Facts beyond the design";
+- 1 = "Engine calls";
+- 2 = "O2's lifecycle";
+- 3 = "The right eye's image";
+- 4 = "The GPU profiler";
+- 5 = "Settings";
+- 7 = "Log lines".
+
+Addresses: Ghidra = 0x7ff6174c0000 + RVA.
+
+### Engine facts: the frame (design; static, verified unless marked)
+
+**When and how the graph is built**
+
+- **The render job graph is rebuilt every frame from the output list.**
+  - Graphic::BeginGraphicFrame GRB.exe+13BE6C0 (0x7ff61887e6c0) runs the frame sync GRB.exe+13F53B0 first (when
+    task+0x4A is set). The mod's frame callback (shadow vtable on GRB.exe+597FB20, slot +0x10) runs inside it.
+  - Then, with byte GRB.exe+526AC81 set, it builds the graph: GRB.exe+7842E0([GRB.exe+5A50108], task) -> GRB.exe+612350
+    (the output list) -> GRB.exe+784400 (the graph builder, 0x7ff617c44400).
+  - So an AddView or CreateOutput made in the frame callback is in that same frame's graph, and nothing new is called
+    per frame.
+  - Sources: analysis\graphic_tasks.txt, es_render_frame2.txt, es_render_frame3.txt.
+- **Off-screen outputs come first.** GRB.exe+612350 (0x7ff617ad2350; mgr = [GRB.exe+59B8318] = [0x7ff61ce78318]):
+  - It lists the off-screen outputs (array mgr+0x6D, u16 count +0x77; unaligned) BEFORE the window outputs (+0x61,
+    count +0x6B).
+  - It only takes outputs whose byte +0x958 (vtable slot 8) is set.
+  - Slot 9, GRB.exe+2B7F10 (0x7ff617777f10), recomputes +0x958 every frame. It is 0 when the size is 0 or the window
+    check fails. Off-screen outputs (HWND +0x7E8 == 0) also refresh their views' viewports there.
+  - GRB.exe+6160D0: no output or view renders unless a listed output is a window output.
+  - The view gather GRB.exe+613130 (0x7ff617ad3130) takes every off-screen output's views whatever +0x958 says (spec).
+    So a park writes the view count 0 first.
+  - Consequence: O2's view renders BEFORE the main view. The right eye now renders before the left.
+
+**What runs once a frame, per output and per view**
+
+- **Per frame** (once, whatever the outputs and views):
+  - the node block [GRB.exe+5A50108] (registered by GRB.exe+789E50): PreUpdateNodes +0x0 -> UpdateNodes +0x1E8 (job
+    GRB.exe+4DDE50) -> PostUpdateNodes +0x3D8 -> GlobalUpdates +0x5C0 -> ProcessWaterLevelResults +0xB78 /
+    ProcessPermanentWaterLevelRequests +0xD60 -> GraphicResourceStreamer +0x990 -> EndGraphicTasks +0x7A8;
+  - simulation and animation;
+  - the frame sync's subsystem updates;
+  - deferred deletes (GRB.exe+61A0C0);
+  - the view matrix task GRB.exe+786210. It feeds only the FIRST primary view's camera pose to streaming
+    (GRB.exe+599350 on camera entity +0x408) and to [entity+0x2B0] (via GRB.exe+53BA60).
+- **Per output:** 4 nodes at output+0x78, registered by GRB.exe+78A2D0 from the output base ctor GRB.exe+5FF5C0:
+  - BeginViewSurfaceTasks +0x80;
+  - BeginViewSurfaceRenderTasks +0x240;
+  - ViewSurfacePreRender 'Graphic::PreRenderer' +0x400 (job GRB.exe+786150 -> GRB.exe+6188D0(mgr, output));
+  - ViewSurfacePostRender 'Graphic::PostRenderer' +0x5E8 (job GRB.exe+7860E0 -> GRB.exe+618650(mgr, output)).
+
+  For the output's FIRST view, when that view is primary (+0x90) and its camera entity has +0x1C != 3, there is also a
+  16-node camera block at [[entity+0xED0]+0x3D8]. GRB.exe+784400 resets and chains it per output. It runs
+  GRB.exe+521C50, stores the first view's scene renderer at block+0x2280, and feeds the output's LAST view's
+  UpdateWaterMeshVisibility / Containers nodes.
+
+  Likely: output N+1's BeginViewSurfaceTasks waits for output N's PostRenderer (a serialised graph).
+- **Per view:** each view has its own ~35-node task block at view+0xA28 (0x48E0 bytes), registered by GRB.exe+78A470
+  from the view ctor GRB.exe+5FEA50. It holds:
+  - culling;
+  - MainVisibilitySetup (job GRB.exe+785620) and SunShadowsVisibilitySetup (GRB.exe+78B950);
+  - GI, projectors, the minimap, split / sort, sky and water;
+  - ViewPreRender (GRB.exe+78BB40 -> the per-view render GRB.exe+719850(view));
+  - ViewPostRender (GRB.exe+78BB20).
+
+  A task's delegate sits at node+0x1C0.
+
+**Measured cost in two views** (bpvr.log 12:01-12:05)
+
+- These passes run 2.00 a frame (1.00 flat and in AER): TemporalAA, SSBN_ComputeLow, AnalyseHistogram, UpdateExposure,
+  GIDynUpdateCamera and CubemapCloudAndFogRender.
+- There are about 59 cb_g_Pass uploads per view per frame, and the HUD is drawn once per view.
+- The size-keyed target pool (GRB.exe+763DB7) builds its sets at the VIEW's size:
+  - one 3840x3625 set (~2.3 GB) is shared by both eyes;
+  - no 7680x4320 scene set exists in two views.
+- So "8K" two views is two eye-sized views in an 8K container. The 8K-sized things are:
+  - the back buffer;
+  - the output's +0x898 and [+0x940] targets and its clears;
+  - the mod's hand-off slots;
+  - SteamVR's copy.
+
+**The render path R, the view index and Present**
+
+- **R = [[GRB.exe+5A4FE08]+0x10]** (vtable GRB.exe+45EE930, 0x2160 bytes, made by GRB.exe+714B10). It is ONE object
+  for every view of every output.
+  - R slot 17 (+0x88, GRB.exe+717B80) takes the job block R+0x2130[view+0x7C] (0xF50 bytes each).
+  - R slot 6 (GRB.exe+714530) has these arguments:
+    - R+0xB58 = the view's scene renderer (view+0xA40);
+    - R+0xB48 = output slot 15;
+    - R+0xB50 = output slot 12: +0x7F8 for a window output, +0x898 for an off-screen one.
+  - **Live 2026-12-19 12:52:20.229** (the headlight line, a job thread drawing the second view): R+0xB50 =
+    0000023FFDAACE18 = main output 0000023FFDAAC620 + 0x7F8, and R+0xB58 = 000002422D2E79A0.
+  - The profiler tags command lists by these two fields.
+- **view+0x7C** (likely) is written in two places:
+  - the graph builder writes a running index across ALL outputs (off-screen first);
+  - the serial loop GRB.exe+71CE30 (output slots 4 / 5, no direct caller) rewrites it as the index within its output.
+- **Present.**
+  - Output vtable GRB.exe+45806B8 (0x7ff61ba406b8), slot 1 = GRB.exe+2B5DF0. With no swap-chain wrapper (+0x7F0 null)
+    it only sets +0x7D0 = 1.0, so off-screen outputs never present.
+  - Slot 3, GRB.exe+2B9A60 (the PostRenderer), presents unless the deferred-present byte GRB.exe+59B8312
+    (0x7ff61ce78312) is set. Then slot 2, GRB.exe+2B9B20, presents at the start of the NEXT frame (its PreRenderer).
+  - The dynamic-resolution c GRB.exe+52668E8 is global. GRB.exe+622900 updates it after Present.
+
+**Per-output objects**
+
+The output base ctor GRB.exe+5FF5C0 (0x7ff617abf5c0; viewset_base_ctor.txt 28-39) makes three:
+- **+0x30:** a default 0x8B0 scene (ctor GRB.exe+5C6690; viewport mode +0x1B4). It is owned (`output+0x6C |= 1`) and
+  linked back (GRB.exe+5E9AA0(scene, output)).
+- **+0x40:** the post-FX block X (0x10C0 bytes, ctor GRB.exe+53D210; vtable GRB.exe+45D9E40; its AA sub-block +0x980
+  has vtable GRB.exe+45D3568). It holds the AA mode +0x990 and the fixed render scale +0x9A8.
+- **+0x48:** the post-process owner P, made later. Its TAA object is at P+0x20.
+
+**The TAA object is per output.** Two views in one output share one, which is why taa.cpp swaps history per view.
+O2 has its own.
+
+### Facts beyond the design (spec, from the new decompiles)
+
+1. **No new scene, allocator or attach.** The base ctor already gives every output its own default scene.
+   - The recipe's extra scene plus attach (GRB.exe+61EB10) only swaps in another default scene.
+   - Attach also frees the owned scene and writes scene+0x898 = output. Sharing the main scene through it would
+     corrupt the main scene's back-pointer.
+   - So O2 keeps its own scene, and `[O2+0x30]+0x1B4 = 4` (custom rectangles) is a data write.
+2. **A view with no camera draws nothing.**
+   - The per-view chain builder GRB.exe+7851C0 (0x7ff617c451c0; es_render_frame3.txt) sets noCamera when the handle at
+     view+0x18 resolves to null or taskBlock+0x10 == 0.
+   - With noCamera it chains only BeginViewTasks -> +0x31B0 -> +0x558: no culling, visibility, split or sort.
+   - So view2 keeps the main camera handle.
+   - Its primary flag stays 0 in O2. Primary 1 with the main handle would chain the camera block [[entity+0xED0]+0x3D8]
+     twice in one graph (GRB.exe+784400).
+   - The game's Loadout preview has this shape: a non-primary view, a camera entity, an off-screen output, no camera
+     block.
+3. **SetCamera has a side effect.** SetCamera GRB.exe+61FE80 (rtt_recipe_parts.txt 740) calls the camera component's
+   [entity+0x90]+0xE0 vtable +0x18 with [view+0xA30]+0x40: the post-FX block X of the view's output.
+   - AddView calls SetCamera itself, so binding view2 to O2 hands the player camera O2's X.
+   - The main view's SetCamera (with UpdateMatrices) is applied again right after.
+   - The right eye's X may then miss camera-driven post settings (a parity item).
+4. **O2's colour format is R8G8B8A8_UNORM (28), the back buffer's.**
+   - CreateOutput's format argument is the pointer stored at GRB.exe+50AF4A0 (0x7ff61c56f4a0). It points at
+     0x7ff61ce3f720, whose first dword is 28 (twoout_bytes.txt). The "none" sentinel GRB.exe+50AF480 points at 0.
+   - The off-screen target set is made by GRB.exe+2B95D0 (0x7ff6177795d0), with the format object at output+0x938.
+   - So CopySubresourceRegion into the back buffer works and no blit is needed.
+5. **O2's final colour target (candidate B, from the structure).**
+   - output+0x898 is a target set built by GRB.exe+7076A0 (0x7ff617bc76a0):
+     - colour target i at set+0x20+8i, stored by GRB.exe+71FBD0 (0x7ff617bdfbd0): set+0x20+8i = tex, set+0x80 = 1,
+       set+0x84 = max(count, i+1);
+     - depth at set+0x08.
+   - The per-view render GRB.exe+719850 (0x7ff617bd9850) binds [[output slot 12]+0x20]+0x38 as render target 0.
+   - Slot 12 (GRB.exe+2B6280) returns +0x898 for an off-screen output (+0x7E8 == 0).
+   - So E = [O2+0x8B8] (= O2+0x898+0x20) is the colour target entry. Its D3D texture is found live (below).
+6. **R+0xB50 is the output being drawn** (the live line above).
+7. **O2's TAA object must be hooked directly.**
+   - taa.cpp scans for TAA objects only while none is hooked, so O2's (owner [O2+0x48], TAA at +0x20) would run
+     unhooked.
+   - Then view2's runs have no taa::CurrentRunJitter, and DLSS / DLAA (keyed by view pointer) skip the right eye.
+8. **The right eye goes into the back buffer's right half at Present.** It goes in before SMAA, sharpening, the optic
+   window and PublishEyes. So every Present-side feature and the whole-back-buffer slot copy are unchanged, and the TV
+   shows both eyes.
+9. **The capture point.**
+   - O2 renders first, the main output after it.
+   - The window output presents in its PostRenderer or, with the deferred-present byte set, in the NEXT frame's
+     PreRenderer: after that next frame's O2 lists.
+   - So O2's image is copied into a hold texture at the switch from O2's command lists to the main output's on the
+     immediate context, and the compose at Present uses the hold.
+   - A direct copy at Present is the fallback.
+
+### Engine calls
+
+All on the game thread in the frame callback, under g_stateMutex, each wrapped in SEH like stereo.cpp's Guarded*
+helpers.
+
+- **CreateOutput GRB.exe+60C200** (0x7ff617acc200; rtt_recipe_parts.txt 689, vt_output.txt 171).
+  - Signature: `uintptr_t (uintptr_t mgr, int isWindow, int width, int height, uintptr_t format)`.
+  - The factory is mgr vtable [2], which makes a GRB.exe+45806B8 output.
+  - With isWindow 0, GRB.exe+5F22C0(output+0x30 scene, 0) sets scene+0x1B4 = 0, and the output is pushed onto
+    mgr+0x6D last (GRB.exe+2097B0).
+  - Called with mgr = [GRB.exe+59B8318], isWindow 0, w = round(main output W / 2), h = main output H - k (the row
+    trim), format = [GRB.exe+50AF4A0].
+  - Checked first, as data reads: its 16 bytes `48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48`, and the format object
+    lies inside the image with dword 28.
+  - Called ONCE per level, at most 4 times per session, and never from the Present fallback (only the frame callback).
+- **Data writes right after:** O2+0x6C |= 8 and &= ~4 (the recipe's own, GRB.exe+513790 = 0x7ff6179d3790), and
+  [O2+0x30]+0x1B4 = 4.
+- **SetOutputSize GRB.exe+61F750** (0x7ff617adf750; game.h kOutputSetRect; (output, float rect[4])).
+  - It writes the rect at +0x8..+0x14 and recomputes the views' pixel rects.
+  - Used at creation, at un-park (when the size differs), at park (0x0), and for a resize while live (row trim
+    switched, the headset's tangents).
+- **AddView GRB.exe+603FD0** (0x7ff617ac3fd0; addview.txt).
+  - It does: view+0xA30 = output; UpdateMatrices(view); push onto output+0x18; the viewport update GRB.exe+626900;
+    SetCamera(view, view+0x18); if view+0x90, output+0x58++.
+  - The existing GuardedAddView calls AddView(O2, view2), then SetCamera(view2, main+0x18) and UpdateMatrices.
+- **SetCamera GRB.exe+61FE80 + UpdateMatrices GRB.exe+623F00** (the new GuardedSetCamera): called with (main,
+  main+0x18) once right after, and in the AddView failure path.
+- **Scene renderer first init GRB.exe+4CB1F0(sr, 1):** once per view object (existing).
+- **Per frame:** only the existing UpdateMatrices on both views, plus data writes.
+- **Not used:**
+  - the recipe's scene ctor, attach and engine allocator (fact 1);
+  - the recipe's camera handle tag 0xFBB63E47;
+  - any per-frame render call.
+
+### O2's lifecycle (stereo.cpp)
+
+**States**
+
+- None, Parked (made, 0 views, size 0), Live (view2 renders in it) and Failed (two images off for the session).
+- In Failed, two views are used. A made O2 is kept, parked, so OtherOutputsRendering still leaves it out.
+- `WantTwoImages()` = StereoMethod 1, AER off, and not Failed.
+
+**Set-up (SetupLocked)**
+
+- O2 is made, or found parked and sized, BEFORE anything of the main view is written. The main output then needs
+  capacity for its own view only.
+- The main view gets the same modes and rect as in two views: the left half of the main output, rows k..
+- view2 gets rect {0,0,1,1}, primary 0 and mode 4. Then AddView into O2, the main camera is re-applied, and the
+  first-time init runs once.
+- Outcomes:
+  - O2 not available now: stereo waits for the next frame.
+  - Failed: two views in the same set-up.
+  - An AddView fault: stereo off for the session (as before), O2 emptied and parked, the main view's camera
+    re-applied.
+
+**Per frame (UpdateEyesLocked)**
+
+- view2's rect stays {0,0,1,1}, and O2 is kept at round(W/2) x (H - k) (EnsureO2Size). These are the same pixels as
+  the right half in two views, so the projection maths is unchanged.
+- Then:
+  - taa::HookOutputTaa(O2);
+  - the post-FX mirror: the main X's +0x990 (AA mode) and +0x9A8 (fixed scale) are copied to O2's X when they differ.
+    A fresh X may not run TAA, and DLSS's lever writes only the main X;
+  - FindSecondImage;
+  - the 10 s line.
+- `stamp.secondImage` marks the frame.
+
+**Park and the per-frame check**
+
+- **Park:** on teardown, from menus, flat cutscenes, AER, a method switch, or the main view / output changing.
+  - The view count +0x22 is set to 0 first, then SetOutputSize(0, 0). Slot 9 then clears +0x958, so GRB.exe+612350
+    leaves O2 out.
+  - O2 is un-parked at the next two-image set-up.
+  - No destroy path for an output is known, so O2 stays parked for the rest of the session.
+- **Re-checked every frame (O2Frame):**
+  - O2Valid = the vtable is GRB.exe+45806B8, and O2 is in the manager's off-screen list (first 16 entries).
+  - An idle O2 must also be as we left it (NotOurIdleO2): 0 views, and when parked, size 0x0 and scene mode 4.
+  - An output the engine made at the same address after a load is forgotten without a touch. The Loadout preview is
+    the same class and size.
+  - Gone while live: view2 is forgotten, stereo is set up again next frame, and O2 is made again (the 5th creation ->
+    Failed).
+
+**Switches, checks and handovers**
+
+- **Method switch:** a change of StereoMethod tears stereo down and sets it up again next frame, as the AER switch does.
+- **OtherOutputsRendering** leaves O2 out by pointer. Its line reads `engine outputs: %u window, %u off-screen (%u of
+  them ours)`.
+- **view2Ok** in two images = O2 live and valid, count >= 1, and its first entry is view2.
+- **Handovers to two views** (FailTwoImages, then a re-setup):
+  - CreateOutput's bytes differ, the format object is wrong, the call faults or returns nothing, or the new output
+    isn't recognised;
+  - 4 creations this session;
+  - no frame callback;
+  - SetOutputSize faults (at creation or a resize);
+  - vr::TakeSecondImageUnusable: 30 frames without an image, or an image that isn't copy-compatible.
+
+**taa.cpp**
+
+- Scan's per-object body is now `AdoptObject`, under g_adoptMutex.
+- `HookOutputTaa(output)`: owner [output+0x48], TAA [owner+0x20], checked with LooksLikeTaa, then AdoptObject with
+  `direct` set.
+- Direct entries don't count in OnStereoFrame's "any of ours hooked" test, so a rebuilt main TAA object is still
+  searched for.
+- Nothing is hooked with "TAA history per eye" off.
+
+### The right eye's image (M3)
+
+**Discovery (FindSecondImage; game thread, every frame while live)**
+
+- E = [O2+0x8B8]. These spans are scanned with ReadBytes:
+  - E+0x00..+0xF8;
+  - [E+0x08]+0x00..+0xF8;
+  - [E+0x38]+0x00..+0x78.
+- A candidate is a pointer whose first qword is the ID3D11Texture2D vtable (vr::Texture2DVtable: from the hand-off
+  slots, else from the back buffer). GetDesc runs under SEH.
+- It is accepted when its size is O2's and its format is a colour one.
+- The path is logged ("[O2+0x8B8]+0x..", "[[O2+0x8B8]+0x08]+0x.." or "[[O2+0x8B8]+0x38]+0x..") and re-read each frame.
+  It is checked again after an O2 resize, and let go when the texture is gone (never a stale eye).
+- Not found: a line at most every 5 s, with the textures seen there.
+- **Which path holds the image is not yet known live.** The log line names it.
+
+**Cross-checks**
+
+- The profiler counts the draws whose render target 0 is that texture ("draws into its image" a frame). 0 means
+  probably the wrong texture, or an image written by a copy.
+- The one-off image check copies the composed right rectangle and the left one at the same rows to STAGING. It maps
+  them without waiting and compares the mean colours and the share of lit pixels ("plausible" / "SUSPECT"). It writes
+  bpvr_twoimages_left.bmp and bpvr_twoimages_right.bmp.
+
+**Hold and compose (vr_runtime.cpp)**
+
+- SetSecondImage AddRefs the image and makes a hold texture on its device (same desc, DEFAULT, no bind flags).
+- prof.cpp calls CaptureSecondImage(immediate) at the switch: the first main-output list (or a back-buffer draw on the
+  immediate context) after a second-output list.
+  - With the deferred-present byte set, frame N's switch comes after Present N-1.
+  - So the "a second-output list ran" flag is cleared only by a capture, not at Present.
+- ComposeSecondImage runs first in hooks.cpp OnPresent.
+  - It takes the hold if one was captured since the last compose, else the image itself.
+  - It copies w = min(src W, BB W / 2), h = min(src H, BB H) to x = BB W / 2, y = BB H - h, with
+    CopySubresourceRegion. That is the right view's rows k..H in two views, so the worker's crop and the stamp need no
+    change.
+  - Copy-compatible means the same format or the same family: 27-29, 87 / 90 / 91, 23-25 or 9-14.
+  - No source: it returns false (stamp.skip: the frame isn't shown).
+  - 30 frames in a row without a source, or an incompatible image: g_secondUnusable is set, and two views take over.
+- **The stamps are unchanged.** Both views get their poses in the same frame update as in two views; the stamp only
+  gains `secondImage`.
+
+### The GPU profiler (M1; prof.h / prof.cpp)
+
+**Timestamps**
+
+- Only on the game's immediate context. It is taken from the swap chain's device, since the hooked code also runs for
+  the SteamVR worker's contexts.
+- Per command list: kLead before and kList after every ExecuteCommandList (hudeye.cpp ExecuteDetour). kList comes after
+  DLSS's work for the list.
+- A two-image capture is bracketed by Gap and Capture.
+- At Present:
+  - Tail, in prof::OnPresentStart (before OnPresent);
+  - Compose, Passes and Publish, in OnPresent;
+  - ModOther, before the real Present;
+  - Present, after it.
+- One TIMESTAMP_DISJOINT per frame.
+- A ring of 6 frames x 1536 stamps, 8 of them reserved for the Present side.
+- Read-back: 3 Presents after a frame closes, with GetData(DONOTFLUSH), retried at the next Present.
+  - A slot still unread when it is needed again is dropped.
+  - A frame over 1000 ms (a load, a pause) is dropped too.
+  - The pattern is fs.cpp's.
+
+**Tags at record time**
+
+These come from the hudeye.cpp draw, OMSetRenderTargets and FinishCommandList detours, after the DLSS own-work guard.
+
+- At a list's first target bind or draw:
+  - R+0xB58 is compared with each view's +0xA40 (view 1 / 2);
+  - R+0xB50 is compared with main output + 0x7F8 and O2 + 0x898 (output 1 / 2).
+- At every draw inside a TAA run, taa::CurrentRunJitter gives the exact view. It wins, and disagreements are counted.
+- Render target 0's resource marks a draw into the back buffer (a composite) or into O2's image.
+- G-buffer binds are found by vrs::IsGBufferTargets.
+- OnFinish tags only a list that was never tagged.
+- The records travel from Finish to Execute in a 4096-entry map under a mutex.
+- The RTV -> resource cache is per recording thread, cleared every 2 s.
+
+**Buckets**
+
+- Present-side kinds map 1:1.
+- Else:
+  - a back-buffer draw -> composite;
+  - view 1 -> left;
+  - view 2 (or output 2 without a view tag) -> right;
+  - untagged Lead / Gap / Tail -> gaps;
+  - untagged lists -> shared, placed before, between or after the frame's view-tagged segments.
+- shared = before + between + after; 8K-only = composite + publish + Present; two-image copies = capture + compose.
+- Averaged over the window's majority method (0 flat, 1 two views, 2 two images, 3 AER), as stereo.cpp NoteProfFrame
+  reports it at RecordLayout.
+
+**When it runs**
+
+- Active = LogGpuTime, or two images live (the capture needs the tags).
+- Off, it costs one load per hooked call.
+- The deferred-present byte GRB.exe+59B8312 is read (data) and logged in P2.
+
+### Log lines
+
+**stereo.cpp**
+
+- `two images: our second output O2 %p made (CreateOutput GRB.exe+60C200: mgr %p, off-screen, %dx%d, format object %p =
+  DXGI %u); vtable ...; off-screen outputs %u -> %u; its scene %p mode %d -> 4; post-FX X %p AA mode %d scale %.2f;
+  creation %d this session`
+- `stereo ON (two images): main view %p alone on output %p (left half of %.0fx%.0f, rows %d..); second view %p alone on
+  O2 %p (%dx%d, primary 0, the main view's camera); AddView ok, main camera re-applied %s, first-time setup %s`
+- `two images: O2 %p parked (%s): 0 views, size 0x0`
+- `two images: O2 %p is gone (%s): forgotten%s; made again at the next set-up (%d of 4 this session)`
+- `two images: O2 %p resized ...`
+- Every 10 s: `two images (10 s): O2 %p listed %u (+0x958), %u view(s) [%p], size ..., second view pixel rect ...;
+  graph view index (+0x7C): second %d, main %d; post-process owner %p, TAA %p hooked|...; main output views %u;
+  off-screen outputs %u (ours 1)`
+- `two images: O2's post-FX AA mode ... -> the main output's ...`
+- `two images: O2's image is <path> = %p (%ux%u DXGI %u, bind 0x%X, set made %u, colour targets %u) -- the right eye's
+  source`
+- `two images: O2's target set has no colour texture yet (...)`
+- `two images off for this session: %s -- two views used`
+- `two images unavailable: %s -- two views used`
+- `stereo: method switched to %s: setting stereo up again`
+- `engine outputs: ... (%u of them ours)`
+
+**vr_runtime.cpp**
+
+- `two images: right eye source %p (...), hold texture made|FAILED`
+- `two images: right eye source cleared`
+- Every 10 s: `two images (10 s): right eye composed %d times (%d from the capture at the switch, %d straight from O2 at
+  Present, %d without a source), %d capture copies`
+- `two images: no right-eye image for 30 frames -- ...: two views used`
+- `two images: O2's image is DXGI %u, the back buffer %u -- not copy-compatible ...`
+- `two images: image check: ... -- plausible|SUSPECT; pictures ...`
+
+**taa.cpp**
+
+- `TAA per eye: our second output's TAA object %p hooked (owner %p)`, or `... is not a TAA object`.
+- The 10 s DETAIL line ends "(our second output's)".
+
+**prof.cpp**
+
+- P0, once: `gpu time: on -- ...`.
+- P1 and P2, every 10 s; the README's "Stereo method: two images" explains them. They are written at Event level for
+  the first 2000 lines, then at Detail.
+- `gpu time: queries could not be made (0x%08lX) -- off for this device`
+- `gpu time: the game's device changed ...`
+
+### Settings
+
+- `StereoMethod`: Rendering, Technical, a Choice right after `Stereo`. `kStereoMethodNames` is append-only: "Two views
+  in one image", "Two images (experimental)". Note `gStereoMethodNote[96]`. Default 0.
+- `LogGpuTime`: Diagnostics, a Toggle after `LogFrameTiming`. Note `gGpuTimeNote[96]`. Default 1.
+- default_settings.h: both added by hand (StereoMethod=0 after Stereo=1, LogGpuTime=1 after LogFrameTiming=1), not
+  regenerated.
+
+### Review fixes (2026-12-19, before any test)
+
+- **engine #1:** an idle O2 must be as we left it (NotOurIdleO2), else it is forgotten without a touch. An output the
+  engine makes at a freed O2's address is never resized, emptied or given our view. SetupLocked no longer forces O2's
+  count to 0.
+- **engine #2:** a kept O2 in Failed is re-checked, and forgotten when it is unlisted or has views.
+- **engine #3:** when CreateOutput faults after listing its output, the new listed entry is kept as ours and parked.
+- **engine #4:** the AddView failure path re-applies the main view's camera.
+- **d3d #1:** with no right eye, the frame isn't shown. There is one persistent back buffer, so the right half would
+  freeze. 30 in a row, or an incompatible image, hand over to two views.
+- **d3d #2:** the image is checked again after an O2 resize.
+- **d3d #3:** an immediate-context draw into O2's image re-arms the capture.
+- **d3d #4:** Lead stamps and the gaps term. GPU idle is no longer counted as shared or per-view work when the CPU is
+  the limit.
+- **d3d #5:** OnFinish tags only untagged lists.
+- **d3d #6:** O2's untagged work counts as right.
+
+### Corrections to earlier notes (design, static)
+
+- "Off-centre culling trace", MainVisibilitySetup `GRB.exe+78B950`: GRB.exe+78B950 is SunShadowsVisibilitySetup.
+  MainVisibilitySetup is GRB.exe+785620.
+- "the two-view crash GRB.exe+2597C2 is the ProjectorAtlas" ("one render path per output"): R =
+  [[GRB.exe+5A4FE08]+0x10] is ONE render path for every view of every output. [R+0xB58] ("frame data") is the scene
+  renderer of the view being drawn (view+0xA40).
+
+### Open (live)
+
+- Everything: untested in game.
+- Which path holds O2's image (the "O2's image is" line).
+- Whether the capture lands on this frame's right eye (P2's "capture at the switch" and the 10 s compose split), and
+  the deferred-present byte's value.
+- **Hi-Z:** does O2's non-primary view cull with its own depth, or with the main view's (which renders after it)? This
+  gates milestone 4: if the right eye's outer band is culled, the main gain never appears.
+- **Parity:**
+  - the HUD in O2 (expected: none);
+  - exposure and fog (the non-primary exposure path GRB.exe+4AD1C0; O2's default scene; the camera's post binding
+    stays with the main X, fact 3);
+  - water meshes (O2 has no camera block).
+- **The view index:** view+0x7C with three views across two outputs (global in the graph builder, per output in
+  GRB.exe+71CE30) and R's job blocks. Also whether output slots 4 / 5 and GRB.exe+71CE30 run live at all.
+- **The profiler's tags:** R is one object, read on job threads. P2's TAA cross-check measures how often the
+  render-path view is right.
+- **Other outputs:**
+  - the Loadout preview with O2 parked but listed: three outputs in the manager;
+  - the ProjectorAtlas fault GRB.exe+2597C2 (the VEH covers it).
+- **Level loads:** whether outputs are freed (O2 made again, at most 4 times) or kept.
+- **Memory:** O2's own targets (estimated 0.3-0.5 GB). The size-keyed pool should hand both eyes the same set, since
+  they are the same size.
+- **The serialised graph:** output N+1 waits for output N's PostRenderer, so the CPU critical path may grow by about one
+  view's recording. "gaps" shows it.
+- **Not in this build** (design milestones):
+  - M4, the exact per-eye frustum: the gain test. Kill criterion: the outer band is culled with no fix, or the gain is
+    under ~8%.
+  - M5, a one-eye-wide back buffer: P1's 8K-only term is its ceiling.
+  - M6, re-keying by view pointer: hudeye, aerconst, scopeview, nvg / nvgcut / thermal, vrs, rendersize and culltrace.
+  - M7, the play test, then the merge-or-park decision.
+
+### Files
+
+- New: prof.h, prof.cpp.
+- Changed: stereo.cpp, vr_runtime.h / .cpp, taa.h / .cpp, hooks.cpp, hudeye.cpp, settings.h / .cpp,
+  default_settings.h, build.ps1 (prof.cpp after phonewatch.cpp).
+- Built with build.ps1: dxgi.dll 3,346,432 bytes (2026-12-19 18:45). It imports d3d11, USER32, GDI32, KERNEL32 and
+  ADVAPI32 only. Not deployed.
+
+## Frame-sequential (no split screen), 2026-12-19 (branch stereo-two-output; built, not deployed, untested)
+
+User: "Build it so the split screen call path is completely disabled and we get two render targets, one for each eye, at
+the game's native 4k resolution. There should be no element of the split screen code from the engine tainting the
+pipeline". Spec: scratchpad `fseq/spec.md`. Setting: `settings::kStereoMethod` 2 ("Frame-sequential (no split screen)",
+`kStereoMethodFrameSeq`, `FrameSeqWanted()`); `AerOn()` is true with it.
+
+### What every earlier set-up did (for contrast)
+
+Two views, AER and two images all go through `SetupLocked`: `CreateView` (once), scene `+0x1B4 = 4`, main `+0x10 = 4`,
+view2 `+0x10 = 4`, `SetRect(main, 0, 0.5)`, AddView (+ SetCamera + UpdateMatrices), primary, SceneRendererFirstInit. AER
+kept view2 listed with its skip byte `+0x92` set and rendered into the main view's left half.
+
+### The set-up (stereo.cpp `SetupFrameSeqLocked`, called first thing in `SetupLocked` when the method is 2)
+
+- Never: CreateView, AddView, SetCamera, SceneRendererFirstInit, SetOutputSize, CreateOutput (O2); no write of view mode
+  `+0x10`, scene mode `+0x1B4`, view rectangle `+0xA4`, skip `+0x92`, primary, output count.
+- Reads only: `[main+0x10]`, `[scene+0x1B4]` (kept as the game's for a later set-up), `+0x38`, `+0x48 / +0x4C`, `+0xACC`.
+- Our own leftovers taken back (the only writes, defensive): our second view still listed (count 2 -> 1, primaries - 1);
+  FLAT AT WINDOW SIZE's mode 4 / rectangle (`FlatRelease`; only an enlarged session); a two-view re-setup's modes 4 /
+  eye rectangle when the method changed in the frame between (`g_resetupPending`).
+- `g_view2` is left alone (a view of an earlier set-up, in no output): never written, never passed to the engine,
+  `Views()` hands out 0 for it.
+- Waits while the main output has other than exactly one view.
+- Log: "stereo ON (frame-sequential, no split screen): ... NOT done: no second view (...), no mode 4 (view mode %d, scene
+  mode %d -- the game's), no rect (... -- the game's), no render-scale buffer, no second output (O2 ...)".
+
+### Per frame (`UpdateEyesLocked`, `fseq = g_setupFseq`)
+
+- AER's alternation and pairs (left samples the head, right reuses the rotation), `aer` forced true.
+- Main view only: `+0x44` vFOV, `+0x38` aspect scale against the WHOLE frame's pixel aspect (`[main+0xCC] / [main+0xD0]`,
+  else the output's w / h), `+0x48 / +0x4C` off-centre, `+0xACC = 0`, `+0x30` near (kNearClip), the two pose blocks;
+  exact projection on both axes (ProjectionMode 2 forced).
+- No rectangle (`EnsureRect` skipped), no skip bytes, jitter `+0x97` on the main view only.
+- `GuardedUpdateMatrices1(main)`: the one game call, once (two views call it on both views).
+- `taa::BeforeUpdateMatrices / OnStereoFrame`, `aerconst::NoteViews` with second view 0; `taa::SetAlternating(main, eye)`.
+- Stamp: `fullFrame = true`, `sourceHalf = -1`, `tanHalfH / V = 0`; no head pose yet: UpdateMatrices(main) only and a
+  full-frame stamp with eye -1 (not shown).
+- `g_viewFrustumFull` -> `stereo::FullFrameEye()`.
+- 10 s line "frame-sequential (10 s, game)": eyes/s, pairs started, main view / scene modes (with "4 = split screen:
+  never seen / SEEN -- not ours"), rect, pixel rect, the main output's view count, the left eye's vFOV / aspect scale /
+  off-centre. Reads only.
+
+### Teardown and switching
+
+- `TeardownLocked`: a frame-sequential set-up writes no rect / mode back (none were written); projection fields restored,
+  UpdateMatrices as before. A two-view / AER / two-image teardown going over to frame-sequential (`resetup` with the
+  method 2 wanted) gives the main view the game's whole rect and modes back in the frame of its teardown.
+- `FrameUpdate`: the method block runs before the alternating-eye block and also sets up again when `g_setupFseq !=
+  FrameSeqWanted()`. "main view / output changed" clears `g_setupFseq`. SECOND VIEW STILL LISTED skipped in it.
+- `FlatViewRect(false)` with the method wanted restores the game's modes / rect (enlarged sessions only).
+- Render scale: `settings.cpp Load` latches `gActiveRenderScale = 1.0` with the method loaded -> no swap-chain / window-rect
+  hooks (hooks.cpp), `SyncOutputSize` / `FlatViewRect` inert; the swap chain is the window's size. (2026-12-19 review)
+  `SetupFrameSeqLocked` refuses while `gActiveRenderScale > 1` (a session launched at render scale 2.0: it would render
+  each eye at 7680x4320): stereo stays flat, note "frame-sequential: restart the game ...", log every 30 s. So
+  FLAT AT WINDOW SIZE never acts while a frame-sequential set-up is live (it is inert at 1.0), and `FlatRelease` is
+  only a safety net. Two views set up in a session launched in frame-sequential say "render scale x1.00 this session".
+- (2026-12-19 review) Right-eye textures failing (made: `ClaimSlotLocked` `pairFailed`; opened: the worker's
+  `SyncOwnSlotsLocked`, or `SubmitHeld` finding none) set `vr::TakeFrameSeqUnusable` 1 / 2; `FrameUpdate` then sets
+  `g_fseqOff`, tears down (flat) and `SetupFrameSeqLocked` refuses until the method changes -- never a frozen headset.
+- (2026-12-19 review) `g_resetupFromFseq`: a re-setup whose teardown was frame-sequential; `FinishResetup` then writes no
+  rect / modes (only FlatViewRect + UpdateMatrices).
+- (2026-12-19 review) A main-view pixel rectangle (`+0xCC / +0xD0`) other than the output size is logged ("the main view
+  renders WxH, not the output's ...": the submit would be squashed). The set-up also logs the AER extras on (readback
+  waits up to `kReadbackWaitMaxMs`). PublishEyes' TV copy keeps the latest left (`tvLeft`) on a broken pair.
+
+### Present side (stamp.fullFrame)
+
+- `vr::PublishEyes`: the back buffer (that eye, whole) -> that eye's own texture (`EyeImages`, SRV, same size / format);
+  the right eye of a matched pair -> `PublishFramePair(left, right)`; the TV gets the left eye back. A left / right
+  mismatch counts as broken. `MergeLeft` (the AER merge, factored) keeps the left eye's camera / times / optic.
+- `PublishFramePair`: `ClaimSlotLocked(..., wantPair)` (PublishFrame's claim, factored; the right-eye textures `tex2 /
+  km2 / shared2` made in a remake once a pair is published, never for the other methods), both keyed at 0 -> copies ->
+  key 1, stamp `twoTextures = true`, `eyeHead[2]` = each eye's render pose.
+- Worker: `tex2 / km2` opened per generation; `TakeNewest` keys them like the aux (recycle, take, hand back);
+  `SubmitHeld` with `twoTextures`: Submit Left = slot texture, Right = its second texture, bounds 0..1 (tanHalf 0), pose
+  `eyeHead[e]`, log "(own texture)"; frame synthesis bypassed. 10 s line "frame-sequential (10 s, headset)": eyes
+  presented, pairs published / broken / slot drops, submitted new / again, image age at Submit per eye.
+- SMAA / sharpening: the whole copy, region u 0..1, full-width viewport. Optic window (scopeview): region 0..1, round
+  marks round in angle (`Params.x = (hr - hl) / (vt - vb)`). hudeye: `g_fullFrame` -- no half-width UI draw is an eye's;
+  the full-width rule gives the frame's eye.
+- NVG lens circles: `g_circleCb` 80 bytes, float 16 = shape.x = `(vp.w / (hr - hl)) / (vp.h / (vt - vb))` while
+  `FullFrameEye()`, else 1; shape.x != 1 binds the new `CircleVSA / CirclePSA` (`nvg_cut_vs_a.h / nvg_cut_ps_a.h`); the
+  old entries and headers are unchanged.
+- `fs::Wanted()` false with the method (note "not with Frame-sequential (two textures)"); prof method 4
+  "frame-sequential (no split screen)".
+
+### Files
+
+- Changed: settings.h / .cpp, stereo.h / .cpp, vr_runtime.h / .cpp, sharpen.cpp, smaa.cpp, scopeview.cpp, hudeye.cpp,
+  nvgcut.cpp, fs.cpp, prof.h / .cpp, shaders/nvg_cut.hlsl, shaders/build_nvg_cut.cmd.
+- New: shaders/nvg_cut_vs_a.h, shaders/nvg_cut_ps_a.h (fxc 10.0.22621, the two new entries only).
+- Checked with `cl /Zs` (build.ps1's flags) on every source, then built with build.ps1 after the review fixes:
+  `src\dll\build\dxgi.dll` 3,369,472 bytes (2026-12-19 20:02). Not deployed.
+- Log strings to grep in bpvr.log: "stereo ON (frame-sequential, no split screen)", "frame-sequential (10 s, game)",
+  "frame-sequential (10 s, headset)", "frame-sequential not started", "frame-sequential off", "frame-sequential waits",
+  "frame-sequential: eye textures", "hand-off slots made: ... + right-eye textures", "gpu time (..., frame-sequential (no
+  split screen), ...)".
+
+### Open (live)
+
+- The game's own main view mode / scene mode values (the set-up line) and whether its rectangle reads 0 0 1 1.
+- The 2D HUD's horizontal squeeze over the square field (known, not fixed).
+- Whether the size-keyed pool keeps one target set for both eyes (same size: expected).
+
+## Frame-sequential, both eyes per frame, 2026-12-20 (branch stereo-two-output; built, not deployed, untested)
+
+User: "For frame sequential can you easily add both eyes rendered in the same frame? That was my original intention. But
+frame sequential AER performs better than two view AER by nearly 10 fps". Setting: `settings::kStereoMethod` 3
+("Frame-sequential, both eyes per frame", `kStereoMethodFrameSeqBoth`, `FrameSeqBothWanted()`). `FrameSeqWanted()` now
+covers 2 and 3 (render scale latch, FrameSeqTwoViewSize, the method / teardown checks, `fs::Wanted`). `AerOn()` is false
+with 3 unless `settings::gFseqBothFallback` (set at the set-up when O2 isn't available: then it is method 2 exactly).
+
+### Shape
+
+- Main output: exactly frame-sequential's -- the game's main view alone, the game's own `+0x10` / scene `+0x1B4` /
+  rectangle `+0xA4`, the whole buffer = the LEFT eye. Nothing of the split-screen set-up there.
+- O2 (two images' off-screen output, `CreateOutput` GRB.exe+60C200, same lifecycle: made once per level, parked at every
+  teardown, re-checked every frame by `O2Frame`, at most 4 creations): the RIGHT eye's view `g_view2` alone, O2 sized to
+  the main output (`kOutputSize`) exactly, view rect {0,0,1,1}, view mode 4 / O2's own scene mode 4 (as two images),
+  primary 0, the main view's camera handle; `SetCamera(main)` re-applied after its AddView; FirstInit once per view
+  (`g_view2InitDoneFor`, now namespace scope, shared with `SetupLocked`).
+- State: `g_setupFseq = g_setupFseqBoth = g_setupTwoImages = true`, `g_setupMethod = 3`, `g_o2State = Live`. Two images'
+  park / gone / SECOND VIEW STILL LISTED / unusable-image handling therefore apply unchanged; `Views()` hands out view2
+  (`!g_setupFseq || g_setupFseqBoth`).
+
+### The set-up (`SetupFrameSeqLocked`, the method-3 block before the commit)
+
+- Everything of frame-sequential's set-up first (render-scale refusal, one view on the main output, FlatRelease, saves).
+- Then: O2 `Failed` -> fallback; else `GuardedCreateView(&g_view2)` if none; `EnsureO2(outW, outH, output)` (false and not
+  Failed = retry next frame); view2: near/far/FOV + pose copied from main, follow 0, mode 4, `SetRect(view2, 0, 1, 1)`,
+  primary 0, skip 0; `GuardedAddView(O2, view2, main+kViewHandle)` (fault: O2 emptied / size 0, main camera re-applied,
+  stereo off for the session -- as two images); `GuardedSetCamera(main, main+kViewHandle)`; FirstInit once.
+- Fallback (O2 Failed or its view couldn't be made): log "frame-sequential both eyes: our second output isn't available
+  (...) -- frame-sequential one eye a frame instead", `gFseqBothFallback = true` (AerOn true: the AER switch block then
+  sets up once more), the one-eye set-up line, note "both eyes off (...): one eye a frame".
+- Log: "stereo ON (frame-sequential, both eyes per frame): LEFT eye = main view %p alone on output %p (%u view, output WxH,
+  view mode, scene mode, rect -- the game's: no mode 4, no rect, no second view there); RIGHT eye = our second view %p
+  alone on O2 %p (%u view, first %p, WxH, primary 0, the main view's camera); both eyes every frame from one pose, WxH
+  each; AddView ok, main camera re-applied ok/FAULTED, first-time setup run/done before/FAULTED". Note "both eyes per
+  frame: WxH each (O2 WxH)".
+
+### Per frame (`UpdateEyesLocked`, `both = fseq && g_setupFseqBoth`)
+
+- `aer = (AerOn() || fseq) && !both`: two-view jobs (left -> main, right -> view2), one head sample for both.
+- `eyeAspect` = the main view's pixel rect (frame-sequential's), used for both views (O2 = the same size).
+- Exact projection on both axes for both views (`fseq` forces it); no row trim (`trimK` 0 with fseq; trim note
+  "frame-sequential: not used").
+- Main view: no rectangle. view2: `EnsureO2Size(outW, outH, 0)` (two images' resize + fault path) and rect {0,0,1,1}.
+- Jitter mirror into view2, `taa::BeforeUpdateMatrices(main, view2, false)`, `GuardedUpdateMatrices(main, view2)`,
+  `aerconst::NoteViews(main, view2, false)`, both views' skip counters, `taa::OnStereoFrame(main, view2)`; then two
+  images' block: `taa::HookOutputTaa(O2)`, `MirrorPostFx`, `FindSecondImage` (O2's colour target at the main size),
+  `O2Log10s`.
+- No head pose yet: view2 on the game camera, `UpdateMatrices(main, view2)`, a full-frame eye -1 stamp (not shown).
+- Stamp: `fullFrame = true`, `bothEyes = true`, `eye = -1`, `secondImage = false`, `tanHalf 0`, both eyes' cameras.
+- 10 s line "frame-sequential, both eyes per frame (10 s, game)": fps (BOTH eyes each), main modes / "4 = split screen"
+  check / rect / pixel rect / view count, O2's view count / size, the right view's pixel rect, both eyes' vFOV / aspect
+  scale / off-centre.
+- prof method 5 ("frame-sequential, both eyes per frame"): secondView = view2, secondOutput = O2 -> the same list tags
+  and capture at the switch as two images (`SecondOutputMethod`).
+
+### Present side (hooks.cpp `OnPresent`, vr_runtime.cpp)
+
+- `ComposeSecondImage` does nothing (`secondImage` false). SMAA / sharpening / the optic window run with a stamp copy
+  `eye = 0` (the left eye, whole frame).
+- `vr::BeginBothEyes`: stores the texture vtable (FindSecondImage needs it before any slot exists); source = the hold
+  (captured at the switch) else O2's image; must be on the swap chain's device, the back buffer's exact size and copy
+  family. Then `CopyResource(EyeImages tex[0], back buffer)` (left, finished) and `CopyResource(back buffer, source)`
+  (right), `bothLeft = true`; first image -> the one-time image check (left from tex[0], right from the back buffer;
+  "frame-sequential both eyes: image check ...", BMPs). False = no right eye: the frame isn't shown; 30 in a row ->
+  `g_secondUnusable` -> `FrameUpdate` tears down + `FailTwoImages` -> the next set-up falls back. 10 s line
+  "frame-sequential both eyes (10 s, Present)".
+- The passes again with `eye = 1` (the right eye over the whole back buffer).
+- `PublishEyes` (bothEyes branch, before the frame-sequential one): back buffer -> tex[1], tex[0] -> back buffer (TV =
+  left), `PublishFramePair(tex[0], tex[1])` with `twoTextures`, `eyeHead[0] = eyeHead[1] = stamp.head`. The worker's
+  frame-sequential submit is unchanged. The headset 10 s line reads "frame-sequential, both eyes per frame (10 s,
+  headset)": left = right = pairs.
+- hudeye: `g_fullFrame` also for a bothEyes stamp (no half-width UI draw is an eye's; the main output's HUD unshifted).
+
+### Engine calls
+
+Only two images' existing ones, at the set-up: CreateView (once), CreateOutput (once per level), SetOutputSize, AddView,
+SetCamera + UpdateMatrices, SceneRendererFirstInit (once per view). Per frame: UpdateMatrices on both views; O2 resize
+via SetOutputSize only when the main output's size changes. No code writes into GRB.exe, no inline hooks.
+
+### Files
+
+settings.h / .cpp, stereo.cpp, vr_runtime.h / .cpp, hooks.cpp, hudeye.cpp, prof.h / .cpp, fs.cpp. Built with build.ps1:
+`src\dll\build\dxgi.dll` 3,380,224 bytes (2026-12-20 10:58), no warnings. Not deployed.
+
+### Open (live)
+
+- The right eye has no game HUD (O2), as two images.
+- O2's post / exposure parity with the main output (AA mode and fixed scale mirrored only).
+- NVG lens stencil eye order (O2 renders first), VRS axis, the AO frustum fix (not made while the exact frusta differ).
+- Whether the size-keyed pool shares one target set between the outputs at the same size (expected) and the fps against
+  frame-sequential one eye a frame.

@@ -55,6 +55,13 @@ std::atomic<unsigned> g_meshPieceGen{1};
 const Entry kEntries[] = {
     // LEFT: technical
     {"Stereo", "Rendering", "Engine stereo", Column::Technical, Kind::Toggle, &kStereo, 0, 1, 1, 0, "", "off: the flat game"},
+    // TWO IMAGES (settings.h; stereo.cpp; 2026-12-19, user: "Get started on the stereo branch, I'll worry about the performance
+    // comparisons"): new key, default 0 = today's two views; Choice values append-only.
+    // (FRAME-SEQUENTIAL, 2026-12-19: value 2 appended)
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the
+    // same frame?": value 3 appended; the two-view eye size toggle sizes it too)
+    {"StereoMethod", "Rendering", "Stereo method", Column::Technical, Kind::Choice, &kStereoMethod, 0, 3, 1, 0, "", gStereoMethodNote, 0, 10,
+     kStereoMethodNames},
     {"GameGraphicsBaseline", "Rendering", "Apply the game graphics baseline", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gGfxNote},
     {"EyeLeadFrames", "Rendering", "Eyes lead the movement by", Column::Technical, Kind::Float, &kEyeLeadFrames, 0.0f, 2.0f, 0.1f, 1, "frames", gEyeLeadNote},
     {"Vrs", "Rendering", "Variable-rate shading (NVIDIA)", Column::Technical, Kind::Toggle, &kVrs, 0, 1, 1, 0, "", gVrsNote},
@@ -82,6 +89,8 @@ const Entry kEntries[] = {
     {"Dlss", "Rendering", "DLSS / DLAA", Column::Technical, Kind::Choice, &kDlss, 0, 4, 1, 0, "", gDlssNote, 0, 10, kDlssNames},
     {"DlssPreset", "Rendering", "DLSS model preset", Column::Technical, Kind::Choice, &kDlssPreset, 0, 4, 1, 0, "", "K: DLSS's usual; L / M sharper, costlier",
      0, 10, kDlssPresetNames},
+    {"DlssAerStretch", "Rendering", "DLSS in AER: stretch object motion", Column::Technical, Kind::Toggle, &kDlssAerStretch, 0, 1, 1, 0, "",
+     "needs 'motion vectors per eye'"},
     {"DlssJitterSign", "Rendering", "DLSS jitter sign", Column::Technical, Kind::Choice, &kDlssJitterSign, 0, 3, 1, 0, "",
      "a still image must not shake", 0, 10, kDlssJitterSignNames},
     {"RenderScale", "Rendering", "Render scale (windowed)", Column::Technical, Kind::Float, &kRenderScale, 1.0f, 8.0f, 0.05f, 2, "x",
@@ -150,6 +159,8 @@ const Entry kEntries[] = {
     {"NvgLensYR", "NVG profile", "Right lens up", Column::Technical, Kind::Float, &kNvgLensYR, -50.0f, 50.0f, 0.5f, 1, "% (+ up)"},
     {"RecordInputs", "Diagnostics", "Record animation inputs (10 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "then do the action (cover, NVG, ...)"},
     {"LogFrameTiming", "Diagnostics", "Log frame timing", Column::Technical, Kind::Toggle, &kLogFrameTiming, 0, 1, 1, 0, "", gFrameTimingNote},
+    // GPU TIME PER VIEW (settings.h; prof.cpp; 2026-12-19, same request): new key, default on.
+    {"LogGpuTime", "Diagnostics", "Log GPU time per view", Column::Technical, Kind::Toggle, &kLogGpuTime, 0, 1, 1, 0, "", gGpuTimeNote},
     {"CullTrace", "Diagnostics", "Trace the culling inputs", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gCullTraceNote},
     // REFRESH TERRAIN TILES (settings.h, readback.cpp): the game's own light terrain refresh, once per press.
     {"RefreshTerrainTiles", "Diagnostics", "Refresh terrain tiles", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gTerrainRefreshNote},
@@ -236,9 +247,10 @@ const Entry kEntries[] = {
     {"ThermalBothEyes", "Bug fixes", "Thermal vision in both eyes", Column::Technical, Kind::Toggle, &kThermalBothEyes, 0, 1, 1, 0, "",
      "copies the main view's vision flags"},
     // Alternating-eye rendering and only what it depends on.
-    {"AlternatingEye", "Alternating eye (AER)", "Alternating-eye rendering", Column::Technical, Kind::Toggle, &kAlternatingEye, 0, 1, 1,
-     0, "", "one eye a frame"},
-    {"AerInVehicles", "Alternating eye (AER)", "Alternating eye in vehicles", Column::Technical, Kind::Toggle, &kAerInVehicles, 0, 1, 1, 0, "", "two-view crashes in vehicles"},
+    // (2026-12-20, frame-sequential merged to master; user: "I would like to remove the two view AER and the two image
+    // (experimental), and merge in the sequential frame rendering to master": the "Alternating-eye rendering" (AlternatingEye) and
+    // "Alternating eye in vehicles" (AerInVehicles) rows removed -- AER is "Stereo method" Frame-sequential now; an ini's
+    // AlternatingEye=1 is migrated at Load, MigrateStereoMethod. The rows below act in frame-sequential's one eye a frame.)
     {"WaitForGpuReadbacks", "Alternating eye (AER)", "Wait for GPU readbacks", Column::Technical, Kind::Toggle, &kWaitForGpuReadbacks,
      0, 1, 1, 0, "", "fixes mesh pop-in (AER only)"},
     {"ReadbackWaitMaxMs", "Alternating eye (AER)", "GPU readbacks: wait at most", Column::Technical, Kind::Float, &kReadbackWaitMaxMs, 0.5f, 20.0f,
@@ -724,6 +736,8 @@ const Entry kEntries[] = {
     {"ManualReload", "Reload", "Manual reload (off hand)", Column::Weapons, Kind::Toggle, &kManualReload, 0, 1, 1, 0, "", gReloadNote},
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},
+    {"BlockAutoReload", "Reload", "Block automatic reload on empty", Column::Weapons, Kind::Toggle, &kBlockAutoReload, 0, 1, 1, 0, "",
+     "reload only when asked"},
     {"MagPullCm", "Reload", "Travel to clear the magwell", Column::Weapons, Kind::Float, &kMagPullCm, 3.0f, 30.0f, 0.5f, 1, "cm", "then free in the hand"},
     {"MagPullStretchCm", "Reload", "Pull force (stretch first)", Column::Weapons, Kind::Float, &kMagPullForceCm, 0.0f, 10.0f, 0.5f, 1, "cm",
      "before it moves"},
@@ -1833,7 +1847,9 @@ void Adjust(int i, int steps)
         // (batch 3 review L1: only the "Action on grip" rows -- the reticle and head-piece selectors fill their names live, and an
         // empty one there is a real value not loaded yet.)
         const size_t keyLen = strlen(e.key);
-        const bool skipEmpty = strncmp(e.key, "Attach", 6) == 0 && keyLen > 6 && strcmp(e.key + keyLen - 6, "Action") == 0;
+        // (2026-12-20, frame-sequential merged to master: "Stereo method"'s removed "two images" (1) has an empty name -- stepped over)
+        const bool skipEmpty = (strncmp(e.key, "Attach", 6) == 0 && keyLen > 6 && strcmp(e.key + keyLen - 6, "Action") == 0) ||
+                               strcmp(e.key, "StereoMethod") == 0;
         for (int guard = 0; skipEmpty && e.choices && steps != 0 && guard < count && (!e.choices[next - lo] || !*e.choices[next - lo]); ++guard)
             next = lo + (((next - lo + (steps > 0 ? 1 : -1)) % count) + count) % count;
         if (strcmp(e.key, "ViewProfile") == 0)
@@ -1884,6 +1900,7 @@ void Load()
     for (int p = 0; p < kViewProfileCount; ++p)
         CaptureProfile(p); // (the code defaults under any key a saved profile lacks)
     bool seen[kViewProfileCount] = {}, seenUser[kViewProfileCount] = {}, haveProfileKey = false, legacyCustomAds = false;
+    bool userAlternatingEye = false; // (2026-12-20: the user's file had AlternatingEye=1 -- MigrateStereoMethod)
     std::vector<std::pair<unsigned, std::pair<int, float>>> weaponLines;
     std::vector<std::pair<unsigned long long, std::pair<int, float>>> opticLines; // (OPTIC PROFILES)
     std::vector<std::pair<unsigned long long, std::pair<int, float>>> vehicleLines; // (VEHICLE PROFILES)
@@ -2016,6 +2033,16 @@ void Load()
             legacyCustomAds = v != 0.0f;
             return;
         }
+        // (2026-12-20, frame-sequential merged to master: the removed two-view AER rows -- the user's AlternatingEye is kept for
+        // MigrateStereoMethod below; AerInVehicles is dropped)
+        if (strcmp(line, "AlternatingEye") == 0)
+        {
+            if (user)
+                userAlternatingEye = v != 0.0f;
+            return;
+        }
+        if (strcmp(line, "AerInVehicles") == 0)
+            return;
         if (user && strcmp(line, "ViewProfile") == 0)
             haveProfileKey = true;
         const int i = EntryIndex(line);
@@ -2104,9 +2131,51 @@ void Load()
     }
     NvgProfileNote();
     RefreshSlotGameIdNotes(); // (SLOT GAME ACTIONS: the custom ids' hex notes)
-    gActiveRenderScale = kRenderScale; // latched: the hooks size the swap chain with it for the whole session
-    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-18) (render scale %.2f this session); view profile %d %s", loaded,
-             gActiveRenderScale, kViewProfile, kViewProfileNames[kViewProfile]);
+    // MIGRATE STEREO METHOD (2026-12-20, frame-sequential merged to master; user: "I would like to remove the two view AER and the two
+    // image (experimental), and merge in the sequential frame rendering to master"; settings.h kStereoMethod). Before the latch below,
+    // so a migrated session gets frame-sequential's window-size buffer from this launch. The ini is rewritten at the next dashboard
+    // change (Save writes no AlternatingEye any more).
+    {
+        const int was = kStereoMethod;
+        if (kStereoMethod == 1)
+        {
+            // two images (removed): it never ran with AER on (one view), so AlternatingEye=1 there meant AER.
+            kStereoMethod = userAlternatingEye ? kStereoMethodFrameSeq : 0;
+            BPVR_LOG("settings: StereoMethod=1 (two images, removed) -> %d (%s)", kStereoMethod,
+                     kStereoMethodNames[kStereoMethod]);
+        }
+        else if (kStereoMethod == 0 && userAlternatingEye)
+        {
+            kStereoMethod = kStereoMethodFrameSeq;
+            BPVR_LOG("settings: AlternatingEye=1 -> frame-sequential one eye a frame (StereoMethod %d -> %d: the two-view AER is removed)", was,
+                     kStereoMethod);
+        }
+        else if (userAlternatingEye)
+            BPVR_LOG("settings: AlternatingEye=1 ignored (removed): StereoMethod %d (%s) kept", kStereoMethod,
+                     kStereoMethodNames[std::clamp(kStereoMethod, 0, 3)]);
+    }
+    // FRAME-SEQUENTIAL (settings.h, 2026-12-19; user: "... two render targets, one for each eye, at the game's native 4k resolution"):
+    // with Stereo method 2 loaded the render scale isn't applied -- the swap chain stays at the window's size (no CreateSwapChain /
+    // window-rect hooks, hooks.cpp). Latched like the scale itself: the method's effect on the buffer applies from the launch it is
+    // loaded at; a live switch keeps the session's buffer.
+    gActiveStereoMethod = (kStereoMethod == 0 || kStereoMethod == kStereoMethodFrameSeq || kStereoMethod == kStereoMethodFrameSeqBoth) ? kStereoMethod : 0;
+    gActiveRenderScale = FrameSeqWanted() ? 1.0f : kRenderScale; // latched: the hooks size the swap chain with it for the whole session
+    // (2026-12-19, FRAME-SEQUENTIAL: TWO-VIEW EYE SIZE, settings.h) per axis, latched with it.
+    // (2026-12-23, user: "Rather than have a setting, can we use render scale for Frame sequential?") Frame-sequential ALWAYS sizes
+    // each eye from Render scale in two-view's eye shape -- width x scale / 2, height x scale (3840x4320 per eye at 2.0, 1920x2160
+    // at 1.0: the same pixels per eye as two views at the same scale). The "two-view eye size" toggle is gone.
+    gFseqScaleX = gFseqScaleY = 1.0f;
+    if (FrameSeqWanted())
+    {
+        gFseqScaleX = kRenderScale * 0.5f;
+        gFseqScaleY = kRenderScale;
+        BPVR_LOG("settings: frame-sequential: each eye from Render scale %.2f -- the swap chain x%.2f wide, x%.2f tall this session",
+                 kRenderScale, gFseqScaleX, gFseqScaleY);
+    }
+    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-18) (render scale %.2f this session%s); view profile %d %s", loaded,
+             FrameSeqWanted() ? kRenderScale : gActiveRenderScale,
+             FrameSeqWanted() ? " (Stereo method Frame-sequential: each eye width x scale/2, height x scale)" : "",
+             kViewProfile, kViewProfileNames[kViewProfile]);
 }
 
 // WEAPON PROFILES: the weapon in the hands (game thread, on a change): the last one's values kept, this one's put in.
@@ -2379,6 +2448,8 @@ void PatchGameIni()
     const float now = static_cast<float>(_wtof(current));
     // FLAT RESOLUTION (game.h) puts the game's value / render scale in while menus are up; if the game saved its
     // settings then, GRB.ini holds that value (0.50 at render scale 2.00) and the next stereo would start from it.
+    // (2026-12-23: "Game supersampling" came back for one test and went again -- user: "At 1.0 render scale and 2.0 ss the image
+    // looked worse than render scale 2.0 for the exact same performance". A value above 1.00 it left in GRB.ini is put back below.)
     float renderScale = kRenderScale;
     FILE* f = nullptr;
     if (fopen_s(&f, IniPath().c_str(), "r") == 0 && f)

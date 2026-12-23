@@ -59,4 +59,7 @@ bool Views(uintptr_t* main, uintptr_t* second);
 // AER FRAME EYE (2026-12-17, hudeye.cpp's AER eye check): the eye the latest frame callback set the main view up for in
 // alternating eye (0 left, 1 right), -1 when not alternating or that callback is over 250 ms old. Any thread.
 int AerFrameEye();
+// FRAME-SEQUENTIAL (2026-12-19; settings::kStereoMethod 2): true while the latest stereo frame update (ViewFrustum's 250 ms) was
+// frame-sequential -- the one eye fills the whole output, no halves. Any thread.
+bool FullFrameEye();
 } // namespace bpvr::stereo

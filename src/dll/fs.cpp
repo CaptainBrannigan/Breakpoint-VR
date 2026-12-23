@@ -1530,7 +1530,13 @@ void MaybeLogStats(const vr::FrameStamp& st, int view)
 
 // ======================================================================================================================
 
-bool Wanted() { return settings::kFrameSynthesis != 0 && !g_failed.load(std::memory_order_relaxed); }
+// (FRAME-SEQUENTIAL, 2026-12-19: not with Stereo method "Frame-sequential" -- its pairs go to SteamVR as two textures, which
+// synthesis doesn't handle in this build)
+bool Wanted()
+{
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: Stereo method 3 hands two textures over too -- FrameSeqWanted covers both)
+    return settings::kFrameSynthesis != 0 && !g_failed.load(std::memory_order_relaxed) && !settings::FrameSeqWanted();
+}
 
 bool CaptureWanted() { return Wanted() && vr::IsConnected(); }
 
@@ -1749,7 +1755,9 @@ void OnPresent(ID3D11Device* device, const vr::FrameStamp& stamp, unsigned bbW, 
                         left, right, flat, noEye, noConst, size, noBind, noTex);
     }
     // The note while the worker isn't passing stereo images (menus, loading, stereo off): the worker writes it otherwise.
-    if (now - g_lastWorkerTick.load(std::memory_order_relaxed) > 1000)
+    if (settings::kFrameSynthesis != 0 && settings::FrameSeqWanted() && !g_failed.load())
+        SetNote("not with Frame-sequential (two textures)"); // (FRAME-SEQUENTIAL, 2026-12-19: Wanted above)
+    else if (now - g_lastWorkerTick.load(std::memory_order_relaxed) > 1000)
     {
         if (!Wanted())
             NoteOff();

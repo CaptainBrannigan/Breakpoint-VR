@@ -5,11 +5,17 @@
 // settings::Load reads it first, then bpvr_settings.ini over it: a key the user's file lacks keeps this value. Generated
 // from configs/defaults-2026-12-18/bpvr_settings.ini (raw-string chunks of at most ~14 KB, under the compiler's string
 // literal limit). The game graphics baseline (settings.cpp kGfxBaseline) is from that folder's GRB.ini.
+// (2026-12-19, stereo-two-output branch; user: "Get started on the stereo branch, I'll worry about the performance comparisons")
+// Two keys added by hand, not from that file: StereoMethod=0 (TWO IMAGES: today's two views by default) and LogGpuTime=1 (GPU TIME
+// PER VIEW). (2026-12-20, frame-sequential merged to master; user: "I would like to remove the two view AER and the two image
+// (experimental), and merge in the sequential frame rendering to master": + FrameSeqTwoViewSize=0, DlssAerStretch=1; the removed
+// rows' AlternatingEye=0 / AerInVehicles=0 taken out -- StereoMethod=0, two views, stays the default.)
 namespace bpvr::settings {
 inline const char* const kDefaultIniChunks[] = {
     R"(
 ; Breakpoint VR settings, written by the SteamVR dashboard tab. Change them there.
 Stereo=1
+StereoMethod=0
 EyeLeadFrames=0.0000
 Vrs=0
 VrsFullPct=70.0000
@@ -24,6 +30,7 @@ SsbcFix=1
 Dlss=1
 DlssPreset=0
 DlssJitterSign=1
+DlssAerStretch=1
 RenderScale=2.0000
 IpdOffsetMm=0.0000
 SubmitWithPose=1
@@ -60,6 +67,7 @@ NvgLensRadiusR=7.5000
 NvgLensXR=5.0000
 NvgLensYR=-5.5000
 LogFrameTiming=1
+LogGpuTime=1
 TraceButton=0
 WatchWeaponSelect=0
 LogMovementTrace=0
@@ -78,8 +86,6 @@ AmmoWatch=0
 HudOptionWatch=0
 ProjectorCrashFix=1
 ThermalBothEyes=1
-AlternatingEye=0
-AerInVehicles=0
 WaitForGpuReadbacks=1
 ReadbackWaitMaxMs=1.0000
 TaaPerEyeHistory=1
@@ -402,6 +408,7 @@ OpticAltReticleGain=1.0000
 OpticAltTubeCm=12.0000
 ManualReload=1
 ReloadAnimBlock=1
+BlockAutoReload=1
 MagPullCm=3.0000
 MagPullStretchCm=0.0000
 MagGripBreakCm=25.0000

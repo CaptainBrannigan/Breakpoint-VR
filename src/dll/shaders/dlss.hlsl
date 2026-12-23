@@ -19,6 +19,8 @@ cbuffer DlssMotion : register(b0)
                          // [0] [1] [3] ReprojectionMatrix rows x / y / w, [6] LowResSize .xy / LowResSizeInv .zw,
                          // [10] MaxViewDepthParams, [11].w NoMotionVector (a uint)
     float4 ClipZToViewZ; // cb_g_Pass reverseProjParams.clipZToViewZ @320 (the TAA's cb2[20]) from the same thread's upload
+    float4 Stretch;      // (2026-12-20, DLSS IN AER: STRETCH OBJECT MOTION, settings.h) .x the factor for an object's own motion
+                         // (0 = off), .y the dead zone in render px
 };
 
 Texture2D<float4> Motion : register(t0); // the TAA's t14: 2 x (previous - current) UV, +y down; 0 where no object wrote one
@@ -57,6 +59,13 @@ void MotionCS(uint3 id : SV_DispatchThreadID)
     {
         const float2 m = Motion.Load(p).xy;           // asm 556
         motion = dot(m, m) != 0.0 ? m * 0.5 : camera; // asm 557-559, 574: the object's motion where one was written
+        // AER: the object's own part spans one game frame, the eye's history two -- stretch it (not the 1e-5 'no motion' value).
+        if (Stretch.x > 0.0 && max(abs(m.x), abs(m.y)) > 1.2e-5)
+        {
+            const float2 own = motion - camera;
+            if (length(own * Taa[6].xy) > Stretch.y)
+                motion = camera + own * Stretch.x;
+        }
         if (asuint(Taa[11].w) != 0)                   // asm 630: NoMotionVector -- the TAA itself then reprojects nothing
             motion = float2(0.0, 0.0);
     }

@@ -187,9 +187,13 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     ID3D11RenderTargetView* rtv = nullptr; // (BB-1: this frame's view of the back buffer, released at the end)
     if (FAILED(device->CreateRenderTargetView(backBuffer, nullptr, &rtv)) || !rtv)
         return;
+    // FRAME-SEQUENTIAL (2026-12-19; stamp.fullFrame): the one eye fills the whole back buffer -- one region, x 0..1, no half.
+    const bool full = stamp.fullFrame;
     // HALF COPY (2026-12-15, review SC-1): with alternating eye only the half rendered this frame is sharpened, and the
     // shader clamps its samples to that half -- only it is copied.
-    if (n == 1)
+    if (full)
+        context->CopyResource(g_res.copy, backBuffer);
+    else if (n == 1)
     {
         const UINT hw = bb.Width / 2;
         const UINT left = halves[0] == 0 ? 0 : hw, right = halves[0] == 0 ? hw : bb.Width;
@@ -215,14 +219,18 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     context->OMSetDepthStencilState(nullptr, 0);
     context->OMSetRenderTargets(1, &rtv, nullptr);
     const float halfW = bb.Width * 0.5f, h = static_cast<float>(bb.Height);
+    if (full)
+        n = 1;
     for (int i = 0; i < n; ++i)
     {
         const float texel = 1.0f / static_cast<float>(bb.Width);
+        // (FRAME-SEQUENTIAL: the region x0..x1 -- the whole frame, else the half)
+        const float x0 = full ? 0.0f : 0.5f * halves[i], w = full ? 1.0f : 0.5f;
         // (FRAME SYNTHESIS, 2026-12-19: Half.z = 1 keeps the back buffer's alpha -- the synthesis's HUD mask -- while it is wanted)
-        const float c[8] = {texel, 1.0f / h, amount, std::fmax(0.0f, settings::kVrSharpenLimit), 0.5f * halves[i] + 0.5f * texel, 0.5f * halves[i] + 0.5f - 0.5f * texel,
+        const float c[8] = {texel, 1.0f / h, amount, std::fmax(0.0f, settings::kVrSharpenLimit), x0 + 0.5f * texel, x0 + w - 0.5f * texel,
                             fs::Wanted() ? 1.0f : 0.0f, 0.0f};
         context->UpdateSubresource(g_res.constants, 0, nullptr, c, 0, 0);
-        const D3D11_VIEWPORT vp{halfW * halves[i], 0.0f, halfW, h, 0.0f, 1.0f};
+        const D3D11_VIEWPORT vp{full ? 0.0f : halfW * halves[i], 0.0f, full ? static_cast<float>(bb.Width) : halfW, h, 0.0f, 1.0f};
         context->RSSetViewports(1, &vp);
         context->Draw(3, 0);
     }

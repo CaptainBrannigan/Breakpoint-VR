@@ -270,6 +270,9 @@ float CrouchDrop();
 // MANUAL RELOAD (game.cpp): true while firing is blocked (magazine out); *pressReload while the game's reload button
 // (X) is to be held for its tap.
 bool ManualReloadPad(bool* pressReload);
+// BLOCK AUTOMATIC RELOAD ON EMPTY (2026-12-20; hooks.cpp AddVrPad, each poll, on foot): true = hold the trigger back from the
+// game this poll (the setting on, no menu page, the gun in the hands empty). rt / x: the pad's trigger pulled / X down (logs).
+bool AutoReloadHoldTrigger(bool rt, bool x);
 // HUD SIZE / OFFSET (game.cpp): every UI entry's rect shrunk about its centre and moved, in and out of stereo (settings::kHudScale, kHudOffsetX / Y).
 void HudScaleFrame(bool stereo);
 // MESH HIDE (game.cpp): applied again with stereo up, right after the stereo set-up succeeds in a frame (stereo.cpp).

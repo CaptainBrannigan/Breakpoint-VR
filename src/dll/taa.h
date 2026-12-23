@@ -10,6 +10,12 @@ namespace bpvr::taa {
 // Game thread, every stereo frame: finds and hooks the TAA object(s) when needed, logs the state every 10 s.
 void OnStereoFrame(uintptr_t mainView, uintptr_t secondView);
 
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; spec
+// twoout/spec.md 2.6): game thread, every frame while our second output renders: that output's TAA object -- the post-process
+// owner [output+0x48], TAA at owner+0x20 (FUNCTION_MAP "per-output objects") -- checked like a scanned one (LooksLikeTaa) and
+// hooked the same way (no memory scan). True once it carries our vtable.
+bool HookOutputTaa(uintptr_t output);
+
 // Game thread, every stereo frame: alternating eye renders both eyes in one view (view, 0 = off) -- the TAA then keeps
 // a history per eye for it (eye 0 / 1 this frame). The render thread reads it at the frame's TAA run, which live always
 // came before the next callback.

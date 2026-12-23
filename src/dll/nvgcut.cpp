@@ -9,12 +9,15 @@
 #include "shaders/nvg_cut_reset_cs.h"
 #include "shaders/nvg_cut_tick_cs.h"
 #include "shaders/nvg_cut_vs.h"
+#include "shaders/nvg_cut_ps_a.h" // (FRAME-SEQUENTIAL, 2026-12-19: the circle round in angle in a full-frame eye)
+#include "shaders/nvg_cut_vs_a.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -79,9 +82,15 @@ ID3D11VertexShader* g_vs = nullptr;
 ID3D11PixelShader* g_ps = nullptr;
 ID3D11BlendState* g_noColour = nullptr;
 ID3D11RasterizerState* g_rs = nullptr;
+// FRAME-SEQUENTIAL (2026-12-19; stereo::FullFrameEye): the circle's pair for a full-frame eye -- its width shape.x times its height
+// in pixels, round in angle (nvg_cut.hlsl CircleVSA / CirclePSA); bound only while shape.x != 1. Null = not made: the old pair.
+ID3D11VertexShader* g_vsA = nullptr;
+ID3D11PixelShader* g_psA = nullptr;
 // (2026-12-20, COLUMN TRIM: 20 floats -- the 16 before and the per-eye horizontal frame, nvg_cut.hlsl Circle.cols)
-constexpr int kCircleCbFloats = 20;
-ID3D11Buffer* g_circleCb = nullptr; // dynamic, 80 bytes
+// (2026-12-20, frame-sequential merged to master: 24 -- + shape, float 20; CircleVS / CirclePS read the first 80 bytes)
+constexpr int kCircleCbFloats = 24;
+constexpr int kCircleShapeX = 20;
+ID3D11Buffer* g_circleCb = nullptr; // dynamic, 96 bytes
 ID3D11Buffer* g_clears = nullptr;   // the GPU's eye-clear count
 ID3D11UnorderedAccessView* g_clearsUav = nullptr;
 ID3D11ShaderResourceView* g_clearsSrv = nullptr;
@@ -176,8 +185,20 @@ bool MakeShared(ID3D11Device* dev)
     r.CullMode = D3D11_CULL_NONE;
     r.DepthClipEnable = TRUE;
     ok = ok && SUCCEEDED(dev->CreateRasterizerState(&r, &g_rs));
+    // (FRAME-SEQUENTIAL, 2026-12-19: the full-frame pair, optional -- a failure keeps the old pair everywhere)
+    if (ok && (FAILED(dev->CreateVertexShader(g_nvgCircleVsA, sizeof(g_nvgCircleVsA), nullptr, &g_vsA)) ||
+               FAILED(dev->CreatePixelShader(g_nvgCirclePsA, sizeof(g_nvgCirclePsA), nullptr, &g_psA))))
+    {
+        if (g_vsA)
+            g_vsA->Release();
+        if (g_psA)
+            g_psA->Release();
+        g_vsA = nullptr;
+        g_psA = nullptr;
+        BPVR_LOG("nvg lens cut: the full-frame circle shaders could not be made -- frame-sequential's circles stay round in pixels");
+    }
     D3D11_BUFFER_DESC cb{};
-    cb.ByteWidth = kCircleCbFloats * 4; // (2026-12-20, COLUMN TRIM: 80 bytes -- the per-eye horizontal frame)
+    cb.ByteWidth = kCircleCbFloats * 4; // (2026-12-20, COLUMN TRIM: 80 bytes -- the per-eye horizontal frame; + frame-sequential's shape: 96)
     cb.Usage = D3D11_USAGE_DYNAMIC;
     cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     cb.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -459,12 +480,25 @@ void FillCircle(float cb[kCircleCbFloats], const D3D11_VIEWPORT& vp, int aerEye,
         if (targetW)
             eyeKnown = stereo::ViewForWidth(static_cast<float>(targetW));
     }
+    // FRAME-SEQUENTIAL (2026-12-19): shape.x -- 1 (round in pixels) except for a full-frame eye (stereo::FullFrameEye), whose ~square
+    // field fills a 16:9 frame: there the circle is widened by the eye's pixels per tangent across over its pixels per tangent up, so
+    // it is round in angle -- (vp.Width / (hr - hl)) / (vp.Height / (vt - vb)) from ViewFrustum(0).
+    float shapeX = 1.0f;
+    float fr[4] = {};
+    if (stereo::FullFrameEye() && stereo::ViewFrustum(0, fr, nullptr) && fr[1] - fr[0] > 0.01f && fr[3] - fr[2] > 0.01f && vp.Width > 0.0f &&
+        vp.Height > 0.0f)
+    {
+        const float sx = (vp.Width / (fr[1] - fr[0])) / (vp.Height / (fr[3] - fr[2]));
+        if (std::isfinite(sx) && sx > 0.1f && sx < 10.0f)
+            shapeX = sx;
+    }
     const float data[kCircleCbFloats] = {vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height,
                                          settings::kNvgLensXL, settings::kNvgLensYL, settings::kNvgLensRadiusL, settings::kNvgLensLeft ? 1.0f : 0.0f,
                                          settings::kNvgLensXR, settings::kNvgLensYR, settings::kNvgLensRadiusR, settings::kNvgLensRight ? 1.0f : 0.0f,
                                          eyeKnown >= 0 ? static_cast<float>(eyeKnown) : -1.0f, settings::kNvgLensSwapEyes ? 1.0f : 0.0f,
                                          static_cast<float>(g_slotK[s].load(std::memory_order_relaxed)), static_cast<float>(s),
-                                         cols[0], cols[1], cols[2], cols[3]};
+                                         cols[0], cols[1], cols[2], cols[3],
+                                         shapeX, 0.0f, 0.0f, 0.0f};
     memcpy(cb, data, sizeof(data));
 }
 
@@ -524,6 +558,8 @@ void WriteCircle(ID3D11DeviceContext* c, const float cbData[kCircleCbFloats], co
     if (FAILED(c->Map(g_circleCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) || !m.pData)
         return;
     memcpy(m.pData, cbData, kCircleCbFloats * 4);
+    // (FRAME-SEQUENTIAL, 2026-12-19: the full-frame pair while shape.x != 1; else the old pair, as always)
+    const bool shaped = cbData[kCircleShapeX] != 1.0f && g_vsA && g_psA;
     c->Unmap(g_circleCb, 0);
     // save
     ID3D11VertexShader* vs = nullptr;
@@ -558,8 +594,8 @@ void WriteCircle(ID3D11DeviceContext* c, const float cbData[kCircleCbFloats], co
     c->RSGetViewports(&nvp, vps);
     const bool moveVp = !nvp || !SameViewport(vps[0], circleVp);
     // draw
-    c->VSSetShader(g_vs, nullptr, 0);
-    c->PSSetShader(g_ps, nullptr, 0);
+    c->VSSetShader(shaped ? g_vsA : g_vs, nullptr, 0);
+    c->PSSetShader(shaped ? g_psA : g_ps, nullptr, 0);
     c->GSSetShader(nullptr, nullptr, 0);
     c->HSSetShader(nullptr, nullptr, 0);
     c->DSSetShader(nullptr, nullptr, 0);

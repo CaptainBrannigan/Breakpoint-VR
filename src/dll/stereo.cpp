@@ -15,10 +15,12 @@
 #include "vehicle.h"
 #include "perf.h"
 #include "viewsteer.h"
+#include "prof.h" // (GPU TIME PER VIEW / TWO IMAGES, 2026-12-19: the frame's views and outputs, our second output's image)
 
 #include "../vr/bp_math.h"
 
 #include <windows.h>
+#include <d3d11.h> // (TWO IMAGES, 2026-12-19: GetDesc of the texture found behind our second output's target set)
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +81,8 @@ std::atomic<unsigned> g_backBufferW{0}, g_backBufferH{0};
 // always works on the latest callback's eye).
 std::atomic<float> g_viewFrustum[2][4];
 std::atomic<bool> g_viewFrustumAer{false};
+// FRAME-SEQUENTIAL (2026-12-19; SetupFrameSeqLocked): the latest frame update's eye fills the whole output (FullFrameEye).
+std::atomic<bool> g_viewFrustumFull{false};
 std::atomic<unsigned long long> g_viewFrustumAt{0};
 // ROW TRIM (2026-12-18; RowTrim): the top rows each two-view eye leaves out as a fraction of the output's height (0 = none),
 // stored with g_viewFrustum (its timestamp says whether it is current).
@@ -399,6 +403,9 @@ int g_resetupPending = 0;              // (under g_stateMutex) frame updates lef
 bool g_convSceneHeld = false;         // (under g_stateMutex) CONVERSATION UP: the conversation's scene was on last frame (held through page drops)
 std::atomic<bool> g_flatApplied{false}; // (FLAT AT WINDOW SIZE in force)
 std::atomic<float> g_flatF{1.0f};
+// FLAT AT WINDOW SIZE: the game's own modes it saved (FlatViewRect; namespace scope since 2026-12-19 so FRAME-SEQUENTIAL's
+// FlatRelease can put them back).
+int g_flatSavedView = 0, g_flatSavedScene = 0;
 // AUTO STANDING HEIGHT (UpdateEyesLocked): its estimate and last save, seeded by the standing-height button too.
 float g_autoStandEst = 0.0f;
 unsigned long long g_autoStandSave = 0;
@@ -507,6 +514,21 @@ bool GuardedUpdateMatrices(uintptr_t a, uintptr_t b)
     {
         UpdateMatrices(a);
         UpdateMatrices(b);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// FRAME-SEQUENTIAL (2026-12-19; SetupFrameSeqLocked): the one per-frame game call there -- UpdateMatrices on the main view
+// alone, once (never twice on it as GuardedUpdateMatrices(main, main) does).
+bool GuardedUpdateMatrices1(uintptr_t v)
+{
+    __try
+    {
+        UpdateMatrices(v);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -664,7 +686,8 @@ void EyeRectCols(float x, int cl, int cr, int k, float outW, float outH, float r
 // to 4 for its half-width eyes. So flat now does the same; the game's own modes come back when the setting goes off.
 void FlatViewRect(bool flat)
 {
-    static int savedView = 0, savedScene = 0; // the game's own modes (stereo's own save/restore may hand 4 back)
+    int& savedView = g_flatSavedView;   // the game's own modes (stereo's own save/restore may hand 4 back)
+    int& savedScene = g_flatSavedScene;
     const bool applied = g_flatApplied.load();
     const float scale = settings::gActiveRenderScale;
     const bool want = flat && settings::kFlatAtWindowSize && scale > 1.001f;
@@ -702,7 +725,9 @@ void FlatViewRect(bool flat)
     else if (applied)
     {
         g_flatApplied.store(false);
-        if (flat)
+        // (FRAME-SEQUENTIAL, 2026-12-19: going to frame-sequential stereo the game's own modes and rect come back too -- it sets
+        // none of its own; the set-up's FlatRelease does the same, whichever thread gets there first)
+        if (flat || settings::FrameSeqWanted())
         {
             // Turned off while flat: the whole output and the game's own modes again. (Going to stereo, its setup sets
             // its own rectangles and modes.)
@@ -712,6 +737,615 @@ void FlatViewRect(bool flat)
         }
         BPVR_LOG("flat at window size: off (%s)", flat ? "setting" : "stereo");
     }
+}
+
+// FRAME-SEQUENTIAL (2026-12-19; user: "There should be no element of the split screen code from the engine tainting the pipeline"):
+// FLAT AT WINDOW SIZE's own split-screen writes (mode 4 on the main view and its scene, the top-left rectangle) undone -- the game's
+// modes and the whole output back -- when frame-sequential stereo starts with them in force. Only a session that started at a render
+// scale over 1 can get here (FlatViewRect is inert at 1); the main view is then the game's own again. Under g_stateMutex.
+void FlatRelease(uintptr_t main, uintptr_t scene)
+{
+    if (!main || !scene || !g_flatApplied.exchange(false))
+        return;
+    SetRect(main, 0.0f, 1.0f, 1.0f);
+    Write(main + kViewMode, g_flatSavedView);
+    Write(scene + 0x1B4, g_flatSavedScene);
+    BPVR_LOG("flat at window size: released for frame-sequential (the game's own modes %d / %d and rect back)", g_flatSavedView, g_flatSavedScene);
+}
+
+// OUR SECOND OUTPUT O2 -- MERGED TO MASTER 2026-12-20 (user: "I would like to remove the two view AER and the two image
+// (experimental), and merge in the sequential frame rendering to master"): "two images" itself (Stereo method 1, the right eye's
+// image composed into the right half) is REMOVED; this machinery -- CreateOutput once per level, park / gone / re-made, the image
+// search, the post-FX mirror, the 10 s line -- now serves only frame-sequential both eyes per frame (g_setupFseqBoth, which sets
+// g_setupTwoImages too). The notes below are the branch's, as written for two images; the "two images:" log lines kept their names.
+// TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; earlier: "a
+// generic addition of a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls
+// than 1 call at 8k"; spec twoout/spec.md)
+// What: settings::kStereoMethod 1 moves the right eye's view (g_view2) out of the main output into an off-screen output of our
+// own, O2, so each eye is its own engine output and render (the graph lists off-screen outputs first, GRB.exe+612350: O2 renders
+// before the main output). The main view keeps the left half of the back buffer as in two views; O2's final image goes into the
+// right half at Present (vr_runtime.cpp ComposeSecondImage), so everything after that point is unchanged.
+// How: the engine's own render-to-texture recipe (GRB.exe+513790, the Loadout preview's shape). New: CreateOutput GRB.exe+60C200,
+// ONCE per level (guarded, logged, its first bytes and the format object checked first), and the recipe's flag writes. Everything
+// else is the calls stereo already makes -- SetOutputSize, AddView, SetCamera, UpdateMatrices -- once per set-up; per frame only
+// data writes and the existing UpdateMatrices. Not the recipe's new scene / allocator / attach (spec 0.1: the output base ctor
+// GRB.exe+5FF5C0 already gives O2 its own scene; attach GRB.exe+61EB10 would rewrite the main scene's back-pointer). view2 keeps
+// the main camera handle with primary 0 (spec 0.2: a camera-less view draws nothing, GRB.exe+7851C0; primary 1 with the main
+// handle would chain the camera block twice). AddView's SetCamera hands the camera component O2's post-FX block, so the main
+// view's SetCamera is applied again right after (spec 0.3). Parked -- 0 views, size 0 (slot 9 GRB.exe+2B7F10 then clears +0x958
+// and GRB.exe+612350 leaves it out) -- whenever stereo is torn down (menus, AER, method switch, flat cutscenes); un-parked at the
+// next two-image set-up; re-checked every frame (vtable + the manager's off-screen list) and made again after a level load frees
+// it (at most 4 a session). Never created from the Present fallback (the frame callback only). How verified: not yet live (spec
+// 7.3 test procedure; the "two images" lines).
+constexpr uintptr_t kCreateOutput = 0x60C200;       // (mgr, isWindow, width, height, format) -> output (rtt_recipe_parts.txt 689)
+constexpr uintptr_t kOutputMgr = 0x59B8318;         // [ ] = output manager (window array +0x61, count u16 +0x6B; off-screen +0x6D,
+                                                    // count u16 +0x77; unaligned)
+constexpr uintptr_t kOutputFormatRgba8 = 0x50AF4A0; // [ ] = format object; [[ ]] u32 = DXGI 28 (the recipe's own argument, GRB.exe+513790)
+constexpr uintptr_t kOutputVtable = 0x45806B8;      // output class vtable (device_vtable.txt)
+constexpr unsigned char kCreateOutputBytes[16] = {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+                                                  0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48};
+using CreateOutputFn = uintptr_t (*)(uintptr_t mgr, int isWindow, int width, int height, uintptr_t format);
+
+enum class O2State
+{
+    None,   // not made (or forgotten: gone after a level load)
+    Parked, // made, 0 views, size 0 (out of the graph)
+    Live,   // the right eye's view renders in it
+    Failed, // two images off for this session (two views used)
+};
+O2State g_o2State = O2State::None;
+uintptr_t g_o2 = 0;              // our off-screen output (None: 0; Failed: kept if made, so OtherOutputsRendering leaves it out)
+int g_o2W = 0, g_o2H = 0;        // the size it was given (Parked: 0)
+int g_o2Creations = 0;           // this session; a 5th creation is refused -> Failed
+bool g_setupTwoImages = false;   // the current set-up put view2 into O2 (g_setup && g_setupTwoImages)
+int g_setupMethod = 0;           // settings::kStereoMethod at the current set-up (1 only when the set-up is two images; 2 frame-sequential)
+bool g_setupFseq = false;        // FRAME-SEQUENTIAL (2026-12-19): the current set-up is frame-sequential (g_setup && g_setupFseq)
+// FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20): the current frame-sequential set-up also has the right eye's view in O2 --
+// g_setupFseq, g_setupFseqBoth and g_setupTwoImages all set (O2's park / gone / still-listed handling is two images')
+bool g_setupFseqBoth = false;
+uintptr_t g_view2InitDoneFor = 0; // the view the scene renderer's first-time setup ran for (once per view; both set-ups that add it)
+// FRAME-SEQUENTIAL (2026-12-19 review) -- under g_stateMutex:
+const char* g_fseqOff = nullptr; // why frame-sequential is off until the method is changed (the right-eye textures failed); null = allowed
+bool g_resetupFromFseq = false;  // the pending re-setup's teardown was of a frame-sequential set-up (FinishResetup writes no rect / mode)
+// (3.1) image discovery: the path that found the texture, re-read each frame
+int g_o2ImgBase = -1;            // 0 = E, 1 = [E+0x08], 2 = [E+0x38]; -1 not found
+uintptr_t g_o2ImgOff = 0, g_o2ImgPtr = 0;
+int g_o2ImgW = 0, g_o2ImgH = 0;  // (2026-12-19 review) O2's size the image was accepted at: another one -> checked again
+char g_o2FailWhy[96] = "";
+int g_o2TaaState = 0;            // the last HookOutputTaa: 0 not yet, 1 hooked, 2 not (yet)
+bool g_o2ResizeFault = false;    // UpdateEyesLocked: SetOutputSize on O2 faulted this frame update
+thread_local bool t_inFrameCallback = false; // (HookSlot10: the game's own frame callback, not the Present fallback)
+
+bool InImage(uintptr_t p)
+{
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(Base() + reinterpret_cast<const IMAGE_DOS_HEADER*>(Base())->e_lfanew);
+    return p >= Base() && p < Base() + nt->OptionalHeader.SizeOfImage;
+}
+
+// The engine's own membership: o is in the output manager's off-screen array (the first 16 entries looked at).
+bool InOffscreenList(uintptr_t o)
+{
+    uintptr_t mgr = 0, arr = 0;
+    unsigned short n = 0;
+    if (!o || !Read(Base() + kOutputMgr, &mgr) || !mgr || !Read(mgr + 0x77, &n) || !Read(mgr + 0x6D, &arr) || !arr)
+        return false;
+    for (unsigned i = 0; i < n && i < 16; ++i)
+    {
+        uintptr_t e = 0;
+        if (Read(arr + 8 * i, &e) && e == o)
+            return true;
+    }
+    return false;
+}
+
+// (The vtable alone can survive a free; the list is the engine's own membership.)
+bool O2Valid()
+{
+    uintptr_t vt = 0;
+    return g_o2 && Read(g_o2, &vt) && vt == Base() + kOutputVtable && InOffscreenList(g_o2);
+}
+
+// (2026-12-19 review, engine #1 / #2) What we leave in an O2 that isn't live: 0 views (+0x22) -- every park writes it, every Failed
+// path parks it or never added a view -- and, parked, size 0x0 (+0x10 / +0x14, once our SetOutputSize(0, 0) went through) with its
+// scene's viewport mode 4 (written at its creation). The vtable and the off-screen list (O2Valid) pass just as well for an output the
+// engine makes at the same address after ours was freed in a load (the game's render-to-texture outputs are the same class and
+// allocation size -- the Loadout preview), which would then be resized, emptied and given our view. Views, a size or another scene
+// mode there = not ours: forgotten without a touch. nullptr = looks like ours. Data reads.
+const char* NotOurIdleO2()
+{
+    unsigned short n = 0;
+    if (Read(g_o2 + kOutputCount, &n) && n != 0)
+        return "it has views";
+    if (g_o2State != O2State::Parked)
+        return nullptr;
+    float sz[2] = {};
+    if (g_o2W == 0 && g_o2H == 0 && ReadBytes(g_o2 + kOutputSize, sz, sizeof(sz)) && (sz[0] != 0.0f || sz[1] != 0.0f))
+        return "it has a size";
+    uintptr_t scene = 0;
+    int mode = 4;
+    if (Read(g_o2 + kOutputScene, &scene) && scene && Read(scene + 0x1B4, &mode) && mode != 4)
+        return "its scene's viewport mode isn't 4";
+    return nullptr;
+}
+
+// 0 made, 1 returned nothing, 2 faulted. (No C++ objects with destructors in a __try function.)
+int GuardedCreateOutput(uintptr_t mgr, int w, int h, uintptr_t format, uintptr_t* out)
+{
+    __try
+    {
+        *out = reinterpret_cast<CreateOutputFn>(Base() + kCreateOutput)(mgr, 0, w, h, format);
+        return *out ? 0 : 1;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 2;
+    }
+}
+
+// SetCamera + UpdateMatrices, the pair AddView ends with for every view (spec 0.3: the main view's camera applied again).
+bool GuardedSetCamera(uintptr_t view, uintptr_t handleAddress)
+{
+    __try
+    {
+        SetCamera(view, handleAddress);
+        UpdateMatrices(view);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+bool GuardedTexDesc(uintptr_t p, D3D11_TEXTURE2D_DESC* d)
+{
+    __try
+    {
+        reinterpret_cast<ID3D11Texture2D*>(p)->GetDesc(d);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+// Log #9: two images off for the session (two views used from the next set-up -- or this one, SetupLocked).
+// (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: with Stereo method 3 the same O2 is the right eye's -- off for the session
+// there too, and frame-sequential one eye a frame used instead)
+bool FailTwoImages(const char* why)
+{
+    g_o2State = O2State::Failed;
+    snprintf(g_o2FailWhy, sizeof(g_o2FailWhy), "%s", why);
+    if (settings::FrameSeqBothWanted())
+    {
+        BPVR_ERROR("frame-sequential both eyes: our second output off for this session: %s -- frame-sequential one eye a frame used", why);
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "both eyes off: %s (one eye a frame used)", why);
+        return false;
+    }
+    // (2026-12-20, merged to master: two images removed -- only reached when the method was switched away from 3 meanwhile)
+    BPVR_ERROR("our second output off for this session: %s", why);
+    return false;
+}
+
+// Log #4.
+void LogO2Gone(const char* why, const char* extra)
+{
+    BPVR_LOG("two images: O2 %p is gone (%s): forgotten%s; made again at the next set-up (%d of 4 this session)", reinterpret_cast<void*>(g_o2),
+             why, extra, g_o2Creations);
+}
+
+void ForgetSecondImage()
+{
+    g_o2ImgBase = -1;
+    g_o2ImgOff = g_o2ImgPtr = 0;
+    g_o2ImgW = g_o2ImgH = 0;
+    vr::SetSecondImage(nullptr);
+    prof::NoteSecondImage(nullptr);
+}
+
+// An output's post-FX block X (+0x40), recognised by its vtable and its TAA sub-block's (dlss.cpp kPostFxVtable / kAaBlockVtable).
+bool PostFxBlock(uintptr_t output, uintptr_t* x)
+{
+    uintptr_t p = 0, vt = 0, sub = 0;
+    if (!output || !Read(output + 0x40, &p) || !p || !Read(p, &vt) || vt != Base() + 0x45D9E40 || !Read(p + 0x980, &sub) ||
+        sub != Base() + 0x45D3568)
+        return false;
+    *x = p;
+    return true;
+}
+
+// (spec 2.5) O2's post-FX block follows the main output's AA mode (+0x990) and fixed render scale (+0x9A8): a fresh block may not
+// run TAA at all, and DLSS's lever writes only the main block's +0x9A8 (the dynamic-resolution c GRB.exe+52668E8 is global).
+// Data writes, only when they differ; log #6b per change (40 lines a session).
+void MirrorPostFx(uintptr_t mainOutput)
+{
+    uintptr_t xm = 0, xo = 0;
+    if (!g_o2 || !PostFxBlock(mainOutput, &xm) || !PostFxBlock(g_o2, &xo))
+        return;
+    int modeM = 0, modeO = 0;
+    float scaleM = 0.0f, scaleO = 0.0f;
+    if (!Read(xm + 0x990, &modeM) || !Read(xm + 0x9A8, &scaleM) || !Read(xo + 0x990, &modeO) || !Read(xo + 0x9A8, &scaleO))
+        return;
+    if (modeM == modeO && scaleM == scaleO)
+        return;
+    if (modeM != modeO)
+        Write(xo + 0x990, modeM);
+    if (scaleM != scaleO)
+        Write(xo + 0x9A8, scaleM);
+    static int lines = 0;
+    if (lines++ < 40)
+        BPVR_LOG("two images: O2's post-FX AA mode %d / scale %.2f -> the main output's %d / %.2f", modeO, scaleO, modeM, scaleM);
+}
+
+// Under g_stateMutex, the frame callback (spec 1.3 creation: None -> Parked). False = not made: Failed, or not now (retried).
+bool CreateO2(int w, int h, uintptr_t mainOutput)
+{
+    if (g_o2Creations >= 4)
+        return FailTwoImages("our second output was made 4 times this session");
+    if (!t_inFrameCallback)
+        return FailTwoImages("the views are driven from Present (no frame callback): no engine output is made there");
+    unsigned char bytes[16] = {};
+    if (!ReadBytes(Base() + kCreateOutput, bytes, sizeof(bytes)) || memcmp(bytes, kCreateOutputBytes, sizeof(bytes)) != 0)
+        return FailTwoImages("CreateOutput GRB.exe+60C200's first bytes differ from this build's");
+    uintptr_t format = 0;
+    uint32_t dxgi = 0;
+    if (!Read(Base() + kOutputFormatRgba8, &format) || !InImage(format) || !Read(format, &dxgi) || dxgi != 28)
+        return FailTwoImages("the format object at GRB.exe+50AF4A0 isn't DXGI 28");
+    uintptr_t mgr = 0;
+    unsigned short offBefore = 0;
+    if (!Read(Base() + kOutputMgr, &mgr) || !mgr || !Read(mgr + 0x77, &offBefore))
+    {
+        static unsigned long long nextLog = 0;
+        if (GetTickCount64() >= nextLog)
+        {
+            nextLog = GetTickCount64() + 5000;
+            BPVR_LOG("stereo waits: no output manager for our second output yet");
+        }
+        return false;
+    }
+    // (2026-12-19 review, engine #3) The off-screen list before the call: CreateOutput lists the new output last (GRB.exe+2097B0, after
+    // the factory and the scene-mode setter), so a fault there can leave it listed -- found below and kept as ours, parked.
+    uintptr_t listedBefore[16] = {};
+    unsigned nListedBefore = 0;
+    {
+        uintptr_t arr = 0;
+        if (Read(mgr + 0x6D, &arr) && arr)
+            for (; nListedBefore < offBefore && nListedBefore < 16; ++nListedBefore)
+                Read(arr + 8 * nListedBefore, &listedBefore[nListedBefore]);
+    }
+    ++g_o2Creations;
+    uintptr_t o = 0;
+    const int made = GuardedCreateOutput(mgr, w, h, format, &o);
+    if (made == 2)
+    {
+        // A new output listed in spite of the fault: ours (so OtherOutputsRendering leaves it out, not "another output" for the rest
+        // of the session), parked -- 0 views already; size 0 by the guarded SetOutputSize, only when it is recognised.
+        uintptr_t arr = 0;
+        unsigned short offNow = 0;
+        if (Read(mgr + 0x77, &offNow) && Read(mgr + 0x6D, &arr) && arr)
+            for (unsigned i = 0; i < offNow && i < 16; ++i)
+            {
+                uintptr_t e = 0, evt = 0;
+                if (!Read(arr + 8 * i, &e) || !e || std::find(listedBefore, listedBefore + nListedBefore, e) != listedBefore + nListedBefore)
+                    continue;
+                if (!Read(e, &evt) || evt != Base() + kOutputVtable)
+                    continue;
+                g_o2 = e;
+                g_o2W = g_o2H = 0;
+                const bool sized = GuardedSetOutputSize(e, 0.0f, 0.0f);
+                BPVR_LOG("two images: CreateOutput faulted but its output %p is listed: kept as ours, parked (size 0x0%s)", reinterpret_cast<void*>(e),
+                         sized ? "" : " -- SetOutputSize FAULTED");
+                break;
+            }
+    }
+    if (made != 0)
+        return FailTwoImages(made == 2 ? "CreateOutput GRB.exe+60C200 faulted" : "CreateOutput GRB.exe+60C200 returned nothing");
+    g_o2 = o; // (ours from here, whatever follows: OtherOutputsRendering leaves it out)
+    uintptr_t vt = 0;
+    unsigned short offAfter = 0;
+    Read(o, &vt);
+    Read(mgr + 0x77, &offAfter);
+    if (vt != Base() + kOutputVtable || !InOffscreenList(o))
+    {
+        char why[96];
+        snprintf(why, sizeof(why), "the new output %p isn't recognised (vtable %p, %s the off-screen list)", reinterpret_cast<void*>(o),
+                 reinterpret_cast<void*>(vt), InOffscreenList(o) ? "in" : "not in");
+        return FailTwoImages(why);
+    }
+    // The recipe's own flag writes (GRB.exe+513790), then custom rectangles for its views (the scene's viewport mode 4, as the main
+    // output's in stereo; CreateOutput set it 0 for an off-screen output, GRB.exe+5F22C0).
+    unsigned char flags = 0;
+    if (Read(o + 0x6C, &flags))
+        Write<unsigned char>(o + 0x6C, static_cast<unsigned char>((flags | 8) & ~4));
+    uintptr_t scene = 0;
+    int sceneMode = -1;
+    if (Read(o + kOutputScene, &scene) && scene)
+    {
+        Read(scene + 0x1B4, &sceneMode);
+        Write(scene + 0x1B4, 4);
+    }
+    if (!GuardedSetOutputSize(o, static_cast<float>(w), static_cast<float>(h)))
+        return FailTwoImages("SetOutputSize on our second output faulted");
+    g_o2W = w;
+    g_o2H = h;
+    g_o2State = O2State::Parked;
+    g_o2ImgBase = -1;
+    g_o2ImgOff = g_o2ImgPtr = 0;
+    g_o2ImgW = g_o2ImgH = 0;
+    g_o2TaaState = 0;
+    MirrorPostFx(mainOutput); // (before O2 first renders)
+    uintptr_t x = 0, mainVt = 0;
+    int aa = -1;
+    float scale = 0.0f;
+    if (PostFxBlock(o, &x))
+    {
+        Read(x + 0x990, &aa);
+        Read(x + 0x9A8, &scale);
+    }
+    Read(mainOutput, &mainVt);
+    BPVR_LOG("two images: our second output O2 %p made (CreateOutput GRB.exe+60C200: mgr %p, off-screen, %dx%d, format object %p = DXGI %u); "
+             "vtable GRB.exe+%IX (main output's GRB.exe+%IX); off-screen outputs %u -> %u; its scene %p mode %d -> 4; post-FX X %p AA mode %d "
+             "scale %.2f; creation %d this session",
+             reinterpret_cast<void*>(o), reinterpret_cast<void*>(mgr), w, h, reinterpret_cast<void*>(format), dxgi, vt - Base(),
+             mainVt >= Base() ? mainVt - Base() : 0, offBefore, offAfter, reinterpret_cast<void*>(scene), sceneMode, reinterpret_cast<void*>(x),
+             aa, scale, g_o2Creations);
+    return true;
+}
+
+// Under g_stateMutex (spec 1.3 park: Live -> Parked; data + the existing SetOutputSize). Only an O2 that passes O2Valid is
+// touched; a gone one is forgotten (Failed keeps its pointer). The right eye's image is let go either way.
+void ParkO2(const char* why)
+{
+    if (g_o2)
+    {
+        if (O2Valid())
+        {
+            // Count 0 first: the view gather GRB.exe+613130 takes every off-screen output's views whatever +0x958 says; then size 0
+            // (slot 9 GRB.exe+2B7F10 clears +0x958, so GRB.exe+612350 no longer lists O2 for the graph).
+            Write<unsigned short>(g_o2 + kOutputCount, 0);
+            const bool sized = GuardedSetOutputSize(g_o2, 0.0f, 0.0f);
+            if (sized) // (2026-12-19 review: only a size 0x0 that went through is expected again -- NotOurIdleO2)
+                g_o2W = g_o2H = 0;
+            if (g_o2State != O2State::Failed)
+                g_o2State = O2State::Parked;
+            BPVR_LOG("two images: O2 %p parked (%s): 0 views, size 0x0%s", reinterpret_cast<void*>(g_o2), why,
+                     sized ? "" : " -- SetOutputSize FAULTED");
+        }
+        else if (g_o2State != O2State::Failed)
+        {
+            LogO2Gone(why, "");
+            g_o2 = 0;
+            g_o2State = O2State::None;
+        }
+    }
+    ForgetSecondImage();
+}
+
+// Under g_stateMutex, at a two-image set-up, before anything of the main view is written: O2 made (None) or found parked and
+// sized for this set-up (un-park step 1), its scene's viewport mode 4 again. True when O2 is Parked, valid and w x h.
+bool EnsureO2(int w, int h, uintptr_t mainOutput)
+{
+    if (g_o2State == O2State::Failed)
+        return false;
+    if (g_o2State == O2State::Live)
+        ParkO2("set up again"); // (not expected: a set-up follows a teardown, which parks it)
+    if (g_o2State == O2State::Parked)
+    {
+        // (2026-12-19 review, engine #1) Not valid, or valid but not as we left it (NotOurIdleO2: another output at its address) --
+        // forgotten without a touch, a new one made. (A parked O2 used again therefore has 0 views: SetupLocked adds ours to none.)
+        const bool valid = O2Valid();
+        const char* notOurs = valid ? NotOurIdleO2() : nullptr;
+        if (!valid || notOurs)
+        {
+            char why[96] = "not valid at a set-up";
+            if (notOurs)
+                snprintf(why, sizeof(why), "another output at its address at a set-up: %s", notOurs);
+            LogO2Gone(why, "");
+            g_o2 = 0;
+            g_o2State = O2State::None;
+            ForgetSecondImage();
+        }
+    }
+    if (g_o2State == O2State::None)
+        return CreateO2(w, h, mainOutput);
+    float sz[2] = {};
+    ReadBytes(g_o2 + kOutputSize, sz, sizeof(sz));
+    if (std::fabs(sz[0] - static_cast<float>(w)) >= 0.5f || std::fabs(sz[1] - static_cast<float>(h)) >= 0.5f)
+        if (!GuardedSetOutputSize(g_o2, static_cast<float>(w), static_cast<float>(h)))
+            return FailTwoImages("SetOutputSize on our second output faulted");
+    uintptr_t scene = 0;
+    int sceneMode = 0;
+    if (Read(g_o2 + kOutputScene, &scene) && scene && Read(scene + 0x1B4, &sceneMode) && sceneMode != 4)
+        Write(scene + 0x1B4, 4);
+    g_o2W = w;
+    g_o2H = h;
+    return true;
+}
+
+// Under g_stateMutex, every frame update while Live (UpdateEyesLocked; spec 2.5): O2 kept at the right eye's size (the row trim
+// can change it: the setting, the headset's tangents). Log #5 (20 lines a session); a fault is handled after the eye loop.
+void EnsureO2Size(int w, int h, int k)
+{
+    if ((w == g_o2W && h == g_o2H) || w < 16 || h < 16)
+        return;
+    if (!GuardedSetOutputSize(g_o2, static_cast<float>(w), static_cast<float>(h)))
+    {
+        g_o2ResizeFault = true;
+        return;
+    }
+    static int lines = 0;
+    if (lines++ < 20)
+        BPVR_LOG("two images: O2 %p resized %dx%d -> %dx%d (row trim %d)", reinterpret_cast<void*>(g_o2), g_o2W, g_o2H, w, h, k);
+    g_o2W = w;
+    g_o2H = h;
+}
+
+// DXGI formats that aren't an image's colour (depth / stencil families, single 32 / 16-bit channels).
+bool NotColourFormat(unsigned f)
+{
+    return (f >= 19 && f <= 22) || (f >= 39 && f <= 41) || (f >= 44 && f <= 47) || (f >= 53 && f <= 57);
+}
+
+// (spec 3.1) A candidate: an ID3D11Texture2D by its vtable, O2's size and a colour format.
+bool AcceptImage(uintptr_t p, uintptr_t vt, D3D11_TEXTURE2D_DESC* d)
+{
+    uintptr_t pvt = 0;
+    return p >= 0x10000 && Read(p, &pvt) && pvt == vt && GuardedTexDesc(p, d) && static_cast<int>(d->Width) == g_o2W &&
+           static_cast<int>(d->Height) == g_o2H && !NotColourFormat(static_cast<unsigned>(d->Format));
+}
+
+// (spec 3.1, candidate B) Under g_stateMutex, every frame while Live: O2's final colour target. output+0x898 is a target set
+// (GRB.exe+7076A0): colour target i at set+0x20+8i, made flag set+0x80, count set+0x84; the per-view render GRB.exe+719850 binds
+// [[slot12]+0x20]+0x38 as render target 0, and slot 12 returns +0x898 for an off-screen output -- so E = [O2+0x8B8] is the entry.
+// Its D3D texture is found by a vtable-matched look through E, [E+0x08] and [E+0x38] (data reads; GetDesc under SEH), then the
+// same path is re-read each frame. Log #7 when it changes, #8 at most every 5 s while none (the set is made when O2 first
+// renders, GRB.exe+2B95D0: the first frame or two miss).
+void FindSecondImage()
+{
+    uintptr_t e = 0;
+    unsigned char made = 0;
+    uint32_t count = 0;
+    Read(g_o2 + 0x8B8, &e);
+    Read(g_o2 + 0x918, &made);
+    Read(g_o2 + 0x91C, &count);
+    const uintptr_t vt = vr::Texture2DVtable();
+    auto baseOf = [&](int which) -> uintptr_t {
+        if (which == 0)
+            return e;
+        uintptr_t b = 0;
+        Read(e + (which == 1 ? 0x08 : 0x38), &b);
+        return b;
+    };
+    static const char* const kPath[3] = {"[O2+0x8B8]+0x%X", "[[O2+0x8B8]+0x08]+0x%X", "[[O2+0x8B8]+0x38]+0x%X"};
+    auto accept = [&](int which, uintptr_t off, uintptr_t p, const D3D11_TEXTURE2D_DESC& d) {
+        g_o2ImgBase = which;
+        g_o2ImgOff = off;
+        g_o2ImgW = g_o2W; // (= the texture's size: AcceptImage)
+        g_o2ImgH = g_o2H;
+        if (p == g_o2ImgPtr)
+            return;
+        g_o2ImgPtr = p;
+        char path[48];
+        snprintf(path, sizeof(path), kPath[which], static_cast<unsigned>(off));
+        BPVR_LOG("two images: O2's image is %s = %p (%ux%u DXGI %u, bind 0x%X, set made %u, colour targets %u) -- the right eye's source", path,
+                 reinterpret_cast<void*>(p), d.Width, d.Height, static_cast<unsigned>(d.Format), d.BindFlags, made, count);
+        ID3D11Texture2D* tex = reinterpret_cast<ID3D11Texture2D*>(p);
+        vr::SetSecondImage(tex);
+        prof::NoteSecondImage(tex);
+    };
+    if (e && vt && g_o2ImgBase >= 0)
+    {
+        // The same path again: the same pointer is done; a new one there is validated before the full look. (2026-12-19 review,
+        // d3d #2) Done only while O2 is still the size it was accepted at: EnsureO2Size (Trim rows switched, the headset's tangents)
+        // may leave the engine's texture as it was, and the compose copies by the texture's own size -- a texture no longer the
+        // eye's size is let go below (never placed at the old rows); one made at the new size is found by the full look.
+        const uintptr_t b = baseOf(g_o2ImgBase);
+        uintptr_t p = 0;
+        if (b && Read(b + g_o2ImgOff, &p))
+        {
+            if (p == g_o2ImgPtr && g_o2ImgW == g_o2W && g_o2ImgH == g_o2H)
+                return;
+            if (p == g_o2ImgPtr)
+            {
+                static int lines = 0;
+                if (lines++ < 20)
+                    BPVR_LOG("two images: O2's image %p was accepted at %dx%d, O2 is %dx%d now -- checked again", reinterpret_cast<void*>(p), g_o2ImgW,
+                             g_o2ImgH, g_o2W, g_o2H);
+            }
+            D3D11_TEXTURE2D_DESC d{};
+            if (AcceptImage(p, vt, &d))
+            {
+                accept(g_o2ImgBase, g_o2ImgOff, p, d);
+                return;
+            }
+        }
+    }
+    char seen[256] = "";
+    int seenAt = 0, seenN = 0; // (seenAt < 180 before each write: the room left is always over 70)
+    if (e && vt)
+    {
+        static const uintptr_t kSpan[3] = {0x100, 0x100, 0x80};
+        for (int which = 0; which < 3; ++which)
+        {
+            const uintptr_t b = baseOf(which);
+            uintptr_t q[32] = {};
+            if (b < 0x10000 || !ReadBytes(b, q, kSpan[which]))
+                continue;
+            for (uintptr_t i = 0; i < kSpan[which] / 8; ++i)
+            {
+                const uintptr_t p = q[i];
+                uintptr_t pvt = 0;
+                if (p < 0x10000 || !Read(p, &pvt) || pvt != vt)
+                    continue;
+                D3D11_TEXTURE2D_DESC d{};
+                if (AcceptImage(p, vt, &d))
+                {
+                    accept(which, i * 8, p, d);
+                    return;
+                }
+                // (for log #8: what the textures there are, when none is O2's image)
+                if (seenN < 4 && seenAt >= 0 && seenAt < 180 && GuardedTexDesc(p, &d))
+                {
+                    seenAt += snprintf(seen + seenAt, sizeof(seen) - seenAt, "%s%d+0x%X %ux%u DXGI %u", seenN ? ", " : "; textures there: ", which,
+                                       static_cast<unsigned>(i * 8), d.Width, d.Height, static_cast<unsigned>(d.Format));
+                    ++seenN;
+                }
+            }
+        }
+    }
+    if (g_o2ImgPtr)
+    {
+        // (the image found before is no longer there: let go -- never a stale right eye)
+        ForgetSecondImage();
+    }
+    static unsigned long long nextLog = 0;
+    const unsigned long long now = GetTickCount64();
+    if (now >= nextLog)
+    {
+        nextLog = now + 5000;
+        BPVR_LOG("two images: O2's target set has no colour texture yet (entry %p, made %u, count %u)%s%s", reinterpret_cast<void*>(e), made, count,
+                 vt ? "" : "; no texture vtable yet (no Present seen)", seen);
+    }
+}
+
+// (spec 2.5 #6) Under g_stateMutex, every frame while Live: every 10 s what the engine has of O2 (60 lines at Event, then Detail).
+void O2Log10s()
+{
+    static unsigned long long next = 0;
+    const unsigned long long now = GetTickCount64();
+    if (now < next)
+        return;
+    const bool first = next == 0;
+    next = now + 10000;
+    if (first)
+        return; // (the first line 10 s in: the graph has run by then)
+    unsigned char listed = 0;
+    unsigned short nViews = 0, mainViews = 0, offscreen = 0;
+    uintptr_t list = 0, firstView = 0, owner = 0, taa = 0, mgr = 0;
+    float size[2] = {}, px[2] = {};
+    int idx2 = -1, idxMain = -1;
+    Read(g_o2 + 0x958, &listed);
+    Read(g_o2 + kOutputCount, &nViews);
+    if (Read(g_o2 + kOutputViews, &list) && list)
+        Read(list, &firstView);
+    ReadBytes(g_o2 + kOutputSize, size, sizeof(size));
+    ReadBytes(g_view2 + 0xCC, px, sizeof(px));
+    Read(g_view2 + 0x7C, &idx2);
+    Read(g_main + 0x7C, &idxMain);
+    if (Read(g_o2 + 0x48, &owner) && owner)
+        Read(owner + 0x20, &taa);
+    Read(g_output + kOutputCount, &mainViews);
+    if (Read(Base() + kOutputMgr, &mgr) && mgr)
+        Read(mgr + 0x77, &offscreen);
+    static int lines = 0;
+    BPVR_LOG_AT(lines++ < 60 ? LogLevel::Event : LogLevel::Detail,
+                "two images (10 s): O2 %p listed %u (+0x958), %u view(s) [%p], size %.0fx%.0f, second view pixel rect %.0fx%.0f; graph view index "
+                "(+0x7C): second %d, main %d; post-process owner %p, TAA %p %s; main output views %u; off-screen outputs %u (ours 1)",
+                reinterpret_cast<void*>(g_o2), listed, nViews, reinterpret_cast<void*>(firstView), size[0], size[1], px[0], px[1], idx2, idxMain,
+                reinterpret_cast<void*>(owner), reinterpret_cast<void*>(taa),
+                g_o2TaaState == 1 ? "hooked" : !taa ? "not made yet" : !settings::kTaaPerEyeHistory ? "not hooked (TAA history per eye off)" : "NOT hooked",
+                mainViews, offscreen);
 }
 
 // Under g_stateMutex.
@@ -783,6 +1417,12 @@ void TeardownLocked(const char* why, bool resetup = false)
 {
     if (!g_setup)
         return;
+    // FRAME-SEQUENTIAL (2026-12-19; SetupFrameSeqLocked): that set-up wrote no rect, no mode and no second view -- nothing of them is
+    // put back below; the projection fields are.
+    const bool wasFseq = g_setupFseq;
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: the main view as frame-sequential's -- nothing of a rect or mode to put back --
+    // and the right eye's view in O2, parked below as two images')
+    const bool wasBoth = g_setupFseqBoth;
     g_steer = CamSteer{}; // (CAMERA STEER: the right stick back to the player)
     g_steerTick.store(0);
     {
@@ -795,6 +1435,14 @@ void TeardownLocked(const char* why, bool resetup = false)
         BPVR_LOG("view steer: %s off (stereo torn down: %s) -- %.1f deg adopted", viewsteer::Name(g_focus.caller), why ? why : "-",
                  g_focus.adopted * 57.2958f);
     g_focus = FocusFollow{}; // (FOCUS FOLLOW: a new W after the set-up)
+    // TWO IMAGES (2026-12-19; spec twoout/spec.md 2.4): our second output parked -- 0 views, size 0, out of the graph -- first. The
+    // main output holds one view then, so the count == 2 branch below is skipped; the main view is restored below as in two views.
+    if (g_setupTwoImages)
+    {
+        ParkO2(why ? why : "-");
+        g_setupTwoImages = false;
+        g_setupMethod = 0;
+    }
     uintptr_t output = 0, camSys = 0, main = 0;
     Read(Base() + kMainOutput, &output);
     if (Read(Base() + kCamSys, &camSys) && camSys)
@@ -805,7 +1453,7 @@ void TeardownLocked(const char* why, bool resetup = false)
     const bool mainCurrent = output == g_output && main == g_main;
     // TAA JITTER (TWO VIEWS) (2026-12-18, taa.cpp): the game's own jitter flag / pattern back before the flat view's UpdateMatrices
     // below (only into the views while they are still current), and the writing stopped.
-    taa::OnStereoStop(g_main, g_view2, mainCurrent);
+    taa::OnStereoStop(g_main, wasFseq && !wasBoth ? 0 : g_view2, mainCurrent); // (FRAME-SEQUENTIAL: no second view; both eyes: O2's)
     if (g_jitterForced)
     {
         if (mainCurrent)
@@ -845,8 +1493,35 @@ void TeardownLocked(const char* why, bool resetup = false)
         // built a ~4.9 GB set of targets (GRB.exe+763DB7) for that one frame, ~100 ms, then the window-size set; the
         // whole-size frame also stayed in the back buffer's unused three quarters (the TV) for the whole menu. Flat at
         // window size now applies here, in the frame of the teardown (FlatViewRect keeps the game's own modes).
-        if (resetup)
+        // FRAME-SEQUENTIAL (2026-12-19; user: "There should be no element of the split screen code from the engine tainting the
+        // pipeline"): a frame-sequential set-up wrote no rect or mode -- none written here either. A set-up of ours with split-screen
+        // writes going over to frame-sequential gives the main view the game's own rect and modes back now, in the frame of its
+        // teardown, so the next set-up finds no split screen to undo. (The re-setup flags below as for every re-setup.)
+        // (2026-12-19 review: FinishResetup wrote the rect and modes after a re-setup that started from frame-sequential, which wrote
+        // none -- g_resetupFromFseq tells it.)
+        g_resetupFromFseq = wasFseq && resetup;
+        if (wasFseq)
         {
+            if (resetup)
+            {
+                g_layoutSkipNext = true;
+                g_resetupPending = 2;
+                g_skipFlatOnce = true;
+            }
+        }
+        else if (resetup && settings::FrameSeqWanted())
+        {
+            SetRect(g_main, 0.0f, 1.0f);
+            Write(g_main + kViewMode, g_savedMainMode);
+            Write(g_scene + 0x1B4, g_savedSceneMode);
+            g_layoutSkipNext = true;
+            g_resetupPending = 2;
+            g_skipFlatOnce = true;
+        }
+        else if (resetup)
+        {
+            // (2026-12-20, merged to master: the alternating-eye switch is gone -- two views set up again as two views here: the
+            // second view lost, the method block's re-setups go through the frame-sequential branches above.)
             // ALTERNATING EYE SWITCHED: set up again next frame. Until then the main view keeps the eye's size (the left
             // half, modes 4), so the pool hands back the eye's targets instead of building a set at another size (the
             // 12:49:27 spike was this switch); that frame isn't shown (FRAME LAYOUT).
@@ -895,8 +1570,296 @@ void TeardownLocked(const char* why, bool resetup = false)
     g_colTrimOn.store(false, std::memory_order_relaxed); // (2026-12-20, COLUMN TRIM: the same)
     g_viewFrustumAt.store(0, std::memory_order_relaxed);
     g_setup = false;
+    g_setupFseq = false; // (FRAME-SEQUENTIAL)
+    g_setupFseqBoth = false; // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME)
+    if (g_setupMethod == settings::kStereoMethodFrameSeq || g_setupMethod == settings::kStereoMethodFrameSeqBoth)
+        g_setupMethod = 0;
+    g_viewFrustumFull.store(false, std::memory_order_relaxed);
     crashlog::SetNote("stereo off");
     BPVR_LOG("stereo off (%s)", why);
+}
+
+// RECENTRE AT STEREO START (above; 2026-12-19 a function of its own, for FRAME-SEQUENTIAL's set-up too -- the block as it was in
+// SetupLocked): the reference kept, or taken again at the first head pose. Under g_stateMutex, at a set-up.
+void RecentreAtStereoStart()
+{
+    const unsigned playerGen = PlayerGeneration();
+    const char* why = nullptr;
+    if (!g_haveRef)
+        why = "the first stereo start";
+    else if (g_resetupPending > 0)
+        why = nullptr; // (a re-setup in the middle of play: never a recentre)
+    else if (playerGen != g_refPlayerGen)
+        why = "the player changed";
+    else if (g_refVrLost)
+        why = "SteamVR connected again";
+    else if (settings::kRecenterOnMenuExit)
+        why = "Recenter + standing height after menus";
+    if (why)
+        g_haveRef = false;
+    if (g_resetupPending <= 0)
+        g_refVrLost = false;
+    BPVR_LOG("stereo start: %s%s", why ? "recentre at the first head pose: " : "the room's forward and centre kept (no recentre)",
+             why ? why : "");
+}
+
+// FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render targets,
+// one for each eye, at the game's native 4k resolution. There should be no element of the split screen code from the engine tainting
+// the pipeline"; spec fseq/spec.md; settings::kStereoMethod 2)
+// What: stereo with the game's own main view alone on the main output, in the game's own viewport mode and rectangle. Never here:
+// CreateView, AddView, SetCamera, SceneRendererFirstInit, a view mode (+0x10), scene mode (+0x1B4), rectangle (+0xA4), skip (+0x92)
+// or primary write, our second output (O2), SetOutputSize. One eye a frame -- AER's alternation and pairs (UpdateEyesLocked) --
+// each written into the main view with its exact projection against the whole back buffer's pixel aspect (camera / projection
+// fields only: +0x44 vFOV, +0x38 aspect scale, +0x48 / +0x4C off-centre, +0xACC min aspect, +0x30 near, the pose blocks), then the
+// one existing UpdateMatrices on the main view. At Present the back buffer -- that eye, whole -- is copied into the eye's own
+// texture, and a finished pair goes to SteamVR as two textures (vr_runtime.cpp PublishEyes / PublishFramePair / SubmitHeld). The
+// swap chain is at the window's size when the session starts in this method (settings.cpp Load: the render scale isn't applied).
+// How verified: not yet live (the "stereo ON (frame-sequential" line, the 10 s "frame-sequential" lines).
+// Under g_stateMutex; data reads and our own bookkeeping (the only writes: our own leftovers taken back -- a second view of ours
+// still listed, FLAT AT WINDOW SIZE's or a re-setup's mode 4 / rectangle). False = not now (tried again next frame).
+bool SetupFrameSeqLocked(const GateInputs& gate, uintptr_t output, uintptr_t main, uintptr_t scene, uintptr_t views, unsigned short count)
+{
+    (void)gate;
+    static unsigned long long nextLog = 0;
+    const unsigned long long now = GetTickCount64();
+    // (2026-12-19 review: started in a session launched at render scale over 1 -- the shipped default is 2.0 -- each eye rendered the
+    // whole enlarged output, 7680x4320 a frame, with SyncOutputSize keeping the output at that size: not the game's native 4K the
+    // user asked for, and any timing taken that way would mislead.) The render scale is latched at startup (settings.cpp Load leaves
+    // it at 1.0 only when the session STARTS in this method), so in an enlarged session frame-sequential doesn't start: stereo stays
+    // flat with the dashboard note and a log line saying to restart. Likewise after the right-eye textures failed (g_fseqOff).
+    const float latched = settings::gActiveRenderScale;
+    if (latched > 1.001f || g_fseqOff)
+    {
+        if (latched > 1.001f)
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote),
+                     "frame-sequential: restart the game (render scale x%.2f this session; needs the window-size buffer)", latched);
+        else
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "frame-sequential off: %s", g_fseqOff);
+        if (now >= nextLog)
+        {
+            nextLog = now + 30000;
+            if (latched > 1.001f)
+                BPVR_LOG("frame-sequential not started: this session's buffer is at render scale x%.2f (latched at startup) -- restart the "
+                         "game with Stereo method Frame-sequential for the native window-size buffer; stereo stays flat until then",
+                         latched);
+            else
+                BPVR_ERROR("frame-sequential not started: %s -- stereo stays flat; choose another Stereo method", g_fseqOff);
+        }
+        return false;
+    }
+    // Our second view left on the main output by an earlier set-up (every teardown takes it out: defensive) -- taken out, never added
+    // again while this method is on.
+    uintptr_t listed = 0;
+    if (count == 2 && g_view2 && Read(views + 8, &listed) && listed == g_view2)
+    {
+        Write<unsigned short>(output + kOutputCount, 1);
+        if (g_view2Primary)
+        {
+            int primaries = 0;
+            if (Read(output + 0x58, &primaries) && primaries > 0)
+                Write(output + 0x58, primaries - 1);
+            g_view2Primary = false;
+        }
+        BPVR_LOG("frame-sequential: our second view %p was still on the main output: taken out", reinterpret_cast<void*>(g_view2));
+        if (!Read(output + kOutputCount, &count))
+            return false;
+    }
+    if (count != 1)
+    {
+        if (now >= nextLog)
+        {
+            nextLog = now + 5000;
+            BPVR_LOG("frame-sequential waits: main output has %u views (needs exactly the game's own one)", count);
+        }
+        return false;
+    }
+    // Our own split-screen writes undone first: FLAT AT WINDOW SIZE's (an enlarged session only), and -- the method switched in the
+    // frame between a re-setup's teardown and this set-up -- the eye rectangle / modes 4 a two-view teardown kept for its re-setup
+    // (g_resetupPending: the saved modes are the game's then, kept from that set-up).
+    FlatRelease(main, scene);
+    if (g_resetupPending > 0 && main == g_main && scene == g_scene)
+    {
+        int vm = 0, sm = 0;
+        Read(main + kViewMode, &vm);
+        Read(scene + 0x1B4, &sm);
+        if (vm != g_savedMainMode || sm != g_savedSceneMode)
+        {
+            SetRect(main, 0.0f, 1.0f, 1.0f);
+            Write(main + kViewMode, g_savedMainMode);
+            Write(scene + 0x1B4, g_savedSceneMode);
+            BPVR_LOG("frame-sequential: a re-setup's split-screen modes (%d / %d) left on the main view: the game's %d / %d and the whole output back",
+                     vm, sm, g_savedMainMode, g_savedSceneMode);
+        }
+    }
+    else
+    {
+        // Reads only (a later two-view set-up after a re-setup keeps these: the game's).
+        Read(main + kViewMode, &g_savedMainMode);
+        Read(scene + 0x1B4, &g_savedSceneMode);
+    }
+    Read(main + kViewAspectScale, &g_savedAspectScale);
+    ReadBytes(main + kViewOffCenter, g_savedOffCenter, sizeof(g_savedOffCenter));
+    Read(main + kViewMinAspect, &g_savedMinAspect);
+    // (g_view2 is left as it is: a view of an earlier set-up this session, in no output -- never written, never handed to the engine
+    // or to anyone (Views) while this method is on.)
+    // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the same
+    // frame? That was my original intention. But frame sequential AER performs better than two view AER by nearly 10 fps";
+    // settings::kStereoMethod 3)
+    // What: the main view above stays exactly frame-sequential's -- the game's own modes and rectangle, alone on the main output, the
+    // whole buffer -- and renders the LEFT eye every frame; the RIGHT eye's view renders every frame alone in our off-screen output O2
+    // (two images' machinery as it is: CreateOutput GRB.exe+60C200 once per level, parked / re-made as there), O2 the main output's
+    // size exactly, the view filling it (its own scene's mode 4 with the whole rectangle, as in two images), primary 0, the main view's
+    // camera handle. Both views get their exact eye frustum and the same head pose each frame (UpdateEyesLocked's two-view jobs).
+    // At Present the back buffer is the left eye and O2's image the right (vr_runtime.cpp BeginBothEyes / PublishEyes), submitted as
+    // two textures as frame-sequential does. Not one eye a frame (AerOn() false). If O2 can't be had (two images' Failed -- made 4 times,
+    // a fault, its image unusable), frame-sequential one eye a frame instead, logged (settings::gFseqBothFallback).
+    // Engine calls, all two images' own: CreateView (once, our view), CreateOutput (once per level), SetOutputSize, AddView, SetCamera
+    // (+ UpdateMatrices), the scene renderer's first-time setup (once per view) -- at the set-up; per frame UpdateMatrices on both views.
+    // How verified: build only (the "stereo ON (frame-sequential, both eyes per frame" line, the 10 s lines).
+    bool both = settings::FrameSeqBothWanted();
+    const char* bothOff = nullptr;
+    bool camReapplied = false, firstInit = false, initBefore = false;
+    if (both)
+    {
+        float outSize[2] = {};
+        if (!ReadBytes(output + kOutputSize, outSize, sizeof(outSize)) || !(outSize[0] >= 128.0f) || !(outSize[1] >= 64.0f))
+            return false;
+        // O2 = the main output's size exactly: the right eye renders the same pixels the left does.
+        const int o2w = static_cast<int>(outSize[0] + 0.5f), o2h = static_cast<int>(outSize[1] + 0.5f);
+        if (g_o2State == O2State::Failed)
+            bothOff = g_o2FailWhy;
+        else if (g_view2 == 0 && !GuardedCreateView(&g_view2))
+        {
+            g_view2 = 0;
+            FailTwoImages("creating our second view faulted");
+            bothOff = g_o2FailWhy;
+        }
+        else if (!EnsureO2(o2w, o2h, output))
+        {
+            if (g_o2State != O2State::Failed)
+                return false; // (not now: tried again next frame)
+            bothOff = g_o2FailWhy;
+        }
+        if (bothOff)
+            both = false;
+        else
+        {
+            // The right eye's view: the main view's parameters and pose to start from, the whole of O2, not primary, never skipped.
+            unsigned char params[0x18], pose[0xA0];
+            ReadBytes(main + kViewNearFarFov, params, sizeof(params));
+            ReadBytes(main + kViewPose, pose, sizeof(pose));
+            WriteBytes(g_view2 + kViewNearFarFov, params, sizeof(params));
+            WriteBytes(g_view2 + kViewPose, pose, sizeof(pose));
+            Write<uintptr_t>(g_view2 + kViewFollow, 0);
+            Write(g_view2 + kViewMode, 4);
+            SetRect(g_view2, 0.0f, 1.0f, 1.0f);
+            g_view2Primary = false;
+            Write<unsigned char>(g_view2 + kViewPrimary, 0);
+            Write<unsigned char>(g_view2 + kViewSkip, 0);
+            // (O2's view count is 0 here, as in two images: a new O2 has none; EnsureO2 forgets a parked one that has views.)
+            if (!GuardedAddView(g_o2, g_view2, main + kViewHandle))
+            {
+                BPVR_ERROR("stereo: AddView of the second view on O2 FAILED (frame-sequential both eyes): stereo off for this session");
+                Write<unsigned short>(g_o2 + kOutputCount, 0);
+                if (GuardedSetOutputSize(g_o2, 0.0f, 0.0f))
+                    g_o2W = g_o2H = 0;
+                if (!GuardedSetCamera(main, main + kViewHandle))
+                    BPVR_ERROR("frame-sequential both eyes: re-applying the main view's camera after the failed AddView faulted too");
+                g_disabled = true;
+                return false;
+            }
+            // (two images, spec 0.3) AddView's SetCamera handed the camera component O2's post-FX block: the main view's own back.
+            camReapplied = GuardedSetCamera(main, main + kViewHandle);
+            if (!camReapplied)
+                BPVR_ERROR("frame-sequential both eyes: re-applying the main view's camera faulted (carrying on: the right eye's post binding stays)");
+            initBefore = g_view2InitDoneFor == g_view2;
+            if (!initBefore)
+            {
+                firstInit = GuardedSceneRendererFirstInit(g_view2);
+                g_view2InitDoneFor = g_view2;
+            }
+        }
+    }
+    const bool bothWanted = settings::FrameSeqBothWanted();
+    if (bothWanted && !both)
+        BPVR_LOG("frame-sequential both eyes: our second output isn't available (%s) -- frame-sequential one eye a frame instead", bothOff ? bothOff : "-");
+    settings::gFseqBothFallback = bothWanted && !both; // (AerOn follows: one eye a frame)
+    g_main = main;
+    g_output = output;
+    g_scene = scene;
+    g_setup = true;
+    g_setupFseq = true;
+    g_setupFseqBoth = both;
+    g_setupTwoImages = both; // (BOTH EYES: O2 is live -- parked at the teardown, re-checked every frame, as two images')
+    g_setupMethod = both ? settings::kStereoMethodFrameSeqBoth : settings::kStereoMethodFrameSeq;
+    if (both)
+        g_o2State = O2State::Live;
+    RecentreAtStereoStart();
+    ++g_setupCount; // (AER PAIR RESET: a fresh left eye first)
+    crashlog::SetNote("stereo on");
+    // The dashboard note and THE SET-UP LINE: what is in force, read back, and what was not done.
+    const float scale = settings::gActiveRenderScale;
+    const bool native = scale <= 1.001f;
+    float outSize[2] = {}, rect[4] = {};
+    int vm = -1, sm = -1;
+    ReadBytes(output + kOutputSize, outSize, sizeof(outSize));
+    ReadBytes(main + kViewRect, rect, sizeof(rect));
+    Read(main + kViewMode, &vm);
+    Read(scene + 0x1B4, &sm);
+    unsigned bw = g_backBufferW.load(), bh = g_backBufferH.load();
+    if (!bw || !bh)
+    {
+        bw = static_cast<unsigned>(outSize[0] + 0.5f);
+        bh = static_cast<unsigned>(outSize[1] + 0.5f);
+    }
+    if (both)
+    {
+        // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (above): THE SET-UP LINE -- the main output's view, modes and rectangle read back (the
+        // game's), O2's view count, size and first view read back.
+        unsigned short o2Views = 0, mainViews = 0;
+        uintptr_t o2List = 0, o2First = 0;
+        float o2Size[2] = {};
+        Read(g_o2 + kOutputCount, &o2Views);
+        if (Read(g_o2 + kOutputViews, &o2List) && o2List)
+            Read(o2List, &o2First);
+        ReadBytes(g_o2 + kOutputSize, o2Size, sizeof(o2Size));
+        Read(output + kOutputCount, &mainViews);
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "both eyes per frame: %ux%u each (O2 %.0fx%.0f)", bw, bh,
+                 o2Size[0], o2Size[1]);
+        BPVR_LOG("stereo ON (frame-sequential, both eyes per frame): LEFT eye = main view %p alone on output %p (%u view, output %.0fx%.0f, "
+                 "view mode %d, scene mode %d, rect %.3f %.3f %.3f %.3f -- the game's: no mode 4, no rect, no second view there); RIGHT eye = "
+                 "our second view %p alone on O2 %p (%u view, first %p, %.0fx%.0f, primary 0, the main view's camera); both eyes every frame "
+                 "from one pose, %ux%u each%s; AddView ok, main camera re-applied %s, first-time setup %s",
+                 reinterpret_cast<void*>(main), reinterpret_cast<void*>(output), mainViews, outSize[0], outSize[1], vm, sm, rect[0], rect[1],
+                 rect[2], rect[3], reinterpret_cast<void*>(g_view2), reinterpret_cast<void*>(g_o2), o2Views, reinterpret_cast<void*>(o2First),
+                 o2Size[0], o2Size[1], bw, bh, native ? "" : " (render scale latched over 1: restart for the window-size buffer)",
+                 camReapplied ? "ok" : "FAULTED", initBefore ? "done before" : firstInit ? "run" : "FAULTED");
+        return true;
+    }
+    if (bothWanted) // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: fell back, above)
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "both eyes off (%s): one eye a frame, %ux%u",
+                 bothOff ? bothOff : "-", bw, bh);
+    else if (native)
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "frame-sequential: %ux%u native", bw, bh);
+    else
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote),
+                 "frame-sequential: %ux%u (render scale x%.2f this session: native from the next launch)", bw, bh, scale);
+    char res[96] = "native", second[64] = "none created this session";
+    if (!native)
+        snprintf(res, sizeof(res), "render scale x%.2f latched at startup -- native from the next launch", scale);
+    if (g_view2)
+        snprintf(second, sizeof(second), "an earlier one %p kept out of every output", reinterpret_cast<void*>(g_view2));
+    BPVR_LOG("stereo ON (frame-sequential, no split screen): main view %p alone on output %p (%u view, output %.0fx%.0f); one eye a frame at %ux%u "
+             "(%s). NOT done: no second view (%s), no mode 4 (view mode %d, scene mode %d -- the game's), no rect (%.3f %.3f %.3f %.3f -- the "
+             "game's), no render-scale buffer, no second output (O2 %s)",
+             reinterpret_cast<void*>(main), reinterpret_cast<void*>(output), count, outSize[0], outSize[1], bw, bh, res, second, vm, sm, rect[0],
+             rect[1], rect[2], rect[3], g_o2 ? "parked from earlier" : "none");
+    // (2026-12-19 review: AerOn() is true in this method, so AER's one-view-a-frame extras run too -- for an A/B against two views the
+    // readback waits are named here; the readback 10 s line counts them.)
+    BPVR_LOG("frame-sequential: AER's per-eye handling on (as in alternating eye): GPU readback waits up to %.1f ms each (readback 10 s line), "
+             "per-eye TAA / DLSS / motion vectors, the AER HUD scale",
+             settings::kReadbackWaitMaxMs);
+    return true;
 }
 
 // Under g_stateMutex.
@@ -912,6 +1875,11 @@ bool SetupLocked(const GateInputs& gate)
         !Read(output + kOutputCount, &count) || !Read(output + kOutputCapacity, &capacity))
         return false;
     capacity &= 0x3FFF;
+    // FRAME-SEQUENTIAL (above, 2026-12-19): the game's main view alone -- before anything of the split-screen set-up (no CreateView).
+    if (settings::FrameSeqWanted())
+        return SetupFrameSeqLocked(gate, output, main, scene, views, count);
+    // (2026-12-20, merged to master; user: "I would like to remove the two view AER and the two image (experimental), and merge in the
+    // sequential frame rendering to master": two images' set-up -- the right eye alone in O2 -- removed from here; two views only.)
     if (count != 1 || capacity < 2)
     {
         if (now >= nextLog)
@@ -948,28 +1916,31 @@ bool SetupLocked(const GateInputs& gate)
     Write(main + kViewMode, 4);
     Write(g_view2 + kViewMode, 4);
     SetRect(main, 0.0f, 0.5f);
-    // TAA: both eyes the same size. (The first ghost workaround, a right eye 2 rows shorter so the renderer's
-    // size-keyed target pool stopped handing the TAA history over, was superseded by taa.cpp's per-eye history and
-    // removed 2026-11-26.)
-    SetRect(g_view2, 0.5f, 0.5f);
-    // The second view is marked primary like the main one: tested 2026-11-25 (no visible change in two-view) and
-    // the setting the AER configuration was tuned and fixed with (2026-11-26); the toggle was removed.
-    // The pointer goes into the free slot first, so the renderer never sees an empty entry once the count grows.
-    g_view2Primary = true;
-    Write<unsigned char>(g_view2 + kViewPrimary, 1);
-    Write(views + 8, g_view2);
-    if (!GuardedAddView(output, g_view2, main + kViewHandle))
     {
-        BPVR_ERROR("stereo: AddView FAILED: stereo off for this session");
-        Write<unsigned short>(output + kOutputCount, 1);
-        SetRect(main, 0.0f, 1.0f);
-        Write(main + kViewMode, g_savedMainMode);
-        Write(scene + 0x1B4, g_savedSceneMode);
-        g_disabled = true;
-        return false;
+        // TAA: both eyes the same size. (The first ghost workaround, a right eye 2 rows shorter so the renderer's
+        // size-keyed target pool stopped handing the TAA history over, was superseded by taa.cpp's per-eye history and
+        // removed 2026-11-26.)
+        SetRect(g_view2, 0.5f, 0.5f);
+        // The second view is marked primary like the main one: tested 2026-11-25 (no visible change in two-view) and
+        // the setting the AER configuration was tuned and fixed with (2026-11-26); the toggle was removed.
+        // The pointer goes into the free slot first, so the renderer never sees an empty entry once the count grows.
+        g_view2Primary = true;
+        Write<unsigned char>(g_view2 + kViewPrimary, 1);
+        Write(views + 8, g_view2);
+        if (!GuardedAddView(output, g_view2, main + kViewHandle))
+        {
+            BPVR_ERROR("stereo: AddView FAILED: stereo off for this session");
+            Write<unsigned short>(output + kOutputCount, 1);
+            SetRect(main, 0.0f, 1.0f);
+            Write(main + kViewMode, g_savedMainMode);
+            Write(scene + 0x1B4, g_savedSceneMode);
+            g_disabled = true;
+            return false;
+        }
     }
     // The scene renderer's first-time setup for the second view, once per view (without it the pause menu crashed).
-    static uintptr_t initDoneFor = 0;
+    // (2026-12-20: the view it ran for is kept at namespace scope -- frame-sequential both eyes adds the same view)
+    uintptr_t& initDoneFor = g_view2InitDoneFor;
     bool firstInit = false;
     if (initDoneFor != g_view2)
     {
@@ -980,35 +1951,28 @@ bool SetupLocked(const GateInputs& gate)
     g_output = output;
     g_scene = scene;
     g_setup = true;
-    // RECENTRE AT STEREO START (above): the reference kept, or taken again at the first head pose.
+    // What this set-up is, and the dashboard note. (2026-12-20, merged to master: two views only here -- two images removed.)
+    g_setupTwoImages = false;
+    g_setupMethod = 0;
     {
-        const unsigned playerGen = PlayerGeneration();
-        const char* why = nullptr;
-        if (!g_haveRef)
-            why = "the first stereo start";
-        else if (g_resetupPending > 0)
-            why = nullptr; // (a re-setup in the middle of play: never a recentre)
-        else if (playerGen != g_refPlayerGen)
-            why = "the player changed";
-        else if (g_refVrLost)
-            why = "SteamVR connected again";
-        else if (settings::kRecenterOnMenuExit)
-            why = "Recenter + standing height after menus";
-        if (why)
-            g_haveRef = false;
-        if (g_resetupPending <= 0)
-            g_refVrLost = false;
-        BPVR_LOG("stereo start: %s%s", why ? "recentre at the first head pose: " : "the room's forward and centre kept (no recentre)",
-                 why ? why : "");
+        // (FRAME-SEQUENTIAL, 2026-12-19 review: a session launched in frame-sequential latched render scale 1.0 -- two views here then
+        // render each eye at half the window's width; said in the note so the comparison isn't misread)
+        if (settings::gActiveRenderScale < settings::kRenderScale - 0.001f)
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote),
+                     "two views in one image (render scale x%.2f this session, not x%.2f: restart for it)", settings::gActiveRenderScale,
+                     settings::kRenderScale);
+        else
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "two views in one image");
     }
+    RecentreAtStereoStart(); // RECENTRE AT STEREO START (above): the reference kept, or taken again at the first head pose.
     ++g_setupCount; // (AER PAIR RESET)
     crashlog::SetNote("stereo on");
     float size[2] = {};
     ReadBytes(output + kOutputSize, size, sizeof(size));
     BPVR_LOG("stereo ON: main view %p + second view %p on output %p (%.0fx%.0f, %.0f px per eye), first-time setup %s, primary %s",
-             reinterpret_cast<void*>(main), reinterpret_cast<void*>(g_view2), reinterpret_cast<void*>(output), size[0], size[1],
-             size[0] * 0.5f, initDoneFor == g_view2 && !firstInit ? "done before" : firstInit ? "run" : "FAULTED",
-             g_view2Primary ? "yes" : "no");
+                 reinterpret_cast<void*>(main), reinterpret_cast<void*>(g_view2), reinterpret_cast<void*>(output), size[0], size[1],
+                 size[0] * 0.5f, initDoneFor == g_view2 && !firstInit ? "done before" : firstInit ? "run" : "FAULTED",
+                 g_view2Primary ? "yes" : "no");
     return true;
 }
 
@@ -1253,13 +2217,65 @@ void UpdateEyesLocked()
     }
     float size[2] = {};
     ReadBytes(g_output + kOutputSize, size, sizeof(size));
-    const float eyeAspect = size[1] > 0.0f ? size[0] * 0.5f / size[1] : 1.0f;
+    // FRAME-SEQUENTIAL (2026-12-19; SetupFrameSeqLocked): the eye is the whole frame -- the main view's own pixel rectangle from the
+    // last UpdateMatrices (+0xCC / +0xD0; the game's mode fills the output), else the output's -- not a half.
+    const bool fseq = g_setupFseq;
+    // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; SetupFrameSeqLocked): the main view = the left eye whole as above, and the
+    // right eye's view in O2 (the main output's size: the same pixel aspect) -- both every frame, two-view's jobs, not one eye a frame.
+    const bool both = fseq && g_setupFseqBoth;
+    float eyeAspect = size[1] > 0.0f ? size[0] * 0.5f / size[1] : 1.0f;
+    if (fseq)
+    {
+        float px[2] = {};
+        if (ReadBytes(g_main + 0xCC, px, sizeof(px)) && px[0] >= 1.0f && px[1] >= 1.0f)
+        {
+            eyeAspect = px[0] / px[1];
+            // (2026-12-19 review: the projection follows the view's pixel rectangle while PublishEyes copies and SubmitHeld submits
+            // the WHOLE back buffer -- the same thing only while the game's mode fills the output, which is all that has been seen.
+            // A view in a sub-rectangle of its own -- a letterboxed scene, say -- would be submitted squashed.) Reads only: logged
+            // whenever the pixel rectangle isn't the output's, so a squashed headset image can be told from this line.
+            static unsigned long long nextMismatchLog = 0;
+            static int mismatchLines = 0;
+            if ((std::fabs(px[0] - size[0]) > 1.0f || std::fabs(px[1] - size[1]) > 1.0f) && size[0] >= 1.0f && mismatchLines < 60)
+            {
+                const unsigned long long nowMs = GetTickCount64();
+                if (nowMs >= nextMismatchLog)
+                {
+                    nextMismatchLog = nowMs + 5000;
+                    ++mismatchLines;
+                    BPVR_LOG("frame-sequential: the main view renders %.0fx%.0f, not the output's %.0fx%.0f -- the eye's image is submitted "
+                             "as the whole frame (squashed in the headset while this lasts)",
+                             px[0], px[1], size[0], size[1]);
+                }
+            }
+        }
+        else
+            eyeAspect = size[1] > 0.0f ? size[0] / size[1] : 1.0f;
+    }
 
     vr::HeadSample head;
     vr::EyeInfo eyes[2];
     vr::FrameStamp stamp;
     const bool haveHead = vr::LatestHead(&head) && vr::GetEyes(eyes);
     const long long fsNow = perf::Now(); // FRAME SYNTHESIS (fs.h, 2026-12-19): this frame callback's time, into the stamp
+    if (!haveHead && fseq)
+    {
+        // FRAME-SEQUENTIAL (above): no head pose yet -- the main view on the game camera, nothing else touched; the frame isn't shown
+        // (PublishEyes drops a full-frame stamp without an eye). (BOTH EYES PER FRAME, 2026-12-20: O2's view on the game camera too, as
+        // two views do; the stamp isn't a both-eyes one, so it is dropped the same way.)
+        if (both)
+        {
+            WriteViewPose(g_view2, cam.pos, cam.right, cam.forward, cam.up);
+            GuardedUpdateMatrices(g_main, g_view2);
+        }
+        else
+            GuardedUpdateMatrices1(g_main);
+        stamp.stereo = true;
+        stamp.fullFrame = true;
+        stamp.eye = -1;
+        PushStamp(stamp);
+        return;
+    }
     if (!haveHead)
     {
         // No head pose yet: both eyes on the game camera.
@@ -2120,7 +3136,7 @@ void UpdateEyesLocked()
                 BPVR_LOG_AT(rateLevel, "update rates (%.1f s, AER %s): %.0f fps; the game's yaw changed in %d of %d frames (%.0f per s; steps avg %.2f, max %.2f "
                          "deg; up to %d frames in a row kept the same yaw between changes); the eye position changed in %d frames (%.0f per s, "
                          "avg %.1f cm)",
-                         secs, settings::AerOn() ? (settings::kAlternatingEye ? "on" : "on, vehicle") : "off", frames / secs, yawChanges, frames, yawChanges / secs,
+                         secs, settings::AerOn() ? "on" : "off", frames / secs, yawChanges, frames, yawChanges / secs,
                          yawChanges ? yawSum / yawChanges * 57.29578 : 0.0, yawMax * 57.29578, maxRun, posChanges, posChanges / secs,
                          posChanges ? posSum / posChanges * 100.0 : 0.0);
             windowStart = now;
@@ -2583,7 +3599,13 @@ void UpdateEyesLocked()
     //    and the right frame reuses it; the position anchor stays current. Present (vr::PublishEyes) copies each
     //    frame's eye from the main view's half into its own half of a pair texture and publishes the pair when its
     //    right eye arrives.
-    const bool aer = settings::AerOn(); // (ALTERNATING EYE IN VEHICLES)
+    // (FRAME-SEQUENTIAL, 2026-12-19: one eye a frame whatever the setting reads now -- a dashboard change lands at the next frame
+    // update's method check; the unlisted second view is never a job)
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: never -- both eyes every frame, two-view's jobs and pose)
+    // (2026-12-20, merged to master; user: "I would like to remove the two view AER and the two image (experimental), and merge in the
+    // sequential frame rendering to master": one eye a frame only in a frame-sequential one-eye set-up -- never in two views, whatever
+    // AerOn() reads in the frame a dashboard switch lands in; the method block in FrameUpdate sets stereo up again.)
+    const bool aer = fseq && !both;
     static int aerEye = 1; // the eye rendered last frame (1 so that the first alternating frame is the left)
     static uint64_t aerPair = 0;
     static Quat pairRot;
@@ -3418,7 +4440,8 @@ void UpdateEyesLocked()
     // engine sizes the rectangles with (kept at the back buffer's by SyncOutputSize).
     const float outH = size[1];
     float trimUp = 0.0f;
-    const int trimK = !aer && settings::kTrimRows && !noTangents ? TrimRowsFor(eyes, outH, &trimUp) : 0;
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: never trimmed -- exact frusta, each view its own whole output)
+    const int trimK = !aer && !fseq && settings::kTrimRows && !noTangents ? TrimRowsFor(eyes, outH, &trimUp) : 0;
     const float vtTrim = trimK > 0 ? halfV - 2.0f * halfV * static_cast<float>(trimK) / outH : halfV;
     const float trimAspect = trimK > 0 ? size[0] * 0.5f / (outH - static_cast<float>(trimK)) : eyeAspect;
     bool trimApplied = false; // (the main view got the trimmed rectangle this frame update)
@@ -3430,7 +4453,8 @@ void UpdateEyesLocked()
     // halfH + 1) / 2 to (tanRight / halfH + 1) / 2 -- lies inside the rectangle, exactly as the row trim keeps tanHalfV.
     const float outW = size[0], halfWpx = size[0] * 0.5f;
     int colTrim[2][2] = {};
-    if (!aer && !noTangents && settings::ProjectionMode() < 2)
+    // (2026-12-20, frame-sequential merged to master: never in frame-sequential -- exact frusta, each eye a whole output)
+    if (!aer && !fseq && !noTangents && settings::ProjectionMode() < 2)
         TrimColumnsFor(eyes, halfWpx, settings::kTrimColumns, colTrim);
     // Views of DIFFERENT widths ("Right eye") need "TAA history per eye": the game's one TAA object serves both views, and its
     // history check (slot 9, GRB.exe+37193B0) remakes its textures whenever the target's size differs -- without the per-view
@@ -3533,8 +4557,8 @@ void UpdateEyesLocked()
         const float l = eyes[e].tanLeft, r = eyes[e].tanRight;
         // Up-positive: SteamVR's raw "bottom" is the upward tangent, "top" the downward one (negative).
         const float t = eyes[e].tanBottom, b = eyes[e].tanTop;
-        // The frustum this half renders: [hl, hr] x [vb, vt] in tangents, up-positive.
-        const bool exactH = settings::ProjectionMode() >= 2, exactV = settings::ProjectionMode() >= 1;
+        // The frustum this half renders: [hl, hr] x [vb, vt] in tangents, up-positive. (FRAME-SEQUENTIAL: always exact.)
+        const bool exactH = fseq || settings::ProjectionMode() >= 2, exactV = fseq || settings::ProjectionMode() >= 1;
         // ROW TRIM (above): a trimmed view's top is vtTrim and its pixel aspect the rectangle's (never on an exact vertical).
         const bool trimView = trimK > 0 && !exactV;
         // COLUMN TRIM (above): this view's left-out columns (the job's view: 0 main, 1 second; AER: none).
@@ -3555,6 +4579,10 @@ void UpdateEyesLocked()
         // half) -- written only when it differs, before UpdateMatrices below, so rectangle and projection change together in
         // this frame update (also right after a set-up, which writes whole halves, and when the setting is switched).
         // (2026-12-20, COLUMN TRIM: and only its kept columns of the half.)
+        // FRAME-SEQUENTIAL (2026-12-19): no rectangle at all -- the main view keeps the game's own (the projection below is against
+        // the whole frame's pixel aspect, eyeAspect). (2026-12-20, merged to master; user: "I would like to remove the two view AER and
+        // the two image (experimental), and merge in the sequential frame rendering to master": two images' O2 rectangle here removed.)
+        if (!fseq)
         {
             float rect[4];
             EyeRectCols(target == g_main ? 0.0f : 0.5f, cl, cr, trimView ? trimK : 0, outW, outH, rect);
@@ -3577,6 +4605,15 @@ void UpdateEyesLocked()
                 viewFr[vi][2] = vb;
                 viewFr[vi][3] = vt;
             }
+        }
+        else if (both && target == g_view2)
+        {
+            // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (above): the right eye's view fills O2, and O2 is kept at the main output's size --
+            // the same pixels as the left eye's whole frame, so the projection below (eyeAspect) is right for it too. (The main view:
+            // no rectangle, as frame-sequential.)
+            float rect[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+            EnsureO2Size(static_cast<int>(size[0] + 0.5f), static_cast<int>(size[1] + 0.5f), 0);
+            EnsureRect(target, rect);
         }
         if (target == g_main)
         {
@@ -3667,6 +4704,15 @@ void UpdateEyesLocked()
         stamp.fsEyeRotTime[e] = fsRotTime;
         stamp.fsEyePosTime[e] = fsNow;
     }
+    // TWO IMAGES (above): SetOutputSize on O2 faulted in EnsureO2Size -- O2 parked by the teardown (it still passes O2Valid), two
+    // images off for the session, and stereo set up again next frame with two views (this frame isn't shown).
+    if (g_o2ResizeFault)
+    {
+        g_o2ResizeFault = false;
+        TeardownLocked("our second output's resize faulted", true);
+        FailTwoImages("SetOutputSize on our second output faulted (resize)");
+        return;
+    }
     // ADS FROM ALIGNMENT (game.cpp): both eyes in the world this frame, the same way as the views get them (with AER
     // too, where only one is rendered).
     {
@@ -3696,7 +4742,8 @@ void UpdateEyesLocked()
     }
     {
         // why: 0 trimmed, 1 the setting off, 2 alternating eye, 3 no headset tangents, 4 nothing to trim, 5 exact horizontal
-        const int why = colAny ? 0 : aer ? 2 : settings::kTrimColumns <= 0 ? 1 : noTangents ? 3 : settings::ProjectionMode() >= 2 ? 5 : colTaaBlocked ? 6 : 4;
+        // (2026-12-20, merged to master: 2 is frame-sequential's one eye a frame, 7 its both eyes per frame)
+        const int why = colAny ? 0 : aer ? 2 : fseq ? 7 : settings::kTrimColumns <= 0 ? 1 : noTangents ? 3 : settings::ProjectionMode() >= 2 ? 5 : colTaaBlocked ? 6 : 4;
         static int loggedWhy = -1, loggedC[2][2] = {{-1, -1}, {-1, -1}}, colLines = 0;
         static float loggedW = -1.0f;
         if (why != loggedWhy || (why == 0 && (memcmp(loggedC, colTrim, sizeof(loggedC)) != 0 || outW != loggedW)))
@@ -3724,8 +4771,8 @@ void UpdateEyesLocked()
             }
             else
             {
-                static const char* const kWhy[7] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim", "projection mode 2: not used",
-                                                    "needs 'TAA history per eye' on (views of different widths)"};
+                static const char* const kWhy[8] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim", "projection mode 2: not used",
+                                                    "needs 'TAA history per eye' on (views of different widths)", "frame-sequential: not used"};
                 if (colLines++ < 60)
                     BPVR_LOG("column trim: off (%s)", kWhy[why]);
                 snprintf(settings::gTrimColumnsNote, sizeof(settings::gTrimColumnsNote), "%s", kWhy[why]);
@@ -3734,7 +4781,8 @@ void UpdateEyesLocked()
     }
     {
         // why: 0 trimmed, 1 the setting off, 2 alternating eye, 3 no headset tangents, 4 under 8 rows to trim
-        const int why = trimApplied ? 0 : aer ? 2 : !settings::kTrimRows ? 1 : noTangents ? 3 : 4;
+        // (5: FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20 -- exact frusta, each eye a whole output)
+        const int why = trimApplied ? 0 : aer ? 2 : fseq ? 5 : !settings::kTrimRows ? 1 : noTangents ? 3 : 4;
         static int loggedWhy = -1, loggedK = -1, trimLines = 0;
         static float loggedH = -1.0f;
         if (why != loggedWhy || (why == 0 && (trimK != loggedK || outH != loggedH)))
@@ -3754,7 +4802,8 @@ void UpdateEyesLocked()
             }
             else
             {
-                static const char* const kWhy[5] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim"};
+                static const char* const kWhy[6] = {"", "off", "AER: not used", "no headset tangents", "nothing to trim",
+                                                    "frame-sequential: not used"};
                 if (trimLines++ < 60)
                     BPVR_LOG("row trim: off (%s)", kWhy[why]);
                 snprintf(settings::gTrimRowsNote, sizeof(settings::gTrimRowsNote), "%s", kWhy[why]);
@@ -3766,7 +4815,7 @@ void UpdateEyesLocked()
     // frustum (centred horizontally, the same trimmed vertical in both); AER: both eyes' exact frusta, built from the eye
     // tangents as the job loop does -- the views alternate, so the next frame's eye has its copy too. Cheap once they exist.
     {
-        const bool exactH = settings::ProjectionMode() >= 2, exactV = settings::ProjectionMode() >= 1;
+        const bool exactH = fseq || settings::ProjectionMode() >= 2, exactV = fseq || settings::ProjectionMode() >= 1;
         const float vtCentred = trimApplied ? vtTrim : halfV;
         float frusta[2][4] = {
             {exactH ? eyes[0].tanLeft : -halfH, exactH ? eyes[0].tanRight : halfH, exactV ? eyes[0].tanTop : -halfV,
@@ -3775,7 +4824,9 @@ void UpdateEyesLocked()
              exactV ? eyes[1].tanBottom : vtCentred}};
         // (2026-12-20, COLUMN TRIM) Two views: each view's own frustum as the job loop gave it (a column-trimmed view's hl / hr);
         // untrimmed these are the same floats as above.
-        if (!aer)
+        // (2026-12-20, frame-sequential merged to master: not in frame-sequential both eyes -- viewFr is two views' only, written in
+        // the rectangle block it skips; its exact frusta above are the views')
+        if (!aer && !fseq)
             memcpy(frusta, viewFr, sizeof(frusta));
         // (2026-12-18, the AO review) Two views: the bind can't tell the views' passes apart, so it uses a copy only while both
         // views render the same frustum (SsbcShader). With exact eyes that differ (projection mode 2, or mode 1 on a headset
@@ -3787,15 +4838,19 @@ void UpdateEyesLocked()
         nvg::PrepareSsbc(frusta, ssbcCount);
     }
     g_viewFrustumAer.store(aer, std::memory_order_relaxed);
+    g_viewFrustumFull.store(fseq, std::memory_order_relaxed); // (FRAME-SEQUENTIAL: FullFrameEye)
     g_viewFrustumAt.store(GetTickCount64(), std::memory_order_relaxed);
     // ALTERNATING EYE: the second view is skipped, the main view always renders; both cleared when it's off (and at
-    // teardown).
-    if (aer)
+    // teardown). (FRAME-SEQUENTIAL, 2026-12-19: no skip byte written -- there is no second view, the main view's is the game's.)
+    if (fseq)
     {
-        Write<unsigned char>(g_main + kViewSkip, 0);
-        Write<unsigned char>(g_view2 + kViewSkip, 1);
-        g_aerSkipping = true;
+        // FRAME-SEQUENTIAL: FLAT AT WINDOW SIZE's mode 4 / rectangle, if Present applied them across the set-up (an enlarged
+        // session; FlatViewRect runs outside g_stateMutex), taken back again.
+        if (g_flatApplied.load())
+            FlatRelease(g_main, g_scene);
     }
+    // (2026-12-20, merged to master: two-view AER's skip of the second view removed with it -- aer is frame-sequential only, above;
+    // the clean-up below stays for a skip left over from an older build's set-up)
     else if (g_aerSkipping)
     {
         Write<unsigned char>(g_main + kViewSkip, 0);
@@ -3809,10 +4864,14 @@ void UpdateEyesLocked()
     // comes back when AA is on again or stereo stops); on, the second view follows the main view's flag. (The jitter
     // workaround kTaaJitter -- off in one or both eyes -- was superseded by the per-eye TAA history and removed
     // 2026-11-26, as was the per-view TAA constants search that went with it.)
+    // (FRAME-SEQUENTIAL, 2026-12-19: the main view's part only -- no second view to read or write)
+    // (BOTH EYES PER FRAME, 2026-12-20: the right eye's view in O2 is ours -- mirrored as two views' / two images')
+    const uintptr_t view2 = fseq && !both ? 0 : g_view2;
     {
         unsigned char jl = 0, jr = 0;
         Read(g_main + 0x97, &jl);
-        Read(g_view2 + 0x97, &jr);
+        if (view2)
+            Read(view2 + 0x97, &jr);
         if (settings::kAntiAliasing)
         {
             if (g_jitterForced)
@@ -3821,8 +4880,8 @@ void UpdateEyesLocked()
                 g_jitterForced = false;
                 jl = g_savedMainJitter;
             }
-            if (jr != jl)
-                Write<unsigned char>(g_view2 + 0x97, jl); // the right view is ours: the left view's flag
+            if (view2 && jr != jl)
+                Write<unsigned char>(view2 + 0x97, jl); // the right view is ours: the left view's flag
         }
         else
         {
@@ -3833,14 +4892,16 @@ void UpdateEyesLocked()
                 g_jitterForced = true;
                 Write<unsigned char>(g_main + 0x97, 0);
             }
-            if (jr != 0)
-                Write<unsigned char>(g_view2 + 0x97, 0);
+            if (view2 && jr != 0)
+                Write<unsigned char>(view2 + 0x97, 0);
         }
     }
     // TAA JITTER: the log; "AER: jitter pattern" written for the projection (taa.cpp); (2026-12-18) "TAA jitter (two views)" for
     // both views -- after the mirroring above, so the mirror can't undo it.
-    taa::BeforeUpdateMatrices(g_main, g_view2, aer, aerEye);
-    if (!GuardedUpdateMatrices(g_main, g_view2))
+    taa::BeforeUpdateMatrices(g_main, view2, aer, aerEye);
+    // (FRAME-SEQUENTIAL: UpdateMatrices on the main view alone, once -- the one per-frame game call; BOTH EYES PER FRAME: on both
+    // views, as two views / two images)
+    if (!(fseq && !both ? GuardedUpdateMatrices1(g_main) : GuardedUpdateMatrices(g_main, g_view2)))
     {
         BPVR_ERROR("stereo: UpdateMatrices faulted: stereo off for this session");
         g_disabled = true;
@@ -3849,7 +4910,7 @@ void UpdateEyesLocked()
     }
     if (aer)
         taa::NoteAerFrame(g_main, aerEye); // this eye's frame, for its TAA run (taa.cpp ALTERNATING EYE)
-    aerconst::NoteViews(g_main, g_view2, aer, aerEye); // the views' positions: the main view's pass constants recognised by them (aerconst.cpp)
+    aerconst::NoteViews(g_main, view2, aer, aerEye); // the views' positions: the main view's pass constants recognised by them (aerconst.cpp)
     // RIGHT-EYE BLACKOUTS (2026-11-25, live: now and then, more while moving; nothing in the log). The engine's render
     // loop skips a view with a zero pixel size (+0xCC / +0xD0) or +0x92 set (GRB.exe+71CE30): counted per eye, logged
     // every 10 s when it happened.
@@ -3857,7 +4918,7 @@ void UpdateEyesLocked()
         static long long skipped[2] = {0, 0}, frames = 0;
         static unsigned long long nextSkipLog = 0;
         const uintptr_t views[2] = {g_main, g_view2};
-        for (int e = 0; e < 2; ++e)
+        for (int e = 0; e < (fseq && !both ? 1 : 2); ++e) // (FRAME-SEQUENTIAL: the main view only; both eyes: both)
         {
             unsigned char skip = 0;
             float px[2] = {};
@@ -3876,7 +4937,17 @@ void UpdateEyesLocked()
             skipped[0] = skipped[1] = frames = 0;
         }
     }
-    taa::OnStereoFrame(g_main, g_view2); // TAA history per eye: find / hook the TAA object, log
+    taa::OnStereoFrame(g_main, view2); // TAA history per eye: find / hook the TAA object, log
+    if (g_setupTwoImages)
+    {
+        // TWO IMAGES (above; spec 2.5): O2's own TAA object hooked (taa.cpp; every frame -- cheap once hooked, and a rebuilt one is
+        // taken again), its post-FX AA mode / fixed scale kept at the main output's, its final image found for the compose, the 10 s
+        // line. Data reads / writes only.
+        g_o2TaaState = taa::HookOutputTaa(g_o2) ? 1 : 2;
+        MirrorPostFx(g_output);
+        FindSecondImage();
+        O2Log10s();
+    }
     stamp.valid = true;
     stamp.stereo = true;
     memcpy(stamp.head, stampHead, sizeof(stamp.head)); // alternating eye: the pair's head pose
@@ -3901,11 +4972,91 @@ void UpdateEyesLocked()
             stamp.fsTrimCols[e][1] = 1.0f - static_cast<float>(colTrim[e][1]) / halfWpx;
         }
     stamp.sourceHalf = aer ? 0 : -1; // alternating: the fresh eye is always in the main view's (left) half
+    // FRAME-SEQUENTIAL (2026-12-19): the eye is the whole back buffer -- no half (PublishEyes copies it into the eye's own texture;
+    // SMAA, sharpening, the optic's window and hudeye take the full frame)
+    stamp.fullFrame = fseq;
+    if (fseq)
+        stamp.sourceHalf = -1;
+    // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20): the back buffer = the left eye whole, O2's image = the right eye whole, both
+    // of this frame (hooks.cpp / vr::BeginBothEyes / PublishEyes); eye stays -1 (both eyes' cameras in the stamp, as two views)
+    stamp.bothEyes = both;
     // Per axis: a centred axis is cropped by the worker, an exact one is submitted whole.
-    stamp.tanHalfH = settings::ProjectionMode() >= 2 ? 0.0f : halfH;
-    stamp.tanHalfV = settings::ProjectionMode() >= 1 ? 0.0f : halfV;
+    stamp.tanHalfH = fseq || settings::ProjectionMode() >= 2 ? 0.0f : halfH;
+    stamp.tanHalfV = fseq || settings::ProjectionMode() >= 1 ? 0.0f : halfV;
     game::ScopeForStamp(&stamp.scope); // SCOPE VIEW: the optic for this frame
     PushStamp(stamp);
+    // FRAME-SEQUENTIAL (2026-12-19; user: "There should be no element of the split screen code from the engine tainting the
+    // pipeline"): every 10 s what the engine has of the main view -- its modes (4 = split screen: never ours here), rectangle, pixel
+    // rectangle, the output's view count -- and the eyes rendered. Pure reads; Event for 600 lines a session, then Detail.
+    if (fseq)
+    {
+        static int frames = 0, eyesN[2] = {0, 0}, pairsStarted = 0, lines = 0;
+        static bool seen4 = false;
+        static float leftFov = 0.0f, leftAspect = 0.0f, leftOff[2] = {};
+        static unsigned long long next10 = 0;
+        ++frames;
+        ++eyesN[aerEye & 1];
+        if (aerEye == 0)
+        {
+            ++pairsStarted;
+            Read(g_main + kViewVFov, &leftFov);
+            Read(g_main + kViewAspectScale, &leftAspect);
+            ReadBytes(g_main + kViewOffCenter, leftOff, sizeof(leftOff));
+        }
+        int vm = -1, sm = -1;
+        Read(g_main + kViewMode, &vm);
+        Read(g_scene + 0x1B4, &sm);
+        if (vm == 4 || sm == 4)
+            seen4 = true;
+        const unsigned long long now10 = GetTickCount64();
+        if (next10 == 0)
+            next10 = now10 + 10000;
+        else if (now10 >= next10)
+        {
+            const double secs = 10.0 + static_cast<double>(now10 - next10) / 1000.0;
+            next10 = now10 + 10000;
+            float rect[4] = {}, px[2] = {};
+            unsigned short nViews = 0;
+            ReadBytes(g_main + kViewRect, rect, sizeof(rect));
+            ReadBytes(g_main + 0xCC, px, sizeof(px));
+            Read(g_output + kOutputCount, &nViews);
+            if (both)
+            {
+                // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20): every frame update both eyes; the main output's view / modes /
+                // rectangle (never ours) and O2's view, read back. Pure reads.
+                unsigned short o2Views = 0;
+                float o2Size[2] = {}, px2[2] = {}, rightFov = 0.0f, rightAspect = 0.0f, rightOff[2] = {};
+                Read(g_o2 + kOutputCount, &o2Views);
+                ReadBytes(g_o2 + kOutputSize, o2Size, sizeof(o2Size));
+                ReadBytes(g_view2 + 0xCC, px2, sizeof(px2));
+                Read(g_view2 + kViewVFov, &rightFov);
+                Read(g_view2 + kViewAspectScale, &rightAspect);
+                ReadBytes(g_view2 + kViewOffCenter, rightOff, sizeof(rightOff));
+                Read(g_main + kViewVFov, &leftFov);
+                Read(g_main + kViewAspectScale, &leftAspect);
+                ReadBytes(g_main + kViewOffCenter, leftOff, sizeof(leftOff));
+                BPVR_LOG_AT(lines++ < 600 ? LogLevel::Event : LogLevel::Detail,
+                            "frame-sequential, both eyes per frame (10 s, game): %d frame updates = %.1f fps, BOTH eyes each; main view mode %d, "
+                            "scene mode %d (4 = split screen: %s), rect %.3f %.3f %.3f %.3f, pixel rect %.0fx%.0f, main output %u view(s); O2 %p "
+                            "%u view(s), %.0fx%.0f, right view pixel rect %.0fx%.0f; left eye vFOV %.1f deg, aspect scale %.4f, off-centre %+.4f "
+                            "%+.4f; right eye vFOV %.1f deg, aspect scale %.4f, off-centre %+.4f %+.4f",
+                            frames, frames / secs, vm, sm, seen4 ? "SEEN -- not ours" : "never seen", rect[0], rect[1], rect[2], rect[3], px[0],
+                            px[1], nViews, reinterpret_cast<void*>(g_o2), o2Views, o2Size[0], o2Size[1], px2[0], px2[1], leftFov * 57.2958f,
+                            leftAspect, leftOff[0], leftOff[1], rightFov * 57.2958f, rightAspect, rightOff[0], rightOff[1]);
+                frames = eyesN[0] = eyesN[1] = pairsStarted = 0;
+                seen4 = false;
+            }
+            else
+            BPVR_LOG_AT(lines++ < 600 ? LogLevel::Event : LogLevel::Detail,
+                        "frame-sequential (10 s, game): %d frame updates = %.1f eyes/s (left %d, right %d), %d pairs started; main view mode %d, "
+                        "scene mode %d (4 = split screen: %s), rect %.3f %.3f %.3f %.3f, pixel rect %.0fx%.0f, main output %u view(s); left eye: "
+                        "vFOV %.1f deg, aspect scale %.4f, off-centre %+.4f %+.4f",
+                        frames, frames / secs, eyesN[0], eyesN[1], pairsStarted, vm, sm, seen4 ? "SEEN -- not ours" : "never seen", rect[0], rect[1],
+                        rect[2], rect[3], px[0], px[1], nViews, leftFov * 57.2958f, leftAspect, leftOff[0], leftOff[1]);
+            frames = eyesN[0] = eyesN[1] = pairsStarted = 0;
+            seen4 = false;
+        }
+    }
 
     static unsigned long long nextLog = 0;
     unsigned long long now = GetTickCount64();
@@ -3928,20 +5079,33 @@ void UpdateEyesLocked()
 // with our second view in place. While any other engine output renders -- an off-screen one (a preview) or a second
 // window output -- stereo steps down to the flat headset screen. Output manager [GRB.exe+59B8318]: window outputs
 // array at +0x61 (count u16 +0x6B), off-screen at +0x6D (count u16 +0x77).
+// TWO IMAGES (2026-12-19; spec twoout/spec.md 2.2 b): our own second output O2 is no "other" output -- it stays in the manager's
+// off-screen array while parked too -- so it is left out by pointer (the array at +0x6D, the first 16 entries looked at). With no
+// O2 (two views) this is the old test; the line now says how many off-screen outputs are ours.
 bool OtherOutputsRendering()
 {
-    uintptr_t mgr = 0;
+    uintptr_t mgr = 0, arr = 0;
     unsigned short windows = 0, offscreen = 0;
     if (!Read(Base() + 0x59B8318, &mgr) || !mgr || !Read(mgr + 0x6B, &windows) || !Read(mgr + 0x77, &offscreen))
         return false;
-    static int lastWindows = -1, lastOffscreen = -1;
-    if (windows != lastWindows || offscreen != lastOffscreen)
+    unsigned ours = 0;
+    if (g_o2 && offscreen && Read(mgr + 0x6D, &arr) && arr)
+        for (unsigned i = 0; i < offscreen && i < 16; ++i)
+        {
+            uintptr_t o = 0;
+            if (Read(arr + 8 * i, &o) && o == g_o2)
+                ++ours;
+        }
+    const unsigned others = offscreen - ours;
+    static int lastWindows = -1, lastOffscreen = -1, lastOurs = -1;
+    if (windows != lastWindows || offscreen != lastOffscreen || static_cast<int>(ours) != lastOurs)
     {
-        BPVR_LOG("engine outputs: %u window, %u off-screen", windows, offscreen);
+        BPVR_LOG("engine outputs: %u window, %u off-screen (%u of them ours)", windows, offscreen, ours);
         lastWindows = windows;
         lastOffscreen = offscreen;
+        lastOurs = static_cast<int>(ours);
     }
-    return offscreen > 0 || windows > 1;
+    return others > 0 || windows > 1;
 }
 
 bool GuardedSceneRendererFirstInit(uintptr_t view)
@@ -4032,6 +5196,7 @@ void FinishResetup()
     if (g_setup)
     {
         g_resetupPending = 0;
+        g_resetupFromFseq = false; // (FRAME-SEQUENTIAL)
         return;
     }
     if (--g_resetupPending > 0)
@@ -4040,15 +5205,95 @@ void FinishResetup()
     Read(Base() + kMainOutput, &output);
     if (Read(Base() + kCamSys, &camSys) && camSys)
         Read(camSys + 0x68, &main);
+    const bool fromFseq = g_resetupFromFseq;
+    g_resetupFromFseq = false;
     if (output == g_output && main == g_main && g_main)
     {
-        SetRect(g_main, 0.0f, 1.0f);
-        Write(g_main + kViewMode, g_savedMainMode);
-        Write(g_scene + 0x1B4, g_savedSceneMode);
+        // (FRAME-SEQUENTIAL, 2026-12-19 review: a re-setup that started from frame-sequential left the game's own rect and modes --
+        // that set-up wrote none -- so none are written here either.)
+        if (!fromFseq)
+        {
+            SetRect(g_main, 0.0f, 1.0f);
+            Write(g_main + kViewMode, g_savedMainMode);
+            Write(g_scene + 0x1B4, g_savedSceneMode);
+        }
         FlatViewRect(true);
         GuardedUpdateMatrices(g_main, g_main);
     }
     BPVR_LOG("stereo: not set up again after the alternating-eye switch: the main view is flat again");
+}
+
+// GPU TIME PER VIEW (prof.cpp, 2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons";
+// spec twoout/spec.md 2.2 f / 4.3): what this frame update left the engine to render, for the profiler's command-list tags --
+// method 0 flat, 1 two views in one image, 2 two images, 3 AER; the views, their scene renderers (+0xA40) and outputs. Data
+// reads; under g_stateMutex (RecordLayout).
+void NoteProfFrame()
+{
+    prof::FrameInfo f;
+    // (FRAME-SEQUENTIAL, 2026-12-19: method 4 -- the main view alone, no second view or output)
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: method 5 -- the main view + our second view in O2, as two images' tags)
+    // (2026-12-20, merged to master: 2 two images and 3 two-view AER removed -- their codes are no longer produced)
+    f.method = !g_setup ? 0 : g_setupFseqBoth ? 5 : g_setupFseq ? 4 : 1;
+    if (g_setup)
+        f.mainView = g_main;
+    else
+    {
+        uintptr_t camSys = 0;
+        if (Read(Base() + kCamSys, &camSys) && camSys)
+            Read(camSys + 0x68, &f.mainView);
+    }
+    f.secondView = f.method == 1 || f.method == 2 || f.method == 5 ? g_view2 : 0;
+    Read(Base() + kMainOutput, &f.mainOutput);
+    f.secondOutput = f.method == 2 || f.method == 5 ? g_o2 : 0;
+    if (f.mainView)
+        Read(f.mainView + 0xA40, &f.mainSr);
+    if (f.secondView)
+        Read(f.secondView + 0xA40, &f.secondSr);
+    prof::NoteFrame(f);
+}
+
+// TWO IMAGES (above; spec 2.2 a): every frame update, under g_stateMutex -- our second output re-checked (vtable + the manager's
+// off-screen list). Gone (a level load freed it): forgotten, made again at the next two-image set-up; if the right eye was in it,
+// the view went with it and stereo is set up again next frame. True when stereo was torn down (FrameUpdate returns).
+bool O2Frame()
+{
+    if (!g_o2)
+        return false;
+    if (g_o2State == O2State::Failed)
+    {
+        // (2026-12-19 review, engine #2) A kept O2 (two images off) re-checked too: out of the off-screen list (freed), or an output
+        // with views at its address -- forgotten, so OtherOutputsRendering stops leaving that address out (the Loadout preview made
+        // there later would otherwise not step stereo down). Its list membership, not its vtable: an O2 kept because its vtable
+        // wasn't recognised stays ours while it is listed.
+        const char* why = !InOffscreenList(g_o2) ? "no longer in the output manager's off-screen list" : NotOurIdleO2();
+        if (why)
+        {
+            BPVR_LOG("two images: the kept O2 %p is not ours any more (%s): forgotten (two images stay off this session)", reinterpret_cast<void*>(g_o2), why);
+            g_o2 = 0;
+        }
+        return false;
+    }
+    // (2026-12-19 review, engine #1) Parked: also not as we left it (NotOurIdleO2) = another output at its address, never touched.
+    const bool valid = O2Valid();
+    const char* notOurs = valid && g_o2State == O2State::Parked ? NotOurIdleO2() : nullptr;
+    if (valid && !notOurs)
+        return false;
+    const bool live = g_setup && g_setupTwoImages;
+    uintptr_t vt = 0;
+    const bool vtOk = Read(g_o2, &vt) && vt == Base() + kOutputVtable;
+    char why[96] = "";
+    if (notOurs)
+        snprintf(why, sizeof(why), "another output at its address: %s", notOurs);
+    LogO2Gone(notOurs ? why : vtOk ? "no longer in the output manager's off-screen list" : "its vtable changed", live ? ", stereo set up again" : "");
+    g_o2 = 0; // (before the teardown: its park finds nothing to touch)
+    g_o2State = O2State::None;
+    ForgetSecondImage();
+    if (!live)
+        return false;
+    g_view2 = 0; // (it went with O2: never written or passed to the engine again)
+    g_view2Primary = false;
+    TeardownLocked("our second output went away", true);
+    return true;
 }
 
 // FRAME LAYOUT (above): what this frame update left the engine to render. Under g_stateMutex.
@@ -4061,9 +5306,12 @@ void RecordLayout()
     g_layoutSkipNext = false;
     if (!g_setup && g_flatApplied.load())
         l.u = l.v = g_flatF.load();
-    std::lock_guard<std::mutex> lock(g_stampMutex);
-    l.seq = ++g_layoutSeq;
-    g_layouts[l.seq % 8] = l;
+    {
+        std::lock_guard<std::mutex> lock(g_stampMutex);
+        l.seq = ++g_layoutSeq;
+        g_layouts[l.seq % 8] = l;
+    }
+    NoteProfFrame(); // (GPU TIME PER VIEW, 2026-12-19: after the stamp lock is let go)
 }
 
 void FrameUpdate()
@@ -4075,6 +5323,34 @@ void FrameUpdate()
     } layoutAtEnd;
     SyncOutputSize();
     HudScaleFrame(g_setup); // HUD SIZE / OFFSET (game.cpp): every UI entry resized / moved (stereo or not)
+    if (O2Frame()) // TWO IMAGES (above): our second output re-checked; gone with the right eye in it, set up again next frame
+        return;
+    // TWO IMAGES (2026-12-19 review): two-image frames without a usable right eye (vr_runtime.cpp: none for 30 frames in a row, or
+    // O2's image not copy-compatible with the back buffer) -- those frames aren't shown; two images off for the session and stereo
+    // set up again next frame with two views, as the resize fault does. (Taken every frame update: a late one is dropped.)
+    if (const int unusable = vr::TakeSecondImageUnusable())
+        if (g_setup && g_setupTwoImages)
+        {
+            TeardownLocked("no usable right-eye image from our second output", true);
+            // (2026-12-20, merged to master: only frame-sequential both eyes sets g_setupTwoImages now -- it falls back to one eye a frame)
+            FailTwoImages(unusable == 2 ? "O2's image isn't the back buffer's size / format" : "no right-eye image from O2 for 30 frames");
+            return;
+        }
+    // FRAME-SEQUENTIAL (2026-12-19 review: no fallback when the right-eye textures are missing -- stereo stayed "on" with nothing
+    // reaching SteamVR): the right-eye hand-off textures failed (vr_runtime.cpp) -- frame-sequential off until the method is changed
+    // (SetupFrameSeqLocked refuses while g_fseqOff), stereo flat with an error line, never a frozen headset image.
+    if (const int bad = vr::TakeFrameSeqUnusable())
+        if (settings::FrameSeqWanted() && !g_fseqOff)
+        {
+            g_fseqOff = bad == 2 ? "the right-eye textures could not be opened on the SteamVR worker's device (restart the game to retry)"
+                                 : "the right-eye textures could not be made (restart the game to retry)";
+            BPVR_ERROR("frame-sequential off: %s -- stereo flat", g_fseqOff);
+            if (g_setup && g_setupFseq)
+            {
+                TeardownLocked("frame-sequential: no right-eye textures");
+                return;
+            }
+        }
     // Effects the menu can't switch off, every frame (the game may re-apply its own value; game.h GAME EFFECTS).
     // GI HOLD (2026-11-25, live): GI off cured the bright/dark flicker, but "off" only stops GI updating -- after a menu
     // (which resets it) the held state was dark until GI ran once (on, then off, by hand). So GI keeps the game's value
@@ -4183,8 +5459,14 @@ void FrameUpdate()
         unsigned short n2 = 0;
         uintptr_t list = 0, v2 = 0;
         // (2026-12-15, review SL-5: listed = the output's second entry, within its count -- not the count exactly 2.)
-        view2Ok = mainOk && g_view2 && Read(g_output + kOutputCount, &n2) && n2 >= 2 && Read(g_output + kOutputViews, &list) && list &&
-                  Read(list + 8, &v2) && v2 == g_view2;
+        // TWO IMAGES (2026-12-19; spec 2.2 e): with the right eye in our second output, listed = O2 live and valid and its first
+        // entry ours.
+        if (g_setupTwoImages)
+            view2Ok = mainOk && g_view2 && g_o2State == O2State::Live && O2Valid() && Read(g_o2 + kOutputCount, &n2) && n2 >= 1 &&
+                      Read(g_o2 + kOutputViews, &list) && list && Read(list, &v2) && v2 == g_view2;
+        else
+            view2Ok = mainOk && g_view2 && Read(g_output + kOutputCount, &n2) && n2 >= 2 && Read(g_output + kOutputViews, &list) && list &&
+                      Read(list + 8, &v2) && v2 == g_view2;
     }
     // THERMAL COLOUR FILL (settings::kThermalFill, 2026-12-11): the game's thermal flag on its view is read and cleared every
     // frame (the scene renders normally); hudeye.cpp then draws the thermal palette inside the lens circles only. Whether
@@ -4384,27 +5666,48 @@ void FrameUpdate()
         TeardownLocked("no player camera");
         return;
     }
-    // ALTERNATING EYE SWITCHED (2026-12-10, user: AER only renders correctly after a menu restarts stereo): when it
-    // turns on or off (the dashboard, or ALTERNATING EYE IN VEHICLES) stereo is torn down and set up again next frame,
-    // as leaving a menu does.
+    // TWO IMAGES (2026-12-19; spec twoout/spec.md 2.2 c): "Stereo method" switched -- stereo torn down and set up again next frame
+    // the new way, as the alternating-eye switch does (two images -> two views parks O2 in the teardown; AER always parks it:
+    // WantTwoImages follows AerOn).
+    // FRAME-SEQUENTIAL (2026-12-19): this block now runs BEFORE the alternating-eye one (a switch to or from frame-sequential flips
+    // AerOn too, and is a method switch: the AER block then only takes the new value next frame, with stereo down), and it also sets
+    // up again whenever the current set-up and the method wanted disagree about frame-sequential, by any path.
+    // (2026-12-23, STEREO METHOD LATCHED AT LAUNCH, settings.h gActiveStereoMethod: no live switch any more -- the dashboard's choice
+    // applies from the next launch; the row's note says so. The set-up only re-runs if it disagrees with the latched method.)
     {
-        static bool lastAer = settings::AerOn();
-        const bool aerNow = settings::AerOn();
-        if (aerNow != lastAer)
+        static int lastWanted = settings::kStereoMethod;
+        if (settings::kStereoMethod != settings::gActiveStereoMethod)
         {
-            lastAer = aerNow;
-            if (g_setup)
-            {
-                BPVR_LOG("stereo: alternating eye turned %s%s: setting stereo up again", aerNow ? "on" : "off",
-                         settings::kAerInVehicles && settings::gInVehicle && !settings::kAlternatingEye ? " (vehicle)" : "");
-                TeardownLocked("alternating eye switched", true);
-                return;
-            }
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "restart the game to switch (running: %s)",
+                     settings::kStereoMethodNames[std::clamp(settings::gActiveStereoMethod, 0, settings::kStereoMethodFrameSeqBoth)]);
+            if (settings::kStereoMethod != lastWanted)
+                BPVR_LOG("stereo: method %s chosen -- applies at the next launch (this session keeps %s)",
+                         settings::kStereoMethodNames[std::clamp(settings::kStereoMethod, 0, settings::kStereoMethodFrameSeqBoth)],
+                         settings::kStereoMethodNames[std::clamp(settings::gActiveStereoMethod, 0, settings::kStereoMethodFrameSeqBoth)]);
+        }
+        lastWanted = settings::kStereoMethod;
+        if (g_setup && g_setupFseq != settings::FrameSeqWanted())
+        {
+            BPVR_LOG("stereo: the set-up doesn't match this session's method: setting stereo up again");
+            TeardownLocked("stereo method mismatch", true);
+            return;
         }
     }
+    // (ALTERNATING EYE SWITCHED, 2026-12-10, removed 2026-12-20 with the two-view AER -- user: "I would like to remove the two view
+    // AER and the two image (experimental), and merge in the sequential frame rendering to master". AER is a Stereo method now: the
+    // method block above sets stereo up again when it changes; frame-sequential both eyes' fall-back to one eye a frame is decided
+    // inside its own set-up, so it needs no re-setup.)
     if (g_setup && (gate.mainView != g_main || gate.mainOutput != g_output))
     {
         BPVR_LOG("stereo: the main view / output changed (level load?): setting up again");
+        // TWO IMAGES (2026-12-19; spec 2.2 d): our second output parked first (checked: forgotten if gone with the level).
+        if (g_setupTwoImages)
+            ParkO2("the main view / output changed");
+        g_setupTwoImages = false;
+        g_setupMethod = 0;
+        g_setupFseq = false; // (FRAME-SEQUENTIAL)
+        g_setupFseqBoth = false; // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME)
+        g_viewFrustumFull.store(false, std::memory_order_relaxed);
         g_setup = false;
         g_view2 = 0; // went away with the old output
     }
@@ -4415,20 +5718,23 @@ void FrameUpdate()
     // view2Ok (above: the output's second entry is still ours) is now required too: if not, the view is forgotten without
     // being touched again, and stereo is set up again at the next frame update (a new view) through the re-setup path,
     // which restores the main view's own state first. Never seen live; at most 5 times a session, then stereo stays off
-    // (no endless loop of new engine views).
-    if (g_setup && mainOk && !view2Ok)
+    // (no endless loop of new engine views). (FRAME-SEQUENTIAL, 2026-12-19: no second view to check.)
+    // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: its second view in O2 is checked as two images')
+    if (g_setup && mainOk && !view2Ok && (!g_setupFseq || g_setupFseqBoth))
     {
         static int recoveries = 0;
         uintptr_t list = 0, first = 0, second = 0;
         unsigned short n = 0;
-        Read(g_output + kOutputCount, &n);
-        if (Read(g_output + kOutputViews, &list) && list)
+        const uintptr_t checked = g_setupTwoImages ? g_o2 : g_output; // (TWO IMAGES: the output the view was checked on)
+        Read(checked + kOutputCount, &n);
+        if (Read(checked + kOutputViews, &list) && list)
         {
             Read(list, &first);
             Read(list + 8, &second);
         }
-        BPVR_LOG("stereo: our second view %p is no longer on the output (%u views: %p, %p): forgotten, setting up again",
-                 reinterpret_cast<void*>(g_view2), n, reinterpret_cast<void*>(first), reinterpret_cast<void*>(second));
+        BPVR_LOG("stereo: our second view %p is no longer on %s %p (%u views: %p, %p): forgotten, setting up again",
+                 reinterpret_cast<void*>(g_view2), g_setupTwoImages ? "our second output O2" : "the output", reinterpret_cast<void*>(checked), n,
+                 reinterpret_cast<void*>(first), reinterpret_cast<void*>(second));
         g_view2 = 0;             // (not ours any more: never written or passed to the engine again)
         g_view2Primary = false;  // (its count in the output's +0x58 is the engine's business now)
         if (++recoveries > 5)
@@ -4455,7 +5761,9 @@ bool HookSlot10(void* self)
     bool result = g_originalSlot10 ? g_originalSlot10(self) : false;
     g_callbacks.fetch_add(1, std::memory_order_relaxed);
     g_lastCallbackMs.store(GetTickCount64(), std::memory_order_relaxed);
+    t_inFrameCallback = true; // (TWO IMAGES: CreateOutput only from here, never the Present fallback)
     FrameUpdate();
+    t_inFrameCallback = false;
     // VR HUD (hudsrc.cpp, review F1): the capacity / weapon data game calls hudsrc::Frame asked for, made HERE -- the game's
     // own frame callback (the game thread), after FrameUpdate's lock_guard let g_stateMutex go, with no lock of ours held:
     // FrameUpdate itself takes g_stateMutex and (UpdateEyesLocked -> PlayerHeadPoint -> IkFrame) g_ikMutex, so neither can be
@@ -4955,8 +6263,18 @@ namespace bpvr::stereo {
 bool Views(uintptr_t* main, uintptr_t* second)
 {
     *main = g_setup ? g_main : 0;
-    *second = g_setup ? g_view2 : 0;
+    // (FRAME-SEQUENTIAL, 2026-12-19: the unlisted view2 is never handed out; BOTH EYES PER FRAME, 2026-12-20: it is listed -- in O2 --
+    // and is the right eye's, as in two images: DLSS / the motion vectors / the HUD key the right eye by it)
+    *second = g_setup && (!g_setupFseq || g_setupFseqBoth) ? g_view2 : 0;
     return *main && *second;
+}
+bool FullFrameEye()
+{
+    const unsigned long long at = g_viewFrustumAt.load(std::memory_order_relaxed);
+    const unsigned long long now = GetTickCount64();
+    if (!at || now < at || now - at > 250)
+        return false;
+    return g_viewFrustumFull.load(std::memory_order_relaxed);
 }
 int AerFrameEye()
 {

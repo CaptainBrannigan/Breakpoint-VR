@@ -19,6 +19,7 @@
 #include "nvgcut.h"
 #include "vrs.h"
 #include "perf.h"
+#include "prof.h" // (GPU TIME PER VIEW, 2026-12-19: the Present-side timestamps; TWO IMAGES: the right eye's compose)
 
 #include "log.h"
 #include "settings.h"
@@ -240,6 +241,10 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
             pad.bRightTrigger = 0;
         if (reloadPress)
             pad.wButtons |= XINPUT_GAMEPAD_X;
+        // BLOCK AUTOMATIC RELOAD ON EMPTY (game.cpp, 2026-12-20): the trigger held back while the gun in the hands is empty
+        // (the game reads it there as a reload); X still reloads.
+        if (game::AutoReloadHoldTrigger(pad.bRightTrigger > XINPUT_GAMEPAD_TRIGGER_THRESHOLD, (pad.wButtons & XINPUT_GAMEPAD_X) != 0))
+            pad.bRightTrigger = 0;
     }
     // VEHICLES (vehicle.cpp): a held steering wheel / handlebars / flight stick sets the sticks (and the collective the
     // triggers) over the above.
@@ -574,12 +579,38 @@ void OnPresent(IDXGISwapChain* swapChain)
     {
         ID3D11DeviceContext* context = nullptr;
         device->GetImmediateContext(&context);
-        smaa::Draw(device, context, backBuffer, stamp); // SMAA: before the sharpening
-        sharpen::Draw(device, context, backBuffer, stamp); // VR SHARPENING: before the optic's window
+        // (2026-12-20, merged to master: two images' compose of the right half removed with the method; only the both-eyes image
+        // check is stepped here.)
+        vr::SecondImageCheckStep(context);
+        prof::Mark(context, prof::kMarkCompose); // (GPU TIME PER VIEW, prof.h 2026-12-19: the Present-side segments)
+        // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the
+        // same frame? That was my original intention"; vr_runtime.cpp BeginBothEyes): the back buffer is the left eye whole -- its
+        // passes run as for a frame-sequential left eye; then the right eye from our second output goes over the back buffer and the
+        // same passes run for it; PublishEyes hands both over and puts the left eye back for the window. No usable right eye: the
+        // frame isn't shown. (Every other stamp: the passes once, as before.)
+        vr::FrameStamp passStamp = stamp;
+        if (stamp.bothEyes)
+            passStamp.eye = 0;
+        smaa::Draw(device, context, backBuffer, passStamp); // SMAA: before the sharpening
+        sharpen::Draw(device, context, backBuffer, passStamp); // VR SHARPENING: before the optic's window
 
-        scopeview::Draw(device, context, backBuffer, stamp); // SCOPE VIEW: the optic's window into the eye half / halves
+        scopeview::Draw(device, context, backBuffer, passStamp); // SCOPE VIEW: the optic's window into the eye half / halves
+        if (stamp.bothEyes && !stamp.skip)
+        {
+            if (vr::BeginBothEyes(device, context, backBuffer, stamp))
+            {
+                passStamp.eye = 1;
+                smaa::Draw(device, context, backBuffer, passStamp);
+                sharpen::Draw(device, context, backBuffer, passStamp);
+                scopeview::Draw(device, context, backBuffer, passStamp);
+            }
+            else
+                stamp.skip = true;
+        }
+        prof::Mark(context, prof::kMarkPasses);
         if (!stamp.skip) // (FRAME LAYOUT: a frame that isn't shown -- the headset keeps the last one)
             vr::PublishEyes(device, context, backBuffer, stamp); // pairs alternating-eye frames, else as is
+        prof::Mark(context, prof::kMarkPublish);
         if (context && !stamp.stereo && !stamp.skip && (stamp.screenU < 0.999f || stamp.screenV < 0.999f))
             ClearOutsideScreen(device, context, backBuffer, stamp.screenU, stamp.screenV); // (TV CLEAR, after the headset's copy)
         if (context)
@@ -776,11 +807,19 @@ HRESULT HookedPresentBody(IDXGISwapChain* swapChain, UINT sync, UINT flags)
             hudeye::OnPresent(back, d.BufferDesc.Width, d.BufferDesc.Height);
             back->Release();
         }
+        // GPU TIME PER VIEW (prof.h, 2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance
+        // comparisons"): timestamps at the start of the mod's Present-side work, before the real Present and right after it (the
+        // frame closed, earlier frames read back without waiting, the next opened; the 10 s "gpu time" lines).
+        prof::OnPresentStart(swapChain);
         OnPresent(swapChain);
     }
+    if (!(flags & DXGI_PRESENT_TEST))
+        prof::OnPresentModDone(swapChain);
     g_presentCallStart = perf::Now();
     const HRESULT hr = g_present(swapChain, sync, flags);
     g_presentCallEnd = perf::Now();
+    if (!(flags & DXGI_PRESENT_TEST))
+        prof::OnPresentEnd(swapChain);
     // DLSS / DLAA (2026-12-18; dlss.cpp, settings::kDlss): right after the real Present returned, before the game goes on --
     // NGX's set-up and shut-down (on this, the immediate context's thread), the 10 s log and the note, and DLSS proper's
     // render-scale writes (heap data only): the game's dynamic-resolution update (GRB.exe+622900) runs on this thread after
@@ -814,9 +853,16 @@ CreateSwapChainFn g_createSwapChain = nullptr;
 CreateSwapChainForHwndFn g_createSwapChainForHwnd = nullptr;
 ResizeBuffersFn g_resizeBuffers = nullptr;
 
+// (2026-12-19, FRAME-SEQUENTIAL: TWO-VIEW EYE SIZE, settings.h) the buffer's scale per axis: the frame-sequential pair when
+// it is in force this session, else the render scale on both axes.
+bool FseqSized() { return settings::gFseqScaleX != 1.0f || settings::gFseqScaleY != 1.0f; }
+float BufScaleX() { return FseqSized() ? settings::gFseqScaleX : settings::gActiveRenderScale; }
+float BufScaleY() { return FseqSized() ? settings::gFseqScaleY : settings::gActiveRenderScale; }
+bool BufEnlarged() { return FseqSized() || settings::gActiveRenderScale > 1.0f; }
+
 bool ScaleToWindow(HWND hwnd, UINT* w, UINT* h, const char* what)
 {
-    if (settings::gActiveRenderScale <= 1.0f)
+    if (!BufEnlarged())
         return false;
     RECT client{};
     if (!GetClientRect(hwnd, &client) || client.right <= 0 || client.bottom <= 0)
@@ -833,7 +879,7 @@ bool ScaleToWindow(HWND hwnd, UINT* w, UINT* h, const char* what)
     // leaving the buffer at the window's size.)
     {
         const UINT longest = cw > ch ? cw : ch;
-        if (longest && static_cast<float>(longest) * settings::gActiveRenderScale > 16384.0f)
+        if (!FseqSized() && longest && static_cast<float>(longest) * settings::gActiveRenderScale > 16384.0f)
         {
             const float fit = std::floor(16384.0f / static_cast<float>(longest) * 100.0f) / 100.0f;
             BPVR_LOG("%s: render scale %.2f would need a buffer over the GPU's 16384 px per side for a %ux%u window: x%.2f used", what,
@@ -841,10 +887,10 @@ bool ScaleToWindow(HWND hwnd, UINT* w, UINT* h, const char* what)
             settings::gActiveRenderScale = fit;
         }
     }
-    UINT sw = static_cast<UINT>(cw * settings::gActiveRenderScale + 0.5f) & ~1u, sh = static_cast<UINT>(ch * settings::gActiveRenderScale + 0.5f) & ~1u;
-    if (sw > 16384 || sh > 16384)
+    UINT sw = static_cast<UINT>(cw * BufScaleX() + 0.5f) & ~1u, sh = static_cast<UINT>(ch * BufScaleY() + 0.5f) & ~1u;
+    if (sw > 16384 || sh > 16384 || sw < 2 || sh < 2)
         return false;
-    BPVR_LOG("%s: %ux%u window -> %ux%u buffer (x%.2f)", what, cw, ch, sw, sh, settings::gActiveRenderScale);
+    BPVR_LOG("%s: %ux%u window -> %ux%u buffer (x%.2f wide, x%.2f tall)", what, cw, ch, sw, sh, BufScaleX(), BufScaleY());
     *w = sw;
     *h = sh;
     return true;
@@ -906,13 +952,13 @@ BOOL WINAPI HookedEngineWindowRect(HWND hwnd, LPRECT rect)
 {
     BOOL ok = g_getWindowRectFn(hwnd, rect);
     const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    if (ok && rect && settings::gActiveRenderScale > 1.0f && g_swapChainWindowed.load() && reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + kWindowRectReturn)
+    if (ok && rect && BufEnlarged() && g_swapChainWindowed.load() && reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + kWindowRectReturn)
     {
         const LONG w = rect->right - rect->left, h = rect->bottom - rect->top;
         if (w > 0 && h > 0)
         {
-            rect->right = rect->left + static_cast<LONG>(static_cast<UINT>(w * settings::gActiveRenderScale + 0.5f) & ~1u);
-            rect->bottom = rect->top + static_cast<LONG>(static_cast<UINT>(h * settings::gActiveRenderScale + 0.5f) & ~1u);
+            rect->right = rect->left + static_cast<LONG>(static_cast<UINT>(w * BufScaleX() + 0.5f) & ~1u);
+            rect->bottom = rect->top + static_cast<LONG>(static_cast<UINT>(h * BufScaleY() + 0.5f) & ~1u);
         }
     }
     return ok;
@@ -1014,7 +1060,7 @@ bool InstallPresent()
     //  2. the night vision's shader creation hooks (before the game makes its engine shaders);
     //  3. the other d3d11 hooks (readback, render size, HUD per eye, sun tiles, culling trace) -- they enable their own;
     //  4. Present last, in a pass of its own: as before, nothing presents through us before every installer has run.
-    if (settings::gActiveRenderScale > 1.0f)
+    if (BufEnlarged())
     {
         HookAt(resizeBuffers, reinterpret_cast<void*>(&HookedResizeBuffers), reinterpret_cast<void**>(&g_resizeBuffers), "ResizeBuffers");
         HookAt(createSwapChain, reinterpret_cast<void*>(&HookedCreateSwapChain), reinterpret_cast<void**>(&g_createSwapChain),

@@ -263,9 +263,15 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     ID3D11RenderTargetView* backRtv = nullptr; // (BB-1: this frame's view of the back buffer, released at the end)
     if (FAILED(device->CreateRenderTargetView(backBuffer, nullptr, &backRtv)) || !backRtv)
         return;
+    // FRAME-SEQUENTIAL (2026-12-19; stamp.fullFrame): the one eye fills the whole back buffer -- the whole copy, one region u 0..1.
+    const bool full = stamp.fullFrame;
+    if (full)
+        n = 1;
     // HALF COPY (2026-12-15, review SC-1): with alternating eye only the half rendered this frame is processed -- only it
     // is copied, with 64 pixels of the other half (the edge search / blend read a little across the seam, as before).
-    if (n == 1)
+    if (full)
+        context->CopyResource(g_res.copy, backBuffer);
+    else if (n == 1)
     {
         const UINT hw = bb.Width / 2, margin = hw < 64 ? hw : 64;
         const UINT left = halves[0] == 0 ? 0 : hw - margin, right = halves[0] == 0 ? hw + margin : bb.Width;
@@ -295,10 +301,11 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     ID3D11ShaderResourceView* none[5] = {};
     for (int i = 0; i < n; ++i)
     {
+        // (FRAME-SEQUENTIAL: u 0..1 and the whole width for a full-frame eye)
         const float c[8] = {1.0f / bb.Width, 1.0f / bb.Height, static_cast<float>(bb.Width), static_cast<float>(bb.Height),
-                            0.5f * halves[i], 0.5f * halves[i] + 0.5f, 0.0f, 0.0f};
+                            full ? 0.0f : 0.5f * halves[i], full ? 1.0f : 0.5f * halves[i] + 0.5f, 0.0f, 0.0f};
         context->UpdateSubresource(g_res.constants, 0, nullptr, c, 0, 0);
-        const D3D11_VIEWPORT vp{halfW * halves[i], 0.0f, halfW, h, 0.0f, 1.0f};
+        const D3D11_VIEWPORT vp{full ? 0.0f : halfW * halves[i], 0.0f, full ? static_cast<float>(bb.Width) : halfW, h, 0.0f, 1.0f};
         context->RSSetViewports(1, &vp);
         // 1 edges
         context->PSSetShaderResources(0, 5, none);

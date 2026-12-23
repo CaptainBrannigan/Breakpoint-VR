@@ -103,7 +103,10 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   centred frustum a little wider than it needs, and its exact shape is cropped out when the frame is submitted, so
   the projection is right without stretching. Since 2026-12-18 the rows above what the eyes show aren't rendered at all
   ("Trim unseen rows (two views)", below; on by default, untested).
-- **Alternating-eye rendering (AER):** one eye per frame, with that eye's exact off-centre frustum; the pair shares
+- **Alternating-eye rendering (AER):** (2026-12-20: AER inside two views -- the "Alternating-eye rendering" and
+  "Alternating eye in vehicles" rows -- is REMOVED. AER is now "Stereo method" = "Frame-sequential (no split screen)",
+  below: one eye per frame in the game's own full-screen view. What follows still describes it, and its helper rows act
+  in it.) One eye per frame, with that eye's exact off-centre frustum; the pair shares
   one head pose and goes to SteamVR together (in First Person Head Bone too since 2026-12-14: before that the right eye
   was drawn one frame later in head rotation than its pose, which made AER judder on every head turn). Each frame costs
   about half, but each eye updates at half the rate and its AA is weaker. Its helpers (left column, Alternating eye
@@ -332,8 +335,8 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
     gives it a placeholder and the pass carries on.
   - "Thermal vision in both eyes": the game switches heat vision on for its main view only, so it showed in the left
     eye alone.
-- "Alternating eye in vehicles" switches to AER while you sit in a vehicle. It's off by default: it was the
-  workaround for the headlight crash before the fix above.
+- ("Alternating eye in vehicles", which switched two views to AER while you sat in a vehicle -- the workaround for the
+  headlight crash before the fix above -- was removed 2026-12-20 with the two-view AER.)
 
 ### Frame synthesis (2026-12-19, untested)
 
@@ -410,6 +413,349 @@ Steam Link (see "No SteamVR Motion Smoothing" under Known issues), so the mod ma
     swim with the world or parts of the world stay still.
   - The mod's GPU work has no priority over the game's. When a made frame is still being drawn at the next headset
     frame (the note's "late"), that frame shows it again, or the held image, instead of a new one.
+
+### Stereo method: two images (REMOVED 2026-12-20)
+
+**Removed when frame-sequential was merged to master** (user: "I would like to remove the two view AER and the two image
+(experimental), and merge in the sequential frame rendering to master"). "Two images (experimental)" can no longer be
+chosen: the "Stereo method" row steps over it, and an ini with `StereoMethod=1` is loaded as two views (or as
+frame-sequential one eye a frame if it also had `AlternatingEye=1`), with a "settings: StereoMethod=1 (two images,
+removed) -> ..." line in bpvr.log. Its second output (O2) lives on as the right eye of "Frame-sequential, both eyes per
+frame" (below); the "two images:" log lines about O2 keep their names. **GPU time per view** (described in this section)
+is kept and works with every method. The rest of this section is the branch's description, kept for the record.
+
+Only on the branch `stereo-two-output` (worktree `C:\Dev\VR Mod\Breakpoint\Files-stereo-two-output`). Built
+2026-12-19; not yet deployed or tested in game. **Off by default**: until you pick it, the branch renders exactly as
+master. User: "Get started on the stereo branch, I'll worry about the performance comparisons" (earlier: "a generic
+addition of a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls
+than 1 call at 8k"). The engine side is in FUNCTION_MAP.md, "Two images".
+
+- **What it does.** Normal stereo (two views) already renders each eye as its own engine view, each in one half of the
+  back buffer (3840 x 3625 per eye at render scale 2.0 with the row trim). The 7680 x 4320 image is only the container
+  they're drawn into. "Two images" moves the right eye's view out of that output into an off-screen output of the
+  mod's own. That output is made with the engine's own render-to-texture recipe, the one the Loadout tab's 3D preview
+  uses.
+  - The right eye is then a separate engine output and a separate render. The left eye stays in the main output.
+  - At Present the right eye's finished image is copied into the back buffer's right half, where two views draws it.
+  - Everything after that copy works as before: SMAA, sharpening, the optic's window, the hand-off to SteamVR and the
+    TV.
+- **The same pixels per eye.** The right eye's output is sized to exactly the rows its half renders in two views, so
+  both methods draw the same pixels per eye. What changes is one output holding two views against two outputs with one
+  view each. The design's estimate for this like-for-like step is -5% to +3%; the "gpu time" lines below measure it.
+  This build has neither the exact per-eye frustum nor a one-eye-wide back buffer (see Known limits).
+- **How to switch:** left column, Rendering, **"Stereo method"** (right under "Engine stereo").
+  - "Two views in one image" is the default: normal stereo as before.
+  - "Two images (experimental)" is the new method.
+  - It applies at once: stereo is set up again at the next frame, as when AER is switched. That one frame isn't shown.
+  - The key is `StereoMethod` (0 / 1 / 2) in `bpvr_settings.ini`. 2 is "Frame-sequential (no split screen)" (2026-12-19,
+    see its own section below); unlike the other two it needs a restart.
+  - With "Alternating eye" on, AER runs as before with one view, and two images waits until AER is off.
+- **The row's note** ("O2" is the mod's second output):
+  - "two views in one image";
+  - "two images: waiting for O2's image";
+  - "two images: right eye W x H, check plausible" (or "SUSPECT", "skipped" or "not read": the one-off image check in
+    the test below);
+  - "two images: not with AER (one view)";
+  - "two images: DXGI a vs b, not composed";
+  - "two images off: why (two views used)".
+- **When it can't work, two views take over for the rest of the session.** The note and the log say why. The reasons:
+  - the engine function it calls doesn't match this build of the game;
+  - the game's frame callback isn't running;
+  - the output can't be made, or was already made 4 times this session (it is made once per level at most);
+  - its image isn't found for 30 frames in a row;
+  - that image can't be copied into the back buffer.
+
+  A frame without a right eye isn't shown: the headset keeps the last pair, so the right eye never freezes.
+- **What it does to the game.**
+  - Its one new engine call (CreateOutput) runs at most once per level. The call is guarded and logged, and its first
+    bytes are checked against this build of the game first.
+  - Everything else uses the calls normal stereo already makes, once per set-up. Per frame it only writes data, as
+    normal stereo does.
+  - Menus, flat cutscenes, AER and a method switch park the second output: no views and size 0, so the engine skips it.
+    It comes back at the next set-up.
+  - While the Loadout preview (or any other engine output) renders, stereo steps down to the flat screen as before.
+
+**GPU time per view** (left column, Diagnostics, "Log GPU time per view"; on by default on this branch, whichever stereo
+method is picked). This measures the comparison:
+
+- The mod writes a GPU timestamp before and after every command list the game executes, and around its own Present-side
+  work. Each one is read back 3 frames later, so the profiler never waits on the GPU.
+- Each command list is tagged with the eye it draws.
+- Every 10 s, two "gpu time" lines go into bpvr.log (Log level "events"). The row's note shows "frame X ms: shared X, L
+  X, R X, 8K X, gaps X".
+- Turning the row off stops the timestamps. With two images the lists are still tagged, because the right eye is
+  captured by those tags.
+- It costs two timestamps per command list and a few reads per draw. If it can't make its queries, the log says "gpu
+  time: queries could not be made (...) -- off for this device".
+
+**The first line** reads `gpu time (10.0 s, <method>, N frames timed, N not ready, N dropped): frame X ms = shared X
+(before the views X, between X, after X) + left X + right X + back-buffer composite lists X + gaps X (...) + present
+side X (capture X, compose X, passes X, publish X, other X, Present X); 8K-only X, two-image copies X`. All values are
+ms per frame, averaged over the frames of those 10 s that used the most common method: "two views in one image", "two
+images", "AER" or "flat". In AER and flat, "left" reads "view".
+
+- **frame:** the GPU's time from one Present to the next, idle included. It is the sum of the terms after "=".
+- **left / right:** each eye's own command lists. The eye is found from the view the game's renderer was drawing, and
+  exactly from the TAA pass's view. In two images, work in the right eye's output that has no eye tag counts as right
+  too.
+- **shared:** command lists not tied to an eye: the once-a-frame work and anything the tags miss. It is split by where
+  it ran: before the eyes' lists, between them, or after them.
+- **back-buffer composite lists:** the game's draws into the 7680-wide back buffer (the HUD and final composites).
+- **gaps:** the immediate context's own work and GPU idle between the lists. High gaps mean the GPU waits for the CPU,
+  and then fewer pixels won't make the frame faster.
+- **present side:** the mod's own Present work.
+  - capture and compose: two images' copies of the right eye;
+  - passes: SMAA, sharpening and the optic's window;
+  - publish: the copy for SteamVR;
+  - other: the rest of the mod's Present work;
+  - Present: the real Present, where Windows copies the back buffer into the window.
+- **8K-only** = the back-buffer composites + publish + Present: the most a one-eye-wide back buffer could save.
+- **two-image copies** = capture + compose: what two images adds in copies.
+
+**The second line** counts, per frame:
+
+- the command lists, all and per eye;
+- the G-buffer binds per eye (left and right should match);
+- how often the two ways of finding the eye agree ("the render-path view = the TAA run's view in N of N"). Agreement in
+  nearly every list means the per-eye split can be trusted;
+- for two images: the second output's lists, "draws into its image", and "capture at the switch X of Y frames";
+- the game's deferred-present byte.
+
+**Known limits** (expected in this first build):
+
+- **The right eye most likely has no game HUD**, because the game lays its HUD out for the window's output. The
+  per-eye HUD shift doesn't reach it either. The VR HUD panels are SteamVR overlays and aren't affected.
+- **The mod's per-eye features aren't re-keyed** for an eye that has its own output and now renders first (the
+  second output is drawn before the main one). This build does three things for the right eye:
+  - its output's own TAA object is hooked, so DLSS / DLAA reach the right eye. Keep "TAA history per eye" on;
+  - its anti-aliasing mode and DLSS render scale follow the main output's;
+  - the profiler tags its lists.
+
+  Untested or likely wrong in the right eye: the NVG lens cut and thermal, the HUD per eye, VRS (off by default), "AO:
+  eye's frustum", sun tiles, frame synthesis (off by default) and the culling trace.
+- **No exact per-eye frustum yet.** Each eye still renders the centred, slightly wider frustum two views uses, cropped
+  at submit. That (milestone 4) is the change expected to pay off. It only helps if the right eye culls with its own
+  depth, which is still unknown.
+- **The 8K container stays.** The back buffer is still 7680 wide, with its right half now filled by the copy. So the
+  8K-only costs are the same in both methods. A one-eye-wide back buffer is milestone 5.
+- The eyes may differ in brightness or fog: the right view isn't the primary one in its output, and its output has the
+  engine's default scene settings. In the right eye, water may lag and objects may pop in near the edges.
+- Two images uses an estimated 0.3-0.5 GB more video memory, for the second output's own targets.
+- Untested in vehicles, conversations, cutscenes, after level loads and in coop.
+
+**Test** (Log level at least "events"; "Log frame timing", "Log GPU time per view" and "TAA history per eye" on). Build
+with `src\dll\build.ps1` in the branch worktree and deploy it as usual.
+
+1. "Stereo method" = "Two views in one image" (the default). Stand still for 60 s, then move for 60 s.
+   - The picture is as before.
+   - The log has "engine outputs: 1 window, 0 off-screen (0 of them ours)".
+   - The "gpu time" lines come every 10 s, with left and right about equal and "the render-path view = the TAA run's
+     view in N of N" close to all of them.
+   - Note the "frame timing (5.0 s, AER off)" fps.
+2. Switch to "Two images (experimental)".
+   - Within a frame or two:
+     - "stereo: method switched to Two images (experimental)";
+     - "two images: our second output O2 ... made" (once per level);
+     - "stereo ON (two images): ...";
+     - "engine outputs: 1 window, 1 off-screen (1 of them ours)";
+     - "TAA per eye: our second output's TAA object ... hooked".
+   - Within a few frames: "two images: O2's image is ... -- the right eye's source", then "two images: right eye source
+     ..., hold texture made".
+   - Within about 2 s: "two images: image check: ... -- plausible".
+   - In the headset you should see both eyes; the right eye's game HUD is expected to be missing.
+   - In the game folder, look at `bpvr_twoimages_left.bmp` and `bpvr_twoimages_right.bmp`: the same rows of both eyes,
+     at a quarter size.
+3. Stand still for 60 s and move for 60 s in the same spot as step 1. Every 10 s:
+   - "two images (10 s): O2 ... listed 1 (+0x958), 1 view(s) ..., graph view index (+0x7C): second 0, main 1" (the
+     right eye's output is drawn first);
+   - "two images (10 s): right eye composed N times (N from the capture at the switch, ...)", mostly from the capture;
+   - the "gpu time" lines with "two images", right above 0, and "capture at the switch" in nearly every frame.
+4. Open a menu (flat) and close it. Expect "two images: O2 ... parked (...)", then "stereo ON (two images)" again with
+   no new "made" line. On the Loadout tab, stereo steps down to flat as before.
+5. Turn AER on: O2 is parked and AER runs as before ("gpu time (..., AER, ...)"). Turn AER off: two images again.
+6. Try a conversation, a cutscene, a vehicle, a fast travel or a level load. Stereo should stay on or come back as it
+   does with two views. After a load, "O2 ... is gone ..." followed by a new "made" line is fine.
+7. Switch back to "Two views in one image". Expect "parked", the old "stereo ON: main view ... + second view ..." line
+   and step 1's picture.
+8. Play for about 5 minutes with no fault (`bpvr_crash.log` empty).
+
+Send bpvr.log and the two BMPs. For the comparison, the "gpu time" and "frame timing" lines of steps 1 and 3 are the
+ones to compare. These mean the right eye's source needs another look:
+
+- a "two images off for this session: ..." line;
+- a "SUSPECT" image check;
+- "draws into its image 0.00 a frame" (unless the game writes that image by a copy rather than a draw).
+
+### Stereo method: frame-sequential, no split screen (experimental; this is AER now)
+
+**Merged to master 2026-12-20** (user: "I would like to remove the two view AER and the two image (experimental), and
+merge in the sequential frame rendering to master"). It replaces the old two-view AER: **AER now means this method**. An
+ini with `AlternatingEye=1` (the removed "Alternating-eye rendering" row) and two views is moved to it at load (bpvr.log:
+"settings: AlternatingEye=1 -> frame-sequential one eye a frame"); the first launch after updating already gets the
+window-size buffer. The text below is the branch's (the "Alternating eye" toggle it names no longer exists).
+
+Written on the branch `stereo-two-output` 2026-12-19; built with build.ps1 (`src\dll\build\dxgi.dll`, 3,369,472
+bytes, 2026-12-19 20:02), not deployed, not tested in game. **Off by default**: "Two views in one image" stays the
+default and behaves as master. User: "Build it so the split screen call path is completely disabled and we get two
+render targets, one for each eye, at the game's native 4k resolution. There should be no element of the split screen
+code from the engine tainting the pipeline". The engine side is in FUNCTION_MAP.md, "Frame-sequential (no split
+screen)".
+
+- **What it does.** Classic frame-sequential stereo, as in the MOHW and AvP mods: one eye per game frame, each a normal
+  full-screen render of the game's own main view.
+  - None of the engine's split-screen path is used: no second view (no CreateView / AddView), no viewport mode 4 on the
+    view or its scene, no view rectangle, no second output, no SetOutputSize. The main view keeps the game's own mode
+    and rectangle.
+  - Each frame, the mod writes only the eye's pose and its exact projection (vertical FOV, aspect scale, off-centre,
+    min aspect, near clip) and calls the game's UpdateMatrices on the main view once, as AER does.
+  - At each Present the whole back buffer (that eye) is copied into that eye's own texture: two render targets, one per
+    eye. When the right eye of a pair arrives, both go to SteamVR as **two separate textures**: Submit per eye with its own
+    texture, bounds 0..1 and its render pose.
+  - The window (TV) shows the left eye.
+- **Native resolution.** With this method the render scale isn't applied: the swap chain is the window's size,
+  3840 x 2160 on a 4K window. Each eye is a full 3840 x 2160 frame.
+- **How to switch:** left column, Rendering, **"Stereo method"** = **"Frame-sequential (no split screen)"** (key
+  `StereoMethod` = 2). **Restart the game after choosing it.** The render scale is latched at startup, so the
+  window-size buffer only comes at the next launch. (2026-12-19 review) In a session that started at a render scale above
+  1 the method doesn't start: stereo stays flat, the row's note says "frame-sequential: restart the game (render scale
+  x2.00 this session ...)" and the log says why every 30 s -- it would otherwise render each eye at 7680 x 4320, which is
+  neither native 4K nor a fair comparison. Switching back to two views in a session that started in this method gives
+  two views at render scale 1 (1920 per eye) until the next launch; the row's note says so.
+- **If the right-eye textures fail** (made on the game's device or opened on the SteamVR worker's), the method goes off
+  and stereo goes flat with an error line ("frame-sequential off: ...") instead of a frozen headset image. Choosing
+  another method and back retries; a restart is the sure way.
+- **It is one eye a frame**, so everything that follows "Alternating eye" follows it too: the exact per-eye projection,
+  TAA history per eye, DLSS per eye, the per-eye motion vectors, the HUD placed per eye, the sun tile and AO fixes, the
+  GPU readback waits. (2026-12-20: the "Alternating eye" toggle is gone; the rows left in the "Alternating eye (AER)"
+  group act in this method.)
+- **Pixel density.** Each eye's 3840 pixels cover its horizontal tangent span and its 2160 rows the vertical span, which
+  is about as large. On a Quest 3 that is about 1.85x denser horizontally than vertically: about 1920 pixels per tangent
+  across but about 900 per tangent up and down -- below the panel's own (about 1000) and well below two views at render
+  scale 2 (4320 rows). Expect it to look softer vertically than 8K two views for that reason alone, not because of split
+  screen; keep that in mind in the comparison. The aspect scale written is then near 0.47 (never tried in the engine
+  before). An eye-shaped swap chain (for example about 2160 x 2580) would keep it near 1 -- not built.
+- **The main view must fill the output.** The projection follows the view's pixel rectangle; the image submitted is
+  the whole back buffer. If the game ever renders the view smaller than the output (not seen so far), the log says
+  "frame-sequential: the main view renders WxH, not the output's ..." and the headset image is squashed while it lasts.
+- **Known limits:**
+  - The game's 2D HUD is laid out in pixels for 16:9 and is shown over the eye's nearly square field, so it looks
+    horizontally squeezed. Not fixed in this build.
+  - Frame synthesis isn't available with this method (its row note says "not with Frame-sequential (two textures)").
+  - The NVG lens circles and the optic's dot and window are corrected to stay round in angle (a 16:9 frame over a square
+    field); untested.
+  - Each eye renders at half the game's frame rate, as in AER.
+
+**Test** (Log level at least "events"; "Log GPU time per view" on). The branch build is `src\dll\build\dxgi.dll`
+(rebuild with `src\dll\build.ps1`; `src\dll\shaders\build_nvg_cut.cmd` only if the shaders change again: the two new
+headers are already generated). Copy it into the game folder yourself; the master build there doesn't have this method.
+
+1. Set "Stereo method" to "Frame-sequential (no split screen)", quit and relaunch the game.
+2. In bpvr.log expect:
+   - "settings: ... (render scale 1.00 this session (Stereo method Frame-sequential: render scale not applied, ...))";
+   - no "CreateSwapChain: ... window -> ... buffer" line;
+   - "hand-off slots made: 3840x2160 ... + right-eye textures";
+   - "frame-sequential: eye textures made 3840x2160";
+   - "stereo ON (frame-sequential, no split screen): main view ... alone on output ... (1 view, ...); one eye a frame at
+     3840x2160 (native). NOT done: no second view (none created this session), no mode 4 (view mode X, scene mode Y --
+     the game's), no rect (0.000 0.000 1.000 1.000 -- the game's), no render-scale buffer, no second output (O2 none)".
+3. Every 10 s:
+   - "frame-sequential (10 s, game)": view and scene modes never 4 ("4 = split screen: never seen"), rect 0 0 1 1,
+     1 view on the main output, eyes/s about the game's fps;
+   - "frame-sequential (10 s, headset)": pairs about fps / 2, few right eyes without their left, and each eye's image age;
+   - "gpu time (..., frame-sequential (no split screen), ...)".
+4. In the headset: correct depth (eyes not swapped), both eyes sharp, the HUD per eye, round NVG lens circles, a round
+   scope window and dot, SMAA / sharpening if on. The TV steadily shows the left eye.
+5. Live switch in a session started in frame-sequential: frame-sequential -> two views -> frame-sequential. Expect
+   "stereo: method switched ...", two views (note "render scale x1.00 this session ..."), then "stereo ON
+   (frame-sequential ...) ... an earlier one 0x... kept out of every output". In a session started at render scale 2.0,
+   choosing frame-sequential stays flat with "frame-sequential not started: ... restart the game".
+6. Menus, a death, a vehicle, a cutscene, in and out.
+7. Compare the "gpu time" lines and the fps against two views at render scale 2.0 (the A/B; each needs its own launch,
+   since the render scale is latched). How to read it:
+   - Two views at render scale 2.0 render both eyes in one game frame: a 7680 x 4320 buffer, each eye 3840 x 4320.
+     Frame-sequential renders one eye per game frame at 3840 x 2160, so a stereo pair takes two game frames.
+   - Compare stereo pairs per second, not raw fps: two views' fps against the "pairs published" rate of the
+     "frame-sequential (10 s, headset)" line (about fps / 2). The GPU time of one frame-sequential frame is one eye's.
+   - Each frame-sequential eye has half the rows of a two-view eye at render scale 2.0 (see Pixel density), so it costs
+     less and looks softer for that reason alone. The pixels per pair are half of two views', so a faster pair rate is
+     expected from that alone. If the pair rate isn't faster, the limit is per-frame work (CPU, game thread, draw
+     submission) that frame-sequential pays twice per pair, not split screen. If the GPU time per eye drops by much more
+     than the pixel count explains, that points at split screen itself.
+   - Each eye's image is older in frame-sequential (see "image age" per eye in the headset line); judge smoothness with
+     that in mind.
+
+### Stereo method: frame-sequential, both eyes per frame (experimental)
+
+Merged to master 2026-12-20 with frame-sequential one eye a frame (above). Written on the branch `stereo-two-output`
+2026-12-20; built with build.ps1 (`src\dll\build\dxgi.dll`, 3,380,224
+bytes, 2026-12-20 10:58), not deployed, not tested in game. Off by default. User: "For frame sequential can you easily
+add both eyes rendered in the same frame? That was my original intention. But frame sequential AER performs better than
+two view AER by nearly 10 fps". The engine side is in FUNCTION_MAP.md, "Frame-sequential, both eyes per frame".
+
+- **What it does.** The two earlier experiments combined:
+  - **Left eye:** the game's main view, exactly as in "Frame-sequential (no split screen)". It is alone on the main
+    output and keeps the game's own viewport mode and rectangle (no mode 4, no rect, no second view there). It renders
+    the whole buffer.
+  - **Right eye:** our own second view, alone in our own off-screen output O2. This is the "Two images" machinery: the
+    engine's render-to-texture recipe, CreateOutput once per level, parked in menus, made again after a level load. O2
+    has exactly the main buffer's size.
+  - **Every game frame renders both eyes** from the same head pose (no alternation, no AER pairs). Each eye gets its
+    exact frustum.
+  - **At Present** the back buffer is the left eye and O2's final image is the right eye. The right eye is copied at the
+    switch from O2's command lists to the main output's, as in two images. SMAA, sharpening and the optic's window run
+    for each eye.
+  - **To SteamVR** both go as two separate textures, as frame-sequential does. The window (TV) shows the left eye.
+- **How to switch:** left column, Rendering, **"Stereo method"** = **"Frame-sequential, both eyes per frame"** (key
+  `StereoMethod` = 3). **Restart the game after choosing it** (as frame-sequential: the window-size buffer is latched at
+  startup; in a session started at a render scale over 1 it stays flat and says to restart).
+  - "Frame-sequential: two-view eye size" applies to it too: next launch, each eye at two-view's eye size, e.g.
+    3840 x 4320 on a 4K window at render scale 2.0. O2 follows the main buffer's size.
+- **Not one eye a frame** (the AER rows don't apply unless it fell back, below). TAA history
+  needs no per-eye juggling here: each eye has its own output and its own TAA object (O2's is hooked as in two images).
+  DLSS / DLAA, the motion vectors and the HUD key the right eye by its view, as in two images.
+- **Fallback:** if O2 can't be had or its image can't be used, the method falls back to frame-sequential one eye a
+  frame for the session, with a log line and the row note "both eyes off (...): one eye a frame". The cases are: two
+  images' failures (CreateOutput's bytes, a fault, 4 creations); no right-eye image for 30 frames in a row; an image
+  that isn't the back buffer's size or format.
+- **Known limits (same as two images):**
+  - **The game's HUD is in the left eye only.** The game lays its HUD into the window output, so O2's image has none.
+  - O2's post settings (exposure / grade) may differ slightly from the main output's. O2's AA mode and fixed render
+    scale are mirrored from the main output.
+  - Water may lag in the right eye.
+  - The NVG lens stencil's "first drawn = left" assumption may be reversed: O2 renders before the main output. Use
+    "swap eyes" if the lens circles are swapped.
+  - VRS (off by default) and the AO frustum fix (it isn't made while the two eyes' exact frusta differ) are untested here.
+  - Frame synthesis isn't available (two textures).
+
+**Test** (Log level at least "events"; "Log GPU time per view" on). Copy `src\dll\build\dxgi.dll` into the game folder
+yourself.
+
+1. Set "Stereo method" to "Frame-sequential, both eyes per frame", quit and relaunch.
+2. In bpvr.log expect, within a few frames of the first stereo set-up:
+   - "two images: our second output O2 ... made (CreateOutput GRB.exe+60C200 ..., 3840x2160 ...)" (the main buffer's size);
+   - "stereo ON (frame-sequential, both eyes per frame): LEFT eye = main view ... alone on output ... (1 view, output
+     3840x2160, view mode X, scene mode Y, rect 0.000 0.000 1.000 1.000 -- the game's: no mode 4, no rect, no second view
+     there); RIGHT eye = our second view ... alone on O2 ... (1 view, ..., 3840x2160, primary 0, ...); both eyes every
+     frame from one pose, 3840x2160 each; AddView ok, main camera re-applied ok, first-time setup run";
+   - "TAA per eye: our second output's TAA object ... hooked";
+   - "two images: O2's image is ... (3840x2160 ...) -- the right eye's source", then "two images: right eye source ...
+     hold texture made";
+   - "frame-sequential: eye textures made 3840x2160", "hand-off slots made ... + right-eye textures";
+   - "frame-sequential both eyes: image check: right eye mean ..., left eye mean ... -- plausible"; look at
+     bpvr_twoimages_left.bmp / bpvr_twoimages_right.bmp next to the DLL (both eyes, slightly offset).
+3. Every 10 s:
+   - "frame-sequential, both eyes per frame (10 s, game)": "BOTH eyes each", main view / scene mode never 4, rect
+     0 0 1 1, main output 1 view, O2 1 view at the main size, both eyes' vFOV / off-centre (mirror images
+     horizontally);
+   - "frame-sequential both eyes (10 s, Present)": the right eye from O2 in nearly every frame, mostly "from the capture
+     at the switch", few frames without one;
+   - "frame-sequential, both eyes per frame (10 s, headset)": left = right = pairs published = the game's fps;
+   - "two images (10 s): O2 ... listed 1, 1 view(s) ...";
+   - "gpu time (..., frame-sequential, both eyes per frame, ...)": left and right per eye, plus capture and the copies.
+4. In the headset: correct depth, both eyes at the full buffer size, both eyes from one frame (no AER doubling on fast
+   turns), the HUD in the left eye only, scope window per eye.
+5. Compare fps against frame-sequential one eye a frame and two views (each its own launch). Report any
+   "fall back" / "one eye a frame" line.
 
 ### View profiles
 
@@ -754,6 +1100,11 @@ Right column, Reload.
   seats within "Seats within".
 - "No game reload animation": the game's reload animation is dropped at its source; the reload itself (ammo,
   replication) still runs and ends when the magazine seats.
+- "Block automatic reload on empty" (default on; works in every profile, not in a vehicle or a menu): the game no longer
+  reloads by itself when the gun runs dry. It reloads when you ask: X (or a pad / grip slot reload action) or the manual
+  reload. While the gun in your hands is empty the trigger is held back from the game (the game reads a trigger pull on an
+  empty gun as a reload), and the game's own per-weapon-class automatic reload switch is held off (put back when the row
+  is turned off).
 
 ### Grip Slots
 
@@ -1418,6 +1769,9 @@ Diagnostics, all in the dashboard:
   - Phone watch and hand item browser (2026-12-19, untested): "Phone watch (log)", "Phone watch: arm now", "Phone test
     T1" to "T4", "Hand item", "Hand item: show method", "Hand item: bring it in front of me" and "Write hand item list
     (bpvr_hand_items.txt)". See "Phone watch and hand item browser" below.
+  - "Log GPU time per view" (2026-12-19, branch `stereo-two-output` only; on): every 10 s two "gpu time" lines with the
+    frame's GPU time split into shared work, each eye's, the 8K-only work and the mod's Present-side copies. See "Stereo
+    method: two images" under Features.
 - **Left column, HUD:** "Write UI list (bpvr_ui.txt)", "Find UI players (memory scan)".
 - **Centre column, Skeleton tools:** "Bone motion log (test)", "Write mesh list (bpvr_meshes.txt)", "Skeleton viewer
   (left hand)", "Write bone list (bpvr_bones.txt)".
@@ -1635,6 +1989,55 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
    immediate context around the command list that carries it (NVIDIA's NGX takes no other).
 
 ## Versions
+
+### Stereo method at launch, frame-sequential from render scale (2026-12-23)
+- **Stereo method is fixed at launch** (like render scale): a dashboard change shows "restart the game to switch" and applies at
+  the next start. (A live switch in the character menu was followed by a driver crash; every method needs its own swap-chain size.)
+- **Frame-sequential sizes each eye from Render scale** in two-view's eye shape: width x scale / 2, height x scale -- the same
+  pixels per eye as two views at the same scale (3840x4320 at 2.0 on a 4K window). The "two-view eye size" toggle is gone.
+- **Game supersampling** was tried again and dropped: at render scale 1.0 + supersampling 2.0 the picture looked worse than
+  render scale 2.0 at the same cost. A value above 1.00 left in GRB.ini is reset at launch.
+
+### Frame-sequential merged, two-view AER and two images removed (2026-12-20)
+User: "I would like to remove the two view AER and the two image (experimental), and merge in the sequential frame
+rendering to master". Built (`src\dll\build\dxgi.dll`, 3,406,336 bytes, 0 warnings), not deployed, untested.
+- **"Stereo method"** (left column, Rendering) on master: "Two views in one image" (the default, unchanged, row and
+  column trim as before), "Frame-sequential (no split screen)" (one eye a frame in the game's own full-screen view, each
+  eye its own texture: **this is AER now**) and "Frame-sequential, both eyes per frame" (the right eye in the mod's own
+  off-screen output). Both frame-sequential methods need a restart (the window-size buffer is latched at launch). New rows
+  with them: "Frame-sequential: two-view eye size", "DLSS in AER: stretch object motion" and "Log GPU time per view"
+  (Diagnostics; the "gpu time" lines). See the three "Stereo method" sections under Features.
+- **Removed:** "Two images (experimental)" (stepped over in the row; `StereoMethod=1` loads as two views), the two-view
+  AER ("Alternating-eye rendering", `AlternatingEye`) and "Alternating eye in vehicles" (`AerInVehicles`). The other rows
+  of the "Alternating eye (AER)" group stay and act in frame-sequential one eye a frame.
+- **Your settings:** an ini with `AlternatingEye=1` and two views is moved to frame-sequential one eye a frame at load
+  (bpvr.log "settings: AlternatingEye=1 -> frame-sequential one eye a frame"), so AER users keep AER -- at the window's
+  size per eye unless "Frame-sequential: two-view eye size" is on. `AlternatingEye=0` users stay on two views.
+- **Vehicles:** two views no longer switch to AER in a vehicle. The helicopter crash that switch once avoided is covered
+  by "Stereo Headlight Null Skip"; report any vehicle crash in two views.
+- **Test:**
+  1. An ini with `AlternatingEye=1`, `StereoMethod=0`: launch; expect the migration line, "stereo ON (frame-sequential, no
+     split screen)" and the "frame-sequential (10 s, game / headset)" lines; the dashboard row reads "Frame-sequential
+     (no split screen)".
+  2. Two views (`StereoMethod=0`, no AlternatingEye): unchanged picture; "Trim unseen rows" and "Trim unseen columns"
+     (right eye / both eyes) as before, their notes and the "row trim" / "column trim" lines unchanged; NVG lens circles
+     in place with column trim on.
+  3. Step the "Stereo method" row with < and >: it goes 0 -> 2 -> 3 -> 0, never to an empty name.
+  4. Frame-sequential both eyes: the both-eyes test in its section (O2 made, image check plausible, both eyes per frame).
+  5. Live switches in a frame-sequential launch: frame-sequential -> two views -> both eyes -> one eye a frame; each
+     sets stereo up again with no crash.
+  6. Menus, a vehicle (two views and frame-sequential), a cutscene, a level load.
+
+### Block automatic reload on empty (2026-12-20, untested)
+- New row "Block automatic reload on empty" (Reload group, `BlockAutoReload`, default on). The game's reload decision
+  (GRB.exe+34FDD10, the function the Nexus "no automatic reload" patch edits) starts an unasked reload only on an empty gun,
+  in two ways; both are stopped without touching game code: the trigger is held back from the game while the gun in the
+  hands is empty, and the game's automatic reload bytes in its gameplay options object are held at 0.
+- Log: `auto reload on empty: the gun is empty ... the trigger is held back`, `auto reload on empty: blocked (no reload
+  asked for): the trigger pulled on the empty gun`, `auto reload on empty: reload allowed -- X pressed`, `the gun has rounds
+  again`, and once per session `the game's automatic reload bytes ... read a b c` (plus `set to 0: blocked` when they were set).
+- Limits: the counts read are the main gun's (slot 0): with an underbarrel launcher selected and the rifle empty, its
+  trigger is held back too. An empty gun gives the game no trigger pull, so no dry-fire sound if the game has one.
 
 ### Shoulder-swap block: cover only (2026-12-20, untested)
 - "Block automatic shoulder swaps" no longer guards the controller-state memory all the time (that cost ~900 exceptions a

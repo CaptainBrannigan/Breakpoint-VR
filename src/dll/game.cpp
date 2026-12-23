@@ -23212,13 +23212,91 @@ void WorldFrame(uintptr_t entity, uintptr_t owner, bool haveGun)
             {
                 settings::gInVehicle = aerVehicle;
                 since = 0;
-                BPVR_LOG("vehicle: %s (input set %d): %s", aerVehicle ? (actionSet == 8 ? "flying the drone" : "in a vehicle") : "left (no parent)", actionSet,
-                         !settings::kAerInVehicles || settings::kAlternatingEye ? "rendering unchanged"
-                                                                                : (aerVehicle ? "alternating eye on" : "alternating eye back off"));
+                // (2026-12-20, frame-sequential merged to master: "Alternating eye in vehicles" removed -- rendering never switches here)
+                BPVR_LOG("vehicle: %s (input set %d): rendering unchanged", aerVehicle ? (actionSet == 8 ? "flying the drone" : "in a vehicle") : "left (no parent)",
+                         actionSet);
             }
         }
         else
             since = 0;
+    }
+}
+
+// BLOCK AUTOMATIC RELOAD ON EMPTY (2026-12-20, user: "I would like you to create a toggle blocking automatic reloads on
+// empty"; settings::kBlockAutoReload; FUNCTION_MAP "Block automatic reload on empty"). The player's reload decision,
+// GRB.exe+34FDD10 (called by GRB.exe+354C470, the player weapon state's reload step, from its update GRB.exe+353E140), starts
+// a reload when X is pressed (input 0x5F) and, only while the gun is empty (the state's +0x94 magazine and +0x98 chamber
+// copies, refreshed by GRB.exe+21449E0 right before it -- the cmp at GRB.exe+34FDD2F the Nexus "no automatic reload" patch
+// jumps over), when either: (a) the byte [[GRB.exe+5B544C8] + 0xAB + class] is set (class = the weapon data's vt+0x148,
+// 0..2; the gameplay options object, ctor GRB.exe+2010A90, vtable GRB.exe+47FD4F0 -- nothing else in the image reads those
+// three bytes), or (b) the trigger is pulled (input 0x60, bound to RT). The copies can't be held from outside (rewritten on
+// the game thread each update), and no game code is patched: (a) here -- the three bytes held at 0 (heap data; the game's
+// values remembered and put back when the setting goes off); (b) AutoReloadHoldTrigger below, at the XInput poll.
+void AutoReloadOptionFrame()
+{
+    constexpr uintptr_t kOptsGlobal = 0x5B544C8, kOptsVt = 0x47FD4F0, kAutoBytes = 0xAB;
+    static uintptr_t loggedFor = 0, savedFor = 0;
+    static uint8_t saved[3] = {};
+    static bool haveSaved = false, vtLogged = false;
+    static int logs = 0;
+    uintptr_t p = 0, vt = 0;
+    if (!Read(Base() + kOptsGlobal, &p) || !p)
+        return;
+    if (!LikelyHeap(p) || !Read(p, &vt) || vt != Base() + kOptsVt)
+    {
+        if (!vtLogged)
+        {
+            vtLogged = true;
+            BPVR_LOG("auto reload on empty: the gameplay options object [GRB.exe+5B544C8] = %p doesn't check out (vtable GRB.exe+%llX, not +47FD4F0): its "
+                     "automatic reload bytes are left alone (the trigger is still held back on an empty gun)",
+                     reinterpret_cast<void*>(p), vt >= Base() ? static_cast<unsigned long long>(vt - Base()) : 0ull);
+        }
+        return;
+    }
+    uint8_t b[3] = {};
+    if (!ReadBytes(p + kAutoBytes, b, sizeof(b)))
+        return;
+    if (p != loggedFor)
+    {
+        loggedFor = p;
+        BPVR_LOG("auto reload on empty: the game's automatic reload bytes (options %p +0xAB, per weapon class 0 / 1 / 2) read %u %u %u; setting %s",
+                 reinterpret_cast<void*>(p), b[0], b[1], b[2], settings::kBlockAutoReload ? "on (held at 0)" : "off");
+    }
+    if (p != savedFor)
+    {
+        savedFor = p;
+        haveSaved = false;
+    }
+    if (settings::kBlockAutoReload)
+    {
+        if (!(b[0] | b[1] | b[2]))
+            return;
+        for (int k = 0; k < 3; ++k)
+            if (b[k] || !haveSaved)
+                saved[k] = b[k];
+        haveSaved = true;
+        const uint8_t zero[3] = {};
+        const bool ok = WriteBytes(p + kAutoBytes, zero, sizeof(zero));
+        if (logs < 50)
+        {
+            ++logs;
+            BPVR_LOG("auto reload on empty: the game's automatic reload (class bytes %u %u %u) %s", b[0], b[1], b[2],
+                     ok ? "set to 0: blocked (the game's values come back when the setting is off)" : "NOT written (the write failed)");
+        }
+    }
+    else if (haveSaved)
+    {
+        haveSaved = false;
+        uint8_t back[3];
+        for (int k = 0; k < 3; ++k)
+            back[k] = b[k] ? b[k] : saved[k];
+        const bool ok = WriteBytes(p + kAutoBytes, back, sizeof(back));
+        if (logs < 50)
+        {
+            ++logs;
+            BPVR_LOG("auto reload on empty: setting off -- the game's automatic reload bytes %s (%u %u %u)", ok ? "put back" : "NOT put back (the write failed)",
+                     back[0], back[1], back[2]);
+        }
     }
 }
 
@@ -23272,6 +23350,7 @@ void GunSystemsFrame(uintptr_t entity, bool haveGun, const GunPath& gun, bool gu
     ScopeGlassFrame(haveGun ? gun.ent : 0); // SCOPE GLASS
     ReloadTraceFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // RELOAD TRACE
     ReloadActionFrame(haveGun ? gun.item : 0, haveGun ? gun.comp : 0, haveGun ? gun.ent : 0, entity); // the player's ids: STACK CATCH / SigFindAction
+    AutoReloadOptionFrame(); // BLOCK AUTOMATIC RELOAD ON EMPTY (2026-12-20): the options' automatic reload bytes
     // TOGGLE WATCH (magazine piece, ADS high-res). (2026-12-15 review game-1 F9: logging only -- it re-read ~200 objects a frame
     // under g_ikMutex and logged bursts of ~1,250 lines; now behind the Diagnostics toggle "Watch flag flips + fire trace",
     // default off. Turned on, its first frame clears the watch list so it is built fresh: no diff against values from long ago.)
@@ -27195,6 +27274,54 @@ bool ManualReloadPad(bool* pressReload)
 {
     *pressReload = GetTickCount64() < g_reloadPressUntil.load(std::memory_order_relaxed);
     return g_reloadBlockFire.load(std::memory_order_relaxed);
+}
+
+// BLOCK AUTOMATIC RELOAD ON EMPTY, (b) the trigger (2026-12-20, user: "I would like you to create a toggle blocking automatic
+// reloads on empty"; AutoReloadOptionFrame above has the decision GRB.exe+34FDD10): with the gun in the hands empty -- slot 0's
+// magazine and chamber 0, and the weapon component's record of rounds in the gun 0 (or unread: a reserve-fed gun with rounds
+// fails this) -- the decision reads the trigger (input 0x60 on RT) as a reload. RT is held back from the game while that holds,
+// so only X (0x5F: your X, the pad / slot reload actions, the manual reload's tap) reloads. An empty gun has nothing to fire.
+// Off: a menu page, a scene (and, in AddVrPad, a vehicle). XInput poll thread: reads only, its own statics.
+bool AutoReloadHoldTrigger(bool rt, bool x)
+{
+    static bool wasEmpty = false, wasRt = false, wasX = false;
+    static int logs = 0;
+    int m = 0, c = 0, l = -1;
+    const int page = MenuPageId();
+    const bool empty = settings::kBlockAutoReload && (page == 0 || page == -1) && !settings::gSceneView && hudsrc::HeldGunRounds(&m, &c, &l) &&
+                       m == 0 && c == 0 && l <= 0;
+    if (logs < 300)
+    {
+        if (empty && !wasEmpty)
+        {
+            ++logs;
+            BPVR_LOG("auto reload on empty: the gun is empty (magazine 0, chamber 0, rounds in the gun %d): the trigger is held back from the game -- no "
+                     "automatic reload; X or the manual reload reloads",
+                     l);
+        }
+        if (empty && rt && !wasRt)
+        {
+            ++logs;
+            BPVR_LOG("auto reload on empty: blocked (no reload asked for): the trigger pulled on the empty gun");
+        }
+        if (empty && x && !wasX)
+        {
+            ++logs;
+            BPVR_LOG("auto reload on empty: reload allowed -- X pressed on the empty gun (asked for)");
+        }
+        if (!empty && wasEmpty)
+        {
+            ++logs;
+            if (settings::kBlockAutoReload && hudsrc::HeldGunRounds(&m, &c, &l))
+                BPVR_LOG("auto reload on empty: the gun has rounds again (magazine %d, chamber %d): the trigger goes to the game", m, c);
+            else
+                BPVR_LOG("auto reload on empty: the trigger goes to the game again (setting off, a menu / scene, or no gun in the hands)");
+        }
+    }
+    wasEmpty = empty;
+    wasRt = rt;
+    wasX = x;
+    return empty;
 }
 
 // REAL CROUCH (hooks.cpp AddVrPad, each poll): your own B, before ours is added.

@@ -249,6 +249,7 @@ void WriteNote(int mode, bool ngxReady, long long left, long long right, long lo
 SlotStats g_stats[kSlots];
 std::atomic<long long> g_otherView{0}, g_noConstants{0}, g_hdr{0}, g_badSize{0}, g_noBindings{0}, g_notPlain{0}, g_notReady{0},
     g_dropped{0}, g_expired{0}, g_noClipZ{0}, g_noOut{0}, g_jitterFromTaa{0}, g_outOfRange{0};
+std::atomic<long long> g_stretchRuns{0}; // (2026-12-20) AER runs whose objects' own motion MotionCS stretched (DlssAerStretch)
 std::atomic<long long> g_outOfRangeAll{0}; // (2026-12-18) the same refusals, never reset by the log: the lever's check of its v (LeverFrame)
 // (2026-12-18, DLSS IN AER) Runs not used: flat frames (no live stereo frame update: menus, title, loading), AER runs whose eye
 // wasn't recognised from the pose copy; evaluates per mode (0 two-view, 1 AER) and two-view <-> AER switches seen at evaluate.
@@ -1161,7 +1162,7 @@ void InitNgx(IDXGISwapChain* sc)
     }
     g_immCtx.store(g_ngx.imm);
     D3D11_BUFFER_DESC bd{};
-    bd.ByteWidth = 208;
+    bd.ByteWidth = 224; // (2026-12-20: + Stretch)
     bd.Usage = D3D11_USAGE_DEFAULT;
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     if (FAILED(dev->CreateComputeShader(g_dlssMotionCs, sizeof(g_dlssMotionCs), nullptr, &g_ngx.cs)) || FAILED(dev->CreateBuffer(&bd, nullptr, &g_ngx.cbMotion)))
@@ -1410,9 +1411,15 @@ bool Evaluate(ID3D11DeviceContext* imm, Record* r, bool copyNow)
     if (ok)
     {
         // The motion / depth pass (shaders/dlss.hlsl MotionCS): t14 / t15 in, the run's TAA constants and clipZToViewZ.
-        float cb[52];
+        float cb[56] = {};
         memcpy(cb, r->taa, kTaaBytes);
         memcpy(cb + 48, r->clipZ, sizeof(r->clipZ));
+        // (2026-12-20, DLSS IN AER: STRETCH OBJECT MOTION, settings.h) only where the camera part already spans the eye's own gap.
+        const bool stretch = settings::kDlssAerStretch && r->aer && r->ownPrev && settings::kAerMotionPerEye != 0 && !settings::kAerTaaNoMotion;
+        cb[52] = stretch ? 2.0f : 0.0f;
+        cb[53] = 0.25f;
+        if (stretch)
+            g_stretchRuns.fetch_add(1, std::memory_order_relaxed);
         imm->UpdateSubresource(g_ngx.cbMotion, 0, nullptr, cb, 0, 0);
         imm->CSSetShader(g_ngx.cs, nullptr, 0);
         imm->CSSetConstantBuffers(0, 1, &g_ngx.cbMotion);
@@ -2546,9 +2553,9 @@ void OnPresent(IDXGISwapChain* sc)
                 snprintf(motion, sizeof(motion), " | AER motion: the camera's only ('AER: TAA ignores motion vectors' on%s)",
                          mvRow ? "; 'motion vectors per eye' hidden by it" : "");
             else if (mvRow)
-                snprintf(motion, sizeof(motion), " | AER motion: the objects' vectors per eye ('AER: motion vectors per eye' = %s%s)",
+                snprintf(motion, sizeof(motion), " | AER motion: the objects' vectors per eye ('AER: motion vectors per eye' = %s%s); objects' own motion stretched x2 in %lld runs",
                          mvRow >= 0 && mvRow <= 2 ? settings::kAerMotionPerEyeNames[mvRow] : "?",
-                         settings::kTaaPerEyeHistory ? "" : "; it needs 'TAA history per eye', which is off");
+                         settings::kTaaPerEyeHistory ? "" : "; it needs 'TAA history per eye', which is off", g_stretchRuns.exchange(0));
             else
                 snprintf(motion, sizeof(motion), " | AER motion: the objects' vectors against the OTHER eye's previous frame (neither AER motion row on)");
         }
