@@ -816,9 +816,10 @@ const Entry kEntries[] = {
     // RIGHT: weapons and in-game
     // WEAPON PROFILES (settings.h): per weapon; the reset button's note says which weapon is held and whether it has its own.
     // BODY SLOTS (settings.h): the view, the slot selector, and that slot's rows (only the selected slot's are shown).
-    {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "boxes in the world"},
+    {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "body or gun boxes: by the Slot picked"},
     // (2026-12-23: the selector's last entry, "NVG grab box" = kSlotEditNvg, shows the NVG grab rows -- settings.h)
-    {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotEditNvg, 1, 0, "", nullptr, 0, 10, kSlotEditNames},
+    // (2026-12-24: then the reload mechanism's 4 boxes and the 5 attachment boxes, all per weapon -- settings.h kSlotEditMech0)
+    {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotEditLast, 1, 0, "", nullptr, 0, 10, kSlotEditNames},
 #define BPVR_SLOT_ROWS(i)                                                                                                                         \
     {"Slot" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kSlotOffCm[i][0], -60.0f, 60.0f, 0.5f, 1, "cm", "from its bone"},  \
     {"Slot" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kSlotOffCm[i][1], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},      \
@@ -850,6 +851,25 @@ const Entry kEntries[] = {
     {"GripBoxWidth", "Grip Slots", "Grip box width", Column::Weapons, Kind::Float, &kGripBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
     {"GripBoxDepth", "Grip Slots", "Grip box depth", Column::Weapons, Kind::Float, &kGripBoxSizeCm[1], 2, 120, 0.5f, 1, "cm", "along the barrel"},
     {"GripBoxHeight", "Grip Slots", "Grip box height", Column::Weapons, Kind::Float, &kGripBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
+    // MECHANISM BOXES / ATTACHMENT BOXES (settings.h, 2026-12-24): per weapon, shown with their entry picked in "Slot".
+#define BPVR_MECHBOX_ROWS(i)                                                                                                                           \
+    {"MechBox" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kMechBoxOffCm[i][0], -20, 20, 0.5f, 1, "cm", "from the part"},   \
+    {"MechBox" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kMechBoxOffCm[i][1], -30, 30, 0.5f, 1, "cm", "along the barrel"}, \
+    {"MechBox" #i "Up", "Grip Slots", "Box up", Column::Weapons, Kind::Float, &kMechBoxOffCm[i][2], -20, 20, 0.5f, 1, "cm", nullptr},                \
+    {"MechBox" #i "Width", "Grip Slots", "Box width", Column::Weapons, Kind::Float, &kMechBoxSizeCm[i][0], 2, 30, 0.5f, 1, "cm", nullptr},           \
+    {"MechBox" #i "Depth", "Grip Slots", "Box depth", Column::Weapons, Kind::Float, &kMechBoxSizeCm[i][1], 2, 30, 0.5f, 1, "cm", "along the barrel"}, \
+    {"MechBox" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kMechBoxSizeCm[i][2], 2, 30, 0.5f, 1, "cm", nullptr},
+    BPVR_MECHBOX_ROWS(0) BPVR_MECHBOX_ROWS(1) BPVR_MECHBOX_ROWS(2) BPVR_MECHBOX_ROWS(3) BPVR_MECHBOX_ROWS(4)
+#undef BPVR_MECHBOX_ROWS
+#define BPVR_ATTACHBOX_ROWS(i)                                                                                                                         \
+    {"AttachBox" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kAttachBoxOffCm[i][0], -20, 20, 0.5f, 1, "cm", "from the socket"}, \
+    {"AttachBox" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kAttachBoxOffCm[i][1], -30, 30, 0.5f, 1, "cm", "along the barrel"}, \
+    {"AttachBox" #i "Up", "Grip Slots", "Box up", Column::Weapons, Kind::Float, &kAttachBoxOffCm[i][2], -20, 20, 0.5f, 1, "cm", nullptr},            \
+    {"AttachBox" #i "Width", "Grip Slots", "Box width", Column::Weapons, Kind::Float, &kAttachBoxSizeCm[i][0], 2, 40, 0.5f, 1, "cm", nullptr},       \
+    {"AttachBox" #i "Depth", "Grip Slots", "Box depth", Column::Weapons, Kind::Float, &kAttachBoxSizeCm[i][1], 2, 40, 0.5f, 1, "cm", "along the barrel"}, \
+    {"AttachBox" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kAttachBoxSizeCm[i][2], 2, 40, 0.5f, 1, "cm", nullptr},
+    BPVR_ATTACHBOX_ROWS(0) BPVR_ATTACHBOX_ROWS(1) BPVR_ATTACHBOX_ROWS(2) BPVR_ATTACHBOX_ROWS(3) BPVR_ATTACHBOX_ROWS(4)
+#undef BPVR_ATTACHBOX_ROWS
     // NVG GRAB (settings.h kNvgGrab; 2026-12-15 batch 3): global (not per slot, weapon or profile); its other rows only while it is
     // on, "Goggles on =" only in On / off (EntryVisible). (2026-12-23: all of them only with "NVG grab box" picked in "Slot".)
     {"NvgGrab", "Grip Slots", "NVG grab (quick grip on the goggles)", Column::Weapons, Kind::Toggle, &kNvgGrab, 0, 1, 1, 0, "", gNvgGrabNote},
@@ -916,6 +936,11 @@ const Entry kEntries[] = {
     {"GunRotZ", "Weapon profile", "Gun yaw", Column::Weapons, Kind::Float, &kGunRotDeg[2], -180, 180, 1, 0, "deg", "+ muzzle left", 0, 5},
     {"AdsSightHeightCm", "Weapon profile", "Sight line above the bore", Column::Weapons, Kind::Float, &kAdsSightHeightCm, 0.0f, 15.0f, 0.5f, 1,
      "cm", "for ADS from alignment"},
+    // WEAPON FEEL (settings.h; 2026-12-24): its per-weapon scales (per weapon by this group: PerWeapon), new keys.
+    {"WeaponFeelWeightScale", "Weapon profile", "Weight (this gun)", Column::Weapons, Kind::Float, &kWeaponFeelWeightScale, 0.0f, 3.0f, 0.05f, 2, "x",
+     "weapon feel: x the weight found", 0, 4},
+    {"WeaponFeelRecoilScale", "Weapon profile", "Recoil (this gun)", Column::Weapons, Kind::Float, &kWeaponFeelRecoilScale, 0.0f, 3.0f, 0.05f, 2, "x",
+     "weapon feel: x the kick", 0, 4},
     // GUNSTOCK CALIBRATION (2026-12-23, DASHBOARD REORGANISED; user: 'Move Static Grip below Gun and rename it to "Gunstock
     // Calibration". Hide its settings when it is toggled off.'): was "Static grip" (+ the per-weapon "StaticGrip" row from
     // "Weapon profile", now its first row). STATIC SECONDARY GRIP (settings.h kStaticGrip; 2026-12-15 batch 2): the first toggle
@@ -954,6 +979,42 @@ const Entry kEntries[] = {
      2, "cm", nullptr, 0, 10},
     {"StaticGripGrabUp", "Gunstock Calibration", "Grip box centre up", Column::Weapons, Kind::Float, &kStaticGripGrabCm[2], -100.0f, 100.0f, 0.1f, 2, "cm",
      nullptr, 0, 10},
+    // WEAPON FEEL (settings.h kWeaponFeel...; weaponfeel.cpp; 2026-12-24, untested). User: "We need to add a weightiness and recoil to guns
+    // ... that sense of lagging behind movement is a good place to start. If you know of other ways to give a sense of weight to a weapon
+    // held in hand please add them as testing alternatives." Global, first person; the rows below the toggle only while it is on
+    // (EntryVisible). New keys; Choice names append-only.
+    {"WeaponFeel", "Weapon feel", "Weapon feel (weight and recoil)", Column::Weapons, Kind::Toggle, &kWeaponFeel, 0, 1, 1, 0, "", gWeaponFeelNote},
+    {"WeaponFeelWeightFrom", "Weapon feel", "Weight from", Column::Weapons, Kind::Choice, &kWeaponFeelWeightFrom, 0, 1, 1, 0, "",
+     "until the stat is seen: the gun's length", 0, 10, kWeaponFeelWeightFromNames},
+    {"WeaponFeelLag", "Weapon feel", "Lag behind the hand", Column::Weapons, Kind::Float, &kWeaponFeelLag, 0.0f, 3.0f, 0.05f, 2, "x",
+     "0 off; heavier guns lag more", 0, 4},
+    {"WeaponFeelLagTurn", "Weapon feel", "Lag: turning", Column::Weapons, Kind::Float, &kWeaponFeelLagTurn, 0.0f, 2.0f, 0.05f, 2, "x",
+     "of the lag's time; 0 = position only", 0, 4},
+    {"WeaponFeelLagMaxCm", "Weapon feel", "Lag: at most", Column::Weapons, Kind::Float, &kWeaponFeelLagMaxCm, 0.5f, 15.0f, 0.5f, 1, "cm", nullptr},
+    {"WeaponFeelLagMaxDeg", "Weapon feel", "Lag: turned at most", Column::Weapons, Kind::Float, &kWeaponFeelLagMaxDeg, 0.5f, 20.0f, 0.5f, 1, "deg", nullptr},
+    {"WeaponFeelTwoHandLag", "Weapon feel", "Two hands: lag", Column::Weapons, Kind::Float, &kWeaponFeelTwoHandLag, 0.0f, 1.0f, 0.05f, 2, "x",
+     "the support hand steadies it", 0, 4},
+    {"WeaponFeelTwoHandRecoil", "Weapon feel", "Two hands: recoil", Column::Weapons, Kind::Float, &kWeaponFeelTwoHandRecoil, 0.0f, 1.0f, 0.05f, 2, "x",
+     nullptr, 0, 4},
+    {"WeaponFeelGunstockLag", "Weapon feel", "Gunstock calibration: lag", Column::Weapons, Kind::Float, &kWeaponFeelGunstockLag, 0.0f, 1.0f, 0.05f, 2, "x",
+     "a stock on your shoulder lags less", 0, 4},
+    {"WeaponFeelRecoil", "Weapon feel", "Recoil kick", Column::Weapons, Kind::Float, &kWeaponFeelRecoil, 0.0f, 3.0f, 0.05f, 2, "x",
+     "0 off; muzzle up, back, a little sideways", 0, 4},
+    {"WeaponFeelRecoilFrom", "Weapon feel", "Recoil from", Column::Weapons, Kind::Choice, &kWeaponFeelRecoilFrom, 0, 2, 1, 0, "",
+     "measured needs No recoil on", 0, 10, kWeaponFeelRecoilFromNames},
+    {"WeaponFeelRecoilPush", "Weapon feel", "Recoil: push back", Column::Weapons, Kind::Float, &kWeaponFeelRecoilPush, 0.0f, 3.0f, 0.05f, 2, "x",
+     "1-2.5 cm a shot by class, x Recoil kick", 0, 4},
+    {"WeaponFeelRecoverS", "Weapon feel", "Recoil: back within", Column::Weapons, Kind::Float, &kWeaponFeelRecoverS, 0.10f, 0.80f, 0.01f, 2, "s", nullptr, 0, 5},
+    {"WeaponFeelHaptics", "Weapon feel", "Vibration", Column::Weapons, Kind::Float, &kWeaponFeelHaptics, 0.0f, 1.0f, 0.05f, 2, "",
+     "0 off; shots, reload steps", 0, 4},
+    {"WeaponFeelHapticsVia", "Weapon feel", "Vibration through", Column::Weapons, Kind::Choice, &kWeaponFeelHapticsVia, 0, 1, 1, 0, "",
+     "try the other if nothing buzzes", 0, 10, kWeaponFeelHapticsViaNames},
+    {"WeaponFeelHapticReload", "Weapon feel", "Vibration on reloads", Column::Weapons, Kind::Toggle, &kWeaponFeelHapticReload, 0, 1, 1, 0, "",
+     "manual reload's steps"},
+    {"WeaponFeelDroopDeg", "Weapon feel", "One-handed droop (heavy guns)", Column::Weapons, Kind::Float, &kWeaponFeelDroopDeg, 0.0f, 15.0f, 0.5f, 1, "deg",
+     "0 off; not pistols", 0, 4},
+    {"WeaponFeelAdsSettleDeg", "Weapon feel", "ADS settle", Column::Weapons, Kind::Float, &kWeaponFeelAdsSettleDeg, 0.0f, 2.0f, 0.05f, 2, "deg",
+     "0 off; a dip as the sights line up", 0, 4},
     // MOVABLE ATTACHMENTS (settings.h): on / off, the selector, the selected attachment's offset and turn (per weapon),
     // each axis with its inline lock (the drag leaves a locked axis alone) and reset; steps 0.1 and 1 (cm / deg).
     {"AttachMove", "Attachments", "Move attachments", Column::Weapons, Kind::Toggle, &kAttachMove, 0, 1, 1, 0, "", gAttachNote},
@@ -1050,6 +1111,29 @@ const Entry kEntries[] = {
     {"MagDropHold", "Reload", "Magazine drop", Column::Weapons, Kind::Int, &kMagDropHold, 0, 2, 1, 0, "", "0 game, 1 on let go, 2 from the hand"},
     {"MagThrowScale", "Reload", "Throw strength", Column::Weapons, Kind::Float, &kMagThrowScale, 0.5f, 3.0f, 0.1f, 1, "x", "times the hand's speed"},
     {"ReloadTrace", "Reload", "Reload trace (test)", Column::Weapons, Kind::Toggle, &kReloadTrace, 0, 1, 1, 0, "", "logs the reload's calls"},
+    // WEAPON MECHANICS (2026-12-24, v0.1; settings.h kReloadMech): the rows under the toggle only while it is on (EntryVisible);
+    // ReloadMechKind is per weapon (PerWeapon, by its key).
+    {"ReloadMech", "Reload", "Weapon mechanics", Column::Weapons, Kind::Toggle, &kReloadMech, 0, 1, 1, 0, "", gMechNote},
+    {"ReloadMechKind", "Reload", "Mechanism (this gun)", Column::Weapons, Kind::Int, &kReloadMechKind, 0, 6, 1, 0, "", gMechKindNote, 0, 1},
+    {"ReloadMechChamber", "Reload", "Empty reload needs the bolt", Column::Weapons, Kind::Toggle, &kReloadMechChamber, 0, 1, 1, 0, "",
+     "rack the handle / press the bolt catch"},
+    {"ReloadMechBoltLock", "Reload", "Bolt locks back on empty", Column::Weapons, Kind::Toggle, &kReloadMechBoltLock, 0, 1, 1, 0, "",
+     "AR, side cocking, pistol slide"},
+    {"ReloadMechTravel", "Reload", "Handle / bolt travel", Column::Weapons, Kind::Float, &kReloadMechTravel, 0.5f, 2.0f, 0.05f, 2, "x",
+     "AR 7, AK 9, belt 8, pistol 3.5 cm"},
+    {"ReloadMechChamberPct", "Reload", "Pull to chamber", Column::Weapons, Kind::Float, &kReloadMechChamberPct, 50.0f, 100.0f, 5.0f, 0, "%",
+     "of the travel, then let go"},
+    {"ReloadMechCoverDeg", "Reload", "Feed cover opens to", Column::Weapons, Kind::Float, &kReloadMechCoverDeg, 30.0f, 110.0f, 5.0f, 0, "deg",
+     "belt-fed"},
+    {"ReloadMechRockDeg", "Reload", "AK magazine rock-in", Column::Weapons, Kind::Float, &kReloadMechRockDeg, 0.0f, 30.0f, 1.0f, 0, "deg",
+     "0 = straight in"},
+    {"ReloadMechKick", "Reload", "Gun reacts to the hands", Column::Weapons, Kind::Float, &kReloadMechKick, 0.0f, 3.0f, 0.1f, 1, "x",
+     "pulls, pushes, slams; 0 = off"},
+    {"ReloadMechSounds", "Reload", "Mechanism sounds", Column::Weapons, Kind::Toggle, &kReloadMechSounds, 0, 1, 1, 0, "",
+     "WAVs in bpvr_sounds"},
+    {"ReloadMechVolume", "Reload", "Mechanism sound volume", Column::Weapons, Kind::Float, &kReloadMechVolume, 0.0f, 100.0f, 5.0f, 0, "%", nullptr},
+    {"ReloadMechBoneLog", "Reload", "Gun bone motion log (test)", Column::Weapons, Kind::Toggle, &kReloadMechBoneLog, 0, 1, 1, 0, "",
+     "which bones the game moves"},
     // (2026-12-23, DASHBOARD REORGANISED: "VR HUD" moved to the Technical column under "HUD", as "InGame Hud Screens".)
     {"ThumbrestBumpers", "Controls", "Thumbrest double tap = LB / RB", Column::Weapons, Kind::Toggle, &kThumbrestBumpers, 0, 1, 1, 0,
      "", "spare buttons"},
@@ -1208,8 +1292,11 @@ bool PerWeapon(const Entry& e)
 {
     return e.kind != Kind::Button && e.kind != Kind::Choice &&
            // (2026-12-23: "StaticGrip" moved from "Weapon profile" into "Gunstock Calibration" -- still per weapon, by its key)
-           (strcmp(e.group, "Weapon profile") == 0 || strcmp(e.key, "StaticGrip") == 0 || strncmp(e.key, "MagBox", 6) == 0 ||
+           // (2026-12-24, WEAPON MECHANICS: "ReloadMechKind" in the Reload group -- the gun's mechanism, per weapon by its key)
+           (strcmp(e.group, "Weapon profile") == 0 || strcmp(e.key, "StaticGrip") == 0 || strcmp(e.key, "ReloadMechKind") == 0 ||
+            strncmp(e.key, "MagBox", 6) == 0 ||
             strncmp(e.key, "GripBox", 7) == 0 ||
+            strncmp(e.key, "MechBox", 7) == 0 || strncmp(e.key, "AttachBox", 9) == 0 || // (2026-12-24: the mechanism / attachment boxes)
             (strncmp(e.key, "Attach", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9'));
 }
 std::vector<float> g_weaponDefault;              // per entry index (only the weapon settings used)
@@ -1725,6 +1812,9 @@ bool EntryVisible(int i)
     // of "Scenes: First Person View Within").
     if (strcmp(e.key, "ConversationThirdPerson") == 0 || strcmp(e.key, "ConversationSceneDouble") == 0 || strcmp(e.key, "SceneHeadView") == 0)
         return false;
+    // WEAPON MECHANICS (2026-12-24): its rows only while "Weapon mechanics" is on.
+    if (strncmp(e.key, "ReloadMech", 10) == 0 && e.key[10] != '\0')
+        return kReloadMech;
     // AER (2026-12-23): its sub-section only while AER is chosen or in force (settings.h AerChosen).
     if (strcmp(e.group, "AER") == 0)
         return AerChosen();
@@ -1764,9 +1854,13 @@ bool EntryVisible(int i)
     if (strncmp(e.key, "Attach", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9')
         return e.key[6] - '0' == kAttachEdit; // (MOVABLE ATTACHMENTS: the selected one's rows)
     if (strncmp(e.key, "MagBox", 6) == 0)
-        return kSlotEdit == kSlotCount;
+        return kSlotEdit == kSlotEditMag;
     if (strncmp(e.key, "GripBox", 7) == 0)
-        return kSlotEdit == kSlotCount + 1;
+        return kSlotEdit == kSlotEditGrip;
+    if (strncmp(e.key, "MechBox", 7) == 0) // (2026-12-24: the selected mechanism box's rows)
+        return kSlotEdit == kSlotEditMech0 + (e.key[7] - '0');
+    if (strncmp(e.key, "AttachBox", 9) == 0) // (2026-12-24: the selected attachment box's rows)
+        return kSlotEdit == kSlotEditAttach0 + (e.key[9] - '0');
     if (strncmp(e.key, "Slot", 4) == 0 && e.key[4] >= '0' && e.key[4] <= '9')
     {
         // (2026-12-15 batch 2: the slot number parsed whole -- "Slot10Right" was read as slot 1 by the old one-digit parse.)
@@ -1797,6 +1891,16 @@ bool EntryVisible(int i)
     // the button always and the rows once calibrated too.)
     if (strcmp(e.group, "Gunstock Calibration") == 0)
         return strcmp(e.key, "StaticGrip") == 0 || strcmp(e.key, "StaticGripAll") == 0 || kStaticGrip || kStaticGripAll;
+    // WEAPON FEEL (settings.h, 2026-12-24): its rows only while it is on; the vibration's two rows only with vibration above 0. (The
+    // per-weapon scales in "Weapon profile" stay shown: they are that group's rows.)
+    if (strcmp(e.group, "Weapon feel") == 0 && strcmp(e.key, "WeaponFeel") != 0)
+    {
+        if (!kWeaponFeel)
+            return false;
+        if (strcmp(e.key, "WeaponFeelHapticsVia") == 0 || strcmp(e.key, "WeaponFeelHapticReload") == 0)
+            return kWeaponFeelHaptics > 0.0f;
+        return true;
+    }
     // VR HUD (settings.h, 2026-12-16): its rows only while it is on; each panel's tuning rows only with that panel on.
     // (2026-12-23: the group is "InGame Hud Screens", in the Technical column.)
     if (strcmp(e.group, "InGame Hud Screens") == 0 && strcmp(e.key, "VrHud") != 0)

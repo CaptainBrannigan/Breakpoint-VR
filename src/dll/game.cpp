@@ -4,6 +4,7 @@
 #include "hudsrc.h"
 
 #include "log.h"
+#include "mechsound.h"
 #include "settings.h"
 #include "slotview.h"
 #include "stereo.h"
@@ -14,6 +15,7 @@
 #include "viewsteer.h"
 #include "vr_input.h"
 #include "vrhud.h"
+#include "weaponfeel.h" // (WEAPON FEEL, 2026-12-24)
 
 #include <windows.h>
 #include <d3d11.h>
@@ -2176,6 +2178,14 @@ struct IkShared
     float attachQ[4] = {0, 0, 0, 1};
     int attachHeld = -1, attachHover = -1;
     unsigned long long attachTick = 0;
+    // MECHANISM BOXES (2026-12-24; ReloadMechFrame -> BodySlotsFrame's view): the reload mechanism's 4 boxes (character frame, the gun's
+    // rotation; settings::kMechBoxNames order), whether each exists on this gun / takes a press now, the held / hovered one.
+    float mechCenter[settings::kMechBoxCount][3] = {};
+    float mechSize[settings::kMechBoxCount][3] = {}; // (cm, as drawn: the per-weapon size x the kind's scale)
+    bool mechValid[settings::kMechBoxCount] = {}, mechLive[settings::kMechBoxCount] = {};
+    float mechQ[4] = {0, 0, 0, 1};
+    int mechHeld = -1, mechHover = -1;
+    unsigned long long mechTick = 0;
     // ATTACHMENT ACTIONS (2026-12-15 batch 3): this frame's attachment boxes are action boxes (Move attachments off: a grip runs the
     // attachment's action) rather than drag boxes.
     bool attachActBoxes = false;
@@ -2221,7 +2231,7 @@ std::mutex g_ikMutex;
 IkShared g_ik;
 // MOVABLE ATTACHMENTS (AttachApply / AttachFrame below): the sockets by bone name CRC32 and their grab boxes (cm).
 constexpr uint32_t kAttachHash[settings::kAttachCount] = {0x63E0810Eu, 0xC52894E4u, 0x8AB836E2u, 0xCB9CE76Du, 0x287982BDu};
-constexpr float kAttachBoxCm[settings::kAttachCount][3] = {{7, 14, 8}, {7, 12, 7}, {7, 12, 10}, {6, 14, 6}, {8, 16, 12}};
+// (2026-12-24: the grab boxes' sizes are per weapon now -- settings::kAttachBoxSizeCm, offset by kAttachBoxOffCm; Grip Slots' list)
 // In the hands: the game holds the gun on its in-hand weapon bone (found by hash; any bone when the hash is missing).
 bool GunInHand(const IkShared& s, int bone) { return bone >= 0 && (s.gunInHandBone < 0 || bone == s.gunInHandBone); }
 
@@ -7081,9 +7091,11 @@ enum PressTaker
     kBySlot,
     kByWristScreen,
     kByCompassSwipe,
+    kByMechanism, // (2026-12-24, RELOAD MECHANICS: the charging handle / bolt catch / feed cover / belt)
 };
 const char* const kPressTakerNames[] = {"nothing", "an attachment's drag", "the magazine / pouch", "the two-handed grip", "the pistol grip (hand switch)",
-                                        "an attachment's action", "the NVG grab", "a grip slot", "the wrist screen's page swap", "the compass watch's swipe"};
+                                        "an attachment's action", "the NVG grab", "a grip slot", "the wrist screen's page swap", "the compass watch's swipe",
+                                        "a gun mechanism (reload mechanics)"};
 void TakePress(IkShared& s, int side, int by)
 {
     if (side < 0 || side > 1 || s.pressTaken[side])
@@ -7610,14 +7622,30 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             vrhud::NoteWatchGrab(cHover, cHeld, cHeld && nowTick - compassPressAt[gs] >= vrhud::kWristHoldMs);
     }
     const bool slotsView = settings::kShowBodySlots && s.slotValid;
-    // (MOVABLE ATTACHMENTS: their boxes show whenever the edit mode is on, even with the grip slot view off; ATTACHMENT ACTIONS,
-    // batch 3: the action boxes with the grip slot view on.)
-    const bool attachView = (settings::kAttachMove || (s.attachActBoxes && slotsView)) && s.attachTick && GetTickCount64() - s.attachTick < 250;
+    // (2026-12-24, user: "Separate the body and weapon grip slots so they aren't showing at the same time") The entry picked in Grip
+    // Slots' "Slot" list decides which set is drawn: a body slot or the NVG grab box -> the body's boxes; a "Gun: ..." or
+    // "Attachment: ..." entry -> the weapon's (magazine, grip, attachments, the reload mechanism).
+    const bool weaponSet = settings::kSlotEdit >= settings::kSlotCount && settings::kSlotEdit != settings::kSlotEditNvg;
+    const bool bodyView = slotsView && !weaponSet, weaponView = slotsView && weaponSet;
+    // (MOVABLE ATTACHMENTS: their boxes show whenever the edit mode is on, even with the grip slot view off -- but not over the body
+    // set; ATTACHMENT ACTIONS, batch 3: the action boxes with the weapon set shown.)
+    const bool attachView = ((settings::kAttachMove && !bodyView) || (s.attachActBoxes && weaponView)) && s.attachTick && GetTickCount64() - s.attachTick < 250;
     if (!slotsView && !attachView)
         return;
     // THE VIEW (slotview.cpp): each box into the world (player + character rotation), then tracking space.
-    static_assert(slotview::kBoxes == settings::kSlotCount + 2 + settings::kAttachCount + 1,
-                  "one view box per slot, the weapon's two, the attachments, the NVG grab's");
+    static_assert(slotview::kBoxes == settings::kSlotCount + 2 + settings::kAttachCount + 1 + settings::kMechBoxCount,
+                  "one view box per slot, the weapon's two, the attachments, the NVG grab's, the reload mechanism's");
+    // (2026-12-24) Picking an attachment's box in Grip Slots' "Slot" list selects that attachment in Attachments too (on the change
+    // only: Attachments' own selector still works while the list stays there).
+    {
+        static int lastSlotEdit = -1;
+        if (settings::kSlotEdit != lastSlotEdit)
+        {
+            lastSlotEdit = settings::kSlotEdit;
+            if (lastSlotEdit >= settings::kSlotEditAttach0 && lastSlotEdit < settings::kSlotEditAttach0 + settings::kAttachCount)
+                settings::kAttachEdit = lastSlotEdit - settings::kSlotEditAttach0;
+        }
+    }
     int hover[2] = {-1, -1};
     for (int side = 0; side < 2; ++side)
         if (s.target[side].valid)
@@ -7633,7 +7661,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         QuatMul(frameRot, s.slotQ[i], wq);
         NormalizeQuat(wq);
         // (2026-12-15 batch 2, THE OVERLAY BUDGET: a slot of priority 0 is never drawn -- no overlays made for it.)
-        b.valid = slotsView && settings::kSlotPriority[i] > 0 && stereo::WorldToTrackingRel(world, wq, b.pos, b.rot);
+        b.valid = bodyView && settings::kSlotPriority[i] > 0 && stereo::WorldToTrackingRel(world, wq, b.pos, b.rot);
         for (int k = 0; k < 3; ++k)
             b.size[k] = settings::kSlotSizeCm[i][k] * 0.01f;
         const bool ready = settings::kSlotPriority[i] > 0 && SlotActive(i);
@@ -7647,7 +7675,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     for (int g = 0; g < 2; ++g)
     {
         slotview::Box& b = boxes[settings::kSlotCount + g];
-        if (!slotsView || !s.gunBoxTick[g] || nowTick - s.gunBoxTick[g] > 250)
+        if (!weaponView || !s.gunBoxTick[g] || nowTick - s.gunBoxTick[g] > 250)
             continue;
         float r[3], q[4];
         QuatRotate(frameRot, s.gunBoxCenter[g], r);
@@ -7660,7 +7688,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             b.size[k] = size[k] * 0.01f;
         const int off = 1 - s.weaponSide;
         const bool inside = s.target[off].valid && InGunBox(s.gunBoxCenter[g], s.gunBoxQ[g], size, s.target[off].grab);
-        b.state = g == 1 && s.twoHanded ? slotview::kHeld : inside ? slotview::kHover : settings::kSlotEdit == settings::kSlotCount + g ? slotview::kEdited : slotview::kReady;
+        b.state = g == 1 && s.twoHanded ? slotview::kHeld : inside ? slotview::kHover : settings::kSlotEdit == (g == 0 ? settings::kSlotEditMag : settings::kSlotEditGrip) ? slotview::kEdited : slotview::kReady;
     }
     // MOVABLE ATTACHMENTS: each socket's grab box while the edit mode is on.
     for (int i = 0; attachView && i < settings::kAttachCount; ++i)
@@ -7675,7 +7703,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         const double world[3] = {r[0], r[1], r[2]};
         b.valid = stereo::WorldToTrackingRel(world, q, b.pos, b.rot);
         for (int k = 0; k < 3; ++k)
-            b.size[k] = kAttachBoxCm[i][k] * 0.01f;
+            b.size[k] = settings::kAttachBoxSizeCm[i][k] * 0.01f;
         // (ATTACHMENT ACTIONS: held while its action runs -- AttachActionFrame's)
         const bool running = s.attachActBoxes && g_attachActRunning.load(std::memory_order_relaxed) == i;
         b.state = s.attachHeld == i || running                         ? slotview::kHeld
@@ -7686,7 +7714,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     // NVG GRAB (batch 3): the goggles' box while live -- held while a hand grips it and 0.3 s after a tap.
     {
         slotview::Box& b = boxes[settings::kSlotCount + 2 + settings::kAttachCount];
-        if (slotsView && s.nvgValid && settings::kNvgGrabPriority > 0)
+        if (bodyView && s.nvgValid && settings::kNvgGrabPriority > 0)
         {
             float r[3], q[4];
             QuatRotate(frameRot, s.nvgCenter, r);
@@ -7707,7 +7735,1449 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                                                                                                            : slotview::kReady;
         }
     }
+    // MECHANISM BOXES (2026-12-24): the reload mechanism's boxes while fresh (ReloadMechFrame, the gun in the hands) -- every box the
+    // gun has, live or not (one that takes no press now drawn as off), so each can be found and placed.
+    for (int i = 0; i < settings::kMechBoxCount; ++i)
+    {
+        slotview::Box& b = boxes[settings::kSlotCount + 2 + settings::kAttachCount + 1 + i];
+        if (!weaponView || !s.mechValid[i] || !s.mechTick || nowTick - s.mechTick > 250)
+            continue;
+        float r[3], q[4];
+        QuatRotate(frameRot, s.mechCenter[i], r);
+        QuatMul(frameRot, s.mechQ, q);
+        NormalizeQuat(q);
+        const double world[3] = {r[0], r[1], r[2]};
+        b.valid = stereo::WorldToTrackingRel(world, q, b.pos, b.rot);
+        for (int k = 0; k < 3; ++k)
+            b.size[k] = s.mechSize[i][k] * 0.01f;
+        b.state = s.mechHeld == i                                   ? slotview::kHeld
+                  : s.mechHover == i                                ? slotview::kHover
+                  : settings::kSlotEdit == settings::kSlotEditMech0 + i ? slotview::kEdited
+                  : s.mechLive[i]                                   ? slotview::kReady
+                                                                    : slotview::kOff;
+    }
     slotview::Publish(boxes);
+}
+
+// ==== RELOAD MECHANICS (2026-12-24, v0.1; settings.h kReloadMech; FUNCTION_MAP "Weapon-specific reload mechanics") ====
+// User (2026-12-24): "I would also like to add a more nuanced weapon reload system. These should be based on the animations of
+// the guns themselves. Like an lmg has a bolt that needs locked to the rear, the feed tray cover that needs to be lifted, then the
+// ammo belt needs to be placed on the feed tray, which then the cover needs to be lowered back down. An m4 on empty has a bolt
+// lock to the rear, one the magazine has been replaced either the bolt release needs pressed or the charging handle pulled back
+// and released. An AK has a hinged magazine with a charging handle on the side rather than near the rear of the gun ... when an
+// m4 charging handle is pulled to the rear it may pull the barrel back to the side depending on how far the handle is pulled.
+// Pushing a feeding tray up may dip the barrel down ... or slamming a magazine in may push the weapon up momentarily".
+// Built on MANUAL RELOAD below (its magazine flow is unchanged; it reports its pull / out / seat here) and on the gun's skeleton
+// (GunBoneInGunFrame's cache). No game calls: (1) the mechanism bones are written at the gun's animation stages (MechApply, beside
+// GunMagApply / AttachApply in HookedPoint: GUN ALIVE checked at every write, our write put back when the animation didn't redo
+// it, the model pose mirrored); (2) the trigger is held on our own VR pad (ManualReloadPad); (3) the gun's reaction is an offset on
+// our GUN DRIVE (MechKickRoot); (4) the sounds are the mod's own WAVs (mechsound.cpp).
+// THE BONES (analysis\reload-mechanics_gun_bones.txt; CRC32 of the names): the game's clips animate the SOCKET bones (children),
+// the "-ref" bones are static parents -- so the sockets are moved: wb-ChargingHandle 5417DBE7 (its -ref 3BC3FD65), wb-BoltCarrier
+// 9F45D0B6 (on the AR a child of the handle; on pistols it is the slide), wb-CoverBoard 1D2B5A0E (the belt-fed's feed cover, its
+// origin = the hinge at the cover's front; the rear sight and the optic ride it), wb-Chain0..4 (the belt, from the box to the feed
+// tray), wb-Magwell 1F27D31F (the AR's bolt catch box is placed from it). Gun frame: x right, y forward (the barrel), z up; metres.
+// THE KINDS (auto-detected per gun, settings::kReloadMechKind per weapon overrides; MechDetect):
+//  - AR-15 (2): the handle on the centre line at the rear, the bolt carrier under it. Bolt locks back on empty; after an empty
+//    reload a pull of the handle (>= "Pull to chamber" of its travel, then let go) or a press of the bolt catch box chambers.
+//  - AK (3): the handle on the right, no bolt bone (the handle is the carrier); no hold-open. The magazine rocks in about its
+//    front lug (ManualReloadFrame's slideIn: MechRockDeg). An empty reload is racked by the handle.
+//  - Belt-fed (4): feed cover + belt bones. The cover lifts by its rear (a grip there, the hand's angle about the hinge), latches
+//    open past half its angle, falls shut below; a new box (the manual reload's seat) leaves the belt hanging out of the box until
+//    it is gripped and let go in the feed tray box with the cover open; firing waits for the belt placed and the cover shut (and
+//    the handle after an empty reload).
+//  - Pistol (5): the slide (wb-BoltCarrier) locks back on empty; the slide pulled (a grip on its rear) or the slide stop pressed.
+//  - Side cocking (6, HK / SCAR-like: the handle on the left, forward): as the AR (its bolt carrier, if any, locks back), no bolt
+//    catch box.
+// Unverified (no live test yet): the bones' axes in their parents (the -ref parents read identity rotations in the dump, so a gun-
+// frame move is applied through the parent's model rotation, as AttachApply does), whether the player's animation re-writes these
+// sockets each frame (the put-back handles both), the cover's opening sign, the boxes' places (guesses from the bone places, sized
+// by "Mechanism grab box"), the belt's hanging shape. MECH BONE WATCH logs which of these bones the game's own clips move.
+constexpr uint32_t kHashChargingHandle = 0x5417DBE7u, kHashBoltCarrier = 0x9F45D0B6u, kHashCoverBoard = 0x1D2B5A0Eu, kHashMagwell = 0x1F27D31Fu;
+constexpr uint32_t kHashChain[5] = {0x77DA172Au, 0x00DD27BCu, 0x99D47606u, 0xEED34690u, 0x70B7D333u};
+enum MechKind
+{
+    kMechAuto = 0,
+    kMechNone = 1,
+    kMechAr = 2,
+    kMechAk = 3,
+    kMechBelt = 4,
+    kMechPistol = 5,
+    kMechSide = 6,
+};
+const char* const kMechKindNames[7] = {"auto", "none", "AR-15", "AK", "belt-fed", "pistol", "side cocking"};
+const char* const kMechSoundKind[7] = {nullptr, nullptr, "ar", "ak", "lmg", "pistol", "side"};
+constexpr float kMechTravelCm[7] = {0.0f, 0.0f, 7.0f, 9.0f, 8.0f, 3.5f, 7.0f}; // x settings::kReloadMechTravel
+// MANUAL RELOAD -> RELOAD MECHANICS (both on IkFrame's thread, g_ikMutex held; ManualReloadFrame runs after ReloadMechFrame, so
+// these are its last frame's): its state, whether the off hand has a magazine, and its events (counters).
+int g_mrStateNow = 0;          // ManualReloadFrame's kIdle 0 / kPulling 1 / kEmpty 2 / kHolding 3
+bool g_mrHandHasMag = false;   // pulling, a pulled magazine in the hand, or a new one held
+// (2026-12-24 review) the magazine bone off its seated place or written by us: not idle, our write on it, or the seated hold.
+// The belt's chain bones hang under wb-Magazine, so their rest places are read only when this is false.
+bool g_mrMagMoved = false;
+unsigned g_mrPulls = 0;       // magazine grabbed on the gun
+bool g_mrPullEmpty = false;    // ... with the gun empty (GunRoundsEmpty below)
+// THE GUN'S ROUNDS (2026-12-24 fix; hudsrc::HeldGunRounds' three values: slot 0's magazine, the chamber, the weapon component's
+// record of rounds in the gun, -1 unread). The same record the HUD's RESERVE-FED rule and AutoReloadHoldTrigger use: a reserve-fed
+// gun keeps its magazine count at 0 while the record has its rounds, so "magazine 0, chamber 0" alone read such a gun as empty
+// while it fired (the bolt drawn back, every reload waiting on a rack that couldn't clear it).
+// Empty: nothing in the magazine, the chamber or the record (as AutoReloadHoldTrigger).
+bool GunRoundsEmpty(int mag, int ch, int loaded) { return mag == 0 && ch == 0 && loaded <= 0; }
+// Rounds to feed the chamber from: the magazine, or (reserve-fed) the record holding more than the chamber.
+bool GunRoundsFeed(int mag, int ch, int loaded) { return mag > 0 || loaded > ch; }
+// The rounds in the gun for "did the count rise": the magazine + chamber, or the record when it says more (reserve-fed).
+int GunRoundsTotal(int mag, int ch, int loaded) { return std::max(mag + ch, loaded); }
+unsigned g_mrOuts = 0;         // the magazine came out of the magwell
+unsigned g_mrSeats = 0;        // a new magazine seated (the reload's finish)
+float g_mrSeatSpeed = 0.0f;    // the hand's speed into the magwell at the seat (m/s; < 0 unknown)
+unsigned g_mrReseats = 0;      // the pulled magazine pushed back in (no reload)
+int g_mechKindNow = 0;         // the mechanism in force on the gun in the hands (0 off / none)
+// One mechanism bone move (gun frame), for MechApply.
+struct MechDrive
+{
+    int bone = -1;
+    bool absolute = false;    // pos = the bone's target place (rotation as animated); else a move from the animated place
+    float pos[3] = {};
+    float turnRad = 0.0f;     // a turn about the gun's +X through the bone's own animated origin, before the move
+};
+struct MechApplyState
+{
+    std::mutex m;
+    uintptr_t owner = 0, gun = 0;
+    std::vector<uint16_t> parents;
+    std::vector<MechDrive> drives;
+    unsigned long long tick = 0;
+    // The frame callback's survival check: the first drive's bone as last written (MechApply), compared by ReloadMechFrame.
+    int probeBone = -1;
+    float probeLocal[8] = {};
+    bool probeHave = false;
+};
+MechApplyState g_mechApply;
+std::atomic<bool> g_mechWants{false};
+// THE GUN'S REACTION (MechKickRoot, in the GUN DRIVE; under g_ikMutex): a turn (rotation vector, rad) and a move (m) in the gun's
+// frame, about the grip point -- a spring-damper on our side only (the weapon-weight branch adds a full feel system; this one is
+// kept minimal and self-contained).
+struct MechKick
+{
+    float rot[3] = {}, trans[3] = {};
+    unsigned long long tick = 0;
+};
+MechKick g_mechKick;
+std::atomic<bool> g_mechHoldFire{false};
+std::atomic<unsigned long long> g_mechHoldTick{0};
+bool MechHoldsFire()
+{
+    return g_mechHoldFire.load(std::memory_order_relaxed) && GetTickCount64() - g_mechHoldTick.load(std::memory_order_relaxed) < 250;
+}
+// AK ROCK-IN (ManualReloadFrame's slideIn): the rock-in's largest angle for the gun in the hands, 0 = straight in.
+float MechRockDeg() { return g_mechKindNow == kMechAk ? std::clamp(settings::kReloadMechRockDeg, 0.0f, 30.0f) : 0.0f; }
+
+// The gun's reaction on the gun's root (GUN DRIVE, ApplyPoseEdits point 6, g_ikMutex held): root * K, K turning about the grip
+// point G (the gun frame; the root's origin without a grip) and moving by the kick's move -- {t + G - R G, R}, as the grip offset.
+void MechKickRoot(const IkShared& s, Xf* root)
+{
+    if (!g_mechKick.tick || GetTickCount64() - g_mechKick.tick > 250)
+        return;
+    const float* r = g_mechKick.rot;
+    const float a = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    const float* t = g_mechKick.trans;
+    if (a < 1e-5f && std::fabs(t[0]) + std::fabs(t[1]) + std::fabs(t[2]) < 1e-5f)
+        return;
+    Xf k;
+    if (a >= 1e-5f)
+    {
+        const float sh = std::sin(0.5f * a) / a;
+        k.q[0] = r[0] * sh;
+        k.q[1] = r[1] * sh;
+        k.q[2] = r[2] * sh;
+        k.q[3] = std::cos(0.5f * a);
+        NormalizeQuat(k.q);
+    }
+    float g[3] = {};
+    if (s.gunGripValid)
+        memcpy(g, s.gunGrip, sizeof(g));
+    float rg[3];
+    QuatRotate(k.q, g, rg);
+    for (int i = 0; i < 3; ++i)
+        k.p[i] = t[i] + g[i] - rg[i];
+    *root = XfMul(*root, k);
+}
+
+// At the gun's animation stages (HookedPoint, after GunMagApply / AttachApply; the gun's own and the player's): each drive's
+// target from the bone's ANIMATED model place (a socket still holding our last write gets the animated value saved before that
+// write back first, as AttachApply), written as a local over its parent as it stands (bones in index order, the parents walked
+// again after each write), mirrored into the model pose [owner+0x200] when that one is model space. A bone no longer driven gets
+// its animated value back if our write is still there.
+// A bone local still holding our exact write (the rotation's w at [3] is padding, skipped).
+bool MechSameLocal(const float* a, const float* b)
+{
+    for (int k = 0; k < 8; ++k)
+        if (k != 3 && std::fabs(a[k] - b[k]) > 1e-6f)
+            return false;
+    return true;
+}
+// The model pose [owner+0x200] (when it is a separate model-space pose) follows the bones written or put back (`touched`) and
+// their subtrees, from the local pose as it now stands.
+void MechMirrorModel(uintptr_t owner, uintptr_t pose, const std::vector<uint16_t>& parents, const std::vector<float>& local, const std::vector<int>& touched)
+{
+    const int n = static_cast<int>(parents.size());
+    uintptr_t mp = 0;
+    PoseHeader mh;
+    if (touched.empty() || !Read(owner + 0x200, &mp) || !mp || mp == pose || !ReadExactPose(mp, &mh) || mh.count != n || mh.Global())
+        return;
+    std::vector<float> model;
+    WalkParents(parents, local, &model);
+    for (int d = 1; d < n; ++d)
+    {
+        bool under = false;
+        for (int c = d, guard = 0; c >= 0 && c < n && !under && guard < 64; c = parents[c] == 0xFFFF ? -1 : parents[c], ++guard)
+            under = std::find(touched.begin(), touched.end(), c) != touched.end();
+        if (!under)
+            continue;
+        const float* m = &model[8 * static_cast<size_t>(d)];
+        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d), m, 3 * sizeof(float));
+        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d) + 0x10, m + 4, 4 * sizeof(float));
+    }
+}
+// THE WRITES LEFT ON A GUN (2026-12-24 fix): the owner's saved locals, by bone -- our last write and the animated value it
+// replaced. MechApply keeps one set for the current owner and parks the others (below).
+struct MechOwnerWrites
+{
+    uintptr_t owner = 0, gun = 0;
+    std::vector<uint16_t> parents;
+    std::vector<float> lastWrite, origLocal;
+    std::vector<char> haveWrite;
+    unsigned long long at = 0; // (parked when)
+};
+// Put a parked owner's writes back (GUN ALIVE checked by the caller): each bone still holding our exact write gets the animated
+// value saved before it; one the animation re-wrote since is its own. Every write is settled either way. -1 = the pose didn't read
+// (kept parked), else the bones put back.
+int MechPutBack(MechOwnerWrites& w)
+{
+    const int n = static_cast<int>(w.parents.size());
+    if (n <= 0 || static_cast<int>(w.haveWrite.size()) != n || w.lastWrite.size() != static_cast<size_t>(n) * 8 || w.origLocal.size() != static_cast<size_t>(n) * 8)
+        return 0;
+    uintptr_t pose = 0, bones = 0;
+    std::vector<float> local(static_cast<size_t>(n) * 8);
+    if (!Read(w.owner + 0x1F8, &pose) || !pose || !Read(pose + kPoseBones, &bones) || !bones || !ReadBytes(bones, local.data(), local.size() * sizeof(float)))
+        return -1;
+    std::vector<int> touched;
+    for (int b = 0; b < n; ++b)
+    {
+        if (!w.haveWrite[b])
+            continue;
+        w.haveWrite[b] = 0;
+        float* l = &local[8 * static_cast<size_t>(b)];
+        if (!MechSameLocal(l, &w.lastWrite[8 * static_cast<size_t>(b)]))
+            continue; // (re-animated since: its own value now)
+        memcpy(l, &w.origLocal[8 * static_cast<size_t>(b)], 8 * sizeof(float));
+        WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b), l, 3 * sizeof(float));
+        WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, l + 4, 4 * sizeof(float));
+        touched.push_back(b);
+    }
+    MechMirrorModel(w.owner, pose, w.parents, local, touched);
+    return static_cast<int>(touched.size());
+}
+void MechApply()
+{
+    static std::mutex applyMutex;
+    std::lock_guard<std::mutex> applyLock(applyMutex);
+    static std::vector<uint16_t> parents;
+    static std::vector<MechDrive> drives;
+    static uintptr_t lastOwner = 0, lastGun = 0;
+    static std::vector<float> lastWrite, origLocal;
+    static std::vector<char> haveWrite;
+    static bool anyWrite = false;
+    // PARKED WRITES (2026-12-24 fix; was: a new owner cleared haveWrite, so a handle / carrier local written on one gun was never
+    // put back -- switch guns and back and that gun's bolt stayed drawn when its clip doesn't rewrite the socket every frame, a game
+    // heap pose value left modified). When the drives' owner changes, the old owner's unsettled writes are parked here with its
+    // parents; each call puts back every parked owner that is live again (GunOwnerLive: the gun in the hands again), and a new owner
+    // that has a parked set takes it back as its current one. Bounded (8): past that the oldest is dropped, logged -- its gun was
+    // never in the hands again (a rebuilt / dropped gun: GUN ALIVE could never pass for it, nothing can be written there).
+    static std::vector<MechOwnerWrites> parked;
+    static int logs = 0;
+    if (!g_mechWants.load(std::memory_order_relaxed) && !anyWrite && parked.empty())
+        return; // (nothing driven, nothing to put back: two loads)
+    const unsigned long long nowTick = GetTickCount64();
+    uintptr_t owner = 0, gun = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mechApply.m);
+        owner = g_mechApply.owner;
+        gun = g_mechApply.gun;
+        const bool fresh = g_mechApply.tick && nowTick - g_mechApply.tick < 250;
+        if (fresh)
+            drives = g_mechApply.drives;
+        else
+            drives.clear(); // (IkFrame stopped publishing: put back what is ours)
+        if (owner != lastOwner)
+        {
+            // (another gun: the old one's writes parked with its parents -- still `parents` here -- never forgotten)
+            if (lastOwner && anyWrite)
+            {
+                for (size_t i = 0; i < parked.size(); ++i)
+                    if (parked[i].owner == lastOwner)
+                    {
+                        parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
+                        break;
+                    }
+                MechOwnerWrites p;
+                p.owner = lastOwner;
+                p.gun = lastGun;
+                p.parents = parents;
+                p.lastWrite = lastWrite;
+                p.origLocal = origLocal;
+                p.haveWrite = haveWrite;
+                p.at = nowTick;
+                parked.push_back(std::move(p));
+                if (parked.size() > 8)
+                {
+                    if (logs < 40)
+                    {
+                        ++logs;
+                        BPVR_LOG("reload mechanics: mechanism bone writes on gun owner %p dropped unrestored -- 8 other guns parked since, it never "
+                                 "came back to the hands", reinterpret_cast<void*>(parked.front().owner));
+                    }
+                    parked.erase(parked.begin());
+                }
+            }
+            haveWrite.clear();
+            lastWrite.clear();
+            origLocal.clear();
+            anyWrite = false;
+            // (the new owner's own parked writes, back as the current set: put back / re-driven below once it is live)
+            for (size_t i = 0; i < parked.size(); ++i)
+                if (parked[i].owner == owner && parked[i].gun == gun && parked[i].parents == g_mechApply.parents)
+                {
+                    haveWrite = std::move(parked[i].haveWrite);
+                    lastWrite = std::move(parked[i].lastWrite);
+                    origLocal = std::move(parked[i].origLocal);
+                    parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
+                    for (char h : haveWrite)
+                        anyWrite = anyWrite || h != 0;
+                    break;
+                }
+            lastOwner = owner;
+        }
+        lastGun = gun;
+        if (parents.size() != g_mechApply.parents.size() || !std::equal(parents.begin(), parents.end(), g_mechApply.parents.begin()))
+            parents = g_mechApply.parents;
+    }
+    // THE PARKED OWNERS that are live again (the old gun back in the hands while the drives' owner is still the other one -- with
+    // nothing to drive, IkFrame keeps the last owner): their writes put back now.
+    for (size_t i = 0; i < parked.size();)
+    {
+        MechOwnerWrites& p = parked[i];
+        if (p.owner == owner || !GunOwnerLive(p.owner, p.gun, p.parents.size()))
+        {
+            ++i;
+            continue;
+        }
+        const int put = MechPutBack(p);
+        if (put < 0)
+        {
+            ++i;
+            continue;
+        }
+        if (logs < 40)
+        {
+            ++logs;
+            BPVR_LOG("reload mechanics: gun owner %p in the hands again -- %d mechanism bone write(s) left on it put back (parked %llu ms)",
+                     reinterpret_cast<void*>(p.owner), put, nowTick - p.at);
+        }
+        parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+    const int n = static_cast<int>(parents.size());
+    if (!owner || n <= 0 || !GunOwnerLive(owner, gun, parents.size())) // (GUN ALIVE: never into a gun the game may have freed)
+        return;
+    uintptr_t pose = 0, bones = 0;
+    static std::vector<float> local, anim, model;
+    local.resize(static_cast<size_t>(n) * 8);
+    if (!Read(owner + 0x1F8, &pose) || !pose || !Read(pose + kPoseBones, &bones) || !bones || !ReadBytes(bones, local.data(), local.size() * sizeof(float)))
+        return;
+    if (static_cast<int>(haveWrite.size()) != n)
+    {
+        haveWrite.assign(static_cast<size_t>(n), 0);
+        lastWrite.assign(static_cast<size_t>(n) * 8, 0.0f);
+        origLocal.assign(static_cast<size_t>(n) * 8, 0.0f);
+        anyWrite = false;
+    }
+    auto same = [](const float* a, const float* b) { return MechSameLocal(a, b); };
+    auto driven = [&](int b) {
+        for (const MechDrive& d : drives)
+            if (d.bone == b)
+                return true;
+        return false;
+    };
+    std::vector<int> touched; // (bones written or put back this stage: their subtrees mirrored)
+    for (int b = 0; b < n; ++b)
+    {
+        if (!haveWrite[b])
+            continue;
+        float* l = &local[8 * static_cast<size_t>(b)];
+        if (!same(l, &lastWrite[8 * static_cast<size_t>(b)]))
+        {
+            haveWrite[b] = 0; // (re-animated since: its own value now)
+            continue;
+        }
+        memcpy(l, &origLocal[8 * static_cast<size_t>(b)], 8 * sizeof(float)); // (our write still there: the animated value back)
+        if (!driven(b))
+        {
+            WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b), l, 3 * sizeof(float));
+            WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, l + 4, 4 * sizeof(float));
+            haveWrite[b] = 0;
+            touched.push_back(b);
+        }
+    }
+    WalkParents(parents, local, &anim); // the animated places (the gun's frame)
+    std::vector<const MechDrive*> order;
+    for (const MechDrive& d : drives)
+        if (d.bone > 0 && d.bone < n && parents[d.bone] < n)
+            order.push_back(&d);
+    std::sort(order.begin(), order.end(), [](const MechDrive* a, const MechDrive* b) { return a->bone < b->bone; });
+    bool probed = false;
+    for (const MechDrive* d : order)
+    {
+        const int b = d->bone;
+        WalkParents(parents, local, &model); // (the parent as it stands now: earlier drives may have moved it)
+        const float* am = &anim[8 * static_cast<size_t>(b)];
+        const float* pm = &model[8 * static_cast<size_t>(parents[b])];
+        Xf target = XfOf(am, am + 4);
+        if (d->turnRad != 0.0f)
+        {
+            const float tq[4] = {std::sin(0.5f * d->turnRad), 0.0f, 0.0f, std::cos(0.5f * d->turnRad)};
+            QuatMul(tq, am + 4, target.q); // (about the gun's +X through the bone's own origin)
+            NormalizeQuat(target.q);
+        }
+        for (int k = 0; k < 3; ++k)
+            target.p[k] = d->absolute ? d->pos[k] : am[k] + d->pos[k];
+        const Xf lx = XfMul(XfInv(XfOf(pm, pm + 4)), target);
+        float* l = &local[8 * static_cast<size_t>(b)];
+        memcpy(&origLocal[8 * static_cast<size_t>(b)], l, 8 * sizeof(float));
+        memcpy(l, lx.p, sizeof(lx.p));
+        memcpy(l + 4, lx.q, sizeof(lx.q));
+        if (WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b), lx.p, sizeof(lx.p)) && WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, lx.q, sizeof(lx.q)))
+        {
+            memcpy(&lastWrite[8 * static_cast<size_t>(b)], l, 8 * sizeof(float));
+            haveWrite[b] = 1;
+            touched.push_back(b);
+            if (!probed)
+            {
+                probed = true;
+                std::lock_guard<std::mutex> lock(g_mechApply.m);
+                g_mechApply.probeBone = b;
+                memcpy(g_mechApply.probeLocal, l, sizeof(g_mechApply.probeLocal));
+                g_mechApply.probeHave = true;
+            }
+        }
+        else
+            memcpy(l, &origLocal[8 * static_cast<size_t>(b)], 8 * sizeof(float));
+    }
+    anyWrite = false;
+    for (int b = 0; b < n && !anyWrite; ++b)
+        anyWrite = haveWrite[b] != 0;
+    MechMirrorModel(owner, pose, parents, local, touched);
+}
+
+// The gun's mechanism from its bone names (the research's families; analysis\reload-mechanics_gun_bones.txt): belt-fed = feed cover
+// + the belt's last link; AR = the handle on the centre line (|x| < 1.5 cm); AK = the handle on the right; side cocking = on the
+// left; pistol = a slide (wb-BoltCarrier), no handle and the hands within 12 cm; else none. why: the bones found, for the log.
+int MechDetect(uintptr_t gunEnt, char* why, size_t whyLen)
+{
+    Xf h, c, cv, ch;
+    int hi = -1, ci = -1, cvi = -1, chi = -1;
+    const bool haveHandle = GunBoneInGunFrame(gunEnt, kHashChargingHandle, &h, &hi);
+    const bool haveCarrier = GunBoneInGunFrame(gunEnt, kHashBoltCarrier, &c, &ci);
+    const bool haveCover = GunBoneInGunFrame(gunEnt, kHashCoverBoard, &cv, &cvi);
+    const bool haveChain = GunBoneInGunFrame(gunEnt, kHashChain[4], &ch, &chi);
+    bool carrierUnderHandle = false;
+    for (int b = ci, guard = 0; haveHandle && b >= 0 && b < static_cast<int>(g_gunParents.size()) && guard < 64; ++guard)
+    {
+        if (b == hi)
+        {
+            carrierUnderHandle = true;
+            break;
+        }
+        b = g_gunParents[b] == 0xFFFF ? -1 : g_gunParents[b];
+    }
+    snprintf(why, whyLen, "handle %d%s%+.1f cm right, bolt carrier %d%s, feed cover %d, belt's last link %d", hi, haveHandle ? " at " : "",
+             haveHandle ? h.p[0] * 100.0f : 0.0f, ci, carrierUnderHandle ? " (under the handle)" : "", cvi, chi);
+    if (haveCover && haveChain)
+        return kMechBelt;
+    if (haveHandle)
+        return std::fabs(h.p[0]) < 0.015f ? kMechAr : h.p[0] > 0.0f ? kMechAk : kMechSide;
+    if (haveCarrier)
+    {
+        // (2026-12-24 review) A pistol only when its hands are close: a bolt-action rifle / pump shotgun with a carrier bone and no
+        // handle is a long gun -- none, not a "slide". (2026-12-24 review 2) By the FORWARD (gun y) distance, as the two-handed
+        // grip's notPistol test (wb-HandLeft >= 10 cm ahead): the research dump's pistols are 12.9-14.2 cm apart in 3D (the left
+        // hand wraps below) but only 3.7-4.2 cm forward, so the 3D 12 cm test never returned pistol.
+        Xf hr, hl;
+        if (GunBoneInGunFrame(gunEnt, kHashHandRight, &hr, nullptr) && GunBoneInGunFrame(gunEnt, kHashHandLeft, &hl, nullptr))
+        {
+            const float d[3] = {hl.p[0] - hr.p[0], hl.p[1] - hr.p[1], hl.p[2] - hr.p[2]};
+            const float span = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            const float ahead = d[1];
+            const size_t used = strnlen(why, whyLen);
+            if (used < whyLen)
+                snprintf(why + used, whyLen - used, ", hands %.1f cm apart (%.1f cm ahead)", span * 100.0f, ahead * 100.0f);
+            if (ahead >= 0.10f)
+                return kMechNone;
+        }
+        return kMechPistol;
+    }
+    return kMechNone;
+}
+
+// RELOAD MECHANICS' frame. Called from IkFrame's gun grip block (g_ikMutex held), right BEFORE ManualReloadFrame (a press in a
+// mechanism box is the mechanism's: the magazine / two-handed grip don't get it). True while it has the off hand (or took its
+// press now). gunEnt: the gun in the hands (0 none).
+bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed)
+{
+    enum
+    {
+        kHeldNone,
+        kHeldHandle,
+        kHeldCover,
+        kHeldBelt,
+    };
+    struct Mech
+    {
+        uintptr_t gun = 0;
+        int kindAuto = kMechNone;
+        bool detected = false;
+        unsigned key = 0;
+        int handle = -1, carrier = -1, cover = -1, chain[5] = {-1, -1, -1, -1, -1};
+        // Rest places (the gun's frame), re-read while nothing of ours is on them.
+        float handleRest[3] = {}, carrierRest[3] = {}, coverRest[3] = {}, chainRest[5][3] = {}, magwellRest[3] = {};
+        bool haveMagwell = false;
+        unsigned long long restAt = 0, drivenAt = 0;
+        // (2026-12-24 review) the belt's links (under wb-Magazine) on their own clock: read only with the magazine seated and ours off
+        // it (!g_mrMagMoved), re-read after every seat (0 = not yet: no belt drive / belt box until then), and their own drives' time.
+        unsigned long long chainRestAt = 0, chainDrivenAt = 0;
+        // States.
+        bool boltLocked = false, needChamber = false;
+        int held = kHeldNone;
+        float pull = 0.0f, pull0 = 0.0f, maxPull = 0.0f;
+        float grab0[3] = {};
+        bool backSounded = false;
+        bool breakAway = false; // (the hand pulled 25 cm off the handle's track: let go)
+        float coverDeg = 0.0f, coverDeg0 = 0.0f, coverGrabDeg = 0.0f; // (the angle at the grab, the hand's angle about the hinge then)
+        bool coverLatched = false, coverWasOpen = false;
+        bool beltPlaced = true;
+        float beltHand[3] = {};
+        // MANUAL RELOAD's events seen.
+        unsigned pulls = 0, outs = 0, seats = 0, reseats = 0;
+        unsigned long long seatAt = 0;
+        int lastMag = -1, lastCh = -1;
+        int lastTotal = -1; // (2026-12-24 fix: GunRoundsTotal last frame, -1 unread -- "the game reloaded on its own" is a rise of it)
+        bool lastHold = false;
+        // (2026-12-24 fix) The pending steps' safety: since when one has waited, the magazine seated and no hand on the mechanism.
+        unsigned long long pendingSince = 0;
+    };
+    static Mech m;
+    static unsigned playerGen = PlayerGeneration(); // (2026-12-24 fix: a death / respawn / load clears the pending steps)
+    static double lastT = 0.0;
+    static float ks[6] = {}, kv[6] = {}; // THE GUN'S REACTION: the spring's place (turn rad xyz, move m xyz) and speed
+    static int logs = 0;
+    const unsigned long long now = GetTickCount64();
+    const double tnow = NowSeconds();
+    const float dt = static_cast<float>(std::clamp(lastT > 0.0 ? tnow - lastT : 0.0, 0.0, 0.05));
+    lastT = tnow;
+    const bool on = settings::kReloadMech && settings::kManualReload && settings::FirstPersonFeatures();
+    std::vector<MechDrive> drives;
+    float kickTarget[6] = {}, kickImpulse[6] = {};
+    bool busy = false, holdFire = false;
+    auto log = [&](const char* fmt, auto... args) {
+        if (logs < 400)
+        {
+            ++logs;
+            BPVR_LOG(fmt, args...);
+        }
+    };
+    // (recomputed after a gun change / the detection below)
+    auto kindNow = [&]() {
+        return !gunEnt || gunEnt != m.gun || !m.detected ? static_cast<int>(kMechNone)
+               : settings::kReloadMechKind > 0          ? std::clamp(settings::kReloadMechKind, 1, 6)
+                                                        : m.kindAuto;
+    };
+    int kind = kindNow();
+    auto sound = [&](const char* ev) {
+        if (settings::kReloadMechSounds)
+            mechsound::Play(kMechSoundKind[kind], ev, std::clamp(settings::kReloadMechVolume, 0.0f, 100.0f) * 0.01f);
+        // (WEAPON FEEL, merged 2026-12-24) each mechanical step buzzes too ("Vibration on reloads"); the magazine's own steps
+        // (mag_out / mag_in) already buzz from MANUAL RELOAD (weaponfeel::ReloadHaptic).
+        const int hk = !strcmp(ev, "handle_back") || !strcmp(ev, "bolt_lock")        ? 0
+                       : !strcmp(ev, "handle_forward") || !strcmp(ev, "bolt_release") ? 1
+                       : !strcmp(ev, "cover_open")                                     ? 2
+                       : !strcmp(ev, "cover_close")                                    ? 3
+                       : !strcmp(ev, "belt_grab") || !strcmp(ev, "belt_place")         ? 4
+                                                                                       : -1;
+        if (hk >= 0)
+            weaponfeel::MechHaptic(hk, off);
+    };
+    // The way out: the drives for MechApply, the trigger hold, the spring stepped and published, the notes.
+    auto finish = [&](bool result) {
+        if (!drives.empty() && (!gunEnt || g_gunCachedGun != gunEnt || !g_gunCachedOwner))
+            drives.clear(); // (the skeleton cache isn't this gun's: the bone indices can't be trusted)
+        {
+            std::lock_guard<std::mutex> lock(g_mechApply.m);
+            if (!drives.empty()) // (with none, the owner is kept: MechApply puts our last writes back on it)
+            {
+                g_mechApply.owner = g_gunCachedOwner;
+                g_mechApply.gun = gunEnt;
+                if (g_mechApply.parents != g_gunParents)
+                    g_mechApply.parents = g_gunParents;
+            }
+            g_mechApply.drives = drives;
+            g_mechApply.tick = now;
+        }
+        g_mechWants.store(!drives.empty(), std::memory_order_relaxed);
+        if (!drives.empty())
+            m.drivenAt = now;
+        g_mechHoldFire.store(holdFire, std::memory_order_relaxed);
+        g_mechHoldTick.store(now, std::memory_order_relaxed);
+        if (holdFire != m.lastHold)
+        {
+            m.lastHold = holdFire;
+            log("reload mechanics: the trigger %s", holdFire ? "is held back (the mechanism isn't ready)" : "goes to the game again");
+        }
+        // THE GUN'S REACTION: x'' = w^2 (target - x) - 2 z w x' (12 Hz, damping 0.7), impulses added to the speed; 2 ms steps.
+        const float scale = on ? std::clamp(settings::kReloadMechKick, 0.0f, 3.0f) : 0.0f;
+        // (WEAPON FEEL, merged 2026-12-24) With the feel on, the jolts and drags go to its solve (weaponfeel::MechKick: the same
+        // spring, scaled by the gun's weight and by two hands, applied with the recoil) and this spring rests.
+        const bool viaFeel = scale > 0.0f && weaponfeel::TakesMechKick();
+        if (viaFeel)
+        {
+            float imp[6], tgt[6];
+            for (int i = 0; i < 6; ++i)
+            {
+                imp[i] = kickImpulse[i] * scale;
+                tgt[i] = kickTarget[i] * scale;
+            }
+            weaponfeel::MechKick(imp, tgt);
+        }
+        if (scale <= 0.0f || viaFeel)
+        {
+            memset(ks, 0, sizeof(ks));
+            memset(kv, 0, sizeof(kv));
+        }
+        else
+        {
+            const float w = 6.2831853f * 12.0f, z = 0.7f;
+            for (int i = 0; i < 6; ++i)
+                kv[i] += kickImpulse[i] * scale;
+            for (float left = dt; left > 1e-6f;)
+            {
+                const float h = std::min(left, 0.002f);
+                left -= h;
+                for (int i = 0; i < 6; ++i)
+                {
+                    const float a = w * w * (kickTarget[i] * scale - ks[i]) - 2.0f * z * w * kv[i];
+                    kv[i] += a * h;
+                    ks[i] += kv[i] * h;
+                }
+            }
+            for (int i = 0; i < 6; ++i)
+                ks[i] = std::clamp(ks[i], i < 3 ? -0.09f : -0.025f, i < 3 ? 0.09f : 0.025f); // (<= ~5 deg, 2.5 cm)
+        }
+        memcpy(g_mechKick.rot, ks, sizeof(g_mechKick.rot));
+        memcpy(g_mechKick.trans, ks + 3, sizeof(g_mechKick.trans));
+        g_mechKick.tick = now;
+        g_mechKindNow = on ? kind : 0;
+        return result;
+    };
+    // MECH BONE WATCH (test, settings::kReloadMechBoneLog; the research's open question: which mechanism bones the game's own
+    // clips -- fire, reload, inspect -- move). Each watched socket's local, while nothing of ours is on it: a value that holds
+    // (1 mm / 1 deg) for 1 s is its baseline; a move past 3 mm / 3 deg from it is logged with the rounds and the manual reload's
+    // state, then its peak and length when it settles. Reads only; <= 150 lines a session. (2026-12-24 review 2: only with the
+    // feature on -- with "Weapon mechanics" off its row is hidden, so it must do nothing then.)
+    if (on && settings::kReloadMechBoneLog && gunEnt && gunEnt == m.gun && m.detected && g_gunCachedGun == gunEnt && now - m.drivenAt > 300)
+    {
+        struct Watch
+        {
+            int bone = -1;
+            float base[8] = {}, cand[8] = {};
+            unsigned long long candAt = 0;
+            bool haveBase = false, moving = false;
+            float peakCm = 0.0f, peakDeg = 0.0f;
+            unsigned long long movedAt = 0;
+        };
+        static Watch w[8];
+        static uintptr_t watchGun = 0;
+        static int watchLogs = 0;
+        const int want[8] = {m.handle, m.carrier, m.cover, m.chain[0], m.chain[1], m.chain[2], m.chain[3], m.chain[4]};
+        static const char* const kWatchName[8] = {"wb-ChargingHandle", "wb-BoltCarrier", "wb-CoverBoard", "wb-Chain0", "wb-Chain1", "wb-Chain2", "wb-Chain3", "wb-Chain4"};
+        if (watchGun != gunEnt)
+        {
+            watchGun = gunEnt;
+            for (Watch& x : w)
+                x = Watch{};
+        }
+        uintptr_t pose = 0, bones = 0;
+        if (g_gunCachedOwner && Read(g_gunCachedOwner + 0x1F8, &pose) && pose && Read(pose + kPoseBones, &bones) && bones)
+            for (int i = 0; i < 8; ++i)
+            {
+                Watch& x = w[i];
+                if (want[i] < 0)
+                    continue;
+                x.bone = want[i];
+                float l[8];
+                if (!ReadBytes(bones + 0x20 * static_cast<uintptr_t>(x.bone), l, sizeof(l)))
+                    continue;
+                auto diff = [&](const float* a, float* cm, float* deg) {
+                    *cm = std::sqrt((l[0] - a[0]) * (l[0] - a[0]) + (l[1] - a[1]) * (l[1] - a[1]) + (l[2] - a[2]) * (l[2] - a[2])) * 100.0f;
+                    const float dq = std::fabs(l[4] * a[4] + l[5] * a[5] + l[6] * a[6] + l[7] * a[7]);
+                    *deg = 2.0f * std::acos(std::clamp(dq, 0.0f, 1.0f)) * 57.29578f;
+                };
+                float cm = 0.0f, deg = 0.0f;
+                if (x.candAt)
+                    diff(x.cand, &cm, &deg);
+                if (!x.candAt || cm > 0.1f || deg > 1.0f)
+                {
+                    memcpy(x.cand, l, sizeof(l));
+                    x.candAt = now;
+                }
+                else if (now - x.candAt >= 1000 && !x.moving)
+                {
+                    memcpy(x.base, x.cand, sizeof(x.base));
+                    x.haveBase = true;
+                }
+                if (!x.haveBase)
+                    continue;
+                diff(x.base, &cm, &deg);
+                int mg = -1, cg = -1, lg = -1;
+                hudsrc::HeldGunRounds(&mg, &cg, &lg);
+                if (!x.moving && (cm > 0.3f || deg > 3.0f))
+                {
+                    x.moving = true;
+                    x.movedAt = now;
+                    x.peakCm = cm;
+                    x.peakDeg = deg;
+                    if (watchLogs < 150)
+                    {
+                        ++watchLogs;
+                        BPVR_LOG("mech bone watch: %s (bone %d) moved by the game: %.1f cm / %.0f deg off its rest (local now %+.3f %+.3f %+.3f, rest "
+                                 "%+.3f %+.3f %+.3f); rounds %d + %d, manual reload state %d",
+                                 kWatchName[i], x.bone, cm, deg, l[0], l[1], l[2], x.base[0], x.base[1], x.base[2], mg, cg, g_mrStateNow);
+                    }
+                }
+                else if (x.moving)
+                {
+                    x.peakCm = std::max(x.peakCm, cm);
+                    x.peakDeg = std::max(x.peakDeg, deg);
+                    if (cm < 0.1f && deg < 1.0f)
+                    {
+                        x.moving = false;
+                        if (watchLogs < 150)
+                        {
+                            ++watchLogs;
+                            BPVR_LOG("mech bone watch: %s back at rest after %llu ms (peak %.1f cm / %.0f deg); rounds %d + %d", kWatchName[i], now - x.movedAt,
+                                     x.peakCm, x.peakDeg, mg, cg);
+                        }
+                    }
+                }
+            }
+    }
+    // (2026-12-24 fix) THE PENDING STEPS CLEARED -- chambering, the belt off the tray, the feed cover latched open, a locked bolt --
+    // by the game's own reload with rounds left (the rounds rising), a death / respawn / load, and the safety timeout below (a grab
+    // box in the wrong place -- the tray box, the cover's sign and the AR's catch box are guesses -- must never hold the trigger
+    // until a weapon switch). A weapon switch drops them with the rest (the reset below).
+    auto clearPending = [&](const char* why) {
+        if (m.needChamber || m.boltLocked || !m.beltPlaced || m.coverLatched || m.coverDeg > 2.0f)
+            log("reload mechanics: %s -- the pending steps cleared (needs chambering %d, bolt locked %d, belt placed %d, feed cover %.0f deg%s)", why,
+                m.needChamber, m.boltLocked, m.beltPlaced, m.coverDeg, m.coverLatched ? " latched" : "");
+        m.needChamber = m.boltLocked = false;
+        m.beltPlaced = true;
+        m.coverLatched = false; // (an open cover falls shut: its spring below)
+        m.pendingSince = 0;
+    };
+    {
+        const unsigned gen = PlayerGeneration();
+        if (gen != playerGen)
+        {
+            playerGen = gen;
+            clearPending("the player changed (death / respawn / load)");
+            m.held = kHeldNone;
+            m.breakAway = false;
+            m.pull = 0.0f;
+            m.coverDeg = 0.0f;
+            m.coverWasOpen = false;
+        }
+    }
+    if (!gunEnt)
+        return finish(false); // (GUN DROPOUT GRACE: the states are kept for the same gun)
+    if (gunEnt != m.gun)
+    {
+        if (m.gun && (m.needChamber || m.boltLocked || !m.beltPlaced))
+            log("reload mechanics: another gun in the hands -- the last one's states dropped (bolt locked %d, needs chambering %d, belt placed %d)",
+                m.boltLocked, m.needChamber, m.beltPlaced);
+        m = Mech{};
+        m.gun = gunEnt;
+        m.pulls = g_mrPulls; // (the manual reload's earlier events aren't this gun's)
+        m.outs = g_mrOuts;
+        m.seats = g_mrSeats;
+        m.reseats = g_mrReseats;
+    }
+    // THE GUN'S BONES (once per gun, when the skeleton cache has it; 2026-12-24 review 2: only with the feature on -- no detection
+    // or its log for every gun while "Weapon mechanics" is off; turned on, the gun in the hands is detected then).
+    if (!m.detected && on)
+    {
+        Xf x;
+        if (!GunBoneInGunFrame(gunEnt, kHashMagazine, &x, nullptr) && g_gunCachedGun != gunEnt)
+            return finish(false);
+        if (g_gunCachedGun != gunEnt || g_gunHashes.empty())
+            return finish(false);
+        char why[200];
+        m.kindAuto = MechDetect(gunEnt, why, sizeof(why));
+        m.detected = true;
+        m.key = GunSkeletonKey();
+        GunBoneInGunFrame(gunEnt, kHashChargingHandle, &x, &m.handle);
+        GunBoneInGunFrame(gunEnt, kHashBoltCarrier, &x, &m.carrier);
+        GunBoneInGunFrame(gunEnt, kHashCoverBoard, &x, &m.cover);
+        for (int i = 0; i < 5; ++i)
+            GunBoneInGunFrame(gunEnt, kHashChain[i], &x, &m.chain[i]);
+        m.restAt = 0;
+        m.chainRestAt = 0;
+        log("reload mechanics: weapon %08X (%zu bones): %s (auto) -- %s", m.key, g_gunHashes.size(), kMechKindNames[m.kindAuto], why);
+    }
+    kind = kindNow();
+    snprintf(settings::gMechKindNote, sizeof(settings::gMechKindNote), "%s%s%s | 1 none 2 AR 3 AK 4 belt 5 pistol 6 side",
+             settings::kReloadMechKind > 0 ? "set: " : "auto: ", kMechKindNames[settings::kReloadMechKind > 0 ? kind : m.kindAuto],
+             settings::kReloadMechKind > 0 && kind != m.kindAuto ? " (auto differs)" : "");
+    // Rest places, while nothing of ours is on the bones (at the first frame, then every 2 s; 2026-12-24 review: not while the
+    // manual reload has the magazine out / in its seated hold, where the game's reload animation moves the gun's parts, unless
+    // never read yet).
+    if (g_gunCachedGun == gunEnt && now - m.drivenAt > 300 && (!m.restAt || now - m.restAt > 2000) && (!g_mrMagMoved || !m.restAt))
+    {
+        Xf x;
+        if (GunBoneInGunFrame(gunEnt, kHashChargingHandle, &x, nullptr))
+            memcpy(m.handleRest, x.p, sizeof(x.p));
+        if (GunBoneInGunFrame(gunEnt, kHashBoltCarrier, &x, nullptr))
+            memcpy(m.carrierRest, x.p, sizeof(x.p));
+        if (GunBoneInGunFrame(gunEnt, kHashCoverBoard, &x, nullptr))
+            memcpy(m.coverRest, x.p, sizeof(x.p));
+        m.haveMagwell = GunBoneInGunFrame(gunEnt, kHashMagwell, &x, nullptr);
+        if (m.haveMagwell)
+            memcpy(m.magwellRest, x.p, sizeof(x.p));
+        m.restAt = now;
+    }
+    // The belt's links (2026-12-24 review: they hang under wb-Magazine, so read with the magazine seated on the gun and nothing of
+    // ours on it -- a read with the box in the hand / on the pouch put the drawn belt and the tray box out in the air).
+    if (g_gunCachedGun == gunEnt && !g_mrMagMoved && now - m.chainDrivenAt > 300 && (!m.chainRestAt || now - m.chainRestAt > 2000))
+    {
+        Xf x;
+        for (int i = 0; i < 5; ++i)
+            if (GunBoneInGunFrame(gunEnt, kHashChain[i], &x, nullptr))
+                memcpy(m.chainRest[i], x.p, sizeof(x.p));
+        m.chainRestAt = now;
+    }
+    // THE MECHANISM BONE WRITES' SURVIVAL (as the magazine's): MechApply's last write of its first bone, read back here.
+    {
+        int pb = -1;
+        float last[8];
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mechApply.m);
+            have = g_mechApply.probeHave;
+            pb = g_mechApply.probeBone;
+            memcpy(last, g_mechApply.probeLocal, sizeof(last));
+            g_mechApply.probeHave = false;
+        }
+        static int kept = 0, lost = 0, survLogs = 0;
+        static unsigned long long survAt = 0;
+        uintptr_t pose = 0, bones = 0;
+        float cur[8];
+        if (have && pb > 0 && g_gunCachedOwner && Read(g_gunCachedOwner + 0x1F8, &pose) && pose && Read(pose + kPoseBones, &bones) && bones &&
+            ReadBytes(bones + 0x20 * static_cast<uintptr_t>(pb), cur, sizeof(cur)))
+        {
+            float d = 0.0f;
+            for (int k = 0; k < 8; ++k)
+                if (k != 3)
+                    d += std::fabs(cur[k] - last[k]);
+            (d < 1e-4f ? kept : lost)++;
+            if (!survAt)
+                survAt = now;
+        }
+        if (survAt && now - survAt >= 10000)
+        {
+            if (survLogs++ < 30)
+                BPVR_LOG("reload mechanics: our bone write held to the frame callback in %d of %d frames (10 s; bone %d)", kept, kept + lost, pb);
+            kept = lost = 0;
+            survAt = 0;
+        }
+    }
+    // THE ROUNDS (the game's: magazine slot 0, chamber; hudsrc::HeldGunRounds -- reads only).
+    int mag = -1, ch = -1, loaded = -1;
+    const bool haveRounds = hudsrc::HeldGunRounds(&mag, &ch, &loaded);
+    // (2026-12-24 fix) Empty / a loaded magazine by the gun's loaded-rounds record too (GunRoundsEmpty / GunRoundsFeed: a
+    // reserve-fed gun's magazine reads 0 while it has rounds -- it is neither empty nor without a round to chamber).
+    const bool empty = haveRounds && GunRoundsEmpty(mag, ch, loaded);
+    const bool feed = haveRounds && GunRoundsFeed(mag, ch, loaded);
+    const int total = haveRounds ? GunRoundsTotal(mag, ch, loaded) : -1;
+    const bool seated = g_mrStateNow == 0; // (the magazine in the gun: the manual reload's kIdle)
+    const bool locks = kind == kMechAr || kind == kMechSide || kind == kMechPistol;
+    if (!on || kind == kMechNone)
+    {
+        m.held = kHeldNone;
+        m.pull = 0.0f;
+        m.coverDeg = 0.0f;
+        m.coverLatched = false;
+        m.beltPlaced = true;
+        m.boltLocked = m.needChamber = false;
+        m.pulls = g_mrPulls; // (events while off are not replayed when it comes on)
+        m.outs = g_mrOuts;
+        m.seats = g_mrSeats;
+        m.reseats = g_mrReseats;
+        m.lastMag = mag;
+        m.lastCh = ch;
+        m.lastTotal = total;
+        m.pendingSince = 0;
+        snprintf(settings::gMechNote, sizeof(settings::gMechNote), "%s", !settings::kReloadMech ? "off" : !on ? "needs manual reload + first person" : "no mechanism on this gun");
+        return finish(false);
+    }
+    const float travel = kMechTravelCm[kind] * 0.01f * std::clamp(settings::kReloadMechTravel, 0.5f, 2.0f);
+    const float rackAt = travel * std::clamp(settings::kReloadMechChamberPct, 50.0f, 100.0f) * 0.01f;
+    const float coverMax = std::clamp(settings::kReloadMechCoverDeg, 30.0f, 110.0f);
+    // (2026-12-24 review) Something on this skeleton can rack it: the handle (the pistol's slide), or a bolt catch box that can come
+    // live (AR with its magwell, pistol; the bolt locks only with a carrier and "bolt locks back" on). An override naming a part the
+    // gun lacks (or a belt-fed with no handle) would otherwise hold the trigger / the bolt back with no box to clear it.
+    const bool rackable = (kind != kMechPistol ? m.handle : m.carrier) >= 0 ||
+                          (((kind == kMechAr && m.haveMagwell) || kind == kMechPistol) && m.carrier >= 0 && settings::kReloadMechBoltLock);
+    // MANUAL RELOAD's events.
+    if (m.pulls != g_mrPulls)
+    {
+        m.pulls = g_mrPulls;
+        if (g_mrPullEmpty && settings::kReloadMechChamber && !m.needChamber && !rackable)
+            log("reload mechanics: the magazine pulled from the EMPTY %s, but this gun has no handle / slide / bolt catch to rack: no chambering step",
+                kMechKindNames[kind]);
+        else if (g_mrPullEmpty && settings::kReloadMechChamber && !m.needChamber)
+        {
+            m.needChamber = true;
+            log("reload mechanics: the magazine pulled from the EMPTY %s -- once the new one is in, chamber a round (%s)", kMechKindNames[kind],
+                kind == kMechAr ? "pull the charging handle and let go, or press the bolt catch" : kind == kMechPistol ? "pull the slide or press the slide stop"
+                                                                                                                         : "pull the charging handle and let go");
+        }
+    }
+    if (m.outs != g_mrOuts)
+    {
+        m.outs = g_mrOuts;
+        sound("mag_out");
+    }
+    if (m.reseats != g_mrReseats)
+    {
+        m.reseats = g_mrReseats;
+        sound("mag_in");
+    }
+    if (m.seats != g_mrSeats)
+    {
+        m.seats = g_mrSeats;
+        m.seatAt = now;
+        sound("mag_in");
+        // A HARD SLAM kicks the gun up (user: "slamming a magazine in may push the weapon up momentarily"): past 0.8 m/s into the
+        // magwell, the muzzle up (a turn about +X raises it: x right, y forward, z up) and the gun up. The spring's peak for a speed
+        // impulse v0 is 0.459 v0 / w = 0.0061 v0 (12 Hz, damping 0.7).
+        const float v = g_mrSeatSpeed;
+        if (v > 0.8f)
+        {
+            const float over = std::min(v - 0.8f, 2.0f);
+            kickImpulse[0] += 5.7f * over; // rad/s: ~2 deg peak per 1 m/s over
+            kickImpulse[5] += 1.3f * over; // m/s: ~0.8 cm peak per 1 m/s over
+        }
+        if (kind == kMechBelt && m.chain[4] >= 0)
+        {
+            m.beltPlaced = false;
+            m.chainRestAt = 0; // (2026-12-24 review: the belt's rests read again on the seated box before it is drawn / grabbed)
+        }
+        if ((!settings::kReloadMechChamber || !rackable) && m.boltLocked)
+            m.boltLocked = false; // ("Empty reload needs the bolt" off, or nothing to rack it with: the bolt goes home with the new magazine)
+        log("reload mechanics: magazine seated (into the magwell at %.2f m/s%s)%s%s", v, v > 0.8f ? ": a slam, the gun kicks up" : "",
+            m.needChamber ? "; now chamber a round" : "", kind == kMechBelt && !m.beltPlaced ? "; the belt hangs from the box: open the feed cover, place it" : "");
+    }
+    // THE GAME RELOADED ON ITS OWN (X with its animation, or any reload but our seat): the rounds in the gun rose with no seat of ours
+    // in the last 3 s -- its clip racked it. (2026-12-24 fix: any rise of GunRoundsTotal, not only back from exactly 0 + 0 -- a game
+    // reload with rounds left kept the pending steps, the trigger held until a weapon switch.)
+    // (2026-12-24, live: "The m4 had no extra steps") Not while OUR manual reload is under way (the magazine out / a new one in the
+    // hand): the game's reload the drop asks for refills the gun about a second in, before the seat -- that rise is ours, and it
+    // cleared the chambering the empty pull had set (09:59:15 0 -> 30, the seat at 09:59:17).
+    if (haveRounds && m.lastTotal >= 0 && total > m.lastTotal && (!m.seatAt || now - m.seatAt > 3000) && seated)
+    {
+        char why[96];
+        snprintf(why, sizeof(why), "the rounds in the gun rose %d -> %d without our seat (the game's own reload)", m.lastTotal, total);
+        clearPending(why);
+    }
+    // BOLT LOCKS BACK ON EMPTY (AR / side cocking / pistol slide).
+    // (Not in the 3 s after a seat: the game's refill comes a frame or more after it, and the gun still reads empty until then.)
+    if (locks && settings::kReloadMechBoltLock && m.carrier >= 0)
+    {
+        if (empty && !m.boltLocked && (!m.seatAt || now - m.seatAt > 3000))
+        {
+            m.boltLocked = true;
+            // (2026-12-24 fix: the same rounds rule as `empty` -- GunRoundsTotal > 0 last frame. The record can turn 0 a frame after
+            // the magazine + chamber, and lastMag + lastCh read 0 on that frame: the bolt locked back with no sound.)
+            const bool lastShot = m.lastTotal > 0;
+            if (lastShot)
+                sound("bolt_lock");
+            log("reload mechanics: the %s is empty -- the bolt locks back%s", kMechKindNames[kind], lastShot ? " (the last round fired)" : "");
+        }
+    }
+    else
+        m.boltLocked = false;
+    if (haveRounds)
+    {
+        m.lastMag = mag;
+        m.lastCh = ch;
+        m.lastTotal = total;
+    }
+    // (2026-12-24 fix) THE PENDING STEPS' SAFETY TIMEOUT: a step that holds the trigger (chambering; the belt-fed's belt off the
+    // tray or its cover latched open; a bolt locked on a gun with rounds) waiting kMechPendingTimeoutMs with the magazine seated and
+    // no hand on the mechanism is cleared, logged -- a box the hand can't find (its place is a guess) never holds the trigger for good.
+    {
+        constexpr unsigned long long kMechPendingTimeoutMs = 60000;
+        const bool pendingNow = m.needChamber || (kind == kMechBelt && (!m.beltPlaced || m.coverLatched)) || (m.boltLocked && haveRounds && !empty);
+        if (!pendingNow || m.held != kHeldNone || !seated)
+            m.pendingSince = pendingNow ? now : 0; // (restarted while a hand works it or the magazine is out)
+        else if (!m.pendingSince)
+            m.pendingSince = now;
+        else if (now - m.pendingSince > kMechPendingTimeoutMs)
+            clearPending("safety timeout: a mechanism step waited 60 s untouched (its grab box may be in the wrong place -- say which gun)");
+    }
+    // THE HANDS.
+    const bool usable = s.gunRootValid && s.target[off].valid && s.gunDriveBone >= 0 && g_gunCachedGun == gunEnt;
+    const Xf root = XfOf(s.gunRoot, s.gunRoot + 3);
+    float handInGun[3] = {};
+    if (usable)
+    {
+        float d[3], inv[4];
+        for (int k = 0; k < 3; ++k)
+            d[k] = s.target[off].grab[k] - root.p[k];
+        QConj(root.q, inv);
+        QuatRotate(inv, d, handInGun);
+    }
+    auto toChar = [&](const float g[3], float out[3]) {
+        float r[3];
+        QuatRotate(root.q, g, r);
+        for (int k = 0; k < 3; ++k)
+            out[k] = root.p[k] + r[k];
+    };
+    // The hand's angle about the feed cover's hinge (its origin) from the gun's rear, + up (degrees; the gun's frame).
+    auto CoverHandDeg = [&](const float hg[3]) {
+        return std::atan2(hg[2] - m.coverRest[2], -(hg[1] - m.coverRest[1])) * 57.29578f;
+    };
+    // MECHANISM BOXES (2026-12-24): each box's size per weapon (cm; Grip Slots' "Gun: ..." entries), the kind's scale on top below.
+    auto boxSizeCm = [&](int which, float scale, float out[3]) {
+        for (int k = 0; k < 3; ++k)
+            out[k] = std::clamp(settings::kMechBoxSizeCm[which][k], 2.0f, 30.0f) * scale;
+    };
+    const bool handleKind = kind != kMechPistol;
+    const int pullBone = handleKind ? m.handle : m.carrier; // (the part the hand pulls: the pistol's slide itself)
+    // The boxes (the gun's frame): the handle's (where it is now), the bolt catch / slide stop, the cover's rear, the hanging belt's end.
+    float handleBox[3] = {}, catchBox[3] = {}, coverBox[3] = {}, beltBox[3] = {}, trayBox[3] = {};
+    {
+        const float* base = handleKind ? m.handleRest : m.carrierRest;
+        const float side = kind == kMechAk ? 0.015f : kind == kMechBelt ? 0.01f : kind == kMechSide ? -0.015f : 0.0f;
+        const float back = kind == kMechAr ? -0.01f : kind == kMechPistol ? -0.03f : 0.0f;
+        const float up = kind == kMechAr ? 0.01f : kind == kMechPistol ? 0.01f : 0.0f;
+        // (a pistol's slide locked back has its rear there too)
+        const float slideBack = kind == kMechPistol && m.boltLocked && settings::kReloadMechBoltLock ? std::max(m.pull, travel) : m.pull;
+        handleBox[0] = base[0] + side;
+        handleBox[1] = base[1] + back - slideBack;
+        handleBox[2] = base[2] + up;
+        if (kind == kMechAr && m.haveMagwell)
+        {
+            catchBox[0] = m.magwellRest[0] - 0.015f; // the left of the lower receiver, above the magwell's rear edge (a guess)
+            catchBox[1] = m.magwellRest[1] - 0.03f;
+            catchBox[2] = m.magwellRest[2] + 0.025f;
+        }
+        else if (kind == kMechPistol)
+        {
+            catchBox[0] = m.carrierRest[0] - 0.012f; // the slide stop: the frame's left, under the slide (a guess)
+            catchBox[1] = m.carrierRest[1] - 0.02f;
+            catchBox[2] = m.carrierRest[2] - 0.02f;
+        }
+        const float a = -m.coverDeg * 0.0174533f; // (the rear up: about +X by a negative angle)
+        const float rear[3] = {0.0f, -0.12f, 0.03f};
+        coverBox[0] = m.coverRest[0];
+        coverBox[1] = m.coverRest[1] + rear[1] * std::cos(a) - rear[2] * std::sin(a);
+        coverBox[2] = m.coverRest[2] + rear[1] * std::sin(a) + rear[2] * std::cos(a);
+        for (int k = 0; k < 3; ++k)
+            trayBox[k] = m.chainRest[4][k];
+        trayBox[2] += 0.01f;
+    }
+    // The hanging belt (user: "the ammo belt needs to be placed on the feed tray"): out of the box to the left and down (a guess at
+    // the shape; cosmetic), or from Chain0 to the hand while held.
+    float chainTarget[5][3] = {};
+    for (int i = 0; i < 5; ++i)
+        for (int k = 0; k < 3; ++k)
+        {
+            const float hang[3] = {-0.018f, -0.004f, -0.012f};
+            chainTarget[i][k] = m.held == kHeldBelt ? m.chainRest[0][k] + (m.beltHand[k] - m.chainRest[0][k]) * (static_cast<float>(i) / 4.0f)
+                                                    : m.chainRest[0][k] + hang[k] * static_cast<float>(i);
+        }
+    for (int k = 0; k < 3; ++k)
+        beltBox[k] = chainTarget[4][k];
+    // MECHANISM BOXES (2026-12-24, user: "These mechanics all need grip boxes"): each box moved by its per-weapon offset (cm, the gun's
+    // frame) -- the place the mechanism computes is the start; the offset puts the box where this gun's part really is.
+    {
+        float* const boxesG[settings::kMechBoxCount] = {handleBox, catchBox, coverBox, beltBox, trayBox};
+        for (int i = 0; i < settings::kMechBoxCount; ++i)
+            for (int k = 0; k < 3; ++k)
+                boxesG[i][k] += settings::kMechBoxOffCm[i][k] * 0.01f;
+    }
+    // (2026-12-24 review 2: the AR's catch only with a wb-Magwell, as `rackable` -- without one its box sat at the gun frame's
+    // origin, the stock's rear by the shoulder, and took chest-slot / pouch presses with the AR kind forced on such a gun.)
+    const bool catchLive = ((kind == kMechAr && m.haveMagwell) || kind == kMechPistol) && m.boltLocked && seated && feed; // (2026-12-24 fix: feed, not mag > 0)
+    const bool coverLive = kind == kMechBelt && m.cover >= 0;
+    const bool beltLive = kind == kMechBelt && m.chain[4] >= 0 && !m.beltPlaced && seated && m.chainRestAt;
+    const bool handFree = !g_mrHandHasMag;
+    // MECHANISM BOXES (2026-12-24): this frame's boxes to the slot view (BodySlotsFrame) -- every box this gun's mechanism has, whether
+    // it takes a press now, the one the off hand is in, the held one.
+    if (usable)
+    {
+        const float* const boxesG[settings::kMechBoxCount] = {handleBox, catchBox, coverBox, beltBox, trayBox};
+        const bool beltGun = kind == kMechBelt && m.chain[4] >= 0;
+        const bool has[settings::kMechBoxCount] = {pullBone >= 0, (kind == kMechAr && m.haveMagwell) || kind == kMechPistol,
+                                                   kind == kMechBelt && m.cover >= 0, beltGun, beltGun};
+        const bool live[settings::kMechBoxCount] = {pullBone >= 0 && seated, catchLive, coverLive, beltLive, m.held == kHeldBelt};
+        memcpy(s.mechQ, root.q, sizeof(s.mechQ));
+        s.mechHover = -1;
+        s.mechHeld = m.held == kHeldHandle ? 0 : m.held == kHeldCover ? 2 : m.held == kHeldBelt ? 3 : -1;
+        for (int i = 0; i < settings::kMechBoxCount; ++i)
+        {
+            s.mechValid[i] = has[i];
+            s.mechLive[i] = has[i] && live[i];
+            if (!has[i])
+                continue;
+            toChar(boxesG[i], s.mechCenter[i]);
+            boxSizeCm(i, i == 0 && kind == kMechPistol ? 1.3f : 1.0f, s.mechSize[i]);
+            if (s.mechHover < 0 && s.target[off].valid && InGunBox(s.mechCenter[i], root.q, s.mechSize[i], s.target[off].grab))
+                s.mechHover = i;
+        }
+        s.mechTick = now;
+    }
+    // THE PRESS: inside a live box, the nearest box's centre; against the magazine box / the support grip box (in both), the
+    // nearer centre wins.
+    if (usable && pressed && handFree && m.held == kHeldNone)
+    {
+        int best = -1;
+        float bestD = 1e9f, bestC[3] = {};
+        auto consider = [&](int which, const float g[3], float scale) {
+            float c[3];
+            toChar(g, c);
+            float size[3];
+            boxSizeCm(which, scale, size);
+            if (!InGunBox(c, root.q, size, s.target[off].grab))
+                return;
+            const float d = Dist3(c, s.target[off].grab);
+            if (d < bestD)
+            {
+                bestD = d;
+                best = which;
+                memcpy(bestC, c, sizeof(c));
+            }
+        };
+        // (2026-12-24 review) The handle / slide box: not with the magazine out (a pouch press near the chest is the pouch's), and
+        // with nothing to rack (no chambering pending, the bolt not locked) it gives way to the support grip box whenever the hand
+        // is in that box at all -- a side-cocking gun's handle sits over the handguard, where a high support grip lands.
+        // (2026-12-24 fix) A locked bolt wants the handle only when racking does something -- the gun has a round to chamber; on an
+        // empty gun (bolt locked back, the next move is the magazine or a weapon switch from a chest slot) it is nothing pending.
+        const bool handleWanted = m.needChamber || (m.boltLocked && feed);
+        const bool inGripBox = s.gunBoxTick[1] && now - s.gunBoxTick[1] < 250 && InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].grab);
+        // (2026-12-24 review 2) Nor, with nothing pending, to an attachment action box the hand is in (AttachFrame ran this frame):
+        // an M4's handle box and a belt-fed's cover box sit inside the optic's action box, so a grab of the optic's rear to
+        // "Switch sight" was the mechanism's and the sight never switched (on the belt-fed, every optic grab lifted the cover).
+        const bool inAttachBox = s.attachActBoxes && s.attachHover >= 0;
+        const bool coverWanted = !m.beltPlaced || m.coverLatched || m.coverDeg > 2.0f;
+        // (2026-12-24 fix) WITH NOTHING PENDING the handle and the feed cover take the off hand's press only when the hand is clearly
+        // on the part: inside half the box, and not in a body slot's box (BodySlotsFrame runs later with no hover state of its own,
+        // so a press meant for a chest grip slot near the handle was the handle's), the support grip box or an attachment action
+        // box. A pending step (chambering, the belt / cover) keeps the whole box: that press is the mechanism's.
+        const int slotUnder = SlotResolve(s, s.target[off].grab, off);
+        const bool inBodySlot = slotUnder >= 0 && slotUnder != settings::kSlotPouch;
+        const bool clearlyOn = !inGripBox && !inAttachBox && !inBodySlot;
+        if (pullBone >= 0 && seated && (handleWanted || clearlyOn))
+            consider(0, handleBox, (kind == kMechPistol ? 1.3f : 1.0f) * (handleWanted ? 1.0f : 0.5f));
+        if (catchLive)
+            consider(1, catchBox, 0.7f);
+        if (coverLive && (coverWanted || clearlyOn))
+            consider(2, coverBox, coverWanted ? 1.0f : 0.5f);
+        if (beltLive)
+            consider(3, beltBox, 1.0f);
+        // (The bolt catch skips the magazine box's test: it is live only with the bolt locked on a loaded magazine, where a press at
+        // the magwell's top is meant for it, and it sits 2 cm from the magazine box's centre.)
+        if (best >= 0)
+            for (int g = best == 1 ? 1 : 0; g < 2; ++g)
+            {
+                const float* sz = g == 0 ? settings::kMagBoxSizeCm : settings::kGripBoxSizeCm;
+                if (s.gunBoxTick[g] && now - s.gunBoxTick[g] < 250 && InGunBox(s.gunBoxCenter[g], s.gunBoxQ[g], sz, s.target[off].grab) &&
+                    Dist3(s.gunBoxCenter[g], s.target[off].grab) < bestD)
+                {
+                    log("reload mechanics: a press in the %s box, but nearer the %s box's centre (%.1f cm vs %.1f): not taken", best == 0 ? "handle" : best == 1 ? "bolt catch" : best == 2 ? "feed cover" : "belt",
+                        g == 0 ? "magazine" : "support grip", Dist3(s.gunBoxCenter[g], s.target[off].grab) * 100.0f, bestD * 100.0f);
+                    best = -1;
+                    break;
+                }
+            }
+        if (best == 0)
+        {
+            m.held = kHeldHandle;
+            memcpy(m.grab0, handInGun, sizeof(m.grab0));
+            // (a pistol's slide locked back is grabbed where it is: a short tug and let go sends it home)
+            m.pull0 = kind == kMechPistol && m.boltLocked && settings::kReloadMechBoltLock ? travel : m.pull;
+            m.pull = m.pull0;
+            m.maxPull = m.pull;
+            m.backSounded = false;
+            busy = true;
+            log("reload mechanics: %s grabbed (%.1f cm from its box's centre)", kind == kMechPistol ? "the slide" : "the charging handle", bestD * 100.0f);
+        }
+        else if (best == 1)
+        {
+            // THE BOLT CATCH / SLIDE STOP: one press sends the bolt home on the new magazine -- chambered.
+            m.boltLocked = false;
+            m.needChamber = false;
+            busy = true;
+            sound("bolt_release");
+            kickImpulse[4] += 0.5f; // (the carrier slamming home: the gun ~3 mm forward, the muzzle ~0.5 deg down)
+            kickImpulse[0] -= 1.4f;
+            log("reload mechanics: %s pressed -- the bolt goes home, a round chambered", kind == kMechPistol ? "the slide stop" : "the bolt catch");
+        }
+        else if (best == 2)
+        {
+            m.held = kHeldCover;
+            m.coverLatched = false;
+            m.coverDeg0 = m.coverDeg;
+            m.coverGrabDeg = CoverHandDeg(handInGun);
+            busy = true;
+            log("reload mechanics: the feed cover grabbed (%.0f deg open)", m.coverDeg);
+        }
+        else if (best == 3)
+        {
+            m.held = kHeldBelt;
+            memcpy(m.beltHand, handInGun, sizeof(m.beltHand));
+            busy = true;
+            sound("belt_grab");
+            log("reload mechanics: the belt grabbed");
+        }
+    }
+    // HOLDING.
+    if (m.held != kHeldNone && (!usable || !grip || g_mrHandHasMag || m.breakAway))
+    {
+        // LET GO.
+        if (m.held == kHeldHandle)
+        {
+            const bool racked = m.maxPull >= rackAt;
+            if (racked)
+            {
+                sound("handle_forward");
+                kickImpulse[4] += 0.35f; // (the carrier home: ~2 mm forward, ~0.35 deg down)
+                kickImpulse[0] -= 1.0f;
+                if (seated && feed) // (2026-12-24 fix: a round to chamber by the record too -- reserve-fed)
+                {
+                    if (m.needChamber || m.boltLocked)
+                        log("reload mechanics: racked (%.1f of %.1f cm) -- a round chambered", m.maxPull * 100.0f, travel * 100.0f);
+                    m.needChamber = false;
+                    m.boltLocked = false;
+                }
+                else if (seated && empty && locks && settings::kReloadMechBoltLock && m.carrier >= 0)
+                {
+                    m.boltLocked = true; // (an empty magazine holds the bolt back again)
+                    log("reload mechanics: racked on an empty magazine -- the bolt locks back again");
+                }
+                else
+                {
+                    if (m.boltLocked)
+                        log("reload mechanics: racked with no magazine in -- the bolt goes forward on an empty chamber");
+                    m.boltLocked = false;
+                }
+            }
+            else
+                log("reload mechanics: the handle let go at %.1f of %.1f cm (short of %.1f: not racked)", m.maxPull * 100.0f, travel * 100.0f, rackAt * 100.0f);
+        }
+        else if (m.held == kHeldCover)
+        {
+            m.coverLatched = m.coverDeg >= 0.5f * coverMax;
+            log("reload mechanics: the feed cover let go at %.0f deg -- %s", m.coverDeg, m.coverLatched ? "it stays open" : "it falls shut");
+        }
+        else if (m.held == kHeldBelt)
+        {
+            float tray[3];
+            toChar(trayBox, tray);
+            float size[3];
+            boxSizeCm(4, 1.0f, size); // (MECHANISM BOXES: the feed tray's own box, 7.8 cm = the old 6 x 1.3 by default)
+            const bool inTray = usable && InGunBox(tray, root.q, size, s.target[off].grab);
+            const bool open = m.coverDeg >= 0.5f * coverMax;
+            if (inTray && open)
+            {
+                m.beltPlaced = true;
+                sound("belt_place");
+                log("reload mechanics: the belt placed on the feed tray -- close the feed cover");
+            }
+            else
+                log("reload mechanics: the belt let go %s -- it hangs from the box", !inTray ? "outside the feed tray box" : "with the feed cover shut");
+        }
+        m.held = kHeldNone;
+        m.breakAway = false;
+    }
+    else if (m.held != kHeldNone)
+    {
+        busy = true;
+        if (m.held == kHeldHandle)
+        {
+            // THE PULL: how far the hand has moved back along the barrel since the grab (the handle's track), 0..travel.
+            const float raw = m.pull0 + (m.grab0[1] - handInGun[1]);
+            m.pull = std::clamp(raw, 0.0f, travel);
+            m.maxPull = std::max(m.maxPull, m.pull);
+            if (m.pull >= rackAt && !m.backSounded)
+            {
+                m.backSounded = true;
+                sound("handle_back");
+            }
+            // THE GUN FOLLOWS THE PULL (user: "when an m4 charging handle is pulled to the rear it may pull the barrel back to the
+            // side depending on how far the handle is pulled"): what the handle's track can't take -- the hand off the track sideways
+            // / up / down, and past the end of the travel -- turns the gun about its grip (a quarter of the turn that would follow
+            // the hand), plus a small move with it and back by the pull.
+            float dev[3] = {handInGun[0] - m.grab0[0], handInGun[1] - (m.grab0[1] - (m.pull - m.pull0)), handInGun[2] - m.grab0[2]};
+            const float len = std::sqrt(dev[0] * dev[0] + dev[1] * dev[1] + dev[2] * dev[2]);
+            if (len > 0.10f)
+                for (float& v : dev)
+                    v *= 0.10f / len;
+            const float g[3] = {s.gunGripValid ? s.gunGrip[0] : 0.0f, s.gunGripValid ? s.gunGrip[1] : 0.0f, s.gunGripValid ? s.gunGrip[2] : 0.0f};
+            const float r[3] = {handleBox[0] - g[0], handleBox[1] - g[1], handleBox[2] - g[2]};
+            const float r2 = std::max(r[0] * r[0] + r[1] * r[1] + r[2] * r[2], 0.0225f);
+            const float cr[3] = {r[1] * dev[2] - r[2] * dev[1], r[2] * dev[0] - r[0] * dev[2], r[0] * dev[1] - r[1] * dev[0]};
+            for (int k = 0; k < 3; ++k)
+            {
+                kickTarget[k] += 0.25f * cr[k] / r2;
+                kickTarget[3 + k] += 0.15f * dev[k];
+            }
+            kickTarget[4] -= 0.008f * (travel > 0.0f ? m.pull / travel : 0.0f);
+            // (2026-12-24 review 2) THE TURN BY THE PULL ITSELF: a pull straight back along the track left `dev` at 0 and the gun
+            // unturned. The handle pulled off the bore's line drags its end toward its side by how far it is pulled: a sideways
+            // pseudo-deviation of up to 3 cm at the full travel through the same quarter-turn about the grip (~1-2 deg yaw / roll).
+            // The side: a side handle's (AK right, side-cocker left, belt-fed right); a centred handle (AR) the hand's side of it,
+            // else the AR latch's (left). Not on a pistol (the slide is pinched on both sides, in line with the bore).
+            {
+                const float handDx = handInGun[0] - handleBox[0];
+                const float pullSide = kind == kMechPistol                ? 0.0f
+                                       : std::fabs(handleBox[0]) >= 0.008f ? (handleBox[0] > 0.0f ? 1.0f : -1.0f)
+                                       : std::fabs(handDx) > 0.005f        ? (handDx > 0.0f ? 1.0f : -1.0f)
+                                                                           : -1.0f;
+                const float pd[3] = {pullSide * 0.03f * (travel > 0.0f ? m.pull / travel : 0.0f), 0.0f, 0.0f};
+                const float pc[3] = {r[1] * pd[2] - r[2] * pd[1], r[2] * pd[0] - r[0] * pd[2], r[0] * pd[1] - r[1] * pd[0]};
+                for (int k = 0; k < 3; ++k)
+                    kickTarget[k] += 0.25f * pc[k] / r2;
+                kickTarget[3] += 0.15f * pd[0];
+            }
+            if (len > 0.25f && !m.breakAway)
+            {
+                m.breakAway = true; // (the let-go -- racked or not -- next frame, as if the grip were released)
+                log("reload mechanics: the hand pulled away from the handle (%.0f cm off its track): let go", len * 100.0f);
+            }
+        }
+        else if (m.held == kHeldCover)
+        {
+            // THE COVER FOLLOWS THE HAND about its hinge (the cover's origin): by how far the hand's angle about the hinge has turned
+            // since the grab (a grab a little low doesn't push it "past shut").
+            const float ang = m.coverDeg0 + (CoverHandDeg(handInGun) - m.coverGrabDeg);
+            const float before = m.coverDeg;
+            m.coverDeg = std::clamp(ang, 0.0f, coverMax);
+            if (m.coverDeg >= 0.5f * coverMax && before < 0.5f * coverMax && !m.coverWasOpen)
+            {
+                m.coverWasOpen = true;
+                sound("cover_open");
+                log("reload mechanics: the feed cover is open");
+            }
+            if (m.coverDeg < 2.0f && m.coverWasOpen)
+            {
+                m.coverWasOpen = false;
+                sound("cover_close");
+                kickImpulse[0] -= 2.9f; // (~1 deg down)
+                log("reload mechanics: the feed cover pushed shut%s", m.beltPlaced ? "" : " (the belt isn't on the tray)");
+            }
+            // PUSHED PAST SHUT (user: "Pushing a feeding tray up may dip the barrel down from the force of pushing the end of the tray
+            // too far forward"): the hand below the shut cover's rear dips the muzzle -- 0.25 deg per degree past, at most ~3 deg.
+            if (ang < 0.0f)
+                kickTarget[0] -= std::min(-ang, 12.0f) * 0.25f * 0.0174533f;
+            // (2026-12-24 review 2) PUSHED PAST OPEN -- the case the user named: the cover's rear pushed up and forward past its open
+            // stop (the angle clamps at coverMax, so nothing followed it) dips the muzzle by the same 0.25 deg per degree, <= ~3 deg.
+            if (ang > coverMax)
+                kickTarget[0] -= std::min(ang - coverMax, 12.0f) * 0.25f * 0.0174533f;
+        }
+        else if (m.held == kHeldBelt)
+            memcpy(m.beltHand, handInGun, sizeof(m.beltHand));
+    }
+    // THE HANDLE SPRINGS HOME when not held (~70 ms over the whole travel); the cover to its latch / shut.
+    if (m.held != kHeldHandle && m.pull > 0.0f)
+        m.pull = std::max(0.0f, m.pull - dt * travel / 0.07f);
+    if (m.held != kHeldCover && kind == kMechBelt)
+    {
+        const float want = m.coverLatched ? coverMax : 0.0f;
+        const float step = dt * 400.0f;
+        const float before = m.coverDeg;
+        m.coverDeg = m.coverDeg < want ? std::min(want, m.coverDeg + step) : std::max(want, m.coverDeg - step);
+        if (before > 2.0f && m.coverDeg <= 2.0f && m.coverWasOpen)
+        {
+            m.coverWasOpen = false;
+            sound("cover_close");
+            kickImpulse[0] -= 2.9f; // (~1 deg down)
+            log("reload mechanics: the feed cover fell shut");
+        }
+    }
+    // THE DRIVES.
+    {
+        const float lockTravel = m.boltLocked && settings::kReloadMechBoltLock ? travel : 0.0f;
+        if (handleKind && m.handle >= 0 && m.pull > 1e-4f)
+        {
+            MechDrive d;
+            d.bone = m.handle;
+            d.pos[1] = -m.pull;
+            drives.push_back(d);
+        }
+        const float carrierBack = kind == kMechAr || kind == kMechSide || kind == kMechPistol ? std::max(lockTravel, m.pull) : 0.0f;
+        if (m.carrier >= 0 && carrierBack > 1e-4f)
+        {
+            MechDrive d;
+            d.bone = m.carrier;
+            d.pos[1] = -carrierBack;
+            drives.push_back(d);
+        }
+        if (kind == kMechBelt && m.cover >= 0 && m.coverDeg > 0.05f)
+        {
+            MechDrive d;
+            d.bone = m.cover;
+            d.turnRad = -m.coverDeg * 0.0174533f;
+            drives.push_back(d);
+        }
+        if (kind == kMechBelt && !m.beltPlaced && seated && m.chainRestAt) // (2026-12-24 review: not before the belt's rests are read on the seated box)
+            for (int i = 1; i < 5; ++i)
+                if (m.chain[i] >= 0)
+                {
+                    MechDrive d;
+                    d.bone = m.chain[i];
+                    d.absolute = true;
+                    memcpy(d.pos, chainTarget[i], sizeof(d.pos));
+                    drives.push_back(d);
+                    m.chainDrivenAt = now;
+                }
+    }
+    // THE TRIGGER: held back while a hand works the mechanism, an empty reload isn't chambered yet (the new magazine in and loaded),
+    // or the belt-fed's cover is open / its belt isn't on the tray.
+    // (2026-12-24 review: a handle merely held -- not pulled 5 mm, nothing to rack -- doesn't hold the trigger.)
+    const bool handleIdleHold = m.held == kHeldHandle && m.pull < 0.005f && !m.needChamber && !m.boltLocked;
+    holdFire = (m.held != kHeldNone && !handleIdleHold) || (m.needChamber && settings::kReloadMechChamber && seated && haveRounds && !empty) ||
+               (kind == kMechBelt && (m.coverDeg > 3.0f || (!m.beltPlaced && seated)));
+    // THE NOTE.
+    {
+        const char* what = m.held == kHeldHandle  ? "pulling the handle"
+                           : m.held == kHeldCover ? "on the feed cover"
+                           : m.held == kHeldBelt  ? "holding the belt"
+                           : kind == kMechBelt && !m.beltPlaced && seated ? (m.coverDeg >= 0.5f * coverMax ? "place the belt on the tray" : "open the feed cover for the belt")
+                           : kind == kMechBelt && m.coverDeg > 3.0f ? "close the feed cover"
+                           : m.needChamber && seated && feed ? (catchLive ? "rack the handle or press the bolt catch" : kind == kMechPistol ? "rack the slide" : "rack the handle")
+                           : m.boltLocked ? "bolt locked back"
+                                          : "ready";
+        snprintf(settings::gMechNote, sizeof(settings::gMechNote), "%s: %s%s", kMechKindNames[kind], what, mechsound::FilesFound() ? "" : " (no sounds)");
+    }
+    return finish(busy || m.held != kHeldNone);
 }
 
 // MANUAL RELOAD's frame. Called from IkFrame's gun grip block (g_ikMutex held), after MOVABLE ATTACHMENTS. Returns true
@@ -7804,6 +9274,10 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             g_mdOff.store(off);
             g_mrMagOut.store(r.st != kIdle, std::memory_order_relaxed); // (USING ITEMS: no arm hand-off with the magazine out)
             g_mrMagOutTick.store(GetTickCount64(), std::memory_order_relaxed);
+            // RELOAD MECHANICS (2026-12-24): the state, and whether the off hand has a magazine (its mechanism grabs wait for a free hand).
+            g_mrStateNow = r.st;
+            g_mrHandHasMag = r.st == kPulling || r.st == kHolding || (r.st == kEmpty && r.magInHand);
+            g_mrMagMoved = r.st != kIdle || r.written || GetTickCount64() < r.seatHoldUntil;
         }
     } mdPublish{r, off};
     // GUN MAGAZINE IN THE HAND: the gun's last-stage write follows the hand only in the frames that set the stage target
@@ -8377,6 +9851,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     // turns toward the aim point (alpha 0 at the range's edge, 1 at the lock range); inside the lock range (eased in over
     // 3 cm) it is held on the line, never past the seat. d: its seat point from the seat; along: on the line (0 at the
     // seat, negative below it).
+    float akTilt = 0.0f; // (RELOAD MECHANICS, AK ROCK-IN: slideIn's read of the held magazine's tilt, for heldGoingIn)
     auto slideIn = [&](const Xf& held, float* dOut, float* alongOut) {
         float fromSeat[3];
         for (int k = 0; k < 3; ++k)
@@ -8389,6 +9864,19 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         const float span = range - lockR;
         float alpha = span > 1e-4f ? (range - d) / span : (d <= range ? 1.0f : 0.0f);
         alpha = std::clamp(alpha, 0.0f, 1.0f);
+        // RELOAD MECHANICS -- AK ROCK-IN (2026-12-24, user: "An AK has a hinged magazine"): the held magazine's tilt about the gun's
+        // right axis from seated (+ = its bottom forward), read before anything turns it; heldGoingIn seats only once rocked home.
+        akTilt = 0.0f;
+        if (MechRockDeg() > 0.0f)
+        {
+            float inv[4], rel[4];
+            QConj(seatML.q, inv);
+            QuatMul(inv, held.q, rel);
+            if (rel[3] < 0.0f)
+                for (float& x : rel)
+                    x = -x;
+            akTilt = 2.0f * std::atan2(rel[0], rel[3]) * 57.29578f;
+        }
         if (alpha <= 0.0f)
             return held;
         const float alongC = std::min(along, 0.0f);
@@ -8412,6 +9900,34 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         for (int k = 0; k < 4; ++k)
             out.q[k] = held.q[k] + (bq[k] - held.q[k]) * alpha;
         NormalizeQuat(out.q);
+        // AK ROCK-IN: on the line (lockT), hooked on its front lug -- turned about the lug (mag-local (0, +2.5, +0.5) cm: the
+        // magazine's top front, an estimate) by the hand's tilt, at most "AK magazine rock-in"; rocked back to seat.
+        if (const float rockMax = MechRockDeg(); rockMax > 0.0f && lockT > 0.0f)
+        {
+            const float rock = std::clamp(akTilt, 0.0f, rockMax) * lockT * 0.0174533f;
+            if (rock > 1e-4f)
+            {
+                const float lugInMag[3] = {0.0f, 0.025f, 0.005f};
+                const float xAxis[3] = {1.0f, 0.0f, 0.0f};
+                float lug[3], axis[3], rq[4], rel[3], rr[3], nq[4];
+                QuatRotate(seatML.q, lugInMag, lug);
+                QuatRotate(root.q, xAxis, axis);
+                for (int k = 0; k < 3; ++k)
+                {
+                    lug[k] += seatML.p[k];
+                    rq[k] = axis[k] * std::sin(0.5f * rock);
+                }
+                rq[3] = std::cos(0.5f * rock);
+                for (int k = 0; k < 3; ++k)
+                    rel[k] = out.p[k] - lug[k];
+                QuatRotate(rq, rel, rr);
+                for (int k = 0; k < 3; ++k)
+                    out.p[k] = lug[k] + rr[k];
+                QuatMul(rq, out.q, nq);
+                NormalizeQuat(nq);
+                memcpy(out.q, nq, sizeof(nq));
+            }
+        }
         return out;
     };
     // The magazine in the hand going in: displayed by slideIn; true once it seats (left the well since the grab, inside
@@ -8428,7 +9944,9 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         // drawn seated, and was thrown + reloaded on release.
         if (d > lockR || along < -(settings::kMagSeatRangeCm * 0.01f + 0.01f))
             r.leftWell = true;
-        return r.leftWell && d <= lockR && along >= -settings::kMagSeatRangeCm * 0.01f;
+        // (RELOAD MECHANICS, AK ROCK-IN: seated only once rocked home -- within 5 deg of seated)
+        const bool rockedHome = MechRockDeg() <= 0.0f || akTilt <= 5.0f;
+        return r.leftWell && d <= lockR && along >= -settings::kMagSeatRangeCm * 0.01f && rockedHome;
     };
     // The game's reload, asked for (a tap of X on the VR pad) -- at the drop of the pulled magazine, not the pull.
     auto askReload = [&](const char* why) {
@@ -8549,6 +10067,13 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             memcpy(r.gunGrabQ, gripped.q, sizeof(r.gunGrabQ));
             r.haveGunGrab = true;
             BPVR_LOG("manual reload: magazine grabbed (hand %.1f cm from it)", d * 100.0f);
+            weaponfeel::ReloadHaptic(0, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: a light tap on the off hand)
+            // RELOAD MECHANICS (2026-12-24): a pull from an empty gun -- its new magazine then needs the bolt (ReloadMechFrame).
+            {
+                int mg = -1, cg = -1, lg = -1;
+                g_mrPullEmpty = hudsrc::HeldGunRounds(&mg, &cg, &lg) && GunRoundsEmpty(mg, cg, lg); // (2026-12-24 fix: the record too)
+                ++g_mrPulls;
+            }
         }
         else if (pressed && d <= 0.30f)
             BPVR_LOG("manual reload: grip %.1f cm from the magazine, outside its box", d * 100.0f);
@@ -8626,6 +10151,8 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             }
             BPVR_LOG("manual reload: magazine out of the magwell (%.1f cm, %s): free in the hand", r.pathS * 100.0f,
                      r.pathS >= travel ? "pulled clear" : !grip ? "let go past halfway" : "the hand pulled away past halfway");
+            weaponfeel::ReloadHaptic(1, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: the magazine leaves -- both hands)
+            ++g_mrOuts; // (RELOAD MECHANICS: the "mag_out" sound)
             break;
         }
         if (!grip || broke)
@@ -8643,6 +10170,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         {
             r.movedOut = false;
             BPVR_LOG("manual reload: pushed back in, it clicks into place (still held: pull again to take it out)");
+            weaponfeel::ReloadHaptic(2, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: the click)
         }
         publishMove(pathMove);
         break;
@@ -8885,6 +10413,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                     r.seatHoldUntil = 0;
                     g_reloadBlockFire.store(false);
                     BPVR_LOG("manual reload: the pulled magazine reseated (%.1f cm from the seat): no reload", d * 100.0f);
+                    ++g_mrReseats; // (RELOAD MECHANICS: the "mag_in" sound)
                     break;
                 }
                 snprintf(extra, sizeof(extra), " (the old one, %.0f cm from the seat)", d * 100.0f);
@@ -8998,6 +10527,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             BPVR_LOG("manual reload: took a magazine from the pouches (hand %.0f cm ahead of / %.0f cm below the chest, %.1f cm from the zone's "
                      "centre)",
                      fwd * 100.0f, down * 100.0f, d * 100.0f);
+            weaponfeel::ReloadHaptic(0, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: a light tap on the off hand)
         }
         else
             BPVR_LOG("manual reload: grip outside the pouch box (hand %.0f cm ahead of / %.0f cm below the chest, %.1f cm from its centre)",
@@ -9083,6 +10613,19 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             r.blending = false;
             g_reloadBlockFire.store(false);
             BPVR_LOG("manual reload: magazine seated (%.1f cm)", away * 100.0f);
+            weaponfeel::ReloadHaptic(3, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: the seat -- both hands, the strongest)
+            // RELOAD MECHANICS (2026-12-24): the seat, with the hand's speed into the magwell (its world velocity over the last 50 ms
+            // along the magwell line turned into the world; HAND HISTORY) -- a hard slam kicks the gun up.
+            {
+                float vel[3], step[4], wa[3];
+                g_mrSeatSpeed = -1.0f;
+                if (HandMotion(off, 0.05, 1.0f / 90.0f, vel, step))
+                {
+                    QuatRotate(s.frameRot, wellAxis, wa);
+                    g_mrSeatSpeed = vel[0] * wa[0] + vel[1] * wa[1] + vel[2] * wa[2];
+                }
+                ++g_mrSeats;
+            }
         }
         break;
     }
@@ -9295,6 +10838,7 @@ void ShotWrapper(void* object, float* shot, void* item, void* extra)
     orig(object, shot, item, extra);
     ++g_shotsSeen;
     ++g_shotsTotal;
+    weaponfeel::OnShot(); // WEAPON FEEL (2026-12-24): the kick's trigger and the shot's vibration (first person only, inside)
     TraceStage(8, "shot provider (our wrapper)", -999); // FIRE TRACE (below)
     NoSpreadFrame(); // NO SPREAD, per shot: the game rewrites setting 0x3b every frame with the current spread, so
                      // it is zeroed here, right before Shoot / the per-bullet code reads it
@@ -9589,6 +11133,9 @@ void NoRecoilFrame()
                 }
     if (!any)
         return;
+    // WEAPON FEEL (2026-12-24, "Recoil from: Game's measured kick"): what the game added this frame (we zeroed it last frame), deg --
+    // axis 0 yaw, 1 pitch, both layers.
+    weaponfeel::NoteGameKick((a[0][1] + a[1][1]) * 57.29578f, (a[0][0] + a[1][0]) * 57.29578f);
     const float zero[3] = {};
     WriteBytes(at[0], zero, sizeof(zero));
     WriteBytes(at[1], zero, sizeof(zero));
@@ -13860,6 +15407,9 @@ float StatHook(void* self, uintptr_t desc, uintptr_t a3, uintptr_t a4)
     const float r = g_origStat(self, desc, a3, a4);
     if (reinterpret_cast<uintptr_t>(self) != g_statObject.load(std::memory_order_relaxed) || !desc)
         return r;
+    // WEAPON FEEL (2026-12-24, weaponfeel.cpp): the game's own stat reads observed -- the weapon's recoil / aim-time stats and the
+    // census of every descriptor asked (the value returned is the game's, unchanged).
+    weaponfeel::OnStat(desc, r, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     int k = -1;
     for (int i = 0; i < kStatCount; ++i)
         if (desc == g_statDesc[i].load(std::memory_order_relaxed))
@@ -13967,6 +15517,7 @@ void MoveSpeedFrame(uintptr_t obj)
         Read(Base() + kStatDescAt[i], &d);
         g_statDesc[i].store(d, std::memory_order_relaxed);
     }
+    weaponfeel::RefreshDescriptors(); // (WEAPON FEEL, 2026-12-24: the weapon stats' descriptors, read from their globals)
     const uintptr_t mine = reinterpret_cast<uintptr_t>(&g_statVtCopy[1]);
     if (vt == mine)
     {
@@ -16316,7 +17867,11 @@ void AdsAlignFrame(bool inHands)
     g_eyeOffCm.store(best >= 0.0f ? best * 100.0f : -1.0f, std::memory_order_relaxed);
     const bool was = g_adsWanted.load();
     const float tol = kAdsAlignCm * 0.01f;
-    const bool want = best >= 0.0f && best <= (was ? tol * 1.5f : tol);
+    // (WEAPON FEEL, 2026-12-24: the kick moves the sights off the eye for a moment -- an aligned ADS is held through it, 400 ms after
+    // each kick, while a gun is in the hands -- 2026-12-24 review fix: and only while the sights are still near the eye (within 4x the
+    // tolerance), so lowering the gun mid-burst still leaves ADS; no sight found = no hold)
+    const bool want = (best >= 0.0f && best <= (was ? tol * 1.5f : tol)) ||
+                      (was && inHands && AdsFromAlignmentOn() && best >= 0.0f && best <= tol * 4.0f && weaponfeel::HoldAds());
     if (want != was)
     {
         g_adsWanted.store(want);
@@ -19849,6 +21404,77 @@ void RefreshHandTargets(IkShared& s, const std::vector<float>& raw)
     }
 }
 
+// WEAPON FEEL (2026-12-24; weaponfeel.h / .cpp; settings.h kWeaponFeel...; untested). User: "We need to add a weightiness and recoil
+// to guns ... that sense of lagging behind movement is a good place to start." At the solve, after HANDS AT THE SOLVE and before the
+// arm IK, the gun drive, the two-handed turn and the gunstock root: one rigid transform T (the lag behind the weapon controller, the
+// recoil kick, the ADS settle, the one-handed droop) moves the weapon hand's target -- position, grab point, controller origin,
+// rotations -- and, while the support hand holds the gun, the support hand's the same way, so the gun moves as one body with both
+// hands on it. Everything after reads the moved targets: the arms, the gun (and so the shot line -- "Shots follow the gun" takes the
+// gun as drawn -- and the optic). The guard puts the real targets back when the solve ends (before g_ikMutex is let go), so the frame
+// callback's grab tests, the gunstock calibration and the next solve see the controllers themselves.
+struct WeaponFeelGuard
+{
+    IkShared& s;
+    bool saved = false;
+    IkHand hand[2];
+    explicit WeaponFeelGuard(IkShared& shared) : s(shared) {}
+    ~WeaponFeelGuard()
+    {
+        if (saved)
+        {
+            s.target[0] = hand[0];
+            s.target[1] = hand[1];
+        }
+    }
+    WeaponFeelGuard(const WeaponFeelGuard&) = delete;
+    WeaponFeelGuard& operator=(const WeaponFeelGuard&) = delete;
+};
+void WeaponFeelMove(IkHand& t, const float p[3], const float q[4])
+{
+    auto point = [&](float v[3]) {
+        float r[3];
+        QuatRotate(q, v, r);
+        for (int k = 0; k < 3; ++k)
+            v[k] = r[k] + p[k];
+    };
+    point(t.pos);
+    point(t.grab);
+    point(t.ctrlPos);
+    float r[4];
+    QuatMul(q, t.rot, r);
+    NormalizeQuat(r);
+    memcpy(t.rot, r, sizeof(r));
+    QuatMul(q, t.ctrlRot, r);
+    NormalizeQuat(r);
+    memcpy(t.ctrlRot, r, sizeof(r));
+}
+void WeaponFeelApply(IkShared& s, WeaponFeelGuard& guard, bool allowed)
+{
+    const int ws = s.weaponSide == 0 ? 0 : 1, off = 1 - ws;
+    weaponfeel::StepIn in;
+    in.on = allowed && settings::kWeaponFeel && settings::FirstPersonFeatures() && s.weaponOn && s.armsOn && s.gunDriveBone >= 0 &&
+            s.target[ws].valid && s.target[ws].ctrlValid && !vehicle::HandOnControls(ws) && vehicle::CurrentPhase() == vehicle::Phase::None;
+    in.hand = ws;
+    in.twoHanded = s.twoHanded && s.gunGripValid && s.gunHandLeftValid && s.target[off].valid;
+    in.gunstock = s.staticOn && s.sgW > 0.5f;
+    in.adsNow = settings::AdsFromAlignmentOn() && g_adsWanted.load(std::memory_order_relaxed);
+    memcpy(in.ctrlPos, s.target[ws].ctrlPos, sizeof(in.ctrlPos));
+    memcpy(in.ctrlRot, s.target[ws].ctrlRot, sizeof(in.ctrlRot));
+    memcpy(in.pivot, s.target[ws].pos, sizeof(in.pivot));
+    in.gunValid = s.gunRootValid;
+    if (s.gunRootValid)
+        memcpy(in.gunQ, s.gunRoot + 3, sizeof(in.gunQ)); // (the gun as last drawn: its axes for the kick)
+    float p[3], q[4];
+    if (!weaponfeel::Step(in, p, q))
+        return;
+    guard.hand[0] = s.target[0];
+    guard.hand[1] = s.target[1];
+    guard.saved = true;
+    WeaponFeelMove(s.target[ws], p, q);
+    if (in.twoHanded)
+        WeaponFeelMove(s.target[off], p, q);
+}
+
 void ApplyPoseEdits(int point)
 {
     perf::Scope frameTiming(perf::kPoseEdits); // (FRAME TIMING)
@@ -20573,6 +22199,10 @@ void ApplyPoseEdits(int point)
     }
     if (!dry && settings::kHeadBoneView)
         RefreshHandTargets(s, raw); // HANDS AT THE SOLVE: the newest controller sample, on this solve's Head bone
+    // WEAPON FEEL (above): the gun's hand targets moved by the lag / kick for this solve only; the guard puts them back at the end.
+    WeaponFeelGuard feelGuard(s);
+    if (!dry && point == kLastEditPoint)
+        WeaponFeelApply(s, feelGuard, handoff < 2 && !armsGame);
     bool armsEdited = false;
     if (s.armsOn && handoff < 2 && !armsGame) // (HAND-OFF everything / USING ITEMS at a full share: the game's arms)
         for (int side = 0; side < 2; ++side)
@@ -20700,6 +22330,10 @@ void ApplyPoseEdits(int point)
                 }
             }
         }
+        // RELOAD MECHANICS (2026-12-24, user: "when an m4 charging handle is pulled to the rear it may pull the barrel back to the side
+        // ... Pushing a feeding tray up may dip the barrel down ... slamming a magazine in may push the weapon up momentarily"): the
+        // gun's reaction (ReloadMechFrame's spring) turned about the grip point, on top of everything above (0 = unchanged).
+        MechKickRoot(s, &root);
         memcpy(s.gunRoot, root.p, sizeof(root.p));
         memcpy(s.gunRoot + 3, root.q, sizeof(root.q));
         s.gunRootValid = true;
@@ -23080,6 +24714,7 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
     {
         GunMagApply(P, false); // GUN MAGAZINE IN THE HAND: the gun's own animation component (the player's vtable copy)
         AttachApply();         // MOVABLE ATTACHMENTS
+        MechApply();           // RELOAD MECHANICS (2026-12-24): the handle / bolt / feed cover / belt (off: two loads)
         return r;
     }
     const VtableHook& hook = kPointObject[P] == 0 ? g_graphHook : kPointObject[P] == 1 ? g_compHook : g_clipHook;
@@ -23099,6 +24734,7 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
         ApplyPoseEdits(P);
         GunMagApply(P, true); // GUN MAGAZINE IN THE HAND: after the player's stage too (the gun has no animation component)
         AttachApply();        // MOVABLE ATTACHMENTS
+        MechApply();          // RELOAD MECHANICS (2026-12-24)
         // PHONE RIDES THE FOREARM (2026-12-23): the off side's forearm-twist holder for the phone drive below and vrhud's screen
         // (off: a few setting reads)
         if (P == kLastEditPoint && settings::kPhoneForearmTwist && settings::FirstPersonFeatures() &&
@@ -23767,8 +25403,10 @@ bool AttachFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed
     {
         if (bone[i] < 0)
             continue;
-        const float p[3] = {base[i][0] + settings::kAttachOffCm[i][0] * 0.01f, base[i][1] + settings::kAttachOffCm[i][1] * 0.01f,
-                            base[i][2] + settings::kAttachOffCm[i][2] * 0.01f};
+        // (2026-12-24: + the box's own offset from the socket, Grip Slots' "Attachment: ..." entry -- the box only, not the socket)
+        const float p[3] = {base[i][0] + (settings::kAttachOffCm[i][0] + settings::kAttachBoxOffCm[i][0]) * 0.01f,
+                            base[i][1] + (settings::kAttachOffCm[i][1] + settings::kAttachBoxOffCm[i][1]) * 0.01f,
+                            base[i][2] + (settings::kAttachOffCm[i][2] + settings::kAttachBoxOffCm[i][2]) * 0.01f};
         float w[3];
         QuatRotate(root.q, p, w);
         for (int k = 0; k < 3; ++k)
@@ -23786,8 +25424,9 @@ bool AttachFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed
             const int v = std::clamp(settings::kAttachAction[i], 0, settings::kAttachChoiceCount - 1);
             if (bone[i] < 0 || v == 0 || !*settings::kAttachActionNames.names[v])
                 continue;
-            const float p[3] = {sockPos[i][0] + settings::kAttachOffCm[i][0] * 0.01f, sockPos[i][1] + settings::kAttachOffCm[i][1] * 0.01f,
-                                sockPos[i][2] + settings::kAttachOffCm[i][2] * 0.01f};
+            const float p[3] = {sockPos[i][0] + (settings::kAttachOffCm[i][0] + settings::kAttachBoxOffCm[i][0]) * 0.01f,
+                                sockPos[i][1] + (settings::kAttachOffCm[i][1] + settings::kAttachBoxOffCm[i][1]) * 0.01f,
+                                sockPos[i][2] + (settings::kAttachOffCm[i][2] + settings::kAttachBoxOffCm[i][2]) * 0.01f};
             float w[3];
             QuatRotate(root.q, p, w);
             for (int k = 0; k < 3; ++k)
@@ -23807,7 +25446,7 @@ bool AttachFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed
         QuatRotate(inv, rel, hand);
     }
     for (int i = 0; (editing || s.attachActBoxes) && haveHand && i < settings::kAttachCount && s.attachHover < 0; ++i)
-        if (s.attachValid[i] && InGunBox(s.attachCenter[i], s.attachQ, kAttachBoxCm[i], s.target[off].grab))
+        if (s.attachValid[i] && InGunBox(s.attachCenter[i], s.attachQ, settings::kAttachBoxSizeCm[i], s.target[off].grab))
             s.attachHover = i;
     // The off hand's turn in the gun's frame (any constant hand offset cancels in the delta below).
     float handRot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -24741,6 +26380,35 @@ void StaticGripAfter(IkShared& s, int wside, const float frameRot[4], const doub
     }
 }
 
+// WEAPON FEEL (2026-12-24; weaponfeel.h): the gun the feel works on this frame -- in the hands and driven (first person, the arms
+// and the gun drive on), its weapon key, hand, two-handed grip, pistol (MOHW's rule as the static grip has it: wb-HandLeft under 10 cm
+// ahead of wb-HandRight) and length (wb-Muzzle ahead of the gun's root, read once per gun entity). IkFrame, g_ikMutex held, after the
+// gun drive's decision.
+void WeaponFeelGunFrame(IkShared& s, bool haveGun, const GunPath& gun, short gunLinkBone, int wside)
+{
+    static uintptr_t lengthGun = 0;
+    static bool lengthOk = false;
+    static float length = 0.0f;
+    const bool inHands = haveGun && GunInHand(s, gunLinkBone) && s.gunDriveBone >= 0 && s.weaponOn && s.armsOn && settings::FirstPersonFeatures();
+    if (inHands && gun.ent != lengthGun)
+    {
+        lengthGun = gun.ent;
+        Xf mz;
+        lengthOk = GunBoneInGunFrame(gun.ent, kHashMuzzle, &mz, nullptr);
+        length = lengthOk ? mz.p[1] : 0.0f;
+    }
+    weaponfeel::GunInfo g;
+    g.inHands = inHands;
+    g.item = haveGun ? gun.item : 0;
+    g.key = g_heldWeaponKey;
+    g.hand = wside;
+    g.twoHanded = s.twoHanded;
+    g.pistol = s.gunGripValid && s.gunHandLeftValid && s.gunHandLeft[1] - s.gunGrip[1] < 0.10f;
+    g.lengthValid = inHands && lengthOk && length > 0.1f;
+    g.lengthM = length;
+    weaponfeel::GunFrame(g);
+}
+
 bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose& e, const PoseHeader& frame, const double player[3])
 {
     memcpy(g_playerWorld, player, sizeof(g_playerWorld));
@@ -25273,7 +26941,13 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             const bool attachBusy = AttachFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, off, grip, pressEdge[off]);
             if (pressEdge[off] && attachBusy)
                 TakePress(s, off, kByAttachDrag);
-            const bool magBusy = ManualReloadFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, off, grip, pressEdge[off] && !attachBusy);
+            // RELOAD MECHANICS (2026-12-24) before the magazine: a press in a mechanism box (charging handle, bolt catch, feed cover,
+            // belt) is the mechanism's; while it has the off hand the magazine and the two-handed grip don't take the press.
+            const bool mechBusy = ReloadMechFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, off, grip, pressEdge[off] && !attachBusy);
+            if (pressEdge[off] && mechBusy)
+                TakePress(s, off, kByMechanism);
+            const bool magBusy = ManualReloadFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, off, grip, pressEdge[off] && !attachBusy && !mechBusy) ||
+                                 mechBusy;
             if (pressEdge[off] && magBusy)
                 TakePress(s, off, kByMagazine);
             if (magBusy && s.twoHanded)
@@ -25394,6 +27068,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         QEuler(settings::kGunRotDeg[0], mir * settings::kGunRotDeg[2], mir * settings::kGunRotDeg[1], s.gunOffRot); // about X, Z, Y
         // STATIC SECONDARY GRIP: the calibration's capture (it needs this frame's gun offset), the shot line check and the 5 s line.
         StaticGripAfter(s, wside, frame.rot, player);
+        WeaponFeelGunFrame(s, haveGun, gun, gunLinkBone, wside); // WEAPON FEEL (2026-12-24): the gun it works on, its weight, the logs
     }
     if (meshList)
     {
@@ -28290,7 +29965,9 @@ WristGame WristGameNow()
 bool ManualReloadPad(bool* pressReload)
 {
     *pressReload = GetTickCount64() < g_reloadPressUntil.load(std::memory_order_relaxed);
-    return g_reloadBlockFire.load(std::memory_order_relaxed);
+    // (2026-12-24, RELOAD MECHANICS: also while the gun's mechanism isn't ready -- an empty reload not chambered, a hand on the
+    // handle / feed cover / belt, the belt-fed's cover open or belt off the tray; ReloadMechFrame, fresh within 250 ms)
+    return g_reloadBlockFire.load(std::memory_order_relaxed) || MechHoldsFire();
 }
 
 // BLOCK AUTOMATIC RELOAD ON EMPTY, (b) the trigger (2026-12-20, user: "I would like you to create a toggle blocking automatic
@@ -28306,7 +29983,7 @@ bool AutoReloadHoldTrigger(bool rt, bool x)
     int m = 0, c = 0, l = -1;
     const int page = MenuPageId();
     const bool empty = settings::kBlockAutoReload && (page == 0 || page == -1) && !settings::gSceneView && hudsrc::HeldGunRounds(&m, &c, &l) &&
-                       m == 0 && c == 0 && l <= 0;
+                       GunRoundsEmpty(m, c, l); // (2026-12-24: the one rule, shared with RELOAD MECHANICS)
     if (logs < 300)
     {
         if (empty && !wasEmpty)

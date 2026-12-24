@@ -10016,6 +10016,159 @@ autoreload_dis.txt, autoreload_isactive.txt); Ghidra base 0x7FF6174C0000.
   `reload allowed -- X pressed on the empty gun (asked for)`, `the gun has rounds again (magazine M, chamber C)`.
 - Settings: `BlockAutoReload` (Reload group, "Block automatic reload on empty", default 1; default_settings.h).
 
+## Weapon-specific reload mechanics (2026-12-24, v0.1; branch feature/reload-mechanics; `cl /Zs` only, not built / deployed / tested)
+
+User: "I would also like to add a more nuanced weapon reload system. These should be based on the animations of the guns
+themselves. Like an lmg has a bolt that needs locked to the rear, the feed tray cover that needs to be lifted, then the ammo belt
+needs to be placed on the feed tray ... An m4 on empty has a bolt lock to the rear ... the bolt release needs pressed or the charging
+handle pulled back and released. An AK has a hinged magazine with a charging handle on the side ... when an m4 charging handle is
+pulled to the rear it may pull the barrel back to the side ... Pushing a feeding tray up may dip the barrel down ... slamming a
+magazine in may push the weapon up momentarily". Research: analysis\reload-mechanics_gun_bones.txt (14 skeleton families, every
+bone named where the CRC32 resolved), reload-mechanics_evcb*.txt, reload-mechanics_wwise.txt. Ghidra base 0x7FF6174C0000.
+**No new game calls**: bone writes at the gun's animation stages (the GunMagApply / AttachApply pattern), the trigger on our own VR
+pad, an offset on our own gun drive, sounds from the mod's own WAVs.
+
+### Gun bones (CRC32 of the exact name; gun frame x right, y forward, z up, m)
+- The game's clips animate the SOCKET (child) bones; the `-ref` parents are static placement (identity rotations in the dump;
+  the attachment offsets live there). The mod moves the sockets.
+- wb-ChargingHandle 5417DBE7 (-ref 3BC3FD65); wb-BoltCarrier 9F45D0B6 (-ref C01C5EAD; on the AR a child of the handle; on
+  pistols it is the slide); wb-CoverBoard 1D2B5A0E (-ref 0CB002AB; its origin is the cover's front hinge; wb-RearIronsight 780FA399
+  and wb-Scope ride it); wb-Chain0..4 77DA172A / 00DD27BC / 99D47606 / EED34690 / 70B7D333 (-refs FB627CEB / C602555B / 81A22F8B /
+  BCC2063B / 0EE2DA2B; box -> feed tray); wb-Magazine-ref 6D3E417D (the manual reload's moved bone 10); wb-Magwell 1F27D31F. More
+  in the research file (wb-dustCover BBFB9D6C, wb-upperReceiver F4D68815 / 6BC6F596, wb-Handgrip 8679B4DD, ...).
+- Families (geometry only): AR (33/35/37/38 bones; handle on the centre line at y 0.237, carrier under it); AK (28; handle on the
+  right, no carrier); HK / SCAR-like (29/30/32/34; handle on the left, forward); belt-fed (40/41; cover + chain, handle on the
+  right); pistol (22/23/25; the carrier is the slide). No bolt-catch or magazine-hinge bone exists.
+
+### The game's reload action (static; reload-mechanics research)
+- Vtable GRB.exe+484E0F8 (derived GRB.exe+4A38CA8, ctor GRB.exe+356A180): vt+0xA0 GRB.exe+22EC180 subscribes its events; vt+0xB8
+  GRB.exe+22F2CC0 start (graph signal 0x760BE06 through GRB.exe+AF64A0; GRB.exe+2304F00 sets flag 0x2150DC64 = +0x15D, variable
+  0xAA8A73FC = the stage, 0xA7A38A64 = +0x158; entity message 0xBB96607D via GRB.exe+2268540); vt+0xC0 GRB.exe+22FDB90 update;
+  vt+0x80 GRB.exe+2A13FE0 finish; vt+0x108 GRB.exe+22F0E40 complete = the refill.
+- Events: dispatcher GRB.exe+2966AB0(dispatcher, op, id, delegate) (op 0 add GRB.exe+1A0A9B0, op 1 remove GRB.exe+20F86C0; map at
+  dispatcher+0x28); callbacks (this, id, bool on) = intervals. 0x46 -> GRB.exe+22E45F0 (on: complete now, +0x161 = 1: the refill is a
+  clip marker); 0x47 -> GRB.exe+22DCC70 (weapon component +0x3F8 = 1; firing component QI 0xC8B69C2D vt+0x1D0 via GRB.exe+2184E10;
+  meaning unknown); 0x93 -> GRB.exe+22DCD30 (per-round loop / end); 200..0xCE -> GRB.exe+22E4670 (begin: +0x154 = slot, the drop
+  armed by GRB.exe+2305A30; end: weapon part vt+0x278(slot, 0) shows the new magazine). 0x1000082 only queried by the update
+  (GRB.exe+AE3350) to scale the per-round time (weapon data +0x41B / +0x41E, plus +0x35C with an empty chamber).
+- **No bolt / charging-handle event exists**: that motion is pure clip animation. With ReloadAnimBlock (default) none of these
+  events fire (signal 0x760BE06 dropped), so the mechanics own every gun bone.
+
+### Sounds (static)
+- AK::SoundEngine::PostEvent(by id) GRB.exe+3780EB0 has ONE code caller, the wrapper GRB.exe+14098B0(AM = [GRB.exe+5A65FF8],
+  eventId, gameObj, cookie, ext) (id remap tree AM+0x300; skip set AM+0x360 with flag GRB.exe+539DCDD); its callers GRB.exe+130AEE0
+  (the emitter play-request processor) and GRB.exe+1377830. The by-name overloads GRB.exe+37810B0 / +3781180 have no callers; no
+  "Play_*" strings: every sound is a numeric Wwise id from data (sounddata\pc\soundspc_sfx_wea_.pck, AKPK, FNV hashes only).
+- Built: option A, the mod's own WAVs (mechsound.cpp). **Not built, needs the user's approval (a new game call):** posting the
+  game's own ids through GRB.exe+14098B0 on the game thread -- and the reload foley ids aren't known yet (bank extraction + name
+  guessing, or another approved Wwise query). Optional data-only idea, not built: swap a reload event delegate's function pointer
+  (dispatcher map, heap) for a stub calling the original, to time sounds to the game's markers (only useful with the game's
+  animation playing).
+
+### The code (game.cpp "RELOAD MECHANICS", above ManualReloadFrame; mechsound.cpp)
+- `MechDetect(gunEnt, why)`: CoverBoard + Chain4 -> belt-fed; else the handle's x: |x| < 1.5 cm AR, > 0 AK, < 0 side cocking; no
+  handle but a carrier -> pistol; else none. `settings::kReloadMechKind` (Int "Mechanism (this gun)", per weapon: PerWeapon lists
+  the key -- a Choice row would be skipped) overrides (1 none .. 6 side).
+- `ReloadMechFrame(s, gunEnt, off, grip, pressed)` (IkFrame's gun grip block, g_ikMutex held, right BEFORE ManualReloadFrame; its
+  press taken as `kByMechanism`, appended to PressTaker; ManualReloadFrame gets `pressed && !mechBusy`, and magBusy includes
+  mechBusy so the two-handed grip doesn't take the press). Per gun (`static Mech m`): bone indices, rest places (gun frame,
+  refreshed every 2 s while nothing of ours is on them), boltLocked / needChamber / held (handle, cover, belt) / pull / coverDeg /
+  beltPlaced. Gate `kReloadMech && kManualReload && FirstPersonFeatures()`; off or kind none: every state cleared, no drives.
+  - From ManualReloadFrame (plain globals, same thread, one frame late): `g_mrStateNow`, `g_mrHandHasMag` (MdPublish),
+    `g_mrPulls` + `g_mrPullEmpty` (at the grab: HeldGunRounds read empty by `GunRoundsEmpty`), `g_mrOuts`, `g_mrReseats`, `g_mrSeats` +
+    `g_mrSeatSpeed` (at the seat: HandMotion 50 ms, world velocity . frameRot * wellAxis).
+  - Rounds: hudsrc::HeldGunRounds (magazine slot 0, chamber, the weapon component's loaded-rounds record +0x42, -1 unread).
+    (2026-12-24 fix) Every test goes through the shared helpers above ReloadMechFrame, the same record the HUD's RESERVE-FED rule
+    and AutoReloadHoldTrigger use (AutoReloadHoldTrigger now calls `GunRoundsEmpty` too): `GunRoundsEmpty` = mag 0, chamber 0 and
+    record <= 0; `GunRoundsFeed` (a round to chamber) = mag > 0 or record > chamber; `GunRoundsTotal` = max(mag + chamber, record).
+    Before, "mag 0 + chamber 0" read a reserve-fed gun (magazine stays 0) as empty while it fired: bolt drawn back, every reload
+    waiting on a rack the `mag > 0` tests (catchLive, the rack's chamber branch, the note) could never clear.
+    Bolt lock (AR / side / pistol, kReloadMechBoltLock, a carrier bone): on empty, except the 3 s after a seat (the refill comes
+    later). needChamber: armed at an empty pull (kReloadMechChamber); cleared by a rack (a handle let-go after >=
+    kReloadMechChamberPct of the travel, the magazine in with a round to feed), the bolt catch / slide stop press.
+  - PENDING STEPS CLEARED (2026-12-24 fix; `clearPending(why)`: needChamber, boltLocked, beltPlaced = 1, coverLatched = 0, logged
+    with the states when any was set): (a) the game's own reload -- `GunRoundsTotal` rising with no seat of ours in the last 3 s
+    (was: only back from exactly 0 + 0, so a game reload with rounds left kept the trigger held until a weapon switch); (b) a death /
+    respawn / load -- `PlayerGeneration()` changed (also lets go of any held part); (c) a weapon switch (the per-gun reset, as
+    before); (d) the SAFETY TIMEOUT: a trigger-holding step (needChamber; the belt-fed's belt unplaced or cover latched; a locked
+    bolt with rounds in the gun) waiting 60 s with the magazine seated and no hand on the mechanism (`pendingSince`, restarted
+    while a part is held or the magazine is out) -- `safety timeout: ...` in the log means a grab box (the tray box, the cover's
+    sign and the AR catch box are guesses) is probably in the wrong place for that gun.
+  - Boxes (gun frame, kReloadMechBoxCm): the handle (its rest + a per-kind side / back offset, moving with the pull; the pistol's
+    slide rear), the bolt catch (AR: wb-Magwell + (-1.5, -3, +2.5) cm; pistol slide stop: the slide - (1.2, 2, 2) cm; 0.7x size;
+    live only bolt locked + magazine in + loaded), the cover's rear (hinge + R(angle) (0, -12, +3) cm), the hanging belt's end, the
+    tray (Chain4's rest + 1 cm up, 1.3x). A press in several: the nearest centre; inside the magazine box / support grip box too:
+    the nearer centre wins (the bolt catch skips the magazine box). Off hand only, never while it holds a magazine.
+    (2026-12-24 fix) With nothing pending -- no needChamber, no locked bolt on a gun with a round to feed (a locked bolt on an
+    empty gun counts as nothing), for the cover no unplaced belt / latched or open cover -- the handle and cover boxes take a press
+    only when the hand is clearly on the part: inside HALF the box and in none of a body slot's box (`SlotResolve`, the pouch
+    excepted; BodySlotsFrame runs later with no hover state), the support grip box or an attachment action box. A pending step
+    keeps the whole box.
+  - Handle: pull = pull0 + (grab y - hand y) in the gun frame, 0..travel (kMechTravelCm x kReloadMechTravel); let go -> springs home
+    in ~70 ms; pulled 25 cm off its track -> let go. Cover: its angle follows the hand's angle about the hinge since the grab;
+    let go >= half kReloadMechCoverDeg latches open, else falls shut (400 deg/s). Belt: unplaced after a belt-fed seat; Chain1..4
+    to absolute targets (hanging: Chain0's rest + i (-1.8, -0.4, -1.2) cm, a guess; held: Chain0 -> the hand); placed when let go in
+    the tray box with the cover at least half open.
+  - Drives (`MechDrive`: bone, move or absolute place, a turn about the gun's +X through the bone): handle y -pull; carrier y
+    -max(locked travel, pull) (AR / side / pistol); cover turn -angle (rear up -- the sign is a guess to check live); chain places.
+    Published to `g_mechApply` (owner = g_gunCachedOwner, the gun, parents; dropped when the skeleton cache isn't this gun's) with a
+    tick; `g_mechWants`.
+  - Trigger: `g_mechHoldFire` (+ tick, 250 ms) while a hand is on a mechanism, needChamber with the magazine in and loaded, or the
+    belt-fed's cover open / belt unplaced; `ManualReloadPad` (hooks.cpp AddVrPad, on foot) ORs it in: RT = 0 on our pad.
+  - THE GUN'S REACTION: a spring-damper per axis (turn rad xyz, move m xyz; 12 Hz, damping 0.7, 2 ms steps; peak for a speed
+    impulse v0 = 0.0061 v0) toward targets (handle: 0.25 (r x d) / max(|r|^2, 0.15^2) with r = handle - grip and d = the hand off the
+    handle's track (<= 10 cm), + 0.15 d, + 0.8 cm back x pull share; cover pushed past shut: 0.25 deg per deg, <= 3 deg down) plus
+    impulses (slam > 0.8 m/s: +5.7 rad/s and +1.3 m/s up per m/s over; bolt catch / rack: forward + down; cover shut: 2.9 rad/s
+    down), x kReloadMechKick, clamped 5 deg / 2.5 cm -> `g_mechKick` (under g_ikMutex).
+  - MECH BONE WATCH (kReloadMechBoneLog): the 8 sockets' locals while not driven (300 ms): a 1 s steady value is the baseline,
+    a move > 3 mm / 3 deg logs `mech bone watch: <bone> moved by the game ...` and its peak / length at rest again (<= 150 lines).
+  - Survival: MechApply stores its first written bone's local (`probeBone`); the frame compares -> `our bone write held to the
+    frame callback in N of M frames` every 10 s (<= 30).
+- `MechApply()` (HookedPoint, after GunMagApply / AttachApply, the gun's own stages and the player's): its own mutex; out at once
+  unless g_mechWants or a write to put back. GUN ALIVE (`GunOwnerLive`). A socket still holding our last write (the animation
+  didn't redo it) gets the animated value saved before that write back first; a bone no longer driven is put back. Targets from the
+  bone's ANIMATED model place; locals written over the parent as it stands (index order, WalkParents again after each write: a
+  child's absolute target holds when its parent moved), mirrored into [owner+0x200] when model space. g_mechApply's drives older
+  than 250 ms are dropped (put back). Helpers `MechSameLocal`, `MechMirrorModel` (the model-pose mirror), `MechPutBack`.
+  - PARKED WRITES (2026-12-24 fix): the saved locals per owner (`MechOwnerWrites`: owner, gun, parents, lastWrite, origLocal,
+    haveWrite). Was: a new g_mechApply.owner cleared haveWrite and the put-back was skipped while the old gun wasn't live, so a
+    handle / carrier local written on one gun stayed on it (switch guns and back: the bolt drawn back where its clip doesn't rewrite
+    the socket each frame -- a game heap pose value left modified). Now an owner change parks the old owner's unsettled writes;
+    every call puts back each parked owner that passes GUN ALIVE (`GunOwnerLive`, i.e. that gun in the hands again: still holding
+    our exact write -> the saved animated value, re-animated -> its own; model pose mirrored) and drops it; a new owner with a parked
+    set (same gun and parents) takes it back as its current set. At most 8 parked (the oldest dropped, logged: a gun never in the
+    hands again, where nothing may be written). Logs `gun owner ... in the hands again -- N mechanism bone write(s) left on it put
+    back` (<= 40 lines with the drops).
+- `MechKickRoot(s, &root)` (ApplyPoseEdits' GUN DRIVE, point 6, right before `s.gunRoot` is stored): root * {t + G - R G, R},
+  G = s.gunGrip (the gun's grip in its frame). The magazine / mechanism boxes follow the kicked gun.
+- AK ROCK-IN (ManualReloadFrame's slideIn / heldGoingIn; `MechRockDeg()` = kReloadMechRockDeg on an AK, else 0): `akTilt` = the
+  held magazine's twist about the gun's +X from seated (inv(seatML.q) * held.q; + = bottom forward); inside the lock range the
+  shown magazine turns about its lug (mag-local (0, +2.5, +0.5) cm, an estimate) by clamp(akTilt, 0, max) x lockT; it seats only
+  once akTilt <= 5 deg.
+- mechsound.cpp: `Play(kind, event, volume)` queues; one worker thread loads xaudio2_9.dll (and ole32's CoInitializeEx) at run time
+  (no import), a mastering voice on the default device, `<game>\bpvr_sounds\<kind>_<event>.wav` then `<event>.wav` (cached; PCM /
+  float / extensible, 1-2 channels), one source voice per play (<= 16), finished ones destroyed. Logs `mechanism sounds: ...`.
+
+### Settings (Reload group, after "Reload trace (test)"; default_settings.h lines added by hand; the rows under the toggle only
+while it is on: settings.cpp EntryVisible)
+`ReloadMech` 1, `ReloadMechKind` 0 (per weapon), `ReloadMechChamber` 1, `ReloadMechBoltLock` 1, `ReloadMechBoxCm` 6,
+`ReloadMechTravel` 1.0, `ReloadMechChamberPct` 80, `ReloadMechCoverDeg` 75, `ReloadMechRockDeg` 15, `ReloadMechKick` 1.0,
+`ReloadMechSounds` 1, `ReloadMechVolume` 80, `ReloadMechBoneLog` 1. Notes: gMechNote (kind: what to do next; "(no sounds)"),
+gMechKindNote (auto's find / the override).
+
+### Unverified / open
+- Whether the player's animation re-writes these sockets each frame (the put-back handles both; the survival line tells).
+- The bones' axes: the gun-frame moves assume the sockets' -ref parents are unrotated relative to the gun (the dump's identity
+  rotations); the cover's opening sign; the boxes' places and the hanging belt's shape are guesses from the bone places.
+- Whether the HK-style handle should lock back (built as the AR without a bolt catch box); bolt-action rifles detected as AK (a
+  pull-and-release rack, no lift / turn) -- override per weapon.
+- A gun change drops the last gun's states: an empty gun drawn again locks back at once (read empty), but a gun swapped away
+  between its empty reload's seat and the rack fires on return without the rack (needChamber is per gun in the hands only). Its
+  bone writes are no longer left behind (MechApply's parked writes, 2026-12-24 fix).
+- (2026-12-24 fix) A game reload that doesn't change the count (a full magazine, X pressed) is not seen: only the 60 s safety
+  timeout clears a pending step then.
+- The weapon hand never works the mechanism (off hand only).
+
 ## Merged to master: frame-sequential in, two-view AER and two images out (2026-12-20; built, not deployed, untested)
 
 User: "I would like to remove the two view AER and the two image (experimental), and merge in the sequential frame rendering to
@@ -11789,3 +11942,142 @@ forearm (twist only)" in InGame Hud Screens with the note `gPhoneForearmNote`.
 - Open (live): the frame equals the controller only with no swing against the skeleton's forearm (HAND BASE / hand settings decide
   "straight"), so recalibration of the screen offset and phone rows is expected; check the twist sign / no jump at the 150 ms
   fallback edges (arm IK flickering off), and that the panel doesn't stutter (its transform now changes most loops).
+
+## Weapon weight and recoil (2026-12-24; branch feature/weapon-weight; `cl /Zs` only -- not built with build.ps1, not deployed, untested)
+
+**Reload mechanics merged in (2026-12-24; user: "merge the reload to the gun physics branch"; built, untested).** feature/reload-mechanics
+merged into feature/weapon-weight (conflicts kept both: build.ps1 weaponfeel.cpp + mechsound.cpp; the three MANUAL RELOAD steps keep
+both the ReloadHaptic call and the reload counters; README both Versions entries). One spring path for the gun's reactions:
+ReloadMechFrame's finish hands kickImpulse / kickTarget (x kReloadMechKick) to `weaponfeel::MechKick` while `TakesMechKick()`
+(kWeaponFeel, first person, the gun in the hands within 500 ms) and rests its own spring (g_mechKick zero, so MechKickRoot does
+nothing); Step's section (7) runs the reload's 12 Hz / 0.7 spring on them, x (1.25 - 0.5 weight, 0.75..1.25) x kWeaponFeelTwoHandRecoil
+while two-handed, the turn composed first in qk about the same wrist pivot and the move along the gun's axes, clamped as the reload's
+(0.09 rad, 2.5 cm). Feel off -> the reload's own spring as before. The `sound` lambda also calls `weaponfeel::MechHaptic` (handle back /
+bolt lock 0, handle forward / bolt release 1, cover open 2, cover close 3, belt 4; mag_out / mag_in left to ReloadHaptic).
+
+**Live test 1 (2026-12-24) and its fixes.** (a) The reload's arm clip was dropped every time ("reload animation: +156 ms DROPPED ...
+0x0760BE06"); the M4's missing chambering step was ReloadMechFrame's "rounds rose without our seat" clear: the game's reload asked at
+the drop refills ~1 s in (09:59:15 0 -> 30), before the seat (09:59:17), and wiped needChamber. Now that clear also needs `seated`
+(g_mrStateNow == 0). (b) LMG: the cover was never pressed (no "feed cover grabbed"), the belt let go outside the tray box twice; the
+belt's bone write survived 0 of ~600 frames (bone 17) -- open. (c) MECHANISM / ATTACHMENT BOXES: settings kMechBoxOffCm / kMechBoxSizeCm
+[5] (handle, catch, cover, belt end, tray; "MechBox<n>..." per weapon) and kAttachBoxOffCm / kAttachBoxSizeCm [5] ("AttachBox<n>...",
+per weapon; replace game.cpp's constexpr kAttachBoxCm), picked in SlotEdit (kSlotEditMech0 = kSlotCount + 3, kSlotEditAttach0 = +5,
+kSlotEditLast; appended). ReloadMechFrame adds the offset to each computed box (gun frame) and sizes `consider` / the tray test per
+axis (handle x 1.3 on a pistol, the 0.5 "nothing pending" scale kept); publishes IkShared mechCenter / mechSize / mechValid /
+mechLive / mechHover / mechHeld / mechTick; BodySlotsFrame draws them as slotview boxes 19..23 (kBoxes 24). Attachment centres add
+kAttachBoxOffCm (box only, not the socket). Picking an attachment entry sets kAttachEdit (on the change). kReloadMechBoxCm removed.
+
+User: "We need to add a weightiness and recoil to guns. We can base the weight on the weapon's handling stat. I don't know what types
+are best to simulate weight of a weapon, simulated sway isn't one I want to fight against, but that sense of lagging behind movement is
+a good place to start. If you know of other ways to give a sense of weight to a weapon held in hand please add them as testing
+alternatives." Static research: `analysis\weapon-weight_*.txt` (q1-q11, statdescs, statcallers, kickfields, consts, xor, xorkeys;
+scripts WwMulti / WwXorStrings / WwXorKeys / WwGlobalRange in the session scratchpad). Image base 0x7ff6174c0000 = GRB.exe+0.
+
+### Engine facts (static; high confidence unless marked)
+- **No "Handling" / "Recoil" / "Stability" names** in the exe's plain strings or its 133 decoded XOR-hidden debug strings: weapon stats
+  are descriptor-based.
+- **Generic weapon-stat getter `GRB.exe+26D9E30`** (`FUN_7ff619b99e30`, (item, default, descriptor)): owner = `GRB.exe+214F9C0`(item)
+  (Resolve(item+0xC0), else Resolve(item+0x28)+0x10); statComp = `GRB.exe+20AA220`(owner) (MsStatComponent's); if the item is the
+  owner's current weapon (`GRB.exe+26A5A90`) it returns `[[statComp+0x48]]` vt+0xE0(statObj, desc), else the default. That slot is
+  the one game.cpp StatHook already wraps (`GRB.exe+26DA450`, vtable `GRB.exe+4886730`; installed by MoveSpeedFrame whenever the
+  on-foot driver is found).
+- **Descriptor globals** (heap pointers in .arch; the weapon block `GRB.exe+5B144A8`..`+5B14758`, bound by `GRB.exe+26E4D70`):
+  | Global | Meaning | Evidence |
+  |---|---|---|
+  | `GRB.exe+5B14558` | vertical recoil per shot, degrees (kick pitch = random in [min x V, V]) | AddKick -> kick +0x7C -> curve +0x48 -> aim pitch; `GRB.exe+26D7AA0` |
+  | `GRB.exe+5B14548` / `+5B14550` | horizontal recoil right / left, degrees (yaw = rand x R - rand x L) | kick +0x80 / +0x84 |
+  | `GRB.exe+5B14540` | overall recoil multiplier (kick +0x8C) | `GRB.exe+26D7A90` |
+  | `GRB.exe+5B145C0` | **aim-down-sights time, s** (the core of "handling") | x 30000 ticks/s for the aim-state timer `GRB.exe+3659AC0`; ADS zoom blend `GRB.exe+3613CB0` via `GRB.exe+26CE100`; capped by `GRB.exe+36C3F50` |
+  | `GRB.exe+5B145C8` | the weapon's base value for that stat (UI stat enum 1) | `GRB.exe+214F440` |
+  | `GRB.exe+5B145B0` | ADS zoom rate | `GRB.exe+3613CB0` |
+  | `GRB.exe+5B14740`, `+5B14720` / `+5B14728` | recoil rate (aim state 1), recoil pattern | `GRB.exe+26D06A0`, `GRB.exe+26D7C10` / `+26D7C50` |
+  Units: `GRB.exe+45ADB8C` = pi/180 (the kicks are degrees); `GRB.exe+4569920` = 30000 game ticks / s.
+- **UI stat bars:** `GRB.exe+20A9C80`(item, enum 0..0x2A); bar widget `GRB.exe+20932F0` (vtable ref `GRB.exe+480E9D0`) normalises
+  between data min / max. Which enum is "Handling" is data (enum 1/2 = aim time inferred, medium) -- the census settles it.
+- **Firearm data chain (read only):** item -> S = Resolve(item+0xD8) (attachment state, vtable `GRB.exe+4877FD0`; its slot +0xB8
+  `GRB.exe+1369F20` = Resolve(this+0x80)) -> F = Resolve(S+0x80) (what hudsrc's `GRB.exe+2147170` path gives) -> RP =
+  Resolve(F+0x290): +0xC4 kick duration s (high), +0xD8 least vertical share, +0xDC layer blend, +0xC8 / +0xCC max angles (x pi/180;
+  medium), +0xB4 push back (medium), +0x9C, +0xA4, +0xB8 / +0xBC rate per state, +0x10C / +0x10D pattern flags, +0x7C / +0x80 / +0x84
+  = UI enums 0x13-0x15 (low-medium). In aim state 0 the per-shot block comes from the scope attachment: [S+0xB0]+0x10+4*8 -> Resolve(+0xC8).
+- **Recoil internals:** AddKick `GRB.exe+36A5B90`(recoilModule, item), once per shot from the shot event handler `GRB.exe+36EAD60`
+  (DATA refs `GRB.exe+4A4F220`, `+4A52DF8`): a 0xB8-byte kick appended to recoil +0x20 (count u16 +0x2A), reading 5B14540/48/50/58
+  through the hooked slot. Recoil module vtable `GRB.exe+4A510D0`, update `GRB.exe+36E0620` (slot +0xB8), debug `GRB.exe+36B6C50`,
+  embedded at +0x980 of the object `GRB.exe+36A1030` builds (vtable `GRB.exe+4A53AA0`; aim-target module at +0xB10); settings
+  singleton `[GRB.exe+5B54508]`. Output: (1-w)*delta into aim component +0x4D0 / +0x4D4 (= interface +0x4B0 / +0x4B4) and w*delta
+  into +0x554 / +0x558, the push back into the double +0x258 -- exactly what NoRecoilFrame clears.
+- **Other weight proxy (medium-low):** the speed factor `GRB.exe+35A8C30` multiplies the ADS move speed by weapon float +0xE4 (enabled
+  by byte +0xEA) on an object from the driver's +0x1880. Not used.
+
+### The mod (no new game call, no game write)
+- **`weaponfeel.h / .cpp`** (new; build.ps1 list): `OnShot` (ShotWrapper, after the provider: the shot counter and the shot's
+  vibration), `OnStat(desc, value, ret)` (StatHook, after `g_origStat`, for `self == g_statObject`: the weapon stats kept per weapon
+  key + a 128-slot census of every descriptor asked, with value range, count and the caller's return address), `RefreshDescriptors`
+  (MoveSpeedFrame's descriptor read and GunFrame every 5 s: the 7 globals above and the 87-global weapon block for the census labels),
+  `NoteGameKick` (NoRecoilFrame: the game's own per-frame kick before it is cleared, deg), `GunFrame` (IkFrame via
+  `WeaponFeelGunFrame`, after StaticGripAfter: in hands = gun drive + arms + the in-hand bone + first person; weapon key; hand;
+  two-handed; pistol = wb-HandLeft under 10 cm ahead of wb-HandRight; length = wb-Muzzle's y in the gun's frame, once per gun entity;
+  the weight, the class, the note, the logs, the firearm chain once per weapon), `ReloadHaptic(kind, offHand)` (manual reload: magazine
+  grabbed / taken from the pouches 0, out of the magwell 1, clicked back in 2, seated 3), `HoldAds()`, `Step(in, T)`.
+- **Where T goes (game.cpp `WeaponFeelApply` / `WeaponFeelGuard`):** ApplyPoseEdits at the last stage, right after RefreshHandTargets
+  (HANDS AT THE SOLVE) and before the arm IK, the gun drive, StaticGripRoot and the two-handed turn. T (character frame, p' = q p + p,
+  rot' = q rot) moves the weapon hand's IkHand (pos, grab, ctrlPos, rot, ctrlRot) and, while two-handed, the support hand's the same
+  way; the guard (declared after the lock_guard, so destroyed first) restores both targets when ApplyPoseEdits returns. So IkFrame's
+  grab tests, StaticGripAfter's calibration and RefreshHandTargets' next carry (dq = crNew x conj(ctrlRot) cancels T anyway) read the
+  real controllers. Gate: `kWeaponFeel && FirstPersonFeatures()`, handoff < 2, not armsGame, weaponOn, armsOn, gunDriveBone >= 0,
+  the weapon target and controller valid, not a vehicle phase / hand on controls.
+- **Shot consistency (decided: NOT visual-only):** the gun drive builds the gun from the moved hand; UpdateGunAim reads the gun as the
+  engine drew it at the frame callback -> g_gunAim -> ShotWrapper / AimOrigin / AimDir / AimPoint. A shot uses the pose before its own
+  kick (one frame), which is right. The optic (scopeview) and ADS from alignment follow the drawn gun; AdsAlignFrame keeps an aligned
+  ADS while `HoldAds()` (400 ms after a kick) and the sights stay within 4x kAdsAlignCm of the eye (2026-12-24 review fix: lowering
+  the gun mid-burst leaves ADS; no sight found = no hold).
+- **T = K after L.** L (lag): `vr::LatestHands` -> PoseFromOpenVR (tracking space, rig axes) of the weapon controller c; the followed
+  pose F = (c.p + e, exp(r) c.q) with e / r advanced by the exact critically damped step x(t) = (x0 + (v0 + w x0) t) e^-wt (target held
+  for dt; no overshoot from rest or a ramp), after re-expressing last step's F against this sample; w = 2 pi max(1.5, 12 - 8 x weight)
+  Hz / (kWeaponFeelLag x two hands x gunstock); rotation w / kWeaponFeelLagTurn; clamps LagMaxCm / LagMaxDeg (outward rate dropped);
+  snap past 0.5 m / 60 deg or a 0.25 s gap. Handed over as D = c^-1 F (the same in any frame): L = C D C^-1 with C = (ctrlPos,
+  ctrlRot), so stick turns, walking, recentres and the capsule's turn (all in the tracking -> character mapping) never lag. K: springs
+  (same closed form, w_k = 6 / RecoverS) on pitch / yaw / roll / push; per shot impulse v0 = A w e (peak A at 1/w); pitch = V x mult x
+  (minFrac + (1 - minFrac) rand) (minFrac = RP+0xD8 when in [0, 1], else 0.6), yaw = (rand R - rand L) x mult (stats), or the class
+  (pistol 1.6, length < 0.70 m 0.8, < 1.00 m 1.0, else 1.5 deg; push 1.0 / 1.2 / 1.5 / 2.5 cm x RecoilPush x strength), or the measured
+  kick (NoteGameKick added to x each frame: the per-frame deltas are SIGNED -- 36E0620's curves fall too -- so only those within the
+  kick time after a shot (RP+0xC4 when 0.02-1 s, else 0.15 s, + 50 ms) count; the pitch-up sign is learnt by a vote of each shot's
+  first non-zero pitch delta in that window, pitch passes as rise only (max(0, sign x delta)), yaw signed; first 200 deltas logged
+  "weapon feel: game kick delta"); x strength x per-weapon scale x two-hand recoil; per shot pitch <= 3 deg, yaw <= 1.5; totals pitch -2..12 deg, yaw
+  +-6, roll +-4, push -1..6 cm; at most 4 shots a step. ADS settle: on g_adsWanted's rising edge an impulse of -AdsSettleDeg at w = 12.
+  Droop: weight > 0.6, one hand, no gunstock, not a pistol -> -DroopDeg x min(1, (w - 0.6) / 0.4), first order 2 s down / 0.3 s back.
+  K turns about the wrist target after L on the last drawn gun's axes (s.gunRoot: +X right, +Y barrel, +Z up) and pushes back along
+  -barrel.
+- **Weight:** aim time t (5B145C0 as last read for this weapon key; ms converted; valid 0.03..3 s): w = (t - 0.15) / 0.30, else length
+  (0.45 m -> 0, 1.20 m -> 1), pistol <= 0.1, x kWeaponFeelWeightScale (per weapon), 0..2. The ranges are guesses for the census to fix.
+- **Vibration (vr_input.cpp):** manifest actions `/actions/main/out/HapticLeft` / `HapticRight` ("type": "vibration"), each default
+  binding file gets `"haptics": [{output, path: /user/hand/<side>/output/haptic}]`; handles at Init. `vrinput::Haptic(hand, s, Hz, amp,
+  legacy)` queues one request per hand (a stronger replaces a waiting one); Update (the worker, after the pad) sends it with
+  `IVRInput::TriggerHapticVibrationAction(action, 0, s, Hz, amp, invalid)`, or `IVRSystem::TriggerHapticPulse(device, 0, 400 + 3600 x amp
+  us)` when legacy is asked or the action is missing / errors. Shot: gun hand 25-55 ms, 140 Hz, amp = Haptics x (0.45 + 0.55 x V / 3
+  deg), support hand x 0.5 when two-handed. Reload: 120 Hz, 20-50 ms, 0.30 / 0.55 / 0.60 / 0.85 x Haptics (gun hand x 0.7 for kinds 1-3).
+- **Settings** (settings.h after StaticGripCalibrated; settings.cpp "Weapon feel" after Gunstock Calibration, rows below the toggle only
+  while on, the two vibration rows only with Vibration > 0; default_settings.h last chunk by hand): WeaponFeel 1, WeaponFeelWeightFrom 0
+  (Game's aim time (handling) / Gun length), WeaponFeelLag 1.0, WeaponFeelLagTurn 1.0, WeaponFeelLagMaxCm 5, WeaponFeelLagMaxDeg 6,
+  WeaponFeelTwoHandLag 0.35, WeaponFeelTwoHandRecoil 0.6, WeaponFeelGunstockLag 0.5, WeaponFeelRecoil 0.5, WeaponFeelRecoilFrom 0 (Game's
+  recoil stats / Weapon class / Game's measured kick), WeaponFeelRecoilPush 1.0, WeaponFeelRecoverS 0.25, WeaponFeelHaptics 0.6,
+  WeaponFeelHapticsVia 0 (SteamVR Input / Legacy pulse), WeaponFeelHapticReload 1, WeaponFeelDroopDeg 4, WeaponFeelAdsSettleDeg 0.4; per
+  weapon in "Weapon profile": WeaponFeelWeightScale 1.0, WeaponFeelRecoilScale 1.0. Note `gWeaponFeelNote`.
+- **Log lines (all capped):** `weapon feel: weapon stat descriptors: ...` (once); `weapon feel stat census: descriptor %p (global
+  GRB.exe+X, name) = v, asked from GRB.exe+ret (weapon K)` (each new descriptor, 160); `weapon feel stat census (weapon K, ...)` (the weapon
+  block's descriptors with value [lo..hi] x reads, after 5 s windows with shots, 30); `weapon feel: weapon K in the hands: ...` (40);
+  `weapon feel: weapon K item -> state S -> firearm F -> recoil parameters RP` + `weapon feel: RP K: +0xC4 ...` + 3 rows of RP floats
+  0x000..0x11C (24 weapons); `weapon feel (5 s): weapon K weight w (source, aim time, length); shots (the game's kick reads = AddKick's
+  reads of 5B14558, kicks applied, source); lag up to cm / deg; kick up to deg, push cm; droop; hands; vibration sent / failed` (300);
+  `weapon feel: vibration <hand> ms Hz amplitude via <path>: sent / NOT sent (input error)` (12); `SteamVR Input ready (...; vibration
+  outputs left / right)`.
+
+### Open (live)
+1. Census: 5B14558 / 48 / 50 / 40 read once per shot (the census count vs shots) with plausible degrees; 5B145C0 read at ADS with the
+   mod's ADS from alignment; compare the weight with the UI's Handling for 3-4 guns (and see whether the UI's reads reach the hook at all).
+2. The firearm chain: S's vtable = `GRB.exe+4877FD0`; RP+0xC4 / +0xD8 plausible; dump RP for a pistol, rifle, sniper, LMG.
+3. Vibration: the action binds on the user's controllers (SteamVR's cached custom bindings may hide new actions -> Legacy pulse).
+4. Recoil vs ADS from alignment (the 400 ms hold), the full-auto build-up, ShotWrapper's count against shots in burst / full auto /
+   shotguns.
+5. The lag's feel at 25-30 fps (the step runs once per game frame; the headset's reprojection shows the hand between), the clamps, and
+   gunstock users (the 0.5 x).
+6. The length ranges (0.45 / 1.20 m) and the class thresholds (0.70 / 1.00 m) against the logged lengths.

@@ -48,5 +48,11 @@ bool GetPad(PadState* out);
 bool ConsumeRecenter();
 // Any thread: the grip held (with its hysteresis), 0 left, 1 right (two-handed grip).
 bool GripDown(int hand);
+// WEAPON FEEL (2026-12-24, weaponfeel.cpp): any thread -- a vibration on that hand's controller (0 left, 1 right): seconds, Hz,
+// amplitude 0..1. legacy: IVRSystem::TriggerHapticPulse (one short pulse, the amplitude as its length) instead of the SteamVR Input
+// vibration action (/actions/main/out/HapticLeft / HapticRight, bound to /user/hand/<side>/output/haptic in the default bindings).
+// Queued; the worker's next Update sends it (a request not sent yet is replaced by a stronger one). Counts for the log: HapticStats.
+void Haptic(int hand, float seconds, float frequency, float amplitude, bool legacy);
+void HapticStats(long long* sent, long long* failed, int* lastError);
 
 } // namespace bpvr::vrinput

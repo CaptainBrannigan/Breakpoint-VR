@@ -823,11 +823,27 @@ inline int kSlotEdit = 0;            // the dashboard's slot selector (which slo
 // (2026-12-15 batch 2: the gun's boxes after the rear hips -- a saved SlotEdit of 9 / 10 now selects a rear hip: only the selector.)
 // (2026-12-23, DASHBOARD REORGANISED; user: "Make the NVG settings appear only when the NVG grip box is selected in Grip Slots")
 // kSlotCount + 2 = the NVG grab box: the NVG grab rows show only with it selected (settings.cpp EntryVisible). Appended.
-constexpr int kSlotEditNvg = kSlotCount + 2;
+// (2026-12-24, user: "can you place the nvg box before the gun grip and magazine box?") Reordered: the NVG grab box right after the
+// body slots, then the gun's magazine and grip boxes (a selector only: a saved SlotEdit just opens on another entry).
+constexpr int kSlotEditNvg = kSlotCount;
+constexpr int kSlotEditMag = kSlotCount + 1;
+constexpr int kSlotEditGrip = kSlotCount + 2;
+// (2026-12-24, user: "These mechanics all need grip boxes, and attachments need to add their grip boxes to the list so I can
+// manually select them as well") Appended: the reload mechanism's 5 boxes (kMechBox*), then the 5 attachment sockets' boxes
+// (kAttachBox*; picking one also selects it in Attachments). All per weapon.
+constexpr int kSlotEditMech0 = kSlotCount + 3;
+constexpr int kSlotEditAttach0 = kSlotEditMech0 + 5;
 inline const char* const kSlotEditNames[] = {"Left stomach", "Right stomach", "Left chest", "Right chest", "Left hip", "Right hip",
                                              "Left shoulder", "Right shoulder", "Magazine pouch", "Left hip rear", "Right hip rear",
-                                             "Gun: magazine box (this gun)", "Gun: grip box (this gun)", "NVG grab box"};
-static_assert(sizeof(kSlotEditNames) / sizeof(kSlotEditNames[0]) == kSlotCount + 3, "the slots, the gun's two boxes, the NVG grab box");
+                                             "NVG grab box", "Gun: magazine box (this gun)", "Gun: grip box (this gun)",
+                                             "Gun: charging handle / slide (this gun)", "Gun: bolt catch / slide stop (this gun)",
+                                             "Gun: feed cover (this gun)", "Gun: belt (this gun)", "Gun: feed tray (this gun)",
+                                             "Attachment: scope (this gun)", "Attachment: side rail (this gun)",
+                                             "Attachment: underbarrel / foregrip (this gun)", "Attachment: muzzle device (this gun)",
+                                             "Attachment: stock (this gun)"};
+static_assert(sizeof(kSlotEditNames) / sizeof(kSlotEditNames[0]) == kSlotEditAttach0 + 5,
+              "the slots, the gun's two boxes, the NVG grab box, the 5 mechanism boxes, the 5 attachment boxes");
+constexpr int kSlotEditLast = kSlotEditAttach0 + 4;
 // MOVABLE ATTACHMENTS (2026-12-14, v0.1; game.cpp ATTACHMENTS; user: "if a player grabs the grip box of an attachment
 // wherever they move that socket to becomes that rifle's new attachment point. On rails only allows forward/backward
 // movement from the current position, free allows any position"). With kAttachMove on, each attachment socket the gun
@@ -842,6 +858,11 @@ inline bool kAttachMove = false;
 inline int kAttachEdit = 0;
 inline float kAttachOffCm[kAttachCount][3] = {};
 inline float kAttachRotDeg[kAttachCount][3] = {}; // per weapon: pitch / yaw / roll about the socket, the gun's axes
+// ATTACHMENT BOXES (2026-12-24; Grip Slots' "Slot" list, kSlotEditAttach0 + n; per weapon "AttachBox..."): each socket's grab box
+// -- for moving it (Move attachments on) and for its action (off) -- offset from the socket (cm, the gun's frame) and sized
+// (was the fixed {7,14,8} {7,12,7} {7,12,10} {6,14,6} {8,16,12}).
+inline float kAttachBoxOffCm[kAttachCount][3] = {};
+inline float kAttachBoxSizeCm[kAttachCount][3] = {{7, 14, 8}, {7, 12, 7}, {7, 12, 10}, {6, 14, 6}, {8, 16, 12}};
 inline bool kAttachLock[kAttachCount][6] = {{false, false, false, true, true, true}, {false, false, false, true, true, true},
                                             {false, false, false, true, true, true}, {false, false, false, true, true, true},
                                             {false, false, false, true, true, true}};
@@ -1041,6 +1062,42 @@ inline char gDropNote[96] = "0 leave, 1 in the hand, 2 hide";
 // RELOAD TRACE (test, game.cpp ReloadTraceFrame): the gun, its components, the weapon item and the player entity get
 // vtable copies that log, from the magazine pull for 3 s, each function the reload calls that wasn't called before.
 inline bool kReloadTrace = true;
+// WEAPON MECHANICS (2026-12-24, v0.1, game.cpp RELOAD MECHANICS / ReloadMechFrame / MechApply, mechsound.cpp; user: "a more
+// nuanced weapon reload system ... based on the animations of the guns themselves. Like an lmg has a bolt that needs locked to
+// the rear, the feed tray cover that needs to be lifted, then the ammo belt needs to be placed on the feed tray ... An m4 on empty
+// has a bolt lock to the rear ... either the bolt release needs pressed or the charging handle pulled back and released. An AK
+// has a hinged magazine with a charging handle on the side"). The gun's own mechanism bones (wb-ChargingHandle, wb-BoltCarrier,
+// wb-CoverBoard, wb-Chain0..4) driven by the off hand, after the manual reload's magazine. Gate: kReloadMech && kManualReload &&
+// FirstPersonFeatures(). No game calls: bone writes at the gun's animation stages (as the magazine / attachments), the trigger
+// held on our own VR pad, sounds from the mod's own WAV files.
+inline bool kReloadMech = true;
+inline char gMechNote[128] = "-";
+// The mechanism of the gun in the hands, PER WEAPON (an Int, not a Choice: settings.cpp PerWeapon skips Choice rows; listed there
+// by key): 0 auto (from its bone names), 1 none, 2 AR-15 (M4), 3 AK (side handle, rock-in magazine), 4 belt-fed (feed cover, belt),
+// 5 pistol (slide), 6 side cocking handle (HK / SCAR). gMechKindNote names the value and what auto found.
+inline int kReloadMechKind = 0;
+inline char gMechKindNote[96] = "0 auto";
+inline bool kReloadMechChamber = true;  // an empty gun's new magazine fires only after the handle is racked / the bolt catch pressed
+inline bool kReloadMechBoltLock = true; // the bolt (AR / side cocking / pistol slide) drawn locked back while the gun is empty
+// MECHANISM BOXES (2026-12-24, user: "These mechanics all need grip boxes"): per weapon (settings.cpp PerWeapon "MechBox..."),
+// picked in Grip Slots' "Slot" list (kSlotEditMech0 + n) and drawn with "Show grip slots". The offset (cm, the gun's frame: right /
+// forward along the barrel / up) moves the box from where the mechanism puts it (the handle where it is now, the cover's rear as it
+// turns, the hanging belt's end); the size is its width / depth / height (a pistol's slide box x 1.3; a box with nothing pending
+// takes presses only inside half of it, as before). Replaces the one global "Mechanism grab box" size (6 cm).
+// (The 5th, the feed tray, is where a held belt is let go to place it -- the cover open.)
+constexpr int kMechBoxCount = 5;
+inline const char* const kMechBoxNames[kMechBoxCount] = {"Charging handle / slide", "Bolt catch / slide stop", "Feed cover", "Belt",
+                                                         "Feed tray (place the belt)"};
+inline float kMechBoxOffCm[kMechBoxCount][3] = {};
+inline float kMechBoxSizeCm[kMechBoxCount][3] = {{6, 6, 6}, {4.2f, 4.2f, 4.2f}, {6, 6, 6}, {6, 6, 6}, {7.8f, 7.8f, 7.8f}};
+inline float kReloadMechTravel = 1.0f;  // x the built-in handle / bolt travel (AR 7, AK 9, belt 8, side 7, pistol 3.5 cm)
+inline float kReloadMechChamberPct = 80.0f; // a pull past this share of the travel, then let go = racked
+inline float kReloadMechCoverDeg = 75.0f;   // the belt-fed feed cover's open angle
+inline float kReloadMechRockDeg = 15.0f;    // the AK magazine's rock-in about its front lug (0 = straight in, as the AR)
+inline float kReloadMechKick = 1.0f;        // the gun's reaction to the hands' pulls / pushes / slams (0 = off)
+inline bool kReloadMechSounds = true;       // the mod's own WAVs from bpvr_sounds\ (a missing file plays nothing)
+inline float kReloadMechVolume = 80.0f;     // %
+inline bool kReloadMechBoneLog = true;      // MECH BONE WATCH: which mechanism bones the game's own clips move (log, capped)
 // VR HUD (2026-12-16, vrhud.h / vrhud.cpp / hudsrc.cpp; user: "X to Loot" popping up on the secondary hand where X is, "right
 // stick to carry" above the primary hand, a compass that can point to world markers / objectives with a pick of which one,
 // the ammo on the top of a magazine readable by pulling the magazine out). The mod's own panels as SteamVR overlays on the
@@ -1399,6 +1456,39 @@ inline bool StaticGripCalibrated()
 {
     return kStaticGripSecCm[0] * kStaticGripSecCm[0] + kStaticGripSecCm[1] * kStaticGripSecCm[1] + kStaticGripSecCm[2] * kStaticGripSecCm[2] >= 100.0f;
 }
+// WEAPON FEEL (2026-12-24, weaponfeel.h / .cpp, game.cpp WEAPON FEEL; untested). User: "We need to add a weightiness and recoil to
+// guns. We can base the weight on the weapon's handling stat. I don't know what types are best to simulate weight of a weapon,
+// simulated sway isn't one I want to fight against, but that sense of lagging behind movement is a good place to start. If you know
+// of other ways to give a sense of weight to a weapon held in hand please add them as testing alternatives." Global (not per view
+// profile), Weapons column group "Weapon feel"; first person only (`kWeaponFeel && FirstPersonFeatures()`), on foot, gun in the hands.
+// The gun (and the hands holding it) is moved, never the view -- and the shots follow the moved gun ("Shots follow the gun" reads the
+// gun as drawn), so what you see is where it shoots. Per weapon: "Weight (this gun)" / "Recoil (this gun)" in "Weapon profile".
+// New keys (default_settings.h, last chunk, by hand); Choice names append-only.
+inline bool kWeaponFeel = true;
+inline int kWeaponFeelWeightFrom = 0; // 0 the game's aim-down-sights time stat (handling), else the gun's length; 1 the gun's length
+inline const char* const kWeaponFeelWeightFromNames[2] = {"Game's aim time (handling)", "Gun length"};
+inline float kWeaponFeelLag = 1.0f;          // x the lag's time constant (0 = no lag); 12 Hz (light) .. 4 Hz (heavy) at 1
+inline float kWeaponFeelLagTurn = 1.0f;      // x that time constant for the rotation (0 = position only)
+inline float kWeaponFeelLagMaxCm = 5.0f;     // the lag never leaves the gun further than this behind the hand
+inline float kWeaponFeelLagMaxDeg = 6.0f;    // ... nor turned further than this
+inline float kWeaponFeelTwoHandLag = 0.35f;  // two-handed: x the lag's time constant
+inline float kWeaponFeelTwoHandRecoil = 0.6f; // two-handed: x the kick
+inline float kWeaponFeelGunstockLag = 0.5f;  // with Gunstock calibration holding the gun: x the lag's time constant
+inline float kWeaponFeelRecoil = 0.5f;       // x the kick per shot (0 = none)
+inline int kWeaponFeelRecoilFrom = 0;        // 0 the game's recoil stats (else the class), 1 the weapon class, 2 the game's own kick as
+                                             // measured by No recoil (needs No recoil on; else the stats)
+inline const char* const kWeaponFeelRecoilFromNames[3] = {"Game's recoil stats", "Weapon class", "Game's measured kick"};
+inline float kWeaponFeelRecoilPush = 1.0f;   // x the push back per shot (1.0-2.5 cm by class, x kWeaponFeelRecoil since 2026-12-24)
+inline float kWeaponFeelRecoverS = 0.25f;    // the kick is ~95% back after this
+inline float kWeaponFeelHaptics = 0.6f;      // controller vibration strength on shots / reload steps (0 = none)
+inline int kWeaponFeelHapticsVia = 0;        // 0 SteamVR Input vibration actions, 1 the legacy IVRSystem pulse
+inline const char* const kWeaponFeelHapticsViaNames[2] = {"SteamVR Input", "Legacy pulse"};
+inline bool kWeaponFeelHapticReload = true;  // vibration on the manual reload's steps too
+inline float kWeaponFeelDroopDeg = 4.0f;     // one-handed heavy gun (not a pistol): the muzzle sags at most this much (0 = off)
+inline float kWeaponFeelAdsSettleDeg = 0.4f; // a short settle dip when the sights line up (ADS from alignment; 0 = off)
+inline float kWeaponFeelWeightScale = 1.0f;  // per weapon ("Weapon profile"): x the weight found
+inline float kWeaponFeelRecoilScale = 1.0f;  // per weapon ("Weapon profile"): x the kick
+inline char gWeaponFeelNote[128] = "no gun in the hands";
 // OPTICS (2026-12-06, user: "can you identify scopes?"; game.cpp GUN PARTS): the gun's optic as detected (a mesh piece whose
 // resource names say scope / sight / optic ...), else "unknown"; the dashboard row re-scans the gun's pieces into the log.
 inline char gOpticNote[96] = "no weapon yet";

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex> // (WEAPON FEEL: the vibration requests)
 #include <string>
 #include <vector>
 
@@ -174,7 +175,9 @@ std::string BuildManifest()
     { "name": "/actions/main/in/ThumbTapLeft", "type": "boolean" },
     { "name": "/actions/main/in/Recenter", "type": "boolean" },
     { "name": "/actions/main/in/Move", "type": "vector2" },
-    { "name": "/actions/main/in/Turn", "type": "vector2" })";
+    { "name": "/actions/main/in/Turn", "type": "vector2" },
+    { "name": "/actions/main/out/HapticLeft", "type": "vibration" },
+    { "name": "/actions/main/out/HapticRight", "type": "vibration" })"; // (WEAPON FEEL, 2026-12-24)
     for (const PadAction& a : kPadActions)
         s += ",\n    { \"name\": \"" + PadActionName(a) + "\", \"type\": \"boolean\" }";
     s += R"(
@@ -200,7 +203,9 @@ std::string BuildManifest()
       "/actions/main/in/ThumbTapLeft": "Thumb rest touch - left hand: double tap = LB",
       "/actions/main/in/Recenter": "Recenter view",
       "/actions/main/in/Move": "Move - left stick",
-      "/actions/main/in/Turn": "Turn - right stick")";
+      "/actions/main/in/Turn": "Turn - right stick",
+      "/actions/main/out/HapticLeft": "Vibration - left hand - weapon feel",
+      "/actions/main/out/HapticRight": "Vibration - right hand - weapon feel")";
     for (const PadAction& a : kPadActions)
         s += ",\n      \"" + PadActionName(a) + "\": \"Gamepad: " + a.label + "\"";
     s += R"(
@@ -322,7 +327,12 @@ std::string BuildBindings(const ControllerProfile& c)
     if (c.palmPose)
         s += std::string(",\n        { \"output\": \"/actions/main/in/RightHandPalm\", \"path\": \"/user/hand/right/pose/") + c.palmPose +
              "\" },\n        { \"output\": \"/actions/main/in/LeftHandPalm\", \"path\": \"/user/hand/left/pose/" + c.palmPose + "\" }";
+    // WEAPON FEEL (2026-12-24): the vibration outputs on each hand's haptic component.
     s += R"(
+      ],
+      "haptics": [
+        { "output": "/actions/main/out/HapticLeft", "path": "/user/hand/left/output/haptic" },
+        { "output": "/actions/main/out/HapticRight", "path": "/user/hand/right/output/haptic" }
       ],
       "sources": [
 )";
@@ -352,6 +362,17 @@ vr::VRActionSetHandle_t g_mainSet = 0;
 vr::VRActionHandle_t g_fire[2] = {}, g_grip[2] = {}, g_gripButton[2] = {}, g_thumbTap[2] = {};
 vr::VRActionHandle_t g_recenter = 0, g_move = 0, g_turn = 0;
 vr::VRActionHandle_t g_pad[kPadActionCount] = {};
+// WEAPON FEEL (2026-12-24): the vibration outputs, and per hand the request not sent yet (any thread -> the worker's Update).
+vr::VRActionHandle_t g_haptic[2] = {};
+struct HapticRequest
+{
+    bool pending = false, legacy = false;
+    float seconds = 0.0f, frequency = 0.0f, amplitude = 0.0f;
+};
+std::mutex g_hapticMutex;
+HapticRequest g_hapticReq[2];
+std::atomic<long long> g_hapticSent{0}, g_hapticFailed{0};
+std::atomic<int> g_hapticLastError{0};
 
 std::atomic<bool> g_havePad{false};
 std::atomic<unsigned> g_buttons{0}, g_lt{0}, g_rt{0};
@@ -645,7 +666,10 @@ bool Init(vr::IVRInput* input, vr::IVRSystem* system)
     handle("/actions/main/in/Turn", &g_turn);
     for (int i = 0; i < kPadActionCount; ++i)
         handle(PadActionName(kPadActions[i]).c_str(), &g_pad[i]);
-    BPVR_LOG("SteamVR Input ready (action set %llu)", static_cast<unsigned long long>(g_mainSet));
+    handle("/actions/main/out/HapticLeft", &g_haptic[kLeft]); // (WEAPON FEEL, 2026-12-24)
+    handle("/actions/main/out/HapticRight", &g_haptic[kRight]);
+    BPVR_LOG("SteamVR Input ready (action set %llu; vibration outputs %s / %s)", static_cast<unsigned long long>(g_mainSet),
+             g_haptic[kLeft] ? "left" : "-", g_haptic[kRight] ? "right" : "-");
     return g_mainSet != 0;
 }
 
@@ -778,6 +802,85 @@ void Update()
     if (g_recenter && g_input->GetDigitalActionData(g_recenter, &rc, sizeof(rc), vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None &&
         rc.bActive && rc.bChanged && rc.bState)
         g_recenterRequested.store(true);
+    // WEAPON FEEL (2026-12-24): the vibration requests since the last Update. The action's own path first (unless the legacy pulse is
+    // asked for); an action that is missing or answers with an error falls back to the legacy pulse on that hand's controller.
+    HapticRequest req[2];
+    {
+        std::lock_guard<std::mutex> lock(g_hapticMutex);
+        for (int h = 0; h < 2; ++h)
+        {
+            req[h] = g_hapticReq[h];
+            g_hapticReq[h].pending = false;
+        }
+    }
+    for (int h = 0; h < 2; ++h)
+    {
+        if (!req[h].pending)
+            continue;
+        const HapticRequest& q = req[h];
+        static int logs = 0;
+        bool ok = false;
+        int err = 0;
+        const char* via = "action";
+        if (!q.legacy && g_haptic[h])
+        {
+            const vr::EVRInputError e =
+                g_input->TriggerHapticVibrationAction(g_haptic[h], 0.0f, q.seconds, q.frequency, q.amplitude, vr::k_ulInvalidInputValueHandle);
+            ok = e == vr::VRInputError_None;
+            err = static_cast<int>(e);
+        }
+        if (!ok && g_system)
+        {
+            via = q.legacy ? "legacy pulse" : "legacy pulse (the action failed)";
+            const vr::TrackedDeviceIndex_t d =
+                g_system->GetTrackedDeviceIndexForControllerRole(h == kLeft ? vr::TrackedControllerRole_LeftHand : vr::TrackedControllerRole_RightHand);
+            if (d < vr::k_unMaxTrackedDeviceCount)
+            {
+                // (one pulse of at most 3999 us -- its length is the strength the old API gives)
+                const float us = std::fmin(3999.0f, 400.0f + 3600.0f * std::fmin(1.0f, std::fmax(0.0f, q.amplitude)));
+                g_system->TriggerHapticPulse(d, 0, static_cast<unsigned short>(us));
+                ok = true;
+            }
+        }
+        if (ok)
+            g_hapticSent.fetch_add(1, std::memory_order_relaxed);
+        else
+        {
+            g_hapticFailed.fetch_add(1, std::memory_order_relaxed);
+            g_hapticLastError.store(err, std::memory_order_relaxed);
+        }
+        if (logs < 12)
+        {
+            ++logs;
+            BPVR_LOG("weapon feel: vibration %s hand %.0f ms %.0f Hz amplitude %.2f via %s: %s (input error %d)", h == kLeft ? "left" : "right",
+                     q.seconds * 1000.0f, q.frequency, q.amplitude, via, ok ? "sent" : "NOT sent", err);
+        }
+    }
+}
+
+void Haptic(int hand, float seconds, float frequency, float amplitude, bool legacy)
+{
+    if (hand < 0 || hand > 1 || !(amplitude > 0.0f) || !(seconds > 0.0f))
+        return;
+    std::lock_guard<std::mutex> lock(g_hapticMutex);
+    HapticRequest& r = g_hapticReq[hand];
+    if (r.pending && r.amplitude >= amplitude)
+        return; // (a stronger one is waiting)
+    r.pending = true;
+    r.legacy = legacy;
+    r.seconds = std::fmin(seconds, 0.5f);
+    r.frequency = frequency;
+    r.amplitude = std::fmin(amplitude, 1.0f);
+}
+
+void HapticStats(long long* sent, long long* failed, int* lastError)
+{
+    if (sent)
+        *sent = g_hapticSent.load(std::memory_order_relaxed);
+    if (failed)
+        *failed = g_hapticFailed.load(std::memory_order_relaxed);
+    if (lastError)
+        *lastError = g_hapticLastError.load(std::memory_order_relaxed);
 }
 
 void Shutdown()
@@ -786,6 +889,7 @@ void Shutdown()
     g_buttons.store(0);
     g_lt.store(0);
     g_rt.store(0);
+    g_haptic[kLeft] = g_haptic[kRight] = 0; // (WEAPON FEEL)
     g_input = nullptr;
     g_system = nullptr;
     g_mainSet = 0;
