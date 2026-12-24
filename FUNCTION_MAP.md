@@ -11855,8 +11855,8 @@ Ghidra = 0x7ff6174c0000 + RVA.
 ### The build
 
 **stereo.cpp "SCOPE RENDER"** (after O2Log10s; all under g_stateMutex, the frame callback only for engine calls):
-- State: `O3State` None / Parked / Live / Failed, `g_o3`, `g_o3Size`, `g_o3Creations` (4 a session), `g_view3` (CreateView, 4 a
-  session), `g_view3InitDoneFor`, image path `g_o3Img*`, episodes `g_srEpisode / g_srIndex / g_srParity`, `g_srAiming`,
+- State: `O3State` None / Parked / Live / Failed, `g_o3`, `g_o3Size`, `g_o3Creations` (4 a level, 64 a session), `g_view3`
+  (CreateView, 4 a level, 64 a session), `g_srLevelMain` (the main view the level counts and view3 belong to), `g_view3InitDoneFor`, image path `g_o3Img*`, episodes `g_srEpisode / g_srIndex / g_srParity`, `g_srAiming`,
   `g_srAimUntil` (0.5 s hold), `g_srNoOpticSince` (1 s park hold). `kScopeNear` = 0.3 m (constant, not a setting).
 - `CreateO3(n, mainOutput)`: CreateO2's checks (CreateOutput's 16 bytes, the format object = DXGI 28, the manager) and steps with O3's
   own state: CreateOutput(mgr, 0, n, n, format); a fault leaving a listed output keeps it as ours, parked; flags +0x6C |= 8 & ~4;
@@ -11865,8 +11865,9 @@ Ghidra = 0x7ff6174c0000 + RVA.
 - `EnsureO3Live(n, main, output)`: parked O3 validated (`O3Valid` = vtable GRB.exe+45806B8 + in the off-screen list; `NotOurIdleO3` =
   0 views, size 0, scene mode 4) else forgotten / made again; view3 made once; size; view3 = the main view's near/far/FOV + pose,
   follow 0, mode 4, rect {0,0,1,1}, primary 0, skip 1, min aspect 0; `GuardedAddView(O3, view3, main+0x18)` (AddView + SetCamera +
-  UpdateMatrices); `GuardedSetCamera(main, main+0x18)` (spec 0.3: AddView's SetCamera handed the camera component O3's X); FirstInit
-  once per view. An AddView fault: O3 emptied / size 0, the main camera re-applied, scope render Failed (stereo stays on).
+  UpdateMatrices); `ReapplyMainCamera(main)` = `GuardedSetCamera(main, main+0x18)` (spec 0.3: AddView's SetCamera handed the camera
+  component O3's X), then the frame's near / far (+0x30 / +0x34, read before) written back and `GuardedUpdateMatrices1(main)` run
+  again when SetCamera changed them; FirstInit once per view. An AddView fault: O3 emptied / size 0, the main camera re-applied, scope render Failed (stereo stays on).
 - `ScopeRenderFrameLocked(stamp)` -- UpdateEyesLocked right after `game::ScopeForStamp`:
   - Setting off -> park; Failed -> nothing; third person or no type-2 optic -> skip, park after 1 s; Present fallback (no frame
     callback) -> skip, no engine call.
@@ -11982,6 +11983,23 @@ off-screen output). The one new mod-side read is `GameAdsOn` (a data read of the
   from the nearer eye: steady for O3's TAA / LOD, and with every 2nd frame locked to one AER eye the field still covers the near eye.
 - SSBC AO on the scope view in AER (2026-12-24 review fix): the AER branch of `nvg::SsbcShader` gave the eye's off-centre copy to
   every SSBC dispatch, the scope view's too. While our scope output is live, aerconst.cpp's pass upload names the buffer's pass in
-  AER (0 = matched the AER eye's position, 2 = any other; buffer table only, the context table keeps 0 / 1), and SsbcShader decides
+  AER (0 = matched the AER eye's position, 2 = any other; buffer table only -- `NotePassView(..., bufferOnly = true)` leaves the
+  context table and the census count to the column trim), and SsbcShader decides
   at the Dispatch as the column trim does: the eye's copy for 0, the game's for the scope's (centred) or an unnamed pass. Untested:
   the counters' "frusta differ" rises while scoped (those are the scope's / unnamed passes).
+- **Review fixes (2026-12-24, build only -- untested in game):**
+  - view3 forgotten (no touch) wherever O3 is found gone, whatever its state: `O3FrameLocked` (was only when Live), `EnsureO3Live`'s
+    parked-but-gone branch (was never), the main-view-change path in FrameUpdate (was only when Live), and in `EnsureO3Live` when the
+    main view isn't `g_srLevelMain` (a level load while stereo was torn down). Before, after a load with O3 parked, the old view3 was
+    written and passed to AddView / SetCamera / UpdateMatrices on the new O3 with FirstInit skipped -- a possible write after free.
+    Accepted cost (2026-12-24): a main-view / output change drops view3 even if O3 survived it parked, so that view and its
+    FirstInit scene renderer stay allocated unreferenced (no destroy call is allowed) and a new pair is made at the next scoped
+    aim -- bounded by kSrSessionCap (64 a session). Only when O3 outlives the change, which it normally does not. Possible later
+    refinement: keep view3 when O3 is still valid and its view slot 0 still holds view3 with view3+0xA30 == O3.
+  - The O3 / view3 creation caps count per level (reset with the main view), 64 a session as a loop guard: the 4th scoped level load
+    no longer switches scope render off for the session.
+  - Un-park mid-frame: `ReapplyMainCamera` puts the frame's NearClip back after the main view's SetCamera (which takes the camera
+    entity's near / far) and runs the main view's UpdateMatrices again -- no one-frame near-clip flicker (eyepiece, hat brim,
+    glasses) at each aim after a 3 s pause, and the matrices the TAA / AER records were taken from are the rendered ones again.
+  - aerconst: the AER scope-render labelling writes the buffer table only (it also wrote view 0 into the context table and counted
+    in the census's "views").

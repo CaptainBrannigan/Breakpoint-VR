@@ -1375,8 +1375,8 @@ void O2Log10s()
 // window in place of the eye's own pixels magnified. Why: the eye-pixel path shows only ~445 / mag source pixels across the window
 // (111 at 4x, 37 at 12x); 512 px of the optic's own field is ~1:1 with the headset there at any power, and the engine picks finer LODs
 // for a narrow field by itself (GRB.exe+5D2B10 scales the LOD metric by tan(vFOV)). The cost is per-view fixed work, not pixels.
-// How: only engine calls the mod already makes, each for its own purpose -- CreateView (view3; at most 4 a session), CreateOutput
-// GRB.exe+60C200 (O3; once per level, at most 4 a session -- its own cap, O2's untouched; it pushes onto the manager's growable
+// How: only engine calls the mod already makes, each for its own purpose -- CreateView (view3; at most 4 a level, 64 a session),
+// CreateOutput GRB.exe+60C200 (O3; once per level, at most 4 a level, 64 a session -- its own cap, O2's untouched; it pushes onto the manager's growable
 // off-screen array GRB.exe+2097B0, so two outputs of ours can be listed), SetOutputSize, AddView (with its SetCamera + UpdateMatrices),
 // SetCamera + UpdateMatrices on the main view right after (AddView's SetCamera hands the camera component O3's post-FX block: spec
 // 0.3, as O2), the scene renderer's first-time setup (once per view), UpdateMatrices on view3 each rendered frame. Data writes into our
@@ -1394,9 +1394,17 @@ enum class O3State
 O3State g_o3State = O3State::None;
 uintptr_t g_o3 = 0;
 int g_o3Size = 0;            // the size it was given, square (Parked: 0)
-int g_o3Creations = 0;       // this session; a 5th is refused -> Failed
+// (2026-12-24, review: "O3 may be made at most 4 times a session" -- O3 goes with each level load and is made again at the next aim,
+// so the 4th load with a scoped aim switched scope render off for the session.) Counted per level now: both counts are reset where the
+// main view / output changes (the level-load path, FrameUpdate). 4 a level still guards a make / free loop within one level; the
+// session totals only guard a loop that also changes the main view (kSrSessionCap).
+int g_o3Creations = 0;       // this level; a 5th is refused -> Failed
+int g_o3CreationsSession = 0;
 uintptr_t g_view3 = 0;       // our scope view (CreateView; never in the main output)
-int g_view3Creations = 0;    // this session; a 5th is refused -> Failed
+int g_view3Creations = 0;    // this level; a 5th is refused -> Failed
+int g_view3CreationsSession = 0;
+constexpr int kSrSessionCap = 64;
+uintptr_t g_srLevelMain = 0; // the main view the per-level counts and view3 belong to (EnsureO3Live)
 uintptr_t g_view3InitDoneFor = 0;
 char g_o3FailWhy[96] = "";
 int g_o3ImgBase = -1;        // the path O3's image was found at (FindO3Image; as FindSecondImage's)
@@ -1516,7 +1524,9 @@ void MirrorAaO3(uintptr_t mainOutput)
 bool CreateO3(int n, uintptr_t mainOutput)
 {
     if (g_o3Creations >= 4)
-        return FailScopeRender("our scope output was made 4 times this session");
+        return FailScopeRender("our scope output was made 4 times this level");
+    if (g_o3CreationsSession >= kSrSessionCap)
+        return FailScopeRender("our scope output was made 64 times this session");
     unsigned char bytes[16] = {};
     if (!ReadBytes(Base() + kCreateOutput, bytes, sizeof(bytes)) || memcmp(bytes, kCreateOutputBytes, sizeof(bytes)) != 0)
         return FailScopeRender("CreateOutput GRB.exe+60C200's first bytes differ from this build's");
@@ -1537,6 +1547,7 @@ bool CreateO3(int n, uintptr_t mainOutput)
                 Read(arr + 8 * nListedBefore, &listedBefore[nListedBefore]);
     }
     ++g_o3Creations;
+    ++g_o3CreationsSession;
     uintptr_t o = 0;
     const int made = GuardedCreateOutput(mgr, n, n, format, &o);
     if (made == 2)
@@ -1589,9 +1600,9 @@ bool CreateO3(int n, uintptr_t mainOutput)
     ForgetO3Image();
     MirrorAaO3(mainOutput);
     BPVR_LOG("scope render: our scope output O3 %p made (CreateOutput GRB.exe+60C200: mgr %p, off-screen, %dx%d, format object %p = DXGI %u); off-screen "
-             "outputs %u -> %u (O2 %p); its scene %p mode %d -> 4, near override %.2f m, own LOD at once; creation %d this session",
+             "outputs %u -> %u (O2 %p); its scene %p mode %d -> 4, near override %.2f m, own LOD at once; creation %d this level, %d this session",
              reinterpret_cast<void*>(o), reinterpret_cast<void*>(mgr), n, n, reinterpret_cast<void*>(format), dxgi, offBefore, offAfter,
-             reinterpret_cast<void*>(g_o2), reinterpret_cast<void*>(scene), sceneMode, kScopeNear, g_o3Creations);
+             reinterpret_cast<void*>(g_o2), reinterpret_cast<void*>(scene), sceneMode, kScopeNear, g_o3Creations, g_o3CreationsSession);
     return true;
 }
 
@@ -1628,6 +1639,26 @@ void ParkO3(const char* why)
     scoperender::NoteLive(0, 0, 0, 0);
 }
 
+// Under g_stateMutex, EnsureO3Live: the main view's camera re-applied after O3's AddView (spec 0.3, as O2). (2026-12-24, review: this
+// runs mid-frame -- UpdateEyesLocked has already written the eye's near plane, NearClip, into +0x30 and run UpdateMatrices; SetCamera
+// GRB.exe+61FE80 takes near / far from the camera entity, so that frame rendered with the game's near plane -- the eyepiece, hat brim and
+// glasses near-clipped for a frame at each un-park -- and the matrices the TAA / AER records were taken from were rebuilt after them.)
+// The frame's near / far are put back and the main view's UpdateMatrices run again (the same inputs: the same matrices). Existing calls.
+bool ReapplyMainCamera(uintptr_t main)
+{
+    float nearFar[2] = {};
+    const bool haveNearFar = ReadBytes(main + kViewNearFarFov, nearFar, sizeof(nearFar));
+    const bool ok = GuardedSetCamera(main, main + kViewHandle);
+    float now[2] = {};
+    if (haveNearFar && ReadBytes(main + kViewNearFarFov, now, sizeof(now)) && memcmp(now, nearFar, sizeof(now)) != 0)
+    {
+        WriteBytes(main + kViewNearFarFov, nearFar, sizeof(nearFar));
+        if (!GuardedUpdateMatrices1(main))
+            BPVR_ERROR("scope render: UpdateMatrices on the main view after its camera was re-applied faulted");
+    }
+    return ok;
+}
+
 // Under g_stateMutex, the frame callback: O3 live with view3 in it (made, or found parked and sized; view3 made once). False = not now
 // (tried again next frame) or Failed.
 bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
@@ -1647,15 +1678,35 @@ bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
             g_o3State = O3State::None;
             g_o3Size = 0;
             ForgetO3Image();
+            // (2026-12-24, review: view3 was kept here -- WriteBytes into it, then AddView on the new O3 with SceneRendererFirstInit
+            // skipped. It may have gone with O3: forgotten without a touch, as ParkO3's gone branch.)
+            g_view3 = 0;
+            g_view3InitDoneFor = 0;
         }
+    }
+    // (2026-12-24, review) Another main view than the one view3 was made under -- a level load while stereo was torn down, so the
+    // main-view-change path in FrameUpdate never ran: view3 forgotten without a touch and the per-level counts started again, as there.
+    if (main != g_srLevelMain)
+    {
+        if (g_view3)
+            BPVR_LOG("scope render: the main view changed (%p -> %p) since our scope view %p was made: forgotten", reinterpret_cast<void*>(g_srLevelMain),
+                     reinterpret_cast<void*>(main), reinterpret_cast<void*>(g_view3));
+        g_srLevelMain = main;
+        g_view3 = 0;
+        g_view3InitDoneFor = 0;
+        g_o3Creations = 0;
+        g_view3Creations = 0;
     }
     if (g_o3State == O3State::None && !CreateO3(n, mainOutput))
         return false;
     if (g_view3 == 0)
     {
         if (g_view3Creations >= 4)
-            return FailScopeRender("our scope view was made 4 times this session");
+            return FailScopeRender("our scope view was made 4 times this level");
+        if (g_view3CreationsSession >= kSrSessionCap)
+            return FailScopeRender("our scope view was made 64 times this session");
         ++g_view3Creations;
+        ++g_view3CreationsSession;
         if (!GuardedCreateView(&g_view3))
         {
             g_view3 = 0;
@@ -1688,13 +1739,13 @@ bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
         Write<unsigned short>(g_o3 + kOutputCount, 0);
         if (GuardedSetOutputSize(g_o3, 0.0f, 0.0f))
             g_o3Size = 0;
-        if (!GuardedSetCamera(main, main + kViewHandle))
+        if (!ReapplyMainCamera(main))
             BPVR_ERROR("scope render: re-applying the main view's camera after the failed AddView faulted too");
         g_o3State = O3State::Parked;
         return FailScopeRender("AddView of our scope view on O3 faulted");
     }
     // (spec 0.3, as O2) AddView's SetCamera handed the camera component O3's post-FX block: the main view's own back.
-    const bool camReapplied = GuardedSetCamera(main, main + kViewHandle);
+    const bool camReapplied = ReapplyMainCamera(main); // (2026-12-24: the frame's near / far kept)
     const bool initBefore = g_view3InitDoneFor == g_view3;
     bool firstInit = false;
     if (!initBefore)
@@ -1800,7 +1851,7 @@ void FindO3Image()
 }
 
 // Under g_stateMutex, every frame update (FrameUpdate, after O2Frame): O3 re-checked as O2Frame does -- gone (a level load freed it) or
-// another output at its address: forgotten (made again at the next magnified optic, at most 4 a session); a kept Failed one too.
+// another output at its address: forgotten with view3 (made again at the next magnified optic, at most 4 a level); a kept Failed one too.
 void O3FrameLocked()
 {
     if (!g_o3)
@@ -1828,11 +1879,10 @@ void O3FrameLocked()
     g_srAiming = false;
     ForgetO3Image();
     scoperender::NoteLive(0, 0, 0, 0);
-    if (live)
-    {
-        g_view3 = 0; // (it may have gone with O3: never written or passed to the engine again)
-        g_view3InitDoneFor = 0;
-    }
+    // (it may have gone with O3: never written or passed to the engine again -- 2026-12-24, review: whatever O3's state was; a parked
+    // O3 freed by a level load kept view3 here, and the next aim wrote into it and passed it to AddView)
+    g_view3 = 0;
+    g_view3InitDoneFor = 0;
 }
 
 // Under g_stateMutex: a live view3 skipped (+0x92) this frame and the aim episode ended -- nothing renders through O3 until the next
@@ -2011,7 +2061,7 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
             first != g_view3)
         {
             // (2026-12-24, review: SECOND VIEW STILL LISTED's rule) view3 forgotten WITHOUT a touch -- the engine may have released it -- then
-            // O3 parked; a new view is made at the next aim (at most 4 a session). After 5 of these, scope render is off for the session.
+            // O3 parked; a new view is made at the next aim (at most 4 a level). After 5 of these, scope render is off for the session.
             static int recoveries = 0;
             BPVR_LOG("scope render: our scope view %p isn't O3 %p's first view any more (%u views, first %p): forgotten", reinterpret_cast<void*>(g_view3),
                      reinterpret_cast<void*>(g_o3), cnt, reinterpret_cast<void*>(first));
@@ -6855,16 +6905,16 @@ void FrameUpdate()
             ParkO2("the main view / output changed");
         // SCOPE RENDER (2026-12-24, review: this path goes around TeardownLocked, which parks O3 -- a live O3's view3 kept the OLD main
         // view's camera handle from its AddView). Parked here too; un-parked (EnsureO3Live: AddView again with the new main view's handle)
-        // at the next aim. If O3 went with the level, view3 is forgotten without a touch, as g_view2 below.
+        // at the next aim. (2026-12-24, review: view3 was kept unless O3 was Live -- the normal case, O3 already parked by the 3 s idle
+        // rule or TeardownLocked, then reused the old view after the load.) view3 is forgotten without a touch whatever O3's state, as
+        // g_view2 below (a still-valid parked O3 has 0 views, so nothing of ours lists it; a new view is made at the next aim), and the
+        // per-level creation counts start again (a new level: O3 / view3 are expected to be made again).
         if (g_o3State == O3State::Live)
-        {
             ParkO3("the main view / output changed");
-            if (g_o3State != O3State::Parked || !O3Valid())
-            {
-                g_view3 = 0;
-                g_view3InitDoneFor = 0;
-            }
-        }
+        g_view3 = 0;
+        g_view3InitDoneFor = 0;
+        g_o3Creations = 0;
+        g_view3Creations = 0;
         g_setupTwoImages = false;
         g_setupMethod = 0;
         g_setupFseq = false; // (FRAME-SEQUENTIAL)
