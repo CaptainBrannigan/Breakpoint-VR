@@ -409,6 +409,13 @@ bool g_convSceneHeld = false;         // (under g_stateMutex) CONVERSATION UP: t
 // in force goes back (FrameUpdate); the steering keeps your turn W across it (UpdateEyesLocked).
 bool g_remoteHeld = false;
 bool g_aimCentred = false; // (under g_stateMutex) DRONE AIM AT THE VIEW CENTRE (UpdateEyesLocked): the eyes render centred frusta
+// (2026-12-24, DRONE HEAD LOOK) the scene view on now is the drone / remote camera's (FrameUpdate's sceneIsRemote while the scene
+// view is on) -- UpdateEyesLocked's SCENE VIEW takes settings::kDroneHeadLook for it instead of kSceneHeadLook.
+bool g_sceneRemote = false;
+// (2026-12-24, review drone-aim[0]) g_sceneRemote AND the remote camera on this frame (FrameUpdate's remoteNow). The scene view is held
+// 0.5 s after the drone ends (the profile's hold) with the player's own camera in it: DRONE STEER, TRUE AIM and the drone's head-look
+// row take this, so that tail is a plain scene view (kSceneHeadLook) and the steer stops on the first frame after the drone.
+bool g_sceneRemoteLive = false;
 std::atomic<bool> g_flatApplied{false}; // (FLAT AT WINDOW SIZE in force)
 std::atomic<float> g_flatF{1.0f};  // (the width's share)
 std::atomic<float> g_flatFV{1.0f}; // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: the height's share -- per axis now)
@@ -1407,6 +1414,386 @@ struct RemoteKeep
 };
 RemoteKeep g_remoteKeep;
 
+// DRONE STEER (settings::kDroneHeadLook 1, UpdateEyesLocked SCENE VIEW; 2026-12-24, user: "head look moves view and ui in the drone
+// view, but not the aim. The aim was follow the right stick input but because I couldn't see where the reticle was actually resting I
+// couldn't test for drift"). In the drone / remote camera the game aims along its camera's forward and the right stick turns that
+// camera; the eyes were that camera with the headset's look on top, so the head moved the view and the HUD but never the aim. Here
+// the view is a BASE of ours (yaw / pitch, no roll; taken from the drone camera at the start) with the headset's look since the
+// scene began on top -- V = B * Rz(-sceneYaw) * H, anchored at the camera's position -- and the drone camera is steered toward
+// V's forward by the virtual right stick, with the on-foot CAMERA STEER law (dead zone 0.25 + 0.75 * min(1, |error| / "full")) and
+// its live checks per axis (a wrong-way axis flips after 3 windows; a flip back within 3 s is undone). Your own right stick (and the
+// d-pad drone's flight-stick twist) turns B at the turn speed, so it still adds. An axis the camera doesn't follow (3 still windows:
+// a pitch limit, a camera the game holds) is HELD for 3 s: on it B takes the camera's own change each frame (the free look's view on
+// that axis) and your stick goes to the game whole; then steering is tried again. The first 1.5 s of the drone (the game blends
+// its camera in) B is the camera's (both axes held). A camera jump over 45 deg in a frame (a reset / respawn) is taken into B.
+struct DroneSteerState
+{
+    bool active = false;
+    float yaw = 0.0f, pitch = 0.0f;         // B
+    float prevCamYaw = 0.0f, prevCamPitch = 0.0f;
+    bool havePrev = false;
+    float lastWantYaw = 0.0f;               // (the view near vertical: its heading kept)
+    unsigned long long since = 0;           // the start (the settle's clock)
+    float flip[2] = {1.0f, 1.0f};
+    bool engaged[2] = {};
+    float out[2] = {};
+    float winTime[2] = {}, winStartErr[2] = {}, winStartCam[2] = {};
+    int still[2] = {}, wrong[2] = {};
+    unsigned long long holdUntil[2] = {};   // per axis: the game holds it until then (that axis follows the camera)
+    unsigned long long lastFlip[2] = {};
+    unsigned long long graceUntil = 0;      // no live checks until then
+    float err[2] = {};                      // (the log) the last error yaw / pitch, radians
+    float camRate[2] = {}, stick[2] = {};   // (the log) the camera's yaw / pitch rate (rad/s, smoothed) and your stick
+    int holds = 0, flips = 0;               // (the log) this drone's
+};
+DroneSteerState g_drone;
+// (2026-12-24, review drone-aim[3]) The learnt per-axis directions kept for the session, like CAMERA STEER's: seeded into each new drone,
+// written back when it stops, reset only in TeardownLocked -- a drone whose axis answers the other way isn't re-learnt every LB+RB.
+float g_droneFlipKeep[2] = {1.0f, 1.0f};
+std::atomic<float> g_droneX{0.0f}, g_droneY{0.0f};
+std::atomic<int> g_dronePass{0};                 // bit 0 / 1: that axis is your own stick (held)
+std::atomic<unsigned long long> g_droneTick{0};  // 0 = not steering
+std::atomic<float> g_droneTwist{0.0f};           // vehicle.cpp: the flight stick's twist (-1..1) while the steer owns the stick
+std::atomic<unsigned long long> g_droneTwistTick{0};
+// TRUE AIM (every DroneHeadLook mode): the drone camera's forward in this frame's view (x right, y forward, z up: hudeye's HUD
+// centre target) and in tracking space (vrhud's centre dot), under g_droneAimMutex (a leaf).
+std::mutex g_droneAimMutex;
+struct DroneAim
+{
+    unsigned long long tick = 0;
+    int mode = -1;               // settings::kDroneHeadLook when published
+    float view[3] = {};          // the camera's forward in the view's frame
+    float markPos[3] = {}, markRot[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // OpenVR axes, tracking space (absolute)
+};
+DroneAim g_droneAim;
+// (2026-12-24, review drone-aim[1]; fix round 2 [1]) TRUE AIM per frame update: the aim's direction in the view that update renders
+// with (x right, y forward, z up; conj(final headRot) f, after the AER pair hold) keyed by the frame update's seq (FRAME LAYOUT:
+// g_layoutSeq + 1 while it runs, as PushStamp's), so DroneAimView can give the next drawn frame's own aim. Under g_droneAimMutex.
+struct DroneAimEntry
+{
+    uint64_t seq = 0;
+    int mode = -1;
+    float dir[3] = {};
+};
+DroneAimEntry g_droneAimRing[8];
+
+// (DRONE STEER) A camera's heading and pitch from its forward and up (rig axes), robust near vertical: with yaw psi, pitch p and no
+// roll, f cos p - u sin p is the level heading (f alone loses it looking straight down).
+void HeadingPitch(const Vec3& f, const Vec3& u, float* yaw, float* pitch)
+{
+    const float sp = std::fmax(-1.0f, std::fmin(1.0f, f.z));
+    *pitch = std::asin(sp);
+    const float cp = std::sqrt(std::fmax(0.0f, 1.0f - sp * sp));
+    const Vec3 h = V3(f.x * cp - u.x * sp, f.y * cp - u.y * sp, 0.0f);
+    *yaw = h.x * h.x + h.y * h.y > 1e-6f ? std::atan2(-h.x, h.y) : std::atan2(-f.x, f.y);
+}
+
+// DRONE STEER: one frame (UpdateEyesLocked SCENE VIEW, under g_stateMutex). f / u: the drone camera's forward / up (unit); unyaw =
+// Rz(-sceneYaw); scenePos: the headset's position when the scene began. Gives the view (headRot / headOffset, the anchor stays the
+// camera's position) and publishes the virtual right stick (g_droneX / Y, g_dronePass, g_droneTick) for hooks.cpp.
+void DroneSteerFrame(const Vec3& f, const Vec3& u, const Quat& unyaw, const Pose& hmd, const Vec3& scenePos, float dt, Quat* headRot,
+                     Vec3* headOffset)
+{
+    DroneSteerState& d = g_drone;
+    const unsigned long long now = GetTickCount64();
+    float camYaw = 0.0f, camPitch = 0.0f;
+    HeadingPitch(f, u, &camYaw, &camPitch);
+    static int lines = 0; // (the steer's own lines: 300 a session)
+    if (!d.active)
+    {
+        d = DroneSteerState{};
+        d.flip[0] = g_droneFlipKeep[0];
+        d.flip[1] = g_droneFlipKeep[1];
+        d.active = true;
+        d.since = now;
+        d.yaw = camYaw;
+        d.pitch = camPitch;
+        d.lastWantYaw = camYaw;
+        d.graceUntil = now + 1500 + 1000; // (the settle, then 1 s more before any live check)
+        if (lines++ < 300)
+            BPVR_LOG("drone steer: ON -- the view base taken from the drone camera (heading %.1f, pitch %.1f deg); for 1.5 s it follows the camera "
+                     "(the game's blend in), then the camera is steered to where you look",
+                     camYaw * 57.2958f, camPitch * 57.2958f);
+    }
+    const bool settling = now - d.since < 1500;
+    float dYaw = 0.0f, dPitch = 0.0f;
+    if (d.havePrev)
+    {
+        dYaw = std::remainder(camYaw - d.prevCamYaw, 6.2831853f);
+        dPitch = camPitch - d.prevCamPitch;
+    }
+    if (dt > 0.0f)
+    {
+        const float k = std::fmin(1.0f, dt / 0.25f);
+        d.camRate[0] += (dYaw / dt - d.camRate[0]) * k;
+        d.camRate[1] += (dPitch / dt - d.camRate[1]) * k;
+    }
+    // your right stick (and the d-pad drone's flight-stick twist while it owns the stick: vehicle.cpp)
+    float sx = 0.0f, sy = 0.0f;
+    {
+        vrinput::PadState tp;
+        if (vrinput::GetPad(&tp))
+        {
+            sx = tp.turnX;
+            sy = tp.turnY;
+        }
+        const unsigned long long tw = g_droneTwistTick.load(std::memory_order_relaxed);
+        if (tw && now - tw <= 150)
+            sx = std::fmax(-1.0f, std::fmin(1.0f, sx + g_droneTwist.load(std::memory_order_relaxed)));
+        if (std::fabs(sx) <= 0.15f)
+            sx = 0.0f;
+        if (std::fabs(sy) <= 0.15f)
+            sy = 0.0f;
+    }
+    d.stick[0] = sx;
+    d.stick[1] = sy;
+    const bool rbMenu = RbMenuHasStick();
+    const bool held[2] = {settling || now < d.holdUntil[0], settling || now < d.holdUntil[1]};
+    const float turn = settings::kTurnSpeedDeg * 0.0174533f * dt;
+    const float pitchBefore = d.pitch; // (review drone-aim fix round 2 [2]: B's pitch before this frame, for the shared limit below)
+    if (settling)
+    {
+        d.yaw = camYaw;
+        d.pitch = camPitch;
+    }
+    else if (std::fabs(dYaw) > 0.785f || std::fabs(dPitch) > 0.785f)
+    {
+        // a jump of the camera (a reset / respawn / another drone): into B whole
+        d.yaw += dYaw;
+        d.pitch += dPitch;
+        if (lines++ < 300)
+            BPVR_LOG("drone steer: the camera jumped %.0f / %.0f deg in a frame -- taken into the view base", dYaw * 57.2958f, dPitch * 57.2958f);
+    }
+    else
+    {
+        // a held axis: the camera's own change (your stick goes to the game whole there); else your stick turns B (right = yaw down,
+        // up = pitch up). The RB menu has the stick (hooks.cpp gives the game your own): both axes as held.
+        if (held[0] || rbMenu)
+            d.yaw += dYaw;
+        else
+            d.yaw -= sx * turn;
+        if (held[1] || rbMenu)
+            d.pitch += dPitch;
+        else
+            d.pitch += sy * turn;
+    }
+    d.yaw = std::remainder(d.yaw, 6.2831853f);
+    // (2026-12-24, review drone-aim fix round 2 [2]) ONE pitch limit for the view base B and the steer's target (it was +-85 deg for B
+    // and +-80 for the target: a camera looking near straight down was steered UP to -80 with the view at -85, and the aim sat 5 deg
+    // off the view centre). +-88 deg, widened to the camera's own pitch (asin: never past +-90) and to where B already was, so a
+    // camera already past it is neither steered back nor the view popped back when the camera rises; B can't be pushed further out.
+    // The heading near vertical is kept by HeadingPitch / lastWantYaw.
+    const float pitchLo = std::fmin(-1.536f, std::fmin(camPitch, pitchBefore));
+    const float pitchHi = std::fmax(1.536f, std::fmax(camPitch, pitchBefore));
+    d.pitch = std::fmax(pitchLo, std::fmin(pitchHi, d.pitch));
+    d.prevCamYaw = camYaw;
+    d.prevCamPitch = camPitch;
+    d.havePrev = true;
+    const Quat B = NormalizeQ(Mul(FromAxisAngle(V3(0, 0, 1), d.yaw), FromAxisAngle(V3(1, 0, 0), d.pitch)));
+    *headRot = NormalizeQ(Mul(B, Mul(unyaw, hmd.rotation)));
+    *headOffset = Rotate(B, Rotate(unyaw, hmd.position - scenePos));
+    // the target: where the view looks (its heading kept while it looks near straight up / down)
+    const Vec3 fv = ForwardOf(*headRot);
+    const float horiz = std::sqrt(fv.x * fv.x + fv.y * fv.y);
+    const float wantYaw = horiz > 0.17f ? YawOf(fv) : d.lastWantYaw;
+    d.lastWantYaw = wantYaw;
+    const float wantPitch = std::fmax(pitchLo, std::fmin(pitchHi, std::asin(std::fmax(-1.0f, std::fmin(1.0f, fv.z))))); // (B's limit: fix round 2 [2])
+    const float err[2] = {std::remainder(wantYaw - camYaw, 6.2831853f), wantPitch - camPitch};
+    const float camNow[2] = {camYaw, camPitch};
+    d.err[0] = err[0];
+    d.err[1] = err[1];
+    int pass = 0;
+    for (int a = 0; a < 2; ++a)
+    {
+        if (held[a] || rbMenu)
+        {
+            pass |= 1 << a;
+            d.out[a] = 0.0f;
+            d.engaged[a] = false;
+            d.winTime[a] = 0.0f;
+            d.still[a] = 0;
+            d.wrong[a] = 0;
+            continue;
+        }
+        const float ae = std::fabs(err[a]);
+        if (ae > 0.026f)
+            d.engaged[a] = true;
+        else if (ae < 0.009f)
+            d.engaged[a] = false;
+        float s = 0.0f;
+        if (d.engaged[a])
+        {
+            const float fullRad = std::fmax(0.035f, settings::kCameraFollowFullDeg * 0.0174533f);
+            const float m = 0.25f + 0.75f * std::fmin(1.0f, ae / fullRad);
+            // Yaw: a + error needs the camera turned left = the stick left (-x). Pitch: + = up = stick up (+y). (CAMERA STEER's.)
+            s = (a == 0 ? (err[a] > 0.0f ? -m : m) : (err[a] > 0.0f ? m : -m)) * d.flip[a];
+        }
+        d.out[a] = s;
+        // live checks over 0.4 s windows of steady, strong steering (CAMERA STEER's, the on-foot thresholds)
+        if (std::fabs(s) >= 0.5f && ae > 0.17f && now >= d.graceUntil)
+        {
+            if (d.winTime[a] <= 0.0f)
+            {
+                d.winStartErr[a] = err[a];
+                d.winStartCam[a] = camNow[a];
+            }
+            d.winTime[a] += dt;
+            if ((err[a] > 0.0f) != (d.winStartErr[a] > 0.0f))
+                d.winTime[a] = 0.0f;
+            else if (d.winTime[a] >= 0.4f)
+            {
+                const float moved = a == 0 ? std::remainder(camNow[a] - d.winStartCam[a], 6.2831853f) : camNow[a] - d.winStartCam[a];
+                const bool rightWay = (moved > 0.0f) == (d.winStartErr[a] > 0.0f);
+                if (std::fabs(moved) < 0.017f)
+                {
+                    if (++d.still[a] >= 3)
+                    {
+                        d.still[a] = 0;
+                        d.holdUntil[a] = now + 3000;
+                        ++d.holds;
+                        if (lines++ < 300)
+                            BPVR_LOG("drone steer: the drone camera didn't move with the %s stick for 1.2 s (%.0f deg off, pitch %.1f): that axis follows the "
+                                     "camera (free look on it) and your stick goes to the game, trying again in 3 s",
+                                     a ? "vertical" : "horizontal", err[a] * 57.2958f, camPitch * 57.2958f);
+                    }
+                }
+                else if (!rightWay && std::fabs(moved) > 0.035f && ++d.wrong[a] < 3)
+                    d.still[a] = 0;
+                else if (!rightWay && std::fabs(moved) > 0.035f)
+                {
+                    d.wrong[a] = 0;
+                    d.still[a] = 0;
+                    if (d.lastFlip[a] && now - d.lastFlip[a] < 3000)
+                    {
+                        d.lastFlip[a] = 0;
+                        d.flip[a] = -d.flip[a];
+                        d.holdUntil[a] = now + 3000;
+                        ++d.holds;
+                        if (lines++ < 300)
+                            BPVR_LOG("drone steer: the %s direction would flip back within 3 s: its first flip undone (now %+.0f); that axis follows the "
+                                     "camera for 3 s", a ? "vertical" : "horizontal", d.flip[a]);
+                    }
+                    else
+                    {
+                        d.lastFlip[a] = now;
+                        d.flip[a] = -d.flip[a];
+                        ++d.flips;
+                        if (lines++ < 300)
+                            BPVR_LOG("drone steer: the drone camera turned the wrong way for the %s stick: its direction flipped (now %+.0f)",
+                                     a ? "vertical" : "horizontal", d.flip[a]);
+                    }
+                }
+                else
+                {
+                    d.wrong[a] = 0;
+                    d.still[a] = 0;
+                }
+                d.winTime[a] = 0.0f;
+            }
+        }
+        else
+            d.winTime[a] = 0.0f;
+    }
+    g_droneX.store(d.out[0], std::memory_order_relaxed);
+    g_droneY.store(d.out[1], std::memory_order_relaxed);
+    g_dronePass.store(pass, std::memory_order_relaxed);
+    g_droneTick.store(now, std::memory_order_relaxed);
+    // (2026-12-24, review drone-aim: "the game HUD ... stays on the view centre even when the aim is elsewhere") Outside AER the
+    // HUD is shared by both eyes and not moved (hudeye.cpp), so with an axis held the game's own reticle is off the aim: say so.
+    snprintf(settings::gDroneHeadLookNote, sizeof(settings::gDroneHeadLookNote), "steering: %.0f / %.0f deg off%s%s%s", err[0] * 57.2958f, err[1] * 57.2958f,
+             settling ? " (settling)" : "", (pass & 3) == 3 && !settling ? " (held)" : (pass ? " (one axis held)" : ""),
+             pass && !settings::AerOn() ? "; game reticle off-aim, use the dot" : "");
+}
+
+// DRONE STEER: off (the drone ended, or another mode / a cutscene) -- the right stick back to the player.
+void DroneSteerStop(const char* why)
+{
+    if (!g_drone.active)
+        return;
+    static int lines = 0;
+    if (lines++ < 100)
+        BPVR_LOG("drone steer: off (%s) after %.1f s -- %d hold(s), %d flip(s); flips now %+.0f / %+.0f", why, (GetTickCount64() - g_drone.since) / 1000.0,
+                 g_drone.holds, g_drone.flips, g_drone.flip[0], g_drone.flip[1]);
+    g_droneFlipKeep[0] = g_drone.flip[0]; // (review drone-aim[3]: the learnt directions kept for the next drone)
+    g_droneFlipKeep[1] = g_drone.flip[1];
+    g_drone.active = false;
+    g_drone.havePrev = false;
+    g_droneTick.store(0, std::memory_order_relaxed);
+}
+
+// DRONE AIM LOG (2026-12-24; every frame of the drone / remote camera's scene view, a line every 3 s, 600 a session): the angle between
+// the drone camera's forward (the game's aim) and the view centre, signed in the view's frame; the camera's heading / pitch and how
+// fast it turns against your right stick; the game's own look copies (the aim interface's +0x210, GRB.exe+5B5FB00) as angles from the
+// camera's forward; shots through the shot wrapper during remote views; the steer's state in mode 1.
+void DroneAimLog(int mode, const Quat& view, const Vec3& f, const Vec3& u, const double camPos[3])
+{
+    static unsigned long long next = 0, prevAt = 0;
+    static int lines = 0;
+    static float prevYaw = 0.0f, prevPitch = 0.0f, rate[2] = {};
+    const unsigned long long now = GetTickCount64();
+    float camYaw = 0.0f, camPitch = 0.0f;
+    HeadingPitch(f, u, &camYaw, &camPitch);
+    if (prevAt && now > prevAt && now - prevAt < 500)
+    {
+        const float dts = (now - prevAt) / 1000.0f;
+        const float k = std::fmin(1.0f, dts / 0.5f);
+        rate[0] += (std::remainder(camYaw - prevYaw, 6.2831853f) / dts - rate[0]) * k;
+        rate[1] += ((camPitch - prevPitch) / dts - rate[1]) * k;
+    }
+    else if (!prevAt || now - prevAt >= 500)
+        rate[0] = rate[1] = 0.0f;
+    if (now != prevAt)
+    {
+        prevAt = now;
+        prevYaw = camYaw;
+        prevPitch = camPitch;
+    }
+    if (now < next || lines >= 600)
+        return;
+    next = now + 3000;
+    ++lines;
+    const Vec3 dv = Rotate(Conjugate(view), f);
+    const float ang = std::acos(std::fmax(-1.0f, std::fmin(1.0f, dv.y))) * 57.29578f;
+    const float yawOff = std::atan2(dv.x, dv.y) * 57.29578f;
+    const float pitchOff = std::atan2(dv.z, std::sqrt(dv.x * dv.x + dv.y * dv.y)) * 57.29578f;
+    float sx = 0.0f, sy = 0.0f;
+    {
+        vrinput::PadState tp;
+        if (vrinput::GetPad(&tp))
+        {
+            sx = tp.turnX;
+            sy = tp.turnY;
+        }
+    }
+    float li[3] = {}, lg[3] = {};
+    bool okI = false, okG = false;
+    RemoteLookCopies(li, &okI, lg, &okG);
+    auto fromCam = [&](const float* v, bool ok, char* out, size_t n) {
+        Vec3 w = V3(v[0], v[1], v[2]);
+        if (!ok || !Normalize(&w))
+            snprintf(out, n, "not read");
+        else
+            snprintf(out, n, "%.1f deg from it", std::acos(std::fmax(-1.0f, std::fmin(1.0f, Dot(w, f)))) * 57.29578f);
+    };
+    char ifaceTxt[32], globTxt[32];
+    fromCam(li, okI, ifaceTxt, sizeof(ifaceTxt));
+    fromCam(lg, okG, globTxt, sizeof(globTxt));
+    char steer[200] = "";
+    if (mode == 1 && g_drone.active)
+    {
+        const unsigned long long t = GetTickCount64();
+        snprintf(steer, sizeof(steer), "; steer: error %+.1f / %+.1f deg, stick out %+.2f / %+.2f, held %s / %s, directions %+.0f / %+.0f, %d hold(s), %d flip(s)%s",
+                 g_drone.err[0] * 57.2958f, g_drone.err[1] * 57.2958f, g_drone.out[0], g_drone.out[1], t < g_drone.holdUntil[0] ? "yes" : "no",
+                 t < g_drone.holdUntil[1] ? "yes" : "no", g_drone.flip[0], g_drone.flip[1], g_drone.holds, g_drone.flips,
+                 t - g_drone.since < 1500 ? " (settling)" : "");
+    }
+    BPVR_LOG("drone aim: mode %d (%s), remote by %s; the drone camera's forward (the game's aim) is %.1f deg from the view centre (%+.1f right, %+.1f up "
+             "of it); camera at %.1f %.1f %.1f, heading %.1f, pitch %.1f deg, turning %+.0f / %+.0f deg/s; your right stick %+.2f / %+.2f; the aim "
+             "interface's look %s, the player look copy %s; shots through the wrapper in remote views so far %lld%s",
+             mode, settings::kDroneHeadLookNames[mode], RemoteCameraReason(), ang, yawOff, pitchOff, camPos[0], camPos[1], camPos[2], camYaw * 57.2958f,
+             camPitch * 57.2958f, rate[0] * 57.2958f, rate[1] * 57.2958f, sx, sy, ifaceTxt, globTxt, RemoteShotsSeen(), steer);
+}
+
 // Under g_stateMutex.
 // FOCUS FOLLOW (settings::kFollowGameFocus; 2026-12-15 batch 3, user: "There is also a focus ability, it used to set my yaw in the
 // direction of whatever the focus could be but now it seems to do nothing. I'd like to re add that."; plan scratchpad
@@ -1456,6 +1843,13 @@ void TeardownLocked(const char* why, bool resetup = false)
     g_steer = CamSteer{}; // (CAMERA STEER: the right stick back to the player)
     g_steerTick.store(0);
     g_remoteKeep = RemoteKeep{}; // (2026-12-23, review stereo-input[0]: the drone's kept turn ends with the session's W)
+    g_drone = DroneSteerState{}; // (2026-12-24, DRONE STEER: the right stick back to the player; a new base at the next drone)
+    g_droneFlipKeep[0] = g_droneFlipKeep[1] = 1.0f; // (the learnt directions: the session's)
+    g_droneTick.store(0);
+    {
+        std::lock_guard<std::mutex> lock(g_droneAimMutex);
+        g_droneAim.tick = 0;
+    }
     {
         const double z3[3] = {};
         const float zf[3] = {};
@@ -3507,6 +3901,11 @@ void UpdateEyesLocked()
     // offsets). With settings::kSceneHeadLook the headset's turn and movement since the scene began go on top, in the
     // camera's frame (looking where you looked when it began = the shot as framed); without it the eyes are the camera
     // exactly. Before the alternating-eye pair hold, so both eyes of a pair share it.
+    bool droneSteered = false; // (2026-12-24, DRONE STEER ran this frame)
+    // (2026-12-24, review drone-aim fix round 2 [1]) TRUE AIM for the ring: the drone camera's forward and the mode this frame, written
+    // into g_droneAimRing after the ALTERNATING EYE pair hold below, in the view this frame update really renders with.
+    int droneAimMode = -1;
+    Vec3 droneAimF = V3(0, 1, 0);
     {
         static bool wasScene = false;
         static float sceneYaw = 0.0f, sceneRef = 0.0f;
@@ -3550,8 +3949,11 @@ void UpdateEyesLocked()
             float camDist = -1.0f;
             bool headView = false;
             // (SCENE DOUBLE: its head when read -- always in it with third person off; with third person on, as your own head is)
+            // (2026-12-24, DRONE HEAD LOOK: never in the drone / remote camera -- a stack verdict can come with the drone 3-4 m from your
+            // head, inside "Scenes: First Person View Within", and the eyes belong to the drone camera there)
             if ((dblConv && dblRead) ||
-                (settings::kSceneHeadView && settings::UserViewProfile() != 0 && (dblRead || (haveHeadPoint && HeadBoneWorldView(hp, hq)))))
+                (settings::kSceneHeadView && settings::UserViewProfile() != 0 && !g_sceneRemote &&
+                 (dblRead || (haveHeadPoint && HeadBoneWorldView(hp, hq)))))
             {
                 if (dblRead)
                 {
@@ -3662,7 +4064,19 @@ void UpdateEyesLocked()
             if (!headView && Normalize(&r) && Normalize(&f) && Normalize(&u))
             {
                 const Quat camFull = NormalizeQ(FromBasis(r, f, u));
-                if (settings::kSceneHeadLook)
+                // DRONE HEAD LOOK (settings::kDroneHeadLook, 2026-12-24; user: "head look moves view and ui in the drone view, but not the
+                // aim"): the drone / remote camera's scene view takes its own row -- 0 the camera exactly, 1 DRONE STEER (the view a base of
+                // ours + the headset, the camera steered to it), 2 the headset's look on top of the camera (free look). Cutscenes and
+                // conversations keep "Scenes: headset look on top".
+                // (review drone-aim[0]: the remote camera on THIS frame -- the scene view's 0.5 s hold after the drone has the
+                // player's own camera, which mustn't be steered toward the drone's view; that tail is a plain scene view)
+                const int droneMode = g_sceneRemoteLive ? std::clamp(settings::kDroneHeadLook, 0, 2) : -1;
+                if (droneMode == 1)
+                {
+                    DroneSteerFrame(f, u, FromAxisAngle(zAxis, -sceneYaw), hmd, scenePos, steerDt, &headRot, &headOffset);
+                    droneSteered = true;
+                }
+                else if (droneMode == 2 || (droneMode < 0 && settings::kSceneHeadLook))
                 {
                     const Quat unyaw = FromAxisAngle(zAxis, -sceneYaw);
                     headRot = NormalizeQ(Mul(camFull, Mul(unyaw, hmd.rotation)));
@@ -3673,6 +4087,34 @@ void UpdateEyesLocked()
                     headRot = camFull;
                     headOffset = V3(0, 0, 0);
                 }
+                // TRUE AIM (2026-12-24, every DroneHeadLook mode): the drone camera's forward -- the game's aim -- in this frame's view
+                // (hudeye.cpp moves the game HUD's centre onto it) and in tracking space (the centre dot, vrhud.cpp: absolute, 10 m out
+                // from the head along it). Tracking = hmd * conj(view) * world (the frame's own head sample; the eyes are hmd's).
+                if (droneMode >= 0)
+                {
+                    const Vec3 dv = Rotate(Conjugate(headRot), f);
+                    const Vec3 dtr = Rotate(hmd.rotation, dv);
+                    const Vec3 mp = hmd.position + dtr * 10.0f;
+                    const Quat mq = FromTo(V3(0, 1, 0), dtr); // (rig +Y along the aim: OpenVR local -Z away from the eyes, the face toward them)
+                    droneAimMode = droneMode; // (review drone-aim fix round 2 [1]: the ring entry after the pair hold)
+                    droneAimF = f;
+                    std::lock_guard<std::mutex> lock(g_droneAimMutex);
+                    g_droneAim.tick = GetTickCount64();
+                    g_droneAim.mode = droneMode;
+                    g_droneAim.view[0] = dv.x;
+                    g_droneAim.view[1] = dv.y;
+                    g_droneAim.view[2] = dv.z;
+                    // rig (x right, y forward, z up) -> OpenVR (x, z, -y); a rotation (x, y, z, w) -> (x, z, -y, w) (vrhud.h RigToOpenVr)
+                    g_droneAim.markPos[0] = mp.x;
+                    g_droneAim.markPos[1] = mp.z;
+                    g_droneAim.markPos[2] = -mp.y;
+                    g_droneAim.markRot[0] = mq.x;
+                    g_droneAim.markRot[1] = mq.z;
+                    g_droneAim.markRot[2] = -mq.y;
+                    g_droneAim.markRot[3] = mq.w;
+                }
+                if (droneMode >= 0)
+                    DroneAimLog(droneMode, headRot, f, u, cam.pos);
                 anchor[0] = cam.pos[0];
                 anchor[1] = cam.pos[1];
                 anchor[2] = cam.pos[2];
@@ -3689,7 +4131,10 @@ void UpdateEyesLocked()
                     BPVR_LOG("scene view: game camera at %.2f %.2f %.2f, forward %.3f %.3f %.3f (pitch %.1f deg), up %.3f %.3f %.3f; headset look %s; "
                              "the view centre %.1f deg from the camera's forward%s",
                              cam.pos[0], cam.pos[1], cam.pos[2], f.x, f.y, f.z, std::asin(std::fmax(-1.0f, std::fmin(1.0f, f.z))) * 57.29578f, u.x,
-                             u.y, u.z, settings::kSceneHeadLook ? "on top" : "off", vc, g_aimCentred ? " (eye frusta centred)" : "");
+                             u.y, u.z,
+                             droneMode == 0 ? "off (drone: view = camera)" : droneMode == 1 ? "steers the drone" : droneMode == 2 ? "on top (drone: free look)"
+                             : settings::kSceneHeadLook ? "on top" : "off",
+                             vc, g_aimCentred ? " (eye frusta centred)" : "");
                 }
             }
         }
@@ -3700,6 +4145,23 @@ void UpdateEyesLocked()
         }
         wasScene = scene;
     }
+    // (2026-12-24, DRONE STEER: not steered this frame -- the drone over, another DroneHeadLook mode, a cutscene / conversation, the
+    // eyes in a head view: the right stick back to the player, the true aim no longer published)
+    if (!droneSteered && g_drone.active)
+        DroneSteerStop(!g_sceneRemoteLive ? "the drone / remote camera's view ended" : settings::kDroneHeadLook != 1 ? "another \"Drone: head look\" mode"
+                                                                                                                     : "no drone camera this frame");
+    if (!g_sceneRemoteLive || !settings::gSceneView)
+    {
+        std::lock_guard<std::mutex> lock(g_droneAimMutex);
+        g_droneAim.tick = 0;
+        if (!g_sceneRemoteLive)
+            settings::gDroneHeadLookNote[0] = 0;
+    }
+    else if (settings::kDroneHeadLook != 1)
+        snprintf(settings::gDroneHeadLookNote, sizeof(settings::gDroneHeadLookNote), "%s",
+                 settings::kDroneHeadLook == 0 ? "now: the drone camera"
+                 : settings::AerOn()           ? "now: free look"
+                                               : "now: free look; game reticle off-aim, use the dot"); // (2026-12-24, as above: no HUD shift outside AER)
     float stampHead[3][4];
     memcpy(stampHead, head.m, sizeof(stampHead));
     // ALTERNATING EYE (kAlternatingEye). Each frame renders ONE eye, MOHW-style: the main view renders every frame,
@@ -3771,6 +4233,25 @@ void UpdateEyesLocked()
     {
         aerEye = 1;
         pairValid = false;
+    }
+    // TRUE AIM RING (2026-12-24, review drone-aim fix round 2 [1]): the drone camera's forward in the view THIS frame update renders with
+    // -- after the pair hold, so an AER right eye's entry is in the pair's held rotation -- keyed by this update's seq (g_layoutSeq + 1,
+    // as PushStamp takes it). hudeye's OnPresent places the HUD of the frame drawn AFTER the Present (presented + 1) from it.
+    if (droneAimMode >= 0)
+    {
+        const Vec3 dvRing = Rotate(Conjugate(headRot), droneAimF);
+        uint64_t seqNow = 0;
+        {
+            std::lock_guard<std::mutex> stampLock(g_stampMutex);
+            seqNow = g_layoutSeq + 1;
+        }
+        std::lock_guard<std::mutex> lock(g_droneAimMutex);
+        DroneAimEntry& e = g_droneAimRing[seqNow % 8];
+        e.seq = seqNow;
+        e.mode = droneAimMode;
+        e.dir[0] = dvRing.x;
+        e.dir[1] = dvRing.y;
+        e.dir[2] = dvRing.z;
     }
     // DRONE AIM AT THE VIEW CENTRE (settings::kRemoteCentredFrusta, 2026-12-23; user: "The drone aim is offset down and to the right
     // so I can't tell where the aim actually is"). The game aims its screen-centre things by unprojecting screen (0, 0) through the
@@ -5931,6 +6412,8 @@ void FrameUpdate()
         else if (!convThird)
             g_remoteHeld = false;
         settings::gSceneView = sceneView;
+        g_sceneRemote = sceneView && sceneIsRemote; // (2026-12-24, DRONE HEAD LOOK)
+        g_sceneRemoteLive = g_sceneRemote && remoteNow; // (review drone-aim[0]: not the 0.5 s hold after the drone)
         g_convSceneHeld = sceneView && sceneIsConv; // (CONVERSATION UP held as long as the conversation's scene: the page drops between its parts)
         // SCENE DOUBLE, THIRD PERSON OFF (settings::kConversationSceneDouble, 2026-12-17; game.cpp scenedouble): the conversation
         // page with "Conversations in third person" off, held 0.5 s through the page's short drops between its parts -- the
@@ -6402,6 +6885,86 @@ bool CameraSteer(float* x, float* y)
         return false;
     *x = g_steerX.load(std::memory_order_relaxed);
     *y = g_steerY.load(std::memory_order_relaxed);
+    return true;
+}
+
+// DRONE STEER (2026-12-24, above): the virtual right stick for the drone camera; *pass bit 0 / 1 = that axis is the player's own.
+bool DroneSteer(float* x, float* y, int* pass)
+{
+    const unsigned long long t = g_droneTick.load(std::memory_order_relaxed);
+    if (!t || GetTickCount64() - t > 150)
+        return false;
+    *x = g_droneX.load(std::memory_order_relaxed);
+    *y = g_droneY.load(std::memory_order_relaxed);
+    *pass = g_dronePass.load(std::memory_order_relaxed);
+    return true;
+}
+
+bool DroneSteerOwnsYaw()
+{
+    const unsigned long long t = g_droneTick.load(std::memory_order_relaxed);
+    return t && GetTickCount64() - t <= 150 && !(g_dronePass.load(std::memory_order_relaxed) & 1);
+}
+
+void NoteDroneTwist(float x)
+{
+    g_droneTwist.store(x, std::memory_order_relaxed);
+    g_droneTwistTick.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
+// TRUE AIM (2026-12-24, UpdateEyesLocked SCENE VIEW): the drone camera's forward in the presented frame's view, and the centre dot's pose.
+// (2026-12-24, review drone-aim fix round 2 [1]) The HUD hudeye places at a Present is drawn in the frame AFTER it, so the entry is the
+// frame update one newer than the one StampForPresent presents (kRenderPoseLagFrames before the newest, + 1; its own entry, else the
+// newest before it within 2 updates). The entry is already in that update's own view (the pair-held rotation for an AER right eye) --
+// returned as it is. (Round 1 took the PRESENTED update in the presented head: one update and one head sample late for the next draws.)
+// "Drone: head look" Off: the view is the camera, so the aim is the view's centre whatever the head did.
+bool DroneAimView(float dir[3], int* mode)
+{
+    uint64_t want = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_stampMutex);
+        const uint64_t lag = static_cast<uint64_t>(settings::kRenderPoseLagFrames > 0 ? settings::kRenderPoseLagFrames : 0);
+        want = (g_layoutSeq > lag ? g_layoutSeq - lag : g_layoutSeq) + 1; // (the presented update + 1: the frame drawn next)
+    }
+    DroneAimEntry e;
+    {
+        std::lock_guard<std::mutex> lock(g_droneAimMutex);
+        if (!g_droneAim.tick || GetTickCount64() - g_droneAim.tick > 250)
+            return false;
+        int best = -1;
+        for (int i = 0; i < 8; ++i)
+            if (g_droneAimRing[i].seq && g_droneAimRing[i].seq <= want && (best < 0 || g_droneAimRing[i].seq > g_droneAimRing[best].seq))
+                best = i;
+        if (best < 0 || g_droneAimRing[best].seq + 2 < want)
+            return false;
+        e = g_droneAimRing[best];
+    }
+    if (e.mode == 0)
+    {
+        dir[0] = 0.0f;
+        dir[1] = 1.0f;
+        dir[2] = 0.0f;
+    }
+    else
+    {
+        dir[0] = e.dir[0];
+        dir[1] = e.dir[1];
+        dir[2] = e.dir[2];
+    }
+    if (mode)
+        *mode = e.mode;
+    return true;
+}
+
+bool DroneAimMarker(float pos[3], float rot[4], int* mode)
+{
+    std::lock_guard<std::mutex> lock(g_droneAimMutex);
+    if (!g_droneAim.tick || GetTickCount64() - g_droneAim.tick > 250)
+        return false;
+    memcpy(pos, g_droneAim.markPos, sizeof(g_droneAim.markPos));
+    memcpy(rot, g_droneAim.markRot, sizeof(g_droneAim.markRot));
+    if (mode)
+        *mode = g_droneAim.mode;
     return true;
 }
 

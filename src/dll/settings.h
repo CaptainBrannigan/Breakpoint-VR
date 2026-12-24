@@ -577,6 +577,22 @@ inline bool kRemoteCentredFrusta = true;
 // headset's forward = the view centre the shots and the drone's aim go through) in Third Person and while the drone / remote camera
 // has the view. Needs VR HUD on (its overlays).
 inline bool kCentreDot = true;
+// DRONE HEAD LOOK (stereo.cpp SCENE VIEW / DRONE STEER, 2026-12-24; user: "Fix the Armaros drone aim issue. Part of the issue if
+// not the entire issue is that head look moves view and ui in the drone view, but not the aim. The aim was follow the right stick
+// input but because I couldn't see where the reticle was actually resting I couldn't test for drift"). In a drone / remote camera
+// (the stereo scene view) the game aims along ITS camera's forward (the right stick turns it), while the eyes are that camera with
+// the headset's look on top -- so where you look is not the aim whenever the head turns. Only the drone / remote camera; cutscenes
+// and conversations keep "Scenes: headset look on top". This row decides the drone instead of that one:
+//   0 Off: the eyes are the drone camera exactly (no head look) -- the aim is the view centre.
+//   1 Head look steers the drone (default): the eyes are a view base of ours with the headset on top, and the drone camera is
+//     turned toward where you look by the virtual right stick (as CAMERA STEER on foot); your own right stick turns the view base,
+//     so it still adds. An axis the game won't turn (a pitch limit, a camera it holds) follows the camera instead for 3 s.
+//   2 Free look + true-aim marker: as before (the headset's look on top of the drone camera, room-fixed aim).
+// In every mode the centre dot (kCentreDot) sits on the drone camera's forward -- the game's real aim -- and with "HUD placed per
+// eye" the game HUD's centre is moved onto it too (hudeye.cpp). Choice names append-only.
+inline int kDroneHeadLook = 1;
+inline const char* const kDroneHeadLookNames[3] = {"Off: view = drone camera", "Head look steers the drone", "Free look + true-aim marker"};
+inline char gDroneHeadLookNote[96] = "";
 // A scene has the camera now (set by stereo.cpp FrameUpdate): the eyes are the game camera's transform (SCENE VIEW), and
 // the camera steering and the third-person head follow are off.
 inline volatile bool gSceneView = false;

@@ -63,6 +63,7 @@ SceneHeadLook=1
 RemoteCameraView=1
 RemoteCentredFrusta=1
 CentreDot=1
+DroneHeadLook=1
 SceneHeadView=1
 SceneHeadMeters=4.0000
 SceneHeadAnim=1

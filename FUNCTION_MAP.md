@@ -12138,3 +12138,98 @@ slot cross-check is reads only, through hudsrc's existing SEH-safe Resolve). No 
   under 10 cm ahead / 12 cm span; confirm the slot cross-check agrees (and so the Primary / Sidearm / Secondary map).
 - Merged into master with weapon feel (2026-12-24): WeaponFeelGunFrame's `g.pistol` is now `s.gunPistol` (this classification), one
   rule for both.
+
+## Armaros drone aim: drone head look modes, true-aim dot, HUD on the aim (2026-12-24; not built here, not deployed, untested)
+
+User: "Fix the Armaros drone aim issue. Part of the issue if not the entire issue is that head look moves view and ui in the drone
+view, but not the aim. The aim was follow the right stick input but because I couldn't see where the reticle was actually resting I
+couldn't test for drift". No game code, no new game calls, no image writes: data reads (`[iface+0x210]`, `GRB.exe+5B5FB00`) and the
+existing XInput merge. Static research (analysis/drone-aim_*.txt): the only screen-centre unproject (`GRB.exe+61B5A0` via
+`GRB.exe+1A00110`) has no caller unprojecting (0,0) for a remote camera -- its users are the pointer offset `[GRB.exe+59651C8]+0x260/
++0x264` (`+3544CE0`, `+3676B90`, `+36A8A70`, `+36C5020`) and the per-bullet spread disc (`+364D380`); so the drone aims along the GAME
+camera's forward (cm `[GRB.exe+5A65B68]` +0x180 / +0x190, = stereo's `cam` before our eye override) -- consistent with the user's
+"follows the right stick". The d-pad drone's camera state (vtable `GRB.exe+49D0B50`: Enter `+3308360` pushes the owner stack, Update
+`+3311F20` zoom via input ids 0xBA / 0xBB in context 0xB = set 8, Exit `+3309F60`) changes the GAME camera's FOV only -- the VR eyes
+keep the headset's frustum, so its zoom isn't visible. The Armaros's own fire / target code was not found statically.
+
+### Geometry (stereo.cpp SCENE VIEW, the drone / remote camera)
+- C = the drone camera (`camFull`), U = Rz(-sceneYaw) (the headset's yaw when the scene began), H = the headset. Free look V = C U H:
+  the camera's forward in tracking space = H conj(V) f = conj(U) (0,1,0) -- a fixed level direction in the room; the right stick
+  turns the world about you. Any mode: aim direction in tracking = H conj(V) f; in the view frame = conj(V) f.
+
+### settings::kDroneHeadLook (ini `DroneHeadLook`, default 1; row "Drone: head look", Game effects; names append-only)
+- `g_sceneRemote` (stereo.cpp, set in FrameUpdate = sceneView && sceneIsRemote) picks it in UpdateEyesLocked SCENE VIEW instead of
+  `kSceneHeadLook` (cutscenes / conversations unchanged) -- (review drone-aim[0], 2026-12-24) through `g_sceneRemoteLive` =
+  g_sceneRemote && remoteNow: the scene view's 0.5 s hold after the drone (the player's own camera) is a plain scene view, so DRONE
+  STEER stops and TRUE AIM clears on the first frame after the drone. The CUTSCENE HEAD VIEW (eyes on your head within kSceneHeadMeters) is now
+  skipped in the remote scene (a stack verdict at 3-4 m was inside its default 4 m).
+- 0: V = C, offset 0. 2: V = C U H (the old path). 1: DRONE STEER below.
+
+### DRONE STEER (stereo.cpp `DroneSteerState g_drone`, `DroneSteerFrame`, `DroneSteerStop`; anon namespace)
+- View base B = Rz(yaw) Rx(pitch) (no roll), V = B U H, offset B U (hmd.pos - scenePos), anchor = the camera's position.
+- Start (first steered frame): B = the camera's heading / pitch (`HeadingPitch(f, u)`: heading from f cos p - u sin p, robust looking
+  straight down). 1.5 s SETTLE: B = the camera each frame, both axes "held" (the game's blend in); live checks from 2.5 s.
+- Each frame: a camera jump > 45 deg (either axis) goes into B; else per axis, held -> B += the camera's change; not held -> your stick
+  turns B (`vrinput::GetPad` turnX / turnY, dead zone 0.15, kTurnSpeedDeg; right = yaw down, up = pitch up; + the flight-stick twist
+  from `NoteDroneTwist` while fresh 150 ms). Pitch clamped +-85 deg. The RB menu (`RbMenuHasStick`) counts as held on both axes.
+  (fix round 2 [2], 2026-12-24: that +-85 is now ONE limit shared with the target: +-88 deg widened to the camera's own pitch and to
+  B's pitch before the frame -- [min(-88, cam, Bprev), max(88, cam, Bprev)] -- so a camera past it isn't steered back and B can't be
+  pushed further out.)
+- Target = V's forward (heading kept while |horizontal| < 0.17; pitch clamped to B's limit above, was +-80 deg); error vs the camera's heading / pitch; the
+  on-foot CAMERA STEER law (engage 1.5 deg / release 0.5 deg, 0.25 + 0.75 min(1, |e| / kCameraFollowFullDeg)), per-axis flip. Live
+  checks (0.4 s windows, |out| >= 0.5, |e| > 10 deg): 3 still windows -> THAT axis held 3 s (logged); 3 wrong-way windows -> flip; a
+  flip back within 3 s -> undone + held 3 s. (review drone-aim[3]) The learnt flips are kept for the session in `g_droneFlipKeep`
+  (seeded at each start, written back in DroneSteerStop, reset in TeardownLocked).
+- Publishes `g_droneX / g_droneY`, `g_dronePass` (bit 0 / 1 = axis held: the player's own stick), `g_droneTick`; note
+  `gDroneHeadLookNote`. Stopped (tick 0, logged) on any frame not steered (drone over, another mode, a cutscene, no camera basis);
+  reset in TeardownLocked.
+- Public (stereo.h): `DroneSteer(x, y, pass)` (fresh 150 ms), `DroneSteerOwnsYaw()`, `NoteDroneTwist(x)`.
+- hooks.cpp AddVrPad: after `RbMenuHasStick`, before `CameraSteer`: `DroneSteer` -> sThumbRX / RY = the steer's, or the player's own
+  (`apply(vr.turnX, vr.turnY)`) per pass bit -- both axes (the Third Person pitch rule is CameraSteer's only). The main CAMERA STEER is
+  off in scenes (`steering` needs !gSceneView), so its tick is 0 there.
+- vehicle.cpp scheme 4 (flight stick): with `DroneSteerOwnsYaw()` the twist goes to `NoteDroneTwist` instead of sThumbRX.
+
+### TRUE AIM (every mode, remote scene view)
+- SCENE VIEW, after the view: dv = conj(V) f (view frame), dtr = H dv (tracking, rig axes), the dot at hmd.pos + 10 dtr, rotation
+  FromTo(+Y, dtr); stored (OpenVR axes: (x, z, -y), rot (x, z, -y, w)) in `g_droneAim` under `g_droneAimMutex` with the mode; cleared
+  out of the remote scene. Public `DroneAimView(dir, mode)`, `DroneAimMarker(pos, rot, mode)` (fresh 250 ms).
+- (review drone-aim[1], fix round 2 [1]) Also per frame update, written AFTER the ALTERNATING EYE pair hold: `g_droneAimRing[8]`
+  {seq = g_layoutSeq + 1 (PushStamp's), mode, conj(final headRot) f} -- the aim in the view that update renders with (the pair-held
+  rotation for an AER right eye). `DroneAimView(dir, mode)` picks the entry for the frame drawn AFTER the Present (seq <=
+  g_layoutSeq - kRenderPoseLagFrames + 1, within 2: hudeye's shift set at a Present is used by the next frame's UI draws) and returns
+  it as it is; mode 0 -> (0, 1, 0) (the view is the camera). (Round 1 used the presented update in the presented head: one late.)
+- hudsrc.cpp Frame: `Snapshot::aimMarkValid / aimMarkHead / aimMarkPos / aimMarkRot` (vrhud.h) while centreDotMode.
+- vrhud.cpp panel 7 kCentreDot: aimMarkValid && !aimMarkHead -> ABSOLUTE (`pl.absolute`, `pl.tick = snap.tick`, fastLoop); else the old
+  head-locked -Z 10 m (mode 0, Third Person).
+- hudeye.cpp OnPresent per-eye shift: with `DroneAimView`, tangents tx = dv.x / dv.y, ty = dv.z / dv.y added to the horizontal target
+  and taken from the vertical centre (fy = (c - ty) / span); dv.y <= 0.26 (> ~75 deg) -> fx = 2 (out of the eye). The drone part in
+  NDC (2 tx / span, 2 ty / vspan; AER only) -> `g_droneNdc` -> `hudeye::DroneShiftNdc`; aermark.cpp Corrected subtracts it (dx, dy) so
+  world markers stay on their targets. (review drone-aim[1] / [2], fix round 2 [1], 2026-12-24) Uses the aim of the frame drawn
+  after this Present in that frame's own view (`DroneAimView(dv, ...)`), and AER ONLY: in two views the HUD is shared and aermark's two-view correction
+  doesn't subtract the shift, so there the HUD stays on the view and the true aim is the centre dot alone.
+- game.cpp ShotWrapper: `g_remoteShots` counted while RemoteCameraOn(); `ViewCentreShot` skipped then. FreshGunAim's view-centre aim
+  also off while RemoteCameraOn().
+
+### Logs
+- `drone aim:` (stereo.cpp `DroneAimLog`, every 3 s in the remote scene, 600): mode, remote reason, angle view centre <-> camera
+  forward (signed right / up), camera position / heading / pitch and turn rates (deg/s, 0.5 s smoothing), your right stick, `[iface+0x210]`
+  and `GRB.exe+5B5FB00` as angles from the camera forward (game.cpp RemoteCameraFrame reads them while remote:
+  `game::RemoteLookCopies`), `game::RemoteShotsSeen()`, mode 1's steer state.
+- `drone steer:` ON / off / camera jumped / didn't move (axis held) / turned the wrong way (flipped) / would flip back (300 + 100).
+- `hud per eye:` the drone state changes (200). `scene view:` 5 s line: "steers the drone" / "on top (drone: free look)" / "off (drone:
+  view = camera)".
+
+### Open (live)
+- Whether ENTER fires in the Armaros (stack or distance), its input set (1 expected) and whether cm forward moves with the right stick
+  there (else the Armaros moves a screen reticle, and the true-aim rule must change).
+- Whether the drone cameras accept the virtual stick on both axes (pitch limits -> held lines) and the right flip signs.
+- Whether the game's drone reticle is a HUD element (moved onto the aim) or drawn in the scene / DroneVision pass (stays at the view
+  centre; the dot is the truth then).
+- The one-frame lag of the HUD's drone shift in free look (wobble against the dot while turning the head).
+- Whether `[iface+0x210]` / `GRB.exe+5B5FB00` follow the drone camera in the Armaros (set 1).
+
+### Files
+- Changed: stereo.cpp, stereo.h, hooks.cpp, vehicle.cpp, hudeye.cpp, hudeye.h, aermark.cpp, hudsrc.cpp, vrhud.cpp, vrhud.h, game.cpp,
+  game.h, settings.h, settings.cpp, default_settings.h (`DroneHeadLook=1` added by hand), README.md. `cl /Zs` clean on the changed
+  .cpp files; not built with build.ps1 here.
+- Live (2026-12-24): the Armaros drone's aim works (user); merged into master.

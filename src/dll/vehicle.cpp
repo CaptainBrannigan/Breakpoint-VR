@@ -2,6 +2,7 @@
 
 #include "log.h"
 #include "settings.h"
+#include "stereo.h" // (2026-12-24, DRONE STEER: the flight stick's twist while the steer owns the right stick)
 #include "vr_input.h"
 #include "vr_runtime.h"
 
@@ -602,7 +603,13 @@ bool ApplyPadImpl(_XINPUT_GAMEPAD* padIn)
             {
                 const float s = g.stickDir0.z * c.x - g.stickDir0.x * c.z; // (c0 x c).y
                 const float ang = std::atan2(s, Dot(g.stickDir0, c));
-                pad->sThumbRX = Thumb(Deadzone(-ang / (settings::kStickTwistDeg * kPi / 180.0f)));
+                const float twist = Deadzone(-ang / (settings::kStickTwistDeg * kPi / 180.0f));
+                // (2026-12-24, DRONE STEER: while the drone camera is steered to where you look, the twist turns the view base like the
+                // right stick -- stereo.cpp -- instead of overwriting the steer's stick)
+                if (stereo::DroneSteerOwnsYaw())
+                    stereo::NoteDroneTwist(twist);
+                else
+                    pad->sThumbRX = Thumb(twist);
             }
             set = true;
         }

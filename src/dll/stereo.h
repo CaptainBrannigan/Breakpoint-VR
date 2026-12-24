@@ -24,6 +24,22 @@ void OnGBufferPass();
 // CAMERA STEER (settings::kCameraFollowsHead): the virtual right stick that turns the game camera to the head; false =
 // the player's turn stick as before.
 bool CameraSteer(float* x, float* y);
+// DRONE STEER (settings::kDroneHeadLook 1, 2026-12-24): in the drone / remote camera, the virtual right stick that turns the drone
+// camera to where you look; *pass bit 0 (x) / bit 1 (y): that axis is the player's own stick (an axis the game holds, the settle).
+// False = not steering. DroneSteerOwnsYaw: steering with the horizontal axis ours (vehicle.cpp's flight-stick twist then goes to
+// NoteDroneTwist -- it turns the view base -- instead of the right stick's x). Any thread.
+bool DroneSteer(float* x, float* y, int* pass);
+bool DroneSteerOwnsYaw();
+void NoteDroneTwist(float x);
+// TRUE AIM (2026-12-24): while the drone / remote camera has the stereo scene view (every "Drone: head look" mode) -- the drone
+// camera's forward (the game's aim) in the view of the frame being presented (x right, y forward, z up; unit), and the centre dot's
+// pose for it in tracking space (OpenVR axes; absolute; 10 m from the head). *mode = settings::kDroneHeadLook then. False = not in it
+// / stale (250 ms). Any thread.
+// (2026-12-24, review drone-aim fix round 2 [1]) DroneAimView: the aim in the view of the frame drawn AFTER this Present -- the frame
+// update one newer than StampForPresent's presented one (the HUD shift set at a Present is used by the next frame's UI draws), in the
+// rotation that update renders with (the pair-held one for an AER right eye).
+bool DroneAimView(float dir[3], int* mode);
+bool DroneAimMarker(float pos[3], float rot[4], int* mode);
 // RB MENU HAS THE RIGHT STICK (2026-12-23, review stereo-input[1] / [3]): the RB menu (item wheel / teammate orders) is up, so the
 // player's own right stick goes to the game whole (hooks.cpp), the turn stick doesn't turn the view and the camera steer's live checks
 // pause. hudcap tells it (the learnt RB menu drawn) while it captures the game HUD -- VR HUD, wrist screen and "Screens: the game's own

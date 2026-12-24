@@ -10733,6 +10733,7 @@ std::atomic<float> g_vcLastDist{100.0f};            // the last target distance 
 thread_local float t_vcPointDist = -1.0f;           // the target point's distance asked during this shot's provider (-1 none)
 std::atomic<long long> g_vcShots{0}, g_vcShotsTotal{0}, g_vcStale{0}, g_vcNoPoint{0}, g_vcPoints{0}, g_vcRays{0};
 std::atomic<float> g_vcTurnDeg{0.0f}, g_vcSpread{0.0f}, g_vcSpreadDeg{0.0f};
+std::atomic<long long> g_remoteShots{0}; // (2026-12-24, DRONE AIM) shots through ShotWrapper while the remote camera was on
 float SpreadTakeForShot(); // (NO SPREAD, below)
 
 void ViewCentreAimSet(const double pos[3], const float right[3], const float fwd[3], const float up[3], const float camFwd[3])
@@ -10852,8 +10853,14 @@ void ShotWrapper(void* object, float* shot, void* item, void* extra)
     TraceStage(8, "shot provider (our wrapper)", -999); // FIRE TRACE (below)
     NoSpreadFrame(); // NO SPREAD, per shot: the game rewrites setting 0x3b every frame with the current spread, so
                      // it is zeroed here, right before Shoot / the per-bullet code reads it
+    // (2026-12-24, DRONE AIM; user: "head look moves view and ui in the drone view, but not the aim") In the drone / remote camera the
+    // game's aim is ITS camera's forward, not the view centre (the headset's look sits on top of that camera): a player shot passing
+    // here then is counted (stereo.cpp's "drone aim:" line) and left to the game -- never turned to the view centre.
+    const bool remoteShot = RemoteCameraOn();
+    if (remoteShot)
+        ++g_remoteShots;
     // VIEW CENTRE AIM (above, 2026-12-23): Third Person's shots through the centre of the view, the game's spread centred there.
-    if (shot && settings::ViewCentreShotsOn())
+    if (shot && settings::ViewCentreShotsOn() && !remoteShot)
     {
         ViewCentreShot(shot);
         return;
@@ -10988,8 +10995,9 @@ bool FreshGunAim(void* iface, GunAim* aim)
     if (reinterpret_cast<uintptr_t>(iface) != g_aimIface.load(std::memory_order_relaxed))
         return false;
     // (VIEW CENTRE AIM, 2026-12-23: in Third Person the same slots follow the centre eye's ray instead of the gun's barrel)
+    // (2026-12-24, DRONE AIM: not in the drone / remote camera -- the game's own aim there, its camera's)
     if (!settings::AimFromGunOn())
-        return settings::ViewCentreShotsOn() && FreshViewAim(aim, nullptr);
+        return settings::ViewCentreShotsOn() && !RemoteCameraOn() && FreshViewAim(aim, nullptr);
     {
         std::lock_guard<std::mutex> lock(g_aimMutex);
         *aim = g_gunAim;
@@ -30685,8 +30693,23 @@ int g_rcLines = 0, g_rcFlagLines = 0;
 // the player -- spent the same 600 as ENTER / EXIT and the owner-learnt line, and ~45 min of menus and drones used it up: those then
 // went silently. The watch lines have their own 600 now; g_rcLines is ENTER / EXIT and the learnt line only.)
 int g_rcWatchLines = 0;
+// (2026-12-24, DRONE AIM: the game's own look copies while remote -- RemoteLookCopies)
+std::mutex g_lookMutex;
+float g_lookIface[3] = {}, g_lookGlob[3] = {};
+unsigned long long g_lookIfaceAt = 0, g_lookGlobAt = 0;
 }
 bool RemoteCameraOn() { return settings::kRemoteCameraView != 0 && remotecam::g_rcOn.load(std::memory_order_relaxed); }
+long long RemoteShotsSeen() { return g_remoteShots.load(std::memory_order_relaxed); }
+bool RemoteLookCopies(float iface[3], bool* ifaceOk, float glob[3], bool* globOk)
+{
+    std::lock_guard<std::mutex> lock(remotecam::g_lookMutex);
+    const unsigned long long now = GetTickCount64();
+    *ifaceOk = remotecam::g_lookIfaceAt && now - remotecam::g_lookIfaceAt <= 250;
+    *globOk = remotecam::g_lookGlobAt && now - remotecam::g_lookGlobAt <= 250;
+    memcpy(iface, remotecam::g_lookIface, sizeof(remotecam::g_lookIface));
+    memcpy(glob, remotecam::g_lookGlob, sizeof(remotecam::g_lookGlob));
+    return *ifaceOk || *globOk;
+}
 const char* RemoteCameraReason()
 {
     const int r = remotecam::g_rcReason.load(std::memory_order_relaxed);
@@ -30820,6 +30843,27 @@ void RemoteCameraFrame()
         snprintf(settings::gRemoteCameraNote, sizeof(settings::gRemoteCameraNote), "now: remote (%s), %.0f m away", RemoteCameraReason(), dist);
     else
         snprintf(settings::gRemoteCameraNote, sizeof(settings::gRemoteCameraNote), "now: your camera%s", home ? "" : " (owner not learnt yet)");
+    // DRONE AIM (2026-12-24): while remote, the game's own look copies -- the player's aim interface's look direction +0x210 (FUNCTION_MAP:
+    // slot +0x48, "equals the camera forward" on foot) and the global player look copy GRB.exe+5B5FB00 (copied from it by GRB.exe+28A1250)
+    // -- for stereo.cpp's "drone aim:" line: whether the game's aim state follows the drone camera there. Data reads only.
+    if (g_on.load(std::memory_order_relaxed))
+    {
+        float li[4] = {}, lg[4] = {};
+        const uintptr_t iface = LiveAimIface();
+        const bool okI = iface && ReadBytes(iface + 0x210, li, sizeof(li)) && std::isfinite(li[0]) && std::isfinite(li[1]) && std::isfinite(li[2]);
+        const bool okG = ReadBytes(Base() + 0x5B5FB00, lg, sizeof(lg)) && std::isfinite(lg[0]) && std::isfinite(lg[1]) && std::isfinite(lg[2]);
+        std::lock_guard<std::mutex> lock(remotecam::g_lookMutex);
+        if (okI)
+        {
+            memcpy(remotecam::g_lookIface, li, sizeof(remotecam::g_lookIface));
+            remotecam::g_lookIfaceAt = now;
+        }
+        if (okG)
+        {
+            memcpy(remotecam::g_lookGlob, lg, sizeof(remotecam::g_lookGlob));
+            remotecam::g_lookGlobAt = now;
+        }
+    }
     // the diagnostic line: on a change, and once a second while the top isn't the player's
     static uintptr_t lastH = 0, lastEnt = 0, lastActiveVt = 0;
     static int lastDepth = -1, lastSet = -2, lastMode = -2;

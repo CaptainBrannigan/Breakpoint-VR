@@ -388,6 +388,12 @@ bool CutsceneOn();
 // with "Drone / remote camera" Off. Any thread. The reason, for the log.
 bool RemoteCameraOn();
 const char* RemoteCameraReason();
+// DRONE AIM (2026-12-24, stereo.cpp's "drone aim:" log): while the remote camera is on, the game's own look copies read each frame by
+// RemoteCameraFrame (data reads only) -- the player's aim interface's look direction [iface+0x210] and the global player look copy
+// GRB.exe+5B5FB00 (world forward, float x3); false = not read in the last 250 ms (each *ok says which). And the shots that passed the
+// shot wrapper while the remote camera was on (this session). Any thread.
+bool RemoteLookCopies(float iface[3], bool* ifaceOk, float glob[3], bool* globOk);
+long long RemoteShotsSeen();
 void ReticleReaderFrame(uintptr_t gunEnt, int sight, int scopeMode); // RETICLE READER: the gun's reticle pieces, every 0.5 s
 void ReticleDrawn(uintptr_t view);   // RETICLE READER: the game drew this reticle view (from hudeye)
 uintptr_t CurrentReticleView();     // RETICLE READER: the reticle view for the optic + mode now (0 = none)

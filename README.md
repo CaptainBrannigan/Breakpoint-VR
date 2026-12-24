@@ -2305,6 +2305,63 @@ dxgi.dll.feature-pistol-grip (rename it to dxgi.dll to try it; the game's dxgi.d
   4. Do the same with a rifle: it should still turn toward the off hand as before.
   5. With Gunstock Calibration on for the pistol (optional): the same as 2; pressing "Calibrate" with the pistol drawn shows
      "a pistol can't calibrate".
+### Armaros drone aim (2026-12-24; the Armaros tested working by the user)
+User: "Fix the Armaros drone aim issue. Part of the issue if not the entire issue is that head look moves view and ui in the drone
+view, but not the aim. The aim was follow the right stick input but because I couldn't see where the reticle was actually resting
+I couldn't test for drift". Not built by this step, not deployed, not tested. No game code, no new game calls, no image writes:
+memory reads and the existing virtual right stick only.
+- **Why:** in a drone (the Pathfinder Armaros, LB+RB, and the d-pad drone) the game aims along its own drone camera's forward, and
+  the right stick turns that camera. The eyes were that camera with your headset's look on top, so turning your head moved the view,
+  the HUD and the centre dot, but never the aim.
+- **New row "Drone: head look"** (Game effects, next to "Drone / remote camera"; one value for every profile):
+  - **Off: view = drone camera.** No head look in the drone; the aim is always the middle of the view.
+  - **Head look steers the drone (default).** Where you look, the drone camera turns to (the virtual right stick, like the on-foot
+    camera follow). Your own right stick (and the d-pad drone's flight-stick twist) still turns the view, so the aim follows both.
+    If the drone camera won't turn on an axis (a pitch limit, or the game holding it), that axis goes free-look for 3 s and your
+    own stick drives it, then steering is tried again. For the first 1.5 s of a drone the view simply follows the camera while the
+    game blends it in.
+  - **Free look + true-aim marker.** The old behaviour (your look on top of the drone camera), with the markers below.
+  - Cutscenes and conversations still use "Scenes: headset look on top"; this row only decides the drone / remote camera.
+- **The centre dot is now the TRUE aim in a drone:** it sits on the drone camera's forward (placed in the room, 10 m out), not on the
+  middle of your view. In "Off" it is head-locked as before (there the two are the same). Needs "Centre dot" and VR HUD on.
+- **The game HUD follows the aim in a drone** (with "HUD placed per eye", AER): the HUD's centre (and the game's drone reticle, if it
+  is a HUD element) is moved onto the drone camera's forward; world markers are corrected back onto their targets. More than ~75 deg
+  away (behind you) the HUD is moved out of view. Roll is not corrected. Only in AER ("Stereo" two views keeps the HUD on the view:
+  its world markers couldn't be corrected there; use the centre dot). The HUD placed at each frame's display is drawn in the NEXT
+  frame, so the shift uses that next frame's own aim in the head pose it renders with (for the right eye in AER, the pair's held
+  pose) -- not the frame being shown, which would put the HUD one frame and one head sample behind while you turn your head.
+- After the drone ends, the steer stops at once (it no longer drives your own camera during the half second the scene view is held),
+  and the steer's learnt axis directions are kept for the session, so each new drone doesn't re-learn an inverted axis.
+- **Your gun's shots are never turned to the view centre in a drone** (Third Person's "shots through the view centre" is skipped
+  while the drone / remote camera is on); any that pass are counted in the log.
+- The eyes are never put on your own head in a drone ("Scenes: First Person View" could do that when the drone was within its
+  distance).
+- **Log:** `drone aim: mode N (...), remote by ...; the drone camera's forward (the game's aim) is X deg from the view centre (+R right,
+  +U up of it); camera at ..., heading, pitch, turning Y / P deg/s; your right stick x / y; the aim interface's look ..., the player
+  look copy ...; shots through the wrapper in remote views so far N; steer: error, stick out, held, directions, holds, flips` every
+  3 s in a drone (600 a session). `drone steer: ON / off / the drone camera didn't move with the ... stick ... / turned the wrong way
+  ... flipped / jumped ...` (300). `hud per eye: the drone / remote camera -- the HUD's centre follows the drone camera's forward` on
+  changes. The 5 s `scene view:` line says the drone mode.
+
+Test (both the Armaros, LB+RB as Pathfinder, and the d-pad drone; default settings):
+1. Launch the drone. Expect `remote camera: ENTER -- by ...` (note which, the input set and cm mode), `scene view: ... (drone /
+   remote camera)`, `drone steer: ON`. If there is no ENTER the drone isn't detected at all: say so and send the `camera owner
+   watch` lines.
+2. "Head look steers the drone": look around with the right stick still. The drone camera should turn after your head within a
+   moment, and the dot (and the game's reticle) should stay near the middle of your view. Fire / mark: it should land on the dot.
+   Turn with the right stick: the view and the aim turn together. Look for `drone steer: ... didn't move` / `flipped` lines, and the
+   `drone aim:` angle staying small (a few degrees) once you hold still. Look far up / down: a pitch limit shows as "didn't move with
+   the vertical stick" -- the view then goes free-look on that axis and the dot leaves the centre.
+3. "Free look + true-aim marker": hold the stick still and turn your head. The dot should stay fixed on one spot in the world (the
+   drone's aim) while the `drone aim:` angle grows; shots / marks should land on the dot, not the middle of the view. Turn with the
+   stick: the dot moves with the world. If shots land on the view centre instead, or the dot doesn't move with the stick, report it
+   (the game would then aim by something other than its camera).
+4. "Off": the view is locked to the drone camera; the dot is in the middle.
+5. In each, check that the game's own drone reticle sits on the dot. If the reticle stays in the middle of the view in "Free look"
+   it is drawn in the scene, not the HUD (it can't be moved; the dot is the truth then).
+6. D-pad drone: also try the flight stick's twist (it should turn the view, not fight the steer). Its zoom (D-pad left) does nothing
+   visible in VR (the eyes keep the headset's field of view) -- please confirm.
+7. Send the `drone aim:`, `drone steer:`, `remote camera:`, `scene view:` and `hud per eye:` lines.
 ### Phone rides the forearm, twist only (2026-12-23, untested)
 User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
 my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".

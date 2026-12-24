@@ -211,8 +211,13 @@ void Corrected(MarkerFn orig, uintptr_t self, uintptr_t item)
     const float f = aspect * 0.5625f;
     // NDC (x right, y up): the projection's off-centre, the HUD per eye's offsets taken back out (it adds kHudOffsetX % of the
     // width = 0.02 * kHudOffsetX in NDC, and kHudOffsetY % of the height downward).
-    const float dx = off[0] - settings::kHudOffsetX * 0.02f;
-    const float dy = off[1] + settings::kHudOffsetY * 0.02f;
+    // (2026-12-24, TRUE AIM: in the drone the HUD per eye also moves the HUD's centre onto the drone camera's forward -- right / up by
+    // droneNdc -- so that comes back out too: the markers stay on their targets)
+    float droneNdc[2] = {};
+    if (hudeye::AerShifting())
+        hudeye::DroneShiftNdc(droneNdc);
+    const float dx = off[0] - settings::kHudOffsetX * 0.02f - droneNdc[0];
+    const float dy = off[1] + settings::kHudOffsetY * 0.02f - droneNdc[1];
     // into stage units as GRB.exe+B16320 maps NDC (y down)
     const float sx = dx * 960.0f * (f > 1.0f ? f : 1.0f);
     const float sy = -(f <= 1.0f ? dy / f : dy) * 540.0f;
