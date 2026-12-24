@@ -823,7 +823,11 @@ inline int kSlotEdit = 0;            // the dashboard's slot selector (which slo
 // (2026-12-15 batch 2: the gun's boxes after the rear hips -- a saved SlotEdit of 9 / 10 now selects a rear hip: only the selector.)
 // (2026-12-23, DASHBOARD REORGANISED; user: "Make the NVG settings appear only when the NVG grip box is selected in Grip Slots")
 // kSlotCount + 2 = the NVG grab box: the NVG grab rows show only with it selected (settings.cpp EntryVisible). Appended.
-constexpr int kSlotEditNvg = kSlotCount + 2;
+// (2026-12-24, user: "can you place the nvg box before the gun grip and magazine box?") Reordered: the NVG grab box right after the
+// body slots, then the gun's magazine and grip boxes (a selector only: a saved SlotEdit just opens on another entry).
+constexpr int kSlotEditNvg = kSlotCount;
+constexpr int kSlotEditMag = kSlotCount + 1;
+constexpr int kSlotEditGrip = kSlotCount + 2;
 // (2026-12-24, user: "These mechanics all need grip boxes, and attachments need to add their grip boxes to the list so I can
 // manually select them as well") Appended: the reload mechanism's 5 boxes (kMechBox*), then the 5 attachment sockets' boxes
 // (kAttachBox*; picking one also selects it in Attachments). All per weapon.
@@ -831,7 +835,7 @@ constexpr int kSlotEditMech0 = kSlotCount + 3;
 constexpr int kSlotEditAttach0 = kSlotEditMech0 + 5;
 inline const char* const kSlotEditNames[] = {"Left stomach", "Right stomach", "Left chest", "Right chest", "Left hip", "Right hip",
                                              "Left shoulder", "Right shoulder", "Magazine pouch", "Left hip rear", "Right hip rear",
-                                             "Gun: magazine box (this gun)", "Gun: grip box (this gun)", "NVG grab box",
+                                             "NVG grab box", "Gun: magazine box (this gun)", "Gun: grip box (this gun)",
                                              "Gun: charging handle / slide (this gun)", "Gun: bolt catch / slide stop (this gun)",
                                              "Gun: feed cover (this gun)", "Gun: belt (this gun)", "Gun: feed tray (this gun)",
                                              "Attachment: scope (this gun)", "Attachment: side rail (this gun)",

@@ -7688,7 +7688,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             b.size[k] = size[k] * 0.01f;
         const int off = 1 - s.weaponSide;
         const bool inside = s.target[off].valid && InGunBox(s.gunBoxCenter[g], s.gunBoxQ[g], size, s.target[off].grab);
-        b.state = g == 1 && s.twoHanded ? slotview::kHeld : inside ? slotview::kHover : settings::kSlotEdit == settings::kSlotCount + g ? slotview::kEdited : slotview::kReady;
+        b.state = g == 1 && s.twoHanded ? slotview::kHeld : inside ? slotview::kHover : settings::kSlotEdit == (g == 0 ? settings::kSlotEditMag : settings::kSlotEditGrip) ? slotview::kEdited : slotview::kReady;
     }
     // MOVABLE ATTACHMENTS: each socket's grab box while the edit mode is on.
     for (int i = 0; attachView && i < settings::kAttachCount; ++i)

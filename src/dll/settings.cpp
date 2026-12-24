@@ -1854,9 +1854,9 @@ bool EntryVisible(int i)
     if (strncmp(e.key, "Attach", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9')
         return e.key[6] - '0' == kAttachEdit; // (MOVABLE ATTACHMENTS: the selected one's rows)
     if (strncmp(e.key, "MagBox", 6) == 0)
-        return kSlotEdit == kSlotCount;
+        return kSlotEdit == kSlotEditMag;
     if (strncmp(e.key, "GripBox", 7) == 0)
-        return kSlotEdit == kSlotCount + 1;
+        return kSlotEdit == kSlotEditGrip;
     if (strncmp(e.key, "MechBox", 7) == 0) // (2026-12-24: the selected mechanism box's rows)
         return kSlotEdit == kSlotEditMech0 + (e.key[7] - '0');
     if (strncmp(e.key, "AttachBox", 9) == 0) // (2026-12-24: the selected attachment box's rows)
