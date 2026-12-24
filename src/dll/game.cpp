@@ -2137,6 +2137,16 @@ struct IkShared
     // gun's model transform as last driven (for the grab test); the weapon side.
     bool gunHandLeftValid = false;
     float gunHandLeft[7] = {0, 0, 0, 0, 0, 0, 1};
+    // PISTOL GRIP (2026-12-24, user: "Also pistol aim shouldn't be affected by a second hand grip"; PistolGripClassify): the gun in
+    // the hands is a pistol (its wb-HandLeft under 10 cm ahead of wb-HandRight, or under 12 cm from it -- the support hand cups
+    // the grip), this frame; the two numbers for the log (cm, -1 = no wb-HandLeft). Game thread -> hook (g_ikMutex).
+    bool gunPistol = false;
+    float gunPistolAheadCm = -1.0f, gunPistolSpanCm = -1.0f;
+    // hook -> PistolGripLog: frames a pistol was held two-handed (the off hand on it, its aim the weapon hand's), the turn the old
+    // two-handed path would have given it (deg, sum / max), and the frames Gunstock Calibration was on for it then.
+    long long pgFrames = 0, pgStaticFrames = 0;
+    double pgWouldSum = 0.0;
+    float pgWouldMax = 0.0f;
     // HANDS ON THE GUN (2026-12-10, user: "tie the hand mesh to their original socketed positions on the weapons like we do
     // in MOHW"): each hand in the gun's frame as the game's own animation holds it (pos xyz, rot xyzw), low-passed.
     float animHandRel[2][7] = {{0, 0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 1}};
@@ -22235,6 +22245,13 @@ void ApplyPoseEdits(int point)
         // GRIP needs it, and with the static root the two-handed turn below is skipped).
         const int off = 1 - s.weaponSide;
         const bool twoHand = s.twoHanded && s.gunGripValid && s.gunHandLeftValid && s.target[off].valid;
+        // PISTOL GRIP (2026-12-24, user: "Also pistol aim shouldn't be affected by a second hand grip"): with a pistol the off hand
+        // only cups the grip -- its arm IK still goes onto the pistol's wb-HandLeft (HANDS ON THE GUN / the off-hand re-solve below
+        // keep `twoHand`), but nothing the off hand does turns or moves the pistol: no two-handed turn, and Gunstock Calibration
+        // gets the one-handed answer (StaticGripRoot's line / weapon-hand-only two-handed modes are the off hand's). twoHandAim =
+        // the off hand steers the gun.
+        const bool pistolHeld = twoHand && s.gunPistol;
+        const bool twoHandAim = twoHand && !s.gunPistol;
         Xf root;
         Xf adj; // (the grip's offset; STATIC GRIP puts the weapon hand back on the gun through it)
         if (s.gunGripValid)
@@ -22255,11 +22272,33 @@ void ApplyPoseEdits(int point)
         // (150 ms blends of position and rotation from / to the root above when it starts or stops). At a full share the
         // two-handed turn below is skipped (verify3 C1: else the static root would be turned again, span -> off wrist).
         Xf sgRoot;
-        const bool sgHave = StaticGripRoot(s, twoHand, &sgRoot);
+        const bool sgHave = StaticGripRoot(s, twoHandAim, &sgRoot); // (PISTOL GRIP: a pistol's root as if one-handed)
         const float sgW = StaticGripBlend(s, sgHave, &sgRoot);
+        // PISTOL GRIP's check (2026-12-24): what the old two-handed turn would have done to this pistol (deg), for the release line.
+        if (pistolHeld)
+        {
+            float gp[3], hlNow[3], span[3], want[3];
+            QuatRotate(root.q, s.gunGrip, gp);
+            QuatRotate(root.q, s.gunHandLeft, hlNow);
+            for (int k = 0; k < 3; ++k)
+            {
+                gp[k] += root.p[k];
+                span[k] = hlNow[k] + root.p[k] - gp[k];
+                want[k] = s.target[off].pos[k] - gp[k];
+            }
+            const float spanLen = std::sqrt(span[0] * span[0] + span[1] * span[1] + span[2] * span[2]);
+            const float wantLen = std::sqrt(want[0] * want[0] + want[1] * want[1] + want[2] * want[2]);
+            const float would = spanLen > 1e-3f && wantLen >= 0.08f ? StaticGripAngleDeg(span, want) : 0.0f;
+            ++s.pgFrames;
+            s.pgWouldSum += would;
+            s.pgWouldMax = std::max(s.pgWouldMax, would);
+            if (s.staticOn)
+                ++s.pgStaticFrames;
+        }
         // TWO-HANDED GRIP (frame function): the gun turned about its grip point so its wb-HandLeft points at the off
-        // hand's target (the shortest turn, so the weapon hand's roll stays); a pistol isn't turned.
-        if (twoHand && sgW < 1.0f)
+        // hand's target (the shortest turn, so the weapon hand's roll stays); a pistol isn't turned (PISTOL GRIP, 2026-12-24:
+        // by IkFrame's classification -- the old 12 cm span test alone let a pistol's 12.9-14.2 cm span through).
+        if (twoHandAim && sgW < 1.0f)
         {
             float gp[3], hlNow[3];
             QuatRotate(root.q, s.gunGrip, gp);
@@ -26076,8 +26115,9 @@ void StaticGripFrame(IkShared& s, uintptr_t gunEnt, int wside)
         snprintf(settings::gStaticGripCalNote, sizeof(settings::gStaticGripCalNote), "%s",
                  calibrated ? "calibrated (press to calibrate again)" : "not calibrated: press, then hold the gun two-handed on the stock");
     }
-    // Pistols (verify3 C8: needs wb-HandLeft; IkFrame read both as the _SYM bones with the gun in the left hand).
-    const bool notPistol = s.gunGripValid && s.gunHandLeftValid && s.gunHandLeft[1] - s.gunGrip[1] >= 0.10f;
+    // Pistols (verify3 C8: needs wb-HandLeft; IkFrame read both as the _SYM bones with the gun in the left hand). (PISTOL GRIP,
+    // 2026-12-24: the one classification, PistolGripClassify -- the same 10 cm ahead test plus the 12 cm span test, with hysteresis.)
+    const bool notPistol = s.gunGripValid && s.gunHandLeftValid && !s.gunPistol;
     const bool want = settings::kStaticGrip || (settings::kStaticGripAll && notPistol);
     s.gunMuzzleValid = false;
     if (gunEnt && s.gunGripValid && (want || g_sgCalUntil))
@@ -26112,7 +26152,9 @@ void StaticGripFrame(IkShared& s, uintptr_t gunEnt, int wside)
     else if (vehicle::HandOnControls(wside))
         why = "the gun hand is on the vehicle's controls";
     s.staticOn = why == nullptr;
-    if (s.staticOn)
+    // (PISTOL GRIP, 2026-12-24: a pistol's grip box stays on its own wb-HandLeft -- the calibrated grab point is a long gun's
+    // handguard, out where no hand reaches a pistol -- and the off hand's grip there never steers it; see ApplyPoseEdits.)
+    if (s.staticOn && !s.gunPistol)
     {
         float g[3];
         QuatRotate(c.ctrlRot, grab, g);
@@ -26124,6 +26166,8 @@ void StaticGripFrame(IkShared& s, uintptr_t gunEnt, int wside)
     }
     // The state, noted and logged on a change.
     const char* mode = !s.staticOn ? why
+                       : s.twoHanded && s.gunPistol ? (s.sgOneHand ? "a pistol, the off hand on it: the weapon hand's calibrated aim"
+                                                                   : "a pistol, the off hand on it: the weapon profile's hold")
                        : s.twoHanded ? (s.sgAimFrom == 0 ? "two-handed: the line from both hands" : "two-handed: the weapon hand only")
                        : s.sgOneHand ? "one-handed: calibrated"
                                      : "one-handed: the weapon profile's hold";
@@ -26143,21 +26187,10 @@ void StaticGripFrame(IkShared& s, uintptr_t gunEnt, int wside)
         lastKey = g_heldWeaponKey;
         lastOn = s.staticOn;
     }
-    // KNOWN ISSUE, left as it is (static.txt F4 / verify3 C9: the user's decision): a pistol's wb-HandLeft is 12.9-14.2 cm from its
-    // grip, over the two-handed turn's 12 cm pistol rule (ApplyPoseEdits), so the off hand turns a pistol like a rifle. Once.
-    static bool pistolNoted = false;
-    if (!pistolNoted && s.twoHanded && s.gunGripValid && s.gunHandLeftValid)
-    {
-        const float sp[3] = {s.gunHandLeft[0] - s.gunGrip[0], s.gunHandLeft[1] - s.gunGrip[1], s.gunHandLeft[2] - s.gunGrip[2]};
-        const float span = std::sqrt(sp[0] * sp[0] + sp[1] * sp[1] + sp[2] * sp[2]);
-        if (span >= 0.12f && sp[1] < 0.10f)
-        {
-            pistolNoted = true;
-            BPVR_LOG("two-handed grip: KNOWN ISSUE (left as it is) -- weapon %08X looks like a pistol (wb-HandLeft %.1f cm ahead of the grip) "
-                     "but its span %.1f cm is over the 12 cm pistol rule, so the off hand turns it like a rifle; the rule is the user's decision",
-                     g_heldWeaponKey, sp[1] * 100.0f, span * 100.0f);
-        }
-    }
+    // (PISTOL GRIP, 2026-12-24: the old KNOWN ISSUE here -- static.txt F4 / verify3 C9: a pistol's wb-HandLeft is 12.9-14.2 cm from
+    // its grip, over the two-handed turn's 12 cm span rule, so the off hand turned a pistol like a rifle -- is fixed by the user's
+    // "Also pistol aim shouldn't be affected by a second hand grip": PistolGripClassify adds the 10 cm ahead test, and
+    // PistolGripLog logs each weapon's class once.)
 }
 
 void StaticGripAfter(IkShared& s, int wside, const float frameRot[4], const double player[3])
@@ -26216,6 +26249,8 @@ void StaticGripAfter(IkShared& s, int wside, const float frameRot[4], const doub
             const bool inputs = s.gunRootValid && s.gunGripValid && s.gunMuzzleValid && c.ctrlValid && o.ctrlValid && o.valid;
             if (!inputs)
                 calNote(1, "calibrating: draw the gun, both controllers tracked");
+            else if (s.gunPistol) // (PISTOL GRIP, 2026-12-24: a pistol has no stock and the off hand only cups it -- no calibration from it)
+                calNote(4, "calibrating: a pistol can't calibrate -- draw a long gun");
             else if (!g_sgCalTwoSince)
                 calNote(2, "calibrating: take the two-handed grip on the stock");
             else if (now - g_sgCalTwoSince < 2000 || !g_sgCalStillSince || now - g_sgCalStillSince < 500)
@@ -26403,10 +26438,122 @@ void WeaponFeelGunFrame(IkShared& s, bool haveGun, const GunPath& gun, short gun
     g.key = g_heldWeaponKey;
     g.hand = wside;
     g.twoHanded = s.twoHanded;
-    g.pistol = s.gunGripValid && s.gunHandLeftValid && s.gunHandLeft[1] - s.gunGrip[1] < 0.10f;
+    // (merged with PISTOL GRIP, 2026-12-24: its classification -- ahead < 10 cm OR span < 12 cm, with hysteresis -- one rule for both)
+    g.pistol = s.gunPistol;
     g.lengthValid = inHands && lengthOk && length > 0.1f;
     g.lengthM = length;
     weaponfeel::GunFrame(g);
+}
+
+// ==== PISTOL GRIP (2026-12-24; user: "Also pistol aim shouldn't be affected by a second hand grip") ====
+// The rule (MOHW's PISTOLS rule, already this mod's intent -- "a pistol keeps the weapon hand's aim; only the off hand goes onto the
+// gun"): with a pistol in the hands the off hand's two-handed grip still takes the press and its arm IK still goes onto the pistol's
+// wb-HandLeft (the support hand cups the grip), but the pistol's pose is the weapon hand's alone. ApplyPoseEdits: `twoHandAim` (the
+// off hand steers the gun) is false for a pistol -- no two-handed turn about the grip, and StaticGripRoot gets the one-handed call
+// (Gunstock Calibration's line / weapon-hand-only two-handed modes are skipped; its one-handed answer, or the weapon profile's hold,
+// is the same with or without the off hand). StaticGripFrame keeps a pistol's grip box on its wb-HandLeft and the calibration
+// refuses a pistol. Nothing else the off hand does reaches the gun's pose: the shots, the aim ray and the optics follow the driven
+// gun bone (UpdateGunAim), and VIEW CENTRE AIM is Third Person / the drone, where the two-handed grip never runs.
+// PistolGripClassify (IkFrame, right after the gun's wb-HandRight / wb-HandLeft are read; g_ikMutex held): a pistol = wb-HandLeft
+// under 10 cm AHEAD of wb-HandRight (along the barrel, the gun's +Y -- verify3 C8's test, the one "Gunstock calibration on every
+// gun" used) or under 12 cm from it (the old two-handed turn's span rule; a pistol measured 12.9-14.2 cm, static.txt F4, so the span
+// alone missed it). Kept with hysteresis (stays a pistol until 12 cm ahead and 14 cm span) and decided afresh for each new gun.
+// Both bones are the _SYM ones with the gun in the left hand: y and the distance don't change with the mirror. No wb-HandLeft: not a
+// pistol (and no two-handed grip on it at all). The weapon slot (hudsrc::HeldGunSlot: 0 / 1 / 2 = Primary / Sidearm / Secondary,
+// LIKELY, unverified) is only logged beside it as a cross-check -- it decides nothing (a wrong slot map would else exempt a rifle).
+void PistolGripClassify(IkShared& s, uintptr_t gunEnt)
+{
+    static uintptr_t lastEnt = 0;
+    if (gunEnt != lastEnt)
+    {
+        lastEnt = gunEnt;
+        s.gunPistol = false; // (a new gun: decided afresh, with the entry thresholds)
+    }
+    if (!gunEnt || !s.gunGripValid || !s.gunHandLeftValid)
+    {
+        s.gunPistol = false;
+        s.gunPistolAheadCm = s.gunPistolSpanCm = -1.0f;
+        return;
+    }
+    const float d[3] = {s.gunHandLeft[0] - s.gunGrip[0], s.gunHandLeft[1] - s.gunGrip[1], s.gunHandLeft[2] - s.gunGrip[2]};
+    const float ahead = d[1] * 100.0f, span = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f;
+    if (!std::isfinite(ahead) || !std::isfinite(span))
+        return; // (keep the last answer)
+    s.gunPistolAheadCm = ahead;
+    s.gunPistolSpanCm = span;
+    s.gunPistol = s.gunPistol ? (ahead < 12.0f || span < 14.0f) : (ahead < 10.0f || span < 12.0f);
+}
+
+// PistolGripLog (IkFrame, after the grab test; g_ikMutex held): once per weapon (500 ms after it is in the hands, so the slot read is
+// this gun's) its class with the numbers and the slot cross-check, again if the same weapon's class ever flips (60 lines); each
+// two-handed hold of a pistol on release: how long, and the turn the old two-handed path would have given it (the hook's numbers --
+// with this change the pistol's actual turn from the off hand is 0; 100 lines).
+void PistolGripLog(IkShared& s, uintptr_t gunEnt, int wside)
+{
+    const unsigned long long now = GetTickCount64();
+    static unsigned lastKey = 0, loggedKey[32] = {};
+    static bool loggedPistol[32] = {};
+    static int nLogged = 0, classLogs = 0, holdLogs = 0;
+    static unsigned long long keySince = 0;
+    static bool keyDone = false;
+    const unsigned key = gunEnt ? g_heldWeaponKey : 0;
+    if (key != lastKey)
+    {
+        lastKey = key;
+        keySince = now;
+        keyDone = false;
+    }
+    if (key && !keyDone && now - keySince >= 500 && s.gunGripValid)
+    {
+        keyDone = true;
+        int i = -1;
+        for (int k = 0; k < nLogged; ++k)
+            if (loggedKey[k] == key)
+                i = k;
+        const bool known = i >= 0 && loggedPistol[i] == s.gunPistol;
+        if (i < 0 && nLogged < 32)
+        {
+            i = nLogged++;
+            loggedKey[i] = key;
+        }
+        if (i >= 0)
+            loggedPistol[i] = s.gunPistol;
+        if (!known && classLogs < 60)
+        {
+            ++classLogs;
+            static const char* const kSlotName[3] = {"Primary", "Sidearm", "Secondary"};
+            const int slot = hudsrc::HeldGunSlot();
+            const bool disagrees = slot >= 0 && ((slot == 1) != s.gunPistol);
+            BPVR_LOG("pistol grip: weapon %08X is %s -- wb-HandLeft %.1f cm ahead of wb-HandRight, %.1f cm from it (a pistol: under 10 cm "
+                     "ahead or under 12 cm); weapon slot %d (%s; the slot names are LIKELY)%s; %s hand",
+                     key,
+                     !s.gunHandLeftValid ? "without a wb-HandLeft (no two-handed grip on it)"
+                     : s.gunPistol       ? "a PISTOL: the off hand only cups it, the aim stays the weapon hand's"
+                                         : "a long gun: the off hand's two-handed grip steers it",
+                     s.gunPistolAheadCm, s.gunPistolSpanCm, slot, slot >= 0 && slot < 3 ? kSlotName[slot] : "unknown",
+                     disagrees ? " -- the SLOT DISAGREES with the bones (the bones decide)" : "", wside ? "right" : "left");
+        }
+    }
+    static bool wasHeld = false;
+    static unsigned long long heldSince = 0;
+    static unsigned heldKey = 0;
+    const bool held = s.twoHanded && s.gunPistol && gunEnt != 0;
+    if (held && !wasHeld)
+    {
+        heldSince = now;
+        heldKey = key;
+        s.pgFrames = s.pgStaticFrames = 0;
+        s.pgWouldSum = 0.0;
+        s.pgWouldMax = 0.0f;
+    }
+    else if (!held && wasHeld && holdLogs < 100)
+    {
+        ++holdLogs;
+        BPVR_LOG("pistol grip: weapon %08X held two-handed %.1f s, %lld frames posed by the weapon hand alone (the off hand on its wb-HandLeft); "
+                 "the old two-handed turn would have turned it avg %.1f / max %.1f deg; Gunstock Calibration on in %lld of them (its one-handed answer)",
+                 heldKey, (now - heldSince) / 1000.0, s.pgFrames, s.pgFrames ? s.pgWouldSum / s.pgFrames : 0.0, s.pgWouldMax, s.pgStaticFrames);
+    }
+    wasHeld = held;
 }
 
 bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose& e, const PoseHeader& frame, const double player[3])
@@ -26901,8 +27048,10 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         // with that hand near the barrel line (TwoHandReach along it from the weapon hand's grip, within TwoHandGrabRadius
         // of it), holds the gun with both hands until released: the gun turns about its grip so its own wb-HandLeft
         // points at the off hand (no per-weapon offset: the gun's skeleton says where the support hand goes), and the
-        // off hand's arm IK goes onto wb-HandLeft. A pistol (wb-HandLeft within 12 cm of wb-HandRight: the support
-        // hand cups the grip) keeps the weapon hand's aim; only the off hand goes onto the gun (MOHW's PISTOLS rule).
+        // off hand's arm IK goes onto wb-HandLeft. A pistol (PISTOL GRIP, 2026-12-24: PistolGripClassify -- wb-HandLeft under
+        // 10 cm ahead of wb-HandRight or under 12 cm from it: the support hand cups the grip) keeps the weapon hand's aim; only
+        // the off hand goes onto the gun (MOHW's PISTOLS rule; user 2026-12-24: "Also pistol aim shouldn't be affected by a
+        // second hand grip").
         {
             Xf hl;
             s.gunHandLeftValid = s.gunGripValid && ((wside == 0 && GunBoneInGunFrame(gun.ent, kHashHandLeftSym, &hl, nullptr)) ||
@@ -26912,6 +27061,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
                 memcpy(s.gunHandLeft, hl.p, sizeof(hl.p));
                 memcpy(s.gunHandLeft + 3, hl.q, sizeof(hl.q));
             }
+            PistolGripClassify(s, haveGun ? gun.ent : 0); // (PISTOL GRIP, 2026-12-24: s.gunPistol for the hook and the static grip)
             s.weaponSide = wside;
             const int off = 1 - wside;
             // PRESS ARBITRATION (2026-12-15 batch 3): this frame's grips, read once for every grip user here and in BodySlotsFrame;
@@ -27017,30 +27167,53 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             if (pressEdge[off] && usable && !magBusy && !attachBusy)
             {
                 // WEAPON PROFILES: the off hand inside the secondary grip box (it replaced the barrel line's radius / reach).
-                const bool onBarrel = InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].grab);
-                s.twoHanded = onBarrel;
-                if (onBarrel)
-                    TakePress(s, off, kByTwoHanded); // (PRESS ARBITRATION)
+                const bool inSupport = InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].grab);
                 float d[3];
                 for (int k = 0; k < 3; ++k)
                     d[k] = s.target[off].grab[k] - s.gunBoxCenter[1][k];
-                BPVR_LOG("two-handed grip: %s (%s hand %.1f cm from the grip box's centre)", onBarrel ? "ON" : "not in the grip box",
-                         off ? "right" : "left", std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f);
-                // LEFT-HAND SWITCHING (settings::kGripSwitchHands): not on the support grip but on the gun's pistol grip --
-                // the off hand takes the gun: the game's shoulder swap makes it the gun hand.
-                if (!onBarrel && settings::kGripSwitchHands && HandSwitchActive() && s.gunGripValid)
+                const float dSupportCm = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f;
+                // The off hand on the gun's pistol grip (LEFT-HAND SWITCHING's box).
+                bool inPistolGrip = false;
+                float dPgCm = -1.0f;
+                if (s.gunGripValid)
                 {
                     const Xf root = XfOf(s.gunRoot, s.gunRoot + 3);
                     float pg[3];
                     QuatRotate(root.q, s.gunGrip, pg);
+                    float dd = 0.0f;
                     for (int k = 0; k < 3; ++k)
-                        pg[k] += root.p[k];
-                    static const float kPistolGripBoxCm[3] = {9.0f, 12.0f, 14.0f};
-                    if (InGunBox(pg, root.q, kPistolGripBoxCm, s.target[off].grab))
                     {
-                        TakePress(s, off, kByPistolGrip); // (PRESS ARBITRATION: before the switch -- `off` is this press's hand)
-                        SetGunHand(off, "the off hand took the pistol grip");
+                        pg[k] += root.p[k];
+                        dd += (s.target[off].grab[k] - pg[k]) * (s.target[off].grab[k] - pg[k]);
                     }
+                    dPgCm = std::sqrt(dd) * 100.0f;
+                    static const float kPistolGripBoxCm[3] = {9.0f, 12.0f, 14.0f};
+                    inPistolGrip = InGunBox(pg, root.q, kPistolGripBoxCm, s.target[off].grab);
+                }
+                // SWITCH ONLY WHEN THE GUN HAND LETS GO (2026-12-24, user: "Perhaps only allow a primary grip to switch if the
+                // current primary grip is not held, otherwise for pistols we secondary grip without changing the aim"): the off
+                // hand's press on the pistol grip takes the gun only while the weapon hand's own grip is released. With the weapon
+                // hand still holding, a pistol's pistol grip is cupped instead (the two-handed grip, aim kept by PISTOL GRIP) and a
+                // long gun's is ignored. A pistol's two boxes sit ~13 cm apart and can overlap: inside both, the nearer centre wins.
+                const bool gunHandHolding = s.gripNow[wside];
+                const bool switchWanted = inPistolGrip && settings::kGripSwitchHands && HandSwitchActive() && !gunHandHolding &&
+                                          (!inSupport || (s.gunPistol && dPgCm >= 0.0f && dPgCm < dSupportCm));
+                const bool onBarrel = !switchWanted && (inSupport || (s.gunPistol && inPistolGrip && gunHandHolding));
+                s.twoHanded = onBarrel;
+                if (onBarrel)
+                    TakePress(s, off, kByTwoHanded); // (PRESS ARBITRATION)
+                BPVR_LOG("two-handed grip: %s (%s hand %.1f cm from the grip box's centre, %.1f cm from the pistol grip; gun hand %s)%s",
+                         onBarrel ? "ON" : (switchWanted ? "no -- switching hands" : "not in the grip box"), off ? "right" : "left", dSupportCm,
+                         dPgCm, gunHandHolding ? "holding its grip" : "grip released",
+                         onBarrel && s.gunPistol ? " -- a PISTOL: the off hand only cups it, the aim stays the weapon hand's (PISTOL GRIP)" : "");
+                if (inPistolGrip && !switchWanted && !onBarrel && gunHandHolding && settings::kGripSwitchHands)
+                    BPVR_LOG("hand switch: not taken -- the gun hand is holding its grip (let it go to switch hands)");
+                // LEFT-HAND SWITCHING (settings::kGripSwitchHands): the off hand takes the gun: the game's shoulder swap makes it
+                // the gun hand.
+                if (switchWanted)
+                {
+                    TakePress(s, off, kByPistolGrip); // (PRESS ARBITRATION: before the switch -- `off` is this press's hand)
+                    SetGunHand(off, "the off hand took the pistol grip (the gun hand had let go)");
                 }
             }
             else if ((!grip || !usable) && s.twoHanded)
@@ -27051,6 +27224,8 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             // ATTACHMENT ACTIONS (batch 3): the press the magazine and the two-handed grip / pistol-grip switch left, in an action box
             // (or the two-handed grip's quick tap on one).
             AttachActionPress(s, off, pressEdge[off], grip);
+            // PISTOL GRIP (2026-12-24): the classification's line once per weapon, the two-handed grip's start / release on a pistol.
+            PistolGripLog(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, wside);
         }
         // (2026-12-02: by name / hash, not the old index settings 400 / 460 -- gear such as NVGs shifts the indices.)
         const int want = s.gunGripValid ? s.hand[wside] : s.prop;

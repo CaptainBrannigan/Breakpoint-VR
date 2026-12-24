@@ -959,7 +959,8 @@ profile, one value for all of them.
 ### Hands and the gun
 
 - **Gun** (right column): "Gun follows the controller", "Hold the gun by its grip", and "Two-handed grip (off-hand
-  grip)": with the off hand in the weapon's grip box, the gun turns about its grip toward that hand.
+  grip)": with the off hand in the weapon's grip box, the gun turns about its grip toward that hand. A pistol never turns
+  (2026-12-24): the off hand only cups its grip and the pistol keeps your weapon hand's aim.
 - **Arm IK: arms follow the controllers** (Hands; the Arm IK section until 2026-12-23): two-bone IK to each controller.
 - **Hands at the solve** (2026-12-16, First Person Head Bone, on foot; Arm IK rows "Hands from the newest controller
   pose" and "Solve with this frame's body turn", both on): the hands are placed again from the newest controller
@@ -1050,6 +1051,9 @@ that line sits 11-23 degrees off the bore depending on the gun, which is why gun
   off hand is (your idea: the off hand is kept at the calibrated distance from the line). The off hand's IK goes onto
   the gun's own foregrip, even if that's away from your controller. The per-gun rotation offsets are ignored; the
   per-gun position offsets (sight height) still apply.
+- **Pistols** (2026-12-24): even with "Gunstock calibration (this gun)" on for a pistol, the off hand never steers it --
+  the pistol gets the one-handed answer ("Calibrated aim one-handed too", or the weapon profile's hold) whether or not
+  the off hand holds it, and its grip box stays on the pistol. The calibration can't be taken from a pistol.
 - "Two-handed aim from": both hands (the line, default) or the weapon hand only (a rigid stock). "Calibrated aim
   one-handed too" (on). "Line: off hand may slip" (5 cm): further than that from the calibrated distance, it falls
   back to the weapon hand only. The bore and off-hand rows are the calibration itself, editable.
@@ -2261,6 +2265,46 @@ timeout, handle and cover boxes no longer take chest-slot grabs; built with buil
       lines then say which parts the game's own clip moves.
   11. Send bpvr.log. If a part doesn't move, the survival line says whether the game overwrote it. If a part moves the wrong
       way or a box is in the wrong place, give the weapon key and what you saw.
+### Pistol aim ignores the second hand (2026-12-24, untested)
+User: "Also pistol aim shouldn't be affected by a second hand grip". Built clean; the DLL sits beside the game as
+dxgi.dll.feature-pistol-grip (rename it to dxgi.dll to try it; the game's dxgi.dll was not replaced); not tested.
+- **What changed:** with a pistol in the hands, gripping it with the off hand no longer changes where it points. The off
+  hand still takes the two-handed grip and its arm still goes onto the pistol's support point (wb-HandLeft: the hand cups
+  the grip), but the pistol's pose comes from the weapon hand alone -- exactly as one-handed. This was always the intent
+  (MOHW's pistol rule), but the old test only spared guns whose support point is under 12 cm from the grip, and the
+  game's pistols measure 12.9-14.2 cm, so the off hand turned pistols like rifles.
+- **Pistol detection:** the gun's own skeleton -- its support point (wb-HandLeft) under 10 cm ahead of its grip
+  (wb-HandRight) along the barrel, or under 12 cm from it. The same "ahead" test "Gunstock calibration on every gun"
+  already used to skip pistols. Decided again for every new gun (no flicker: it stays a pistol until 12 cm ahead / 14 cm).
+  The weapon slot (Primary / Sidearm / Secondary, a likely but unverified map) is logged beside it as a check only.
+- **Gunstock Calibration and pistols:** with "Gunstock calibration (this gun)" on for a pistol, the off hand no longer
+  switches it to the two-handed line or the weapon-hand-only mode; the pistol keeps its one-handed answer ("Calibrated
+  aim one-handed too", or the weapon profile's hold). Its grip box stays on the pistol (not moved out to the calibrated
+  handguard point). The calibration button refuses a pistol ("a pistol can't calibrate -- draw a long gun").
+- **Hand switch only when the gun hand lets go** (user: "only allow a primary grip to switch if the current primary grip
+  is not held, otherwise for pistols we secondary grip without changing the aim"): "Grab the pistol grip to switch hands"
+  now takes the gun only while the weapon hand's own grip button is released. With the weapon hand still holding its grip,
+  the off hand's grab on a pistol's grip cups it (the two-handed grip, aim unchanged), and on a long gun's pistol grip it
+  does nothing (logged: `hand switch: not taken -- the gun hand is holding its grip`). On a pistol the two boxes (support
+  point and pistol grip) can overlap: inside both, with the gun hand let go, the nearer centre decides switch or cup.
+- **Not changed:** long guns (two-handed turn, Gunstock Calibration), magazines, attachments. Third Person and the drone never ran the
+  two-handed grip. Shots, the aim ray and the optics follow the gun, so they follow this too.
+- **Settings:** none added. "Two-handed grip (off-hand grip)"'s note now reads "wb-HandLeft; pistols: aim kept".
+- **Log lines (bpvr.log):**
+  - `pistol grip: weapon XXXXXXXX is a PISTOL ... / a long gun ... -- wb-HandLeft A cm ahead of wb-HandRight, S cm from it
+    ...; weapon slot N (Sidearm ...)`: once per weapon, 0.5 s after it is drawn (again only if its class flips; 60 lines).
+    `the SLOT DISAGREES with the bones` means the slot map or the thresholds need a look.
+  - `two-handed grip: ON (... ) -- a PISTOL: the off hand only cups it, the aim stays the weapon hand's (PISTOL GRIP)`.
+  - On letting go of a pistol: `pistol grip: weapon X held two-handed T s, N frames posed by the weapon hand alone ...; the
+    old two-handed turn would have turned it avg a / max b deg; Gunstock Calibration on in K of them` (100 lines).
+- **Test:**
+  1. Draw the pistol. Check the log's `pistol grip: weapon ... is a PISTOL` line (and that your rifle's says "a long gun").
+  2. Aim the pistol at a fixed point (a laser or the reticle helps), then grip it with the off hand and move the off hand
+     around (forward, down, sideways): the pistol must not move or turn at all; the off hand should sit on the pistol.
+  3. Release: the `held two-handed` line should show a non-zero "would have turned it" (that is the turn you no longer get).
+  4. Do the same with a rifle: it should still turn toward the off hand as before.
+  5. With Gunstock Calibration on for the pistol (optional): the same as 2; pressing "Calibrate" with the pistol drawn shows
+     "a pistol can't calibrate".
 ### Phone rides the forearm, twist only (2026-12-23, untested)
 User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
 my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".
