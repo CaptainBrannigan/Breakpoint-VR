@@ -3234,6 +3234,7 @@ void NvgPartSearch(uintptr_t comps, unsigned count, uintptr_t meshVt, const std:
 void ActionWatchGameContext(char* out, size_t n); // (below REAL CROUCH: its gait, the stance / speed inputs, the live gun)
 void SigOpenWindow(const char* label, unsigned ms); // (AUTO PICKUP's diagnostic window: ANIMATION REQUESTS, below)
 bool SigWindowOpen(); // (2026-12-23, review game-heap[3]: a logging window still open -- ANIMATION REQUESTS, below)
+uintptr_t ResolveHandle(uintptr_t at); // (USABLE ITEMS, 2026-12-24: the item action's prop handle; THE GUN, below)
 namespace actionwatch {
 enum : unsigned
 {
@@ -3242,7 +3243,8 @@ enum : unsigned
     kKindUse = 2,
     kKindInteract = 4,
     kKindNoise = 8,
-    kKindUnknown = 16
+    kKindUnknown = 16,
+    kKindItemHeld = 32 // (USABLE ITEMS IN THE HAND, 2026-12-24: a press-to-use item in the hand -- published instead of Use; no class has it)
 };
 struct ClassInfo
 {
@@ -3263,8 +3265,11 @@ const ClassInfo kClasses[] = {
     // and once GRB.exe+484FDD0 (10:42:53, LB + 4D, 3.8 s). Neither was in this table ("unknown"), so the boost and the arms'
     // hand-off never saw a Use: no "using items: arms to the game ON" line in that session but the 11:05:42 pickup. 4A274C8 sits
     // between 4A27250 and 4A280A0 (the factory siblings above, never seen in these logs).
-    {0x4A274C8, kKindUse, "LB item use (heal: bandage / syringe)"},
+    // (2026-12-24, USABLE ITEMS: static, analysis/usable-items_*.txt -- 4A274C8 is also the class the item-aim input state fires:
+    // the launcher's; 4995F80 is a throwable sibling of 4A280A0 with a count check, GRB.exe+312A770 / GRB.exe+22CFCF0)
+    {0x4A274C8, kKindUse, "LB item use (launcher / bandage / syringe)"},
     {0x484FDD0, kKindUse, "LB item use (2)"},
+    {0x4995F80, kKindUse, "LB item use / throw (counted)"},
     {0x4848008, kKindInteract, "interact / loot"},
     {0x4847B50, kKindInteract, "short pickup / loot"},
     {0x4A3A428, kKindInteract, "weapon pickup"},
@@ -3321,6 +3326,23 @@ struct Running
     bool interact;
     bool autoPick;
     int iState;
+    // (ITEM WATCH, 2026-12-24) the 20 s cut-off counts from here (the start; again each time a held item is handed back)
+    unsigned long long useSince = 0;
+    // (ITEM WATCH) an item-use family action (ItemFamily): what was last read / logged, and its classification
+    bool item = false;
+    bool held = false, everHeld = false, whyLogged = false;
+    int itState = -1, lastAim = -2, lastKind = -2, lastShown = -1;
+    unsigned long long stateAt = 0, heldAt = 0, heldMs = 0;
+    unsigned seenStates = 0;
+    int seq[12] = {};
+    int seqN = 0;
+    bool aimSeen = false, fired = false;
+    unsigned long long key = 0, meshId = 0, itemId = 0;
+    uint32_t hash = 0;
+    short bone = -1;
+    int linkType = -1;
+    uintptr_t prop = 0, parent = 0; // (the prop entity; its link's parent -- our animated owner when it hangs on our skeleton)
+    const char* why = nullptr; // (the last reason it was not taken into the hand, for the summary)
 };
 Running g_running[kMaxRunning];
 int g_runningN = 0;
@@ -3362,6 +3384,42 @@ unsigned Kinds()
 bool Special() { return (Kinds() & kKindMove) != 0; } // (a Move class running: the special moves)
 uint32_t KindClass(unsigned kind) { return g_kindClass[kind == kKindMove ? 0 : kind == kKindUse ? 1 : 2].load(std::memory_order_relaxed); }
 
+// USABLE ITEMS IN THE HAND (ITEM WATCH below, 2026-12-24): what Frame publishes for the item drive (ItemDrivePoint6, an animation
+// worker) and the camera hold (AimDescHook) -- the held item's prop link (bone hash / index, the link's parent = our animated owner
+// when it hangs on our skeleton), its profile key and class; and whether an item aims (an item-use family action running with the
+// weapon component's +0x3F9 set). Fresh only (the 250 ms rule of Kinds()).
+std::atomic<bool> g_itemHeld{false}, g_itemAim{false};
+std::atomic<uint32_t> g_itemHash{0}, g_itemClass{0};
+std::atomic<int> g_itemBone{-1};
+std::atomic<uintptr_t> g_itemParent{0};
+std::atomic<unsigned long long> g_itemKey{0};
+struct HeldItem
+{
+    uint32_t hash = 0, cls = 0;
+    int bone = -1;
+    uintptr_t parent = 0;
+    unsigned long long key = 0;
+};
+bool Fresh()
+{
+    const unsigned long long t = g_readTick.load(std::memory_order_relaxed);
+    const unsigned long long now = GetTickCount64();
+    return t && now >= t && now - t < 250;
+}
+bool ItemHeldNow() { return g_itemHeld.load(std::memory_order_relaxed) && Fresh(); }
+bool ItemHeld(HeldItem* out)
+{
+    if (!ItemHeldNow())
+        return false;
+    out->hash = g_itemHash.load(std::memory_order_relaxed);
+    out->cls = g_itemClass.load(std::memory_order_relaxed);
+    out->bone = g_itemBone.load(std::memory_order_relaxed);
+    out->parent = g_itemParent.load(std::memory_order_relaxed);
+    out->key = g_itemKey.load(std::memory_order_relaxed);
+    return out->hash != 0;
+}
+bool ItemAim() { return g_itemAim.load(std::memory_order_relaxed) && Fresh(); }
+
 // The session's line budget: kLineCap lines, then only NEW-class lines (kNewCap more).
 bool LogLine(bool isNew)
 {
@@ -3387,6 +3445,8 @@ void Clear()
     g_special.store(false, std::memory_order_relaxed);
     g_otherClass.store(0, std::memory_order_relaxed);
     g_count.store(0, std::memory_order_relaxed);
+    g_itemHeld.store(false, std::memory_order_relaxed); // (USABLE ITEMS IN THE HAND, 2026-12-24)
+    g_itemAim.store(false, std::memory_order_relaxed);
 }
 
 int StatFor(uint32_t off)
@@ -3561,6 +3621,267 @@ void InteractTrack(Running& r)
     r.iState = st;
 }
 
+// ITEM WATCH + USABLE ITEMS IN THE HAND (2026-12-24; settings.h kItemInHand; user: "Useable items attach themselves to the end of
+// our wrist without an offset ... the rocket launcher will play it's animation, I think the camera moves or something because I
+// can't actually see the launcher nor move it, then after some period of time it attaches to my wrist and my skeleton is back to
+// normal. I like that the animation plays but because it's reliant on my pressing a trigger to use it I would like to have it attach
+// to my hand after it's pulled out and be able to offset it so it is easier to aim (it does follow its aim tube to fire already).
+// But the bandages and stims work as intended. Anything not requiring a secondary press should work by just playing out the
+// animation and then returning to normal on end."). Why it went that way: the launcher's action waits for the trigger, so it ran
+// past the 20 s Use cut-off (kLongMs) -- the arms came back to the controllers then, the prop riding Prop_RightHand as animated.
+// Static (analysis/usable-items_*.txt; image base 0x7FF6174C0000; not yet seen live): the item-use actions share the base vtable
+// GRB.exe+484F8B0 (ctor GRB.exe+2287320, update vt+0xC0 GRB.exe+2301620); 4A274C8 / 4A27250 / 4A280A0 / 4995F80 wrap that update.
+// Their fields: +0x108 handle -> the animation component, +0x110 handle -> the owner entity, +0x118 handle -> the item's PROP
+// entity (refreshed from item vt+0x1F8; prop +0xB0 bit 54 = valid, bit 7 = hidden -- SetHidden GRB.exe+11BB510), +0x120 u64 item
+// id, +0x128 u8 STATE (SetState GRB.exe+2313B20), +0x12C float timer, +0x130 / +0x131 flags. States: 1 drawing (event 0x3D or 4 s
+// -> GRB.exe+22D3000: prop shown, 2) -> 2 (prop valid: vt+0x110, 3) -> 3 IN THE HAND (the base update has no timer: it waits) -> 9
+// fire (GRB.exe+22B4F90, from the item-aim input state on RT) -> 4 putting away (event or 4 s: prop hidden, finish). 4A280A0 /
+// 4995F80 = throwables (3 / 10 aim, throw, 5 -> 8), 4A27250 = a one-shot (3 -> 6). The item-aim input state (vtable
+// GRB.exe+4A273F8, update GRB.exe+34CF590) sets the weapon component's +0x3F9 = 1 (GRB.exe+2197420) from the draw to its exit and
+// waits for RT (action 4) in its mode 2: the press-to-use items. The component's +0x3C0 = the hands' item kind (8 = none; FindGun's
+// "busy"), +0x3C4 the previous kind.
+// Each frame (game thread) for each running action of the family: those fields, the prop's link (type, bone hash / index, parent)
+// and mesh id, and the component's +0x3C0 / +0x3C4 / +0x3F9 -- logged on every change (capped), with one CLASSIFIED line per use at
+// its end. An item goes IN THE HAND (kItemInHand, first-person profiles, on foot) when its kind -- the item profile's "This item":
+// Auto = class 4A274C8 with +0x3F9 set; forced In the hand; never with Full animation -- says press-to-use, and it has sat in state
+// 3 with its prop shown for kItemReadySeconds. Held, it no longer counts as Use (Publish: kKindItemHeld instead -- no arms to the
+// game, no full-animation boost) and the 20 s cut-off counts only the time it is not held; state 4 (put away), the prop hidden,
+// +0x3F9 cleared (Auto) or the action's end hand it back. Reads only: no game call, no write.
+constexpr uint32_t kItemFamily[] = {0x4A274C8, 0x4A27250, 0x4A280A0, 0x4995F80};
+constexpr uint32_t kItemAimClass = 0x4A274C8;
+constexpr uint32_t kPropRightHandHash = 0x53135E44; // (Prop_RightHand, bone 404 of 583)
+constexpr uintptr_t kItemMeshVt = 0x45E2BD0;        // (a mesh component: the hand item browser's kMeshVt)
+int g_itemLines = 0;
+constexpr int kItemLineCap = 800;
+bool ItemFamily(uint32_t off)
+{
+    for (uint32_t c : kItemFamily)
+        if (c == off)
+            return true;
+    return false;
+}
+struct WeaponComp
+{
+    bool have = false;
+    int kind = -1, prevKind = -1, aim = -1; // +0x3C0, +0x3C4, +0x3F9 (u8)
+};
+// The player's weapon component (FindGun's path: [[entity+0x90] + 8 * u16 [[entity+0xA8]+0x46]]).
+WeaponComp ReadWeaponComp(uintptr_t entity)
+{
+    WeaponComp w;
+    uintptr_t desc = 0, comps = 0, comp = 0;
+    unsigned short idx = 0xFFFF, count = 0;
+    if (!entity || !Read(entity + 0xA8, &desc) || desc < 0x10000 || !Read(desc + 0x46, &idx) || idx == 0xFFFF || !Read(entity + 0x90, &comps) ||
+        comps < 0x10000 || !Read(entity + 0x9A, &count) || idx >= count || !Read(comps + 8 * static_cast<uintptr_t>(idx), &comp) || comp < 0x10000)
+        return w;
+    unsigned char a = 0;
+    w.have = Read(comp + 0x3C0, &w.kind) && Read(comp + 0x3C4, &w.prevKind) && Read(comp + 0x3F9, &a);
+    w.aim = w.have ? a : -1;
+    return w;
+}
+struct ItemRead
+{
+    int state = -1;
+    float timer = 0.0f;
+    unsigned char f130 = 0, f131 = 0;
+    unsigned long long itemId = 0, meshId = 0;
+    uintptr_t prop = 0, parent = 0;
+    bool valid = false, hidden = true;
+    int linkType = -1;
+    uint32_t hash = 0;
+    short bone = -1;
+    bool Shown() const { return prop && valid && !hidden; }
+};
+void ReadItem(uintptr_t a, ItemRead* o)
+{
+    unsigned char st = 0xFF;
+    if (Read(a + 0x128, &st))
+        o->state = st;
+    Read(a + 0x12C, &o->timer);
+    Read(a + 0x130, &o->f130);
+    Read(a + 0x131, &o->f131);
+    Read(a + 0x120, &o->itemId);
+    o->prop = ResolveHandle(a + 0x118);
+    if (!o->prop)
+        return;
+    unsigned long long flags = 0;
+    if (Read(o->prop + 0xB0, &flags))
+    {
+        o->valid = ((flags >> 54) & 1) != 0;
+        o->hidden = ((flags >> 7) & 1) != 0;
+    }
+    uintptr_t link = 0;
+    if (Read(o->prop + 0x10, &link) && link && Read(link + 0x08, &o->linkType) && o->linkType == 2)
+    {
+        Read(link + 0x20, &o->hash);
+        Read(link + 0x24, &o->bone);
+        o->parent = ResolveHandle(link + 0x18);
+    }
+    uintptr_t list = 0;
+    unsigned short n = 0;
+    if (Read(o->prop + 0x90, &list) && list && Read(o->prop + 0x9A, &n))
+        for (unsigned i = 0; i < n && i < 64; ++i)
+        {
+            uintptr_t c = 0, vt = 0, rec = 0;
+            if (Read(list + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == Base() + kItemMeshVt && Read(c + 0x38, &rec) && rec &&
+                Read(rec + 0x10, &o->meshId) && o->meshId)
+                break;
+        }
+}
+const char* PropBoneName(uint32_t hash) { return hash == kPropRightHandHash ? "Prop_RightHand" : hash ? "?" : "none"; }
+void ItemLine(const char* fmt, ...)
+{
+    if (g_itemLines >= kItemLineCap)
+        return;
+    if (++g_itemLines == kItemLineCap)
+    {
+        BPVR_LOG("item watch: %d lines this session -- no more", kItemLineCap);
+        return;
+    }
+    char buf[900];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    BPVR_LOG("%s", buf);
+}
+// Each frame, every running item-use family action (Frame). wc = this frame's weapon component.
+void ItemTrack(Running& r, const WeaponComp& wc, unsigned long long now)
+{
+    if (!r.item)
+        return;
+    ItemRead it;
+    ReadItem(r.action, &it);
+    const bool shown = it.Shown();
+    // The item profile's key: the prop's mesh id; with none by state 3 (or 1.5 s in), the class (0x100000000 | its GRB.exe offset).
+    // (A mesh id seen after the class fallback was taken replaces it.)
+    if (!r.key || (it.meshId && (r.key >> 32) == 1 && r.key != it.meshId))
+    {
+        if (it.meshId)
+            r.key = it.meshId;
+        else if (it.state >= 3 || now - r.since >= 1500)
+            r.key = 0x100000000ull | r.off;
+        if (r.key)
+            settings::SetActiveItem(r.key);
+    }
+    if (it.meshId)
+        r.meshId = it.meshId;
+    r.itemId = it.itemId;
+    if (wc.aim == 1)
+        r.aimSeen = true;
+    char ctx[300];
+    auto context = [&]() {
+        snprintf(ctx, sizeof(ctx), "timer +0x12C %.2f, flags +0x130 %u +0x131 %u | prop %p %s%s, link type %d bone %d %s (hash %08X)%s | mesh id %llX, item id %llX | "
+                 "weapon comp +0x3C0 %d +0x3C4 %d +0x3F9 %d",
+                 it.timer, it.f130, it.f131, reinterpret_cast<void*>(it.prop), it.valid ? "valid" : "not valid", it.hidden ? " hidden" : " shown", it.linkType,
+                 it.bone, PropBoneName(it.hash), it.hash, it.parent ? "" : " (no parent)", it.meshId, it.itemId, wc.kind, wc.prevKind, wc.aim);
+    };
+    if (it.state != r.itState)
+    {
+        context();
+        ItemLine("item watch: GRB.exe+%X (action %p) state %d -> %d at %llu ms (%llu ms in %d) -- %s", r.off, reinterpret_cast<void*>(r.action), r.itState, it.state,
+                 now - r.since, r.stateAt ? now - r.stateAt : 0ull, r.itState, ctx);
+        r.itState = it.state;
+        r.stateAt = now;
+        if (it.state >= 0 && it.state < 32)
+            r.seenStates |= 1u << it.state;
+        if (r.seqN < 12)
+            r.seq[r.seqN++] = it.state;
+        if (it.state == 9)
+            r.fired = true;
+    }
+    else if (wc.aim != r.lastAim || wc.kind != r.lastKind || (shown ? 1 : 0) != r.lastShown || it.hash != r.hash || it.bone != r.bone || it.prop != r.prop)
+    {
+        context();
+        ItemLine("item watch: GRB.exe+%X (action %p) state %d, %llu ms in: changed -- %s", r.off, reinterpret_cast<void*>(r.action), it.state, now - r.since, ctx);
+    }
+    r.lastAim = wc.aim;
+    r.lastKind = wc.kind;
+    r.lastShown = shown ? 1 : 0;
+    r.hash = it.hash;
+    r.bone = it.bone;
+    r.prop = it.prop;
+    r.parent = it.parent;
+    r.linkType = it.linkType;
+    // IN THE HAND: the verdict.
+    const int kind = std::clamp(settings::kItemKind, 0, 2);
+    const unsigned long long readyMs = static_cast<unsigned long long>(std::max(0.0f, settings::kItemReadySeconds) * 1000.0f);
+    const char* why = nullptr;
+    if (!settings::kItemInHand)
+        why = "Press-to-use items in your hand is off";
+    else if (!settings::FirstPersonFeatures())
+        why = "third person";
+    else if (vehicle::CurrentPhase() != vehicle::Phase::None || settings::gInVehicle)
+        why = "in a vehicle";
+    else if (kind == 2)
+        why = "this item's kind is Full animation";
+    else if (kind == 0 && r.off != kItemAimClass)
+        why = "Auto: not the item-aim class 4A274C8";
+    else if (kind == 0 && wc.aim != 1 && !(r.held && wc.aim != 0))
+        why = "Auto: the weapon component's +0x3F9 (item aim) is not set";
+    else if (!shown)
+        why = "its prop is not shown";
+    else if (!r.held && it.state != 3)
+        why = "not in state 3 (in the hand)";
+    else if (r.held && it.state != 3 && it.state != 9)
+        why = "left states 3 / 9";
+    else if (!r.held && now - r.stateAt < readyMs)
+        why = "waiting the ready time";
+    const bool want = !why;
+    if (want != r.held)
+    {
+        context();
+        if (want)
+        {
+            r.held = r.everHeld = true;
+            r.heldAt = now;
+            ItemLine("item watch: IN THE HAND -- GRB.exe+%X (action %p) item %llX (%s), state %d for %llu ms: arms to the controllers, the prop's bone onto the "
+                     "weapon hand -- %s",
+                     r.off, reinterpret_cast<void*>(r.action), r.key, kind == 1 ? "forced: In the hand" : "Auto: +0x3F9 set", it.state, now - r.stateAt, ctx);
+        }
+        else
+        {
+            r.held = false;
+            r.heldMs += now - r.heldAt;
+            r.useSince = now; // (the put-away's full animation gets its own 20 s)
+            ItemLine("item watch: back to the game -- GRB.exe+%X (action %p) item %llX: %s (held %llu ms) -- %s", r.off, reinterpret_cast<void*>(r.action), r.key, why,
+                     now - r.heldAt, ctx);
+        }
+    }
+    // (why it was not taken, once per use: at state 3 past the ready time)
+    if (!r.held && !r.everHeld && why && !r.whyLogged && it.state == 3 && now - r.stateAt >= readyMs && strcmp(why, "waiting the ready time") != 0)
+    {
+        r.whyLogged = true;
+        ItemLine("item watch: GRB.exe+%X (action %p) item %llX in state 3 for %llu ms, not taken into the hand: %s", r.off, reinterpret_cast<void*>(r.action), r.key,
+                 now - r.stateAt, why);
+    }
+    if (why && it.state == 3 && strcmp(why, "waiting the ready time") != 0) // (the reason that mattered: the one in the hand state)
+        r.why = why;
+}
+// The use's one CLASSIFIED line (End).
+void ItemSummary(const Running& r, unsigned long long now)
+{
+    if (!r.item)
+        return;
+    char seq[64];
+    size_t u = 0;
+    seq[0] = 0;
+    for (int i = 0; i < r.seqN && u + 6 < sizeof(seq); ++i)
+    {
+        const int w = snprintf(seq + u, sizeof(seq) - u, "%s%d", i ? ">" : "", r.seq[i]);
+        u = w > 0 ? std::min(sizeof(seq) - 1, u + static_cast<size_t>(w)) : u;
+    }
+    const unsigned long long held = r.heldMs + (r.held ? now - r.heldAt : 0ull);
+    const char* verdict = r.everHeld ? "PRESS-TO-USE: held in the hand"
+                          : r.aimSeen && r.off == kItemAimClass ? "press-to-use by the flag, but not held"
+                          : r.off == 0x4A280A0 || r.off == 0x4995F80 ? "THROWABLE: full animation"
+                                                                     : "ONE-SHOT: full animation";
+    ItemLine("item watch: CLASSIFIED GRB.exe+%X [%s] item %llX (mesh id %llX, item id %llX): states %s, +0x3F9 seen %d, fired %d, prop bone %d %s (hash %08X, link type %d), "
+             "held %llu ms of %llu ms -> %s%s%s",
+             r.off, ClassName(r.off), r.key, r.meshId, r.itemId, r.seqN ? seq : "none", r.aimSeen ? 1 : 0, r.fired ? 1 : 0, r.bone, PropBoneName(r.hash), r.hash,
+             r.linkType, held, now - r.since, verdict, !r.everHeld && r.why ? " -- not held: " : "", !r.everHeld && r.why ? r.why : "");
+}
+
 // The running (state 1) actions a manager lists: its +0x20 list and the three at +0x78 / +0x88 / +0x98. out = nullptr: only counted.
 int ScanManager(uintptr_t mgr, Cur* out, int cap)
 {
@@ -3680,6 +4001,7 @@ void Start(const Running& r, unsigned long long now)
 
 void End(const Running& r, unsigned long long now)
 {
+    ItemSummary(r, now); // (ITEM WATCH, 2026-12-24: an item use's CLASSIFIED line)
     if (r.stat < 0)
         return;
     Stat& st = g_stats[r.stat];
@@ -3725,14 +4047,22 @@ void Publish(unsigned long long now)
             // full-animation boost (kHbAnimBoostInteract) nor "Interacting: arms to the game" (UseArmsShare) follows it.)
             if (st.kind == kKindInteract && r.interact && r.autoPick)
                 continue;
-            if (now - r.since >= kLongMs)
+            // (USABLE ITEMS IN THE HAND, 2026-12-24: a press-to-use item in the hand is not a Use -- the arms are ours, no boost)
+            if (r.held)
+            {
+                mask |= kKindItemHeld;
+                continue;
+            }
+            // (2026-12-24: from useSince -- the start, or the moment a held item was handed back -- so holding an item doesn't spend
+            // its put-away's full animation)
+            if (now - r.useSince >= kLongMs)
             {
                 if (!st.longLogged)
                 {
                     st.longLogged = true;
                     if (LogLine(false))
                         BPVR_LOG("action watch: GRB.exe+%X [%s: %s] has run %llu s -- no longer counted for full animation (logged once per class)", st.off,
-                                 KindName(st.kind), st.name, (now - r.since) / 1000);
+                                 KindName(st.kind), st.name, (now - r.useSince) / 1000);
                 }
                 continue;
             }
@@ -3900,8 +4230,57 @@ void Frame(uintptr_t entity, uintptr_t comps, unsigned count)
             continue;
         Running& r = g_running[g_runningN++];
         r = Running{cur[k].action, cur[k].off, StatFor(cur[k].off), now, false, false, -1};
+        r.useSince = now;
+        r.item = ItemFamily(r.off); // (ITEM WATCH, 2026-12-24)
         Start(r, now);
         InteractStart(r, now); // (AUTO PICKUP, 2026-12-23: the interaction family's verdict, fields and the no-animation write)
+    }
+    // ITEM WATCH + USABLE ITEMS IN THE HAND (2026-12-24): each item-use action's fields and verdict, then what the item drive and the
+    // camera hold read (the first held item; an item aiming = a family action running with +0x3F9 set).
+    {
+        bool anyItem = false;
+        for (int i = 0; i < g_runningN && !anyItem; ++i)
+            anyItem = g_running[i].item;
+        const WeaponComp wc = anyItem ? ReadWeaponComp(entity) : WeaponComp{};
+        const Running* heldR = nullptr;
+        for (int i = 0; i < g_runningN; ++i)
+        {
+            Running& r = g_running[i];
+            if (!r.item)
+                continue;
+            ItemTrack(r, wc, now);
+            if (r.held && !heldR)
+                heldR = &r;
+        }
+        if (heldR)
+        {
+            g_itemHash.store(heldR->hash, std::memory_order_relaxed);
+            g_itemBone.store(heldR->bone, std::memory_order_relaxed);
+            g_itemParent.store(heldR->parent, std::memory_order_relaxed);
+            g_itemKey.store(heldR->key, std::memory_order_relaxed);
+            g_itemClass.store(heldR->off, std::memory_order_relaxed);
+        }
+        g_itemHeld.store(heldR != nullptr, std::memory_order_relaxed);
+        g_itemAim.store(anyItem && wc.aim == 1, std::memory_order_relaxed);
+        // (the "Press-to-use items in your hand" row's note)
+        static int noteState = -1;
+        static unsigned long long noteKey = 0;
+        static bool noteOn = false; // (2026-12-24, review fix: the idle text follows the row's own toggle too)
+        const int ns = heldR ? 2 : anyItem ? 1 : 0;
+        const unsigned long long nk = heldR ? heldR->key : 0;
+        const bool on = settings::kItemInHand;
+        if (ns != noteState || nk != noteKey || on != noteOn)
+        {
+            noteState = ns;
+            noteKey = nk;
+            noteOn = on;
+            if (ns == 2)
+                snprintf(settings::gItemNote, sizeof(settings::gItemNote), "now: item %llX in your hand", nk);
+            else if (ns == 1)
+                snprintf(settings::gItemNote, sizeof(settings::gItemNote), "now: an item in use (game animation)");
+            else
+                snprintf(settings::gItemNote, sizeof(settings::gItemNote), "%s", settings::kItemInHand ? "ready: the item profile below" : "off");
+        }
     }
     Publish(now);
     Summary(now);
@@ -17390,7 +17769,11 @@ float UseArmsShare(const IkShared& s)
             else if (state == 2)
                 BPVR_LOG("using items: arms kept -- %s (GRB.exe+%X %s)", held, cls, actionwatch::ClassName(cls));
             else
-                BPVR_LOG("using items: arms back to the controllers (%s; the game's share %.2f, blend %.2f s)", lastState == 2 ? "were kept" : "item use over", w, T);
+                BPVR_LOG("using items: arms back to the controllers (%s; the game's share %.2f, blend %.2f s)",
+                         lastState == 2                                   ? "were kept"
+                         : (kinds & actionwatch::kKindItemHeld) != 0 ? "the item is in the hand (USABLE ITEMS)" // (2026-12-24)
+                                                                          : "item use over",
+                         w, T);
         }
         lastState = state;
         lastHeld = held;
@@ -17401,6 +17784,8 @@ float UseArmsShare(const IkShared& s)
         snprintf(settings::gUseArmsNote, sizeof(settings::gUseArmsNote), "now: the game's arms %.0f%%", w * 100.0f);
     else if (held)
         snprintf(settings::gUseArmsNote, sizeof(settings::gUseArmsNote), "kept: %s", held);
+    else if (kinds & actionwatch::kKindItemHeld) // (USABLE ITEMS IN THE HAND, 2026-12-24)
+        snprintf(settings::gUseArmsNote, sizeof(settings::gUseArmsNote), "yours: a press-to-use item is in the hand");
     else
         snprintf(settings::gUseArmsNote, sizeof(settings::gUseArmsNote), "ready (LB item use / throw)");
     return w;
@@ -21756,23 +22141,199 @@ uintptr_t AimDescHook(void* object, uintptr_t owner, uintptr_t* descriptor, void
     // SHOULDER SWAP CAMERA (settings::kHoldShoulderCamera): the first hip behavior this chooser answers is the
     // right-shoulder one (the game starts there); a different hip answer is the other shoulder's (live 09:30: each RB press
     // switched 16143085AA0 <-> 16142FCCE00 while the animation root moved ~25 cm sideways). Kept at the right one.
+    // KNOWN HIP BEHAVIORS (2026-12-24): every descriptor this chooser answered as a hip one while no item aimed (the game has
+    // several: cover, crouch, sprint, each shoulder -- live 22:11:25-26 switched A420 <-> 1040 within 265 ms), for Cancel item aim camera.
+    static std::atomic<uintptr_t> hipKnown[8] = {};
+    static std::atomic<unsigned long long> hipKnownAt[8] = {}; // (when each was learnt, ms)
+    static std::atomic<unsigned> hipKnownNext{0};
+    static std::atomic<bool> hipNew{false};
+    const auto knownHip = [](uintptr_t d) {
+        for (auto& k : hipKnown)
+            if (d && k.load(std::memory_order_relaxed) == d)
+                return true;
+        return false;
+    };
+    // ITEM-AIM BEHAVIORS (2026-12-24, review fix): every descriptor the chooser answered while an item aimed (in ANY profile) and
+    // that was not a known hip one then, plus any dropped as "learnt just before an item aim" -- never learnt as hip (nor as
+    // g_aimDescHip) afterwards. Without this the launcher's behavior was learnt as a hip one whenever no item aim was seen at that
+    // moment (Third Person, where the camera hold is off; the watch's 250 ms freshness running out; the game still answering it for
+    // a few frames after the aim ends) and was then passed on -- and held to -- on every later launcher use, for the rest of the
+    // session. A hip behavior seen for the FIRST time during an item aim (say a first crouch while the launcher aims) lands here too;
+    // it is freed (and learnt as hip) once picked as a hip one with no item aim for 1 s straight (below). Only kept with
+    // Cancel item aim camera on.
+    static std::atomic<uintptr_t> itemSeen[8] = {};
+    static std::atomic<unsigned> itemSeenNext{0};
+    const auto seenItem = [](uintptr_t d) {
+        for (auto& k : itemSeen)
+            if (d && k.load(std::memory_order_relaxed) == d)
+                return true;
+        return false;
+    };
+    const auto addItemSeen = [&seenItem](uintptr_t d) {
+        if (!d || seenItem(d))
+            return;
+        for (auto& k : itemSeen)
+        {
+            uintptr_t expected = 0;
+            if (k.compare_exchange_strong(expected, d, std::memory_order_relaxed))
+                return;
+        }
+        itemSeen[itemSeenNext.fetch_add(1, std::memory_order_relaxed) % 8].store(d, std::memory_order_relaxed);
+    };
+    // (2026-12-24, review fix: the item-aim exclusion expires -- an item one picked as a hip one with no item aim for 1 s straight
+    // is a real hip one after all (a first crouch seen while the launcher aimed) and is learnt then; the launcher's own pick only
+    // lingers a few frames after the aim ends. With Cancel item aim camera off none of this bookkeeping runs: Cancel ADS camera
+    // and Hold shoulder camera learn exactly as before.)
+    static std::atomic<uintptr_t> itemFreeCand{0};
+    static std::atomic<unsigned long long> itemFreeSince{0};
+    static std::atomic<uintptr_t> hipPrev{0}, itemHip{0};
+    static std::atomic<unsigned long long> hipAt{0};
+    static std::atomic<bool> itemWas{false};
+    const bool itemTrack = settings::kCancelItemCamera;
+    const unsigned long long nowMs = GetTickCount64();
+    // (2026-12-24, review fix: the learning below and the start of an item aim use the UN-gated flag -- the watch publishes it in
+    // every profile, Third Person every 50 ms within its 250 ms freshness -- so a Third Person launcher aim is not learnt as a hip
+    // one; only the camera hold itself is first-person, itemAim. itemAimTrack: the same, only while Cancel item aim camera is on.)
+    const bool itemAimAny = actionwatch::ItemAim();
+    const bool itemAim = itemAimAny && settings::FirstPersonFeatures();
+    const bool itemAimTrack = itemAimAny && itemTrack;
     static uintptr_t rightFor = 0;
     if (rightFor != reinterpret_cast<uintptr_t>(object))
     {
         rightFor = reinterpret_cast<uintptr_t>(object);
         g_aimDescRight.store(0, std::memory_order_relaxed);
+        for (auto& k : hipKnown)
+            k.store(0, std::memory_order_relaxed);
+        for (auto& k : hipKnownAt)
+            k.store(0, std::memory_order_relaxed);
+        for (auto& k : itemSeen)
+            k.store(0, std::memory_order_relaxed);
+        hipNew.store(false, std::memory_order_relaxed);
+        // (2026-12-24, review fix: nothing of the old chooser object -- possibly freed -- may become a hold target)
+        hipPrev.store(0, std::memory_order_relaxed);
+        itemHip.store(0, std::memory_order_relaxed);
+        hipAt.store(0, std::memory_order_relaxed);
+        itemWas.store(false, std::memory_order_relaxed);
+        itemFreeCand.store(0, std::memory_order_relaxed);
+        itemFreeSince.store(0, std::memory_order_relaxed);
     }
-    if (!ads && picked && !g_aimDescRight.load(std::memory_order_relaxed))
+    // The item-aim exclusion expiring (see above): the same item one picked, not ADS, no item aim, for 1 s straight.
+    if (itemTrack && !ads && picked && !itemAimAny && seenItem(picked))
+    {
+        if (itemFreeCand.exchange(picked, std::memory_order_relaxed) != picked)
+            itemFreeSince.store(nowMs, std::memory_order_relaxed);
+        else if (nowMs - itemFreeSince.load(std::memory_order_relaxed) >= 1000)
+        {
+            for (auto& k : itemSeen)
+                if (k.load(std::memory_order_relaxed) == picked)
+                    k.store(0, std::memory_order_relaxed);
+            itemFreeCand.store(0, std::memory_order_relaxed);
+            static std::atomic<int> freeLogs{0};
+            if (freeLogs.fetch_add(1) < 20)
+                BPVR_LOG("item aim camera: %p picked as a hip one with no item aim for 1 s -> no longer an item one (learnt as hip)",
+                         reinterpret_cast<void*>(picked));
+        }
+    }
+    else
+        itemFreeCand.store(0, std::memory_order_relaxed);
+    // (item one: excluded from learning only while Cancel item aim camera is on)
+    const bool pickedItem = itemTrack && seenItem(picked);
+    // (2026-12-24, review fix: the right-shoulder one is never learnt from an item aim's pick either)
+    if (!ads && picked && !itemAimTrack && !pickedItem && !g_aimDescRight.load(std::memory_order_relaxed))
         g_aimDescRight.store(picked, std::memory_order_relaxed);
     const uintptr_t right = g_aimDescRight.load(std::memory_order_relaxed);
     const bool swapped = settings::kHoldShoulderCamera && right && picked && !ads && picked != right;
+    // CANCEL ITEM AIM CAMERA (settings::kCancelItemCamera; 2026-12-24, USABLE ITEMS IN THE HAND, user: "I think the camera moves or
+    // something because I can't actually see the launcher nor move it"). Static (analysis/usable-items_aimmode.txt, _77c_aim.txt):
+    // the item-aim input state latches aim request 5 (aim interface vt+0x688(5), GRB.exe+36EA9C0) for its whole life, the likely
+    // cause of this chooser answering a launcher behavior -- with ADS not asked, so it was "passed on" AND learnt as the hip one.
+    // While an item aims (actionwatch::ItemAim: an item-use family action with the weapon component's +0x3F9 set): the hip one is
+    // not learnt, KNOWN hip behaviors (seen as hip while no item aimed) pass and become the one to hold (cover, crouch, sprint while
+    // the launcher aims stay the game's), and any other answer is replaced with the last hip one. At the start: every hip one learnt
+    // within the last 500 ms is forgotten as hip and kept as an item one (the launcher's pick can land a frame before the watch sees
+    // the flag), then the current hip one, else the one before it, else the right-shoulder one -- whichever is not an item one (see
+    // ITEM-AIM BEHAVIORS above). (2026-12-24: was any change within 500 ms, which pinned a stale cover/crouch/sprint hip one for the
+    // whole aim; then only a change to a new one, which missed a pick learnt in Third Person.) LT during it is still Cancel ADS camera's, held to
+    // the same one. Logged per change (60 a session). (Atomics: the chooser runs on more than one thread.)
+    if (itemAimTrack && !itemWas.exchange(true, std::memory_order_relaxed))
+    {
+        // Every hip one learnt within the last 500 ms is the item's own (its pick can land before the watch sees the flag):
+        // forgotten as hip and remembered as an item one. (Was: only the last change, and only when it was to a new one.)
+        for (int i = 0; i < 8; ++i)
+        {
+            const unsigned long long at = hipKnownAt[i].load(std::memory_order_relaxed);
+            const uintptr_t d = hipKnown[i].load(std::memory_order_relaxed);
+            if (d && at && nowMs >= at && nowMs - at < 500)
+            {
+                hipKnown[i].store(0, std::memory_order_relaxed);
+                hipKnownAt[i].store(0, std::memory_order_relaxed);
+                addItemSeen(d);
+            }
+        }
+        // The one to hold to: the current hip one, else the one before it, else the right-shoulder one -- never an item one.
+        const uintptr_t prev = hipPrev.load(std::memory_order_relaxed);
+        const uintptr_t rightNow = g_aimDescRight.load(std::memory_order_relaxed);
+        itemHip.store(hip && !seenItem(hip) ? hip : prev && !seenItem(prev) ? prev : rightNow && !seenItem(rightNow) ? rightNow : 0,
+                      std::memory_order_relaxed);
+    }
+    else if (!itemAimTrack)
+        itemWas.store(false, std::memory_order_relaxed);
+    if (itemAimTrack && picked && !knownHip(picked))
+        addItemSeen(picked);
+    const bool itemKnownHip = itemAim && picked && knownHip(picked);
+    if (itemKnownHip)
+        itemHip.store(picked, std::memory_order_relaxed);
+    const uintptr_t itemTo = itemHip.load(std::memory_order_relaxed);
+    const bool itemCancel = settings::kCancelItemCamera && itemAim && itemTo;
+    const bool itemHold = itemCancel && picked && picked != itemTo && !itemKnownHip;
     // (2026-12-23, user: "restore the regular shooting behavior when it third person": the ADS camera is the game's in Third Person)
-    const bool hold = (settings::kCancelAdsCamera && settings::FirstPersonFeatures() && ads && hip && picked && picked != hip) || swapped;
-    const uintptr_t holdTo = settings::kHoldShoulderCamera && right ? right : hip;
-    if (!ads && picked)
+    const bool hold = (settings::kCancelAdsCamera && settings::FirstPersonFeatures() && ads && hip && picked && picked != hip) || swapped || itemHold;
+    const uintptr_t holdTo = itemCancel ? itemTo : settings::kHoldShoulderCamera && right ? right : hip;
+    if (!ads && picked && !itemAimTrack && !pickedItem) // (2026-12-24: never while an item aims in any profile, nor an item one -- with Cancel item aim camera on)
+    {
+        if (picked != hip)
+        {
+            hipPrev.store(hip, std::memory_order_relaxed);
+            hipAt.store(nowMs, std::memory_order_relaxed);
+            hipNew.store(!knownHip(picked), std::memory_order_relaxed);
+        }
+        if (!knownHip(picked))
+        {
+            bool stored = false;
+            for (int i = 0; i < 8; ++i)
+            {
+                uintptr_t expected = 0;
+                if (hipKnown[i].compare_exchange_strong(expected, picked, std::memory_order_relaxed))
+                {
+                    hipKnownAt[i].store(nowMs, std::memory_order_relaxed);
+                    stored = true;
+                    break;
+                }
+            }
+            if (!stored) // (all 8 taken: the oldest slot in turn)
+            {
+                const unsigned slot = hipKnownNext.fetch_add(1, std::memory_order_relaxed) % 8;
+                hipKnown[slot].store(picked, std::memory_order_relaxed);
+                hipKnownAt[slot].store(nowMs, std::memory_order_relaxed);
+            }
+        }
         g_aimDescHip.store(picked, std::memory_order_relaxed);
-    else if (ads && picked && hip && picked != hip)
+    }
+    else if (ads && picked && hip && picked != hip && !itemAimTrack && !pickedItem) // (2026-12-24: nor the ADS one while an item aims)
         g_aimDescAds.store(picked, std::memory_order_relaxed);
+    if (itemAim)
+    {
+        static std::atomic<uintptr_t> itemLast{0};
+        static std::atomic<int> itemLogs{0};
+        if (itemLast.exchange(picked, std::memory_order_relaxed) != picked && itemLogs.fetch_add(1) < 60)
+            BPVR_LOG("item aim camera: the game picks %p while an item aims (ADS asked %d; the item's hip one %p) -> %s", reinterpret_cast<void*>(picked), ads ? 1 : 0,
+                     reinterpret_cast<void*>(itemTo),
+                     itemHold                       ? "HELD at the item's hip one"
+                     : itemKnownHip                 ? "a known hip one (passed on, now the one held to)"
+                     : picked == itemTo             ? "already the hip one"
+                     : !settings::kCancelItemCamera ? "passed on (Cancel item aim camera off)"
+                                                    : "passed on");
+    }
     const uintptr_t last = g_aimDescLast.exchange(picked, std::memory_order_relaxed);
     if (picked != last)
     {
@@ -23072,6 +23633,192 @@ void PhoneDriveCallback(IkShared& s, uintptr_t owner, const float frameRot[4], c
     }
 }
 
+// USABLE ITEMS IN THE HAND -- THE ITEM DRIVE (2026-12-24; settings.h kItemInHand / kItemOffsetCm / kItemRotDeg; user: "I would like to
+// have it attach to my hand after it's pulled out and be able to offset it so it is easier to aim (it does follow its aim tube to fire
+// already)"). While actionwatch says an item is IN THE HAND (ItemHeld: fresh, held -- ITEM WATCH), the bone its prop hangs from (the
+// prop's link: type 2, parent = our animated owner; a LEAF whose parent is a hand bone -- expected Prop_RightHand, 0x53135E44) gets
+//     model = the weapon hand (as the arm IK left it) x (that bone's own local under its hand, as animated) x the item offset
+// (the item profile's offset in the bone's own axes; x, yaw and roll mirrored with the weapon in the left hand, as the gun's), so
+// offsets of 0 on the right hand = where the game's animation holds it on the hand, now on the controller. With the weapon in the
+// left hand the prop moves to the left hand with the same local (UNTESTED: the left hand's axes may want an offset). The engine
+// places the prop entity from the pose after point 6, as the gun. The PHONE DRIVE's pattern: after every edit of ours (HookedPoint),
+// mirrored into [owner+0x200], the game's own local saved at the first write since the last put-back and put back at the frame
+// callback (RestoreItemBone, from RestoreGunBone: every place the gun's bone goes back). Not while phonewatch drives a bone (the
+// phone / hand item browser own Prop_*Hand then). No game call; writes only our pose copy as the gun drive does.
+struct ItemDrive
+{
+    uintptr_t owner = 0;
+    int savedBone = -1;                   // >= 0: saved holds that bone's own local, to put back
+    float saved[8] = {}, written[8] = {};
+    unsigned long long key = 0;
+    int writes = 0, logs = 0;
+    bool active = false;                  // (a held item: between its ON and off lines)
+    const char* lastWhy = nullptr;
+};
+ItemDrive g_itemDrive; // under g_ikMutex
+std::atomic<bool> g_itemDriveActive{false};
+
+// The saved bone's own local back where our write is still there (re-animated = the game's already). Holds g_ikMutex. True: put back.
+bool RestoreItemBone(IkShared& s)
+{
+    if (g_itemDrive.savedBone < 0)
+        return false;
+    const int b = g_itemDrive.savedBone;
+    if (!s.owner || g_itemDrive.owner != s.owner)
+    {
+        g_itemDrive.savedBone = -1; // (another owner: the old one may be freed -- forgotten unwritten)
+        return false;
+    }
+    uintptr_t pose = 0;
+    PoseHeader h;
+    float cur[8];
+    if (!Read(s.owner + 0x1F8, &pose) || !ReadExactPose(pose, &h) || b >= h.count || !ReadBytes(h.bones + 0x20 * static_cast<uintptr_t>(b), cur, sizeof(cur)))
+        return false; // (kept: the next callback tries again)
+    g_itemDrive.savedBone = -1;
+    float d = 0.0f;
+    for (int k = 0; k < 8; ++k)
+        d += std::fabs(cur[k] - g_itemDrive.written[k]);
+    return d < 1e-5f && WriteBytes(h.bones + 0x20 * static_cast<uintptr_t>(b), g_itemDrive.saved, sizeof(g_itemDrive.saved));
+}
+
+// HookedPoint, point 6, after every edit of ours (an animation worker): only while an item is held or was last frame.
+void ItemDrivePoint6()
+{
+    actionwatch::HeldItem req;
+    const bool held = actionwatch::ItemHeld(&req);
+    std::lock_guard<std::mutex> lock(g_ikMutex);
+    IkShared& s = g_ik;
+    auto skip = [&](const char* why) {
+        if (why != g_itemDrive.lastWhy && g_itemDrive.logs < 200)
+        {
+            ++g_itemDrive.logs;
+            BPVR_LOG("item drive: not driven -- %s (item %llX, bone %d hash %08X)", why, req.key, req.bone, req.hash);
+        }
+        g_itemDrive.lastWhy = why;
+    };
+    if (!held)
+    {
+        if (g_itemDrive.active && g_itemDrive.logs < 200)
+        {
+            ++g_itemDrive.logs;
+            BPVR_LOG("item drive: off -- item %llX back to the game (%d writes)", g_itemDrive.key, g_itemDrive.writes);
+        }
+        g_itemDrive.active = false;
+        g_itemDrive.lastWhy = nullptr;
+        g_itemDriveActive.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (!g_itemDrive.active || g_itemDrive.key != req.key)
+    {
+        g_itemDrive.active = true;
+        g_itemDrive.key = req.key;
+        g_itemDrive.writes = 0;
+        g_itemDrive.lastWhy = nullptr;
+        g_itemDriveActive.store(true, std::memory_order_relaxed);
+    }
+    if (!settings::kItemInHand || !settings::FirstPersonFeatures() || settings::kThirdPersonMode)
+        return skip("off / third person");
+    if (phonewatch::DriveActive())
+        return skip("the phone watch / hand item browser drives a hand bone");
+    const int n = static_cast<int>(s.parents.size());
+    if (!s.owner || req.parent != s.owner)
+        return skip("the prop's link is not on our skeleton (its parent is not our animated owner)");
+    if (static_cast<int>(s.boneHash.size()) != n || static_cast<int>(s.desc.size()) != n)
+        return skip("no skeleton record yet");
+    int b = req.bone >= 0 && req.bone < n && s.boneHash[req.bone] == req.hash ? req.bone : -1;
+    for (int i = 0; b < 0 && i < n; ++i)
+        if (s.boneHash[i] == req.hash)
+            b = i;
+    if (b <= 0 || b >= n || s.parents[b] == 0xFFFF || s.parents[b] >= n || s.desc[b] != 0)
+        return skip("its link bone is not a leaf of our skeleton");
+    const int p = s.parents[b];
+    if (p != s.hand[0] && p != s.hand[1])
+        return skip("its link bone does not hang from a hand bone");
+    const int ws = std::clamp(s.weaponSide, 0, 1);
+    const int hb = s.hand[ws];
+    if (hb <= 0 || hb >= n)
+        return skip("no weapon hand bone");
+    const bool zero = settings::kItemOffsetCm[0] == 0.0f && settings::kItemOffsetCm[1] == 0.0f && settings::kItemOffsetCm[2] == 0.0f &&
+                      settings::kItemRotDeg[0] == 0.0f && settings::kItemRotDeg[1] == 0.0f && settings::kItemRotDeg[2] == 0.0f;
+    if (zero && p == hb)
+        return skip("no offset and already on the weapon hand: as the game holds it, on the controller's hand");
+    uintptr_t pose = 0;
+    PoseHeader h;
+    if (!Read(s.owner + 0x1F8, &pose) || !ReadExactPose(pose, &h) || h.count != n || !h.Global())
+        return skip("pose unreadable");
+    static std::vector<float> raw, model;
+    raw.resize(static_cast<size_t>(n) * 8);
+    if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
+        return skip("pose unreadable");
+    // (another bone still saved -- the item's bone changed between a point 6 and its callback: that one back first)
+    if (g_itemDrive.savedBone >= 0 && (g_itemDrive.savedBone != b || g_itemDrive.owner != s.owner))
+    {
+        RestoreItemBone(s);
+        if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
+            return skip("pose unreadable");
+    }
+    float game[8];
+    if (g_itemDrive.savedBone >= 0) // (still not put back: an unreadable pose at the callback -- our write is there, the game's is saved)
+    {
+        if (g_itemDrive.savedBone != b || g_itemDrive.owner != s.owner)
+            return skip("an earlier write not put back yet");
+        // (2026-12-24: only while our write is still there -- a bone the game re-animated since (its local != ours) holds this frame's
+        // animation: taken as the game's and saved again, so the prop does not freeze at an old frame while callbacks fail)
+        float d = 0.0f;
+        for (int k = 0; k < 8; ++k)
+            d += std::fabs(raw[8 * static_cast<size_t>(b) + k] - g_itemDrive.written[k]);
+        if (d < 1e-5f)
+            memcpy(game, g_itemDrive.saved, sizeof(game));
+        else
+        {
+            memcpy(game, &raw[8 * static_cast<size_t>(b)], sizeof(game));
+            memcpy(g_itemDrive.saved, game, sizeof(g_itemDrive.saved));
+        }
+    }
+    else
+        memcpy(game, &raw[8 * static_cast<size_t>(b)], sizeof(game));
+    WalkParents(s.parents, raw, &model);
+    const float mir = ws == 0 ? -1.0f : 1.0f;
+    Xf off;
+    off.p[0] = mir * settings::kItemOffsetCm[0] * 0.01f;
+    off.p[1] = settings::kItemOffsetCm[1] * 0.01f;
+    off.p[2] = settings::kItemOffsetCm[2] * 0.01f;
+    QEuler(settings::kItemRotDeg[0], mir * settings::kItemRotDeg[2], mir * settings::kItemRotDeg[1], off.q); // about X, Z, Y (the gun's order)
+    const Xf hand = XfOf(&model[8 * static_cast<size_t>(hb)], &model[8 * static_cast<size_t>(hb) + 4]);
+    const Xf target = XfMul(XfMul(hand, XfOf(game, game + 4)), off);
+    const Xf parent = XfOf(&model[8 * static_cast<size_t>(p)], &model[8 * static_cast<size_t>(p) + 4]);
+    const Xf local = XfMul(XfInv(parent), target);
+    if (g_itemDrive.savedBone < 0)
+    {
+        memcpy(g_itemDrive.saved, game, sizeof(g_itemDrive.saved));
+        g_itemDrive.savedBone = b;
+        g_itemDrive.owner = s.owner;
+    }
+    WriteLocalPos(h.bones, raw, b, local.p);
+    WriteLocalRot(h.bones, raw, b, local.q);
+    memcpy(g_itemDrive.written, &raw[8 * static_cast<size_t>(b)], sizeof(g_itemDrive.written));
+    if (g_itemDrive.writes++ == 0 && g_itemDrive.logs < 200)
+    {
+        ++g_itemDrive.logs;
+        BPVR_LOG("item drive: ON -- item %llX (class GRB.exe+%X): bone %d (hash %08X%s) under the %s hand, onto the %s (weapon) hand, offset %.1f / %.1f / %.1f cm, "
+                 "pitch %.0f roll %.0f yaw %.0f deg",
+                 req.key, req.cls, b, req.hash, req.hash == 0x53135E44 ? " Prop_RightHand" : "", p == s.hand[1] ? "right" : "left", ws ? "right" : "left",
+                 settings::kItemOffsetCm[0], settings::kItemOffsetCm[1], settings::kItemOffsetCm[2], settings::kItemRotDeg[0], settings::kItemRotDeg[1],
+                 settings::kItemRotDeg[2]);
+    }
+    g_itemDrive.lastWhy = nullptr;
+    // Mirrored into the model-space pose [owner+0x200] (a leaf: the bone alone), as the gun drive's bone.
+    uintptr_t mp = 0;
+    PoseHeader mh;
+    if (Read(s.owner + 0x200, &mp) && mp && mp != pose && ReadExactPose(mp, &mh) && mh.count == n && !mh.Global())
+    {
+        WalkParents(s.parents, raw, &model);
+        const float* m = &model[8 * static_cast<size_t>(b)];
+        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b), m, 3 * sizeof(float));
+        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, m + 4, 4 * sizeof(float));
+    }
+}
+
 template <int P>
 uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
 {
@@ -23107,6 +23854,9 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
         // PHONE WATCH / HAND ITEM BROWSER (2026-12-19): a hand item's bone, after every edit of ours (off: one atomic read)
         if (P == kLastEditPoint && phonewatch::DriveActive())
             PhoneDrivePoint6();
+        // USABLE ITEMS IN THE HAND (2026-12-24): a held item's prop bone onto the weapon hand x its offset (off: two atomic reads)
+        if (P == kLastEditPoint && (actionwatch::ItemHeldNow() || g_itemDriveActive.load(std::memory_order_relaxed)))
+            ItemDrivePoint6();
     }
     return r;
 }
@@ -23533,6 +24283,7 @@ void RestoreStowBone(IkShared& s)
 void RestoreGunBone(IkShared& s)
 {
     RestoreStowBone(s); // (STOWED PRIMARY: its bone too, wherever the gun's is put back)
+    RestoreItemBone(s); // (USABLE ITEMS IN THE HAND, 2026-12-24: the held item's prop bone too)
     if (s.gunSavedBone < 0)
         return;
     const int b = s.gunSavedBone;
@@ -28305,7 +29056,10 @@ bool AutoReloadHoldTrigger(bool rt, bool x)
     static int logs = 0;
     int m = 0, c = 0, l = -1;
     const int page = MenuPageId();
-    const bool empty = settings::kBlockAutoReload && (page == 0 || page == -1) && !settings::gSceneView && hudsrc::HeldGunRounds(&m, &c, &l) &&
+    // (2026-12-24, USABLE ITEMS IN THE HAND: never while an item aims or is in the hand -- RT is the launcher's trigger then, whatever
+    // the holstered gun holds)
+    const bool itemTrigger = actionwatch::ItemAim() || actionwatch::ItemHeldNow();
+    const bool empty = settings::kBlockAutoReload && (page == 0 || page == -1) && !settings::gSceneView && !itemTrigger && hudsrc::HeldGunRounds(&m, &c, &l) &&
                        m == 0 && c == 0 && l <= 0;
     if (logs < 300)
     {

@@ -2058,6 +2058,69 @@ Everything since Beta 1 (2026-12-17); the dated entries below have the details a
   Screens ...).
 - **New defaults:** the author's settings and graphics of 2026-12-23 (configs/defaults-2026-12-23).
 - **AI Tuner 0.4.0** (separate optional version.dll): Behaviour tab, profiles, squad clusters.
+### Usable items: held in the hand with an offset (2026-12-24, untested)
+User: "Useable items attach themselves to the end of our wrist without an offset ... the rocket launcher will play it's animation,
+I think the camera moves or something because I can't actually see the launcher nor move it, then after some period of time it
+attaches to my wrist and my skeleton is back to normal ... I would like to have it attach to my hand after it's pulled out and be
+able to offset it so it is easier to aim ... Anything not requiring a secondary press should work by just playing out the animation
+and then returning to normal on end." Branch feature/usable-items; syntax-checked only (`cl /Zs`), not built with build.ps1, not
+deployed, not tested.
+
+Why it happened: the launcher's use waits for your trigger, so it ran longer than the 20 s limit after which an item use stops
+counting -- that is when your arms came back to the controllers, with the launcher on the wrist as the animation holds it. Until
+then the arms were the game's ("Using items: arms to the game"), so you couldn't move it.
+
+What changed:
+- **Press-to-use items go into your hand.** The draw animation still plays with the game's arms. Once the item is out and waiting
+  for the trigger (the game's own "item aim" flag is set and the item has sat in its "in the hand" state for the ready time),
+  your arms come back to the controllers and the item rides your weapon hand, with its own offset. Firing (RT) is unchanged: the
+  shot still follows the tube. Putting it away (LB again, or after firing) hands the arms back to the game for the put-away
+  animation, then everything is back to normal.
+- **One-shot items** (bandages, syringes) and throwables are unchanged: full animation, then back to normal. Their 20 s limit now
+  counts only the time an item is not in your hand.
+- **The item aim camera is cancelled** while an item aims (the game's camera keeps the behavior it had when the item started), like
+  "Cancel ADS camera" for guns.
+- **RT is never held back by "Block automatic reload on empty"** while an item aims or is in your hand.
+- **Item profiles**, per item (like the optic profiles): the item is known by its model (mesh id; else by its action class). The
+  last item used stays selected on the dashboard after its use, so you can edit its rows between uses.
+- Everything is first person only, and on foot.
+
+Settings (Weapons column, new, all saved; defaults in default_settings.h):
+| Group | Row | Default | What |
+|---|---|---|---|
+| Usable items | Press-to-use items (launcher) in your hand (`ItemInHand`) | on | the feature; its note says what is in your hand now |
+| Usable items | In the hand after it is drawn for (`ItemReadySeconds`) | 0.4 s | the wait in the "in the hand" state before it is yours |
+| Usable items | Cancel item aim camera (`CancelItemCamera`) | on | the hip camera kept while an item aims |
+| Item profile | Reset this item to the default (`ItemReset`) | button | note: the item's key and whether it has its own profile |
+| Item profile | This item (`ItemKind`) | Auto (item-aim flag) | Auto / In the hand (press to use) / Full animation (one-shot) |
+| Item profile | Item offset right / forward / up (`ItemOffsetX/Y/Z`) | 0 cm | moves it in its own axes, from where the game's animation holds it |
+| Item profile | Item pitch / roll / yaw (`ItemRotX/Y/Z`) | 0 deg | turns it about its own axes |
+
+In the ini, an item's own values are `I<item key>.<key>=...` lines (as `O<optic>.` for optics).
+
+Test (one session, First Person Head Bone, on foot):
+1. Equip the launcher from the item wheel and press LB. The draw animation should play with the game's arms; about 0.4 s after it
+   is out the arms come back to your controllers and the launcher is in your weapon hand. Move it around; fire with RT. Report the
+   `item watch:` lines (the state sequence, +0x3F9, the prop bone), `item drive: ON ...` and any `item aim camera:` lines, and
+   whether the view jumped when you drew it.
+2. Hold it over 20 s: it must stay in your hand (before, the arms came back at 20 s).
+3. Cancel it with LB: the put-away animation plays with the game's arms, then normal.
+4. Open the dashboard while it is selected (after a use) and try "Item offset forward" / "Item pitch" until it sits well on your
+   shoulder line; use it again to check. If the launcher is NOT taken into the hand, set "This item" to "In the hand (press to
+   use)" and report the `not taken into the hand: ...` line.
+5. Bandage, syringe, a grenade: each should play its full animation and end normally, with a `CLASSIFIED ... ONE-SHOT` /
+   `THROWABLE` line. If a bandage goes into your hand by mistake, set its "This item" to "Full animation (one-shot)" (it is
+   remembered per item) and report its `item watch:` lines.
+6. With an empty primary, fire the launcher: RT must work.
+7. If the view still jumps while drawing, turn "Cancel item aim camera" off and compare; report the `aim behavior:` /
+   `item aim camera:` lines.
+
+Log lines (bpvr.log): `item watch: GRB.exe+X (action p) state a -> b ...` (every state change, with the prop, its bone, its mesh id
+and the weapon component's +0x3C0 / +0x3C4 / +0x3F9), `item watch: IN THE HAND -- ...`, `item watch: back to the game -- <reason>`,
+`item watch: ... not taken into the hand: <reason>`, `item watch: CLASSIFIED ... -> PRESS-TO-USE | ONE-SHOT | THROWABLE` (one per
+use), `item profile: item K (...)`, `item drive: ON | off | not driven -- <reason>`, `item aim camera: the game picks ... -> HELD |
+passed on`, `using items: arms back to the controllers (the item is in the hand (USABLE ITEMS); ...)`. All capped (800 item watch
+lines, 200 item drive lines, 60 item camera lines a session).
 ### Phone rides the forearm, twist only (2026-12-23, untested)
 User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
 my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".

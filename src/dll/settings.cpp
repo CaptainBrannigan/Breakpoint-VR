@@ -1020,6 +1020,20 @@ const Entry kEntries[] = {
     {"OpticAltReticleDeg", "Optic profile", "Alternate: game reticle size", Column::Weapons, Kind::Float, &kOpticAltReticleDeg, 0.0f, 20.0f, 0.1f, 1, "deg", "0 = dot / crosshair"},
     {"OpticAltReticleGain", "Optic profile", "Alternate: game reticle brightness", Column::Weapons, Kind::Float, &kOpticAltReticleGain, 0.1f, 4.0f, 0.1f, 1, "", nullptr},
     {"OpticAltTubeCm", "Optic profile", "Alternate: scope tube", Column::Weapons, Kind::Float, &kOpticAltTubeCm, 0.0f, 40.0f, 0.5f, 1, "cm", "magnified; 0 = none"},
+    // USABLE ITEMS IN THE HAND (settings.h; 2026-12-24): global rows, then the per-item "Item profile" (settings.cpp ITEM PROFILES).
+    {"ItemInHand", "Usable items", "Press-to-use items (launcher) in your hand", Column::Weapons, Kind::Toggle, &kItemInHand, 0, 1, 1, 0, "", gItemNote},
+    {"ItemReadySeconds", "Usable items", "In the hand after it is drawn for", Column::Weapons, Kind::Float, &kItemReadySeconds, 0.0f, 3.0f, 0.1f, 1, "s",
+     "waiting for the trigger"},
+    {"CancelItemCamera", "Usable items", "Cancel item aim camera", Column::Weapons, Kind::Toggle, &kCancelItemCamera, 0, 1, 1, 0, "",
+     "hip camera kept while an item aims"},
+    {"ItemReset", "Item profile", "Reset this item to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gItemProfileNote},
+    {"ItemKind", "Item profile", "This item", Column::Weapons, Kind::Choice, &kItemKind, 0, 2, 1, 0, "", nullptr, 0, 10, kItemKindNames},
+    {"ItemOffsetX", "Item profile", "Item offset right", Column::Weapons, Kind::Float, &kItemOffsetCm[0], -50, 50, 0.5f, 1, "cm", "in the hand"},
+    {"ItemOffsetY", "Item profile", "Item offset forward", Column::Weapons, Kind::Float, &kItemOffsetCm[1], -50, 50, 0.5f, 1, "cm", nullptr},
+    {"ItemOffsetZ", "Item profile", "Item offset up", Column::Weapons, Kind::Float, &kItemOffsetCm[2], -50, 50, 0.5f, 1, "cm", nullptr},
+    {"ItemRotX", "Item profile", "Item pitch", Column::Weapons, Kind::Float, &kItemRotDeg[0], -180, 180, 1, 0, "deg", "about its own x", 0, 5},
+    {"ItemRotY", "Item profile", "Item roll", Column::Weapons, Kind::Float, &kItemRotDeg[1], -180, 180, 1, 0, "deg", "about its own y", 0, 5},
+    {"ItemRotZ", "Item profile", "Item yaw", Column::Weapons, Kind::Float, &kItemRotDeg[2], -180, 180, 1, 0, "deg", "about its own z", 0, 5},
     {"ManualReload", "Reload", "Manual reload (off hand)", Column::Weapons, Kind::Toggle, &kManualReload, 0, 1, 1, 0, "", gReloadNote},
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},
@@ -1338,6 +1352,67 @@ void OpticNote()
         snprintf(gOpticProfileNote, sizeof(gOpticProfileNote), "optic %llX: %s", g_opticKey, g_optics.count(g_opticKey) ? "its own profile" : "the default");
 }
 
+// ITEM PROFILES (settings.h; 2026-12-24, USABLE ITEMS IN THE HAND, user: "be able to offset it so it is easier to aim"): the "Item
+// profile" settings per usable item, the same way as the optics -- the active item's values live in the settings, an item gets its
+// own profile once its values differ from the default (the plain keys).
+bool PerItem(const Entry& e) { return e.kind != Kind::Button && strcmp(e.group, "Item profile") == 0; }
+std::vector<float> g_itemDefault;
+std::map<unsigned long long, std::vector<float>> g_items;
+unsigned long long g_itemKey = 0; // 0 = none used yet: the default
+
+std::vector<float> ItemNow()
+{
+    std::vector<float> v(kEntryCount, 0.0f);
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerItem(kEntries[i]))
+            v[i] = ValueOf(kEntries[i]);
+    return v;
+}
+
+bool SameItemValues(const std::vector<float>& a, const std::vector<float>& b)
+{
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerItem(kEntries[i]) && std::fabs(a[i] - b[i]) > 1e-5f)
+            return false;
+    return true;
+}
+
+void CaptureItem()
+{
+    if (g_itemDefault.empty())
+        return;
+    const std::vector<float> now = ItemNow();
+    if (!g_itemKey)
+    {
+        g_itemDefault = now;
+        return;
+    }
+    const auto it = g_items.find(g_itemKey);
+    if (it != g_items.end())
+        it->second = now;
+    else if (!SameItemValues(now, g_itemDefault))
+        g_items[g_itemKey] = now;
+}
+
+void ApplyItem(unsigned long long key)
+{
+    const auto it = g_items.find(key);
+    const std::vector<float>& v = it != g_items.end() ? it->second : g_itemDefault;
+    if (static_cast<int>(v.size()) != kEntryCount)
+        return;
+    for (int i = 0; i < kEntryCount; ++i)
+        if (PerItem(kEntries[i]))
+            Set(kEntries[i], v[i]);
+}
+
+void ItemNote()
+{
+    if (!g_itemKey)
+        snprintf(gItemProfileNote, sizeof(gItemProfileNote), "no item used yet: the default");
+    else
+        snprintf(gItemProfileNote, sizeof(gItemProfileNote), "item %llX: %s", g_itemKey, g_items.count(g_itemKey) ? "its own profile" : "the default");
+}
+
 // VEHICLE PROFILES (settings.h): the "Vehicle profile" settings per vehicle, the same way as the optics.
 bool PerVehicle(const Entry& e) { return e.kind != Kind::Button && strcmp(e.group, "Vehicle profile") == 0; }
 std::vector<float> g_vehicleDefault;
@@ -1564,6 +1639,7 @@ void Save()
     CaptureProfile(kViewProfile);
     CaptureWeapon();
     CaptureOptic();
+    CaptureItem(); // (ITEM PROFILES, 2026-12-24)
     CaptureVehicle();
     CaptureNvg();
     Appendf(out, "; Breakpoint VR settings, written by the SteamVR dashboard tab. Change them there.\n");
@@ -1586,6 +1662,8 @@ void Save()
             v = g_vehicleDefault[i];
         else if (PerOptic(e) && static_cast<int>(g_opticDefault.size()) == kEntryCount)
             v = g_opticDefault[i];
+        else if (PerItem(e) && static_cast<int>(g_itemDefault.size()) == kEntryCount) // (ITEM PROFILES, 2026-12-24)
+            v = g_itemDefault[i];
         WriteValue(out, "", e, v);
     }
     // HEAD MESH HIDE: the per-piece overrides ("MeshPiece.<piece id>=1 show / 2 hide"; all profiles and characters).
@@ -1627,6 +1705,16 @@ void Save()
         snprintf(prefix, sizeof(prefix), "O%016llX.", o.first);
         for (int i = 0; i < kEntryCount; ++i)
             if (PerOptic(kEntries[i]))
+                WriteValue(out, prefix, kEntries[i], o.second[i]);
+    }
+    // The usable items with their own profile ("I<item key>.<key>"; ITEM PROFILES, 2026-12-24).
+    for (const auto& o : g_items)
+    {
+        Appendf(out, "; item %llX\n", o.first);
+        char prefix[24];
+        snprintf(prefix, sizeof(prefix), "I%016llX.", o.first);
+        for (int i = 0; i < kEntryCount; ++i)
+            if (PerItem(kEntries[i]))
                 WriteValue(out, prefix, kEntries[i], o.second[i]);
     }
     // The weapons with their own profile ("W<weapon>.<key>").
@@ -1728,6 +1816,9 @@ bool EntryVisible(int i)
     // AER (2026-12-23): its sub-section only while AER is chosen or in force (settings.h AerChosen).
     if (strcmp(e.group, "AER") == 0)
         return AerChosen();
+    // USABLE ITEMS IN THE HAND (2026-12-24): the item profile and the ready time only with it on.
+    if (strcmp(e.group, "Item profile") == 0 || strcmp(e.key, "ItemReadySeconds") == 0)
+        return kItemInHand;
     if (strcmp(e.group, "Frame synthesis") == 0 && strcmp(e.key, "FrameSynthesis") != 0)
         return kFrameSynthesis != 0 && (strcmp(e.key, "FsAerAlignEyes") != 0 || AerChosen()); // (FRAME SYNTHESIS: its rows while it is
                                                                                                  // on; its AER row with AER too)
@@ -2026,6 +2117,18 @@ void Adjust(int i, int steps)
             Save();
             return;
         }
+        if (strcmp(e.key, "ItemReset") == 0) // (ITEM PROFILES, 2026-12-24)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_saveMutex);
+                g_items.erase(g_itemKey);
+                ApplyItem(g_itemKey); // (the default)
+                ItemNote();
+            }
+            BPVR_LOG("dashboard: item %llX back to the default profile", g_itemKey);
+            Save();
+            return;
+        }
         if (strcmp(e.key, "AttachReset") == 0)
         {
             const int a = std::clamp(kAttachEdit, 0, kAttachCount - 1);
@@ -2127,9 +2230,13 @@ void Load()
     std::vector<std::pair<unsigned long long, std::pair<int, float>>> opticLines; // (OPTIC PROFILES)
     std::vector<std::pair<unsigned long long, std::pair<int, float>>> vehicleLines; // (VEHICLE PROFILES)
     std::vector<std::pair<unsigned long long, std::pair<int, float>>> nvgLines; // (NVG PROFILES)
+    std::vector<std::pair<unsigned long long, std::pair<int, float>>> itemLines; // (ITEM PROFILES, 2026-12-24)
     g_opticDefault.clear();
     g_optics.clear();
     g_opticKey = 0;
+    g_itemDefault.clear();
+    g_items.clear();
+    g_itemKey = 0;
     g_weaponDefault.clear();
     g_weapons.clear();
     g_weaponKey = 0;
@@ -2215,6 +2322,19 @@ void Load()
             {
                 const Entry& e = kEntries[i];
                 opticLines.push_back({key, {i, v < e.min ? e.min : (v > e.max ? e.max : v)}});
+                loaded += user;
+            }
+            return;
+        }
+        // "I<item key>.<key>": a usable item's own profile value (ITEM PROFILES, 2026-12-24).
+        if (line[0] == 'I' && strlen(line) > 18 && line[17] == '.')
+        {
+            const unsigned long long key = strtoull(std::string(line + 1, 16).c_str(), nullptr, 16);
+            const int i = EntryIndex(line + 18);
+            if (key && i >= 0 && PerItem(kEntries[i]))
+            {
+                const Entry& e = kEntries[i];
+                itemLines.push_back({key, {i, v < e.min ? e.min : (v > e.max ? e.max : v)}});
                 loaded += user;
             }
             return;
@@ -2343,6 +2463,16 @@ void Load()
         it->second[o.second.first] = o.second.second;
     }
     OpticNote();
+    // ITEM PROFILES (2026-12-24): the same, per usable item.
+    g_itemDefault = ItemNow();
+    for (const auto& o : itemLines)
+    {
+        auto it = g_items.find(o.first);
+        if (it == g_items.end())
+            it = g_items.emplace(o.first, g_itemDefault).first;
+        it->second[o.second.first] = o.second.second;
+    }
+    ItemNote();
     // VEHICLE PROFILES: the same, per vehicle.
     g_vehicleDefault = VehicleNow();
     for (const auto& o : vehicleLines)
@@ -2492,6 +2622,25 @@ void SetActiveOptic(unsigned long long key)
     ApplyOptic(key);
     OpticNote();
     BPVR_LOG("optic profile: optic %llX (%s)", key, !key ? "none found: the default" : g_optics.count(key) ? "its own profile" : "the default");
+}
+
+// ITEM PROFILES (2026-12-24): the usable item in use (game thread, game.cpp actionwatch ITEM WATCH, once its key is known). The last
+// item's profile stays active after its use, so its rows can be edited between uses.
+void SetActiveItem(unsigned long long key)
+{
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    if (key == g_itemKey && !g_itemDefault.empty())
+        return;
+    CaptureItem();
+    g_itemKey = key;
+    ApplyItem(key);
+    ItemNote();
+    BPVR_LOG("item profile: item %llX (%s)", key, !key ? "none: the default" : g_items.count(key) ? "its own profile" : "the default");
+}
+unsigned long long ActiveItemKey()
+{
+    std::lock_guard<std::mutex> lock(g_saveMutex);
+    return g_itemKey;
 }
 
 // VEHICLE PROFILES: the vehicle the player sits in (game thread, on a change; 0 = none / unknown -> the default) -- or the drone
