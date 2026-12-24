@@ -568,7 +568,7 @@ void NoteComposite(Ctx& s, char kind, unsigned count)
         return;
     }
     vrinput::PadState pad;
-    const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+    const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn;
     // (2026-12-17 review, F3) the scene's lay-in -- a learnt lay-in shader in a quiet frame -- notes its source; a known lay-in
     // source is never registered as a layer (it can be a full-size RGBA8 texture too, composited while LT is held).
     const unsigned long long lastComp = g_lastComposite.load(std::memory_order_relaxed);
@@ -2692,7 +2692,7 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
         // (2026-12-17 review: and LT not held -- before its first composite registers it, an ADS reticle layer's composite would
         // otherwise be learnt as a lay-in here, and its t0 noted as a lay-in source)
         vrinput::PadState ltPad;
-        const bool ltHeld = vrinput::GetPad(&ltPad) && ltPad.leftTrigger > 100;
+        const bool ltHeld = vrinput::GetPad(&ltPad) && ltPad.leftTrigger > vrinput::kTriggerOn;
         const bool quiet = GetTickCount64() - reticlelayer::g_lastComposite.load(std::memory_order_relaxed) >= 3000 && !g_convUp.load(std::memory_order_relaxed) &&
                            !ltHeld;
         for (unsigned i = 0; i < n && quiet && ui; ++i)
@@ -3303,7 +3303,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         static int adsDumps = 0;
         static bool armedAfter = false;
         vrinput::PadState pad;
-        const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+        const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn;
         if (lt)
         {
             if (!ltSince)

@@ -229,6 +229,7 @@ Modules: `0x5d` → component `+0x4c8` **fire subsystem** (IsA `0xac18d050`); `0
 | **On-foot input handler** | `GRB.exe+353D2E0` | vtable `GRB.exe+4A2AB18`; player interface via handle at handler `+0x30`, QI `0x34d62165` |
 | Input modifier | `GRB.exe+2B5DA60` | Can block fire, force aim, add forced movement |
 | Interface `+0x5c8` | `GRB.exe+32C93C0` | Copies the input struct to component `+0x5a0` module `+0x90`, then calls its `+0xa0` |
+| Composite binding (vehicle 0x25 / 0x26) | vtable `GRB.exe+487E3A0`, update slot 1 `GRB.exe+25B3ED0` | children list `+0x98`, u16 count `+0xA2`; result `+0x20` active, `+0x30` value; see "Analog vehicle throttle" (2026-12-24) |
 
 Input struct (built by the on-foot handler):
 
@@ -12355,3 +12356,79 @@ write, no hook: data reads, our own pose writes (the gun drive's kind) and the e
 - 484FDD0 ("LB item use (2)", base 484F608) is still unidentified and is not in the item family (no item fields read).
 - Merged into master (2026-12-24; the user: "That works" for the launcher in the hand); the auto-reload block keeps both the
   item-trigger exception and RELOAD MECHANICS' GunRoundsEmpty rule.
+
+## Analog vehicle throttle (2026-12-24; live: analog throttle works in vehicles)
+
+**One analog trigger (2026-12-24, user: one regular analog trigger for shooting and driving).** vr_input.cpp: g_rt / g_lt = each
+hand's TriggerPull x 255 everywhere (the click's 0 / 255 only when the pull action isn't bound), RT = the gun hand's (the existing
+LEFT-HAND SWITCHING). Every `pad.leftTrigger / rightTrigger > 100` reader (game.cpp 15, hudeye.cpp 3) now tests
+`> vrinput::kTriggerOn` (30 = XINPUT_GAMEPAD_TRIGGER_THRESHOLD, the game's). kVehicleAnalogTriggers is only the vehicle's shaping now
+("Triggers: shape for this vehicle"; off = the raw pull).
+
+
+User: "Also are our triggers being utilized as a variable input when driving, or is it 0 or 100 input? If it's just being used as a
+button press please fix that, but if the game ignores the variable amount I'd like you to trace into the vehicle driving system and
+find a way for us to customize how much throttle a trigger press gives". Static research only (Ghidra outputs
+`analysis\vehicle-throttle_*.txt`: dec1 / dec2 the handler, vt3a0 the composite binding, ic5c8 / modA0 / vtmod630 / modupd the
+module, rtti / hkinput the Havok classes, consts, modreads; nothing read live yet). Dump base 0x7FF6174C0000. The mod's side: no game
+call, no hook, no write -- the virtual pad and heap reads only.
+
+### The mod before: on / off
+
+`vr_input.cpp` bound each trigger only as `"trigger"/"click"` (boolean `FireRight` / `FireLeft`) and sent `g_rt` / `g_lt` = 255 or 0;
+`hooks.cpp AddVrPad` max()ed them into the pad, in vehicles too (the forced LT, the reload RT block and the auto-reload hold are all
+`!inVehicle`). Only the flight stick's collective (vehicle.cpp scheme 4) was analog, and a pulled trigger's 255 won its max().
+
+### The game's path (static; confidence in brackets)
+
+| Item | Offset | Notes |
+|---|---|---|
+| Vehicle throttle / brake actions | ids `0x26` (RT) / `0x25` (LT) | contexts 4 car, 5 bike, 6 heli, 7 plane, 8 boat, 0xB drone, 0x18, 0x41 bind both to the composite `487E3A0`, device 3 (bpvr_input_bindings.txt 12-16); context 2 (the shared driver one) has neither. Heli: collective up / down [high] |
+| Composite binding | vtable `GRB.exe+487E3A0`; update slot 1 `GRB.exe+25B3ED0` | the active child's value, or the sum of all when `[+0x90]+0x44` is set; children `+0x98` (u16 count `+0xA2`), child slot +0x20 = device check `GRB.exe+1247FE0` (`[+0x14] == 3` or the manager's current device `[mgr+0x630]`); result `+0x20` active byte, `+0x24` dword, `+0x30` value vec4, `+0x70` type. Which child class serves the pad trigger: unknown (the bindings dump never listed children) |
+| Value(mgr, id) | `GRB.exe+1244B30` | lookup `GRB.exe+12458A0`: pushed layers top-down, the first context with the id, that entry's current binding object (entry `+0x10`); Value = object +0x20, `GRB.exe+A5470` adds 0x10: **x = float [object +0x30]** |
+| Shared agent input handler | `GRB.exe+353D2E0` (FUNCTION_MAP's "on-foot input handler") | switches on the agent's GetType (cases {1,2,5,6,9}, 3 heli, 8 plane, default), so it serves vehicle agents too [medium]; `struct+0x54 = max(0, Value(0x26).x)`, `struct+0x58 = max(0, Value(0x25).x)` -- **no threshold** (fire = button 0x27 or value > 1e-5, `DAT GRB.exe+4556968`); input block state 2 (`GRB.exe+29DFFA0`) zeroes everything; then iface +0x5C8 |
+| iface +0x5C8 | `GRB.exe+32C93C0` | all 8 agent interface vtables (car `49C5598`, bike `49C3200`, non-land `49C4550` ...): the 0x90-byte struct -> module `[iface+0x4F0]` = `[component+0x5A0]` +0x90..+0x11F, then module vt +0xA0 `GRB.exe+32AF660`. **Module +0xE4 = throttle (RT), +0xE8 = brake (LT), +0x90 = move x (steering, 0x1C)**; module classes `49C9ED8` / `49CA630` (IsA 0x58bb0dfc, ctor `GRB.exe+3284670`) |
+| Module +0xE4 -> physics | not found | no convincing writer of the Havok status from +0xE4 / +0xE8 (statuswriters*, modreads) |
+| Havok analog driver input | vtable `GRB.exe+4AFB818` (hknpVehicleDefaultAnalogDriverInput, the only driver-input class in the RTTI) | accelerator `GRB.exe+3BD8070` = max(0, -positionY) (or -positionY reversing with autoReverse) -- **analog, unscaled**; brake `GRB.exe+3BD80C0` = max(0, positionY); steering `GRB.exe+3BD81C0` = dead zone +0x20, two slopes +0x18 / +0x1C; +0x24 autoReverse [high for the class, medium that player cars use it] |
+| Havok analog status | vtable `GRB.exe+4AFB4E0` (hknpVehicleDriverInputAnalogStatus, 0x28 bytes, clone `GRB.exe+3B33AF0`) | +0x18 positionX, +0x1C positionY, +0x20 handbrake, +0x21 reverse |
+| Drone controller (likely) | `GRB.exe+331BCC0` (from `GRB.exe+33119C0`) | Value(0x26) x [+0xCC], Value(0x25) x [+0xC4] (scales set by `GRB.exe+32DA890` from an altitude limit): analog [medium] |
+| Free camera (photo mode, context 0x18) | `GRB.exe+34E81C0` | IsActive(0x25) = +1, IsActive(0x26) = -1: digital, not driving |
+| Steam Input layer | handles +0xB98..+0xBB0 digital accelerate / brake / throttleUp / throttleDown; +0xE78..+0xE98 analog accelerateA / brakeA / throttleUpA / throttleDownA / descendA | not our path (our pad is XInput); the game was made for analog pedals |
+
+Not recommended (no writes): module +0xE4 / +0xE8 are rewritten by the handler every frame (a write would race an unlocated
+consumer); Havok's analog-input params only shape steering; engine torque is physics data, maybe shared / replicated in co-op. So
+the whole feature is at the XInput layer.
+
+### The mod now
+
+- **`vr_input.cpp`**: two vector1 actions `TriggerPullRight` / `TriggerPullLeft`, bound by default to `/user/hand/*/input/trigger`
+  mode "trigger" input "pull" (BuildBindings merges them into the click's source: one `"trigger"` source with "click" and "pull").
+  `Update`: per hand the pull (0..1) when the action is active, else the click as 0 / 1; the same gun-hand mapping as g_rt / g_lt
+  -> `g_rtPull` / `g_ltPull` (+ `g_rtAnalog` / `g_ltAnalog`), into `PadState::rightTriggerPull` / `leftTriggerPull` /
+  `*TriggerAnalog`. g_rt / g_lt stay 0 / 255 (about 15 on-foot readers test > 100). A hand whose click is live but pull inactive =
+  not bound (custom SteamVR bindings from before): logged `trigger pull (<hand>): NOT bound ...` (20 a session) and
+  `settings::gVehicleTriggerNote`.
+- **`hooks.cpp AddVrPad`**: with `inVehicle`, `vehicle::TriggerBytes(...)` may replace the vr triggers before the max() into the
+  pad; after `vehicle::ApplyPad`, `vehicle::PulseTriggers(&pad)`.
+- **`vehicle.cpp`**: `TriggerBytes` -- driven (`DrivenNow`: fresh state, active, type not None / Passenger) and
+  `kVehicleAnalogTriggers`: out = 0 at or below the dead zone, else start + (max - start) x t^curve, t = min(1, (pull - dz) / (0.97 - dz))
+  (a pull of 0.97+ = full: some controllers never report 1.0); RT max `kVehicleThrottleMax`, LT max `kVehicleBrakeMax`. `PulseTriggers` (after the collective): with `kVehicleThrottlePulse`, each
+  trigger's final byte becomes 255 / 0 by a state machine (steady_clock): on d x period, off (1 - d) x period, each phase >= 35 ms
+  (the other stretched to keep the duty), <= 1000 ms; >= 250 solid, 0 off. Notes the sent values (`SentTriggers`, any thread) and logs
+  `vehicle triggers: pull LT .. RT .. -> pad LT .. RT ..` on a 20 / 255 move (150 ms apart, 150 a session); the rows'
+  `vehicle triggers: analog (<type>) -- dead zone ...` on a change (20). Analog off in a driven vehicle: the old bytes, still noted.
+- **`game.cpp VehicleThrottleProbe(seat, actionSet)`** (WorldFrame, right after `vehicle::Frame`): input sets 5-8 with
+  `SentTriggers`, every 250 ms; the manager's lock word before / after (writer bits = skip); `ProbeAction` walks the pushed layers
+  top-down (layer records [mgr+0x718] 0xC bytes, contexts in reverse, entries ctx+0x18 32 bytes, u16 count +0x22) to the first
+  entry 0x26 / 0x25 with a current object: its vtable, +0x20, +0x24, +0x30 and (vtable 487E3A0) up to 4 children (vtable, +0x14,
+  +0x20, +0x30); the vehicle agent (VehicleGameClass once per seat, 2 s retries) +0x5A0 module: vtable, +0xE4, +0xE8, +0x90. A line
+  `throttle probe (<type>, set n): sent RT .. LT .. (pull ..) | 0x26 RT ctx .. obj .. value .. children [...] | 0x25 LT ... | module
+  ...` when a sent byte moves 16 or a game value 0.05; 150 a session.
+- **Settings** (settings.h / .cpp, "Vehicle profile", per vehicle, new keys in default_settings.h): `VehicleAnalogTriggers` 1,
+  `VehicleTriggerDeadzone` 0.05, `VehicleTriggerCurve` 1.0 (0.25-4), `VehicleTriggerStart` 0 (0-0.6), `VehicleThrottleMax` 1.0,
+  `VehicleBrakeMax` 1.0 (0.1-1), `VehicleThrottlePulse` 0, `VehicleThrottlePulseMs` 100 (40-500). EntryVisible: the tuning rows with
+  the analog triggers on, the period with the pulse on too.
+- Open (live): whether the composite's pad child is analog (the probe's "value" at half pulls); whether module +0xE4 follows it;
+  whether cars / bikes / boats / heli / plane physics scale with it (feel); that SteamVR takes the merged click + pull source on every
+  controller profile (Index, Touch, WMR, wand). Not changed: the collective (its own Deadzone / CollectiveCm; the pulse does apply).
+- Merged into master (2026-12-24; analog throttle tested working; one analog trigger action per hand).

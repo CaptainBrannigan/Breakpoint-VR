@@ -781,6 +781,24 @@ const Entry kEntries[] = {
     // VEHICLE TILT FOLLOW (settings.h, 2026-12-23): per vehicle, like the rows above (the seat frame's pitch / roll into the view).
     {"VehicleTiltFollow", "Vehicle profile", "View follows vehicle tilt", Column::Body, Kind::Float, &kVehicleTiltFollow, 0.0f, 1.0f, 0.05f, 2, "",
      "0 = horizon level (yaw only)"},
+    // ANALOG VEHICLE THROTTLE (settings.h, 2026-12-24, untested): per vehicle like the rows above; new keys, added by hand to
+    // default_settings.h. The tuning rows only with "Triggers: analog" on, the pulse period only with the pulse on (EntryVisible).
+    {"VehicleAnalogTriggers", "Vehicle profile", "Triggers: shape for this vehicle", Column::Body, Kind::Toggle, &kVehicleAnalogTriggers, 0, 1, 1, 0, "",
+     gVehicleTriggerNote},
+    {"VehicleTriggerDeadzone", "Vehicle profile", "Triggers: dead zone", Column::Body, Kind::Float, &kVehicleTriggerDeadzone, 0.0f, 0.5f, 0.01f, 2, "",
+     "of the pull"},
+    {"VehicleTriggerCurve", "Vehicle profile", "Triggers: response curve", Column::Body, Kind::Float, &kVehicleTriggerCurve, 0.25f, 4.0f, 0.05f, 2, "",
+     "1 = linear; above 1 = finer light throttle"},
+    {"VehicleTriggerStart", "Vehicle profile", "Triggers: start at", Column::Body, Kind::Float, &kVehicleTriggerStart, 0.0f, 0.6f, 0.01f, 2, "",
+     "skips a game dead zone; 0 = off"},
+    {"VehicleThrottleMax", "Vehicle profile", "Throttle (RT) at a full pull", Column::Body, Kind::Float, &kVehicleThrottleMax, 0.1f, 1.0f, 0.05f, 2, "",
+     nullptr},
+    {"VehicleBrakeMax", "Vehicle profile", "Brake / reverse (LT) at a full pull", Column::Body, Kind::Float, &kVehicleBrakeMax, 0.1f, 1.0f, 0.05f, 2, "",
+     nullptr},
+    {"VehicleThrottlePulse", "Vehicle profile", "Triggers: pulse (game reads on / off)", Column::Body, Kind::Toggle, &kVehicleThrottlePulse, 0, 1, 1, 0, "",
+     "only if a half pull drives like a full one"},
+    {"VehicleThrottlePulseMs", "Vehicle profile", "Triggers: pulse period", Column::Body, Kind::Float, &kVehicleThrottlePulseMs, 40.0f, 500.0f, 10.0f, 0, "ms",
+     nullptr},
     // Body mesh hide (game.cpp MESH HIDE): all at once (as in ADS), or each piece.
     {"HideBodyAll", "Hide body meshes", "Hide the whole body (as in ADS)", Column::Body, Kind::Toggle, &kHideBodyAll, 0, 1, 1, 0, "", gMeshNote},
     // HEAD MESH HIDE (settings.h, 2026-12-15 review): the head by its pieces' classes (per profile, first person only); what
@@ -1920,6 +1938,12 @@ bool EntryVisible(int i)
     // USABLE ITEMS IN THE HAND (2026-12-24): the item profile and the ready time only with it on.
     if (strcmp(e.group, "Item profile") == 0 || strcmp(e.key, "ItemReadySeconds") == 0)
         return kItemInHand;
+    // ANALOG VEHICLE THROTTLE (settings.h, 2026-12-24): its tuning rows only with the analog triggers on; the pulse period only with
+    // the pulse on too.
+    if (strcmp(e.key, "VehicleThrottlePulseMs") == 0)
+        return kVehicleAnalogTriggers && kVehicleThrottlePulse;
+    if (strncmp(e.key, "VehicleTrigger", 14) == 0 || strncmp(e.key, "VehicleThrottle", 15) == 0 || strcmp(e.key, "VehicleBrakeMax") == 0)
+        return kVehicleAnalogTriggers;
     if (strcmp(e.group, "Frame synthesis") == 0 && strcmp(e.key, "FrameSynthesis") != 0)
         return kFrameSynthesis != 0 && (strcmp(e.key, "FsAerAlignEyes") != 0 || AerChosen()); // (FRAME SYNTHESIS: its rows while it is
                                                                                                  // on; its AER row with AER too)

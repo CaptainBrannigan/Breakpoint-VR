@@ -1612,6 +1612,29 @@ inline float kVehicleDeadzone = 0.06f; // of full input
 // 0 = the horizon stays level and only the vehicle's yaw turns the view. The hands, the head bone and the eye offset follow the
 // view. Not with the seated hand-off at Everything (no seat frame: the view rides the animated head).
 inline float kVehicleTiltFollow = 1.0f;
+// ANALOG VEHICLE THROTTLE (2026-12-24, untested; user: "are our triggers being utilized as a variable input when driving, or is it
+// 0 or 100 input? If it's just being used as a button press please fix that, but if the game ignores the variable amount I'd like
+// you to trace into the vehicle driving system and find a way for us to customize how much throttle a trigger press gives").
+// They were on / off (vr_input.cpp sent 0 or 255). Now, in a driven vehicle (not a passenger seat; the drone too), RT / LT carry
+// the triggers' analog pull (vr_input.cpp's TriggerPull actions), shaped per vehicle here (vehicle.cpp TriggerBytes):
+//   out = 0 below the dead zone, else Start + (Max - Start) * t^Curve, t = min(1, (pull - dead zone) / (0.97 - dead zone))
+//   (a pull of 0.97 or more = full).
+// The game's own path keeps the value analog as far as the vehicle's input module (static: FUNCTION_MAP "Analog vehicle
+// throttle"); whether the physics uses it is the live test. If it turns out on / off, the PULSE fallback toggles the trigger at a
+// duty cycle = the shaped value (vehicle.cpp PulseTriggers; the virtual pad only, no game call). All per vehicle ("Vehicle profile").
+// (2026-12-24, live: analog works in vehicles; user: one regular analog trigger for shooting and driving -- vr_input.cpp ONE ANALOG
+// TRIGGER: the triggers are analog on foot too now. This row is only the vehicle's SHAPING: off = the raw pull, unshaped.)
+inline bool kVehicleAnalogTriggers = true;
+inline float kVehicleTriggerDeadzone = 0.05f; // pull below this = 0
+inline float kVehicleTriggerCurve = 1.0f;     // exponent: 1 linear, > 1 finer light throttle, < 1 quicker
+inline float kVehicleTriggerStart = 0.0f;     // the output past the dead zone starts here (skip a game dead zone); 0 = off
+inline float kVehicleThrottleMax = 1.0f;      // RT at a full pull
+inline float kVehicleBrakeMax = 1.0f;         // LT at a full pull (brake, and reverse once stopped)
+inline bool kVehicleThrottlePulse = false;    // the PWM fallback (only if the game reads the trigger as on / off)
+inline float kVehicleThrottlePulseMs = 100.0f; // its period (stretched so on and off each last >= 35 ms)
+// The trigger pull source, from vr_input.cpp (dashboard note of the "Triggers: analog" row): analog on both hands, or which hand
+// falls back to the click (its pull action not bound -- custom SteamVR bindings made before 2026-12-24).
+inline char gVehicleTriggerNote[96] = "trigger pull: not read yet";
 inline char gVehicleProfileNote[96] = "not in a vehicle";
 inline char gVehicleNote[96] = "not in a vehicle";
 // The vehicle the player sits in (game thread): its profile into the settings. 0 = none / unknown.
