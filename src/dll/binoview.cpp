@@ -220,14 +220,21 @@ void Frame(int inputSet)
 {
     const bool on = settings::kBino && settings::FirstPersonFeatures() && inputSet == kSetBinoculars;
     const bool was = g_active.load(std::memory_order_relaxed);
+    // (2026-12-24 fix, live: the field at the rise was still the on-foot 50 deg -- the game narrows it to 40 a frame or two later --
+    // so 4x opened as 5.1x. The reference follows the field for the first 0.3 s, so kBinoMag is the opening zoom.)
+    static unsigned long long riseAt = 0;
+    const unsigned long long nowMs = GetTickCount64();
     if (on && !was)
     {
+        riseAt = nowMs;
         g_entryFov.store(g_fov.load(std::memory_order_relaxed), std::memory_order_relaxed);
         static int logs = 0;
         if (logs++ < 100)
-            BPVR_LOG("binoculars: UP (the game's input set 3; its camera field %.1f deg) -- eyepieces %.1fx, %.0f deg, %s", g_fov.load() * 57.2958f,
-                     Magnification(), settings::kBinoRadiusDeg, settings::kBinoShapeNames[std::clamp(settings::kBinoShape, 0, 1)]);
+            BPVR_LOG("binoculars: UP (the game's input set 3; its camera field %.1f deg) -- the whole view magnified, %.1fx at the opening field",
+                     g_fov.load() * 57.2958f, settings::kBinoMag);
     }
+    else if (on && nowMs - riseAt < 300)
+        g_entryFov.store(g_fov.load(std::memory_order_relaxed), std::memory_order_relaxed);
     else if (!on && was)
     {
         static int logs = 0;
@@ -283,9 +290,6 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     const bool full = stamp.fullFrame;
     const float mag = Magnification();
     const float k = 1.0f - 1.0f / mag;
-    const float sep = settings::kBinoShape == 1 ? 0.35f : 0.0f; // (the figure eight: two circles 0.7 radii apart)
-    const float dark = std::clamp(settings::kBinoDarkPct, 0.0f, 100.0f) * 0.01f;
-    const float tanR = std::tan(std::clamp(settings::kBinoRadiusDeg, 5.0f, 60.0f) * 0.01745329f);
     float constants[2][16] = {};
     D3D11_BOX boxes[2] = {};
     bool draw[2] = {}, haveBox[2] = {}, any = false;
@@ -296,7 +300,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
             continue;
         const float* t = stamp.camTan[e];
         const float* ax = stamp.camAxes[e];
-        // the eyepiece's centre: where this eye looks straight ahead
+        // the magnification's centre: where this eye looks straight ahead
         const double ahead[3] = {stamp.camPos[e][0] + ax[3] * 100.0, stamp.camPos[e][1] + ax[4] * 100.0, stamp.camPos[e][2] + ax[5] * 100.0};
         float c[2];
         if (!Project(stamp, e, ahead, c) || t[1] - t[0] < 1e-4f || t[3] - t[2] < 1e-4f)
@@ -307,17 +311,10 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
         o[1] = 1.0f / mag;
         o[2] = x0 + w * c[0] * k;
         o[3] = c[1] * k;
-        o[4] = c[0]; // Centre
-        o[5] = c[1];
-        o[6] = tanR / (t[1] - t[0]);        // the radius in uv x
-        o[7] = (t[1] - t[0]) / (t[3] - t[2]); // uv y per uv x: round in angle
-        o[8] = sep;                          // Params
-        o[9] = dark;
         draw[i] = any = true;
-        // SOURCE REGION: only the copy's area the eyepieces sample (+4 px for the filter)
-        const float ex = o[6] * (1.0f + sep), ey = o[6] * o[7];
-        const float u0 = (c[0] - ex) * o[0] + o[2], u1 = (c[0] + ex) * o[0] + o[2];
-        const float v0 = (c[1] - ey) * o[1] + o[3], v1 = (c[1] + ey) * o[1] + o[3];
+        // SOURCE REGION: only the copy's area the magnified region samples -- the region's 0..1 through Map (+4 px for the filter)
+        const float u0 = o[2], u1 = o[0] + o[2];
+        const float v0 = o[3], v1 = o[1] + o[3];
         auto px = [](float v, UINT size, int pad) {
             const float f = std::isfinite(v) ? std::clamp(v, -1.0f, 2.0f) : 0.0f;
             const long p = static_cast<long>(pad < 0 ? std::floor(f * size) : std::ceil(f * size)) + pad;

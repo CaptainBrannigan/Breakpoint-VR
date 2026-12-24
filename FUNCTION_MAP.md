@@ -11805,6 +11805,11 @@ zoom reference: mag = kBinoMag x tan(f0/2) / tan(f/2)) and the gesture (both con
 after scopeview::Draw (both passes of frame-sequential both eyes): per eye region, the eyepiece centred on the projection of the eye's
 forward (camAxes row 1), radius tan(R) / (hr - hl) in uv x, round in angle (y per x = (hr - hl) / (vt - vb)), Map magnifying about it
 from a copy of only the sampled box; outside darkened (alpha = kBinoDarkPct). No game writes, no new game calls.
+**Live test + change (2026-12-24):** the view drew (full frame, AER); the game's zoom steps took its field from 40 to ~19.4 deg
+(binocularsZoomIn held: ~1 deg a step, 13 ms apart). The reference field was the on-foot 50 at the rise (the game narrows to 40 a
+frame later: 4x opened as 5.1x) -- now it follows the field for 0.3 s after the rise. User: "Get rid of the eye piece portion" ->
+"Magnify the whole view": the shader is now only the magnification (no mask, no rim, no dark surround; Map only, the eye region's
+0..1 through Map copied); kBinoRadiusDeg / kBinoShape / kBinoDarkPct and their rows removed.
 
 ## Usable items: held in the hand with an offset (2026-12-24; branch feature/usable-items; `cl /Zs` only, not built, untested)
 

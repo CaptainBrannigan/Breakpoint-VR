@@ -2058,23 +2058,24 @@ Everything since Beta 1 (2026-12-17); the dated entries below have the details a
   Screens ...).
 - **New defaults:** the author's settings and graphics of 2026-12-23 (configs/defaults-2026-12-23).
 - **AI Tuner 0.4.0** (separate optional version.dll): Behaviour tab, profiles, squad clusters.
-### Binoculars: a magnified eyepiece view (2026-12-24, untested)
+### Binoculars: the whole view magnified (2026-12-24)
 User: "Did you see any sort of binocular type item?" ... "Look into it" ... "Build it now" ... "leave the binoculars in the useable
 item branch". The game's binoculars (d-pad down) switch it to its "Binoculars" controls and narrow its camera's field (40 deg against
 50 on foot; its zoom steps narrow it more). Its camera already follows your head there, so marking targets works, but the headset
 kept its normal view, so nothing looked zoomed.
 - **New group "Binoculars"** (Weapons column, above Optic profile; first person):
-  - "Binocular view (d-pad down)" (on): while the game's binoculars are up, an eyepiece sits in front of each eye where it looks
-    straight ahead, holding that eye's own picture magnified; the rest is dark. Its note says the magnification and the game's field.
-  - "Magnification" (4x): at the zoom the binoculars open with; the game's own zoom in / out steps multiply it from there.
-  - "Eyepiece size" (24 deg radius), "Eyepiece shape" (Round / Figure eight), "Outside the eyepieces" (100% dark .. 0%).
+  - "Binocular view (d-pad down)" (on): while the game's binoculars are up, each eye's whole picture is magnified about where it
+    looks straight ahead. Its note says the magnification and the game's field. (A first version drew round eyepieces with a dark
+    surround; removed on request.)
+  - "Magnification" (4x): at the zoom the binoculars open with; the game's own zoom in / out steps multiply it from there (live: the
+    game's field went from 40 down to about 19 deg, about 2x more).
   - "Raise both hands to the eyes" (off): both controllers held up at your face for a quarter second opens the binoculars (the game's
     own binoculars action, as the d-pad sends); lowering a hand closes binoculars opened this way. D-pad-opened ones are left alone.
 - The picture is your eyes' own pixels magnified (the magnified optic's way, no second render), so it softens at high zoom; the HUD
-  inside the eyepiece is magnified with it.
-- Test: press d-pad down. Expect `binoculars: UP (the game's input set 3; its camera field 40.0 deg)` and `binoculars: first draw`.
-  Look around and mark a target; use the game's zoom steps (`binoculars: zoom -> ...`); try the shape and darkness rows; turn on the
-  gesture and raise both controllers to your eyes (`binoculars: gesture -- ...`), then lower one. Report what the zoom steps log.
+  is magnified with it.
+- Test: press d-pad down. Expect `binoculars: UP` and `binoculars: first draw`; the view zooms to the Magnification row's value.
+  Look around and mark a target; use the game's zoom steps (`binoculars: zoom -> ...`); turn on the gesture and raise both
+  controllers to your eyes (`binoculars: gesture -- ...`), then lower one.
 ### Usable items: held in the hand with an offset (2026-12-24, untested)
 User: "Useable items attach themselves to the end of our wrist without an offset ... the rocket launcher will play it's animation,
 I think the camera moves or something because I can't actually see the launcher nor move it, then after some period of time it

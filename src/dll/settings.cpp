@@ -989,9 +989,6 @@ const Entry kEntries[] = {
     // BINOCULARS (settings.h, 2026-12-24): global; the other rows only while it is on.
     {"Binoculars", "Binoculars", "Binocular view (d-pad down)", Column::Weapons, Kind::Toggle, &kBino, 0, 1, 1, 0, "", gBinoNote},
     {"BinoMag", "Binoculars", "Magnification", Column::Weapons, Kind::Float, &kBinoMag, 1.0f, 12.0f, 0.5f, 1, "x", "x the game's zoom steps"},
-    {"BinoRadiusDeg", "Binoculars", "Eyepiece size", Column::Weapons, Kind::Float, &kBinoRadiusDeg, 10.0f, 45.0f, 1.0f, 0, "deg", "its radius"},
-    {"BinoShape", "Binoculars", "Eyepiece shape", Column::Weapons, Kind::Choice, &kBinoShape, 0, 1, 1, 0, "", nullptr, 0, 10, kBinoShapeNames},
-    {"BinoDarkPct", "Binoculars", "Outside the eyepieces", Column::Weapons, Kind::Float, &kBinoDarkPct, 0.0f, 100.0f, 5.0f, 0, "% dark", nullptr},
     {"BinoGesture", "Binoculars", "Raise both hands to the eyes", Column::Weapons, Kind::Toggle, &kBinoGesture, 0, 1, 1, 0, "",
      "opens them; lowering closes"},
     {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},

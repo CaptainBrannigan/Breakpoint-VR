@@ -4,8 +4,8 @@
 // away, and ask its camera for a narrower field (40 deg vertical against 50 on foot; its zoom in / out steps narrow it further). Its
 // camera already follows the headset there (bpvr.log "game camera check" within ~2 deg of the head, pitch too), so its looked-at
 // marker and tagging work; but the eyes keep the headset's own field, so nothing looked zoomed. While the set is 3, at Present
-// (after the optic's window): an eyepiece in front of each eye -- centred where that eye looks straight ahead -- holding the eye's
-// own picture magnified about that centre (the magnified optic's way: a copy of the back buffer, no second render), dark outside.
+// (after the optic's window): each eye's whole picture magnified about where that eye looks straight ahead (the magnified optic's
+// way: a copy of the back buffer, no second render). (2026-12-24, user: "Get rid of the eye piece portion": no eyepieces.)
 // The magnification is kBinoMag at the field the binoculars opened with, times the game's own zoom from there.
 
 #include "vr_runtime.h"
@@ -22,7 +22,7 @@ void NoteGameFov(float vfovRad);
 void Frame(int inputSet);
 // True while the binocular view is up (any thread).
 bool Active();
-// Present thread, after scopeview::Draw: the eyepieces into the eye region(s) the stamp says this frame holds.
+// Present thread, after scopeview::Draw: the eye region(s) the stamp says this frame holds, magnified.
 void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const vr::FrameStamp& stamp);
 
 } // namespace bpvr::binoview
