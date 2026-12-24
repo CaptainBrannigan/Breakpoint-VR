@@ -2362,6 +2362,87 @@ Test (both the Armaros, LB+RB as Pathfinder, and the d-pad drone; default settin
 6. D-pad drone: also try the flight stick's twist (it should turn the view, not fight the steer). Its zoom (D-pad left) does nothing
    visible in VR (the eyes keep the headset's field of view) -- please confirm.
 7. Send the `drone aim:`, `drone steer:`, `remote camera:`, `scene view:` and `hud per eye:` lines.
+### Binoculars: the whole view magnified (2026-12-24)
+User: "Did you see any sort of binocular type item?" ... "Look into it" ... "Build it now" ... "leave the binoculars in the useable
+item branch". The game's binoculars (d-pad down) switch it to its "Binoculars" controls and narrow its camera's field (40 deg against
+50 on foot; its zoom steps narrow it more). Its camera already follows your head there, so marking targets works, but the headset
+kept its normal view, so nothing looked zoomed.
+- **New group "Binoculars"** (Weapons column, above Optic profile; first person):
+  - "Binocular view (d-pad down)" (on): while the game's binoculars are up, each eye's whole picture is magnified about where it
+    looks straight ahead. Its note says the magnification and the game's field. (A first version drew round eyepieces with a dark
+    surround; removed on request.)
+  - "Magnification" (4x): at the zoom the binoculars open with; the game's own zoom in / out steps multiply it from there (live: the
+    game's field went from 40 down to about 19 deg, about 2x more).
+  - "Raise both hands to the eyes" (off): both controllers held up at your face for a quarter second opens the binoculars (the game's
+    own binoculars action, as the d-pad sends); lowering a hand closes binoculars opened this way. D-pad-opened ones are left alone.
+- The picture is your eyes' own pixels magnified (the magnified optic's way, no second render), so it softens at high zoom; the HUD
+  is magnified with it.
+- Test: press d-pad down. Expect `binoculars: UP` and `binoculars: first draw`; the view zooms to the Magnification row's value.
+  Look around and mark a target; use the game's zoom steps (`binoculars: zoom -> ...`); turn on the gesture and raise both
+  controllers to your eyes (`binoculars: gesture -- ...`), then lower one.
+### Usable items: held in the hand with an offset (2026-12-24, untested)
+User: "Useable items attach themselves to the end of our wrist without an offset ... the rocket launcher will play it's animation,
+I think the camera moves or something because I can't actually see the launcher nor move it, then after some period of time it
+attaches to my wrist and my skeleton is back to normal ... I would like to have it attach to my hand after it's pulled out and be
+able to offset it so it is easier to aim ... Anything not requiring a secondary press should work by just playing out the animation
+and then returning to normal on end." Branch feature/usable-items; syntax-checked only (`cl /Zs`), not built with build.ps1, not
+deployed, not tested.
+
+Why it happened: the launcher's use waits for your trigger, so it ran longer than the 20 s limit after which an item use stops
+counting -- that is when your arms came back to the controllers, with the launcher on the wrist as the animation holds it. Until
+then the arms were the game's ("Using items: arms to the game"), so you couldn't move it.
+
+What changed:
+- **Press-to-use items go into your hand.** The draw animation still plays with the game's arms. Once the item is out and waiting
+  for the trigger (the game's own "item aim" flag is set and the item has sat in its "in the hand" state for the ready time),
+  your arms come back to the controllers and the item rides your weapon hand, with its own offset. Firing (RT) is unchanged: the
+  shot still follows the tube. Putting it away (LB again, or after firing) hands the arms back to the game for the put-away
+  animation, then everything is back to normal.
+- **One-shot items** (bandages, syringes) and throwables are unchanged: full animation, then back to normal. Their 20 s limit now
+  counts only the time an item is not in your hand.
+- **The item aim camera is cancelled** while an item aims (the game's camera keeps the behavior it had when the item started), like
+  "Cancel ADS camera" for guns.
+- **RT is never held back by "Block automatic reload on empty"** while an item aims or is in your hand.
+- **Item profiles**, per item (like the optic profiles): the item is known by its model (mesh id; else by its action class). The
+  last item used stays selected on the dashboard after its use, so you can edit its rows between uses.
+- Everything is first person only, and on foot.
+
+Settings (Weapons column, new, all saved; defaults in default_settings.h):
+| Group | Row | Default | What |
+|---|---|---|---|
+| Usable items | Press-to-use items (launcher) in your hand (`ItemInHand`) | on | the feature; its note says what is in your hand now |
+| Usable items | In the hand after it is drawn for (`ItemReadySeconds`) | 0.4 s | the wait in the "in the hand" state before it is yours |
+| Usable items | Cancel item aim camera (`CancelItemCamera`) | on | the hip camera kept while an item aims |
+| Item profile | Reset this item to the default (`ItemReset`) | button | note: the item's key and whether it has its own profile |
+| Item profile | This item (`ItemKind`) | Auto (item-aim flag) | Auto / In the hand (press to use) / Full animation (one-shot) |
+| Item profile | Item offset right / forward / up (`ItemOffsetX/Y/Z`) | 0 cm | moves it in its own axes, from where the game's animation holds it |
+| Item profile | Item pitch / roll / yaw (`ItemRotX/Y/Z`) | 0 deg | turns it about its own axes |
+
+In the ini, an item's own values are `I<item key>.<key>=...` lines (as `O<optic>.` for optics).
+
+Test (one session, First Person Head Bone, on foot):
+1. Equip the launcher from the item wheel and press LB. The draw animation should play with the game's arms; about 0.4 s after it
+   is out the arms come back to your controllers and the launcher is in your weapon hand. Move it around; fire with RT. Report the
+   `item watch:` lines (the state sequence, +0x3F9, the prop bone), `item drive: ON ...` and any `item aim camera:` lines, and
+   whether the view jumped when you drew it.
+2. Hold it over 20 s: it must stay in your hand (before, the arms came back at 20 s).
+3. Cancel it with LB: the put-away animation plays with the game's arms, then normal.
+4. Open the dashboard while it is selected (after a use) and try "Item offset forward" / "Item pitch" until it sits well on your
+   shoulder line; use it again to check. If the launcher is NOT taken into the hand, set "This item" to "In the hand (press to
+   use)" and report the `not taken into the hand: ...` line.
+5. Bandage, syringe, a grenade: each should play its full animation and end normally, with a `CLASSIFIED ... ONE-SHOT` /
+   `THROWABLE` line. If a bandage goes into your hand by mistake, set its "This item" to "Full animation (one-shot)" (it is
+   remembered per item) and report its `item watch:` lines.
+6. With an empty primary, fire the launcher: RT must work.
+7. If the view still jumps while drawing, turn "Cancel item aim camera" off and compare; report the `aim behavior:` /
+   `item aim camera:` lines.
+
+Log lines (bpvr.log): `item watch: GRB.exe+X (action p) state a -> b ...` (every state change, with the prop, its bone, its mesh id
+and the weapon component's +0x3C0 / +0x3C4 / +0x3F9), `item watch: IN THE HAND -- ...`, `item watch: back to the game -- <reason>`,
+`item watch: ... not taken into the hand: <reason>`, `item watch: CLASSIFIED ... -> PRESS-TO-USE | ONE-SHOT | THROWABLE` (one per
+use), `item profile: item K (...)`, `item drive: ON | off | not driven -- <reason>`, `item aim camera: the game picks ... -> HELD |
+passed on`, `using items: arms back to the controllers (the item is in the hand (USABLE ITEMS); ...)`. All capped (800 item watch
+lines, 200 item drive lines, 60 item camera lines a session).
 ### Phone rides the forearm, twist only (2026-12-23, untested)
 User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
 my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".

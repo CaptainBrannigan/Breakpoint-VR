@@ -12233,3 +12233,125 @@ keep the headset's frustum, so its zoom isn't visible. The Armaros's own fire / 
   game.h, settings.h, settings.cpp, default_settings.h (`DroneHeadLook=1` added by hand), README.md. `cl /Zs` clean on the changed
   .cpp files; not built with build.ps1 here.
 - Live (2026-12-24): the Armaros drone's aim works (user); merged into master.
+
+## Binoculars (2026-12-24; branch feature/usable-items; built, the first version tested live; merged into master)
+
+Live (bpvr.log 2026-12-24 12:30): d-pad down -> the game's Steam Input action set 3 "Binoculars" ([[[GRB.exe+59651C8]+0x2E0]+0x9F0];
+GameInputActionSet), its camera field 40 deg (50 on foot; read from the main view's +kViewVFov before ours is written), gun drive off,
+an action of class GRB.exe+484F3C8 for ~265 ms (the raise; not the item-use family GRB.exe+484F8B0); "game camera check" had the camera
+within ~2 deg of the head, pitch included, and the looked-at marker (mgr+0x108) followed -- marking works as it is. The exe's Steam
+Input names: "toggleBinoculars", "binocularsZoomIn" / "binocularsZoomOut" (analysis\camera_leads.txt). No binocular prop seen.
+Build: `binoview.cpp/.h` + `shaders/binoculars.hlsl` (-> binoculars_ps.h, build_binoculars.cmd; VS = scope_view's triangle).
+stereo.cpp feeds `binoview::NoteGameFov` (the game's own field each frame, ours left out); IkFrame's `BinocularsFrame` (after
+BodySlotsFrame) calls `binoview::Frame(GameInputActionSet())` (active = kBino && first person && set 3; the field at the rise = the
+zoom reference: mag = kBinoMag x tan(f0/2) / tan(f/2)) and the gesture (both controllers < 22 cm from the headset and ahead of it for
+250 ms -> QueueGameAction(0x37), the existing call; closed the same way only when opened by it, a hand > 35 cm for 250 ms). At Present
+after scopeview::Draw (both passes of frame-sequential both eyes): per eye region, the eyepiece centred on the projection of the eye's
+forward (camAxes row 1), radius tan(R) / (hr - hl) in uv x, round in angle (y per x = (hr - hl) / (vt - vb)), Map magnifying about it
+from a copy of only the sampled box; outside darkened (alpha = kBinoDarkPct). No game writes, no new game calls.
+**Live test + change (2026-12-24):** the view drew (full frame, AER); the game's zoom steps took its field from 40 to ~19.4 deg
+(binocularsZoomIn held: ~1 deg a step, 13 ms apart). The reference field was the on-foot 50 at the rise (the game narrows to 40 a
+frame later: 4x opened as 5.1x) -- now it follows the field for 0.3 s after the rise. User: "Get rid of the eye piece portion" ->
+"Magnify the whole view": the shader is now only the magnification (no mask, no rim, no dark surround; Map only, the eye region's
+0..1 through Map copied); kBinoRadiusDeg / kBinoShape / kBinoDarkPct and their rows removed.
+
+## Usable items: held in the hand with an offset (2026-12-24; branch feature/usable-items; `cl /Zs` only, not built, untested)
+
+User: "Useable items attach themselves to the end of our wrist without an offset ... the rocket launcher will play it's animation,
+I think the camera moves or something because I can't actually see the launcher nor move it, then after some period of time it
+attaches to my wrist ... I would like to have it attach to my hand after it's pulled out and be able to offset it so it is easier
+to aim (it does follow its aim tube to fire already). But the bandages and stims work as intended. Anything not requiring a
+secondary press should work by just playing out the animation and then returning to normal on end." No new game call, no image
+write, no hook: data reads, our own pose writes (the gun drive's kind) and the existing AimDescHook used for its own purpose.
+
+### Facts used (static, analysis/usable-items_*.txt, image base 0x7FF6174C0000; none seen live yet)
+- **Item-use action family**: base vtable GRB.exe+484F8B0 (ctor GRB.exe+2287320; update vt+0xC0 GRB.exe+2301620). Wrappers:
+  4A274C8 (GRB.exe+34C9C60, ctor +3493D50, 0x180, sub at +0x140, hash 0x202175D9), 4A27250 (+34C9CA0 / +3493E20, a one-shot 3 -> 6),
+  4A280A0 (+34C9CE0 / +3493EC0, throwable: 3 / 10 aim, throw, 5 -> 8), 4995F80 (+312A770, throwable with a count check +22CFCF0).
+- **Fields**: +0x108 handle animation component; +0x110 handle owner entity; **+0x118 handle -> the PROP entity** (refreshed from
+  item vt+0x1F8 via GRB.exe+2313A90; prop +0xB0 u64: bit 54 valid, bit 7 hidden = SetHidden GRB.exe+11BB510); +0x120 u64 item id
+  (GRB.exe+22B82A0 finds the item by it); **+0x128 u8 state** (SetState GRB.exe+2313B20); +0x12C float timer (accumulates; reset
+  at the 4 s fallbacks); +0x130 / +0x131 flags (+0x131 = the animation event seen).
+- **States** (base update GRB.exe+2301620, read in usable-items_factory.txt): 1 drawing (event 0x3D via GRB.exe+22E4830, or 4.0 s
+  = const GRB.exe+4570B18 -> GRB.exe+22D3000: item vt+0x200, prop shown, 2); 2 (prop valid: vt+0x110, then 3); **3 in the hand, no
+  timer**; 9 fire (GRB.exe+22B4F90: anim 0xD, the prop's component 0xEDCD8F1B); 4 putting away (event or 4 s -> GRB.exe+2336050:
+  prop hidden, finish vt+0x80).
+- **Item-aim input state** (vtable GRB.exe+4A273F8, ctor +3479BD0, context 0x27; derived +4A29200 / +34F4950, context 0x21; update
+  GRB.exe+34CF590 = FUN_7ff61a98f590): mode 1 sets weapon component **+0x3F9 = 1** (GRB.exe+2197420), aim request 5 (aim iface
+  vt+0x688, GRB.exe+36EA9C0), starts the item action (list id 0xA9); mode 2 waits for FIRE (action 4) -> GRB.exe+22B4F90 = state
+  9; LB / store id 0xE1 cancels (GRB.exe+34EB1B0 -> +34E3F20); exit clears +0x3F9 and re-draws the previous slot (+221A1C0).
+- **Weapon component** (FindGun's comp): +0x3C0 the hands' item kind (8 = none; FindGun's "busy" -- it means "not a weapon in the
+  hands"), +0x3C4 the previous kind, +0x3F9 item aim (about 40 input states write it, so it is paired with the class).
+- **Prop link** [prop+0x10]: +0x08 type (2 = bone), +0x18 parent handle (= our animated owner), +0x20 bone hash, +0x24 bone index.
+  Expected Prop_RightHand (0x53135E44, bone 404 of 583) -- the launcher not identified in any dump yet.
+- **Symptom**: the 20 s Use cut-off (actionwatch kLongMs) + UseArmsShare at a full share (arm IK and gun drive off): the arms came
+  back only after 20 s; the launcher is never the current weapon (FindGun busy), so the gun drive never took it.
+
+### ITEM WATCH (game.cpp `actionwatch`: `ItemFamily`, `ReadWeaponComp`, `ReadItem`, `ItemTrack`, `ItemSummary`; Frame)
+- Running gets item fields (state, its entry tick, sequence, +0x3F9 seen, fired, key / mesh id / item id, link bone / hash / type /
+  parent, prop, held, why). `useSince` = the start, reset when a held item is handed back: the **20 s cut-off counts from it**.
+- Each frame (after the start scan), for every running family action: `ReadItem` (fields, prop flags, link, mesh id = the first
+  component with vtable GRB.exe+45E2BD0 -> [+0x38] record -> +0x10) and the weapon component (only when an item runs).
+- **Key**: the prop's mesh id; with none by state 3 or 1.5 s, `0x100000000 | class offset` (replaced by a mesh id seen later) ->
+  `settings::SetActiveItem(key)`.
+- **Verdict** (why = the first that fails): kItemInHand; FirstPersonFeatures; on foot; kind (the item profile's `ItemKind`: 2 Full
+  animation = never; 0 Auto = class 4A274C8 and +0x3F9 == 1 -- held keeps it unless +0x3F9 reads 0; 1 = forced); the prop shown
+  (valid, not hidden); state 3 to take it (3 or 9 to keep it); kItemReadySeconds in state 3. Held -> `Publish` puts
+  **kKindItemHeld (32)** in the mask instead of Use: UseArmsShare (arms blend back to the controllers), HbAdjustAnimation (no boost)
+  and everything reading `Kinds() & kKindUse` see no item use. State 4 / prop hidden / +0x3F9 0 / the end hand it back.
+- Publishes `g_itemHeld`, `g_itemAim` (an item running with +0x3F9 == 1), `g_itemHash / Bone / Parent / Key / Class`; readers
+  `ItemHeldNow()`, `ItemHeld(HeldItem*)`, `ItemAim()` -- fresh only (the 250 ms rule). `Clear()` drops them. The row note
+  `gItemNote` follows.
+- Classes: 4995F80 added as Use ("LB item use / throw (counted)"); 4A274C8 renamed "LB item use (launcher / bandage / syringe)".
+
+### ITEM DRIVE (game.cpp `ItemDrivePoint6`, `RestoreItemBone`, `g_itemDrive` under g_ikMutex; HookedPoint point 6 after the phone drive)
+- Only while `ItemHeldNow()` (or the frame after, to log off). Skipped (logged once per reason): off / third person; phonewatch
+  driving; link parent != s.owner; no skeleton record; the link bone (index if its hash agrees, else by hash) not a leaf; its parent
+  not a hand bone; offsets 0 with the bone already on the weapon hand (nothing to do).
+- target = hand[weaponSide] (model, as our arm IK left it) x the bone's game local x offset (QEuler(pitch, mir * yaw, mir * roll),
+  position x mirrored when left -- the gun's convention); local = inv(parent model) x target; WriteLocalPos / Rot; mirrored into
+  [owner+0x200]; the game's local saved at the first write, put back by `RestoreItemBone` from `RestoreGunBone` (the frame callback
+  and IkFrame's early return).
+
+### CANCEL ITEM AIM CAMERA (game.cpp `AimDescHook`)
+- While `ItemAim()` (and first person): the hip descriptor is not learnt (nor the ADS one); the descriptor at the item's start
+  (the previous hip if the hip changed within 500 ms before: the launcher's pick can come a frame before the watch's flag) answers
+  any other pick (`*descriptor = itemTo`, the existing hold path); LT during it holds to the same one. kCancelItemCamera off: passed
+  on, logged. The state is in static atomics (the chooser is called from more than one thread).
+- Known hip ones (`hipKnown`, learnt with no item aim) pass during an item aim and become the one held to (cover / crouch / sprint).
+  Item ones (`itemSeen`: picked during an item aim and not a known hip one, or learnt as hip within 500 ms before the aim) are not
+  learnt as hip / ADS / right shoulder -- until picked as a hip one with no item aim for 1 s straight, then freed and learnt (a first
+  crouch seen while the launcher aimed). Learning and the start-of-aim moves use the un-gated `ItemAim()` (any profile) but only
+  with kCancelItemCamera on (off = Cancel ADS camera / Hold shoulder camera learn exactly as before). A new chooser object clears
+  all of it, the previous hip and the item's hold target included (2026-12-24 review fixes).
+
+### Other
+- `AutoReloadHoldTrigger`: never holds RT back while `ItemAim() || ItemHeldNow()`.
+- `UseArmsShare`: its "arms back" line and note name the held item.
+
+### Settings (settings.h after gUseArmsNote; settings.cpp rows after the Optic profile; default_settings.h after OpticAltTubeCm)
+| Key | Group | Label | Kind | Default |
+|---|---|---|---|---|
+| `ItemInHand` | Usable items | Press-to-use items (launcher) in your hand | Toggle, global, note `gItemNote` | 1 |
+| `ItemReadySeconds` | Usable items | In the hand after it is drawn for | Float 0-3 s (shown with ItemInHand) | 0.4 |
+| `CancelItemCamera` | Usable items | Cancel item aim camera | Toggle, global | 1 |
+| `ItemReset` | Item profile | Reset this item to the default | Button, note `gItemProfileNote` | - |
+| `ItemKind` | Item profile | This item | Choice per item: Auto (item-aim flag) / In the hand (press to use) / Full animation (one-shot) | 0 |
+| `ItemOffsetX/Y/Z` | Item profile | Item offset right / forward / up | Float -50..50 cm per item | 0 |
+| `ItemRotX/Y/Z` | Item profile | Item pitch / roll / yaw | Float -180..180 deg per item | 0 |
+- ITEM PROFILES (settings.cpp `PerItem`, `g_items`, `CaptureItem` / `ApplyItem` / `ItemNote`, `SetActiveItem`, `ActiveItemKey`): the
+  optic profiles' scheme -- "I<16 hex key>.<key>" lines, the plain keys = the default, Reset button, captured at Save, loaded after
+  the optics. The Item profile rows are hidden with ItemInHand off.
+
+### Open (live)
+- Which class the launcher runs (expected 4A274C8), its state sequence (1 2 3 9 4), +0x3F9 during it, the prop's bone
+  (Prop_RightHand?) and mesh id -- the `item watch:` lines.
+- Whether bandages / syringes set +0x3F9 (Auto would then take them after 0.4 s: set them to Full animation, or raise the time).
+- Whether moving the prop's link bone moves the launcher (the gun drive's mechanism; the hand item browser's drive is the same and
+  also unconfirmed live).
+- Whether the aim behavior switch is what moved the camera (the `item aim camera:` lines); other candidates: the game's shoulder pose
+  with the game's arms, a near-eye hide.
+- Left-handed: the prop moves to the left hand with the right hand's local -- untested.
+- 484FDD0 ("LB item use (2)", base 484F608) is still unidentified and is not in the item family (no item fields read).
+- Merged into master (2026-12-24; the user: "That works" for the launcher in the hand); the auto-reload block keeps both the
+  item-trigger exception and RELOAD MECHANICS' GunRoundsEmpty rule.

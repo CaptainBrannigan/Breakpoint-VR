@@ -1578,6 +1578,17 @@ inline float kOpticAltReticleDeg = 2.5f;
 inline float kOpticAltReticleGain = 1.0f;
 inline float kOpticAltTubeCm = 12.0f;
 inline char gOpticProfileNote[96] = "no optic yet";
+// BINOCULARS (2026-12-24; binoview.cpp; user: "Did you see any sort of binocular type item?" ... "Look into it" ... "Build it now";
+// "leave the binoculars in the useable item branch"). The game's binoculars (d-pad down, game action 0x37) switch its input to the
+// "Binoculars" set (3) and ask its camera for a narrower field (40 deg vertical against the normal 50); its camera already follows the
+// headset there, so marking works, but the eyes keep the headset's field -- nothing looked zoomed. While the set is 3: each eye's whole
+// picture magnified about where it looks straight ahead (the magnified optic's way: no second render), kBinoMag at the zoom the
+// binoculars open with, times the game's own zoom steps from there. (2026-12-24, user: "Get rid of the eye piece portion" -> "Magnify
+// the whole view": the round eyepieces, their shape / size and the dark surround removed.)
+inline bool kBino = true;            // the binocular view
+inline float kBinoMag = 4.0f;        // x, at the binoculars' first zoom step
+inline bool kBinoGesture = false;    // both controllers raised to the eyes opens them (game action 0x37), lowered closes them
+inline char gBinoNote[96] = "off";
 // The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.
 void SetActiveOptic(unsigned long long key);
 // VEHICLE PROFILES (vehicle.h; 2026-12-10): the "Vehicle profile" settings per vehicle (settings.cpp: "V<key>.<setting>",
@@ -1646,6 +1657,34 @@ inline bool kHandoffUseArmsInteract = true;
 // before its fork runs: the item goes straight to the inventory. Global; first-person profiles only.
 inline bool kAutoPickupNoAnim = true;
 inline char gUseArmsNote[96] = "";
+// USABLE ITEMS IN THE HAND (game.cpp actionwatch ITEM WATCH, ItemDrivePoint6, AimDescHook; 2026-12-24, user: "the rocket launcher
+// will play it's animation, I think the camera moves or something because I can't actually see the launcher nor move it, then
+// after some period of time it attaches to my wrist ... I would like to have it attach to my hand after it's pulled out and be able
+// to offset it so it is easier to aim ... Anything not requiring a secondary press should work by just playing out the animation
+// and then returning to normal on end"). The game's item-use actions (GRB.exe+4A274C8 family) go 1 drawing -> 2 -> 3 in the hand
+// -> 9 fire -> 4 putting away; a press-to-use item (the launcher) waits in 3 for the trigger with the weapon component's item-aim
+// flag (+0x3F9) set. Once such an item has sat in state 3 for kItemReadySeconds with its prop shown, it is "in the hand": the
+// arms come back to the controllers (the item no longer counts as Use: no arms-to-the-game, no full-animation boost, no 20 s
+// cut-off), its prop's link bone (Prop_RightHand) is driven onto the weapon hand x the item profile's offset, and the game's
+// item aim camera is cancelled (kCancelItemCamera). State 4 / the end hands it back. One-shot items (bandages, syringes) keep
+// the full animation. First-person profiles only (FirstPersonFeatures). Global toggles; the offsets / kind per item (below).
+inline bool kItemInHand = true;
+inline float kItemReadySeconds = 0.4f;  // in state 3 this long (prop shown) before it counts as in the hand (Auto and forced)
+inline bool kCancelItemCamera = true;   // the hip aim behavior held while an item aims (+0x3F9 with an item action running)
+inline char gItemNote[96] = "no item used yet";
+// ITEM PROFILES (settings.cpp, "I<key>.<setting>" in the ini; the plain keys = the default every item starts from, as the optic
+// profiles). The item is known by its prop's mesh id (the hand item browser's: the first mesh component's resource record +0x10),
+// else by its action class (0x100000000 | the vtable's GRB.exe offset). Kind: Auto = in the hand when the game's item-aim flag
+// is set (class 4A274C8 only), else per the choice. The offset is in the prop bone's own axes (x right, y forward, z up as the
+// gun's), on top of where the game's animation holds it on the hand; mirrored (x, yaw, roll) with the weapon in the left hand.
+inline int kItemKind = 0;
+inline const char* const kItemKindNames[3] = {"Auto (item-aim flag)", "In the hand (press to use)", "Full animation (one-shot)"};
+inline float kItemOffsetCm[3] = {0.0f, 0.0f, 0.0f}; // right, forward, up (cm)
+inline float kItemRotDeg[3] = {0.0f, 0.0f, 0.0f};   // pitch (about x), roll (about y), yaw (about z), degrees
+inline char gItemProfileNote[96] = "no item yet: the default";
+// The item in use now (game thread, when its key is known; 0 never sent): its profile's values into the settings (the last kept).
+void SetActiveItem(unsigned long long key);
+unsigned long long ActiveItemKey();
 // SEAT HEAD (game.cpp, First Person Head Bone; 2026-12-13, user: driving with the hand-off at "Below the shoulders" / "Nothing"
 // "was allowing head animation through"): in a seat with the hand-off below Everything the head is ours -- the view turns
 // with the vehicle and the headset only (game.cpp SeatHeadRotation), and the head's place in the vehicle is low-passed over
