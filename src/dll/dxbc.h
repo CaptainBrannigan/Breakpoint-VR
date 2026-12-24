@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace bpvr::dxbc {
 
@@ -52,5 +53,40 @@ CbRowReads ReadsCbRows(const void* code, size_t size, uint32_t slot, const uint3
 // that register, -1 = no RDEF (stripped) or a malformed one. In SM 4.0-5.0 bytecode (all D3D11 can load) an operand's cb#
 // is that register.
 int CbNameAt(const void* code, size_t size, uint32_t slot, char* name, size_t cap);
+
+// GLASS NEAR THE EYE (2026-12-24, glass.cpp; user: "Also try to see if you can narrow down the glass shader for things like the
+// optics, sunglasses, etc. If we can either hide that pass or make it more transparent we don't have to worry about hiding the
+// optic mesh to see through its"). The game's glass has no shader name (every material shader is stripped); it is told by its
+// shape: a stripped pixel shader whose outputs are exactly SV_Target0, or SV_Target0 + SV_Target1 (the G-buffer materials write
+// 5-6 targets), with an SV_Position input -- whose .w is the pixel's linear view depth (the forward materials' fog takes its
+// froxel slice from log(v0.w)). Lit = it declares the clustered lights' t100 or cb12 (the game's own emissive / holo reticles
+// are unlit constant-colour translucents).
+struct GlassInfo
+{
+    bool parsed = false;      // the signatures and every instruction's operands were walked
+    bool stripped = false;    // no RDEF chunk (forge material shaders; the engine container's shaders keep their reflection)
+    bool targetsOk = false;   // output signature = exactly SV_Target0, or SV_Target0 + SV_Target1 (no depth / coverage / other)
+    int targets = 0;          // 1 or 2 (with targetsOk)
+    int posReg = -1;          // SV_Position's input register (-1: none)
+    bool posDeclared = false; // a dcl_input_ps_siv for that register
+    bool posW = false;        // ... that declares .w (else the copies widen it)
+    bool lit = false;         // declares t100 or cb12
+    bool o1Depth = false;     // (two targets) o1 written by an `and` (the depth-type second target: the fade leaves it)
+    bool patchable = false;   // the copies can be made (why says why not)
+    const char* why = "";
+    unsigned o0Mask = 0, o1Mask = 0; // their dcl_output masks
+    unsigned temps = 0;       // dcl_temps (0 = none declared)
+};
+GlassInfo ReadGlass(const void* code, size_t size);
+// The patched copy of a glass shader's bytecode (kind 0 = HIDE: `lt r.x, v.w, dist` + `discard_nz r.x` before its first
+// instruction; kind 1 = FADE: every o0 / colour-o1 write redirected to new temps, and before every ret
+//   f = keep + (1 - keep) * saturate((v.w - dist) / 0.1)    (keep inside dist, the game's 0.1 m further out)
+//   o0 = t0 * f;  o1.xyz = lerp(1, t1.xyz, f), o1.w = t1.w  (the colour-type second target: a transmittance, toward clear)
+// ; kind 2 = FADE ALPHA (2026-12-24, for a straight-alpha SrcBlend SRC_ALPHA target 0): the same, but o0.xyz = t0.xyz and
+// o0.w = t0.w * f -- scaling rgb too would fade the colour by f squared; no o0.w written = no copy; kinds 3 / 4 (2026-12-24,
+// review: target 1 blended as target 0) = 1 / 2 with the colour o1 scaled like o0 -- o1 = t1 * f, or o1.w = t1.w * f -- instead
+// of lerped toward 1; no colour o1 / no o1.w for 4 = no copy). dist in metres, keep 0..1. The container's chunk sizes / offsets / total rebuilt; its checksum (bytes 4..19) NOT
+// recomputed -- the caller does. Read from a buffer the caller owns (no fault guard). false + why = no copy.
+bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float keep, std::vector<uint8_t>* out, const char** why);
 
 } // namespace bpvr::dxbc

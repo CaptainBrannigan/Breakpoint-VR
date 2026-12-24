@@ -2,6 +2,7 @@
 #include "aerconst.h"
 #include "culltrace.h"
 #include "game.h"
+#include "glass.h" // (GLASS NEAR THE EYE, 2026-12-24: the glass copy bound around a draw)
 #include "nvgcut.h"
 #include "vrs.h"
 #include "nvg.h"
@@ -102,6 +103,9 @@ struct Originals
     OMSetRTsAndUAVsFn rtsUavs = nullptr;
 };
 Originals g_orig[2];
+// (GLASS NEAR THE EYE, 2026-12-24 review) each kind's PSSetShader code -- vtable slot 9 as HookAll<K> saw it, hooked or shared.
+// The hooks are inline (MinHook), so a context's vtable keeps the D3D code addresses: PsOrigOf matches a context to its kind.
+void* g_psCode[2] = {};
 constexpr int kHooks = 13;
 
 constexpr int kSrvs = 8;
@@ -2223,6 +2227,53 @@ void STDMETHODCALLTYPE PsSrvDetour(ID3D11DeviceContext* c, UINT start, UINT n, I
             s.srv[start + k] = v ? v[k] : nullptr;
     g_orig[K].psSrv(c, start, n, v);
 }
+// GLASS NEAR THE EYE (glass.h; 2026-12-24, user: "Also try to see if you can narrow down the glass shader for things like the
+// optics, sunglasses, etc. If we can either hide that pass or make it more transparent we don't have to worry about hiding the
+// optic mesh to see through its"): right before the game's draw, the patched copy of its glass pixel shader bound with the
+// original PSSetShader (the context keeps the game's as bound: s.ps); GlassAfter binds the game's back right after the draw.
+// Draw time, not PSSetShader time: the scope test needs the vertex shader, which may be bound after the pixel shader. One int
+// test while the setting is off. A context past kCtxSlots (the shared overflow Ctx) is left as the game's.
+// (2026-12-24, review: bound with the PSSetShader original of the CONTEXT's own code, not g_orig[K] -- a draw slot whose code
+// both vtables share runs Detour<0> for a deferred context too, whose PSSetShader may be its own; neither kind's = left, counted.)
+PSSetShaderFn PsOrigOf(ID3D11DeviceContext* c)
+{
+    void* const code = (*reinterpret_cast<void* const* const*>(c))[9];
+    for (int k = 0; k < 2; ++k)
+        if (code && code == g_psCode[k])
+            return g_orig[k].ps;
+    return nullptr;
+}
+template <int K>
+ID3D11PixelShader* GlassBefore(ID3D11DeviceContext* c, char kind)
+{
+    if (!settings::kGlassNearMode || !g_orig[K].ps)
+        return nullptr;
+    Ctx& s = Get(c);
+    if (SlotOf(s) < 0)
+        return nullptr; // (2026-12-24: the shared overflow Ctx -- its .ps may be another context's, so GlassAfter couldn't bind the game's back)
+    ID3D11PixelShader* copy = glass::ForDraw(c, s.vs, s.ps, kind);
+    if (!copy)
+        return nullptr;
+    const PSSetShaderFn bind = PsOrigOf(c);
+    if (!bind)
+    {
+        static std::atomic<long long> unmatched{0};
+        const long long n = unmatched.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 1 || n == 1000 || n == 100000)
+            BPVR_LOG("glass: a context's PSSetShader (%p) is neither kind's hooked code (%p / %p) -- its glass draws left as the game's (%lld so far)",
+                     (*reinterpret_cast<void* const* const*>(c))[9], g_psCode[0], g_psCode[1], n);
+        return nullptr;
+    }
+    bind(c, copy, nullptr, 0);
+    return copy;
+}
+template <int K>
+void GlassAfter(ID3D11DeviceContext* c, ID3D11PixelShader* copy)
+{
+    if (copy)
+        if (const PSSetShaderFn bind = PsOrigOf(c)) // (the same one GlassBefore bound the copy with)
+            bind(c, static_cast<ID3D11PixelShader*>(Get(c).ps), nullptr, 0);
+}
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
 {
@@ -2252,7 +2303,9 @@ void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UIN
         Ctx& ms = Get(c);
         const bool masked = ms.applied && softmask::Before(c, ms);
         const auto nvgTok = nvgcut::BeforeOtherDraw(c); // (NVG LENS CUT: our stencil bit masked out inside a circle's scope)
+        ID3D11PixelShader* const glassPs = GlassBefore<K>(c, 'I'); // (GLASS NEAR THE EYE, 2026-12-24)
         g_orig[K].drawIndexed(c, count, start, base);
+        GlassAfter<K>(c, glassPs);
         nvgcut::AfterOtherDraw(c, nvgTok);
         if (masked)
             softmask::After(c, ms);
@@ -2322,7 +2375,9 @@ void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT c
     BeforeDraw(c, K, 'i', count, start, inst);
     CensusDraw(c, 'i', count, start, base, inst); // (PHOENIX HUD CENSUS)
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
+    ID3D11PixelShader* const glassPs = GlassBefore<K>(c, 'i'); // (GLASS NEAR THE EYE, 2026-12-24)
     g_orig[K].drawIndexedInstanced(c, count, inst, start, base, startInst);
+    GlassAfter<K>(c, glassPs);
     nvgcut::AfterOtherDraw(c, nvgTok);
     // (GAME HUD SCREENS: Phoenix draws its HUD with DrawIndexed only -- the census, 2026-12-23 -- so nothing here)
     if (dlssTaa)
@@ -2367,11 +2422,17 @@ void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c
     if (nvgcut::Active() && nvgcut::IsCutBuffer(args))
     {
         // NVG LENS CUT: the slot pass, the lens circle, the game's draw and ours
+        // (GLASS NEAR THE EYE, 2026-12-24: not on this path -- nvgcut binds and puts back its own shaders around the game's draw;
+        // a glass shader here is only counted)
+        if (settings::kGlassNearMode)
+            glass::NoteSkippedNvgDraw(Get(c).ps);
         nvgcut::Draw(c, args, off, g_origIndirect[K].dii, g_nvAerEye.load(std::memory_order_relaxed)); // (AER NVG EYE, 2026-12-23)
         return;
     }
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
+    ID3D11PixelShader* const glassPs = GlassBefore<K>(c, 'X'); // (GLASS NEAR THE EYE, 2026-12-24: the GPU-driven lists)
     g_origIndirect[K].dii(c, args, off);
+    GlassAfter<K>(c, glassPs);
     nvgcut::AfterOtherDraw(c, nvgTok);
 }
 template <int K>
@@ -2544,6 +2605,7 @@ template <int K>
 int HookAll(void** vt, void** skipSame)
 {
     auto need = [&](int slot) { return !skipSame || vt[slot] != skipSame[slot]; };
+    g_psCode[K] = vt[9]; // (GLASS NEAR THE EYE: PsOrigOf -- kept for a shared slot too, whose original Install copies over)
     int ok = 0;
     if (need(8)) ok += HookOne(vt[8], reinterpret_cast<void*>(&PsSrvDetour<K>), &g_orig[K].psSrv, "PSSetShaderResources", K);
     if (need(9)) ok += HookOne(vt[9], reinterpret_cast<void*>(&PsDetour<K>), &g_orig[K].ps, "PSSetShader", K);

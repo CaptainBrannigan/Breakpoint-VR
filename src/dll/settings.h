@@ -1739,6 +1739,23 @@ inline bool kHoldShoulderCamera = false; // (REMOVED from the dashboard 2026-12-
 // (always, the game's ADS 0.10 too; negative allowed -- the picker adds a margin to the threshold, user: 0.01 still
 // cleared far out); 0 = the game's. Metric ~0.1 = the eye ~80 cm behind the muzzle.
 inline float kScopeGlassDist = 0.15f;
+// GLASS NEAR THE EYE (2026-12-24; glass.cpp; untested in game. User: "Also try to see if you can narrow down the glass shader for
+// things like the optics, sunglasses, etc. If we can either hide that pass or make it more transparent we don't have to worry
+// about hiding the optic mesh to see through its"). The game's glass pixel shaders (stripped forward materials: one or two
+// colour targets, see glass.h) drawn with a patched copy: within kGlassNearDist of the eye (per pixel, the eye being drawn) the
+// glass is Hidden (discarded) or Faded to kGlassNearFadePct (0 = gone, 100 = the game's; a 0.1 m soft edge beyond). Scope:
+// "Player gear" = drawn with a character vertex shader (the player's optic / eyewear, other characters' visors), "All glass" =
+// windows, canopies and windscreens too. kGlassLitOnly: only glass lit by the scene's lights (spares the game's own emissive /
+// holo reticles). First person only (`kGlassNearMode && FirstPersonFeatures()`). New keys, default off (the game's) until tested;
+// the LOD 0 way ("Scope glass clears within", "Keep the full optic") is unchanged and stays the fallback. Choice names append-only.
+inline int kGlassNearMode = 0;
+inline const char* const kGlassNearModeNames[3] = {"The game's", "Hidden", "Faded"};
+inline float kGlassNearFadePct = 0.0f;
+inline float kGlassNearDist = 0.5f;
+inline int kGlassScope = 0;
+inline const char* const kGlassScopeNames[2] = {"Player gear", "All glass"};
+inline bool kGlassLitOnly = true;
+inline char gGlassNote[96] = "-";
 // SHOOTER STANCE (2026-12-05; was the "graph at the hip" test, user: "setting one gives us the ADS stance movement
 // animations but does not affect speed, so go ahead and change that setting to permanent shooter stance"). With a gun
 // in the hands the animation graph gets the ADS stance each frame (variable 0x4898B86A = 1, flags 0x4BD7CFBA /

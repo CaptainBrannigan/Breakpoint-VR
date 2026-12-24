@@ -690,7 +690,515 @@ int CbNameRaw(const uint8_t* b, size_t size, uint32_t slot, char* name, size_t c
     return 0;
 }
 
+// GLASS NEAR THE EYE (2026-12-24; dxbc.h ReadGlass / MakeGlassCopy; glass.cpp). User: "Also try to see if you can narrow down
+// the glass shader for things like the optics, sunglasses, etc. If we can either hide that pass or make it more transparent we
+// don't have to worry about hiding the optic mesh to see through its". Why: the optic's see-through glass is cleared today by
+// its LOD 0 distance (game.cpp SCOPE GLASS), which hides too much on some optics. What (the read):
+//  - signatures: ISGN 24-byte elements (system value @8, register @16, rw mask byte @21; SV_Position = 1); OSGN the same
+//    layout (SV_Target: system value 0 and the name "SV_Target" in the binary signature, 64 accepted too): exactly {SV_Target0}
+//    or {SV_Target0, SV_Target1}. OSG5 / OSG1 / ISG1: not handled (no candidate);
+//  - declarations: dcl_temps (104), dcl_input_ps_siv (100) of SV_Position's register (its operand's mask: .w bit 7), dcl_output
+//    (101) masks, dcl_resource / _raw / _structured (88 / 161 / 162) of t100 or dcl_constantbuffer (89) of cb12 = lit;
+//  - instructions: every destination operand of type output (2) -- 1-D, an immediate register only (else not patchable); an
+//    output anywhere else (a source, inside an index) = not patchable; `and` into o1 = the depth-type second target; ret (62)
+//    kept, retc (63) / label / call / callc / interface_call = not patchable (an epilogue before every ret must end the program).
+// What (the copy): the program's tokens copied with (1) SV_Position's dcl widened to .w, (2) dcl_temps + 1 (hide) / + 3 (fade)
+// -- or a dcl_temps inserted before the first instruction, (3) hide: `lt rA.x, vP.wwww, l(dist)` + `discard_nz rA.x` before the
+// first instruction (the pixel is dropped from every target: any blend mode); fade: the output destinations retyped to temps
+// (operand type bits 12-19 -> 0, register -> the new temp; same size, masks kept) and before every ret
+//    mad_sat rF.x, vP.wwww, l(10), l(-10 dist)    -> s = saturate((depth - dist) / 0.1 m)
+//    mad rF.x, rF.x, l(1 - keep), l(keep)          -> f
+//    mul o0.<mask>, rT0.xyzw, rF.xxxx           (kind 2, straight alpha: mov o0.<mask & xyz>, rT0.xyzw; mul o0.w, rT0.wwww, rF.xxxx)
+//    (colour o1) mad rF.y, rF.x, l(-1), l(1); mad o1.<mask & xyz>, rT1.xyzw, rF.xxxx, rF.yyyy; mov o1.w, rT1.wwww
+// then the program chunk's length token, its chunk size, the total size (@24), the later chunks' offsets and SV_Position's ISGN rw
+// mask (.w used) put right. Tokens: lt 0x07000031, discard_nz 0x0304000D (test bit 18), mad 0x09000032 (_sat bit 13: 0x09002032),
+// mul 0x07000038, mov 0x05000036, dcl_temps 0x02000068; operands temp dest mask m 0x00100002 | m << 4, temp swizzle s 0x00100006 |
+// s << 4 (xxxx 0x00100006, yyyy 0x00100556, wwww 0x00100FF6, xyzw 0x00100E46), input .wwww 0x00101FF6, output dest 0x00102002 |
+// m << 4, temp select .x 0x0010000A, scalar immediate 0x00004001 + value (the thermal patch's tokens decode the same way).
+// How verified: offline, a scratch build of this file over the forge extraction's 7,011 material pixel shaders -- see
+// FUNCTION_MAP.md "Glass near the eye".
+constexpr uint32_t kOpAnd = 1, kOpCall = 4, kOpCallc = 5, kOpLabel = 44, kOpRet = 62, kOpRetc = 63, kOpDclResource = 88, kOpDclCb = 89,
+                   kOpDclInputPsSiv = 100, kOpDclTemps = 104, kOpDclResRaw = 161, kOpDclResStruct = 162;
+constexpr uint32_t kTypeInput = 1, kTypeResource = 7;
+
+struct GlassOut
+{
+    size_t tok = 0, idx = 0; // token index of the operand token / of its register dword
+    uint32_t reg = 0;
+};
+
+struct GlassWalk
+{
+    Program p;
+    size_t progOff = 0;    // byte offset of the program chunk's data in the container
+    size_t chunkHdr = 0;   // byte offset of the program chunk's header (FourCC, size)
+    size_t firstInstr = 0; // token index of the first instruction (0 = none)
+    size_t dclTemps = 0;   // token index of dcl_temps (0 = none)
+    size_t posOperand = 0; // token index of SV_Position's dcl operand token (0 = none)
+    size_t posRwAt = 0;    // byte offset of SV_Position's ISGN rw mask byte (0 = none)
+    std::vector<size_t> rets;
+    std::vector<GlassOut> outs;
+    GlassInfo info;
+};
+
+bool GlassSignatures(const uint8_t* b, size_t size, GlassWalk* w)
+{
+    const uint8_t* d = nullptr;
+    uint32_t sz = 0;
+    if (Chunk(b, size, "ISGN", &d, &sz) && sz >= 8)
+    {
+        const uint32_t n = U32(d);
+        for (uint32_t e = 0; e < n && 8ull + (e + 1ull) * 24 <= sz; ++e)
+        {
+            const uint8_t* el = d + 8 + e * 24;
+            if (U32(el + 8) == 1)
+            {
+                w->info.posReg = static_cast<int>(U32(el + 16));
+                w->posRwAt = static_cast<size_t>(el + 21 - b);
+                break;
+            }
+        }
+    }
+    if (!Chunk(b, size, "OSGN", &d, &sz) || sz < 8)
+        return false;
+    const uint32_t n = U32(d);
+    if (n < 1 || n > 2 || 8ull + n * 24ull > sz)
+        return true; // (targetsOk stays false)
+    unsigned regs = 0;
+    static const char kTarget[] = "SV_TARGET";
+    for (uint32_t e = 0; e < n; ++e)
+    {
+        const uint8_t* el = d + 8 + e * 24;
+        const uint32_t nameAt = U32(el), sv = U32(el + 8), reg = U32(el + 16);
+        // (the binary signature stores SV_Target with system value 0 -- 64 is the reflection API's -- so by its name)
+        bool target = sv == 64;
+        if (sv == 0 && nameAt + 10ull <= sz)
+        {
+            target = d[nameAt + 9] == 0;
+            for (int c = 0; target && c < 9; ++c)
+            {
+                char ch = static_cast<char>(d[nameAt + c]);
+                if (ch >= 'a' && ch <= 'z')
+                    ch = static_cast<char>(ch - 'a' + 'A');
+                target = ch == kTarget[c];
+            }
+        }
+        if (!target || reg > 1)
+            return true;
+        regs |= 1u << reg;
+    }
+    w->info.targetsOk = (n == 1 && regs == 1) || (n == 2 && regs == 3);
+    w->info.targets = static_cast<int>(n);
+    return true;
+}
+
+// One operand at *i: its token's and first index's positions; an output operand inside an index sets *nestedOut.
+struct GlassOperand
+{
+    size_t tok = 0, idx0 = 0;
+    uint32_t type = 0, dim = 0, rep0 = 0;
+};
+bool GlassOperandAt(const Program& p, size_t end, size_t* i, GlassOperand* o, bool* nestedOut, int depth)
+{
+    if (depth > 4 || *i >= end)
+        return false;
+    o->tok = *i;
+    const uint32_t tok = p.At((*i)++);
+    for (bool ext = (tok >> 31) != 0; ext;)
+    {
+        if (*i >= end)
+            return false;
+        ext = (p.At((*i)++) >> 31) != 0;
+    }
+    const uint32_t comps = tok & 3;
+    o->type = (tok >> 12) & 0xFF;
+    o->dim = (tok >> 20) & 3;
+    if (o->type == kTypeImm32 || o->type == kTypeImm64)
+    {
+        if (comps == 3)
+            return false;
+        size_t n = comps == 0 ? 0 : comps == 1 ? 1 : 4;
+        if (o->type == kTypeImm64)
+            n *= 2;
+        if (*i + n > end)
+            return false;
+        *i += n;
+        o->dim = 0;
+        return true;
+    }
+    for (uint32_t k = 0; k < o->dim; ++k)
+    {
+        const uint32_t rep = (tok >> (22 + 3 * k)) & 7;
+        if (k == 0)
+        {
+            o->rep0 = rep;
+            o->idx0 = *i;
+        }
+        if (rep == 0 || rep == 3)
+            *i += 1;
+        else if (rep == 1 || rep == 4)
+            *i += 2;
+        else if (rep != 2)
+            return false;
+        if (*i > end)
+            return false;
+        if (rep >= 2)
+        {
+            GlassOperand r;
+            if (!GlassOperandAt(p, end, i, &r, nestedOut, depth + 1))
+                return false;
+            if (r.type == kTypeOutput)
+                *nestedOut = true;
+        }
+    }
+    return true;
+}
+
+// A declaration's first operand: its token (and where it is) and its first index (an immediate); false = none.
+bool DclOperand(const Program& p, size_t i, size_t len, uint32_t* tok, size_t* tokAt, uint32_t* index)
+{
+    size_t j = i + 1;
+    const size_t end = i + len;
+    if (j >= end)
+        return false;
+    *tokAt = j;
+    *tok = p.At(j++);
+    for (bool ext = (*tok >> 31) != 0; ext;)
+    {
+        if (j >= end)
+            return false;
+        ext = (p.At(j++) >> 31) != 0;
+    }
+    const uint32_t dim = (*tok >> 20) & 3, rep = (*tok >> 22) & 7;
+    if (dim < 1 || rep != 0 || j >= end)
+        return false;
+    *index = p.At(j);
+    return true;
+}
+
+void GlassWalkRaw(const uint8_t* b, size_t size, GlassWalk* w)
+{
+    GlassInfo& g = w->info;
+    const uint8_t* d = nullptr;
+    uint32_t sz = 0;
+    if (!b || size < 32 || memcmp(b, "DXBC", 4) != 0)
+    {
+        g.why = "not a DXBC container";
+        return;
+    }
+    g.stripped = !Chunk(b, size, "RDEF", &d, &sz);
+    if (!GlassSignatures(b, size, w))
+    {
+        g.why = "no OSGN output signature";
+        return;
+    }
+    if (!ProgramOf(b, size, &w->p))
+    {
+        g.why = "no program chunk";
+        return;
+    }
+    w->progOff = static_cast<size_t>(w->p.d - b);
+    w->chunkHdr = w->progOff - 8;
+    if ((w->p.At(0) >> 16) != 0)
+    {
+        g.why = "not a pixel shader";
+        return;
+    }
+    const char* bad = nullptr;
+    for (size_t i = 2; i < w->p.count;)
+    {
+        uint32_t op = 0;
+        size_t len = 0;
+        if (!Instruction(w->p, i, &op, &len))
+        {
+            g.why = "an instruction couldn't be walked";
+            return;
+        }
+        if (IsDeclaration(op))
+        {
+            uint32_t tok = 0, index = 0;
+            size_t at = 0;
+            if (op == kOpDclTemps && len >= 2)
+            {
+                w->dclTemps = i;
+                g.temps = w->p.At(i + 1);
+            }
+            else if (op != kCustomData && DclOperand(w->p, i, len, &tok, &at, &index))
+            {
+                const uint32_t type = (tok >> 12) & 0xFF;
+                if (op == kOpDclInputPsSiv && type == kTypeInput && g.posReg >= 0 && index == static_cast<uint32_t>(g.posReg))
+                {
+                    if ((tok & 3) == 2 && ((tok >> 2) & 3) == 0) // (4 components, a mask)
+                    {
+                        w->posOperand = at;
+                        g.posDeclared = true;
+                        g.posW = ((tok >> 7) & 1) != 0;
+                    }
+                }
+                else if (op == kDclOutput && type == kTypeOutput)
+                {
+                    const unsigned mask = (tok & 3) == 2 && ((tok >> 2) & 3) == 0 ? (tok >> 4) & 0xF : 0xF;
+                    if (index == 0)
+                        g.o0Mask = mask;
+                    else if (index == 1)
+                        g.o1Mask = mask;
+                }
+                else if ((op == kOpDclResource || op == kOpDclResRaw || op == kOpDclResStruct) && type == kTypeResource && index == 100)
+                    g.lit = true;
+                else if (op == kOpDclCb && type == kTypeCb && index == 12)
+                    g.lit = true;
+            }
+        }
+        else
+        {
+            if (!w->firstInstr)
+                w->firstInstr = i;
+            if (op == kOpRet)
+                w->rets.push_back(i);
+            else if (op == kOpRetc)
+                bad = "a conditional return (retc)";
+            else if (op == kOpLabel || op == kOpCall || op == kOpCallc || op == kInterfaceCall)
+                bad = "subroutines / interfaces";
+            const size_t end = i + len;
+            size_t j = i + 1;
+            for (bool ext = (w->p.At(i) >> 31) != 0; ext;) // (extended opcode tokens)
+            {
+                if (j >= end)
+                {
+                    g.why = "an instruction couldn't be walked";
+                    return;
+                }
+                ext = (w->p.At(j++) >> 31) != 0;
+            }
+            if (op == kInterfaceCall)
+                ++j; // (the function index)
+            const int dests = NoDestination(op) ? 0 : TwoDestinations(op) ? 2 : 1;
+            for (int k = 0; j < end; ++k)
+            {
+                GlassOperand o;
+                bool nested = false;
+                if (!GlassOperandAt(w->p, end, &j, &o, &nested, 0))
+                {
+                    g.why = "an operand couldn't be walked";
+                    return;
+                }
+                if (nested)
+                    bad = "an output inside an operand's index";
+                if (o.type != kTypeOutput)
+                    continue;
+                if (k >= dests)
+                    bad = "an output read as a source";
+                else if (o.dim != 1 || o.rep0 != 0)
+                    bad = "an indexed output write";
+                else
+                {
+                    GlassOut r;
+                    r.tok = o.tok;
+                    r.idx = o.idx0;
+                    r.reg = w->p.At(o.idx0);
+                    if (r.reg > 1)
+                        bad = "a write to an output past o1";
+                    if (r.reg == 1 && op == kOpAnd)
+                        g.o1Depth = true;
+                    w->outs.push_back(r);
+                }
+            }
+            if (j != end)
+            {
+                g.why = "an instruction's operands don't fill it";
+                return;
+            }
+        }
+        i += len;
+    }
+    g.parsed = true;
+    if (bad)
+        g.why = bad;
+    else if (!g.targetsOk)
+        g.why = "outputs aren't SV_Target0 (+ SV_Target1) only";
+    else if (g.posReg < 0)
+        g.why = "no SV_Position input";
+    else if (!g.posDeclared)
+        g.why = "SV_Position not declared";
+    else if (w->rets.empty() || !w->firstInstr)
+        g.why = "no ret";
+    else if (g.temps + 3 > 4096)
+        g.why = "no temps left";
+    else if (!g.o0Mask || (g.targets == 2 && !g.o1Mask))
+        g.why = "an output not declared";
+    else
+        g.patchable = true;
+}
+
+GlassInfo ReadGlassRaw(const uint8_t* b, size_t size)
+{
+    GlassWalk w;
+    GlassWalkRaw(b, size, &w);
+    return w.info;
+}
+
+uint32_t FloatBits(float f)
+{
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    return u;
+}
+
 } // namespace
+
+bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float keep, std::vector<uint8_t>* out, const char** why)
+{
+    const char* dummy = nullptr;
+    if (!why)
+        why = &dummy;
+    *why = "";
+    if (!out || !code || kind < 0 || kind > 4 || !(dist > 0.0f && dist < 1000.0f) || !(keep >= 0.0f && keep <= 1.0f))
+    {
+        *why = "bad arguments";
+        return false;
+    }
+    const uint8_t* b = static_cast<const uint8_t*>(code);
+    GlassWalk w;
+    GlassWalkRaw(b, size, &w);
+    if (!w.info.patchable)
+    {
+        *why = w.info.why;
+        return false;
+    }
+    // (2: straight alpha -- only o0.w scaled, 2026-12-24; 3 / 4 = 1 / 2 with a colour o1 scaled like o0, not lerped toward 1 --
+    // 2026-12-24 review: target 1 blended as target 0)
+    const bool fade = kind >= 1, alphaOnly = kind == 2 || kind == 4, o1Scale = kind >= 3;
+    if (alphaOnly && !(w.info.o0Mask & 8u))
+    {
+        *why = "o0.w isn't written (a straight-alpha fade needs it)";
+        return false;
+    }
+    const bool o1Colour = fade && w.info.targets == 2 && !w.info.o1Depth;
+    if (o1Scale && !o1Colour)
+    {
+        *why = "no colour o1 to scale";
+        return false;
+    }
+    if (o1Scale && alphaOnly && !(w.info.o1Mask & 8u))
+    {
+        *why = "o1.w isn't written (a straight-alpha fade of target 1 needs it)";
+        return false;
+    }
+    const uint32_t base = w.info.temps, t0 = base, t1 = base + 1, tf = base + 2, ta = base;
+    const uint32_t newTemps = base + (fade ? 3u : 1u), vreg = static_cast<uint32_t>(w.info.posReg);
+    std::vector<uint32_t> src(w.p.count);
+    for (size_t i = 0; i < w.p.count; ++i)
+        src[i] = w.p.At(i);
+    src[w.posOperand] |= 0x80u; // (SV_Position's dcl: .w)
+    if (w.dclTemps)
+        src[w.dclTemps + 1] = newTemps;
+    if (fade)
+        for (const GlassOut& r : w.outs)
+        {
+            if (r.reg == 1 && !o1Colour)
+                continue; // (the depth-type second target: left)
+            src[r.tok] &= ~(0xFFu << 12); // (output -> temp)
+            src[r.idx] = r.reg == 0 ? t0 : t1;
+        }
+    std::vector<uint32_t> pro, epi;
+    if (!w.dclTemps)
+        pro.insert(pro.end(), {0x02000068u, newTemps});
+    if (!fade)
+    {
+        pro.insert(pro.end(), {0x07000031u, 0x00100012u, ta, 0x00101FF6u, vreg, 0x00004001u, FloatBits(dist)}); // lt rA.x, vP.w, l(dist)
+        pro.insert(pro.end(), {0x0304000Du, 0x0010000Au, ta});                                                  // discard_nz rA.x
+    }
+    else
+    {
+        const float ramp = 0.1f;
+        epi.insert(epi.end(), {0x09002032u, 0x00100012u, tf, 0x00101FF6u, vreg, 0x00004001u, FloatBits(1.0f / ramp), 0x00004001u,
+                               FloatBits(-dist / ramp)}); // mad_sat rF.x, vP.w, l(10), l(-10 dist)
+        epi.insert(epi.end(), {0x09000032u, 0x00100012u, tf, 0x00100006u, tf, 0x00004001u, FloatBits(1.0f - keep), 0x00004001u,
+                               FloatBits(keep)}); // mad rF.x, rF.x, l(1 - keep), l(keep)
+        if (!alphaOnly)
+            epi.insert(epi.end(), {0x07000038u, 0x00102002u | (w.info.o0Mask << 4), 0u, 0x00100E46u, t0, 0x00100006u, tf}); // mul o0, rT0, rF.x
+        else
+        {
+            if (const unsigned rgb = w.info.o0Mask & 7u)
+                epi.insert(epi.end(), {0x05000036u, 0x00102002u | (rgb << 4), 0u, 0x00100E46u, t0}); // mov o0.xyz, rT0
+            epi.insert(epi.end(), {0x07000038u, 0x00102082u, 0u, 0x00100FF6u, t0, 0x00100006u, tf}); // mul o0.w, rT0.w, rF.x
+        }
+        if (o1Scale && !alphaOnly)
+            epi.insert(epi.end(), {0x07000038u, 0x00102002u | (w.info.o1Mask << 4), 1u, 0x00100E46u, t1, 0x00100006u, tf}); // mul o1, rT1, rF.x
+        else if (o1Scale)
+        {
+            if (const unsigned rgb = w.info.o1Mask & 7u)
+                epi.insert(epi.end(), {0x05000036u, 0x00102002u | (rgb << 4), 1u, 0x00100E46u, t1}); // mov o1.xyz, rT1
+            epi.insert(epi.end(), {0x07000038u, 0x00102082u, 1u, 0x00100FF6u, t1, 0x00100006u, tf}); // mul o1.w, rT1.w, rF.x
+        }
+        else if (o1Colour)
+        {
+            epi.insert(epi.end(), {0x09000032u, 0x00100022u, tf, 0x00100006u, tf, 0x00004001u, FloatBits(-1.0f), 0x00004001u,
+                                   FloatBits(1.0f)}); // mad rF.y, rF.x, l(-1), l(1)
+            if (const unsigned rgb = w.info.o1Mask & 7u)
+                epi.insert(epi.end(), {0x09000032u, 0x00102002u | (rgb << 4), 1u, 0x00100E46u, t1, 0x00100006u, tf, 0x00100556u,
+                                       tf}); // mad o1.xyz, rT1, rF.x, rF.y
+            if (w.info.o1Mask & 8u)
+                epi.insert(epi.end(), {0x05000036u, 0x00102082u, 1u, 0x00100FF6u, t1}); // mov o1.w, rT1.w
+        }
+    }
+    std::vector<uint32_t> dst;
+    dst.reserve(src.size() + pro.size() + epi.size() * w.rets.size());
+    size_t ri = 0;
+    for (size_t i = 0; i < src.size(); ++i)
+    {
+        if (i == w.firstInstr)
+            dst.insert(dst.end(), pro.begin(), pro.end());
+        if (fade && ri < w.rets.size() && w.rets[ri] == i)
+        {
+            dst.insert(dst.end(), epi.begin(), epi.end());
+            ++ri;
+        }
+        dst.push_back(src[i]);
+    }
+    dst[1] = static_cast<uint32_t>(dst.size());
+    const size_t add = 4 * (dst.size() - src.size());
+    const uint32_t total = U32(b + 24), chunkSize = U32(b + w.chunkHdr + 4);
+    const size_t progEnd = w.progOff + 4 * w.p.count, chunkEnd = w.progOff + chunkSize;
+    if (chunkEnd > total || progEnd > chunkEnd || total + add > 0x7FFFFFFFull)
+    {
+        *why = "the program chunk's size doesn't add up";
+        return false;
+    }
+    out->assign(b, b + w.progOff);
+    const size_t at = out->size();
+    out->resize(at + 4 * dst.size());
+    memcpy(out->data() + at, dst.data(), 4 * dst.size());
+    out->insert(out->end(), b + progEnd, b + total); // (the chunk's tail, then the later chunks)
+    auto put = [&](size_t off, uint32_t v) { memcpy(out->data() + off, &v, 4); };
+    put(24, static_cast<uint32_t>(total + add));
+    put(w.chunkHdr + 4, static_cast<uint32_t>(chunkSize + add));
+    const uint32_t chunks = U32(b + 28);
+    for (uint32_t c = 0; c < chunks; ++c)
+    {
+        const uint32_t off = U32(b + 32 + 4 * c);
+        if (off > w.chunkHdr)
+            put(32 + 4 * c, static_cast<uint32_t>(off + add));
+    }
+    if (w.posRwAt)
+        (*out)[w.posRwAt < w.chunkHdr ? w.posRwAt : w.posRwAt + add] |= 0x08; // (SV_Position's .w read)
+    return true;
+}
+
+GlassInfo ReadGlass(const void* code, size_t size)
+{
+    GlassInfo g;
+    __try
+    {
+        g = ReadGlassRaw(static_cast<const uint8_t*>(code), size);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        g = GlassInfo{};
+        g.why = "unreadable";
+    }
+    return g;
+}
 
 PsFeatures ReadPsFeatures(const void* code, size_t size)
 {

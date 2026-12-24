@@ -8,6 +8,8 @@
 
 #include "vr_runtime.h"
 
+#include <cstddef>
+
 struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
@@ -26,6 +28,9 @@ ID3D11PixelShader* ThermalModeShader(ID3D11PixelShader* ps); // THERMAL MODES: t
 // TAA HISTORY IN MOTION (2026-12-18; settings::kTaaMotionHistory): the patched copy of a TAA pixel shader (its 0.025 motion
 // weight halved / quartered) to bind instead, null = bind the game's (setting 0, not a TAA shader, or no copy made).
 ID3D11PixelShader* TaaHistoryShader(ID3D11PixelShader* ps);
+// (GLASS NEAR THE EYE, 2026-12-24) The DXBC container's checksum of data[0..n) written to out (bytes 4..19 of a container: the
+// caller passes data + 4 to rewrite it in place). Any thread.
+void ContainerChecksum(const unsigned char* data, size_t n, unsigned char out[16]);
 // SSBC AO: EYE'S FRUSTUM (2026-12-18, the row trim; settings::kSsbcFix). The game's SSBC_ComputeAO_cs rebuilds view positions
 // for a centred frustum; a patched copy of its bytecode carries the off-centre term. PrepareSsbc: the game thread (stereo.cpp's
 // frame update), every frame, with the frusta {hl, hr, vb, vt} (tangents, up-positive) the views render this frame -- makes the
