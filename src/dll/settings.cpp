@@ -816,7 +816,7 @@ const Entry kEntries[] = {
     // RIGHT: weapons and in-game
     // WEAPON PROFILES (settings.h): per weapon; the reset button's note says which weapon is held and whether it has its own.
     // BODY SLOTS (settings.h): the view, the slot selector, and that slot's rows (only the selected slot's are shown).
-    {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "boxes in the world"},
+    {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "body or gun boxes: by the Slot picked"},
     // (2026-12-23: the selector's last entry, "NVG grab box" = kSlotEditNvg, shows the NVG grab rows -- settings.h)
     // (2026-12-24: then the reload mechanism's 4 boxes and the 5 attachment boxes, all per weapon -- settings.h kSlotEditMech0)
     {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotEditLast, 1, 0, "", nullptr, 0, 10, kSlotEditNames},

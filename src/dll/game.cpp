@@ -7622,9 +7622,14 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             vrhud::NoteWatchGrab(cHover, cHeld, cHeld && nowTick - compassPressAt[gs] >= vrhud::kWristHoldMs);
     }
     const bool slotsView = settings::kShowBodySlots && s.slotValid;
-    // (MOVABLE ATTACHMENTS: their boxes show whenever the edit mode is on, even with the grip slot view off; ATTACHMENT ACTIONS,
-    // batch 3: the action boxes with the grip slot view on.)
-    const bool attachView = (settings::kAttachMove || (s.attachActBoxes && slotsView)) && s.attachTick && GetTickCount64() - s.attachTick < 250;
+    // (2026-12-24, user: "Separate the body and weapon grip slots so they aren't showing at the same time") The entry picked in Grip
+    // Slots' "Slot" list decides which set is drawn: a body slot or the NVG grab box -> the body's boxes; a "Gun: ..." or
+    // "Attachment: ..." entry -> the weapon's (magazine, grip, attachments, the reload mechanism).
+    const bool weaponSet = settings::kSlotEdit >= settings::kSlotCount && settings::kSlotEdit != settings::kSlotEditNvg;
+    const bool bodyView = slotsView && !weaponSet, weaponView = slotsView && weaponSet;
+    // (MOVABLE ATTACHMENTS: their boxes show whenever the edit mode is on, even with the grip slot view off -- but not over the body
+    // set; ATTACHMENT ACTIONS, batch 3: the action boxes with the weapon set shown.)
+    const bool attachView = ((settings::kAttachMove && !bodyView) || (s.attachActBoxes && weaponView)) && s.attachTick && GetTickCount64() - s.attachTick < 250;
     if (!slotsView && !attachView)
         return;
     // THE VIEW (slotview.cpp): each box into the world (player + character rotation), then tracking space.
@@ -7656,7 +7661,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         QuatMul(frameRot, s.slotQ[i], wq);
         NormalizeQuat(wq);
         // (2026-12-15 batch 2, THE OVERLAY BUDGET: a slot of priority 0 is never drawn -- no overlays made for it.)
-        b.valid = slotsView && settings::kSlotPriority[i] > 0 && stereo::WorldToTrackingRel(world, wq, b.pos, b.rot);
+        b.valid = bodyView && settings::kSlotPriority[i] > 0 && stereo::WorldToTrackingRel(world, wq, b.pos, b.rot);
         for (int k = 0; k < 3; ++k)
             b.size[k] = settings::kSlotSizeCm[i][k] * 0.01f;
         const bool ready = settings::kSlotPriority[i] > 0 && SlotActive(i);
@@ -7670,7 +7675,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     for (int g = 0; g < 2; ++g)
     {
         slotview::Box& b = boxes[settings::kSlotCount + g];
-        if (!slotsView || !s.gunBoxTick[g] || nowTick - s.gunBoxTick[g] > 250)
+        if (!weaponView || !s.gunBoxTick[g] || nowTick - s.gunBoxTick[g] > 250)
             continue;
         float r[3], q[4];
         QuatRotate(frameRot, s.gunBoxCenter[g], r);
@@ -7709,7 +7714,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     // NVG GRAB (batch 3): the goggles' box while live -- held while a hand grips it and 0.3 s after a tap.
     {
         slotview::Box& b = boxes[settings::kSlotCount + 2 + settings::kAttachCount];
-        if (slotsView && s.nvgValid && settings::kNvgGrabPriority > 0)
+        if (bodyView && s.nvgValid && settings::kNvgGrabPriority > 0)
         {
             float r[3], q[4];
             QuatRotate(frameRot, s.nvgCenter, r);
@@ -7735,7 +7740,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     for (int i = 0; i < settings::kMechBoxCount; ++i)
     {
         slotview::Box& b = boxes[settings::kSlotCount + 2 + settings::kAttachCount + 1 + i];
-        if (!slotsView || !s.mechValid[i] || !s.mechTick || nowTick - s.mechTick > 250)
+        if (!weaponView || !s.mechValid[i] || !s.mechTick || nowTick - s.mechTick > 250)
             continue;
         float r[3], q[4];
         QuatRotate(frameRot, s.mechCenter[i], r);
