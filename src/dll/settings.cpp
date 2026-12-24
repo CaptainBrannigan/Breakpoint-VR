@@ -780,7 +780,7 @@ const Entry kEntries[] = {
      "0 = horizon level (yaw only)"},
     // ANALOG VEHICLE THROTTLE (settings.h, 2026-12-24, untested): per vehicle like the rows above; new keys, added by hand to
     // default_settings.h. The tuning rows only with "Triggers: analog" on, the pulse period only with the pulse on (EntryVisible).
-    {"VehicleAnalogTriggers", "Vehicle profile", "Triggers: analog throttle / brake", Column::Body, Kind::Toggle, &kVehicleAnalogTriggers, 0, 1, 1, 0, "",
+    {"VehicleAnalogTriggers", "Vehicle profile", "Triggers: shape for this vehicle", Column::Body, Kind::Toggle, &kVehicleAnalogTriggers, 0, 1, 1, 0, "",
      gVehicleTriggerNote},
     {"VehicleTriggerDeadzone", "Vehicle profile", "Triggers: dead zone", Column::Body, Kind::Float, &kVehicleTriggerDeadzone, 0.0f, 0.5f, 0.01f, 2, "",
      "of the pull"},

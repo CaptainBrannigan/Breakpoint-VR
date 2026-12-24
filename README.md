@@ -2062,7 +2062,19 @@ Everything since Beta 1 (2026-12-17); the dated entries below have the details a
 - **New defaults:** the author's settings and graphics of 2026-12-23 (configs/defaults-2026-12-23).
 - **AI Tuner 0.4.0** (separate optional version.dll): Behaviour tab, profiles, squad clusters.
 
-### Analog vehicle throttle (2026-12-24, untested)
+### One analog trigger, everywhere (2026-12-24, untested)
+User (after analog throttle worked in vehicles): "do we really need to have 2 separate trigger controls? The game should just be
+expecting a regular analog trigger so shooting and driving should be accounted for it, the only thing we need to do is swap which
+does what on primary grip".
+- RT / LT are now each trigger's real pull everywhere, like a gamepad's: the game decides how far a pull fires or aims. RT is still
+  the gun hand's trigger and LT the other's (with the gun in the left hand they swap, as before).
+- The mod's own trigger checks (ADS, firing watches, the reload) count a trigger as pulled past 30 of 255 (12%), the same
+  threshold a gamepad uses -- before, they needed 100 (39%).
+- In vehicles the profile's shaping (dead zone, curve, caps, pulse) still applies; its row is now "Triggers: shape for this
+  vehicle" (off = the raw pull).
+- Test: on foot, a light trigger pull should now fire (as a gamepad's would) and a light LT pull aim. Driving is unchanged.
+
+### Analog vehicle throttle (2026-12-24; live: works)
 User: "are our triggers being utilized as a variable input when driving, or is it 0 or 100 input? If it's just being used as a
 button press please fix that, but if the game ignores the variable amount I'd like you to trace into the vehicle driving system
 and find a way for us to customize how much throttle a trigger press gives". Built (build.ps1, 0 warnings) on branch

@@ -817,10 +817,16 @@ void Update()
         swapBits(0x0040, 0x0080); // left <-> right stick click
         swapBits(0x0100, 0x0200); // LB <-> RB
     }
-    g_rt.store(trigger[weapon] ? 255u : 0u, std::memory_order_relaxed);
-    g_lt.store(trigger[1 - weapon] ? 255u : 0u, std::memory_order_relaxed);
-    // ANALOG VEHICLE THROTTLE (2026-12-24): the pulls on the same hands (the gun hand's = RT). g_rt / g_lt stay on / off: about 15
-    // on-foot readers test them past 100 (fire, ADS, the reload), so only the vehicle's triggers take these (hooks.cpp AddVrPad).
+    // ONE ANALOG TRIGGER (2026-12-24, user: "do we really need to have 2 separate trigger controls? The game should just be expecting a
+    // regular analog trigger so shooting and driving should be accounted for it, the only thing we need to do is swap which does what
+    // on primary grip"): RT / LT are each trigger's real pull everywhere, as a real pad's (the gun hand's = RT, above) -- the game
+    // thresholds its own fire / aim; the mod's on / off readers test past vrinput::kTriggerOn (XInput's threshold) like the game. With
+    // the pull action not bound (an old custom SteamVR binding) the click stands in as 0 / 255.
+    auto byteOf = [](float pull) { return static_cast<unsigned>(std::lround(std::fmin(1.0f, std::fmax(0.0f, pull)) * 255.0f)); };
+    g_rt.store(byteOf(triggerPull[weapon]), std::memory_order_relaxed);
+    g_lt.store(byteOf(triggerPull[1 - weapon]), std::memory_order_relaxed);
+    (void)trigger;
+    // ANALOG VEHICLE THROTTLE (2026-12-24): the pulls on the same hands, for the vehicle profile's shaping (hooks.cpp AddVrPad).
     g_rtPull.store(triggerPull[weapon], std::memory_order_relaxed);
     g_ltPull.store(triggerPull[1 - weapon], std::memory_order_relaxed);
     g_rtAnalog.store(pullAnalog[weapon], std::memory_order_relaxed);

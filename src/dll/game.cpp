@@ -10002,7 +10002,7 @@ void FireActionFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
     static long long shots = 0;
     static int logs = 0, pulls = 0;
     vrinput::PadState p;
-    const bool d = vrinput::GetPad(&p) && p.rightTrigger > 100;
+    const bool d = vrinput::GetPad(&p) && p.rightTrigger > vrinput::kTriggerOn;
     const unsigned long long now = GetTickCount64();
     if (d && !was && item)
     {
@@ -10226,7 +10226,7 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
     vrinput::PadState pad;
     const bool havePad = vrinput::GetPad(&pad);
     const bool gameAdsNow = g_adsWant[0].load(std::memory_order_relaxed) == 1; // (the game's ADS; +0x148 never tagged one)
-    const bool adsNow = ads || gameAdsNow || (havePad && pad.leftTrigger > 100) || AdsWanted();
+    const bool adsNow = ads || gameAdsNow || (havePad && pad.leftTrigger > vrinput::kTriggerOn) || AdsWanted();
     {
         static unsigned long long doneFor = 0;
         if (!learning && doneFor != builtAt)
@@ -10283,8 +10283,8 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
                 memcpy(&b, &cur[k], 4);
                 BPVR_LOG("toggle watch +%.1f s: %s +0x%03zX: %08X -> %08X (%g -> %g)%s%s%s%s eye %.1f cm behind the muzzle, %.1f off the line",
                          (now - builtAt) / 1000.0, o.label.c_str(), k * 4, o.last[k],
-                         cur[k], a, b, gameAdsNow ? " [game ADS]" : "", havePad && pad.rightTrigger > 100 ? " [trigger]" : "",
-                         havePad && pad.leftTrigger > 100 ? " [LT]" : "", magWindow ? " [MAGNIFIER]" : "", g_eyeBehindCm.load(), g_eyeOffCm.load());
+                         cur[k], a, b, gameAdsNow ? " [game ADS]" : "", havePad && pad.rightTrigger > vrinput::kTriggerOn ? " [trigger]" : "",
+                         havePad && pad.leftTrigger > vrinput::kTriggerOn ? " [LT]" : "", magWindow ? " [MAGNIFIER]" : "", g_eyeBehindCm.load(), g_eyeOffCm.load());
             }
             o.last[k] = cur[k];
         }
@@ -10323,8 +10323,8 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
             adsScore.clear();
             ammoScore.clear();
         }
-        const bool lt = (havePad && pad.leftTrigger > 100) || (AdsWanted() && !settings::ShooterStanceOn()); // (the game's real ADS: the Shooter Stance's lined-up sights aren't)
-        const bool rt = havePad && pad.rightTrigger > 100;
+        const bool lt = (havePad && pad.leftTrigger > vrinput::kTriggerOn) || (AdsWanted() && !settings::ShooterStanceOn()); // (the game's real ADS: the Shooter Stance's lined-up sights aren't)
+        const bool rt = havePad && pad.rightTrigger > vrinput::kTriggerOn;
         const bool ltEdge = lt && !ltWas, rtEdge = rt && !rtWas;
         ltWas = lt;
         rtWas = rt;
@@ -11300,7 +11300,7 @@ void Frame(uintptr_t entity)
     {
         static bool ltWas = false;
         vrinput::PadState pad;
-        const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+        const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn;
         if (settings::kWatchWeaponSelect && lt && !ltWas && !until)
         {
             uintptr_t mgr = 0;
@@ -11322,7 +11322,7 @@ void Frame(uintptr_t entity)
         static bool dWas = false;
         const bool dRight = (hooks::LastPadButtons() & 0x0008) != 0;
         vrinput::PadState pad;
-        const bool aiming = (vrinput::GetPad(&pad) && pad.leftTrigger > 100) || AdsWanted();
+        const bool aiming = (vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn) || AdsWanted();
         if (settings::kWatchWeaponSelect && dRight && !dWas && aiming && comp && !until)
         {
             const uintptr_t item = ResolveHandle(comp + 0x1B0);
@@ -14862,7 +14862,7 @@ void AnimRequestFrame()
         static bool was = false;
         static int edges = 0;
         vrinput::PadState pad;
-        const bool lt = (vrinput::GetPad(&pad) && pad.leftTrigger > 100) || AdsWanted();
+        const bool lt = (vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn) || AdsWanted();
         if (lt != was)
         {
             was = lt;
@@ -16187,7 +16187,7 @@ void FireGateFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
         // FIRE TRACE: a new pull starts a new trace.
         static bool tWas = false;
         vrinput::PadState tp;
-        const bool td = vrinput::GetPad(&tp) && tp.rightTrigger > 100;
+        const bool td = vrinput::GetPad(&tp) && tp.rightTrigger > vrinput::kTriggerOn;
         if (td && !tWas)
         {
             g_traceLogged.store(0);
@@ -16206,7 +16206,7 @@ void FireGateFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
     static int pulls = 0;
     vrinput::PadState pad;
     const bool havePad = vrinput::GetPad(&pad);
-    const bool down = havePad && pad.rightTrigger > 100;
+    const bool down = havePad && pad.rightTrigger > vrinput::kTriggerOn;
     const unsigned long long now = GetTickCount64();
     uintptr_t hd = 0;
     if (entity)
@@ -16217,7 +16217,7 @@ void FireGateFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
         static bool ltWas = false, firePending = false, adsPending = false;
         static unsigned long long fireAt = 0, adsAt = 0;
         static long long fireShots = 0;
-        const bool lt = (havePad && pad.leftTrigger > 100) || AdsWanted();
+        const bool lt = (havePad && pad.leftTrigger > vrinput::kTriggerOn) || AdsWanted();
         if (down && !wasDown && item)
         {
             firePending = true;
@@ -17205,7 +17205,7 @@ void AdsBoneTrace(IkShared& s, int stageIdx)
     if (stageIdx == 0)
     {
         vrinput::PadState pad;
-        const bool ads = g_adsWant[0].load(std::memory_order_relaxed) == 1 || AdsWanted() || (vrinput::GetPad(&pad) && pad.leftTrigger > 100);
+        const bool ads = g_adsWant[0].load(std::memory_order_relaxed) == 1 || AdsWanted() || (vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn);
         const bool press = ads && !t.adsWas;
         t.adsWas = ads;
         if (t.active && (ms - t.t0 >= 2000 || (!ads && ms - t.t0 >= 300)))
@@ -21366,7 +21366,7 @@ void AfterUsCheck(IkShared& s, uintptr_t entity, int n, const std::vector<float>
     if (entity)
         Read(entity + 0x148, &hd);
     vrinput::PadState pad;
-    const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > 100;
+    const bool lt = vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn;
     const bool active = hd || lt || AdsWanted() || now < g_raiseUntil.load();
     static unsigned long long nextLog = 0, activeSince = 0;
     static float yawBefore = 0.0f;
@@ -21580,7 +21580,7 @@ void AdsWatchFrame(IkShared& s, uintptr_t entity, int n, const std::vector<float
     if (entity)
         Read(entity + 0x148, &hd);
     vrinput::PadState pad;
-    r.lt = (vrinput::GetPad(&pad) && pad.leftTrigger > 100) || AdsWanted();
+    r.lt = (vrinput::GetPad(&pad) && pad.leftTrigger > vrinput::kTriggerOn) || AdsWanted();
     r.ads = hd != 0;
     for (int side = 0; side < 2; ++side)
     {
@@ -22200,7 +22200,7 @@ void ShotMotionCapture(IkShared& s, uintptr_t entity, int n, const std::vector<f
     const unsigned long long now = GetTickCount64();
     vrinput::PadState pad;
     const bool havePad = vrinput::GetPad(&pad);
-    const bool rt = havePad && pad.rightTrigger > 100, lt = (havePad && pad.leftTrigger > 100) || AdsWanted();
+    const bool rt = havePad && pad.rightTrigger > vrinput::kTriggerOn, lt = (havePad && pad.leftTrigger > vrinput::kTriggerOn) || AdsWanted();
     const bool rtEdge = rt && !rtWas, ltEdge = lt && !ltWas, ltOff = !lt && ltWas;
     rtWas = rt;
     ltWas = lt;

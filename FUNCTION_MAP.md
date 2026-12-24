@@ -11791,7 +11791,14 @@ forearm (twist only)" in InGame Hud Screens with the note `gPhoneForearmNote`.
   "straight"), so recalibration of the screen offset and phone rows is expected; check the twist sign / no jump at the 150 ms
   fallback edges (arm IK flickering off), and that the panel doesn't stutter (its transform now changes most loops).
 
-## Analog vehicle throttle (2026-12-24; not built with build.ps1, not deployed, untested)
+## Analog vehicle throttle (2026-12-24; live: analog throttle works in vehicles)
+
+**One analog trigger (2026-12-24, user: one regular analog trigger for shooting and driving).** vr_input.cpp: g_rt / g_lt = each
+hand's TriggerPull x 255 everywhere (the click's 0 / 255 only when the pull action isn't bound), RT = the gun hand's (the existing
+LEFT-HAND SWITCHING). Every `pad.leftTrigger / rightTrigger > 100` reader (game.cpp 15, hudeye.cpp 3) now tests
+`> vrinput::kTriggerOn` (30 = XINPUT_GAMEPAD_TRIGGER_THRESHOLD, the game's). kVehicleAnalogTriggers is only the vehicle's shaping now
+("Triggers: shape for this vehicle"; off = the raw pull).
+
 
 User: "Also are our triggers being utilized as a variable input when driving, or is it 0 or 100 input? If it's just being used as a
 button press please fix that, but if the game ignores the variable amount I'd like you to trace into the vehicle driving system and

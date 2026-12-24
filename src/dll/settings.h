@@ -1504,8 +1504,9 @@ inline float kVehicleTiltFollow = 1.0f;
 //   (a pull of 0.97 or more = full).
 // The game's own path keeps the value analog as far as the vehicle's input module (static: FUNCTION_MAP "Analog vehicle
 // throttle"); whether the physics uses it is the live test. If it turns out on / off, the PULSE fallback toggles the trigger at a
-// duty cycle = the shaped value (vehicle.cpp PulseTriggers; the virtual pad only, no game call). On foot nothing changes: the
-// triggers stay on / off there. All per vehicle ("Vehicle profile"); off = the old on / off triggers.
+// duty cycle = the shaped value (vehicle.cpp PulseTriggers; the virtual pad only, no game call). All per vehicle ("Vehicle profile").
+// (2026-12-24, live: analog works in vehicles; user: one regular analog trigger for shooting and driving -- vr_input.cpp ONE ANALOG
+// TRIGGER: the triggers are analog on foot too now. This row is only the vehicle's SHAPING: off = the raw pull, unshaped.)
 inline bool kVehicleAnalogTriggers = true;
 inline float kVehicleTriggerDeadzone = 0.05f; // pull below this = 0
 inline float kVehicleTriggerCurve = 1.0f;     // exponent: 1 linear, > 1 finer light throttle, < 1 quicker

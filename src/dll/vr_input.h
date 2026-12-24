@@ -36,10 +36,12 @@ void RequestOriginsReport();
 // device info and names, the models' components -- then cost no frame): writes the report if one was asked.
 void ServiceReport();
 
+// ONE ANALOG TRIGGER (2026-12-24): a trigger counts as pulled past this (XInput's XINPUT_GAMEPAD_TRIGGER_THRESHOLD, as the game).
+constexpr unsigned char kTriggerOn = 30;
 struct PadState
 {
     unsigned short buttons = 0; // XINPUT_GAMEPAD_* bits
-    unsigned char leftTrigger = 0, rightTrigger = 0; // on / off (0 or 255): the click, as the game gets them on foot
+    unsigned char leftTrigger = 0, rightTrigger = 0; // the pull, 0..255 (2026-12-24: analog everywhere; was the click's 0 / 255)
     float moveX = 0, moveY = 0, turnX = 0, turnY = 0; // -1..1
     // ANALOG VEHICLE THROTTLE (2026-12-24, settings.h kVehicleAnalogTriggers): the same two triggers' pull, 0..1 (LT / RT as above:
     // the gun hand's trigger is RT). From the TriggerPull actions; a hand whose pull action isn't bound (custom SteamVR bindings
