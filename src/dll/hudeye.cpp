@@ -149,6 +149,8 @@ Ctx g_ctx[kCtxSlots];
 constexpr int kShared = 2;
 std::atomic<bool> g_on{false};
 std::atomic<float> g_fracX[3] = {}, g_fracY{0.0f};
+// (2026-12-24, TRUE AIM: the drone's part of the per-eye shift in NDC, x right / y up -- 0 outside the drone; DroneShiftNdc)
+std::atomic<float> g_droneNdc[2] = {};
 std::atomic<int> g_aerEye{-1}; // alternating eye: the eye the frame being drawn renders (-1: two views, each half its eye)
 // AER NVG EYE (2026-12-23, user: "In AER the eye that has an nvg lens turned off is receiving the nvg effect"): the same eye for the
 // NVG lens cut / NV-through-the-lenses split, but NOT gated on the HUD shift being on (g_aerEye is -1 whenever "HUD placed per eye"
@@ -3037,7 +3039,36 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
         }
         ipd += settings::kIpdOffsetMm * 0.001f;
         const float dist = std::fmax(0.3f, settings::kHudDistanceM);
+        // TRUE AIM (2026-12-24; user: "head look moves view and ui in the drone view, but not the aim"): in the drone / remote camera's
+        // stereo view the HUD's centre goes onto the drone camera's forward -- the game's aim, where its reticle belongs -- in this
+        // eye's tangents (stereo::DroneAimView: the aim of the frame drawn AFTER this Present -- whose UI draws use this shift -- in
+        // the rotation that frame renders with; review drone-aim fix round 2 [1], 2026-12-24), not
+        // the view centre. "Drone: head look" Off: 0 (the view is the camera). Shift only (the head's roll against the camera isn't
+        // taken out). Past ~75 deg off (behind you) the HUD is moved out of the eye instead. aermark.cpp takes the same shift back
+        // out of the world markers (g_droneNdc).
+        // (2026-12-24, review drone-aim[2]) AER only, as documented: in two views (Stereo) the HUD is shared and aermark's two-view
+        // correction never takes the shift back out of the world markers, so the whole HUD -- enemy and objective marks included --
+        // would sit off its targets. There the true aim is the VR HUD's centre dot alone.
+        float droneTx = 0.0f, droneTy = 0.0f;
+        bool drone = false, droneHide = false;
+        {
+            float dv[3];
+            int dm = -1;
+            if (aer && stereo::DroneAimView(dv, &dm))
+            {
+                drone = true;
+                if (dv[1] > 0.26f)
+                {
+                    droneTx = dv[0] / dv[1];
+                    droneTy = dv[2] / dv[1];
+                }
+                else
+                    droneHide = true;
+            }
+        }
         const float* f[2] = {fr, fl};
+        float spanSum = 0.0f;
+        int spanN = 0;
         for (int e = 0; e < 2; ++e)
         {
             const float hl = f[e][0], hr = f[e][1];
@@ -3047,13 +3078,36 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             // AER HUD DEPTH (2026-12-17, settings::kHudAerDepth): "Infinity (as normal stereo)" -- each eye's HUD on its own
             // straight-ahead, no IPD term: the depth normal stereo's shared HUD target has. "HUD distance": converged there.
             const float target = aer && settings::kHudAerDepth == 1 ? 0.0f : (e == 0 ? 0.5f : -0.5f) * ipd / dist;
-            fx[e] = (target - 0.5f * (hl + hr)) / span + settings::kHudOffsetX * 0.01f;
+            fx[e] = (target + droneTx - 0.5f * (hl + hr)) / span + settings::kHudOffsetX * 0.01f;
+            if (droneHide)
+                fx[e] = 2.0f; // (two widths over: out of the eye)
+            spanSum += span;
+            ++spanN;
         }
         // Vertically the same in both eyes: the HUD's centre to eye level (vb..vt up-positive; screen y grows down).
         const float vb = fr[2], vt = fr[3];
         if (vt - vb > 0.1f)
-            fy = (0.5f * (vb + vt)) / (vt - vb) + settings::kHudOffsetY * 0.01f;
+            fy = (0.5f * (vb + vt) - droneTy) / (vt - vb) + settings::kHudOffsetY * 0.01f;
         on = true;
+        // (TRUE AIM: the drone's part of the shift in NDC, right / up -- aermark's marker correction, AER only as its correction is)
+        const bool droneShift = drone && !droneHide && aer && spanN > 0 && vt - vb > 0.1f;
+        g_droneNdc[0].store(droneShift ? 2.0f * droneTx / (spanSum / spanN) : 0.0f, std::memory_order_relaxed);
+        g_droneNdc[1].store(droneShift ? 2.0f * droneTy / (vt - vb) : 0.0f, std::memory_order_relaxed);
+        static int droneState = -1, droneLines = 0;
+        const int st = !drone ? 0 : droneHide ? 2 : 1;
+        if (st != droneState && droneLines < 200)
+        {
+            ++droneLines;
+            BPVR_LOG("hud per eye: %s", st == 1   ? "the drone / remote camera -- the HUD's centre follows the drone camera's forward (the game's aim)"
+                                        : st == 2 ? "the drone camera's forward is over 75 deg from the view -- the HUD moved out of the eye"
+                                                  : "the HUD's centre back to the view");
+        }
+        droneState = st;
+    }
+    else
+    {
+        g_droneNdc[0].store(0.0f, std::memory_order_relaxed);
+        g_droneNdc[1].store(0.0f, std::memory_order_relaxed);
     }
     // ROW TRIM: the shared shift, on its own -- "HUD placed per eye" off or no in-game HUD (menus kept in stereo, subtitles)
     // included. Vertically the same fy as above; a draw with a half-width viewport (no per-eye shift this frame) gets the HUD
@@ -3679,6 +3733,12 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
 bool AerShifting()
 {
     return g_on.load(std::memory_order_relaxed) && g_aerEye.load(std::memory_order_relaxed) >= 0 && g_uiTarget.load(std::memory_order_relaxed);
+}
+
+void DroneShiftNdc(float out[2])
+{
+    out[0] = g_droneNdc[0].load(std::memory_order_relaxed);
+    out[1] = g_droneNdc[1].load(std::memory_order_relaxed);
 }
 
 // ROW TRIM (2026-12-18): the two views' shared shift on (two views trimmed, every hook in place) and a UI target known.

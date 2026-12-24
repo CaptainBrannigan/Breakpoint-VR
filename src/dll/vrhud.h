@@ -93,6 +93,11 @@ struct Snapshot
     // CENTRE DOT (2026-12-23): its mode -- "Centre dot" on and Third Person or the drone / remote camera (the panel exists) -- and
     // whether it shows now (also stereo and in game).
     bool centreDotMode, centreDot;
+    // TRUE AIM (2026-12-24, stereo::DroneAimMarker): in the drone / remote camera the dot goes on the drone camera's forward -- the
+    // game's aim -- absolute in tracking space (OpenVR axes), not on the headset's forward. aimMarkHead: the mode where it IS the view
+    // centre ("Drone: head look" Off): head-locked as before (no latency).
+    bool aimMarkValid, aimMarkHead;
+    float aimMarkPos[3], aimMarkRot[4];
     Prompt prompt[kMaxPrompts]; // in priority order; at most kMaxPromptsPerHand are shown per hand
     // The rounds shown on the magazine. count: the pulled magazine's live count (mag.mode 1) or the count a new one will load
     // (mode 2, predicted = true); reserve: the rounds left to load; plusOne: a round in the chamber of a bolt / pump gun.

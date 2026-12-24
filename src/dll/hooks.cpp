@@ -219,8 +219,19 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     // live checks and the turn stick there.)
     // (2026-12-23, RB WHEEL DETECTION; user: "RB Menu is still not appearing on the wrist screen": RbMenuHasStick now follows the game's
     // own wheel state first -- its input contexts 0x32 / 0x33 / 0x34 pushed, hudcap::WheelUp -- captured or not.)
+    int dronePass = 0;
     if (stereo::RbMenuHasStick())
         apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
+    else if (stereo::DroneSteer(&steerX, &steerY, &dronePass))
+    {
+        // DRONE STEER (stereo.cpp, 2026-12-24; user: "head look moves view and ui in the drone view, but not the aim"): the drone
+        // camera turned to where you look -- both axes (the Third Person pitch rule above is on-foot's); an axis the game holds is
+        // your own stick (dronePass). Your stick turns the view base there, so it still adds through the steer.
+        SHORT ownX = 0, ownY = 0;
+        apply(vr.turnX, vr.turnY, &ownX, &ownY);
+        pad.sThumbRX = (dronePass & 1) ? ownX : ToThumb(steerX);
+        pad.sThumbRY = (dronePass & 2) ? ownY : ToThumb(steerY);
+    }
     else if (stereo::CameraSteer(&steerX, &steerY))
     {
         pad.sThumbRX = ToThumb(steerX);

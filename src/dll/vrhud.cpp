@@ -2412,13 +2412,26 @@ void ThreadProc()
             pl.exist = fresh && snap.centreDotMode;
             if (pl.exist)
             {
-                pl.device = ::vr::k_unTrackedDeviceIndex_Hmd;
                 pl.place = true;
                 pl.visible = snap.centreDot;
                 pl.widthM = kCentreDotWidthM;
-                Xf x = Identity();
-                x.t[2] = -kCentreDotDistM; // (an overlay faces +Z: toward the eyes)
-                pl.xf = ToHmd(x);
+                if (snap.aimMarkValid && !snap.aimMarkHead)
+                {
+                    // TRUE AIM (2026-12-24; user: "head look moves view and ui in the drone view, but not the aim ... I couldn't see where
+                    // the reticle was actually resting"): in the drone / remote camera the drone camera's forward -- the game's aim --
+                    // absolute in tracking space, 10 m out (hudsrc.cpp / stereo::DroneAimMarker), re-sent each new snapshot.
+                    pl.absolute = true;
+                    pl.tick = snap.tick;
+                    pl.xf = ToHmd(FromPose(snap.aimMarkPos, snap.aimMarkRot));
+                    fastLoop = true;
+                }
+                else
+                {
+                    pl.device = ::vr::k_unTrackedDeviceIndex_Hmd;
+                    Xf x = Identity();
+                    x.t[2] = -kCentreDotDistM; // (an overlay faces +Z: toward the eyes)
+                    pl.xf = ToHmd(x);
+                }
                 if (pl.visible)
                     redraw(i, "D", [&](Canvas& c) { DrawCentreDot(c); });
             }

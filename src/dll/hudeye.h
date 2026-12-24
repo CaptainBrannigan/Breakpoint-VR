@@ -28,6 +28,9 @@ bool GameReticleDrawn(); // RETICLE LAYER: the game composited its reticle layer
 // AER WORLD MARKERS (aermark.cpp, 2026-12-17): the HUD per eye is shifting the HUD's draws in alternating eye this frame (on,
 // AER, a UI target known) -- the HUD offsets (settings) are part of that shift. Any thread.
 bool AerShifting();
+// TRUE AIM (2026-12-24): in the drone / remote camera the per-eye shift also moves the HUD's centre onto the drone camera's forward;
+// that part in NDC (x right, y up), 0 outside it (and outside AER). aermark.cpp takes it back out of the world markers. Any thread.
+void DroneShiftNdc(float out[2]);
 // ROW TRIM (2026-12-18, user: "Trim it next"): with two views trimmed (stereo::RowTrim) the game lays its UI out in the shorter
 // view rect, centred there -- about 13 deg low; every draw into the two views' shared UI target is moved up by the frustum's
 // vertical off-centre (plus the HUD offsets), whatever "HUD placed per eye" says. True while that shift is on and the UI target

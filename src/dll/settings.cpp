@@ -193,6 +193,9 @@ const Entry kEntries[] = {
      "centred eyes; ~20% less sharp then"},
     {"CentreDot", "Game effects", "Centre dot (third person / drone)", Column::Technical, Kind::Toggle, &kCentreDot, 0, 1, 1, 0, "",
      "where the aim goes; needs VR HUD"},
+    // DRONE HEAD LOOK (settings.h, 2026-12-24; user: "head look moves view and ui in the drone view, but not the aim").
+    {"DroneHeadLook", "Game effects", "Drone: head look", Column::Technical, Kind::Choice, &kDroneHeadLook, 0, 2, 1, 0, "", gDroneHeadLookNote, 0, 10,
+     kDroneHeadLookNames},
     // CUTSCENE HEAD VIEW (settings.h): the eyes stay on your head while the scene camera is close to it. One row: the inline
     // toggle (kSceneHeadView), then the distance; the toggle's own row (hidden) only saves it.
     {"SceneHeadView", "Game effects", "Scenes: First Person View", Column::Technical, Kind::Toggle, &kSceneHeadView, 0, 1, 1, 0, "", gSceneHeadNote},

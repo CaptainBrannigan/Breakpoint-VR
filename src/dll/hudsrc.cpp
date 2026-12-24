@@ -6041,6 +6041,14 @@ void Frame(bool stereo, bool inGame)
     // CENTRE DOT (2026-12-23, vrhud.cpp kCentreDot): Third Person or the drone / remote camera; shown in stereo, in game.
     s.centreDotMode = settings::kCentreDot && (settings::kThirdPersonMode || game::RemoteCameraOn());
     s.centreDot = s.centreDotMode && stereo && inGame;
+    // TRUE AIM (2026-12-24; user: "I couldn't see where the reticle was actually resting"): in the drone / remote camera's stereo view
+    // the dot marks the drone camera's forward (the game's aim), not the view centre -- stereo.cpp publishes its tracking-space pose.
+    if (s.centreDotMode)
+    {
+        int aimMode = -1;
+        s.aimMarkValid = stereo::DroneAimMarker(s.aimMarkPos, s.aimMarkRot, &aimMode);
+        s.aimMarkHead = s.aimMarkValid && aimMode == 0;
+    }
     // The panels can show only in stereo, in game, first person, VR HUD on (vrhud.cpp checks the same); the reads run only for
     // what can show (or a watch / a dump / the report).
     const bool live = settings::kVrHud && settings::FirstPersonFeatures() && stereo && inGame;
