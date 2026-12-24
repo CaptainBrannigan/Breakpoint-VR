@@ -2072,7 +2072,12 @@ does what on primary grip".
   threshold a gamepad uses -- before, they needed 100 (39%).
 - In vehicles the profile's shaping (dead zone, curve, caps, pulse) still applies; its row is now "Triggers: shape for this
   vehicle" (off = the raw pull).
-- Test: on foot, a light trigger pull should now fire (as a gamepad's would) and a light LT pull aim. Driving is unchanged.
+- **One SteamVR action per trigger** (user: "I still had two separate controls on the trigger, a click and an analog"): the click
+  actions ("Trigger - right / left hand", boolean) are removed; each trigger is bound once, to its pull: "Trigger - right / left hand
+  (analog)". A custom SteamVR binding saved before this keeps the old actions and has no trigger: reset it to the Breakpoint VR
+  default (the log and the vehicle profile's trigger row say "NOT bound").
+- Test: on foot, a light trigger pull should now fire (as a gamepad's would) and a light LT pull aim. Driving is unchanged. In
+  SteamVR's binding screen each trigger shows one entry.
 
 ### Analog vehicle throttle (2026-12-24; live: works)
 User: "are our triggers being utilized as a variable input when driving, or is it 0 or 100 input? If it's just being used as a

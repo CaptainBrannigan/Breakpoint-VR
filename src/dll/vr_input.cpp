@@ -164,8 +164,6 @@ std::string BuildManifest()
     { "name": "/actions/main/in/LeftHandAim", "type": "pose" },
     { "name": "/actions/main/in/RightHandPalm", "type": "pose" },
     { "name": "/actions/main/in/LeftHandPalm", "type": "pose" },
-    { "name": "/actions/main/in/FireRight", "type": "boolean" },
-    { "name": "/actions/main/in/FireLeft", "type": "boolean" },
     { "name": "/actions/main/in/TriggerPullRight", "type": "vector1" },
     { "name": "/actions/main/in/TriggerPullLeft", "type": "vector1" },
     { "name": "/actions/main/in/GripRight", "type": "vector1" },
@@ -192,10 +190,8 @@ std::string BuildManifest()
       "/actions/main/in/LeftHandAim": "Left hand aim",
       "/actions/main/in/RightHandPalm": "Right hand palm - bind to Grip",
       "/actions/main/in/LeftHandPalm": "Left hand palm - bind to Grip",
-      "/actions/main/in/FireRight": "Trigger - right hand - RT when it holds the weapon, else LT",
-      "/actions/main/in/FireLeft": "Trigger - left hand - RT when it holds the weapon, else LT",
-      "/actions/main/in/TriggerPullRight": "Trigger pull - right hand, analog: vehicle throttle / brake",
-      "/actions/main/in/TriggerPullLeft": "Trigger pull - left hand, analog: vehicle throttle / brake",
+      "/actions/main/in/TriggerPullRight": "Trigger - right hand (analog) - RT when it holds the weapon, else LT",
+      "/actions/main/in/TriggerPullLeft": "Trigger - left hand (analog) - RT when it holds the weapon, else LT",
       "/actions/main/in/GripRight": "Grip - right hand, pull",
       "/actions/main/in/GripLeft": "Grip - left hand, pull",
       "/actions/main/in/GripButtonRight": "Grip button - right hand: for controllers without an analog grip",
@@ -245,11 +241,9 @@ std::string BuildBindings(const ControllerProfile& c)
     const std::string gripMode = c.grip == GripInput::Force ? "force_sensor" : gripButton ? "button" : "trigger";
     const std::string gripInput = c.grip == GripInput::Force ? "force" : gripButton ? "click" : "pull";
     const std::string gripAction = gripButton ? "/actions/main/in/GripButton" : "/actions/main/in/Grip";
-    // ANALOG VEHICLE THROTTLE (2026-12-24): each trigger's pull too, on the same source as its click (the merge below makes one
-    // "trigger" source with both inputs) -- the vehicle's analog throttle / brake (settings.h kVehicleAnalogTriggers).
+    // ONE ANALOG TRIGGER (2026-12-24, user: "I still had two separate controls on the trigger, a click and an analog"): each trigger
+    // is bound once, its pull -- the click actions (FireRight / FireLeft) are gone from the manifest and the defaults.
     std::vector<DefaultBinding> bindings = {
-        {"/user/hand/right/input/trigger", "trigger", "click", "/actions/main/in/FireRight"},
-        {"/user/hand/left/input/trigger", "trigger", "click", "/actions/main/in/FireLeft"},
         {"/user/hand/right/input/trigger", "trigger", "pull", "/actions/main/in/TriggerPullRight"},
         {"/user/hand/left/input/trigger", "trigger", "pull", "/actions/main/in/TriggerPullLeft"},
         {"/user/hand/right/input/grip", gripMode, gripInput, gripAction + "Right"},
@@ -357,7 +351,7 @@ bool WriteTextFile(const std::string& path, const std::string& text)
 vr::IVRInput* g_input = nullptr;
 vr::IVRSystem* g_system = nullptr;
 vr::VRActionSetHandle_t g_mainSet = 0;
-vr::VRActionHandle_t g_fire[2] = {}, g_grip[2] = {}, g_gripButton[2] = {}, g_thumbTap[2] = {};
+vr::VRActionHandle_t g_grip[2] = {}, g_gripButton[2] = {}, g_thumbTap[2] = {}; // (2026-12-24: the trigger's click action g_fire removed)
 vr::VRActionHandle_t g_triggerPull[2] = {}; // (ANALOG VEHICLE THROTTLE, 2026-12-24)
 vr::VRActionHandle_t g_recenter = 0, g_move = 0, g_turn = 0;
 vr::VRActionHandle_t g_pad[kPadActionCount] = {};
@@ -645,8 +639,6 @@ bool Init(vr::IVRInput* input, vr::IVRSystem* system)
         }
     };
     input->GetActionSetHandle("/actions/main", &g_mainSet);
-    handle("/actions/main/in/FireLeft", &g_fire[kLeft]);
-    handle("/actions/main/in/FireRight", &g_fire[kRight]);
     handle("/actions/main/in/TriggerPullLeft", &g_triggerPull[kLeft]);
     handle("/actions/main/in/TriggerPullRight", &g_triggerPull[kRight]);
     handle("/actions/main/in/GripLeft", &g_grip[kLeft]);
@@ -729,17 +721,16 @@ void Update()
             bumperUntil[h] = now + kMinHoldMs;
         if (bumper || now < bumperUntil[h])
             buttons |= kBumper[h];
-        trigger[h] = Digital(g_fire[h]);
-        // ANALOG VEHICLE THROTTLE (2026-12-24): the trigger's pull (vector1, the same physical trigger as the click). An inactive
-        // action = not bound (a custom SteamVR binding made before these actions existed): the click stands in as 0 / 1.
+        // ONE ANALOG TRIGGER (2026-12-24): the trigger's only action is its pull (vector1). Inactive = not bound (a custom SteamVR
+        // binding saved before it existed): that trigger does nothing until the binding is reset (the note / log say so).
         vr::InputAnalogActionData_t tp{};
         pullAnalog[h] = Analog(g_triggerPull[h], &tp);
-        triggerPull[h] = pullAnalog[h] ? std::fmin(1.0f, std::fmax(0.0f, tp.x)) : (trigger[h] ? 1.0f : 0.0f);
-        // (whether the click is live: with it inactive too -- the controller off, SteamVR's dashboard up -- the pull's absence says
-        // nothing about its binding, and the note / log below leave that hand alone)
-        vr::InputDigitalActionData_t fd{};
-        clickLive[h] = g_fire[h] && g_input->GetDigitalActionData(g_fire[h], &fd, sizeof(fd), vr::k_ulInvalidInputValueHandle) == vr::VRInputError_None &&
-                       fd.bActive;
+        triggerPull[h] = pullAnalog[h] ? std::fmin(1.0f, std::fmax(0.0f, tp.x)) : 0.0f;
+        trigger[h] = triggerPull[h] * 255.0f > static_cast<float>(vrinput::kTriggerOn);
+        // (whether the hand's input is live at all -- its grip action active: with it inactive too -- the controller off, SteamVR's
+        // dashboard up -- the pull's absence says nothing about its binding, and the note / log below leave that hand alone)
+        vr::InputAnalogActionData_t gd{};
+        clickLive[h] = Analog(g_grip[h], &gd) || Digital(g_gripButton[h]);
     }
     // (the pull's source per hand: logged when it changes, 20 a session; the dashboard row's note)
     {
@@ -754,8 +745,8 @@ void Update()
                 if (sourceLogs++ < 20)
                     BPVR_LOG("trigger pull (%s hand): %s", h == kLeft ? "left" : "right",
                              pullAnalog[h] ? "analog (the TriggerPull action is bound)"
-                                           : "NOT bound -- the vehicle's trigger falls back to the click (0 / 1); reset this controller's "
-                                             "SteamVR binding to the Breakpoint VR defaults, or bind \"Trigger pull\" to the trigger");
+                                           : "NOT bound -- this trigger does nothing; reset this controller's SteamVR binding to the "
+                                             "Breakpoint VR defaults, or bind \"Trigger\" (analog) to the trigger's pull");
             }
         if (changed)
         {
@@ -765,9 +756,9 @@ void Update()
                 snprintf(settings::gVehicleTriggerNote, sizeof(settings::gVehicleTriggerNote), "trigger pull: analog%s",
                          l == 1 && r == 1 ? ", both hands" : "");
             else if (l == 0 && r == 0)
-                snprintf(settings::gVehicleTriggerNote, sizeof(settings::gVehicleTriggerNote), "pull NOT bound: on / off (SteamVR bindings)");
+                snprintf(settings::gVehicleTriggerNote, sizeof(settings::gVehicleTriggerNote), "triggers NOT bound: reset SteamVR bindings");
             else
-                snprintf(settings::gVehicleTriggerNote, sizeof(settings::gVehicleTriggerNote), "pull NOT bound on the %s hand: on / off there",
+                snprintf(settings::gVehicleTriggerNote, sizeof(settings::gVehicleTriggerNote), "%s trigger NOT bound: reset SteamVR bindings",
                          l == 0 ? "left" : "right");
         }
     }
