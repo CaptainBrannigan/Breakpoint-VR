@@ -2069,6 +2069,8 @@ themselves. Like an lmg has a bolt that needs locked to the rear, the feed tray 
 needs to be placed on the feed tray ... An m4 on empty has a bolt lock to the rear ... either the bolt release needs pressed or the
 charging handle pulled back and released. An AK has a hinged magazine with a charging handle on the side". v0.1, branch
 feature/reload-mechanics. Syntax-checked only (`cl /Zs`), not built with build.ps1 in this step, not deployed, not tested.
+(2026-12-24 fixes: reserve-fed empty test, parked bone writes on a gun switch, pending steps cleared by a game reload / death /
+timeout, handle and cover boxes no longer take chest-slot grabs; built with build.ps1, 0 warnings; not deployed, not tested.)
 - **What it does.** The gun's own mechanism parts now move: its charging handle, bolt carrier (or a pistol's slide), a belt-fed's
   feed cover and ammo belt. They are the gun skeleton's own bones (wb-ChargingHandle, wb-BoltCarrier, wb-CoverBoard,
   wb-Chain0..4), moved the same way the manual reload moves the magazine. It works on top of the manual reload: the magazine flow
@@ -2120,6 +2122,22 @@ feature/reload-mechanics. Syntax-checked only (`cl /Zs`), not built with build.p
 - **Grabs.** Off hand only, and only while it isn't holding a magazine. A grip press inside a mechanism box ("Mechanism grab box",
   6 cm) takes it before the magazine and the support grip. When the press is also inside the magazine box or the support grip box,
   whichever box's centre is nearer wins (the bolt catch skips the magazine box's test).
+  - (2026-12-24 fix) When nothing is waiting to be done (no round to chamber, no belt or open cover), the charging handle and the
+    feed cover take a grip only when your hand is clearly on them: inside half the box, and not inside a body slot's box, the
+    support grip box or an attachment box. Reaching for a chest slot next to the handle now takes the slot. A locked-back bolt on
+    an empty gun counts as nothing waiting.
+- **Reserve-fed guns** (2026-12-24 fix): "empty" and "a round to chamber" now also read the gun's own rounds-in-the-gun record,
+  the same one the HUD and "Block automatic reload on empty" use. A gun whose magazine count stays 0 while it has rounds is no
+  longer shown with its bolt locked back while firing, and racking it after a reload works.
+- **Nothing waits forever** (2026-12-24 fix). A waiting step (chambering, the belt, the feed cover) is cleared, with a
+  `reload mechanics: ... the pending steps cleared` line, when:
+  - the game reloads by itself and the round count goes up (also with rounds left; before, only from a fully empty gun),
+  - you die, respawn or load,
+  - you switch weapons,
+  - or it has waited 60 seconds with the magazine in and no hand on the part (`safety timeout`). If you see that line, a grab box
+    is probably in the wrong place on that gun: say which gun.
+- **Switching guns** (2026-12-24 fix): a gun put away with its handle or bolt moved by the mod gets the parts put back as soon as
+  it is in your hands again (`gun owner ... in the hands again -- N mechanism bone write(s) left on it put back`).
 - **New rows** (right column, Reload; the rows under the toggle show only while it is on):
 
   | Row | Default |

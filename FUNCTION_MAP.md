@@ -10075,17 +10075,35 @@ pad, an offset on our own gun drive, sounds from the mod's own WAVs.
   refreshed every 2 s while nothing of ours is on them), boltLocked / needChamber / held (handle, cover, belt) / pull / coverDeg /
   beltPlaced. Gate `kReloadMech && kManualReload && FirstPersonFeatures()`; off or kind none: every state cleared, no drives.
   - From ManualReloadFrame (plain globals, same thread, one frame late): `g_mrStateNow`, `g_mrHandHasMag` (MdPublish),
-    `g_mrPulls` + `g_mrPullEmpty` (at the grab: HeldGunRounds magazine 0 and chamber 0), `g_mrOuts`, `g_mrReseats`, `g_mrSeats` +
+    `g_mrPulls` + `g_mrPullEmpty` (at the grab: HeldGunRounds read empty by `GunRoundsEmpty`), `g_mrOuts`, `g_mrReseats`, `g_mrSeats` +
     `g_mrSeatSpeed` (at the seat: HandMotion 50 ms, world velocity . frameRot * wellAxis).
-  - Rounds: hudsrc::HeldGunRounds. Bolt lock (AR / side / pistol, kReloadMechBoltLock, a carrier bone): on empty, except the 3 s
-    after a seat (the refill comes later). needChamber: armed at an empty pull (kReloadMechChamber); cleared by a rack (a handle
-    let-go after >= kReloadMechChamberPct of the travel, a magazine in and loaded), the bolt catch / slide stop press, or the
-    rounds coming back with no seat of ours within 3 s (the game's own reload: its clip racked it).
+  - Rounds: hudsrc::HeldGunRounds (magazine slot 0, chamber, the weapon component's loaded-rounds record +0x42, -1 unread).
+    (2026-12-24 fix) Every test goes through the shared helpers above ReloadMechFrame, the same record the HUD's RESERVE-FED rule
+    and AutoReloadHoldTrigger use (AutoReloadHoldTrigger now calls `GunRoundsEmpty` too): `GunRoundsEmpty` = mag 0, chamber 0 and
+    record <= 0; `GunRoundsFeed` (a round to chamber) = mag > 0 or record > chamber; `GunRoundsTotal` = max(mag + chamber, record).
+    Before, "mag 0 + chamber 0" read a reserve-fed gun (magazine stays 0) as empty while it fired: bolt drawn back, every reload
+    waiting on a rack the `mag > 0` tests (catchLive, the rack's chamber branch, the note) could never clear.
+    Bolt lock (AR / side / pistol, kReloadMechBoltLock, a carrier bone): on empty, except the 3 s after a seat (the refill comes
+    later). needChamber: armed at an empty pull (kReloadMechChamber); cleared by a rack (a handle let-go after >=
+    kReloadMechChamberPct of the travel, the magazine in with a round to feed), the bolt catch / slide stop press.
+  - PENDING STEPS CLEARED (2026-12-24 fix; `clearPending(why)`: needChamber, boltLocked, beltPlaced = 1, coverLatched = 0, logged
+    with the states when any was set): (a) the game's own reload -- `GunRoundsTotal` rising with no seat of ours in the last 3 s
+    (was: only back from exactly 0 + 0, so a game reload with rounds left kept the trigger held until a weapon switch); (b) a death /
+    respawn / load -- `PlayerGeneration()` changed (also lets go of any held part); (c) a weapon switch (the per-gun reset, as
+    before); (d) the SAFETY TIMEOUT: a trigger-holding step (needChamber; the belt-fed's belt unplaced or cover latched; a locked
+    bolt with rounds in the gun) waiting 60 s with the magazine seated and no hand on the mechanism (`pendingSince`, restarted
+    while a part is held or the magazine is out) -- `safety timeout: ...` in the log means a grab box (the tray box, the cover's
+    sign and the AR catch box are guesses) is probably in the wrong place for that gun.
   - Boxes (gun frame, kReloadMechBoxCm): the handle (its rest + a per-kind side / back offset, moving with the pull; the pistol's
     slide rear), the bolt catch (AR: wb-Magwell + (-1.5, -3, +2.5) cm; pistol slide stop: the slide - (1.2, 2, 2) cm; 0.7x size;
     live only bolt locked + magazine in + loaded), the cover's rear (hinge + R(angle) (0, -12, +3) cm), the hanging belt's end, the
     tray (Chain4's rest + 1 cm up, 1.3x). A press in several: the nearest centre; inside the magazine box / support grip box too:
     the nearer centre wins (the bolt catch skips the magazine box). Off hand only, never while it holds a magazine.
+    (2026-12-24 fix) With nothing pending -- no needChamber, no locked bolt on a gun with a round to feed (a locked bolt on an
+    empty gun counts as nothing), for the cover no unplaced belt / latched or open cover -- the handle and cover boxes take a press
+    only when the hand is clearly on the part: inside HALF the box and in none of a body slot's box (`SlotResolve`, the pouch
+    excepted; BodySlotsFrame runs later with no hover state), the support grip box or an attachment action box. A pending step
+    keeps the whole box.
   - Handle: pull = pull0 + (grab y - hand y) in the gun frame, 0..travel (kMechTravelCm x kReloadMechTravel); let go -> springs home
     in ~70 ms; pulled 25 cm off its track -> let go. Cover: its angle follows the hand's angle about the hinge since the grab;
     let go >= half kReloadMechCoverDeg latches open, else falls shut (400 deg/s). Belt: unplaced after a belt-fed seat; Chain1..4
@@ -10111,7 +10129,16 @@ pad, an offset on our own gun drive, sounds from the mod's own WAVs.
   didn't redo it) gets the animated value saved before that write back first; a bone no longer driven is put back. Targets from the
   bone's ANIMATED model place; locals written over the parent as it stands (index order, WalkParents again after each write: a
   child's absolute target holds when its parent moved), mirrored into [owner+0x200] when model space. g_mechApply's drives older
-  than 250 ms are dropped (put back).
+  than 250 ms are dropped (put back). Helpers `MechSameLocal`, `MechMirrorModel` (the model-pose mirror), `MechPutBack`.
+  - PARKED WRITES (2026-12-24 fix): the saved locals per owner (`MechOwnerWrites`: owner, gun, parents, lastWrite, origLocal,
+    haveWrite). Was: a new g_mechApply.owner cleared haveWrite and the put-back was skipped while the old gun wasn't live, so a
+    handle / carrier local written on one gun stayed on it (switch guns and back: the bolt drawn back where its clip doesn't rewrite
+    the socket each frame -- a game heap pose value left modified). Now an owner change parks the old owner's unsettled writes;
+    every call puts back each parked owner that passes GUN ALIVE (`GunOwnerLive`, i.e. that gun in the hands again: still holding
+    our exact write -> the saved animated value, re-animated -> its own; model pose mirrored) and drops it; a new owner with a parked
+    set (same gun and parents) takes it back as its current set. At most 8 parked (the oldest dropped, logged: a gun never in the
+    hands again, where nothing may be written). Logs `gun owner ... in the hands again -- N mechanism bone write(s) left on it put
+    back` (<= 40 lines with the drops).
 - `MechKickRoot(s, &root)` (ApplyPoseEdits' GUN DRIVE, point 6, right before `s.gunRoot` is stored): root * {t + G - R G, R},
   G = s.gunGrip (the gun's grip in its frame). The magazine / mechanism boxes follow the kicked gun.
 - AK ROCK-IN (ManualReloadFrame's slideIn / heldGoingIn; `MechRockDeg()` = kReloadMechRockDeg on an AK, else 0): `akTilt` = the
@@ -10136,7 +10163,10 @@ gMechKindNote (auto's find / the override).
 - Whether the HK-style handle should lock back (built as the AR without a bolt catch box); bolt-action rifles detected as AK (a
   pull-and-release rack, no lift / turn) -- override per weapon.
 - A gun change drops the last gun's states: an empty gun drawn again locks back at once (read empty), but a gun swapped away
-  between its empty reload's seat and the rack fires on return without the rack (needChamber is per gun in the hands only).
+  between its empty reload's seat and the rack fires on return without the rack (needChamber is per gun in the hands only). Its
+  bone writes are no longer left behind (MechApply's parked writes, 2026-12-24 fix).
+- (2026-12-24 fix) A game reload that doesn't change the count (a full magazine, X pressed) is not seen: only the 60 s safety
+  timeout clears a pending step then.
 - The weapon hand never works the mechanism (off hand only).
 
 ## Merged to master: frame-sequential in, two-view AER and two images out (2026-12-20; built, not deployed, untested)

@@ -7770,7 +7770,17 @@ bool g_mrHandHasMag = false;   // pulling, a pulled magazine in the hand, or a n
 // The belt's chain bones hang under wb-Magazine, so their rest places are read only when this is false.
 bool g_mrMagMoved = false;
 unsigned g_mrPulls = 0;       // magazine grabbed on the gun
-bool g_mrPullEmpty = false;    // ... with the gun empty (magazine 0, chamber 0: hudsrc::HeldGunRounds)
+bool g_mrPullEmpty = false;    // ... with the gun empty (GunRoundsEmpty below)
+// THE GUN'S ROUNDS (2026-12-24 fix; hudsrc::HeldGunRounds' three values: slot 0's magazine, the chamber, the weapon component's
+// record of rounds in the gun, -1 unread). The same record the HUD's RESERVE-FED rule and AutoReloadHoldTrigger use: a reserve-fed
+// gun keeps its magazine count at 0 while the record has its rounds, so "magazine 0, chamber 0" alone read such a gun as empty
+// while it fired (the bolt drawn back, every reload waiting on a rack that couldn't clear it).
+// Empty: nothing in the magazine, the chamber or the record (as AutoReloadHoldTrigger).
+bool GunRoundsEmpty(int mag, int ch, int loaded) { return mag == 0 && ch == 0 && loaded <= 0; }
+// Rounds to feed the chamber from: the magazine, or (reserve-fed) the record holding more than the chamber.
+bool GunRoundsFeed(int mag, int ch, int loaded) { return mag > 0 || loaded > ch; }
+// The rounds in the gun for "did the count rise": the magazine + chamber, or the record when it says more (reserve-fed).
+int GunRoundsTotal(int mag, int ch, int loaded) { return std::max(mag + ch, loaded); }
 unsigned g_mrOuts = 0;         // the magazine came out of the magwell
 unsigned g_mrSeats = 0;        // a new magazine seated (the reload's finish)
 float g_mrSeatSpeed = 0.0f;    // the hand's speed into the magwell at the seat (m/s; < 0 unknown)
@@ -7852,36 +7862,183 @@ void MechKickRoot(const IkShared& s, Xf* root)
 // write back first, as AttachApply), written as a local over its parent as it stands (bones in index order, the parents walked
 // again after each write), mirrored into the model pose [owner+0x200] when that one is model space. A bone no longer driven gets
 // its animated value back if our write is still there.
+// A bone local still holding our exact write (the rotation's w at [3] is padding, skipped).
+bool MechSameLocal(const float* a, const float* b)
+{
+    for (int k = 0; k < 8; ++k)
+        if (k != 3 && std::fabs(a[k] - b[k]) > 1e-6f)
+            return false;
+    return true;
+}
+// The model pose [owner+0x200] (when it is a separate model-space pose) follows the bones written or put back (`touched`) and
+// their subtrees, from the local pose as it now stands.
+void MechMirrorModel(uintptr_t owner, uintptr_t pose, const std::vector<uint16_t>& parents, const std::vector<float>& local, const std::vector<int>& touched)
+{
+    const int n = static_cast<int>(parents.size());
+    uintptr_t mp = 0;
+    PoseHeader mh;
+    if (touched.empty() || !Read(owner + 0x200, &mp) || !mp || mp == pose || !ReadExactPose(mp, &mh) || mh.count != n || mh.Global())
+        return;
+    std::vector<float> model;
+    WalkParents(parents, local, &model);
+    for (int d = 1; d < n; ++d)
+    {
+        bool under = false;
+        for (int c = d, guard = 0; c >= 0 && c < n && !under && guard < 64; c = parents[c] == 0xFFFF ? -1 : parents[c], ++guard)
+            under = std::find(touched.begin(), touched.end(), c) != touched.end();
+        if (!under)
+            continue;
+        const float* m = &model[8 * static_cast<size_t>(d)];
+        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d), m, 3 * sizeof(float));
+        WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d) + 0x10, m + 4, 4 * sizeof(float));
+    }
+}
+// THE WRITES LEFT ON A GUN (2026-12-24 fix): the owner's saved locals, by bone -- our last write and the animated value it
+// replaced. MechApply keeps one set for the current owner and parks the others (below).
+struct MechOwnerWrites
+{
+    uintptr_t owner = 0, gun = 0;
+    std::vector<uint16_t> parents;
+    std::vector<float> lastWrite, origLocal;
+    std::vector<char> haveWrite;
+    unsigned long long at = 0; // (parked when)
+};
+// Put a parked owner's writes back (GUN ALIVE checked by the caller): each bone still holding our exact write gets the animated
+// value saved before it; one the animation re-wrote since is its own. Every write is settled either way. -1 = the pose didn't read
+// (kept parked), else the bones put back.
+int MechPutBack(MechOwnerWrites& w)
+{
+    const int n = static_cast<int>(w.parents.size());
+    if (n <= 0 || static_cast<int>(w.haveWrite.size()) != n || w.lastWrite.size() != static_cast<size_t>(n) * 8 || w.origLocal.size() != static_cast<size_t>(n) * 8)
+        return 0;
+    uintptr_t pose = 0, bones = 0;
+    std::vector<float> local(static_cast<size_t>(n) * 8);
+    if (!Read(w.owner + 0x1F8, &pose) || !pose || !Read(pose + kPoseBones, &bones) || !bones || !ReadBytes(bones, local.data(), local.size() * sizeof(float)))
+        return -1;
+    std::vector<int> touched;
+    for (int b = 0; b < n; ++b)
+    {
+        if (!w.haveWrite[b])
+            continue;
+        w.haveWrite[b] = 0;
+        float* l = &local[8 * static_cast<size_t>(b)];
+        if (!MechSameLocal(l, &w.lastWrite[8 * static_cast<size_t>(b)]))
+            continue; // (re-animated since: its own value now)
+        memcpy(l, &w.origLocal[8 * static_cast<size_t>(b)], 8 * sizeof(float));
+        WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b), l, 3 * sizeof(float));
+        WriteBytes(bones + 0x20 * static_cast<uintptr_t>(b) + 0x10, l + 4, 4 * sizeof(float));
+        touched.push_back(b);
+    }
+    MechMirrorModel(w.owner, pose, w.parents, local, touched);
+    return static_cast<int>(touched.size());
+}
 void MechApply()
 {
     static std::mutex applyMutex;
     std::lock_guard<std::mutex> applyLock(applyMutex);
     static std::vector<uint16_t> parents;
     static std::vector<MechDrive> drives;
-    static uintptr_t lastOwner = 0;
+    static uintptr_t lastOwner = 0, lastGun = 0;
     static std::vector<float> lastWrite, origLocal;
     static std::vector<char> haveWrite;
     static bool anyWrite = false;
-    if (!g_mechWants.load(std::memory_order_relaxed) && !anyWrite)
+    // PARKED WRITES (2026-12-24 fix; was: a new owner cleared haveWrite, so a handle / carrier local written on one gun was never
+    // put back -- switch guns and back and that gun's bolt stayed drawn when its clip doesn't rewrite the socket every frame, a game
+    // heap pose value left modified). When the drives' owner changes, the old owner's unsettled writes are parked here with its
+    // parents; each call puts back every parked owner that is live again (GunOwnerLive: the gun in the hands again), and a new owner
+    // that has a parked set takes it back as its current one. Bounded (8): past that the oldest is dropped, logged -- its gun was
+    // never in the hands again (a rebuilt / dropped gun: GUN ALIVE could never pass for it, nothing can be written there).
+    static std::vector<MechOwnerWrites> parked;
+    static int logs = 0;
+    if (!g_mechWants.load(std::memory_order_relaxed) && !anyWrite && parked.empty())
         return; // (nothing driven, nothing to put back: two loads)
+    const unsigned long long nowTick = GetTickCount64();
     uintptr_t owner = 0, gun = 0;
     {
         std::lock_guard<std::mutex> lock(g_mechApply.m);
         owner = g_mechApply.owner;
         gun = g_mechApply.gun;
-        const bool fresh = g_mechApply.tick && GetTickCount64() - g_mechApply.tick < 250;
+        const bool fresh = g_mechApply.tick && nowTick - g_mechApply.tick < 250;
         if (fresh)
             drives = g_mechApply.drives;
         else
             drives.clear(); // (IkFrame stopped publishing: put back what is ours)
+        if (owner != lastOwner)
+        {
+            // (another gun: the old one's writes parked with its parents -- still `parents` here -- never forgotten)
+            if (lastOwner && anyWrite)
+            {
+                for (size_t i = 0; i < parked.size(); ++i)
+                    if (parked[i].owner == lastOwner)
+                    {
+                        parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
+                        break;
+                    }
+                MechOwnerWrites p;
+                p.owner = lastOwner;
+                p.gun = lastGun;
+                p.parents = parents;
+                p.lastWrite = lastWrite;
+                p.origLocal = origLocal;
+                p.haveWrite = haveWrite;
+                p.at = nowTick;
+                parked.push_back(std::move(p));
+                if (parked.size() > 8)
+                {
+                    if (logs < 40)
+                    {
+                        ++logs;
+                        BPVR_LOG("reload mechanics: mechanism bone writes on gun owner %p dropped unrestored -- 8 other guns parked since, it never "
+                                 "came back to the hands", reinterpret_cast<void*>(parked.front().owner));
+                    }
+                    parked.erase(parked.begin());
+                }
+            }
+            haveWrite.clear();
+            lastWrite.clear();
+            origLocal.clear();
+            anyWrite = false;
+            // (the new owner's own parked writes, back as the current set: put back / re-driven below once it is live)
+            for (size_t i = 0; i < parked.size(); ++i)
+                if (parked[i].owner == owner && parked[i].gun == gun && parked[i].parents == g_mechApply.parents)
+                {
+                    haveWrite = std::move(parked[i].haveWrite);
+                    lastWrite = std::move(parked[i].lastWrite);
+                    origLocal = std::move(parked[i].origLocal);
+                    parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
+                    for (char h : haveWrite)
+                        anyWrite = anyWrite || h != 0;
+                    break;
+                }
+            lastOwner = owner;
+        }
+        lastGun = gun;
         if (parents.size() != g_mechApply.parents.size() || !std::equal(parents.begin(), parents.end(), g_mechApply.parents.begin()))
             parents = g_mechApply.parents;
     }
-    if (owner != lastOwner)
+    // THE PARKED OWNERS that are live again (the old gun back in the hands while the drives' owner is still the other one -- with
+    // nothing to drive, IkFrame keeps the last owner): their writes put back now.
+    for (size_t i = 0; i < parked.size();)
     {
-        lastOwner = owner; // (another gun: the old one's writes forgotten, never put back into a gun that may be gone)
-        haveWrite.assign(haveWrite.size(), 0);
-        anyWrite = false;
+        MechOwnerWrites& p = parked[i];
+        if (p.owner == owner || !GunOwnerLive(p.owner, p.gun, p.parents.size()))
+        {
+            ++i;
+            continue;
+        }
+        const int put = MechPutBack(p);
+        if (put < 0)
+        {
+            ++i;
+            continue;
+        }
+        if (logs < 40)
+        {
+            ++logs;
+            BPVR_LOG("reload mechanics: gun owner %p in the hands again -- %d mechanism bone write(s) left on it put back (parked %llu ms)",
+                     reinterpret_cast<void*>(p.owner), put, nowTick - p.at);
+        }
+        parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
     }
     const int n = static_cast<int>(parents.size());
     if (!owner || n <= 0 || !GunOwnerLive(owner, gun, parents.size())) // (GUN ALIVE: never into a gun the game may have freed)
@@ -7898,12 +8055,7 @@ void MechApply()
         origLocal.assign(static_cast<size_t>(n) * 8, 0.0f);
         anyWrite = false;
     }
-    auto same = [](const float* a, const float* b) {
-        for (int k = 0; k < 8; ++k)
-            if (k != 3 && std::fabs(a[k] - b[k]) > 1e-6f)
-                return false;
-        return true;
-    };
+    auto same = [](const float* a, const float* b) { return MechSameLocal(a, b); };
     auto driven = [&](int b) {
         for (const MechDrive& d : drives)
             if (d.bone == b)
@@ -7977,23 +8129,7 @@ void MechApply()
     anyWrite = false;
     for (int b = 0; b < n && !anyWrite; ++b)
         anyWrite = haveWrite[b] != 0;
-    uintptr_t mp = 0;
-    PoseHeader mh;
-    if (!touched.empty() && Read(owner + 0x200, &mp) && mp && mp != pose && ReadExactPose(mp, &mh) && mh.count == n && !mh.Global())
-    {
-        WalkParents(parents, local, &model);
-        for (int d = 1; d < n; ++d)
-        {
-            bool under = false;
-            for (int c = d, guard = 0; c >= 0 && c < n && !under && guard < 64; c = parents[c] == 0xFFFF ? -1 : parents[c], ++guard)
-                under = std::find(touched.begin(), touched.end(), c) != touched.end();
-            if (!under)
-                continue;
-            const float* m = &model[8 * static_cast<size_t>(d)];
-            WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d), m, 3 * sizeof(float));
-            WriteBytes(mh.bones + 0x20 * static_cast<uintptr_t>(d) + 0x10, m + 4, 4 * sizeof(float));
-        }
-    }
+    MechMirrorModel(owner, pose, parents, local, touched);
 }
 
 // The gun's mechanism from its bone names (the research's families; analysis\reload-mechanics_gun_bones.txt): belt-fed = feed cover
@@ -8087,9 +8223,13 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         unsigned pulls = 0, outs = 0, seats = 0, reseats = 0;
         unsigned long long seatAt = 0;
         int lastMag = -1, lastCh = -1;
+        int lastTotal = -1; // (2026-12-24 fix: GunRoundsTotal last frame, -1 unread -- "the game reloaded on its own" is a rise of it)
         bool lastHold = false;
+        // (2026-12-24 fix) The pending steps' safety: since when one has waited, the magazine seated and no hand on the mechanism.
+        unsigned long long pendingSince = 0;
     };
     static Mech m;
+    static unsigned playerGen = PlayerGeneration(); // (2026-12-24 fix: a death / respawn / load clears the pending steps)
     static double lastT = 0.0;
     static float ks[6] = {}, kv[6] = {}; // THE GUN'S REACTION: the spring's place (turn rad xyz, move m xyz) and speed
     static int logs = 0;
@@ -8269,6 +8409,32 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
                 }
             }
     }
+    // (2026-12-24 fix) THE PENDING STEPS CLEARED -- chambering, the belt off the tray, the feed cover latched open, a locked bolt --
+    // by the game's own reload with rounds left (the rounds rising), a death / respawn / load, and the safety timeout below (a grab
+    // box in the wrong place -- the tray box, the cover's sign and the AR's catch box are guesses -- must never hold the trigger
+    // until a weapon switch). A weapon switch drops them with the rest (the reset below).
+    auto clearPending = [&](const char* why) {
+        if (m.needChamber || m.boltLocked || !m.beltPlaced || m.coverLatched || m.coverDeg > 2.0f)
+            log("reload mechanics: %s -- the pending steps cleared (needs chambering %d, bolt locked %d, belt placed %d, feed cover %.0f deg%s)", why,
+                m.needChamber, m.boltLocked, m.beltPlaced, m.coverDeg, m.coverLatched ? " latched" : "");
+        m.needChamber = m.boltLocked = false;
+        m.beltPlaced = true;
+        m.coverLatched = false; // (an open cover falls shut: its spring below)
+        m.pendingSince = 0;
+    };
+    {
+        const unsigned gen = PlayerGeneration();
+        if (gen != playerGen)
+        {
+            playerGen = gen;
+            clearPending("the player changed (death / respawn / load)");
+            m.held = kHeldNone;
+            m.breakAway = false;
+            m.pull = 0.0f;
+            m.coverDeg = 0.0f;
+            m.coverWasOpen = false;
+        }
+    }
     if (!gunEnt)
         return finish(false); // (GUN DROPOUT GRACE: the states are kept for the same gun)
     if (gunEnt != m.gun)
@@ -8374,7 +8540,11 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     // THE ROUNDS (the game's: magazine slot 0, chamber; hudsrc::HeldGunRounds -- reads only).
     int mag = -1, ch = -1, loaded = -1;
     const bool haveRounds = hudsrc::HeldGunRounds(&mag, &ch, &loaded);
-    const bool empty = haveRounds && mag == 0 && ch == 0;
+    // (2026-12-24 fix) Empty / a loaded magazine by the gun's loaded-rounds record too (GunRoundsEmpty / GunRoundsFeed: a
+    // reserve-fed gun's magazine reads 0 while it has rounds -- it is neither empty nor without a round to chamber).
+    const bool empty = haveRounds && GunRoundsEmpty(mag, ch, loaded);
+    const bool feed = haveRounds && GunRoundsFeed(mag, ch, loaded);
+    const int total = haveRounds ? GunRoundsTotal(mag, ch, loaded) : -1;
     const bool seated = g_mrStateNow == 0; // (the magazine in the gun: the manual reload's kIdle)
     const bool locks = kind == kMechAr || kind == kMechSide || kind == kMechPistol;
     if (!on || kind == kMechNone)
@@ -8391,6 +8561,8 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         m.reseats = g_mrReseats;
         m.lastMag = mag;
         m.lastCh = ch;
+        m.lastTotal = total;
+        m.pendingSince = 0;
         snprintf(settings::gMechNote, sizeof(settings::gMechNote), "%s", !settings::kReloadMech ? "off" : !on ? "needs manual reload + first person" : "no mechanism on this gun");
         return finish(false);
     }
@@ -8452,13 +8624,14 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         log("reload mechanics: magazine seated (into the magwell at %.2f m/s%s)%s%s", v, v > 0.8f ? ": a slam, the gun kicks up" : "",
             m.needChamber ? "; now chamber a round" : "", kind == kMechBelt && !m.beltPlaced ? "; the belt hangs from the box: open the feed cover, place it" : "");
     }
-    // THE GAME RELOADED ON ITS OWN (X with its animation, or any reload but our seat): the rounds came back -- its clip racked it.
-    if (haveRounds && m.lastMag == 0 && m.lastCh == 0 && (mag > 0 || ch > 0) && (!m.seatAt || now - m.seatAt > 3000))
+    // THE GAME RELOADED ON ITS OWN (X with its animation, or any reload but our seat): the rounds in the gun rose with no seat of ours
+    // in the last 3 s -- its clip racked it. (2026-12-24 fix: any rise of GunRoundsTotal, not only back from exactly 0 + 0 -- a game
+    // reload with rounds left kept the pending steps, the trigger held until a weapon switch.)
+    if (haveRounds && m.lastTotal >= 0 && total > m.lastTotal && (!m.seatAt || now - m.seatAt > 3000))
     {
-        if (m.needChamber || m.boltLocked || !m.beltPlaced)
-            log("reload mechanics: the gun has rounds again without our seat (the game's own reload): chambered, bolt forward, belt placed");
-        m.needChamber = m.boltLocked = false;
-        m.beltPlaced = true;
+        char why[96];
+        snprintf(why, sizeof(why), "the rounds in the gun rose %d -> %d without our seat (the game's own reload)", m.lastTotal, total);
+        clearPending(why);
     }
     // BOLT LOCKS BACK ON EMPTY (AR / side cocking / pistol slide).
     // (Not in the 3 s after a seat: the game's refill comes a frame or more after it, and the gun still reads empty until then.)
@@ -8467,7 +8640,9 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         if (empty && !m.boltLocked && (!m.seatAt || now - m.seatAt > 3000))
         {
             m.boltLocked = true;
-            const bool lastShot = m.lastMag + m.lastCh > 0;
+            // (2026-12-24 fix: the same rounds rule as `empty` -- GunRoundsTotal > 0 last frame. The record can turn 0 a frame after
+            // the magazine + chamber, and lastMag + lastCh read 0 on that frame: the bolt locked back with no sound.)
+            const bool lastShot = m.lastTotal > 0;
             if (lastShot)
                 sound("bolt_lock");
             log("reload mechanics: the %s is empty -- the bolt locks back%s", kMechKindNames[kind], lastShot ? " (the last round fired)" : "");
@@ -8479,6 +8654,20 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     {
         m.lastMag = mag;
         m.lastCh = ch;
+        m.lastTotal = total;
+    }
+    // (2026-12-24 fix) THE PENDING STEPS' SAFETY TIMEOUT: a step that holds the trigger (chambering; the belt-fed's belt off the
+    // tray or its cover latched open; a bolt locked on a gun with rounds) waiting kMechPendingTimeoutMs with the magazine seated and
+    // no hand on the mechanism is cleared, logged -- a box the hand can't find (its place is a guess) never holds the trigger for good.
+    {
+        constexpr unsigned long long kMechPendingTimeoutMs = 60000;
+        const bool pendingNow = m.needChamber || (kind == kMechBelt && (!m.beltPlaced || m.coverLatched)) || (m.boltLocked && haveRounds && !empty);
+        if (!pendingNow || m.held != kHeldNone || !seated)
+            m.pendingSince = pendingNow ? now : 0; // (restarted while a hand works it or the magazine is out)
+        else if (!m.pendingSince)
+            m.pendingSince = now;
+        else if (now - m.pendingSince > kMechPendingTimeoutMs)
+            clearPending("safety timeout: a mechanism step waited 60 s untouched (its grab box may be in the wrong place -- say which gun)");
     }
     // THE HANDS.
     const bool usable = s.gunRootValid && s.target[off].valid && s.gunDriveBone >= 0 && g_gunCachedGun == gunEnt;
@@ -8552,7 +8741,7 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         beltBox[k] = chainTarget[4][k];
     // (2026-12-24 review 2: the AR's catch only with a wb-Magwell, as `rackable` -- without one its box sat at the gun frame's
     // origin, the stock's rear by the shoulder, and took chest-slot / pouch presses with the AR kind forced on such a gun.)
-    const bool catchLive = ((kind == kMechAr && m.haveMagwell) || kind == kMechPistol) && m.boltLocked && seated && haveRounds && mag > 0;
+    const bool catchLive = ((kind == kMechAr && m.haveMagwell) || kind == kMechPistol) && m.boltLocked && seated && feed; // (2026-12-24 fix: feed, not mag > 0)
     const bool coverLive = kind == kMechBelt && m.cover >= 0;
     const bool beltLive = kind == kMechBelt && m.chain[4] >= 0 && !m.beltPlaced && seated && m.chainRestAt;
     const bool handFree = !g_mrHandHasMag;
@@ -8579,19 +8768,28 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         // (2026-12-24 review) The handle / slide box: not with the magazine out (a pouch press near the chest is the pouch's), and
         // with nothing to rack (no chambering pending, the bolt not locked) it gives way to the support grip box whenever the hand
         // is in that box at all -- a side-cocking gun's handle sits over the handguard, where a high support grip lands.
-        const bool handleWanted = m.needChamber || m.boltLocked;
+        // (2026-12-24 fix) A locked bolt wants the handle only when racking does something -- the gun has a round to chamber; on an
+        // empty gun (bolt locked back, the next move is the magazine or a weapon switch from a chest slot) it is nothing pending.
+        const bool handleWanted = m.needChamber || (m.boltLocked && feed);
         const bool inGripBox = s.gunBoxTick[1] && now - s.gunBoxTick[1] < 250 && InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].grab);
         // (2026-12-24 review 2) Nor, with nothing pending, to an attachment action box the hand is in (AttachFrame ran this frame):
         // an M4's handle box and a belt-fed's cover box sit inside the optic's action box, so a grab of the optic's rear to
         // "Switch sight" was the mechanism's and the sight never switched (on the belt-fed, every optic grab lifted the cover).
         const bool inAttachBox = s.attachActBoxes && s.attachHover >= 0;
         const bool coverWanted = !m.beltPlaced || m.coverLatched || m.coverDeg > 2.0f;
-        if (pullBone >= 0 && seated && (handleWanted || (!inGripBox && !inAttachBox)))
-            consider(0, handleBox, kind == kMechPistol ? 1.3f : 1.0f);
+        // (2026-12-24 fix) WITH NOTHING PENDING the handle and the feed cover take the off hand's press only when the hand is clearly
+        // on the part: inside half the box, and not in a body slot's box (BodySlotsFrame runs later with no hover state of its own,
+        // so a press meant for a chest grip slot near the handle was the handle's), the support grip box or an attachment action
+        // box. A pending step (chambering, the belt / cover) keeps the whole box: that press is the mechanism's.
+        const int slotUnder = SlotResolve(s, s.target[off].grab, off);
+        const bool inBodySlot = slotUnder >= 0 && slotUnder != settings::kSlotPouch;
+        const bool clearlyOn = !inGripBox && !inAttachBox && !inBodySlot;
+        if (pullBone >= 0 && seated && (handleWanted || clearlyOn))
+            consider(0, handleBox, (kind == kMechPistol ? 1.3f : 1.0f) * (handleWanted ? 1.0f : 0.5f));
         if (catchLive)
             consider(1, catchBox, 0.7f);
-        if (coverLive && (coverWanted || !inAttachBox))
-            consider(2, coverBox, 1.0f);
+        if (coverLive && (coverWanted || clearlyOn))
+            consider(2, coverBox, coverWanted ? 1.0f : 0.5f);
         if (beltLive)
             consider(3, beltBox, 1.0f);
         // (The bolt catch skips the magazine box's test: it is live only with the bolt locked on a loaded magazine, where a press at
@@ -8662,7 +8860,7 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
                 sound("handle_forward");
                 kickImpulse[4] += 0.35f; // (the carrier home: ~2 mm forward, ~0.35 deg down)
                 kickImpulse[0] -= 1.0f;
-                if (seated && haveRounds && mag > 0)
+                if (seated && feed) // (2026-12-24 fix: a round to chamber by the record too -- reserve-fed)
                 {
                     if (m.needChamber || m.boltLocked)
                         log("reload mechanics: racked (%.1f of %.1f cm) -- a round chambered", m.maxPull * 100.0f, travel * 100.0f);
@@ -8854,7 +9052,7 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     // or the belt-fed's cover is open / its belt isn't on the tray.
     // (2026-12-24 review: a handle merely held -- not pulled 5 mm, nothing to rack -- doesn't hold the trigger.)
     const bool handleIdleHold = m.held == kHeldHandle && m.pull < 0.005f && !m.needChamber && !m.boltLocked;
-    holdFire = (m.held != kHeldNone && !handleIdleHold) || (m.needChamber && settings::kReloadMechChamber && seated && haveRounds && (mag > 0 || ch > 0)) ||
+    holdFire = (m.held != kHeldNone && !handleIdleHold) || (m.needChamber && settings::kReloadMechChamber && seated && haveRounds && !empty) ||
                (kind == kMechBelt && (m.coverDeg > 3.0f || (!m.beltPlaced && seated)));
     // THE NOTE.
     {
@@ -8863,7 +9061,7 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
                            : m.held == kHeldBelt  ? "holding the belt"
                            : kind == kMechBelt && !m.beltPlaced && seated ? (m.coverDeg >= 0.5f * coverMax ? "place the belt on the tray" : "open the feed cover for the belt")
                            : kind == kMechBelt && m.coverDeg > 3.0f ? "close the feed cover"
-                           : m.needChamber && seated && haveRounds && mag > 0 ? (catchLive ? "rack the handle or press the bolt catch" : kind == kMechPistol ? "rack the slide" : "rack the handle")
+                           : m.needChamber && seated && feed ? (catchLive ? "rack the handle or press the bolt catch" : kind == kMechPistol ? "rack the slide" : "rack the handle")
                            : m.boltLocked ? "bolt locked back"
                                           : "ready";
         snprintf(settings::gMechNote, sizeof(settings::gMechNote), "%s: %s%s", kMechKindNames[kind], what, mechsound::FilesFound() ? "" : " (no sounds)");
@@ -9761,7 +9959,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             // RELOAD MECHANICS (2026-12-24): a pull from an empty gun -- its new magazine then needs the bolt (ReloadMechFrame).
             {
                 int mg = -1, cg = -1, lg = -1;
-                g_mrPullEmpty = hudsrc::HeldGunRounds(&mg, &cg, &lg) && mg == 0 && cg == 0;
+                g_mrPullEmpty = hudsrc::HeldGunRounds(&mg, &cg, &lg) && GunRoundsEmpty(mg, cg, lg); // (2026-12-24 fix: the record too)
                 ++g_mrPulls;
             }
         }
@@ -29549,7 +29747,7 @@ bool AutoReloadHoldTrigger(bool rt, bool x)
     int m = 0, c = 0, l = -1;
     const int page = MenuPageId();
     const bool empty = settings::kBlockAutoReload && (page == 0 || page == -1) && !settings::gSceneView && hudsrc::HeldGunRounds(&m, &c, &l) &&
-                       m == 0 && c == 0 && l <= 0;
+                       GunRoundsEmpty(m, c, l); // (2026-12-24: the one rule, shared with RELOAD MECHANICS)
     if (logs < 300)
     {
         if (empty && !wasEmpty)
