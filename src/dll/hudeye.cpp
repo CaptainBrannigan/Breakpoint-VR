@@ -18,12 +18,15 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h> // (SOFT MASKS PER EYE, 2026-12-23: the game's cb9 bind read / put back with its range)
 #include <dxgi1_4.h>
 
 #include "shaders/bokeh_copy_ps.h" // g_bokehCopyPs (fxc /Fh, shaders/build_bokeh_copy.cmd; after the Windows types)
 #include "dlss.h"                  // (DLSS / DLAA, 2026-12-18: the own-work guard, the game's draws, its TAA draw, the list boundaries)
 #include "fs.h"                    // (FRAME SYNTHESIS, 2026-12-19: the depth capture at the game's TAA draw)
 #include "prof.h"                  // (GPU TIME PER VIEW, 2026-12-19: each list's view / output / target tags, a timestamp per executed list)
+#include "hudcap.h"                // (GAME HUD SCREENS, 2026-12-23: the HUD's draws repeated into the mod's own texture)
+#include "phoenixcensus.h"         // (PHOENIX HUD CENSUS, 2026-12-23: the HUD draws' state logged for 3 frames after the button)
 
 #include <algorithm>
 #include <atomic>
@@ -123,6 +126,19 @@ struct Ctx
     int applied = 0; // 0 the game's viewport, 1 / 2 shifted for the left / right eye, 3 the two views' shared shift (ROW TRIM)
     float appliedDx = 0.0f, appliedDy = 0.0f;
     float appliedW = 0.0f; // (2026-12-20, COLUMN TRIM: the viewport width given, 0 = the game's)
+    // SOFT MASKS PER EYE (2026-12-23; softmask below): the Phoenix soft-mask constants written on this context since its list began
+    // (cb8's SoftMaskCount, cb9's 32 rows; maskGen = softmask::g_gen when written), our own cb9 copy (made once, kept for the
+    // session) and, while it is bound for one draw, the game's cb9 binding (referenced) to put back.
+    bool mask8Ok = false, mask9Ok = false;
+    unsigned mask8Gen = 0, mask9Gen = 0;
+    unsigned maskCount = 0;
+    float mask9[128] = {};
+    ID3D11Buffer* maskOwn = nullptr;
+    bool maskOwnFailed = false;
+    bool maskBound = false;
+    ID3D11Buffer* maskGame = nullptr;
+    ID3D11DeviceContext1* maskC1 = nullptr;
+    UINT maskFirst = 0, maskNum = 0;
 };
 constexpr int kCtxSlots = 96;
 Ctx g_ctx[kCtxSlots];
@@ -1511,6 +1527,231 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
     }
 }
 
+// SOFT MASKS PER EYE (2026-12-23, user: "Fix it"; FUNCTION_MAP.md "The census, read" -> "Observation"). The Phoenix pixel shaders
+// (TexturedAB, DistanceFieldAB, TexturedAB_AlphaTest, TexturedAdd) clip with up to 8 soft masks: cb8 = SoftMaskCount (16 bytes),
+// cb9 = SoftMaskParams0..3[8] (512 bytes); Params0[i] / Params1[i] are rows (a, b, c) on (SV_Position.x, .y, 1) -> the mask's u /
+// v, pixels outside 0..1 discarded. BeforeDraw moves a HUD draw by its viewport only, so SV_Position moved and the rows didn't: a
+// masked draw (195 of 2921 in the census -- the objective tracker's rows) was clipped where it used to be, ~399 / 341 px off.
+// Here, for a draw BeforeDraw has shifted (s.applied: per eye, AER, the row / column trim's shared shift) whose context has
+// SoftMaskCount > 0 written and the Phoenix cb8 / cb9 bound: our own copy of cb9 with the rows remapped is bound for that draw
+// and the game's binding put back right after it (before hudcap's replay, which reads the game's). The shift is p' = p sx + t
+// (x: sx = the column trim's width ratio, tx = x0 + dx - x0 sx; y: sy = 1, ty = dy), so a row (a, b, c) becomes (a / sx, b,
+// c - a tx / sx - b ty) -- hudcap's replay remap generalised. Params2 / 3 act on u / v: unchanged.
+//  - THE BUFFERS: the two singletons, learnt from a shifted indexed UI-target draw's slots 8 / 9 by size (16 / 512, constant
+//    buffers; a Phoenix_ pixel shader when the names are read) and re-checked every 256th shifted draw (re-made: learnt again).
+//  - THEIR CONTENTS: the game writes them whole with UpdateSubresource (the census) -- copied by OnConstantsUpdate (suntiles.cpp's
+//    detour) per context, valid until the context's list ends (FinishCommandList / ExecuteCommandList), else the last write on
+//    any context (one deferred context a frame records the HUD; a buffer written in an earlier frame's list still holds it).
+//  - OURS: one 512-byte constant buffer per context slot (made on first use), updated with UpdateSubresource on the context
+//    recording the draw, right before it -- ordered with the draw in that context's command list. All of it inside a
+//    dlss::Guard (the mod's own D3D work: every detour lets it straight through). Phoenix draws are DrawIndexed only (the
+//    census), so only DrawIndexedDetour does this. Cost: masked + shifted draws only; the rest one bool test.
+namespace softmask {
+std::atomic<ID3D11Resource*> g_cb8{nullptr}, g_cb9{nullptr}; // the Phoenix pixel constants (compared only)
+std::atomic<unsigned> g_gen{1};                              // moved on at each (re)learn: older copies don't count
+std::atomic<unsigned> g_learnTick{0};
+std::atomic<long long> g_remapped{0}, g_noCopy{0}, g_ranged{0}; // (the 10 s log)
+// the last write on any context (g_anyMutex; g_anyCount lock-free: -1 = not known)
+std::mutex g_anyMutex;
+float g_anyRows[128] = {};
+bool g_anyRowsOk = false;
+std::atomic<long long> g_anyCount{-1};
+
+bool IsCb(ID3D11Buffer* b, UINT size)
+{
+    D3D11_BUFFER_DESC d{};
+    b->GetDesc(&d);
+    return d.ByteWidth == size && (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER);
+}
+
+// A shifted indexed draw into the UI target: the two buffers learnt (the first draw, then every 64th until known; every 256th
+// after, in case the game re-made them).
+void Learn(ID3D11DeviceContext* c, const Ctx& s)
+{
+    ID3D11Resource* const known9 = g_cb9.load(std::memory_order_relaxed);
+    if ((g_learnTick.fetch_add(1, std::memory_order_relaxed) & (known9 ? 255u : 63u)) != 0)
+        return;
+    ID3D11Buffer* b[2] = {};
+    c->PSGetConstantBuffers(8, 2, b);
+    if (b[0] && b[1] && (static_cast<ID3D11Resource*>(b[0]) != g_cb8.load(std::memory_order_relaxed) || static_cast<ID3D11Resource*>(b[1]) != known9) &&
+        IsCb(b[0], 16) && IsCb(b[1], 512))
+    {
+        const char* name = nvg::ShaderNamesReady() ? nvg::ShaderName(s.ps) : nullptr;
+        if (!name || strncmp(name, "Phoenix_", 8) == 0)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_anyMutex);
+                g_anyRowsOk = false;
+                g_anyCount.store(-1, std::memory_order_relaxed);
+                g_gen.fetch_add(1, std::memory_order_relaxed);
+                g_cb8.store(b[0], std::memory_order_relaxed);
+                g_cb9.store(b[1], std::memory_order_relaxed);
+            }
+            static std::atomic<int> logs{0};
+            if (logs.fetch_add(1, std::memory_order_relaxed) < 8)
+                BPVR_LOG("hud per eye: soft masks: the Phoenix cb8 = %p (SoftMaskCount), cb9 = %p (mask rows)%s -- masked HUD draws get their rows "
+                         "remapped for the shift",
+                         static_cast<void*>(b[0]), static_cast<void*>(b[1]), known9 ? " (re-made)" : "");
+        }
+    }
+    for (ID3D11Buffer* x : b)
+        if (x)
+            x->Release();
+}
+
+// The soft-mask count / rows this draw reads: this context's write in its list, else the last write anywhere.
+bool CountOf(const Ctx& s, unsigned gen, unsigned* count)
+{
+    if (s.mask8Ok && s.mask8Gen == gen)
+    {
+        *count = s.maskCount;
+        return true;
+    }
+    const long long any = g_anyCount.load(std::memory_order_relaxed);
+    if (any < 0)
+        return false;
+    *count = static_cast<unsigned>(any);
+    return true;
+}
+bool RowsOf(const Ctx& s, unsigned gen, float* rows)
+{
+    if (s.mask9Ok && s.mask9Gen == gen)
+    {
+        memcpy(rows, s.mask9, sizeof(s.mask9));
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(g_anyMutex);
+    if (!g_anyRowsOk)
+        return false;
+    memcpy(rows, g_anyRows, sizeof(g_anyRows));
+    return true;
+}
+
+ID3D11Buffer* Own(ID3D11DeviceContext* c, Ctx& s)
+{
+    if (s.maskOwn || s.maskOwnFailed)
+        return s.maskOwn;
+    ID3D11Device* dev = nullptr;
+    c->GetDevice(&dev);
+    D3D11_BUFFER_DESC d{};
+    d.ByteWidth = 512;
+    d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    const HRESULT hr = dev ? dev->CreateBuffer(&d, nullptr, &s.maskOwn) : E_FAIL;
+    if (dev)
+        dev->Release();
+    if (FAILED(hr) || !s.maskOwn)
+    {
+        s.maskOwn = nullptr;
+        s.maskOwnFailed = true;
+        BPVR_LOG("hud per eye: soft masks: our cb9 copy couldn't be made (0x%08lX) -- masked HUD draws on this context keep the game's rows",
+                 static_cast<unsigned long>(hr));
+    }
+    return s.maskOwn;
+}
+
+// Before the game's DrawIndexed (not skipped): our remapped cb9 bound when the draw is shifted and masked. True = MaskAfter needed.
+bool Before(ID3D11DeviceContext* c, Ctx& s)
+{
+    if (!s.applied || s.nvp < 1)
+        return false;
+    dlss::Guard guard; // (the mod's own D3D work: the detours let it straight through)
+    Learn(c, s);
+    ID3D11Resource* const c9 = g_cb9.load(std::memory_order_relaxed);
+    if (!c9)
+        return false;
+    const unsigned gen = g_gen.load(std::memory_order_relaxed);
+    unsigned count = 0;
+    if (!CountOf(s, gen, &count) || count == 0)
+        return false; // (no mask -- or never written since learnt: the game's rows, as before)
+    ID3D11Buffer* b[2] = {};
+    UINT first[2] = {}, num[2] = {};
+    ID3D11DeviceContext1* c1 = nullptr;
+    if (FAILED(c->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&c1))))
+        c1 = nullptr;
+    if (c1)
+        c1->PSGetConstantBuffers1(8, 2, b, first, num);
+    else
+        c->PSGetConstantBuffers(8, 2, b);
+    auto release = [&] {
+        for (ID3D11Buffer* x : b)
+            if (x)
+                x->Release();
+        if (c1)
+            c1->Release();
+    };
+    if (static_cast<ID3D11Resource*>(b[0]) != g_cb8.load(std::memory_order_relaxed) || static_cast<ID3D11Resource*>(b[1]) != c9)
+    {
+        release(); // (not the Phoenix constants bound: not a Phoenix draw)
+        return false;
+    }
+    if (first[1] != 0)
+    {
+        g_ranged.fetch_add(1, std::memory_order_relaxed); // (bound at an offset: the rows aren't where the copy has them)
+        release();
+        return false;
+    }
+    float rows[128];
+    ID3D11Buffer* own = Own(c, s);
+    if (!own || !RowsOf(s, gen, rows))
+    {
+        g_noCopy.fetch_add(1, std::memory_order_relaxed);
+        release();
+        return false;
+    }
+    // the shift BeforeDraw bound: p' = p sx + t (COLUMN TRIM: x scaled about the game's left edge x0 to the layout's width)
+    const D3D11_VIEWPORT& g = s.vp[0];
+    const float sx = s.appliedW > 0.0f && g.Width > 0.0f ? s.appliedW / g.Width : 1.0f;
+    const float tx = g.TopLeftX + s.appliedDx - g.TopLeftX * sx;
+    const float ty = s.appliedDy;
+    for (int row = 0; row < 16; ++row) // (Params0 rows 0..7, Params1 rows 8..15; all 8 -- rows past the count are unused)
+    {
+        float* q = rows + 4 * row;
+        const float a = q[0], bb = q[1];
+        q[0] = a / sx;
+        q[2] = q[2] - a * tx / sx - bb * ty;
+    }
+    c->UpdateSubresource(own, 0, nullptr, rows, 0, 0);
+    c->PSSetConstantBuffers(9, 1, &own);
+    s.maskBound = true;
+    s.maskGame = b[1]; // (its reference kept until MaskAfter)
+    s.maskC1 = c1;
+    s.maskFirst = first[1];
+    s.maskNum = num[1];
+    if (b[0])
+        b[0]->Release();
+    g_remapped.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// Right after the game's draw: the game's cb9 binding back (as it was bound, with its range where it had one).
+void After(ID3D11DeviceContext* c, Ctx& s)
+{
+    if (!s.maskBound)
+        return;
+    dlss::Guard guard;
+    ID3D11Buffer* g = s.maskGame;
+    if (s.maskC1)
+        s.maskC1->PSSetConstantBuffers1(9, 1, &g, &s.maskFirst, &s.maskNum);
+    else
+        c->PSSetConstantBuffers(9, 1, &g);
+    if (s.maskGame)
+        s.maskGame->Release();
+    if (s.maskC1)
+        s.maskC1->Release();
+    s.maskGame = nullptr;
+    s.maskC1 = nullptr;
+    s.maskBound = false;
+}
+
+// A context's list ended (FinishCommandList) or another list ran on it (ExecuteCommandList): its own copies no longer say what
+// the buffers hold when its next draws run.
+void EndOfList(Ctx& s)
+{
+    s.mask8Ok = s.mask9Ok = false;
+}
+} // namespace softmask
+
 // DEPTH OF FIELD IN SCENES (2026-12-17; nvg.cpp kBokehNames). The conversation blur in third person is the game's bokeh depth
 // of field, run by the dialogue camera's shot: BokehDOFWeight (t1 = the scene) -> BokehBlur1AB (two targets) -> BokehBlur2
 // (the blurred colour). The 12-17 log: third-person talks drew 19 full-screen passes (16 listed; the 3 hidden ones the bokeh by
@@ -1883,6 +2124,40 @@ bool DlssNoteDraw(ID3D11DeviceContext* c)
     return IsTaaDraw(Get(c));
 }
 
+// GAME HUD SCREENS (hudcap.h; 2026-12-23, user: "We need to find the actual hud object and use those panels to populate our wrist
+// screen, not what we're currently doing"). PER-ELEMENT REPLAY: an indexed draw into the UI target whose game viewport is the whole
+// target (the HUD's; hudeye's own shift may be bound -- hudcap reads the bound state and puts it back) goes to hudcap BEFORE the
+// game's draw: kHudSkip = an element shown on the wrist screen with "Hide those parts in the view" (the game's draw left out of
+// the eyes), kHudReplay = drawn once more into the wrist panel right after (hudcap::Replay, inside its own dlss::Guard: the rest of
+// the mod's detours let its calls straight through). Off: one atomic. (The first build's duplicate-everything capture, the scene
+// lay-in's save and the composite's copy-back are gone.)
+unsigned GameHudDraw(ID3D11DeviceContext* c, unsigned count, unsigned start, int base)
+{
+    Ctx& s = Get(c);
+    if (!s.rtRes || !IsUiTarget(s.rtRes) || s.nvp != 1 || !s.rtW || !s.rtH)
+        return 0;
+    const D3D11_VIEWPORT& v = s.vp[0];
+    if (std::fabs(v.Width - static_cast<float>(s.rtW)) > 2.0f || std::fabs(v.Height - static_cast<float>(s.rtH)) > 2.0f || std::fabs(v.TopLeftX) > 2.0f ||
+        std::fabs(v.TopLeftY) > 2.0f)
+    {
+        hudcap::NoteNotWhole();
+        return 0;
+    }
+    return hudcap::OnHudDraw(c, s.rtW, s.rtH, count, start, base);
+}
+
+// PHOENIX HUD CENSUS (2026-12-23, phoenixcensus.h; Diagnostics "Phoenix HUD census"): while a census runs (one atomic otherwise),
+// the draw with what this context has bound -- the census keeps the UI-target indexed draws and the Phoenix_* ones. After
+// BeforeDraw (the bound viewport is the shifted one; the context's own is passed as the game's).
+void CensusDraw(ID3D11DeviceContext* c, char kind, unsigned count, unsigned start, int base, unsigned inst)
+{
+    if (!phoenixcensus::Capturing())
+        return;
+    Ctx& s = Get(c);
+    phoenixcensus::OnDraw(c, SlotOf(s), kind, count, start, base, inst, s.vs, s.ps, s.rtRes, IsUiTarget(s.rtRes), s.rtW, s.rtH, s.rtFmt,
+                          s.nvp ? &s.vp[0] : nullptr);
+}
+
 template <int K>
 void STDMETHODCALLTYPE VsDetour(ID3D11DeviceContext* c, ID3D11VertexShader* sh, ID3D11ClassInstance* const* ci, UINT n)
 {
@@ -1962,13 +2237,28 @@ void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UIN
         NoteFinalImage(c, Get(c)); // (FINAL IMAGE: a 6-index quad into the back buffer is a composite too)
     reticlelayer::OnDraw(c, Get(c), 'I', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'I', count, start, static_cast<unsigned>(base));
+    CensusDraw(c, 'I', count, start, base, 1); // (PHOENIX HUD CENSUS)
     if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'I'))
         return; // CONVERSATION BLUR
     if (const int lv = nvg::LightingVariant(static_cast<ID3D11PixelShader*>(Get(c).ps)); lv >= 0)
         nvg::OnLightingDraw(c, lv, count, 'I');
-    const auto nvgTok = nvgcut::BeforeOtherDraw(c); // (NVG LENS CUT: our stencil bit masked out inside a circle's scope)
-    g_orig[K].drawIndexed(c, count, start, base);
-    nvgcut::AfterOtherDraw(c, nvgTok);
+    // (GAME HUD SCREENS, 2026-12-23: a HUD element's draw -- left out of the eyes when its page is on the wrist screen with "Hide
+    // those parts in the view", and drawn once more into the wrist panel when its page is shown)
+    const unsigned hud = hudcap::Active() ? GameHudDraw(c, count, start, base) : 0u;
+    if (!(hud & hudcap::kHudSkip))
+    {
+        // (SOFT MASKS PER EYE, 2026-12-23: a shifted, soft-masked HUD draw gets its mask rows remapped for the shift; the game's cb9
+        // binding back before hudcap's replay reads it)
+        Ctx& ms = Get(c);
+        const bool masked = ms.applied && softmask::Before(c, ms);
+        const auto nvgTok = nvgcut::BeforeOtherDraw(c); // (NVG LENS CUT: our stencil bit masked out inside a circle's scope)
+        g_orig[K].drawIndexed(c, count, start, base);
+        nvgcut::AfterOtherDraw(c, nvgTok);
+        if (masked)
+            softmask::After(c, ms);
+    }
+    if (hud & hudcap::kHudReplay)
+        hudcap::Replay(c, count, start, base);
     if (dlssTaa)
         AfterTaaDrawAll(c); // (DLSS / DLAA: right after the game's TAA draw, on its context)
 }
@@ -1992,6 +2282,7 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
         reticlelayer::OnDraw(c, rs, 'D', count);   // (RETICLE LAYER: its draws)
     }
     BeforeDraw(c, K, 'D', count, start, 0);
+    CensusDraw(c, 'D', count, start, 0, 1); // (PHOENIX HUD CENSUS)
     if (SkipConversationBackdrop(Get(c), 'D', count))
         return; // CONVERSATION BACKDROP
     if (BokehDraw<K>(c, count, start))
@@ -2029,9 +2320,11 @@ void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* c, UINT c
     const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-indexed, checked here too)
     reticlelayer::OnDraw(c, Get(c), 'i', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'i', count, start, inst);
+    CensusDraw(c, 'i', count, start, base, inst); // (PHOENIX HUD CENSUS)
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);
     g_orig[K].drawIndexedInstanced(c, count, inst, start, base, startInst);
     nvgcut::AfterOtherDraw(c, nvgTok);
+    // (GAME HUD SCREENS: Phoenix draws its HUD with DrawIndexed only -- the census, 2026-12-23 -- so nothing here)
     if (dlssTaa)
         AfterTaaDrawAll(c); // (DLSS / DLAA: right after the game's TAA draw)
 }
@@ -2047,6 +2340,7 @@ void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* c, UINT count, U
     const bool dlssTaa = DlssNoteDraw(c); // (DLSS / DLAA: the draw noted; the TAA's is expected non-instanced, checked here too)
     reticlelayer::OnDraw(c, Get(c), 'd', count); // (RETICLE LAYER: its draws)
     BeforeDraw(c, K, 'd', count, start, inst);
+    CensusDraw(c, 'd', count, start, 0, inst); // (PHOENIX HUD CENSUS)
     if (nvg::SkipBlurDraw(c, static_cast<ID3D11PixelShader*>(Get(c).ps), count, 'd'))
         return; // CONVERSATION BLUR
     if (const int lv = nvg::LightingVariant(static_cast<ID3D11PixelShader*>(Get(c).ps)); lv >= 0)
@@ -2164,6 +2458,7 @@ HRESULT STDMETHODCALLTYPE FinishDetour(ID3D11DeviceContext* c, BOOL restore, ID3
     if (s.applied) // our shift must not leak into the list's end state
         Restore(c, s, g_orig[K]);
     const HRESULT hr = g_orig[K].finish(c, restore, list);
+    softmask::EndOfList(s); // (SOFT MASKS PER EYE, 2026-12-23: this list's constant copies end with it)
     if (SUCCEEDED(hr) && list && *list)
     {
         dlss::OnFinish(c, restore, *list); // (DLSS / DLAA, always: this list's TAA record, if it has one, goes with the list)
@@ -2198,6 +2493,7 @@ void STDMETHODCALLTYPE ExecuteDetour(ID3D11DeviceContext* c, ID3D11CommandList* 
         dlss::AfterExecute(c, list); // (its TAA draw the list's last: evaluated now, copied into the TAA's output)
     if (immediate)
         prof::AfterExecute(c, list);
+    softmask::EndOfList(Get(c)); // (SOFT MASKS PER EYE, 2026-12-23: the list may have written the constants -- this context's copies are old)
     if (!restore)
         Reset(Get(c));
 }
@@ -2225,7 +2521,7 @@ void STDMETHODCALLTYPE RtsUavsDetour(ID3D11DeviceContext* c, UINT n, ID3D11Rende
     // (2026-12-16: and in a conversation / cutscene or while the backdrop baseline learns -- with the HUD per eye off, as in a
     // cutscene with the HUD hidden, the targets weren't followed and the backdrop skip compared a stale one.)
     if (g_on.load(std::memory_order_relaxed) || g_dumping.load(std::memory_order_relaxed) || reticlelayer::g_layer.load(std::memory_order_relaxed) ||
-        g_convUp.load(std::memory_order_relaxed) || g_baseLearn.load(std::memory_order_relaxed))
+        g_convUp.load(std::memory_order_relaxed) || g_baseLearn.load(std::memory_order_relaxed) || hudcap::Active()) // (GAME HUD SCREENS, 2026-12-23)
         Bind(Get(c), n, v);
     g_orig[K].rtsUavs(c, n, v, d, us, un, u, ui);
 }
@@ -2552,7 +2848,7 @@ void OnSetTargets(ID3D11DeviceContext* c, int /*kind*/, unsigned count, ID3D11Re
 {
     prof::OnSetTargets(c, count, views); // (GPU TIME PER VIEW, prof.h 2026-12-19: rendersize.cpp's OMSetRenderTargets detours, after their DLSS guard)
     if (!g_on.load(std::memory_order_relaxed) && !g_dumping.load(std::memory_order_relaxed) && !reticlelayer::g_layer.load(std::memory_order_relaxed) &&
-        !g_convUp.load(std::memory_order_relaxed) && !g_baseLearn.load(std::memory_order_relaxed))
+        !g_convUp.load(std::memory_order_relaxed) && !g_baseLearn.load(std::memory_order_relaxed) && !hudcap::Active()) // (+ GAME HUD SCREENS)
         return; // bound again many times a frame: picked up once the shift / dump is on (or the conversation backdrop needs them)
     Bind(Get(c), count, views);
 }
@@ -2636,7 +2932,32 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
     g_backW.store(width, std::memory_order_relaxed);
     g_backH.store(height, std::memory_order_relaxed);
     bokehdof::Expire(g_presentCount.fetch_add(1, std::memory_order_relaxed) + 1); // (2026-12-17: the frame count; DEPTH OF FIELD IN SCENES' old links let go)
+    // GAME HUD SCREENS (hudcap.h, 2026-12-23): the frame count, the wrist panel handed to vrhud (per-element replay), notes, logs
+    hudcap::OnPresent(backBuffer, g_hudInGame.load(std::memory_order_relaxed), g_presentCount.load(std::memory_order_relaxed));
     const unsigned long long now = GetTickCount64();
+    // (SOFT MASKS PER EYE, 2026-12-23) every 10 s while any: the shifted soft-masked HUD draws given remapped rows, and those left
+    // with the game's (no copy of the constants yet / bound at an offset)
+    {
+        static unsigned long long maskLogAt = 0;
+        if (!maskLogAt)
+            maskLogAt = now;
+        if (now - maskLogAt >= 10000)
+        {
+            maskLogAt = now;
+            const long long n = softmask::g_remapped.exchange(0), nc = softmask::g_noCopy.exchange(0), nr = softmask::g_ranged.exchange(0);
+            static int maskLines = 0;
+            if ((n || nc || nr) && maskLines < 360)
+            {
+                ++maskLines;
+                if (nc || nr)
+                    BPVR_LOG("hud per eye: %lld soft-masked draws remapped (10 s); %lld left with the game's rows (%lld no copy of cb9 / no buffer, %lld "
+                             "bound at an offset)",
+                             n, nc + nr, nc, nr);
+                else
+                    BPVR_LOG("hud per eye: %lld soft-masked draws remapped (10 s)", n);
+            }
+        }
+    }
     float fr[4] = {};
     bool alternating = false;
     const bool stereo = stereo::ViewFrustum(0, fr, &alternating);
@@ -3371,6 +3692,60 @@ bool TwoViewShifting()
     ID3D11Resource* const shifted = g_sharedShiftRes.load(std::memory_order_relaxed);
     ID3D11Resource* const ui = g_uiTarget.load(std::memory_order_relaxed);
     return ui && shifted && (shifted == ui || IsUiTarget(shifted)); // (2026-12-20, COLUMN TRIM: any of the UI textures)
+}
+
+// PHOENIX HUD CENSUS (2026-12-23): the UI textures known now (for the census file's header; pointers only).
+void UiTargets(void* out[4])
+{
+    out[0] = g_uiTarget.load(std::memory_order_relaxed);
+    out[1] = g_uiTarget2.load(std::memory_order_relaxed);
+    out[2] = g_uiTarget3.load(std::memory_order_relaxed);
+    out[3] = g_uiTarget4.load(std::memory_order_relaxed);
+}
+
+// SOFT MASKS PER EYE (2026-12-23; softmask above): the game's writes of the Phoenix cb8 / cb9, copied for this context's list and
+// as the last write on any context. Once the buffers are learnt, whether the shift is on or not (a write made before the shift
+// came on is still what the buffer holds); before that, one atomic.
+void OnConstantsUpdate(ID3D11DeviceContext* c, ID3D11Resource* dst, const D3D11_BOX* box, const void* src)
+{
+    ID3D11Resource* const c9 = softmask::g_cb9.load(std::memory_order_relaxed);
+    if (!c9 || !dst || !c)
+        return;
+    const bool nine = dst == c9;
+    if (!nine && dst != softmask::g_cb8.load(std::memory_order_relaxed))
+        return;
+    const unsigned gen = softmask::g_gen.load(std::memory_order_relaxed);
+    Ctx& s = Get(c);
+    const UINT size = nine ? 512u : 16u;
+    if (!src || (box && (box->left != 0 || box->right < size)))
+    {
+        // (a partial write -- the census saw none: the copies no longer say what the buffer holds)
+        (nine ? s.mask9Ok : s.mask8Ok) = false;
+        std::lock_guard<std::mutex> lock(softmask::g_anyMutex);
+        if (nine)
+            softmask::g_anyRowsOk = false;
+        else
+            softmask::g_anyCount.store(-1, std::memory_order_relaxed);
+        return;
+    }
+    if (nine)
+    {
+        memcpy(s.mask9, src, 512);
+        s.mask9Ok = true;
+        s.mask9Gen = gen;
+        std::lock_guard<std::mutex> lock(softmask::g_anyMutex);
+        memcpy(softmask::g_anyRows, src, 512);
+        softmask::g_anyRowsOk = true;
+    }
+    else
+    {
+        uint32_t n = 0;
+        memcpy(&n, src, 4);
+        s.maskCount = n;
+        s.mask8Ok = true;
+        s.mask8Gen = gen;
+        softmask::g_anyCount.store(static_cast<long long>(n), std::memory_order_relaxed);
+    }
 }
 
 } // namespace bpvr::hudeye

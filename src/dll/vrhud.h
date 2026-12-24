@@ -37,7 +37,7 @@ class IVRCompositor;
 namespace bpvr::vrhud {
 
 constexpr int kPanels = 8;
-// The pool's fixed ids (6-7 spare).
+// The pool's fixed ids (7 spare; 6 = the game HUD panel since 2026-12-23).
 enum Panel
 {
     kPromptLeft,
@@ -46,6 +46,14 @@ enum Panel
     kAmmo,
     kTest,
     kWrist, // (2026-12-16) the wrist screen: the off hand's inner wrist, pages
+    // (2026-12-23, GAME HUD SCREENS; user: "replace the current screens (except markers) with the ingame hud screens, including the
+    // rb wheel screens for useables and teammate orders") the wrist screen's place, 1024 x 576: the game's own HUD elements of a
+    // page, replayed on the game's device (hudcap.h; per element since 2026-12-23) and copied from its shared texture -- shown
+    // instead of panel kWrist while "Screens: the game's own HUD" is on (kWrist keeps the mod's Markers page).
+    kGameHud,
+    // (2026-12-23, CENTRE DOT; settings.h kCentreDot) a small dot 10 m straight ahead of the headset -- the view centre that Third
+    // Person's shots and the drone's aim go through. Head-locked (the HMD's own frame), so it is exactly where you look.
+    kCentreDot,
 };
 
 // One button prompt: game action id `id`, offered by the game now (hudsrc.cpp's sources), done by the pad button `padBit` (an
@@ -82,6 +90,9 @@ struct Snapshot
 {
     unsigned long long tick; // GetTickCount64 when built
     bool stereo, inGame;     // stereo frames; in-game HUD up (HudScaleFrame: hudShown, no menu page, no back menu)
+    // CENTRE DOT (2026-12-23): its mode -- "Centre dot" on and Third Person or the drone / remote camera (the panel exists) -- and
+    // whether it shows now (also stereo and in game).
+    bool centreDotMode, centreDot;
     Prompt prompt[kMaxPrompts]; // in priority order; at most kMaxPromptsPerHand are shown per hand
     // The rounds shown on the magazine. count: the pulled magazine's live count (mag.mode 1) or the count a new one will load
     // (mode 2, predicted = true); reserve: the rounds left to load; plusOne: a round in the chamber of a bolt / pump gun.
@@ -216,6 +227,17 @@ void NoteWatchGrab(bool hover, bool held, bool holdReady);
 // The watch's offset in the off-hand controller's own frame now (OpenVR axes, as WristPanelOffset) and its size (m; height =
 // width: the watch's canvas is square) -- THE ONE FORMULA: vrhud places the watch with it, game.cpp builds the swipe box from it.
 void WatchPanelOffset(int side, float pos[3], float rot[4], float* widthM, float* heightM);
+
+// PHONE RIDES THE FOREARM, TWIST ONLY (2026-12-23; settings.h kPhoneForearmTwist; user: "The only axis it should follow is what I would
+// guess is the roll"): game.cpp ForearmTwistPoint6 (point 6, an animation worker) hands over, per side, the HOLDER -- the off arm's IK'd
+// forearm at the wrist with only the controller's twist about it -- as an offset in that controller's own frame (rig axes: x right,
+// y forward, z up; metres, quaternion x, y, z, w). A controller-relative offset is the same in the character frame and in tracking
+// space, so this thread puts the wrist / game HUD panel at the tracked controller x it x WristPanelOffset -- exactly where game.cpp
+// drives the phone (its calibration aside) and builds the page-swap box. Any thread; a leaf lock.
+constexpr unsigned long long kForearmTwistFreshMs = 150; // older than this (or the setting off): the controller's own pose
+void SetForearmTwist(int side, const float rigPos[3], const float rigRot[4]);
+// The holder offset now, in OpenVR axes (+X right, +Y up, +Z back): false = none fresh, or "Phone follows the forearm" off.
+bool ForearmTwist(int side, float pos[3], float rot[4]);
 
 // A panel offset as a pose (OpenVR axes, the controller's frame), authored for the right hand: right / up / back (m), turn about
 // +Y, tilt about the turned +X (+ = the top toward you), roll about the normal -- vrhud.cpp PanelOffset's R = RotY(yaw) *

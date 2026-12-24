@@ -41,6 +41,8 @@ std::atomic<int> g_compassStep{0};               // (VR HUD: compass Next +1 / P
 std::atomic<int> g_wristPageStep{0};             // (WRIST SCREEN: Next page +1 / Previous page -1, vrhud.cpp; 2026-12-16)
 std::atomic<bool> g_hudStoreButton{false};       // (WRIST SCREEN DISCOVERY: write HUD store, hudsrc.cpp)
 std::atomic<bool> g_inventoryButton{false};      // (WRIST SCREEN DISCOVERY: write inventory, hudsrc.cpp)
+std::atomic<bool> g_phoenixCensusButton{false};  // (PHOENIX HUD CENSUS, 2026-12-23: phoenixcensus.cpp, the Present thread)
+std::atomic<bool> g_phoenixCensusDelayButton{false}; // (2026-12-23, DELAYED CENSUS: the census 5 s later -- the dashboard closed, RB held)
 std::atomic<bool> g_meshListButton{false};
 std::atomic<unsigned> g_phoneButtons{0};         // (PHONE WATCH + HAND ITEM BROWSER, phonewatch.cpp; 2026-12-19: kPhoneBtn* bits)
 std::atomic<bool> g_uiListButton{false};
@@ -183,6 +185,14 @@ const Entry kEntries[] = {
     {"CutsceneView", "Game effects", "Cutscenes", Column::Technical, Kind::Choice, &kCutsceneView, 0, 2, 1, 0, "", gCutsceneNote, 0, 10, kCutsceneViewNames},
     {"SceneHeadLook", "Game effects", "Scenes: headset look on top", Column::Technical, Kind::Toggle, &kSceneHeadLook, 0, 1, 1, 0, "",
      "off = the scene camera exactly"},
+    // DRONE / REMOTE CAMERA (settings.h, 2026-12-23): the Pathfinder drone (LB+RB) and any other camera the game hands away from you.
+    {"RemoteCameraView", "Game effects", "Drone / remote camera", Column::Technical, Kind::Choice, &kRemoteCameraView, 0, 2, 1, 0, "", gRemoteCameraNote, 0, 10,
+     kRemoteCameraViewNames},
+    // DRONE AIM AT THE VIEW CENTRE + CENTRE DOT (settings.h, 2026-12-23): one value for every profile.
+    {"RemoteCentredFrusta", "Game effects", "Drone: game aim at the view centre", Column::Technical, Kind::Toggle, &kRemoteCentredFrusta, 0, 1, 1, 0, "",
+     "centred eyes; ~20% less sharp then"},
+    {"CentreDot", "Game effects", "Centre dot (third person / drone)", Column::Technical, Kind::Toggle, &kCentreDot, 0, 1, 1, 0, "",
+     "where the aim goes; needs VR HUD"},
     // CUTSCENE HEAD VIEW (settings.h): the eyes stay on your head while the scene camera is close to it. One row: the inline
     // toggle (kSceneHeadView), then the distance; the toggle's own row (hidden) only saves it.
     {"SceneHeadView", "Game effects", "Scenes: First Person View", Column::Technical, Kind::Toggle, &kSceneHeadView, 0, 1, 1, 0, "", gSceneHeadNote},
@@ -316,6 +326,67 @@ const Entry kEntries[] = {
      "slots 3-6, NVG 7; higher wins"},
     {"VrHudMirrorLeft", "InGame Hud Screens", "Mirror offsets on the left hand", Column::Technical, Kind::Toggle, &kVrHudMirrorLeft, 0, 1, 1, 0, "",
      "right, turn and roll negated"},
+    // GAME HUD SCREENS + PHONE SCREEN (settings.h; hudcap.cpp, vrhud.cpp, phonewatch.cpp; 2026-12-23, user: "solve for that camera as
+    // the screen holder, ... and replace the current screens (except markers) with the ingame hud screens, including the rb wheel
+    // screens for useables and teammate orders"). New keys, on by default (default_settings.h); the page choice's values append-only.
+    {"VrHudGameHud", "InGame Hud Screens", "Screens: the game's own HUD", Column::Technical, Kind::Toggle, &kVrHudGameHud, 0, 1, 1, 0, "", gGameHudNote},
+    {"VrHudGameHudPage", "InGame Hud Screens", "Game HUD page", Column::Technical, Kind::Choice, &kVrHudGameHudPage, 0, kGameHudPages - 1, 1, 0, "",
+     "or a quick grip on it (gun hand)", 0, 1, kGameHudPageNames},
+    // (2026-12-23, PER-ELEMENT REPLAY: each page = the game's HUD elements that sit there -- hudcap.h Page)
+    {"VrHudGameHudPageWeapon", "InGame Hud Screens", "Weapon + items", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[0], 0, 1, 1, 0, "",
+     "ammo line, d-pad items", 2},
+    {"VrHudGameHudPageStatus", "InGame Hud Screens", "Status", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[1], 0, 1, 1, 0, "",
+     "health, stamina, stance", 2},
+    {"VrHudGameHudPageTopLeft", "InGame Hud Screens", "Objectives (top left)", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[2], 0, 1, 1, 0, "", nullptr,
+     2},
+    {"VrHudGameHudPageCompass", "InGame Hud Screens", "Compass", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[3], 0, 1, 1, 0, "", nullptr, 2},
+    {"VrHudGameHudPageTopRight", "InGame Hud Screens", "Top right", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[4], 0, 1, 1, 0, "", nullptr, 2},
+    {"VrHudGameHudPagePrompts", "InGame Hud Screens", "Prompts", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[5], 0, 1, 1, 0, "", nullptr, 2},
+    {"VrHudGameHudPageWhole", "InGame Hud Screens", "Whole HUD", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[6], 0, 1, 1, 0, "", nullptr, 2},
+    {"VrHudGameHudPageMarkers", "InGame Hud Screens", "Markers (mod)", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[7], 0, 1, 1, 0, "", nullptr, 2},
+    // (2026-12-23, RB MENU PAGE; user: "The selection wheel did not appear as a selectable panel in the settings": page 8, a new key
+    // added by hand to default_settings.h)
+    {"VrHudGameHudPageRbMenu", "InGame Hud Screens", "RB menu", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[8], 0, 1, 1, 0, "", nullptr, 2},
+    {"VrHudGameHudHide", "InGame Hud Screens", "Hide those parts in the view", Column::Technical, Kind::Toggle, &kVrHudGameHudHide, 0, 1, 1, 0, "",
+     "the pages turned on; markers stay"},
+    // (2026-12-23, LOOT POPUP RELABELLED; user: "I do like [the loot popup] appearing as the current page until it's done so we should
+    // keep that, and the rb wheel can do the same": a pop-up toggle each; "VrHudGameHudLoot" a new key, added by hand to
+    // default_settings.h. The RB menu's row keeps its key, renamed.)
+    {"VrHudGameHudWheel", "InGame Hud Screens", "RB menu pops up on the screen", Column::Technical, Kind::Toggle, &kVrHudGameHudWheel, 0, 1, 1, 0, "",
+     "once learnt from RB presses; right stick to the game"},
+    {"VrHudGameHudLoot", "InGame Hud Screens", "Loot popup pops up on the screen", Column::Technical, Kind::Toggle, &kVrHudGameHudLoot, 0, 1, 1, 0, "",
+     "item pickups, over the current page"},
+    // (2026-12-23, PER-ELEMENT REPLAY; new key, added by hand to default_settings.h)
+    {"VrHudGameHudMsaa", "InGame Hud Screens", "Game HUD screen: 4x anti-aliasing", Column::Technical, Kind::Toggle, &kVrHudGameHudMsaa, 0, 1, 1, 0, "",
+     "smooth edges on the screen"},
+    {"VrHudGameHudWidthCm", "InGame Hud Screens", "Game HUD screen width", Column::Technical, Kind::Float, &kVrHudGameHudWidthCm, 4.0f, 30.0f, 0.5f, 1, "cm",
+     "16:9, at the wrist screen's place"},
+    {"PhoneScreen", "InGame Hud Screens", "Phone holds the screen", Column::Technical, Kind::Toggle, &kPhoneScreen, 0, 1, 1, 0, "", gPhoneScreenNote},
+    {"PhoneScreenAlways", "InGame Hud Screens", "Phone: always shown (calibrate)", Column::Technical, Kind::Toggle, &kPhoneScreenAlways, 0, 1, 1, 0, "",
+     "in game, looked at or not"},
+    // (2026-12-23, PHONE VISIBILITY; user: "I tried walking through every prop but none appeared": a new key, added by hand to
+    // default_settings.h; values appended)
+    {"PhoneScreenShowMethod", "InGame Hud Screens", "Phone: show method", Column::Technical, Kind::Choice, &kPhoneScreenShow, 0, kPhoneShowMethods - 1, 1, 0,
+     "", "how the phone is made visible", 0, 1, kPhoneScreenShowNames},
+    // (2026-12-23, PHONE + SCREEN ALWAYS ON; user: "Leave the phone visible, and the screen, after we verify the phone is showing": a new
+    // key, added by hand to default_settings.h)
+    {"PhoneScreenAlwaysOn", "InGame Hud Screens", "Phone + screen always on", Column::Technical, Kind::Toggle, &kPhoneScreenAlwaysOn, 0, 1, 1, 0, "",
+     "on foot in first person, not only when looked at"},
+    // (2026-12-23, PHONE RIDES THE FOREARM; user: "The only axis it should follow is what I would guess is the roll": a new key, added
+    // by hand to default_settings.h)
+    {"PhoneForearmTwist", "InGame Hud Screens", "Phone follows the forearm (twist only)", Column::Technical, Kind::Toggle, &kPhoneForearmTwist, 0, 1, 1, 0,
+     "", gPhoneForearmNote},
+    {"PhoneScreenRightCm", "InGame Hud Screens", "Phone right of the screen", Column::Technical, Kind::Float, &kPhoneScreenCm[0], -20.0f, 20.0f, 0.5f, 1, "cm",
+     "the screen's own frame"},
+    {"PhoneScreenIntoCm", "InGame Hud Screens", "Phone behind the screen", Column::Technical, Kind::Float, &kPhoneScreenCm[1], -20.0f, 20.0f, 0.5f, 1, "cm",
+     "+ = away from you"},
+    {"PhoneScreenUpCm", "InGame Hud Screens", "Phone up", Column::Technical, Kind::Float, &kPhoneScreenCm[2], -20.0f, 20.0f, 0.5f, 1, "cm", nullptr},
+    {"PhoneScreenYawDeg", "InGame Hud Screens", "Phone turn", Column::Technical, Kind::Float, &kPhoneScreenYawDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+     "about the screen's up"},
+    {"PhoneScreenTiltDeg", "InGame Hud Screens", "Phone tilt", Column::Technical, Kind::Float, &kPhoneScreenTiltDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+     "about its right"},
+    {"PhoneScreenRollDeg", "InGame Hud Screens", "Phone roll", Column::Technical, Kind::Float, &kPhoneScreenRollDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+     "about its normal"},
     {"NvgLensCut", "Night vision", "Lens holes in the goggles", Column::Technical, Kind::Toggle, &kNvgLensCut, 0, 1, 1, 0, "", gNvgCutNote},
     {"NvgLensView", "Night vision", "Night vision only through the lenses", Column::Technical, Kind::Toggle, &kNvgLensView, 0, 1, 1, 0, "",
      "normal vision around the lenses"},
@@ -391,8 +462,11 @@ const Entry kEntries[] = {
     {"PhoneT4", "Diagnostics", "Phone test T4: spare prop bone (3 s)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
      "re-points its link; the spare driven"},
     {"HandItem", "Diagnostics", "Hand item", Column::Technical, Kind::Int, &kHandItem, 0, 255, 1, 0, "", gHandItemNote},
-    {"HandItemShow", "Diagnostics", "Hand item: show method", Column::Technical, Kind::Choice, &kHandItemShow, 0, 4, 1, 0, "",
+    {"HandItemShow", "Diagnostics", "Hand item: show method", Column::Technical, Kind::Choice, &kHandItemShow, 0, kHandItemShowMethods - 1, 1, 0, "",
      "the selected item only; put back on a change", 0, 10, kHandItemShowNames},
+    // PHONE WATCH V2 (2026-12-23; settings.h gPhoneWatch2Note; user: "Where are we on finding the phone mesh?"): a button, no setting.
+    {"PhoneWatchV2", "Diagnostics", "Phone watch v2: diff the phone during intel", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     gPhoneWatch2Note},
     {"HandItemFront", "Diagnostics", "Hand item: bring it in front of me", Column::Technical, Kind::Toggle, &kHandItemFront, 0, 1, 1, 0, "",
      "its bone 35 cm before the head (point 6)"},
     {"WriteHandItems", "Diagnostics", "Write hand item list (bpvr_hand_items.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
@@ -421,6 +495,12 @@ const Entry kEntries[] = {
      "full health, hurt, bandaged: one each"},
     {"WriteInventory", "Diagnostics", "Write inventory (bpvr_inventory.txt)", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
      "then use / cycle an item, again"},
+    // PHOENIX HUD CENSUS (settings.h, phoenixcensus.cpp; 2026-12-23): logging only -- 3 frames of the HUD's draws + its Phoenix cores.
+    {"PhoenixCensus", "Diagnostics", "Phoenix HUD census", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gPhoenixCensusNote},
+    // (2026-12-23, DELAYED CENSUS: the census button needs the dashboard, which takes the input from the game -- the RB menu had closed
+    // before the census looked. This one starts 5 s after the press: close the dashboard, hold RB with the wheel open until it's done.)
+    {"PhoenixCensusDelayed", "Diagnostics", "Phoenix HUD census in 5 s", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "close the dashboard, hold RB (wheel open) till done"},
     // Fixes for the game's own bugs that two-view runs into.
     {"ProjectorCrashFix", "Bug fixes", "Stereo Headlight Null Skip", Column::Technical, Kind::Toggle, &kProjectorCrashFix, 0, 1, 1, 0, "", gProjectorFixNote},
     {"ThermalBothEyes", "Bug fixes", "Thermal vision in both eyes", Column::Technical, Kind::Toggle, &kThermalBothEyes, 0, 1, 1, 0, "",
@@ -457,6 +537,8 @@ const Entry kEntries[] = {
     {"TpHeadLook", "Third person", "Head and neck follow the headset", Column::Body, Kind::Toggle, &kTpHeadLook, 0, 1, 1, 0, "", gTpHeadNote},
     {"TpYawFollowsHead", "Third person", "Head look turns the camera (yaw)", Column::Body, Kind::Toggle, &kTpYawFollowsHead, 0, 1, 1, 0, "",
      "off: the right stick aims, as the game"},
+    // (2026-12-23, game.cpp VIEW CENTRE AIM; user: "fix the third person aim so it fires at center")
+    {"TpViewCentreShots", "Third person", "Shots through the view centre", Column::Body, Kind::Toggle, &kTpViewCentreShots, 0, 1, 1, 0, "", gViewCentreNote},
     {"TpHeadYawDeg", "Third person", "Head turns at most (from the chest)", Column::Body, Kind::Float, &kTpHeadYawDeg, 0.0f, 120.0f, 5.0f, 0, "deg",
      "further round: back to the animation"},
     {"TpHeadPitchDeg", "Third person", "Head looks up / down at most", Column::Body, Kind::Float, &kTpHeadPitchDeg, 0.0f, 85.0f, 5.0f, 0, "deg", nullptr},
@@ -573,6 +655,8 @@ const Entry kEntries[] = {
     // from the Weapons column's "Lean" group. Still ONE value for every view profile (GlobalBodyRow: LeanRow, by key) and shown in
     // every profile with its own rules (EntryVisible LEAN) -- the Body column's per-profile rules don't apply to them.
     {"Lean", "Skeleton IK", "Upper body lean", Column::Body, Kind::Toggle, &kLean, 0, 1, 1, 0, "", gLeanNote},
+    // LEAN: SIDEWAYS ONLY (settings.h, 2026-12-23): global (LeanRow), every profile; Head Bone IK too.
+    {"LeanOnlySideways", "Skeleton IK", "Lean: sideways only", Column::Body, Kind::Toggle, &kLeanSideOnly, 0, 1, 1, 0, "", "forward / back: the body stays centred"},
     {"LeanCameraCm", "Skeleton IK", "Head moves the camera up to", Column::Body, Kind::Float, &kLeanCameraCm, 0.0f, 60.0f, 1.0f, 0, "cm", "lean bound; then the body follows"},
     {"PositionalMove", "Skeleton IK", "Positional movement", Column::Body, Kind::Choice, &kPositionalMove, 0, 2, 1, 0, "", nullptr, 0, 10, kPositionalMoveNames},
     {"FollowStopCm", "Skeleton IK", "Follow: stop within", Column::Body, Kind::Float, &kFollowStopCm, 2.0f, 40.0f, 1.0f, 0, "cm", "of you"},
@@ -664,6 +748,9 @@ const Entry kEntries[] = {
     {"HandoffUseArms", "Game Authoritative Skeleton", "Using items: arms to the game", Column::Body, Kind::Toggle, &kHandoffUseArms, 0, 1, 1, 0, "", gUseArmsNote},
     {"HandoffUseArmsInteract", "Game Authoritative Skeleton", "Interacting (loot, pick up): arms to the game", Column::Body, Kind::Toggle, &kHandoffUseArmsInteract, 0, 1,
      1, 0, "", nullptr},
+    // AUTO PICKUPS: NO ANIMATION (settings.h, 2026-12-23): walked-over pickups go to the inventory without the pickup animation.
+    {"AutoPickupNoAnim", "Game Authoritative Skeleton", "Auto pickups: no animation", Column::Body, Kind::Toggle, &kAutoPickupNoAnim, 0, 1, 1, 0, "",
+     "ammo, syringes walked over; X still animates"},
     {"HandoffUseArmsSeconds", "Game Authoritative Skeleton", "Using items: arms blend time", Column::Body, Kind::Float, &kHandoffUseArmsSeconds, 0.0f, 1.0f, 0.05f, 2,
      "s", "in and out"},
     {"SeatHeadSmoothSeconds", "Game Authoritative Skeleton", "Seat: head position smoothing", Column::Body, Kind::Float, &kSeatHeadSmoothSeconds, 0.0f, 3.0f, 0.05f, 2, "s",
@@ -1033,7 +1120,8 @@ void Set(const Entry& e, float v)
 bool LeanRow(const Entry& e)
 {
     static const char* const kKeys[] = {"Lean",           "LeanCameraCm",         "PositionalMove",      "FollowStopCm", "FollowRampCm",
-                                        "FollowMinInput", "FollowStickReanchorS", "FollowTurnAboutHead", "CrouchIk",     "CrouchMaxCm"};
+                                        "FollowMinInput", "FollowStickReanchorS", "FollowTurnAboutHead", "CrouchIk",     "CrouchMaxCm",
+                                        "LeanOnlySideways"}; // (2026-12-23: LEAN: SIDEWAYS ONLY)
     for (const char* k : kKeys)
         if (strcmp(e.key, k) == 0)
             return true;
@@ -1265,6 +1353,21 @@ std::vector<float> VehicleNow()
     return v;
 }
 
+// DRONE PROFILE (settings.h kDroneVehicleKey, 2026-12-23, user: "give it it's own profile"): the values of a vehicle without its
+// own profile -- the default; for the drone, Type and Controls on Auto (it resolves to drone, flight stick), its other rows the
+// default's. Applied at the switch and the reset, and compared against at a capture, so the Auto pair alone never makes the
+// drone a profile of its own: only an edit does, and until then its other rows follow the default.
+void VehicleProfileNote();
+std::vector<float> VehicleBase(unsigned long long key)
+{
+    std::vector<float> v = g_vehicleDefault;
+    if (key == kDroneVehicleKey && static_cast<int>(v.size()) == kEntryCount)
+        for (int i = 0; i < kEntryCount; ++i)
+            if (kEntries[i].value == &kVehicleType || kEntries[i].value == &kVehicleControls)
+                v[i] = 0.0f;
+    return v;
+}
+
 void CaptureVehicle()
 {
     if (g_vehicleDefault.empty())
@@ -1276,20 +1379,26 @@ void CaptureVehicle()
         return;
     }
     const auto it = g_vehicles.find(g_vehicleKey);
+    const std::vector<float> base = VehicleBase(g_vehicleKey); // (DRONE PROFILE: the drone's own base)
     bool same = true;
     for (int i = 0; i < kEntryCount; ++i)
-        if (PerVehicle(kEntries[i]) && std::fabs(now[i] - g_vehicleDefault[i]) > 1e-5f)
+        if (PerVehicle(kEntries[i]) && std::fabs(now[i] - base[i]) > 1e-5f)
             same = false;
     if (it != g_vehicles.end())
         it->second = now;
     else if (!same)
+    {
         g_vehicles[g_vehicleKey] = now;
+        // (2026-12-23, with the DRONE PROFILE: the reset button's note says "its own profile" from the first edit, any vehicle's --
+        // it waited for the next switch)
+        VehicleProfileNote();
+    }
 }
 
 void ApplyVehicle(unsigned long long key)
 {
     const auto it = g_vehicles.find(key);
-    const std::vector<float>& v = it != g_vehicles.end() ? it->second : g_vehicleDefault;
+    const std::vector<float> v = it != g_vehicles.end() ? it->second : VehicleBase(key); // (DRONE PROFILE: the drone's own base)
     if (static_cast<int>(v.size()) != kEntryCount)
         return;
     for (int i = 0; i < kEntryCount; ++i)
@@ -1301,6 +1410,9 @@ void VehicleProfileNote()
 {
     if (!g_vehicleKey)
         snprintf(gVehicleProfileNote, sizeof(gVehicleProfileNote), "no vehicle: the default");
+    else if (g_vehicleKey == kDroneVehicleKey) // (DRONE PROFILE: named, not its key)
+        snprintf(gVehicleProfileNote, sizeof(gVehicleProfileNote), "drone: %s",
+                 g_vehicles.count(g_vehicleKey) ? "its own profile" : "the default (Type, Controls Auto)");
     else
         snprintf(gVehicleProfileNote, sizeof(gVehicleProfileNote), "vehicle %llX: %s", g_vehicleKey,
                  g_vehicles.count(g_vehicleKey) ? "its own profile" : "the default");
@@ -1497,10 +1609,10 @@ void Save()
             Appendf(out, "\n");
         }
     }
-    // The vehicles with their own profile ("V<vehicle id>.<key>").
+    // The vehicles with their own profile ("V<vehicle id>.<key>"; DRONE PROFILE: the drone under settings.h kDroneVehicleKey).
     for (const auto& o : g_vehicles)
     {
-        Appendf(out, "; vehicle %llX\n", o.first);
+        Appendf(out, "; vehicle %llX%s\n", o.first, o.first == kDroneVehicleKey ? " (the drone)" : "");
         char prefix[24];
         snprintf(prefix, sizeof(prefix), "V%016llX.", o.first);
         for (int i = 0; i < kEntryCount; ++i)
@@ -1704,8 +1816,17 @@ bool EntryVisible(int i)
         if ((strncmp(e.key, "VrHudCompass", 12) == 0 && strcmp(e.key, "VrHudCompass") != 0) || strncmp(e.key, "VrHudWatch", 10) == 0)
             return kVrHudCompass;
         // MARKER CATEGORIES (2026-12-16 evening): with the compass or the wrist screen's Markers page (both use them).
+        // (2026-12-23, GAME HUD SCREENS: in that mode the Markers page is the game HUD cycle's last one)
         if (strncmp(e.key, "VrHudMarkers", 12) == 0)
-            return kVrHudCompass || (kVrHudWrist && kVrHudWristPageOn[2]);
+            return kVrHudCompass || (kVrHudWrist && (kVrHudGameHud ? kVrHudGameHudPageOn[7] : kVrHudWristPageOn[2]));
+        // GAME HUD SCREENS + PHONE SCREEN (2026-12-23): with the wrist screen; the game HUD's rows with it on, the mod's own page rows
+        // only with it off (they are its fallback); the phone's offsets with the phone on.
+        if (strncmp(e.key, "VrHudGameHud", 12) == 0)
+            return kVrHudWrist && (strcmp(e.key, "VrHudGameHud") == 0 || kVrHudGameHud);
+        if (strncmp(e.key, "PhoneScreen", 11) == 0)
+            return kVrHudWrist && (strcmp(e.key, "PhoneScreen") == 0 || kPhoneScreen);
+        if (strncmp(e.key, "VrHudWristPage", 14) == 0)
+            return kVrHudWrist && !kVrHudGameHud;
         // WRIST SCREEN (2026-12-16): its rows only while it is on; the page swap's tuning rows only with "Page swap" on.
         if (strncmp(e.key, "VrHudWrist", 10) == 0 && strcmp(e.key, "VrHudWrist") != 0)
             return kVrHudWrist && (strncmp(e.key, "VrHudWristGrab", 14) != 0 || strcmp(e.key, "VrHudWristGrab") == 0 || kVrHudWristGrab);
@@ -1718,7 +1839,7 @@ bool EntryVisible(int i)
     if (is("FirstPerson"))
         return false; // every profile fixes it
     // USING ITEMS: ARMS TO THE GAME (2026-12-15 batch 3): first person only (masked in Third Person, like the first-person switches).
-    if (p == 0 && strncmp(e.key, "HandoffUseArms", 14) == 0)
+    if (p == 0 && (strncmp(e.key, "HandoffUseArms", 14) == 0 || is("AutoPickupNoAnim"))) // (2026-12-23: AUTO PICKUPS too)
         return false;
     // SEAT ZERO (2026-12-15 batch 3): FIRST PERSON HEAD BONE's seat frame only (stereo.cpp SEAT FORWARD) -- before the GlobalBodyRow
     // rules below, which would show it everywhere.
@@ -1834,6 +1955,10 @@ void Adjust(int i, int steps)
             g_hudStoreButton.store(true);
         if (strcmp(e.key, "WriteInventory") == 0)
             g_inventoryButton.store(true);
+        if (strcmp(e.key, "PhoenixCensus") == 0)
+            g_phoenixCensusButton.store(true); // (PHOENIX HUD CENSUS, 2026-12-23)
+        if (strcmp(e.key, "PhoenixCensusDelayed") == 0)
+            g_phoenixCensusDelayButton.store(true); // (2026-12-23, DELAYED CENSUS)
         // PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp, 2026-12-19): its buttons, taken by the game thread.
         if (strcmp(e.key, "PhoneWatchArm") == 0)
             g_phoneButtons.fetch_or(kPhoneBtnArm);
@@ -1847,6 +1972,8 @@ void Adjust(int i, int steps)
             g_phoneButtons.fetch_or(kPhoneBtnT4);
         if (strcmp(e.key, "WriteHandItems") == 0)
             g_phoneButtons.fetch_or(kPhoneBtnList);
+        if (strcmp(e.key, "PhoneWatchV2") == 0)
+            g_phoneButtons.fetch_or(kPhoneBtnV2); // (PHONE WATCH V2, 2026-12-23)
         if (strcmp(e.key, "NvgReset") == 0)
         {
             {
@@ -1864,10 +1991,10 @@ void Adjust(int i, int steps)
             {
                 std::lock_guard<std::mutex> lock(g_saveMutex);
                 g_vehicles.erase(g_vehicleKey);
-                ApplyVehicle(g_vehicleKey); // (the default)
+                ApplyVehicle(g_vehicleKey); // (the default; DRONE PROFILE: the drone's -- Type and Controls Auto, VehicleBase)
                 VehicleProfileNote();
             }
-            BPVR_LOG("dashboard: vehicle %llX back to the default profile", g_vehicleKey);
+            BPVR_LOG("dashboard: %s %llX back to the default profile", g_vehicleKey == kDroneVehicleKey ? "the drone, key" : "vehicle", g_vehicleKey);
             Save();
             return;
         }
@@ -2167,7 +2294,7 @@ void Load()
     FILE* f = nullptr;
     const bool haveFile = fopen_s(&f, IniPath().c_str(), "r") == 0 && f;
     if (!haveFile)
-        BPVR_LOG("settings: no bpvr_settings.ini yet, using the built-in defaults (2026-12-23)");
+        BPVR_LOG("settings: no bpvr_settings.ini yet, using the built-in defaults (2026-12-23b)");
     else
     {
         char line[256];
@@ -2222,7 +2349,7 @@ void Load()
     {
         auto it = g_vehicles.find(o.first);
         if (it == g_vehicles.end())
-            it = g_vehicles.emplace(o.first, g_vehicleDefault).first;
+            it = g_vehicles.emplace(o.first, VehicleBase(o.first)).first; // (DRONE PROFILE: the drone's lines over its own base)
         it->second[o.second.first] = o.second.second;
     }
     VehicleProfileNote();
@@ -2269,7 +2396,7 @@ void Load()
     // LatchBufferSize sizes it from SteamVR's per-eye request when the swap chain is made, latched for the session. Before:
     // gActiveRenderScale = the render scale, and frame-sequential's gFseqScaleX / Y = width x scale / 2, height x scale -- both are
     // now only the fallback, in hooks.cpp.)
-    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-23) (resolution from SteamVR's per-eye request; "
+    BPVR_LOG("settings: %d loaded from bpvr_settings.ini over the built-in defaults (2026-12-23b) (resolution from SteamVR's per-eye request; "
              "render scale %.2f only as the fallback%s); view profile %d %s", loaded, kRenderScale,
              FrameSeqWanted() ? (FrameSeqBothWanted() ? ", Stereo method Stereo: one eye a buffer, both every frame"
                                                       : ", Stereo method AER: one eye a buffer, one eye a frame")
@@ -2299,6 +2426,7 @@ int UserViewProfile() { return g_userProfile >= 0 ? g_userProfile : kViewProfile
 void SetTemporaryViewProfile(int p)
 {
     int apply = -1;
+    int flagOnly = -1; // (review stereo-input[2], below: the profile picked by hand, when only the flag ended here)
     {
         std::lock_guard<std::mutex> lock(g_saveMutex);
         if (p >= 0)
@@ -2329,6 +2457,15 @@ void SetTemporaryViewProfile(int p)
             g_userProfile = -1;
             apply = kViewProfile;
         }
+        // (2026-12-23, review stereo-input[2]: a View profile picked by hand while a temporary one was in force ended it there --
+        // Adjust sets g_userProfile = -1, the pick stays -- so nothing came back here and gTemporaryProfile stayed set after the
+        // drone / conversation / cutscene: steering, the view steer, Head Bone IK, Body Follows and the lean fixes off until the
+        // next scene, for good if the pick was Third Person. The temporary handling is over now whichever way: the flag goes too.)
+        else if (gTemporaryProfile)
+        {
+            gTemporaryProfile = false;
+            flagOnly = kViewProfile;
+        }
         // (2026-12-14, the review: applied under the lock too -- Save, now on its own thread, captures the live values
         // into kViewProfile's slot, which would otherwise catch the old profile's values under the new profile's name.)
         if (apply >= 0)
@@ -2337,6 +2474,8 @@ void SetTemporaryViewProfile(int p)
             gTemporaryProfile = p >= 0;
         }
     }
+    if (flagOnly >= 0 && flagOnly < kViewProfileCount)
+        BPVR_LOG("view profile: the temporary profile's handling is over (a profile was picked by hand meanwhile: %s stays)", kViewProfileNames[flagOnly]);
     if (apply < 0)
         return;
     BPVR_LOG("view profile: %s (%s)", kViewProfileNames[apply], p >= 0 ? "for now -- the user's own comes back after" : "the user's own again");
@@ -2355,7 +2494,8 @@ void SetActiveOptic(unsigned long long key)
     BPVR_LOG("optic profile: optic %llX (%s)", key, !key ? "none found: the default" : g_optics.count(key) ? "its own profile" : "the default");
 }
 
-// VEHICLE PROFILES: the vehicle the player sits in (game thread, on a change; 0 = none / unknown -> the default).
+// VEHICLE PROFILES: the vehicle the player sits in (game thread, on a change; 0 = none / unknown -> the default) -- or the drone
+// (DRONE PROFILE, 2026-12-23: kDroneVehicleKey, vehicle.cpp Frame as it starts).
 void SetActiveVehicle(unsigned long long key)
 {
     std::lock_guard<std::mutex> lock(g_saveMutex);
@@ -2365,7 +2505,10 @@ void SetActiveVehicle(unsigned long long key)
     g_vehicleKey = key;
     ApplyVehicle(key);
     VehicleProfileNote();
-    BPVR_LOG("vehicle profile: vehicle %llX (%s)", key, !key ? "none: the default" : g_vehicles.count(key) ? "its own profile" : "the default");
+    if (key == kDroneVehicleKey) // (DRONE PROFILE, settings.h)
+        BPVR_LOG("vehicle profile: the drone, key %llX (%s)", key, g_vehicles.count(key) ? "its own profile" : "the default, Type and Controls Auto");
+    else
+        BPVR_LOG("vehicle profile: vehicle %llX (%s)", key, !key ? "none: the default" : g_vehicles.count(key) ? "its own profile" : "the default");
 }
 
 // NVG PROFILES: the NVG on the player (game thread, on a change; 0 = none -> the default).
@@ -2443,6 +2586,8 @@ int ConsumeCompassStep() { return g_compassStep.exchange(0); }
 int ConsumeWristPageStep() { return g_wristPageStep.exchange(0); } // (WRIST SCREEN, 2026-12-16)
 bool ConsumeHudStoreButton() { return g_hudStoreButton.exchange(false); }
 bool ConsumeInventoryButton() { return g_inventoryButton.exchange(false); }
+bool ConsumePhoenixCensusButton() { return g_phoenixCensusButton.exchange(false); } // (PHOENIX HUD CENSUS, 2026-12-23)
+bool ConsumePhoenixCensusDelayButton() { return g_phoenixCensusDelayButton.exchange(false); } // (2026-12-23, DELAYED CENSUS)
 // SLOT GAME ACTIONS (settings.h): each slot's custom id in hex for its row's note (the logs all use hex).
 void RefreshSlotGameIdNotes()
 {

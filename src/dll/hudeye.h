@@ -12,6 +12,7 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Resource;
 struct ID3D11RenderTargetView;
+struct D3D11_BOX;
 
 namespace bpvr::hudeye {
 
@@ -41,5 +42,11 @@ void RequestReticleHash(uintptr_t view); // RETICLE CHECKSUM: hash this view's p
 uint64_t ReticleHash(uintptr_t view);    // RETICLE CHECKSUM: its hash, 0 = not yet, 1 = empty / unreadable
 void ForgetReticleHash(uintptr_t view);  // RETICLE CHECKSUM: its result dropped (the view is being let go)
 uintptr_t SrvVtable(); // the D3D11 shader-resource-view vtable (from the first view the game binds)
+// PHOENIX HUD CENSUS (2026-12-23, phoenixcensus.cpp): the UI textures known now (up to 4, null = none; pointers only). Any thread.
+void UiTargets(void* out[4]);
+// SOFT MASKS PER EYE (2026-12-23): suntiles.cpp's UpdateSubresource detour (any context, outside the mod's own work): the game's
+// writes of the Phoenix soft-mask constants (cb8 count, cb9 rows) copied, so a HUD draw the per-eye shift moves gets its mask rows
+// remapped for the move. Before the buffers are learnt: one atomic.
+void OnConstantsUpdate(ID3D11DeviceContext* c, ID3D11Resource* dst, const D3D11_BOX* box, const void* src);
 
 } // namespace bpvr::hudeye

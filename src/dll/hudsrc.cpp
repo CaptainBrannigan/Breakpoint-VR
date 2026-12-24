@@ -6038,6 +6038,9 @@ void Frame(bool stereo, bool inGame)
     s.tick = now;
     s.stereo = stereo;
     s.inGame = inGame;
+    // CENTRE DOT (2026-12-23, vrhud.cpp kCentreDot): Third Person or the drone / remote camera; shown in stereo, in game.
+    s.centreDotMode = settings::kCentreDot && (settings::kThirdPersonMode || game::RemoteCameraOn());
+    s.centreDot = s.centreDotMode && stereo && inGame;
     // The panels can show only in stereo, in game, first person, VR HUD on (vrhud.cpp checks the same); the reads run only for
     // what can show (or a watch / a dump / the report).
     const bool live = settings::kVrHud && settings::FirstPersonFeatures() && stereo && inGame;
@@ -6049,8 +6052,13 @@ void Frame(bool stereo, bool inGame)
     // WRIST SCREEN (2026-12-16): each page's reads while that page is on (vrhud shows it when looked at): the Weapon page asks
     // AmmoFrame for the gun's state, the Markers page runs the compass scan; WristFrame fills the three blocks after them.
     const bool wrist = live && settings::kVrHudWrist;
-    const bool wristWeapon = wrist && settings::kVrHudWristPageOn[0], wristStatus = wrist && settings::kVrHudWristPageOn[1],
-               wristMarkers = wrist && settings::kVrHudWristPageOn[2];
+    // (2026-12-23, review vrhud-panels[0]) with "Screens: the game's own HUD" on, the mod's Markers page is in the game HUD cycle
+    // (kVrHudGameHudPageOn[7], as the marker category rows read it -- the mod's own page rows are hidden then) and its Weapon /
+    // Status pages never show. Read from kVrHudWristPageOn[2], a mod "Page: Markers" left off kept the game HUD cycle's Markers
+    // page at "Scanning the markers ..." for good; the Weapon / Status reads ran for pages that mode never shows.
+    const bool gameHud = settings::kVrHudGameHud;
+    const bool wristWeapon = wrist && !gameHud && settings::kVrHudWristPageOn[0], wristStatus = wrist && !gameHud && settings::kVrHudWristPageOn[1],
+               wristMarkers = wrist && (gameHud ? settings::kVrHudGameHudPageOn[7] : settings::kVrHudWristPageOn[2]);
     PromptFrame(s, now, live && settings::kVrHudPrompts, report);
     AmmoFrame(s, now, live && ((settings::kVrHudAmmo == 1 && settings::kManualReload) || wristWeapon), report);
     // (2026-12-17) the dashboard's Next / Previous and the watch's swipe: one path (THE SWIPE CYCLE).

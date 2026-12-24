@@ -15,6 +15,7 @@
 #include "vrhud.h"
 
 #include "dashboard.h"
+#include "hudcap.h" // (GAME HUD SCREENS, 2026-12-23)
 #include "hudsrc.h"
 #include "log.h"
 #include "perf.h"
@@ -27,6 +28,7 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <dxgi.h> // (GAME HUD SCREENS: IDXGIKeyedMutex)
 
 #include <algorithm>
 #include <atomic>
@@ -73,8 +75,12 @@ struct Spec
 // (2026-12-16 wrist screen: panel 5, 512 x 384 -- a title bar and 6 rows of 26-30 px text)
 const Spec kSpecs[kPanels] = {
     {"prompt left", 512, 192}, {"prompt right", 512, 192}, {"watch", 256, 256}, {"ammo", 128, 64}, {"test", 512, 256},
-    {"wrist", 512, 384},       {"spare 6", 0, 0},          {"spare 7", 0, 0},
+    {"wrist", 512, 384},       {"game hud", hudcap::kPanelW, hudcap::kPanelH}, {"centre dot", 64, 64}, // (2026-12-23: panel 6 = GAME HUD SCREENS, 16:9;
+                                                                                       // panel 7 = CENTRE DOT)
 };
+// CENTRE DOT (2026-12-23): its distance straight ahead of the headset and its width there -- the dot (24 px of the 64 px canvas) is
+// ~0.4 deg across.
+constexpr float kCentreDotDistM = 10.0f, kCentreDotWidthM = 0.19f;
 
 // WRIST SCREEN (2026-12-16) <-> game.cpp BodySlotsFrame (atomics; vrhud.h): the page steps the gun hand's grip asks for, when this
 // thread last had the screen up, and the grab's state for the border (0 none, 1 hover, 2 held, 3 held past the hold) with its tick.
@@ -87,6 +93,16 @@ std::atomic<unsigned long long> g_wristGrabAt{0};
 std::atomic<unsigned long long> g_watchShownAt{0};
 std::atomic<int> g_watchGrab{0};
 std::atomic<unsigned long long> g_watchGrabAt{0};
+// PHONE RIDES THE FOREARM (2026-12-23) <- game.cpp ForearmTwistPoint6 (vrhud.h SetForearmTwist): per side, the holder's offset in that
+// controller's own frame (OpenVR axes) and when it came (0 none). A leaf lock: one copy in, one copy out.
+struct ForearmHolder
+{
+    float p[3];
+    float q[4];
+    unsigned long long at;
+};
+std::mutex g_forearmMutex;
+ForearmHolder g_forearm[2] = {};
 
 // ---- THE TRANSFORM MATH (one place, 2026-12-16) ----
 // OpenVR's own axes throughout: a controller's frame is +X right, +Y up, +Z back (toward the wrist; -Z is where it points);
@@ -175,6 +191,17 @@ Xf FromPose(const float p[3], const float q[4])
     for (int i = 0; i < 3; ++i)
         o.t[i] = p[i];
     return o;
+}
+
+// PHONE RIDES THE FOREARM (2026-12-23; vrhud.h ForearmTwist): the wrist screen's offset in the off controller's frame, put on the
+// holder game.cpp handed over (the IK'd forearm at the wrist + only the controller's twist about it) -- the controller's own frame
+// when there is none fresh or the setting is off. The panel then sits on the phone exactly as before, relative to the phone.
+Xf WristHolder(int side, const Xf& offset)
+{
+    float hp[3], hq[4];
+    if (!ForearmTwist(side, hp, hq))
+        return offset;
+    return Compose(FromPose(hp, hq), offset);
 }
 
 // Right-handed rotations about the local axes (radians): RotY(+90 deg) turns +Z (an overlay's normal) onto +X.
@@ -742,6 +769,14 @@ void DrawAmmo(Canvas& c, int count, int reserve, bool predicted, bool plusOne, b
         c.Frame(kFrameGrey, 2.0f);
 }
 
+// CENTRE DOT (2026-12-23): a bright dot in a dark ring (both solid), centred on the 64 x 64 canvas.
+void DrawCentreDot(Canvas& c)
+{
+    c.Clear();
+    c.FillCircle(32.0f, 32.0f, 12.0f, RGB(12, 12, 12), true);
+    c.FillCircle(32.0f, 32.0f, 7.0f, RGB(120, 255, 120), true);
+}
+
 // TEST (512 x 256): the panel's frame, an axis cross (+X right red, +Y up green: the overlay's own axes as SteamVR shows
 // them) and live numbers.
 void DrawTest(Canvas& c, const std::vector<std::string>& lines)
@@ -776,7 +811,7 @@ enum : uint8_t
 };
 struct WristRow
 {
-    char label[32] = "";
+    char label[48] = ""; // (2026-12-23, review vrhud-panels[1]: was 32 -- the RB menu page's 34-35 character lines were cut)
     char value[40] = "";
     uint8_t style = kRowNormal;
     bool arrow = false;
@@ -857,7 +892,10 @@ void DrawWrist(Canvas& c, const WristView& v)
             arrow(38.0f, y + rowH * 0.5f, 13.0f, r.arrowDeg, vc);
             lx = 60.0f;
         }
-        c.Text(r.label, lx, y, 300.0f, y + rowH, 25, false, lc, DT_LEFT);
+        // (2026-12-23, review vrhud-panels[1]) a row without a value -- a note: the RB menu page's how-to lines, "None in the
+        // categories on" -- has the row's whole width for its label (up to 468 px; those lines are 300-420 px at 25 px), not the
+        // label column's 278 px, which ended them with an ellipsis
+        c.Text(r.label, lx, y, r.value[0] ? 300.0f : W - 22.0f, y + rowH, 25, false, lc, DT_LEFT);
         c.Text(r.value, 170.0f, y, W - 22.0f, y + rowH, 28, true, vc, DT_RIGHT);
     }
     if (v.border == 4)
@@ -900,7 +938,16 @@ enum WristPage
     kPageStatus,
     kPageMarkers,
     kPageSlots,
+    // (2026-12-23, RB MENU PAGE; user: "The selection wheel did not appear as a selectable panel in the settings") NOT a settings
+    // page: the game HUD's RB menu page chosen while the game doesn't draw the menu -- a note on this panel instead of a black plate.
+    kPageRbClosed,
 };
+const char* WristPageName(int page)
+{
+    if (page >= 0 && page < settings::kVrHudWristPages)
+        return settings::kVrHudWristPageNames[page];
+    return page == kPageRbClosed ? "RB menu (closed)" : "no page";
+}
 const char* const kVisionText[3] = {"Off", "Thermal", "Night vision"};
 // The weapon component's slot records (hudsrc kSlotRecord 0 / 1 / 2): LIKELY primary / sidearm / secondary (the select ids 0x3E /
 // 0x3F / 0x40 pick slot 0 / 1 / 2) -- unverified (wrist.md: Ammo watch on, hold each weapon, read "rec slot k").
@@ -1054,6 +1101,43 @@ void MarkersPage(const Snapshot& s, WristView& v, float facingDeg)
     }
 }
 
+// RB MENU CLOSED (2026-12-23, RB MENU PAGE): the game HUD's RB menu page while the game doesn't draw the menu.
+void RbClosedPage(WristView& v)
+{
+    snprintf(v.title, sizeof(v.title), "RB menu");
+    // (2026-12-23, LOOT POPUP RELABELLED: the element the census called the RB menu was the loot popup; the RB menu is learnt from
+    // RB presses -- hudcap.cpp -- and until then this page says so)
+    if (!hudcap::WheelKnown())
+    {
+        v.Add("RB menu: not identified yet", "");
+        v.Add("Run the delayed census with RB held", "", kRowDim);
+        v.Add("(or open the RB menu twice: learnt)", "", kRowDim);
+        return;
+    }
+    // (2026-12-23 review: the wheel is open but its picture for this mode isn't learnt yet -- learnt ~0.7 s into the open)
+    if (hudcap::WheelLearning())
+    {
+        v.Add("RB menu open", "");
+        v.Add("Learning the RB wheel...", "", kRowDim);
+        char label[40], line[48];
+        hudcap::WheelLabel(label, sizeof(label));
+        snprintf(line, sizeof(line), "Picture: %s", label);
+        v.Add(line, "", kRowDim);
+        return;
+    }
+    v.Add("RB menu closed", "");
+    v.Add("Hold RB in game: items, team orders", "", kRowDim);
+    v.Add("Shown here while the game draws it", "", kRowDim);
+    // (2026-12-23, RB WHEEL DETECTION: the game's own wheel state now; each mode's picture learnt at its first open -- "?" until then)
+    if (hudcap::WheelStateKnown())
+    {
+        char label[40], line[48];
+        hudcap::WheelLabel(label, sizeof(label));
+        snprintf(line, sizeof(line), "Picture: %s", label);
+        v.Add(line, "", kRowDim);
+    }
+}
+
 // SLOTS: the mod's own grip slots -- each action and where it is (a left / right pair as "L+R"), the pouch, the NVG grab, the
 // attachment actions, this screen's page swap and (2026-12-17) the compass watch's swipe. Settings only.
 void SlotsPage(WristView& v)
@@ -1126,6 +1210,12 @@ void SlotsPage(WristView& v)
         v.Add("Compass watch (gun hand)", "Tap next, hold back");
 }
 
+// ---- GAME HUD SCREENS (2026-12-23; hudcap.h) ----
+// (2026-12-23, user: "it leaves bad aliasing and visible boxes. We need to find the actual hud object and use those panels") The
+// CPU-composed panel -- a read-back crop of the duplicated HUD fitted onto a plate -- is gone: the panel is drawn on the game's
+// device by replaying each HUD element (hudcap.cpp) with the plate, page dots and grab border, and copied from its keyed-mutex
+// shared texture on this thread's own device (Gpu::CopyShared).
+
 // ---- THE PANELS ----
 // This thread's own D3D11 device (the VR worker's immediate context isn't shared across threads; skelview.cpp).
 struct Gpu
@@ -1153,8 +1243,60 @@ struct Gpu
                 return false;
         return true;
     }
+    // GAME HUD SCREENS (2026-12-23; hudcap.h Frame): the game device's shared panel (keyed mutex: 1 = a new frame for us, 0 = given
+    // back), opened here once per handle; CopyShared copies it into `dst` (one of the panel's own textures, same size and format)
+    // when the game has released a frame, and gives it back. False: no new frame to take (or no texture).
+    HANDLE sharedHandle = nullptr;
+    ID3D11Texture2D* shared = nullptr;
+    IDXGIKeyedMutex* sharedKm = nullptr;
+    void ReleaseShared()
+    {
+        if (sharedKm)
+            sharedKm->Release();
+        if (shared)
+            shared->Release();
+        sharedKm = nullptr;
+        shared = nullptr;
+        sharedHandle = nullptr;
+    }
+    bool CopyShared(HANDLE h, ID3D11Texture2D* dst) { return dst && CopySharedOrDrop(h, dst); }
+    bool CopySharedOrDrop(HANDLE h, ID3D11Texture2D* dst)
+    {
+        if (!h)
+            return false;
+        if (h != sharedHandle)
+        {
+            ReleaseShared();
+            if (FAILED(device->OpenSharedResource(h, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&shared))) || !shared ||
+                FAILED(shared->QueryInterface(__uuidof(IDXGIKeyedMutex), reinterpret_cast<void**>(&sharedKm))) || !sharedKm)
+            {
+                ReleaseShared();
+                static int fails = 0;
+                if (fails++ < 5)
+                    BPVR_ERROR("vrhud: the game HUD panel's shared texture (handle %p) NOT opened", h);
+                return false;
+            }
+            sharedHandle = h;
+            BPVR_LOG("vrhud: game HUD panel: the shared texture (handle %p) opened", h);
+        }
+        if (sharedKm->AcquireSync(1, 0) != S_OK)
+            return false;
+        if (dst)
+        {
+            context->CopyResource(dst, shared);
+            sharedKm->ReleaseSync(0);
+            context->Flush();
+        }
+        else
+            sharedKm->ReleaseSync(0); // (DropShared: given back unused)
+        return true;
+    }
+    // A frame of another page (the page just changed): given back unread, so the game can make the new page's (the keyed mutex
+    // stays at "ours" until we take what it released).
+    bool DropShared(HANDLE h) { return CopySharedOrDrop(h, nullptr); }
     void Release()
     {
+        ReleaseShared();
         if (context)
             context->Release();
         if (device)
@@ -1775,6 +1917,9 @@ void ThreadProc()
         int wristPage = -1;
         bool wristLooked = false;
         float wristLookDeg = -1.0f;
+        // GAME HUD SCREENS (2026-12-23): the game's own HUD on the wrist screen (panel kGameHud below); its page and place in the cycle.
+        const bool gameMode = settings::kVrHudGameHud;
+        int gamePage = -1, gamePageAt = 0, gamePageCount = 0;
         {
             const int i = kWrist;
             Plan& pl = plans[i];
@@ -1798,7 +1943,7 @@ void ThreadProc()
             int page = std::clamp(settings::kVrHudWristPage, 0, N - 1);
             if (!settings::kVrHudWristPageOn[page])
                 page = nextOn(page, 1);
-            if (steps != 0 && page >= 0)
+            if (!gameMode && steps != 0 && page >= 0)
             {
                 const int from = page;
                 for (int k = 0; k < std::abs(steps) && k < N; ++k)
@@ -1813,12 +1958,91 @@ void ThreadProc()
                     BPVR_LOG("vrhud: wrist screen page %s -> %s (%+d)", settings::kVrHudWristPageNames[from], page >= 0 ? settings::kVrHudWristPageNames[page] : "none",
                              steps);
             }
+            // GAME HUD SCREENS (2026-12-23; hudcap.h): the game HUD's own page cycle (kGameHudPageNames: 0..6 the game's zones on panel
+            // kGameHud, 7 the mod's Markers page on this one) takes the steps; this panel shows only the Markers page then (and
+            // nothing while the RB wheel is up: the game HUD panel has it).
+            if (gameMode)
+            {
+                constexpr int GN = settings::kGameHudPages;
+                // (2026-12-23, EMPTY PAGES; user: "Compass was always black") a page counts as content while one of its game
+                // elements is live (hudcap::PageLive, 1.5 s hold); Markers and the RB menu page always do. Pages without content are
+                // skipped -- in the steps and in what shows (the saved page is kept: it shows again once the game draws it). With no
+                // page of content at all, the pages turned on as before.
+                // (the game HUD not captured now -- a menu, third person: nothing judged, every page counts)
+                const bool judge = hudcap::Active();
+                auto content = [&](int q) { return !judge || q == hudcap::kPageMarkers || q == hudcap::kPageWheel || hudcap::PageLive(q); };
+                bool anyContent = false;
+                for (int q = 0; q < GN; ++q)
+                    anyContent = anyContent || (settings::kVrHudGameHudPageOn[q] && content(q));
+                auto usable = [&](int q) { return settings::kVrHudGameHudPageOn[q] && (!anyContent || content(q)); };
+                auto nextOnG = [&](int from, int dir) {
+                    for (int k = 1; k <= GN; ++k)
+                    {
+                        const int q = ((from + dir * k) % GN + GN) % GN;
+                        if (usable(q))
+                            return q;
+                    }
+                    return -1;
+                };
+                int g = std::clamp(settings::kVrHudGameHudPage, 0, GN - 1);
+                if (!usable(g))
+                {
+                    const int chosen = g;
+                    g = nextOnG(g, 1);
+                    static bool skipLogged[GN] = {};
+                    if (settings::kVrHudGameHudPageOn[chosen] && !skipLogged[chosen])
+                    {
+                        skipLogged[chosen] = true;
+                        BPVR_LOG("vrhud: game HUD page %s has no live element (the game draws nothing there) -- skipped, %s shows instead (logged once)",
+                                 settings::kGameHudPageNames[chosen], g >= 0 ? settings::kGameHudPageNames[g] : "no page");
+                    }
+                }
+                if (steps != 0 && g >= 0)
+                {
+                    const int from = g;
+                    for (int k = 0; k < std::abs(steps) && k < GN; ++k)
+                    {
+                        const int q = nextOnG(g, steps > 0 ? 1 : -1);
+                        if (q >= 0)
+                            g = q;
+                    }
+                    if (g >= 0 && g != settings::kVrHudGameHudPage)
+                    {
+                        settings::kVrHudGameHudPage = g;
+                        settings::SaveNow();
+                    }
+                    flashAt = now;
+                    if (pageLogs++ < 200)
+                        BPVR_LOG("vrhud: game HUD page %s -> %s (%+d)", settings::kGameHudPageNames[from], g >= 0 ? settings::kGameHudPageNames[g] : "none", steps);
+                }
+                gamePage = g;
+                gamePageAt = gamePageCount = 0;
+                for (int q = 0; q < GN; ++q)
+                    if (usable(q))
+                    {
+                        if (q == g)
+                            gamePageAt = gamePageCount;
+                        ++gamePageCount;
+                    }
+                // this panel: the mod's Markers page, or (RB MENU PAGE) the "RB menu closed" note; nothing while the RB menu is up (the
+                // game HUD panel has it) -- (2026-12-23, LOOT POPUP RELABELLED) nor while the loot popup pops up
+                // (2026-12-23 review: while the open mode's picture isn't learnt yet, the RB menu note page with a "learning" row
+                // instead of the game HUD panel's blank plate)
+                const bool wheelLearning = hudcap::WheelLearning();
+                const bool wheelPop = hudcap::WheelOpen() || (g == hudcap::kPageWheel && hudcap::WheelDrawn());
+                const bool wheelUp = (wheelPop && !wheelLearning) || hudcap::LootOpen();
+                page = wheelUp ? -1
+                     : (wheelPop && wheelLearning) || g == hudcap::kPageWheel ? static_cast<int>(kPageRbClosed)
+                     : g == hudcap::kPageMarkers ? static_cast<int>(kPageMarkers)
+                                                 : -1;
+            }
             wristPage = page;
             if (pl.exist)
             {
                 float op[3], oq[4], wM = 0.08f, hM = 0.06f;
                 WristPanelOffset(offSide, op, oq, &wM, &hM);
-                const Xf offset = FromPose(op, oq);
+                // (2026-12-23, PHONE RIDES THE FOREARM: on the forearm-twist holder, as the phone -- the look rule below too)
+                const Xf offset = WristHolder(offSide, FromPose(op, oq));
                 pl.device = devices[offSide];
                 pl.place = ValidDevice(pl.device);
                 pl.xf = ToHmd(offset);
@@ -1855,8 +2079,11 @@ void ThreadProc()
                 }
                 // (not while the off hand's grip is held: a palm-up hold on the handguard can turn the inner wrist to the eyes while
                 // aiming, and a held magazine has its own count)
-                pl.visible = page >= 0 && ValidDevice(pl.device) && haveFace && (test || gameOk) && (test || !settings::kVrHudWristLook || p.looked) &&
-                             (test || !vrinput::GripDown(offSide));
+                // (2026-12-23, PHONE + SCREEN ALWAYS ON: while phonewatch keeps the phone shown (settings::gPhoneScreenUp, set each
+                // game frame), the screen stays up with it -- neither the look rule nor the off-hand grip rule hides it)
+                const bool phoneUp = settings::gPhoneScreenUp;
+                pl.visible = page >= 0 && ValidDevice(pl.device) && haveFace && (test || gameOk) &&
+                             (test || phoneUp || !settings::kVrHudWristLook || p.looked) && (test || phoneUp || !vrinput::GripDown(offSide));
                 if (pl.visible)
                 {
                     WristView v;
@@ -1869,6 +2096,11 @@ void ThreadProc()
                                 v.pageAt = v.pageCount;
                             ++v.pageCount;
                         }
+                    if (gameMode) // (GAME HUD SCREENS: its place in the game HUD's cycle)
+                    {
+                        v.pageAt = gamePageAt;
+                        v.pageCount = gamePageCount;
+                    }
                     switch (page)
                     {
                     case kPageWeapon: WeaponPage(snap, v); break;
@@ -1877,6 +2109,7 @@ void ThreadProc()
                         StatusPage(snap, v, facingDeg > -999.0f ? std::round(facingDeg / 5.0f) * 5.0f : facingDeg);
                         break;
                     case kPageMarkers: MarkersPage(snap, v, facingDeg); break;
+                    case kPageRbClosed: RbClosedPage(v); break; // (2026-12-23, RB MENU PAGE)
                     default: SlotsPage(v); break;
                     }
                     // THE BORDER: the gun hand's grab (BodySlotsFrame, while 150 ms fresh -- it stamps only while the box is live); the
@@ -1930,10 +2163,135 @@ void ThreadProc()
                             at = count;
                         ++count;
                     }
-                snprintf(note, sizeof(note), "page %d/%d %s; %s", at + 1, count, settings::kVrHudWristPageNames[page], why);
+                snprintf(note, sizeof(note), "page %d/%d %s; %s", at + 1, count, WristPageName(page), why);
             }
-            if (strncmp(settings::gVrHudWristNote, note, sizeof(settings::gVrHudWristNote)) != 0)
+            // (GAME HUD SCREENS: the note is the game HUD panel's, below)
+            if (!gameMode && strncmp(settings::gVrHudWristNote, note, sizeof(settings::gVrHudWristNote)) != 0)
                 snprintf(settings::gVrHudWristNote, sizeof(settings::gVrHudWristNote), "%s", note);
+        }
+
+        // GAME HUD SCREENS (2026-12-23; hudcap.h, settings.h kVrHudGameHud; user: "replace the current screens (except markers) with the
+        // ingame hud screens, including the rb wheel screens for useables and teammate orders"): at the wrist screen's place (the same
+        // offset, so the phone holds it too -- phonewatch.cpp), 16:9, the game HUD elements the page names; the RB menu's while the
+        // game draws it, shown whether it is looked at or not. The same look-to-show and grip rules as the wrist screen, the same
+        // page swap (stamped as the wrist screen: game.cpp's box and the phone follow WristShown).
+        // (2026-12-23, PER-ELEMENT REPLAY; user: "We need to find the actual hud object and use those panels to populate our wrist
+        // screen"): the page names which of the game's HUD elements the panel shows (hudcap.h Page); the RB menu (items / team
+        // orders) whenever the game draws it. The picture is made on the game's device (hudcap.cpp) and copied here from its shared
+        // texture -- this thread only says which page, the dots and the border (Want), and only while the panel shows.
+        bool gameHudFast = false;
+        {
+            const int i = kGameHud;
+            Plan& pl = plans[i];
+            PanelState& p = panels[i];
+            // (2026-12-23, RB MENU PAGE: the RB menu chosen as the page shows it while the game draws it -- "RB menu on the screen" on
+            // or off; closed: the wrist panel's note, above)
+            // (2026-12-23 review: not while the open mode's picture is being learnt -- the wrist panel shows the RB menu note page
+            // then (above), so this panel shows nothing, not a blank plate nor the current page under it)
+            const bool wheelPop = hudcap::WheelOpen() || (gamePage == hudcap::kPageWheel && hudcap::WheelDrawn());
+            const bool wheelLearning = wheelPop && hudcap::WheelLearning();
+            const bool wheel = wheelPop && !wheelLearning;
+            // (2026-12-23, LOOT POPUP RELABELLED; user: "I do like [the loot popup] appearing as the current page until it's done so we
+            // should keep that"): the loot popup shows over the current page while the game draws it (the RB menu first)
+            const bool loot = !wheel && hudcap::LootOpen();
+            const bool popup = wheel || loot;
+            const int page = wheel ? static_cast<int>(hudcap::kPageWheel)
+                           : loot  ? static_cast<int>(hudcap::kPageLoot)
+                           : wheelLearning ? -1
+                           : gamePage >= 0 && gamePage < hudcap::kPageMarkers ? gamePage
+                                                                               : -1;
+            pl.exist = settings::kVrHudWrist && gameMode;
+            const char* why = "off";
+            int wantPage = -1, border = 0;
+            if (pl.exist)
+            {
+                float op[3], oq[4], wM = 0.08f, hM = 0.06f;
+                WristPanelOffset(offSide, op, oq, &wM, &hM);
+                pl.device = devices[offSide];
+                pl.place = ValidDevice(pl.device);
+                pl.xf = ToHmd(WristHolder(offSide, FromPose(op, oq))); // (2026-12-23, PHONE RIDES THE FOREARM: as the wrist screen)
+                pl.widthM = std::clamp(settings::kVrHudGameHudWidthCm * 0.01f, 0.04f, 0.30f);
+                // (2026-12-23, PHONE + SCREEN ALWAYS ON: as the wrist screen above -- up while phonewatch keeps the phone shown
+                // (settings::gPhoneScreenUp), past the look and grip rules; the pop-ups unchanged)
+                const bool phoneUp = settings::gPhoneScreenUp;
+                pl.visible = page >= 0 && ValidDevice(pl.device) && hands[offSide].valid && gameOk &&
+                             (popup || phoneUp || !settings::kVrHudWristLook || wristLooked) && (popup || phoneUp || !vrinput::GripDown(offSide));
+                why = page < 0 ? (wheelLearning ? "RB menu open: learning its picture (a note)"
+                                  : gamePage == hudcap::kPageMarkers ? "the mod's Markers page" : gamePage == hudcap::kPageWheel ? "RB menu closed (a note)" : "no page turned on")
+                      : pl.visible ? (wheel ? "shown: the RB menu" : loot ? "shown: the loot popup" : phoneUp ? "shown: phone + screen always on" : "shown")
+                      : !fresh ? "hidden: no game data"
+                      : !gameOk ? "hidden: not in game / first person"
+                      : !hands[offSide].valid ? "hidden: off-hand controller not tracked"
+                      : vrinput::GripDown(offSide) ? "hidden: the off hand grips"
+                                                   : "hidden: not looked at";
+                if (pl.visible)
+                {
+                    wantPage = page;
+                    gameHudFast = true; // (the game's HUD is live: copied as often as the game makes it, not every 33 ms)
+                    const unsigned long long grabAt = g_wristGrabAt.load(std::memory_order_relaxed);
+                    if (grabAt && grabAt + 150 >= now)
+                    {
+                        border = g_wristGrab.load(std::memory_order_relaxed);
+                        if (border == 0 && settings::kShowBodySlots)
+                            border = 4;
+                    }
+                    hudcap::Frame fr;
+                    const bool haveFrame = hudcap::LatestFrame(&fr);
+                    if (haveFrame && fr.page != page)
+                        gpu.DropShared(fr.handle); // (the last page's frame: given back unread)
+                    else if (haveFrame)
+                    {
+                        if (fr.empty)
+                            why = "shown: nothing of this page is drawn now";
+                        char key[48];
+                        snprintf(key, sizeof(key), "G|%llu", fr.seq);
+                        if (p.key != key || !(p.hasContent || p.pending))
+                        {
+                            if (!p.tex[0] && !gpu.MakeTextures(kSpecs[i].w, kSpecs[i].h, p.tex))
+                            {
+                                static int texFails = 0;
+                                if (texFails++ < 5)
+                                    BPVR_ERROR("vrhud: panel %d (%s): textures not made", i, kSpecs[i].name);
+                                p.ReleaseTextures();
+                            }
+                            else
+                            {
+                                const long long t0 = perf::Now();
+                                ID3D11Texture2D* t = p.tex[p.next];
+                                if (gpu.CopyShared(fr.handle, t))
+                                {
+                                    p.next ^= 1;
+                                    p.pending = t;
+                                    p.key = key;
+                                    ++timing.redraws;
+                                }
+                                timing.uploadMaxMs = std::max(timing.uploadMaxMs, perf::ToMs(perf::Now() - t0));
+                            }
+                        }
+                    }
+                    // (as the wrist screen: the page-swap box and the phone only while SteamVR really has the picture)
+                    if (p.handle != ::vr::k_ulOverlayHandleInvalid && !p.failed && p.hasContent)
+                        g_wristShownAt.store(now, std::memory_order_relaxed);
+                }
+            }
+            hudcap::Want(wantPage, gamePageAt, gamePageCount, border);
+            if (gameMode)
+            {
+                char note[96];
+                if (!settings::kVrHudWrist && !test)
+                    snprintf(note, sizeof(note), "off");
+                else if (gamePage < 0 && !popup)
+                    snprintf(note, sizeof(note), "game HUD: no page turned on");
+                else if (page < 0)
+                    snprintf(note, sizeof(note), "game HUD page %d/%d: %s; %s", gamePageAt + 1, gamePageCount,
+                             gamePage == hudcap::kPageWheel ? "RB menu (closed: a note)" : "Markers (the mod's)", plans[kWrist].visible ? "shown" : "hidden");
+                else
+                    snprintf(note, sizeof(note), "game HUD page %d/%d %s; %s%s", gamePageAt + 1, gamePageCount,
+                             wheel ? "RB menu" : loot ? "Loot popup" : settings::kGameHudPageNames[page], why,
+                             gamePage != settings::kVrHudGameHudPage ? " (the chosen page: off or empty)" : "");
+                if (strncmp(settings::gVrHudWristNote, note, sizeof(settings::gVrHudWristNote)) != 0)
+                    snprintf(settings::gVrHudWristNote, sizeof(settings::gVrHudWristNote), "%s", note);
+            }
         }
 
         // AMMO: on the magazine pulled out (or a new one) in the off hand.
@@ -2029,7 +2387,7 @@ void ThreadProc()
                     snprintf(line, sizeof(line), "watch: look %d deg (%s)", watchLookDeg < 0.0f ? -1 : static_cast<int>(watchLookDeg / 5.0f) * 5,
                              panels[kWatch].looked ? "shown" : "hidden");
                     lines.emplace_back(line);
-                    snprintf(line, sizeof(line), "wrist: %s, look %d deg (%s)", wristPage >= 0 ? settings::kVrHudWristPageNames[wristPage] : "no page",
+                    snprintf(line, sizeof(line), "wrist: %s, look %d deg (%s)", WristPageName(wristPage),
                              wristLookDeg < 0.0f ? -1 : static_cast<int>(wristLookDeg / 5.0f) * 5, wristLooked ? "shown" : "hidden");
                     lines.emplace_back(line);
                     snprintf(line, sizeof(line), "loop %.0f us avg, %.0f max; %d redraws / 5 s", timing.lastAvgUs, timing.lastMaxUs, timing.lastRedraws);
@@ -2041,6 +2399,28 @@ void ThreadProc()
                         key += "|" + l;
                     redraw(i, key, [&](Canvas& c) { DrawTest(c, lines); });
                 }
+            }
+        }
+
+        // CENTRE DOT (2026-12-23; user: the drone aim "offset down and to the right so I can't tell where the aim actually is"): 10 m
+        // straight ahead of the headset, in its own frame -- the view centre, where Third Person's shots and the drone's aim go
+        // (game.cpp VIEW CENTRE AIM, stereo.cpp DRONE AIM AT THE VIEW CENTRE). The panel exists in those modes only (one overlay of
+        // SteamVR's budget), and shows in stereo in game.
+        {
+            const int i = kCentreDot;
+            Plan& pl = plans[i];
+            pl.exist = fresh && snap.centreDotMode;
+            if (pl.exist)
+            {
+                pl.device = ::vr::k_unTrackedDeviceIndex_Hmd;
+                pl.place = true;
+                pl.visible = snap.centreDot;
+                pl.widthM = kCentreDotWidthM;
+                Xf x = Identity();
+                x.t[2] = -kCentreDotDistM; // (an overlay faces +Z: toward the eyes)
+                pl.xf = ToHmd(x);
+                if (pl.visible)
+                    redraw(i, "D", [&](Canvas& c) { DrawCentreDot(c); });
             }
         }
 
@@ -2291,7 +2671,7 @@ void ThreadProc()
             timing.anyShown = false;
         }
         // ~30 loops a second; faster while the count rides the magazine in world space (an absolute transform per game frame).
-        Sleep(fastLoop ? 8 : 33);
+        Sleep(fastLoop || gameHudFast ? 8 : 33);
     }
 
     destroyAll();
@@ -2354,11 +2734,14 @@ void WristPanelOffset(int side, float pos[3], float rot[4], float* widthM, float
 {
     PanelOffsetPose(settings::kVrHudWristCm[0] * 0.01f, settings::kVrHudWristCm[1] * 0.01f, settings::kVrHudWristCm[2] * 0.01f, settings::kVrHudWristYawDeg,
                     settings::kVrHudWristTiltDeg, settings::kVrHudWristRollDeg, side == 0 && settings::kVrHudMirrorLeft, pos, rot);
-    const float w = std::max(0.01f, settings::kVrHudWristWidthCm * 0.01f);
+    // (2026-12-23, GAME HUD SCREENS: with the game's own HUD on, the screen is the game HUD panel -- its width and 16:9 aspect, so
+    // game.cpp's page-swap box covers what is seen; the mod's Markers page in that cycle takes the same width)
+    const int spec = settings::kVrHudGameHud ? kGameHud : kWrist;
+    const float w = settings::kVrHudGameHud ? std::clamp(settings::kVrHudGameHudWidthCm * 0.01f, 0.04f, 0.30f) : std::max(0.01f, settings::kVrHudWristWidthCm * 0.01f);
     if (widthM)
         *widthM = w;
     if (heightM)
-        *heightM = w * static_cast<float>(kSpecs[kWrist].h) / static_cast<float>(kSpecs[kWrist].w); // (the canvas's aspect: SteamVR keeps it)
+        *heightM = w * static_cast<float>(kSpecs[spec].h) / static_cast<float>(kSpecs[spec].w); // (the canvas's aspect: SteamVR keeps it)
 }
 
 // ---- COMPASS SWIPE (2026-12-17): game.cpp BodySlotsFrame's side (atomics only) ----
@@ -2383,6 +2766,34 @@ void WatchPanelOffset(int side, float pos[3], float rot[4], float* widthM, float
         *widthM = w;
     if (heightM)
         *heightM = w * static_cast<float>(kSpecs[kWatch].h) / static_cast<float>(kSpecs[kWatch].w); // (256 x 256: the height is the width)
+}
+
+// ---- PHONE RIDES THE FOREARM (2026-12-23): game.cpp ForearmTwistPoint6's side (a leaf lock) ----
+void SetForearmTwist(int side, const float rigPos[3], const float rigRot[4])
+{
+    if (side < 0 || side > 1)
+        return;
+    float p[3], q[4];
+    RigToOpenVr(rigPos, rigRot, p, q); // (both ends controller-like frames: the basis change on each side, as PanelGrabBox's inverse)
+    const unsigned long long now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_forearmMutex);
+    memcpy(g_forearm[side].p, p, sizeof(p));
+    memcpy(g_forearm[side].q, q, sizeof(q));
+    g_forearm[side].at = now;
+}
+
+bool ForearmTwist(int side, float pos[3], float rot[4])
+{
+    if (side < 0 || side > 1 || !settings::kPhoneForearmTwist)
+        return false;
+    std::lock_guard<std::mutex> lock(g_forearmMutex);
+    const unsigned long long now = GetTickCount64();
+    const ForearmHolder& f = g_forearm[side];
+    if (!f.at || f.at > now || now - f.at > kForearmTwistFreshMs)
+        return false;
+    memcpy(pos, f.p, sizeof(f.p));
+    memcpy(rot, f.q, sizeof(f.q));
+    return true;
 }
 
 } // namespace bpvr::vrhud

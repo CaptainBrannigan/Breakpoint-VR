@@ -15,6 +15,8 @@
 #include "gradelog.h"
 #include "vehicle.h"
 #include "suntiles.h"
+#include "phoenixcensus.h" // (PHOENIX HUD CENSUS, 2026-12-23)
+#include "hudcap.h" // (2026-12-23: the RB menu takes the right stick)
 #include "culltrace.h"
 #include "nvgcut.h"
 #include "vrs.h"
@@ -207,7 +209,19 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     }
     // CAMERA STEER (stereo.cpp): the game camera turned to the head by the right stick; else the player's turn stick.
     float steerX = 0.0f, steerY = 0.0f;
-    if (stereo::CameraSteer(&steerX, &steerY))
+    // (2026-12-23, user: "While this menu is up, it uses right stick input. But our pitch is locked, so when this menu is open we need
+    // to unlock the right stick entirely until it closes") The RB menu drawn: the player's right stick goes to the game whole.
+    // (2026-12-23 later, user: "right stick is consumed when an item popup appears ... and stays consumed until it goes away": the
+    // element taken for the RB menu was the loot popup. WheelDrawn is now only the RB menu LEARNT from RB presses -- hudcap.cpp.)
+    // (2026-12-23, review stereo-input[3]: WheelDrawn needs hudcap capturing the game HUD -- VR HUD, wrist screen, "Screens: the game's
+    // own HUD", a first-person profile -- so with any of those off, or in Third Person, the steer kept driving the RB menu's stick.
+    // stereo::RbMenuHasStick: WheelDrawn while hudcap captures, else RB held without LB on foot -- the same test pauses the steer's
+    // live checks and the turn stick there.)
+    // (2026-12-23, RB WHEEL DETECTION; user: "RB Menu is still not appearing on the wrist screen": RbMenuHasStick now follows the game's
+    // own wheel state first -- its input contexts 0x32 / 0x33 / 0x34 pushed, hudcap::WheelUp -- captured or not.)
+    if (stereo::RbMenuHasStick())
+        apply(vr.turnX, vr.turnY, &pad.sThumbRX, &pad.sThumbRY);
+    else if (stereo::CameraSteer(&steerX, &steerY))
     {
         pad.sThumbRX = ToThumb(steerX);
         if (settings::kThirdPersonMode)
@@ -564,6 +578,7 @@ void OnPresent(IDXGISwapChain* swapChain)
 {
     readback::OnPresent();
     suntiles::OnPresent();
+    phoenixcensus::OnPresent(); // PHOENIX HUD CENSUS (2026-12-23): the button and the frame steps
     culltrace::Frame(); // CULLING TRACE: the button and the frame steps
     nvgcut::Frame();    // NVG LENS CUT: the frame counter, the 5 s log
     vrs::Frame();       // VARIABLE-RATE SHADING: the note and the 10 s log

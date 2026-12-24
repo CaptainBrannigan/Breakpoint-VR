@@ -46,9 +46,24 @@ struct GameCtx
     unsigned short pad = 0;     // the pad buttons the game was given (XINPUT_GAMEPAD_*)
     int menuPage = 0;
     int weaponHand = 1;         // settings::gWeaponHand (0 left, 1 right)
+    // (2026-12-23, PHONE: GAME'S OWN SHOW; user: "Leave the phone visible, and the screen, after we verify the phone is showing"):
+    // on foot = no vehicle / seat, no scene, conversation or cutscene (game.cpp SceneFrameActive) -- the phone is hidden elsewhere
+    bool onFoot = true;
+    // (2026-12-23 later, review PHONE 7) game.cpp RemoteCameraOn(): the camera held by a drone / remote view (last frame's verdict) --
+    // "the game hid the phone by itself" is never answered with a re-show then
+    bool remoteCam = false;
 };
-bool Wanted();               // anything to do this frame (off: a few setting reads)
-void Step(const GameCtx& c);
+bool Wanted();               // anything to do this frame (off: a few setting reads; on while our game-call show is in force or
+                             // the game holds the phone -- 2026-12-23 later, review PHONE 4)
+void Step(const GameCtx& c); // (it makes NO game call: the phone's SetHidden calls are only WANTED here -- GameCalls makes them)
+// (2026-12-23 later, review PHONE 5) stereo.cpp HookSlot10, right after FrameUpdate returned (the game's own frame callback: the game
+// thread, g_stateMutex and g_ikMutex released, no lock of ours held; never the Present path), as hudsrc::GameCalls: the phone
+// screen's SetHidden / 11BB590 calls Step asked for (the phone re-validated live first). Idle: one atomic exchange.
+void GameCalls();
+// (2026-12-23, PHONE WATCH V2 ENDS; the 17:47 run was quit before it wrote anything) dllmain.cpp's DLL_PROCESS_DETACH at the
+// process's exit (every other thread gone): an armed phone watch v2 writes its summary + LEARNT lines to bpvr_phone_watch2.txt in
+// place -- no thread, no lock waited on, nothing to bpvr.log.
+void OnProcessExit();
 
 // ---- hudsrc.cpp PromptFrame (game thread): while the watch is on the prompts are read and merged; each verb is noted ----
 bool WantsPrompts();
@@ -60,6 +75,11 @@ enum DriveMode : int
     kDriveNone = 0,
     kDriveFront = 1,   // in front of the head: off = metres in the head's frame (x right, y forward, z up)
     kDriveForearm = 2, // onto the forearm `anchor`, 70% of the way to its hand `anchor2`, off in the forearm's frame
+    // PHONE SCREEN (2026-12-23): the controller of side `anchor` (0 left, 1 right; IkShared::target[].ctrlPos / ctrlRot, character
+    // frame, rig axes) x (off, offQ) -- position AND rotation (the wrist screen's pose x the phone's calibration, phonewatch.cpp).
+    // (2026-12-23, PHONE RIDES THE FOREARM: with settings::kPhoneForearmTwist and a fresh holder, game.cpp puts the controller x its
+    // forearm-twist offset first -- ForearmTwistPoint6 -- the frame vrhud puts the screen on too)
+    kDriveCtrl = 3,
 };
 struct DriveReq
 {
@@ -70,6 +90,7 @@ struct DriveReq
     int mode = kDriveNone;
     int anchor = -1, anchor2 = -1;
     float off[3] = {};
+    float offQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}; // (kDriveCtrl: the rotation in the controller's frame)
 };
 bool DriveActive(); // (one atomic read)
 bool DriveWanted(DriveReq* out);
@@ -91,4 +112,10 @@ int PwRtTrace(uintptr_t obj, const char* label);     // 2 put on the logging cop
                                                      // 0 left alone (unreadable / another hook's copy), -1 the stub budget is out
 int PwRtUntrace(const uintptr_t* objs, int n);       // those still on a logging copy back on the game's vtable (how many)
 int PwRtWalk(uintptr_t* out, int max);               // this thread's call stack (RtWalk)
+// (2026-12-23, PHONE: GAME'S OWN SHOW; user: "allow the call") the game's own entity setters, GAME THREAD ONLY (phonewatch::GameCalls,
+// from the frame callback after FrameUpdate with no lock of ours held -- 2026-12-23 later, review PHONE 5; was phonewatch::Step):
+// which 0 = SetHidden GRB.exe+11BB510(entity, hidden), 1 = GRB.exe+11BB590(entity, hidden) (+0xB0 bit 16, hidden through the parent).
+// Checked each call: not a Present-driven frame, both functions' 32 first bytes = the analysed build (once), the entity's vtable
+// GRB.exe+46A1368; __try (a fault: off for the session). 1 called, 0 not now (try again next frame), -1 refused (*why says why).
+int PwCallHidden(int which, uintptr_t entity, bool hidden, const char** why);
 } // namespace bpvr::game

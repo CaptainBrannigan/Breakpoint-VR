@@ -6,6 +6,7 @@
 #include "game.h"
 #include "hooks.h"
 #include "log.h"
+#include "phonewatch.h" // (2026-12-23: the phone watch v2's summary at the game's exit)
 #include "settings.h"
 #include "stereo.h"
 
@@ -106,8 +107,16 @@ extern "C" HRESULT WINAPI DXGIGetDebugInterface1(UINT flags, REFIID riid, void**
     return fn ? fn(flags, riid, debug) : E_NOINTERFACE;
 }
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved)
 {
+    // (2026-12-23, PHONE WATCH V2 ENDS; user: "Pressed phone watch v2 and then investigated, still no phone showing" -- the watch
+    // had not written anything when the game was quit) The process exiting (reserved != null: every other thread already gone):
+    // an armed phone watch v2 writes its summary in place. (The module is pinned: no FreeLibrary detach.)
+    if (reason == DLL_PROCESS_DETACH && reserved)
+    {
+        bpvr::phonewatch::OnProcessExit();
+        return TRUE;
+    }
     if (reason == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(module);

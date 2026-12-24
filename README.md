@@ -861,10 +861,13 @@ Remade since alpha 3 on top of the first-person work, and untested in game so fa
   "Neck's share of the turn" (0.35), eased over "Head turn smoothing" (0.12 s). When you look far behind you the head
   goes back to the animation. It also lets go in special moves, when the character isn't upright, and when a vehicle
   has the whole body. Since 2026-12-16 the action watch also runs here, so jumps and vaults let go for their length.
-- **Aiming is the game's own:** its reticle, its ADS and its shots through the camera. The game camera is steered to
-  your head sideways only, so the reticle follows where you look left and right. Up / down is the right stick's alone
-  (2026-12-23). The turn stick still turns the view. "Cancel ADS camera" still
-  applies if you have it on.
+- **Aiming is the game's own:** its reticle, its ADS and its recoil and spread. With "Head look turns the camera (yaw)" on
+  the game camera is steered to your head sideways only. Up / down is the right stick's alone (2026-12-23). The turn
+  stick still turns the view. "Cancel ADS camera" still applies if you have it on.
+- **"Shots through the view centre"** (Third person section, on; 2026-12-23, untested): each shot goes from the muzzle to
+  what is in the middle of your view (where the game's reticle sits with "HUD placed per eye" on, and the centre dot),
+  with the game's spread around that point. Off: the game's own aim along its camera's ray, which isn't where you look.
+  See Versions, "Third-person and drone aim through the view centre".
 - The first-person features are masked in this profile, not changed: arm IK, the gun on the controller, shots from
   the gun, ADS from lining up the sights, the optic picture, Shooter Stance and No auto cover all come back with your
   own values when you switch profile.
@@ -1234,13 +1237,18 @@ Right column, Attachments, under Grip Slots.
   low on a bike (the rest pose doesn't keep the head up over a leaning chest), raise it.
 - **Vehicle profile** (right column, bottom; kept per vehicle): "Type" (Auto, Car, Bike, Boat, Helicopter, Airplane)
   and "Controls" (Auto, Off, Steering wheel, Handlebars, Flight stick). The game uses one input set for cars, bikes
-  and boats, so set the type once for each of those vehicles.
+  and boats; since 2026-12-23 (untested) Auto tells them apart from the game's own vehicle class, type and driving
+  controls (see Versions, "Automatic motorcycle / boat detection"), so set the type only for a vehicle Auto gets
+  wrong. Your Type always wins.
   - The controls work from where you grab; there is no visible wheel yet. Either grip takes the wheel or the bars,
     and turning from there steers ("Steering wheel: full lock at", "Handlebars: full lock at").
   - The right grip is the flight stick: the hand's offset from the grab is the left stick and its twist is the right
     stick's left / right. The left hand's grip, moved up / down, is RT / LT.
   - Letting go gives the normal sticks back. A hand holding the controls is left to the game's animation, which
     keeps it on the vehicle's own wheel or stick.
+  - **The d-pad drone has a profile of its own** (2026-12-23, untested), switched to as it takes off; the reset
+    button's note then says "drone: ...". A new one has Type and Controls on Auto (flight stick) and the other rows
+    at the default. It stays in force after the drone until you board a vehicle.
 
 ### Conversations
 
@@ -1763,6 +1771,9 @@ Everything the mod writes goes into the game folder and starts with `bpvr`.
 - `bpvr_actions.json`, `bpvr_bindings_*.json`: the SteamVR action manifest and default bindings, written at connect.
 - `bpvr_ngx\` (2026-12-18): NVIDIA NGX's own data folder (its logs and temporary files), made the first time a DLSS /
   DLAA mode is picked.
+- `bpvr_vehicles.txt` (2026-12-23, untested): the automatic vehicle type's diagnostic, appended by itself once per new
+  vehicle (12 a session): the vehicle's components, its class and vehicle data, and the game's input contexts. See
+  Versions, "Automatic motorcycle / boat detection".
 
 Diagnostics, all in the dashboard:
 
@@ -1818,7 +1829,8 @@ Diagnostics, all in the dashboard:
   counted), "cover watch" (cover entered / left, near cover), "move stick" (the dead zone skip in force), "movement
   trace", "frame latency" (the game's own frame queue and ours), "terrain tiles" (with "Log frame timing" on: every 5 s in
   stereo and for 15 s after it stops: the terrain texture's tile requests, how many are missed and how full its tile slots are),
-  "seat forward", "GPU readbacks in 60 s (AER)", "SteamVR: headset driver …" (at start: the driver's tracking-system
+  "seat forward", "vehicle class" (2026-12-23: what the game says each vehicle is, at each boarding), "GPU readbacks in
+  60 s (AER)", "SteamVR: headset driver …" (at start: the driver's tracking-system
   name, since 2026-12-19 also its registered type ("vrlink/..." is Steam Link), the model, refresh rate and whether
   SteamVR supports motion smoothing for it), "SteamVR compositor (30 s)" (frames presented, re-shown and reprojected),
   "SteamVR frame timings (30 s, ...)" (2026-12-19: SteamVR's own per-frame timings summed: the app loop, Submit, when
@@ -2046,6 +2058,465 @@ Everything since Beta 1 (2026-12-17); the dated entries below have the details a
   Screens ...).
 - **New defaults:** the author's settings and graphics of 2026-12-23 (configs/defaults-2026-12-23).
 - **AI Tuner 0.4.0** (separate optional version.dll): Behaviour tab, profiles, squad clusters.
+### Phone rides the forearm, twist only (2026-12-23, untested)
+User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
+my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".
+Built (build.ps1: 0 warnings), not deployed, not tested.
+- **New toggle "Phone follows the forearm (twist only)"** (InGame Hud Screens, next to the Phone rows; on by default). The phone
+  AND the screen it holds (the wrist / game HUD screen, and its page-swap grab box) now sit on your off arm's forearm, at the
+  wrist, instead of on the controller. They turn only when you roll your forearm (palm up / palm down); bending the wrist up /
+  down or side to side no longer moves or tilts them. The row's note says what holds them right now.
+- When the mod has no forearm of its own to use (Third Person, arm IK off, the off controller untracked, the game's own arms during
+  an item use), they fall back to the controller's full pose, exactly as before. Turn the toggle off to compare with the old
+  behaviour.
+- **Recalibrate once** with it on: the screen's offset (the wrist screen position / turn / tilt / roll) and the phone's rows
+  (Phone right / behind / up / turn / tilt / roll) now apply to the forearm frame. That frame equals the controller when your wrist
+  is straight relative to the in-game forearm, so if your natural grip has the wrist bent, the screen sits a little differently.
+- The compass watch is unchanged (still on the controller).
+### Phone shown by the game's own call, phone + screen always on (2026-12-23, untested)
+User: "allow the call" (the mod may call the game's own "set hidden" to show the intel phone) and "Leave the phone visible, and
+the screen, after we verify the phone is showing". Not built with build.ps1 in this step, not deployed, not tested.
+- **New "Phone: show method" = "Game's own show (SetHidden)"** (InGame Hud Screens), the default for new installs. The mod now
+  shows the phone exactly as the game's investigate does: the game's own SetHidden(phone, shown) -- and, when the phone is also
+  hidden through its parent, the game's matching "parent hidden" setter first. Called only on the game thread, only when the
+  phone's state changes, and only after checking it is still the same phone; on a different game build the two functions don't
+  match the analysed bytes and are never called (also added to the build check). Every call is logged.
+- **New toggle "Phone + screen always on"** (on): the phone is shown whenever you are in game, in first person and on foot --
+  not only while you look at the wrist screen -- and it stays shown. The wrist screen is meant to stay up with it (see below).
+  Off: the old rule (the phone with the screen).
+- **The game keeps priority:** when the game takes the phone itself (the investigate: it moves the phone to another hand, or
+  shows it during an action), the mod stops moving it and does NOT hide it -- the game shows and hides it itself. When the game
+  is done (1.5 s with no sign of it), the mod decides again: shown again by its call, or hidden by it. On a level change or a new
+  player it is forgotten without any call.
+- **(2026-12-23, review fixes)** Any other action -- doors, looting, healing, takedowns, ladders, vehicles -- now simply hides
+  the mod's phone with its own call (before, it was left visible in the animated hand for the whole action). Menus, third
+  person, vehicles, scenes and conversations always hide it, even while the game uses the phone. Switching "Phone: show method"
+  away from "Game's own show" or turning the phone screen off while the game holds the phone still hides it once the game is
+  done. The game calls are now made from the game's frame callback after the mod's frame work, outside all of the mod's locks,
+  and a call that has to wait is retried at the next frame. If the game hides the phone by itself, the mod shows it again only
+  when no action ran in the last 1.5 s, on foot and with no drone camera, at most every 2 s and 8 times per phone.
+- **Your existing settings file keeps your old method.** To use the new one set **"Phone: show method"** to "Game's own show
+  (SetHidden)" on the dashboard -- in bpvr_settings.ini that is `PhoneScreenShowMethod=5`. "Phone + screen always on" is a new
+  key (`PhoneScreenAlwaysOn=1`), so it is on for you already.
+- **Wrist screen staying up:** the mod sets a flag while it shows the phone with "always on"; the wrist screen's "look to show"
+  rule follows that flag once the VR HUD side reads it (a separate change).
+
+What to look for in bpvr.log (lines start `phone screen:`):
+- `the game's SetHidden GRB.exe+11BB510 / 11BB590 match the analysed build: calls allowed` (once).
+- `SetHidden(phone <p>, 0) -- game's own show (the phone shown); entity +0xB0 ... -> ... (bit 7 hidden clear, ...)` -- the show.
+- `the game took the phone (its link moved ...)`, then `the game gave the phone back -- its link on ... : shown again or hidden by
+  our call as the step decides` around an investigate.
+- `SetHidden(phone <p>, 1) -- game's own hide (...)` in menus / third person / vehicles and at the start of other actions
+  (`action GRB.exe+... running -- our show withdrawn`).
+- `the game hid the phone by itself (...) -- shown again` / `-- NOT shown again: ...` (each cause once).
+
+Your steps:
+1. Set "Phone: show method" = "Game's own show (SetHidden)" and keep "Phone holds the screen" + "Phone + screen always on" on.
+2. In game, on foot, first person: does the phone appear in the off hand where the wrist screen is? (Calibrate with the "Phone
+   right / behind / up / turn / tilt / roll" rows if it is off.)
+3. Do an intel **investigate**: the game should play its own phone animation; after it, the phone should come back to the wrist.
+4. Open a menu, switch to third person, get in a vehicle: the phone should hide each time and come back after.
+5. Open a door, loot a body, heal: the phone should hide during the action (not stay in the animated hand) and come back
+   about 1.5 s after.
+6. Send bpvr.log.
+### Investigate phone trace, RB wheel detection (2026-12-23, untested)
+User: "RB Menu is still not appearing on the wrist screen and the phone is not appearing either, try tracing the code for
+investigate to find the animation and mesh being made visible". Not built with build.ps1 yet (a syntax-only compile of the
+changed files is clean), not deployed, not tested. No new setting.
+- **The RB wheel is now read from the game itself.** The wheel is one game state that turns on its own controls (the game's
+  input contexts 0x32 for the item wheel, 0x33 / 0x34 for team orders) while it is open, and nothing else uses them. The mod
+  reads that every frame (reads only), so:
+  - **the right stick goes whole to the game exactly while the wheel is open** -- in first or third person, with or without the
+    game HUD screen -- and the head-look steer is back the moment it closes;
+  - the **"RB menu pops up on the screen"** pop-up and the **RB menu page** follow the wheel opening and closing.
+- **Why it never showed:** the wheel's picture isn't one of the game's HUD elements -- it is a menu movie in the game's other UI
+  list, which the wrist screen never looked at, so nothing could learn it (and the RB-press timing was too tight: the wheel opens
+  ~0.35 s into the hold). The wrist screen now also watches that list: the movie that starts playing as the wheel opens is learnt
+  as its picture (once per wheel per session -- items and team orders separately), then drawn on the screen like the HUD
+  elements. The RB menu page shows "Picture: items #P/.., orders ?" ("?" = not opened yet).
+- **The phone: what the game does.** The code was traced: during "investigate" the phone is shown by an **animation event**
+  inside a small "hold prop" part of the action -- the event's handler moves the phone to the right hand and calls the game's own
+  "set hidden = no" directly, and the end of the animation calls "set hidden = yes". The game never checks a value the mod could
+  write, so **no new "Phone: show method" was possible** under the mod's rules (no new calls into game code). What would work:
+  the mod calling that same "set hidden" function itself (a new game call -- **your OK needed** before it is built), or a
+  render-side field still to be found.
+- **Phone watch (log)** now proves it live: during an investigate it logs every hide / show call on the phone with where in the
+  game it came from, and marks the ones made by that animation event.
+
+In bpvr.log:
+- `game hud: RB wheel OPEN -- item wheel (game input context 0x32 pushed; RB held 0.3x s; game HUD captured)`, `... CLOSED
+  (... open x.xx s)`, `... team orders (... 0x33 pushed, swapped ...)`.
+- `game hud: learnt the RB wheel (item wheel) = #P/<i> (<n> candidate(s), first taken: ...)`, then `game hud: draw run (vertex
+  buffer ..., <n> draws) = HUD element #P/<i> (RB menu)`; at later opens `game hud: RB wheel (item wheel): its element #P/<i> is
+  live ...`.
+- `phone watch: +<ms> slot call #<prop> ... vt+0x210 arg 1 ... stack GRB.exe+... -- FROM THE HOLD-PROP EVENT CALLBACK
+  GRB.exe+22E48E0: the event callback ran (bit-16 publish ...)`, then on the same prop `... vt+0x210 arg 0 ... -- THE REAL SHOW:
+  SetHidden(e, 0) ...` (and `THE REAL HIDE` at the end). With no tagged line: `-- LIKELY THE SHOW ...` (its link moved).
+
+Your steps:
+1. **Item wheel:** with the wrist screen on the game's own HUD ("Screens: the game's own HUD"), hold RB until the wheel opens and
+   keep it open ~2 s, then let go. Do it twice. Expect `RB wheel OPEN -- item wheel` and, the first time, `learnt the RB wheel`.
+   The second time the wheel should pop up on the wrist screen; while it is open the right stick should move the wheel's
+   selection (not turn the camera or pitch), and the camera follow your head again as soon as it closes.
+2. **Team orders:** hold RB, press Y to switch to team orders, keep it ~2 s. Twice. Same checks (`team orders`).
+3. **Without the capture:** switch to Third Person (or turn the game HUD screen off) and open the wheel: the right stick should
+   still drive the wheel while it is open.
+4. **Phone:** turn on **"Phone watch (log)"** (Diagnostics), go to an intel item and **investigate** (the watch arms on the
+   prompt), wait until the phone is put away. Send bpvr.log -- the `FROM THE HOLD-PROP EVENT CALLBACK` lines settle how the game
+   shows the phone. Then tell me whether the mod may call the game's own "set hidden" for the phone screen.
+5. Send bpvr.log (and say if the wheel's picture looked wrong or showed a dark full-screen box).
+### Automatic motorcycle / boat detection (2026-12-23, untested)
+User: "we also need to find a way to automatically identify motorcycles still". Not built with build.ps1 yet (a syntax-only
+compile of the changed files is clean), not deployed, not tested. No new setting.
+- **Type = Auto now tells bikes and boats from cars.** The game gives cars, bikes and boats the same input set, so Auto called
+  them all "car" (steering wheel) -- your motorcycle 1AAEB7D0579 showed car until you switched it. Now, when you get on, the
+  mod reads what the game itself says the vehicle is (reads only: no game calls, nothing written):
+  - its **vehicle class**: the game has one class only for motorbikes (the only one with the "wobbly ride" ejection part), one
+    for cars and trucks, and one for vehicles that aren't on land;
+  - its **vehicle type** number: 2 motorbike, 3 helicopter, 4 boat, 8 airplane, the others car-type;
+  - the **driving controls** the game turns on: its own set for cars, one for motorbikes and one for boats (Steam Input shows
+    "Vehicle" for all three).
+- The rules: the motorbike class = bike (with no class found: type 2 or the motorbike controls); type 4 or the boat controls =
+  boat; anything else read = car. The class is read the moment you get on, so the handlebars are ready from the first frame of
+  the boarding.
+- If nothing can be read: the same vehicle's result from an earlier boarding this session, then the **boarding time** (the game
+  switches to the vehicle input set ~0.8 s after you're attached on a bike, ~1.85 s in a car: 0.3 to 1.3 s = bike), then car as
+  before.
+- **Your Type always wins.** Leave it on Auto, and set it only for a vehicle Auto gets wrong (and send the log).
+- The Type row's note says where Auto got it: "bike (auto: game), seated", "(auto: boarding time)", "(auto: remembered)".
+- **`bpvr_vehicles.txt`** (diagnostic, game folder, appended): once per new vehicle (12 a session) its components, the class's
+  and the vehicle data's fields, and the game's input contexts when you get on, when the vehicle input set comes and 2 s later.
+
+In bpvr.log:
+- When you get on: `vehicle class: <key> seat <p>: agent GRB.exe+<vt> (motorbike / car-type / non-land class) [component i of
+  n, depth d], vehicle data <D> (GRB.exe+<vt>) type <t> (<name>)`, or `... no vehicle agent among <n> components -- auto type
+  falls back to the boarding time`.
+- When the vehicle input set comes: `vehicle: input set <s> <x.xx> s after the attach (boarding-time rule: bike / car); game
+  input contexts {..} (driver context <c>); auto type <t> (from game class / game type / game context / boarding time / ...);
+  the profile's Type Auto | Bike (manual) -- agrees | DISAGREES`. "the game's signals DISAGREE" is added if the class, the type
+  and the controls don't say the same thing.
+
+Test (one session; board each **twice**, in the driver seat unless said):
+1. **Two motorcycles:** the "Trail TX" (3D0293486A) and one other (best 1AAEB7D0579, whose Type is still Auto; or 3F9C5A5888,
+   3F9C5A588C, 41C1BBD84D). Expect `agent GRB.exe+49C2D08 (motorbike class)`, `type 2 (motorbike)`, driver context 5, `auto type
+   bike (from game class)` and the handlebars from the moment you get on (the note "bike (auto: game)" on Auto). Your bikes set to
+   Bike by hand keep it and should log "Bike (manual) -- agrees".
+2. **Two cars** (e.g. 167DF62B03F and 197592CC9EF); get into one of them **once from the passenger side**. Expect `agent
+   GRB.exe+49C50A0 (car-type class)`, a type of 1, 5, 6 or 7, driver context 4, "car (auto: game)", the steering wheel.
+3. **One boat** (the first ever logged). Expect type 4 (boat), driver context 8 (class probably GRB.exe+49C4058), "boat (auto:
+   game)".
+4. Optional: a helicopter (type 3, context 6), a truck or military vehicle, a quad or buggy, a **bike's passenger seat** (should
+   stay "passenger"; the log says what the vehicle itself is), and a bike lying on its side.
+5. Send **bpvr.log** and **bpvr_vehicles.txt**. If Auto gets one wrong, set that vehicle's Type by hand as before.
+
+### Drone vehicle profile (2026-12-23, untested)
+User: "give it it's own profile" (the flyable d-pad drone). Not deployed, not tested.
+- **The drone has its own Vehicle profile.** Only boarding a seat switched the vehicle profile, so the drone flew with
+  whichever vehicle's profile was last in force. Now the drone (the game's drone input set, not from a seat) switches to its
+  own as it starts. The reset button's note says "drone: the default (Type, Controls Auto)" or "drone: its own profile"; the
+  Type row's note "drone (auto), flying".
+- A new drone profile has Type and Controls on Auto (drone, flight stick); its other rows follow the default until you change
+  one, then it keeps its own values like a vehicle. "Reset this vehicle to the default" puts it back.
+- After the drone the profile stays in force until you board a vehicle, which switches as before, so it can still be tuned
+  after landing. A vehicle whose key isn't found switches nothing (as before), so it would keep the drone's.
+- In `bpvr_settings.ini`: `VFFFF000000000008.<setting>` lines (a key no real vehicle can have) under `; vehicle
+  FFFF000000000008 (the drone)`.
+
+Tests:
+1. Fly the d-pad drone. Expect `vehicle: the drone's own profile (input set 8, no seat)` and `vehicle profile: the drone, key
+   FFFF000000000008 (the default, Type and Controls Auto)`. In the Vehicle profile section the reset note should say "drone:
+   ...". The flight stick (right grip) should work as before.
+2. Change "Flight stick: full at" while flying or after landing: the note turns "drone: its own profile". Board a vehicle:
+   `vehicle profile: vehicle <key> (...)` with its own values. Fly the drone again: your drone value is back.
+3. With the drone's profile shown, press "Reset this vehicle to the default": `dashboard: the drone, key FFFF000000000008 back
+   to the default profile`, and the note says the default again.
+
+### Loot popup relabelled, delayed census, phone watch v2 writes as it goes (2026-12-23, untested)
+User: "Pressed phone watch v2 and then investigated, still no phone showing. Also the rb menu doesn't appear on the page, and right
+stick isn't consumed while it's open. But right stick is consumed when an item popup appears on the wrist screen, and stays
+consumed until it goes away." Then: "I do like [the loot popup] appearing as the current page until it's done so we should keep
+that, and the rb wheel can do the same". Built clean (0 warnings, dxgi.dll 3,620,864 bytes); not deployed, not tested.
+- **The "RB menu" element was the loot popup.** The census presses for the RB wheel were made from the SteamVR dashboard, which
+  takes the input away from the game -- the wheel had closed before the census looked, and the one new element it saw (#0/5)
+  is the **loot / item pickup popup**. It is now called that: it still **pops up over the current page** while the game draws
+  it (new toggle **"Loot popup pops up on the screen"**, on; off = it belongs to the Prompts page), it is hidden in the view as
+  before, and it **no longer releases the right stick**.
+- **The RB menu is learnt from your RB presses** (this session only): an element that starts drawing within 0.3 s of pressing RB
+  (RB alone, not LB+RB) and stops within 0.3 s of letting go, twice, is the RB menu -- bpvr.log `game hud: learnt the RB menu =
+  #g/e`. From then it pops up on the screen ("RB menu pops up on the screen", the old "RB menu on the screen" row, on) and the
+  right stick goes to the game while it is open. Until then the RB menu page says "RB menu: not identified yet". The game HUD
+  note shows "RB menu not identified yet" or the learnt element.
+- **"Phoenix HUD census in 5 s"** (Diagnostics, new button): the census starts 5 s after the press, so you can close the dashboard
+  and hold RB with the wheel open. bpvr.log: `census armed: starts in 5 s`, then the pad state when it starts.
+- **Phone watch v2** now writes `bpvr_phone_watch2.txt` as it goes (every change as it happens), and writes its summary + LEARNT
+  lines when: you press the button again, the investigate action that was running when the game took the phone has ended
+  (+3 s), 20 s after the game took the phone, the phone is back on its resting bone (+3 s), the player / level changes, or the
+  game exits.
+- **Show method 4 (entity hidden bit):** the game code was read again: the game passes an entity's hidden state to the renderer
+  only from inside the call that sets it -- there is no "changed" flag the mod could set for the game to pass it on later. So
+  writing the bit alone can't show the phone; the watch v2's learnt fields remain the way.
+
+Your steps:
+1. **Census in 5 s:** press "Phoenix HUD census in 5 s", close the dashboard, hold RB with the **item wheel** open until bpvr.log /
+   the note says the census is written (a few seconds). Then again with the **teammate orders wheel** open. (Opening the wheel a
+   couple of times on its own may also make bpvr.log say `game hud: learnt the RB menu = ...` -- report it if it does, and
+   whether the RB menu then shows on the screen and the right stick works in it.)
+2. **Phone watch v2:** press the button, do the intel **investigate**, then quit the game or press the button again (it may
+   also finish by itself). Send bpvr.log + `bpvr_phone_watch2.txt`.
+3. Try **"Phone: show method"** = "Entity hidden bit +0xB0 bit 7 cleared" again (expected: still nothing -- see above), and
+   "Learnt from watch v2" once step 2 has learnt fields.
+4. Pick up some loot: the popup should show over the current page and the right stick should keep turning you.
+### RB menu page, phone visibility watch (2026-12-23, untested)
+User: "The selection wheel did not appear as a selectable panel in the settings, but everything else worked perfectly. ...
+Compass was always black ... Where are we on finding the phone mesh? I tried walking through every prop but none appeared".
+Built clean (0 warnings, dxgi.dll 3,610,624 bytes); not deployed, not tested in the headset.
+- **RB menu as a page** (InGame Hud Screens, new toggle **"RB menu"**, on): the RB menu (items / team orders) is now a page of
+  the game HUD cycle (the last one, after Markers). On that page the screen shows the RB menu while the game draws it, and a
+  small "RB menu closed" note otherwise. "RB menu on the screen" still pops it up on any page while it's open.
+- **Empty pages skipped:** a page whose game HUD elements aren't drawn (your Compass: the game draws no compass element) is
+  skipped by the page swap and never shown as a black screen -- the next page with something on it shows instead (your chosen
+  page is kept and comes back when the game draws it). bpvr.log says once per page which elements feed it (`game hud: page
+  "..." is fed by N element(s): #H/11, ...`) and once when a page is skipped.
+- **Why the phone never showed (static read of the game code):** every pooled hand prop -- the phone included -- has the
+  entity's own **hidden bit** set (entity +0xB0 bit 7); the visible weapons (in your hands, holstered, on your back) have it
+  clear. The game shows / hides an entity with one function (SetHidden) that writes that bit **and publishes it to the render
+  side**; the earlier "phone watch" saw exactly that call at +1.8 s (shown) and +9.9 s (hidden) of an investigate. The bit the
+  first build wrote (the render node's "in range" bit) was already set on the phone, and the mesh's own hide bits were never set,
+  so neither did anything. Writing the hidden bit alone may not be enough (the render side only takes it when the game publishes
+  the entity again), so the new watch finds what changes on the render side.
+- **"Phone: show method"** (InGame Hud Screens, new row, saved): Render node bit (first build) / Mesh flags +0x58 0x02/0x04
+  cleared / Both / **Learnt from watch v2** / **Entity hidden bit +0xB0 bit 7 cleared**. All writes are put back when the phone
+  hides. The hand item browser's "Hand item: show method" got the same two new methods (5 = entity hidden bit, 6 = learnt v2).
+- **Phone watch v2** (Diagnostics button **"Phone watch v2: diff the phone during intel"**): while armed the phone screen leaves
+  the phone alone; every frame the phone's entity, link, render proxy, components, render node and what they point to are read,
+  every changed whole-number field is logged with its time (positions / matrices counted apart), with the phone's bone, the
+  running actions and your X presses on the same clock. It stops by itself 3 s after the phone is back on its resting bone
+  (or press the button again; 3 min at most), writes `bpvr_phone_watch2.txt` and logs `phone watch v2: field X a -> b when
+  shown (+t s), back at +t s` and the LEARNT fields.
+
+Your steps:
+1. RB menu: turn the **"RB menu"** page on, step to it with the quick grip: closed = the "RB menu closed" note; hold RB / open
+   team orders = the menu on the screen. Turn "RB menu on the screen" off and check the page still shows it.
+2. With the Compass page on: it should be skipped (no black screen). Report the `game hud: page ... is fed by` lines.
+3. Phone: first just try **"Phone: show method"** = "Entity hidden bit +0xB0 bit 7 cleared" with "Phone: always shown
+   (calibrate)" on -- does the phone appear at the wrist (maybe only after an investigate, or a weapon swap)?
+4. **Phone watch v2:** stand next to an intel item, press the button (note: "armed ..."), do the intel **investigate** (the
+   phone comes out), let it finish and wait 3 s (note: "done ... N field(s) learnt"). Exit the game or keep going.
+5. Set **"Phone: show method"** = "Learnt from watch v2" (and "Phone: always shown" on): does the phone appear at the wrist?
+   Then try "Entity hidden bit" again. Report which method shows it, and send bpvr.log + `bpvr_phone_watch2.txt`.
+### HUD per eye: clipping masks moved with the HUD (2026-12-23, untested)
+User: "Fix it" (the census's finding). Some HUD pieces -- the objective tracker's rows above all -- are clipped by soft masks
+the game places in screen pixels. "HUD placed per eye" (and the row / column trim's HUD move, and AER) moves the HUD's draws, but
+the masks stayed where the HUD used to be, ~400 / 340 px off in AER, so parts of the tracker could be cut away. Now each moved,
+masked HUD draw gets a copy of the game's mask constants moved the same way (the game's own constants put back right after;
+nothing else touched). bpvr.log says "hud per eye: N soft-masked draws remapped (10 s)" while it acts. Built clean (0
+warnings); not deployed, not tested in the headset. **Test:** AER, "HUD placed per eye" on, an objective tracker with several
+rows up: every row, icon and line of text should show whole, nothing clipped or missing at its edges; then the same in
+Splitscreen Stereo with row / column trim.
+### Crisp HUD panels from the game's own HUD elements (2026-12-23, untested)
+User: "The screen shows our hud but because you're ripping it out of the actual hud, it leaves bad aliasing and visible boxes.
+We need to find the actual hud object and use those panels to populate our wrist screen, not what we're currently doing." Built
+on your Phoenix HUD census. Built clean (0 warnings, dxgi.dll 3,569,152 bytes); not deployed, not tested in the headset. Same
+rows as before in **InGame Hud Screens** (wrist screen and "Screens: the game's own HUD" on).
+- **What the census showed:** each piece of the game's HUD is its own little Flash-like movie with its own vertex buffer and its
+  own run of draws. Found on your screen: the **objective tracker** (top left), the **health bar**, a **vertical gauge**
+  (stamina?) and the **stance block** (bottom left), the **weapon / ammo line** and the **d-pad quick items** (bottom right),
+  and the **RB menu** (items and team orders: the same element, rows above the d-pad, drawn only while it's open). Damage, the
+  pickup prompt and aiming added nothing new. The full table is in FUNCTION_MAP.md ("The census, read").
+- **How the screen is made now:** each element of the page you're looking at is drawn a second time, on its own, straight into
+  the wrist screen's picture (1024 x 576) -- the game's own shapes, textures and shaders, scaled up so the element fills the
+  screen, at the screen's own resolution. No crop of a screen-sized copy any more, so no boxes around things and no blur from
+  shrinking. Text stays sharp at any size (its edge softness is rescaled), clipping masks are moved with it, and edges get 4x
+  anti-aliasing (**"Game HUD screen: 4x anti-aliasing"**, new row, on). The screen keeps its dark plate; the game blends its
+  HUD onto it exactly as onto the scene.
+- **Pages** (same toggles, renamed): **Weapon + items** (ammo line, d-pad items), **Status** (health, stamina, stance),
+  **Objectives (top left)**, Compass, Top right, Prompts (empty unless the game has such elements), **Whole HUD** (everything
+  above together, smaller), and the mod's Markers page. Each element is put on a page by where it sits on the HUD.
+- **RB menu on the screen** (renamed from "RB wheel"): shown whenever the game draws its RB menu -- no longer guessed from your
+  RB button -- looked at or not.
+- **Hide those parts in the view:** the elements of the pages that are on (and the RB menu) are simply not drawn in your eyes
+  any more (no copying the scene back, so nothing can freeze or flicker). "Whole HUD" only shows, it never hides.
+- The picture goes from the game's graphics card side to the VR HUD's without a CPU read-back (a shared texture), up to every
+  frame while the screen shows.
+
+Tests:
+1. In game, first person, look at the wrist screen on each page (quick grip on it). Weapon + items: ammo line and the d-pad
+   cross, sharp. Status: health bar, gauge, stance. Objectives: the tracker with its rows. Any element missing, cut off at an
+   edge, or on the wrong page? Is the text sharp? Any boxes or dark rectangles around things?
+2. Report the note of "Screens: the game's own HUD" ("N live elements, K draw runs known; page xS 4x AA; H hidden in the view").
+3. Log lines: `game hud: N live HUD elements ...` (the element table: slot, box, page), `game hud: draw run (vertex buffer ...)
+   = HUD element #g/i (page)` (each element learnt; any "REMAPPED" / "forgotten" / "matches N HUD elements"), `game hud: the
+   Phoenix pixel constants cb6 / cb9`, `game hud: panel 1024x576 made (4 samples ...)`, and the `game hud (10 s)` lines
+   (draws replayed, passes, hidden, "constants patched: text, masks, no copy" -- "no copy" should stay near 0).
+4. With "Hide those parts in the view" on: the tracker, status and weapon blocks gone from your eyes, the compass / world
+   markers / crosshair still there. Turn a page off: its elements come back into the view.
+5. Hold RB (items) and the team orders: the RB menu appears on the screen within a frame or two and is gone from your view;
+   let go: the screen goes back to its page. Log: an element table line with `-> RB menu`.
+6. Toggle "Game HUD screen: 4x anti-aliasing" off and on: compare edges. Try Splitscreen Stereo once (the screen should still
+   update; `second-view runs skipped` counts there).
+7. Performance: the `game hud (10 s)` replay count is roughly the shown page's draws per frame (objectives ~76); compare frame
+   times with the screen shown / hidden.
+
+### Phoenix HUD census (2026-12-23, diagnostic)
+User: "We need to find the actual hud object and use those panels to populate our wrist screen". Before the wrist screen gets
+crisp per-element HUD panels, this checks what the game's code says about its HUD: each HUD element is its own Phoenix "movie"
+with its own list of draw commands, and each command becomes one draw on the graphics card. Logging only: it reads, changes
+nothing, and makes no calls into the game. Built clean (0 warnings, dxgi.dll 3,564,544 bytes); not deployed, not tested.
+- **Button:** Diagnostics, "Phoenix HUD census" (the note says when the last one was written). One press records three frames.
+- **What it writes:**
+  - `bpvr_phoenix_draws.txt`: every HUD draw of the three frames (into the UI texture, or with one of the game's `Phoenix_`
+    UI shaders), grouped by frame and by the thread that recorded it, with everything bound for it: buffers, the UI shader
+    constants (position matrix, soft masks, distance-field values), where its corners land in pixels, its textures, blend /
+    stencil / scissor state, and the buffer uploads behind it.
+  - `bpvr_phoenix_cores.txt`: every element the game's HUD manager holds: whether it's animating (LIVE), its size and place,
+    its top widget, its draw command lists (the first 64 commands each, with where each one lands) and the text it points to.
+  - `bpvr.log`: one `phoenix census:` line per element, saying which run of draws its commands match ("N/M commands match").
+- **Your steps** (each press appends a numbered census to both files):
+  1. In the game's Interface settings, set the HUD elements to **Always** (so each element is drawn every frame).
+  2. In game, weapon out: press.
+  3. After taking damage: press.
+  4. At a pickup prompt: press.
+  5. Aiming down sights: press.
+  6. With the RB item wheel open: press.
+  7. With the teammate orders wheel open: press.
+  8. Send `bpvr.log`, `bpvr_phoenix_draws.txt` and `bpvr_phoenix_cores.txt`.
+- A press costs a short hitch (the buffer copies and the file writing); the files can be several MB.
+
+### Third-person and drone aim through the view centre (2026-12-23, untested)
+User: "The drone aim is offset down and to the right so I can't tell where the aim actually is. It may be the same issue that
+third person head aim has. So I guess in that mode and other drone modes we should revert to third person and fix the third
+person aim so it fires at center." Built clean (0 warnings, dxgi.dll 3,498,496 bytes); not deployed, not tested in the headset.
+- **The cause** (read in the game's code, analysis/aim_unproject.txt): the game aims its screen-centre things by turning the
+  screen point (0, 0) back into a world ray through the active render view. In Third Person that is the shot's spread step
+  (`GRB.exe+364D380`, used whenever the game's spread isn't 0, which it is again in Third Person since 2026-12-23). That view is
+  our eye, and each eye's picture is the headset's own off-centre frustum. On a Quest 3 the middle of the picture is about
+  13° below where you look and about 15° outward (left in the left eye, right in the right eye). The game's reticle, though,
+  is moved by "HUD placed per eye" onto where you look. So shots (and, it seems, the drone's aim) went down and outward of the
+  reticle, to the middle of whichever eye's picture the frame had ("per eye reticles"). Shots with no spread went along the
+  game camera's own ray, which in Third Person isn't your view either (your head's look is on top of it, its pitch is the
+  stick's).
+- **"Shots through the view centre"** (Third person section, on): the aim's ray and target point follow the middle of your view
+  (the eyes' centre and their forward). Each shot goes from the muzzle (the game's: cover still blocks) to the point on that ray
+  at the distance the game's own target finding gives. The game's spread is kept but centred there: read and zeroed for each
+  shot (so the game's spread step doesn't run) and put back as a random offset around the view centre, the same size as before.
+  Known limit: one offset per shot, so a shotgun's pellets fly together (as in first person with "No spread").
+- **"Drone: game aim at the view centre"** (Game effects, under "Drone / remote camera", on): while the drone / remote camera
+  has the stereo view, each eye renders a frustum centred on where it looks (as wide as the widest eye tangent; the part your
+  eye can't see is cropped before SteamVR gets it). The game's screen centre is then exactly where you look, whatever it aims
+  with that way, and the reticle needs no shift. Costs about 20% sharpness while the drone is up (the same pixels cover a
+  wider view). In Splitscreen Stereo the row / column trims are off then too. The HUD looks about 20% larger in the drone in
+  AER (its size is matched for the off-centre frustum).
+- **"Centre dot (third person / drone)"** (Game effects, on): a small green dot in a dark ring, 10 m straight ahead of the
+  headset (a SteamVR overlay in the headset's own frame), in Third Person and while the drone has the view, in game. That is
+  where the shots and the drone's aim go. Needs VR HUD on (it is one of its overlays).
+- The drone's own aim code wasn't found. If it aims along its camera instead of the screen centre, the dot will be off by
+  your head's turn since the drone began: the `scene view:` line now says how far the view centre is from the camera's forward.
+
+Tests:
+1. Third Person, AER: draw a rifle, aim at a wall 10-20 m away and fire single shots with your head turned / pitched away from
+   the stick's aim. The hits should land on the centre dot (and on the game's reticle), not down and to the side. Then hold
+   the trigger: the spread should open around the dot. Shoot close (3 m) and far (100 m+), from cover. Report the
+   `view centre aim (5 s, Third Person)` lines and the row's note.
+2. Third Person: turn "Shots through the view centre" off and fire again for comparison (hits go back to the game's aim).
+3. Drone: as Pathfinder press LB+RB. Expect `drone aim: the eye frusta CENTRED ...`; the view a little softer. Is the drone's aim
+   (its reticle / where the strike or marking lands) now on the centre dot, also with your head turned? Then the d-pad drone.
+   On exit `drone aim: the eye frusta exact again` and full sharpness. Report the `scene view:` lines ("the view centre X deg
+   from the camera's forward") with where the aim landed.
+4. Turn "Drone: game aim at the view centre" off and repeat 3 (expect the old offset), and try Splitscreen Stereo once with it on.
+5. "Centre dot" off: the dot goes. VR HUD off: no dot (said in its row's note).
+
+Log lines: `view centre aim (5 s, Third Person): N shots through the view centre (...), the last X deg from the game's own
+direction, its spread S -> D deg around the view centre; ... the view centre Y deg from the game camera's forward`; `drone aim:
+the eye frusta CENTRED / exact again`; `scene view: ... the view centre X deg from the camera's forward (eye frusta centred)`.
+
+### Auto pickups without animation, drone camera (2026-12-23, untested)
+User: "trace the pickup animation for auto pickups (ammunition, syringes, etc) and cancel the animation"; "find the Armoros
+interface camera change when lb+rb is pressed as pathfinder class. It's a class special ability that moves the camera to a
+drone in the sky"; "give me a toggle to ignore forward/backwards lean, allowing only lateral leaning (having the body not
+centered forward and backwards gets annoying)". Built clean (0 warnings, dxgi.dll 3,489,792 bytes); not deployed, not tested.
+- **Auto pickups: no animation** (Game Authoritative Skeleton, on; first person only). Pickups are the game's generic
+  interaction actions; their own code skips the animation and gives the item at once when a value in the action is 0xF0. An
+  interaction that starts with no X / interact input in the last 0.6 s (a walked-over pickup) gets that value before it
+  forks, so the item goes straight to the inventory. Picking up with X animates as before. Auto pickups also no longer count
+  for "Full animation when interacting" or "Interacting: arms to the game".
+- **Drone / remote camera** (Game effects; Off / **Stereo (game camera)** / Flat screen). When the game hands its camera to
+  something that isn't you (the Pathfinder drone on LB+RB, the d-pad drone) -- read from the game's camera owner stack, or the
+  camera over 8 m from your head -- held 0.2 s: Stereo uses the cutscene path (the Third Person profile for now, the eyes take
+  the game camera, your headset look on top per "Scenes: headset look on top", the right stick is the game's so it flies the
+  drone); Flat screen shows the game's picture flat, as menus do. On exit your turn from before the drone comes back and the
+  camera's jump back is ignored for 1 s. Not in vehicle seats, cutscenes, conversations or menus. The row's note says what
+  it sees now.
+- **Lean: sideways only** (Skeleton IK, under "Upper body lean"; off; one value for every profile). On: leaning forward /
+  back doesn't lean the body -- the spine, hips (Head Bone IK's spine lean and hip shift) and the lean-to-move forward input
+  ignore it, the view itself still moves with your head. Sideways leaning works as before. Body Follows still walks the body
+  under you once your head is past the lean bound.
+
+Tests:
+1. Walk over ammo boxes and syringes without pressing anything: no pickup animation, the item still arrives (count in the
+   inventory / HUD). Then pick one up with X for comparison (animation as before). Report the `auto pickup:` lines.
+2. As Pathfinder press LB+RB, stay in the drone 10 s (look around, fly with the right stick), exit. Then the d-pad drone the
+   same way. Then a car: get in, drive a little, get out (must NOT show `remote camera: ENTER`). Report the `camera owner
+   watch:` and `remote camera:` lines, and how the view felt (stereo, steering, any snap on exit).
+3. Lean: turn on "Lean: sideways only", lean forward / back and sideways in First Person Head Bone (the body should stay
+   centred front-to-back while the view moves with you; sideways leans as before).
+
+Log lines:
+- `auto pickup: interaction GRB.exe+X [...] AUTO ... +0x10C s, +0x134 ... -- NO ANIMATION: +0x134 0x.. -> 0xF0 at state s` (the
+  cancel), `... too late: state 2` (the watch saw it after its fork: the cancel can't work from here -- report it), `... manual`
+  (X pickups), and `+0x10C a -> b` lines over each one's life. The `interaction` animation-input window follows each.
+- `camera owner watch: the player's own camera owner learnt ...` once a session (says whether it is the player entity itself),
+  `camera owner watch: depth n, top handle ... (the player / NOT the player) ...` on changes and once a second in a drone,
+  `camera owner watch: aim flags: +i a->b`, `remote camera: ENTER / EXIT -- by the camera owner stack / distance`,
+  `scene view: ... (drone / remote camera)`, `remote camera: your turn back to ...`.
+- `lean: sideways only ON / off (upper body lean | head bone IK)`.
+
+### Phone screen + game HUD screens (2026-12-23, untested)
+User: "solve for that camera as the screen holder" (the phone from the intel INVESTIGATE) "and replace the current screens
+(except markers) with the ingame hud screens, including the rb wheel screens for useables and teammate orders". Built clean
+(0 warnings, dxgi.dll 3,481,088 bytes); not deployed, not tested in the headset. All rows are in **InGame Hud Screens**, under
+the wrist screen's rows, and need the wrist screen on. (**The game HUD capture below -- zones, crops, RB-button wheel, scene
+copy-back -- was replaced the same day by "Crisp HUD panels from the game's own HUD elements" above; the phone part stands.**)
+- **Screens: the game's own HUD** (on). The wrist screen now shows the game's own HUD instead of the mod's Weapon / Status /
+  Slots pages. Every HUD draw the game makes into its UI texture is drawn a second time into a texture of the mod's (D3D11
+  only, no game memory). One zone of it is shown per page: **Weapon** (bottom right), **Status** (bottom left), **Top left**,
+  **Compass** (top), **Top right**, **Prompts** (bottom centre), **Whole HUD**, and the mod's own **Markers** page stays as the
+  last page. Each zone is cropped to what the game draws inside it (held 3 s). The page toggles pick the cycle; the quick
+  grip on the screen and Next / Previous step through it as before. The screen is 16:9, "Game HUD screen width" wide (12 cm),
+  at the wrist screen's place. Off: the mod's pages, as before.
+- **RB wheel on the screen** (on). Holding RB (without LB) for 0.2 s shows the centre of the HUD (the usable items' and the
+  team orders' wheels) on the screen, looked at or not.
+- **Hide those parts in the view** (on). The zones of the pages that are on are taken out of the eyes' picture (the scene laid
+  in before the HUD is put back over them); the centre too while the RB wheel is open. World markers outside those zones
+  stay. Needs "HUD placed per eye" (it finds the UI texture and the scene's lay-in).
+- **Phone holds the screen** (on). The intel phone (mesh id 18196D0A60A, found by a gentle background scan a few seconds after
+  the wrist screen first shows in a level) is shown and placed so its screen is where the wrist / game HUD screen is, whenever that screen shows.
+  It is given back to the game while any action other than moving, crouching, reloading or swapping weapons runs (looting,
+  item use, the INVESTIGATE itself), and when the game moves it to another hand. "Phone: always shown (calibrate)" keeps it up
+  in game; the "Phone right / behind / up / turn / tilt / roll" rows move the phone against the screen (the screen's own
+  axes: right, into the screen, up) until its glass lines up with the panel.
+- Notes: "Screens: the game's own HUD" shows the capture (size, HUD draws a second, zones drawn in, hidden, RB WHEEL); "Phone
+  holds the screen" shows where the phone is (searching, not found, hidden and why, shown on bone N, cm off).
+
+Tests:
+1. In game, first person, look at the wrist screen. Report the dashboard notes of "Screens: the game's own HUD" and "Phone
+   holds the screen". Each page (quick grip on the screen): does it show the right corner of the game HUD, readable, without
+   a frame of scene behind it? Which pages are empty or cut off?
+2. Log lines `game hud: regions (...)`: every lit blob with its rect in pixels and in the HUD frame, and each zone's crop
+   ("fitted" or "default"). Send them -- this is the element -> rect table to name and extend the zones.
+3. With "Hide those parts in the view" on: are the shown corners gone from your eyes while the compass / markers stay? Any
+   frozen or flickering patch of scene in a corner (turn the head quickly)? `game hud (10 s)` should show saves and put-backs
+   about equal and "too old" near 0. Try AER and Splitscreen Stereo.
+4. Hold RB: the wheel should appear on the screen within 0.2 s, readable, and be gone from the middle of your view; pick an
+   item with the stick. Also the team orders wheel. Log: `game hud: RB wheel OPEN` and the 0.5 s line with "% lit" (does it
+   jump against the closed line?). LB + RB (Pathfinder drone) must NOT open it.
+5. Phone: look at the wrist screen once, wait a few seconds (the scan starts then -- 2026-12-23 review fix); log
+   `phone screen: the phone is prop #N`. Turn "Phone: always shown (calibrate)"
+   on and look at your off wrist: is the phone there, and which way does it face? Calibrate with the Phone rows until its
+   glass is under the panel; report the values. Then turn calibrate off: the phone should come and go with the screen.
+6. Phone hand-back: with the phone shown, loot a body, use a bandage, then do an intel INVESTIGATE. The phone must leave the
+   wrist (`phone screen: hidden (the game uses it)` / `its link moved`), the investigate must show the game's own phone in your
+   hand normally, and the wrist phone should come back after. Report anything left floating.
+7. Turn "Screens: the game's own HUD" off: the mod's pages come back. Performance: compare frame times with it on / off.
 ### Third-person pitch, view profiles trimmed, reticles, AER NVG eye (2026-12-23, untested)
 Built clean (0 warnings); not deployed, not tested in the headset.
 - **Third Person: pitch from the controller only.** The game camera is still steered to where you look, but only

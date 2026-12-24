@@ -326,6 +326,10 @@ bool ChooseAxis(Axis* out, ID3D11DeviceContext* c, unsigned targetW)
         }
         return true; // two views: the image's centre (untrimmed), exactly as before
     }
+    // (2026-12-23, DRONE AIM AT THE VIEW CENTRE: while the drone / remote camera has the view, stereo.cpp renders AER's eyes CENTRED
+    // -- [-halfH, halfH] x [-halfV, halfV], straight ahead at the image's centre, as two views untrimmed: Axis{} itself)
+    if (fr[0] + fr[1] == 0.0f && fr[2] + fr[3] == 0.0f)
+        return true;
     vr::EyeInfo eyes[2];
     if (!vr::GetEyes(eyes))
         return true; // (no headset tangents: the image's centre, as before)

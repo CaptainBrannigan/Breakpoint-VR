@@ -5,6 +5,10 @@
 #include "crashlog.h"
 #include "game.h"
 #include "hudsrc.h"
+#include "phonewatch.h"    // (2026-12-23 later, review PHONE 5: the phone's SetHidden calls, from the frame callback after FrameUpdate)
+#include "phoenixcensus.h" // (PHOENIX HUD CENSUS, 2026-12-23: its game-side frames, from the frame callback)
+#include "hudcap.h"        // (GAME HUD SCREENS, 2026-12-23: the HUD elements' game-side reads, from the frame callback)
+#include "hooks.h"         // (2026-12-23, review stereo-input[3]: RbMenuHasStick's RB-held stand-in reads the pad the game got)
 #include "log.h"
 #include "settings.h"
 #include "postfx.h"
@@ -401,6 +405,10 @@ bool g_layoutSkipNext = false;         // (under g_stateMutex) this frame update
 bool g_skipFlatOnce = false;           // (under g_stateMutex) no flat rectangle at the next Present (ALTERNATING EYE SWITCHED)
 int g_resetupPending = 0;              // (under g_stateMutex) frame updates left for the set-up after an ALTERNATING EYE SWITCHED teardown
 bool g_convSceneHeld = false;         // (under g_stateMutex) CONVERSATION UP: the conversation's scene was on last frame (held through page drops)
+// (2026-12-23, DRONE / REMOTE CAMERA) the remote camera's handling is in force: from its start until the temporary profile it put
+// in force goes back (FrameUpdate); the steering keeps your turn W across it (UpdateEyesLocked).
+bool g_remoteHeld = false;
+bool g_aimCentred = false; // (under g_stateMutex) DRONE AIM AT THE VIEW CENTRE (UpdateEyesLocked): the eyes render centred frusta
 std::atomic<bool> g_flatApplied{false}; // (FLAT AT WINDOW SIZE in force)
 std::atomic<float> g_flatF{1.0f};  // (the width's share)
 std::atomic<float> g_flatFV{1.0f}; // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: the height's share -- per axis now)
@@ -1377,10 +1385,27 @@ struct CamSteer
     int wrong[2] = {};                    // wrong-way windows in a row (on foot a flip needs 3: 2026-12-14)
     unsigned long long graceUntil = 0;    // no live checks until then (steering just resumed after a scene / menu)
     float out[2] = {};
+    bool rbMenu = false;                  // (2026-12-23, review stereo-input[1]) the RB menu had the right stick last steering frame
 };
 CamSteer g_steer;
 std::atomic<float> g_steerX{0.0f}, g_steerY{0.0f};
 std::atomic<unsigned long long> g_steerTick{0};
+// DRONE / REMOTE CAMERA, YOUR TURN KEPT (UpdateEyesLocked; 2026-12-23, review stereo-input[0]: these were function statics that
+// outlived the stereo session -- a set-up while the remote handling was still held saved the fresh W 0 and put it back, a death in
+// the drone put the pre-drone W back after the respawn, and the forced 1 s guard then kept the resume from taking the camera's
+// yaw: the view snapped to world yaw 0). One remote episode of THIS stereo session: reset in TeardownLocked; W saved only when
+// steering already had a frame this session (g_steer.havePrev), for that player entity at that place; put back (and the 1 s guard
+// set) only for the same entity within 2 m of it (a respawn / teleport: hbTeleported's 2 m) -- else the view keeps the camera's yaw.
+struct RemoteKeep
+{
+    bool was = false;              // g_remoteHeld at the last frame update of this session
+    bool saved = false;            // savedW is this episode's W from before the remote view
+    float savedW = 0.0f;
+    uintptr_t player = 0;          // the player entity it was saved for
+    double pos[3] = {};            // ... and its position then (entity +0x20)
+    unsigned long long endAt = 0;  // when it was put back (the 1 s guard), 0 none
+};
+RemoteKeep g_remoteKeep;
 
 // Under g_stateMutex.
 // FOCUS FOLLOW (settings::kFollowGameFocus; 2026-12-15 batch 3, user: "There is also a focus ability, it used to set my yaw in the
@@ -1430,6 +1455,7 @@ void TeardownLocked(const char* why, bool resetup = false)
     const bool wasBoth = g_setupFseqBoth;
     g_steer = CamSteer{}; // (CAMERA STEER: the right stick back to the player)
     g_steerTick.store(0);
+    g_remoteKeep = RemoteKeep{}; // (2026-12-23, review stereo-input[0]: the drone's kept turn ends with the session's W)
     {
         const double z3[3] = {};
         const float zf[3] = {};
@@ -2698,7 +2724,47 @@ void UpdateEyesLocked()
         }
     }
     // (FOCUS FOLLOW: its end less than 1 s ago -- the steering branch keeps W and adopts no camera jump, the restore's guard)
-    const bool focusJustEnded = g_focus.endAt && focusNow - g_focus.endAt < 1000;
+    bool focusJustEnded = g_focus.endAt && focusNow - g_focus.endAt < 1000;
+    // (DRONE / REMOTE CAMERA, 2026-12-23: your turn W from before the drone is put back when its handling ends, and for 1 s after
+    // it the camera's jump back to you isn't adopted -- the focus follow's guard -- so the view doesn't snap.)
+    // (2026-12-23, review stereo-input[0]: g_remoteKeep, this stereo session's episode -- see RemoteKeep)
+    {
+        RemoteKeep& rk = g_remoteKeep;
+        if (g_remoteHeld && !rk.was)
+        {
+            // (saved only when steering already had a frame this session: right after a set-up W is a fresh 0, not your turn)
+            const uintptr_t player = ReadGate().localPlayer;
+            rk.saved = g_steer.havePrev && player && ReadBytes(player + 0x20, rk.pos, sizeof(rk.pos));
+            rk.savedW = g_steer.W;
+            rk.player = player;
+            rk.endAt = 0;
+        }
+        else if (!g_remoteHeld && rk.was)
+        {
+            const uintptr_t player = ReadGate().localPlayer;
+            double pos[3] = {};
+            bool here = false;
+            if (player && player == rk.player && ReadBytes(player + 0x20, pos, sizeof(pos)))
+            {
+                const double dx = pos[0] - rk.pos[0], dy = pos[1] - rk.pos[1], dz = pos[2] - rk.pos[2];
+                here = dx * dx + dy * dy + dz * dz <= 4.0;
+            }
+            if (rk.saved && here)
+            {
+                BPVR_LOG("remote camera: your turn back to %.1f deg (it was %.1f in the remote view); the camera's jump back not adopted for 1 s",
+                         rk.savedW * 57.2958f, g_steer.W * 57.2958f);
+                g_steer.W = rk.savedW;
+                rk.endAt = focusNow;
+            }
+            else
+                BPVR_LOG("remote camera: your turn not put back (%s) -- the view keeps the camera's yaw",
+                         !rk.saved ? "stereo started during the remote view" : "a respawn / teleport or another player entity");
+            rk.saved = false;
+        }
+        rk.was = g_remoteHeld;
+        if (rk.endAt && focusNow - rk.endAt < 1000)
+            focusJustEnded = true;
+    }
     // (THIRD PERSON, remade 2026-12-13, user: "use head look to aim(inputs still allowed)": always in that profile -- the game
     // camera, and with it the game's reticle aim, goes where the headset looks; the turn stick still turns the view.)
     // (2026-12-16 evening, conversations.md side note: with "Conversations in third person" off neither gTemporaryProfile nor
@@ -2801,7 +2867,8 @@ void UpdateEyesLocked()
         if (hbTeleported && std::fabs(jump) > 0.785f)
             g_steer.W = std::remainder(g_steer.W + jump, 6.2831853f);
         vrinput::PadState tp;
-        if (vrinput::GetPad(&tp) && std::fabs(tp.turnX) > 0.15f)
+        // (2026-12-23: the RB menu has the right stick; review stereo-input[3]: RbMenuHasStick, also without the game HUD capture)
+        if (vrinput::GetPad(&tp) && std::fabs(tp.turnX) > 0.15f && !RbMenuHasStick())
         {
             hbTurnD = -tp.turnX * settings::kTurnSpeedDeg * 0.0174533f * steerDt;
             g_steer.W = std::remainder(g_steer.W + hbTurnD, 6.2831853f);
@@ -2838,8 +2905,9 @@ void UpdateEyesLocked()
                 g_steer.W = std::remainder(g_steer.W + jump, 6.2831853f);
         }
         // The player's turn stick turns the view (right = clockwise = yaw down).
+        // (2026-12-23: the RB menu has the right stick; review stereo-input[3]: RbMenuHasStick, also without the game HUD capture)
         vrinput::PadState tp;
-        if (vrinput::GetPad(&tp) && std::fabs(tp.turnX) > 0.15f)
+        if (vrinput::GetPad(&tp) && std::fabs(tp.turnX) > 0.15f && !RbMenuHasStick())
         {
             hbTurnD = -tp.turnX * settings::kTurnSpeedDeg * 0.0174533f * steerDt;
             g_steer.W = std::remainder(g_steer.W + hbTurnD, 6.2831853f);
@@ -2890,6 +2958,14 @@ void UpdateEyesLocked()
         // Third Person only the yaw is steered to the head; the pitch axis is left alone (no stick out, no live checks) and the
         // player's own right stick y goes to the game (hooks.cpp CAMERA STEER).
         const bool steerPitch = !settings::kThirdPersonMode;
+        // (2026-12-23, review stereo-input[1]: while the RB menu has the right stick -- hooks.cpp sends the player's own -- the camera
+        // can't follow the head; its standing still made the live check decide "the game holds it" after 1.2 s and hold steering off
+        // for 3 s past the menu. While RbMenuHasStick: no stick out and no live checks (their windows start over), and 1 s of grace
+        // after the menu closes while the camera catches up.)
+        const bool rbMenu = RbMenuHasStick();
+        if (!rbMenu && g_steer.rbMenu)
+            g_steer.graceUntil = std::max(g_steer.graceUntil, GetTickCount64() + 1000);
+        g_steer.rbMenu = rbMenu;
         for (int a = 0; a < 2; ++a)
         {
             if (a == 1 && !steerPitch)
@@ -2897,6 +2973,14 @@ void UpdateEyesLocked()
                 g_steer.engaged[1] = false;
                 g_steer.out[1] = 0.0f;
                 g_steer.winTime[1] = 0.0f;
+                continue;
+            }
+            if (rbMenu)
+            {
+                g_steer.out[a] = 0.0f;
+                g_steer.winTime[a] = 0.0f;
+                g_steer.still[a] = 0;
+                g_steer.wrong[a] = 0;
                 continue;
             }
             const float ae = std::fabs(err[a]);
@@ -3193,7 +3277,25 @@ void UpdateEyesLocked()
         d.y += ef;
         const float r = std::sqrt(d.x * d.x + d.y * d.y);
         Vec3 lean{};
-        if (r > 0.001f)
+        // LEAN: SIDEWAYS ONLY (settings::kLeanSideOnly, 2026-12-23; user: "give me a toggle to ignore forward/backwards lean, allowing
+        // only lateral leaning (having the body not centered forward and backwards gets annoying)"): the spine leans with the side
+        // offset only; the forward / back offset moves the view itself (headOffset, below) and gives no forward input.
+        const bool sideOnly = settings::kLeanSideOnly;
+        {
+            static int lastSideOnly = -1;
+            if (lastSideOnly != (sideOnly ? 1 : 0))
+            {
+                if (lastSideOnly >= 0)
+                    BPVR_LOG("lean: sideways only %s (upper body lean)", sideOnly ? "ON -- forward / back moves the view, not the body" : "off");
+                lastSideOnly = sideOnly ? 1 : 0;
+            }
+        }
+        if (sideOnly)
+        {
+            const float cam = settings::kLeanCameraCm * 0.01f;
+            lean = Rotate(game, V3(std::clamp(d.x, -cam, cam), 0.0f, 0.0f));
+        }
+        else if (r > 0.001f)
         {
             const float cam = std::fmin(r, settings::kLeanCameraCm * 0.01f);
             lean = Rotate(game, V3(d.x / r * cam, d.y / r * cam, 0.0f));
@@ -3217,7 +3319,7 @@ void UpdateEyesLocked()
         if (moveMode == 1)
         {
             stickX = axisInput(d.x, settings::kLeanSideStartCm, settings::kLeanSideMaxCm, settings::kLeanSideCurve);
-            stickY = axisInput(d.y, settings::kLeanFwdStartCm, settings::kLeanFwdMaxCm, settings::kLeanFwdCurve);
+            stickY = sideOnly ? 0.0f : axisInput(d.y, settings::kLeanFwdStartCm, settings::kLeanFwdMaxCm, settings::kLeanFwdCurve); // (SIDEWAYS ONLY)
         }
         // POSITIONAL MOVEMENT 2 (settings.h): past the lean radius the body walks toward you until it is within the stop
         // distance (hysteresis: starts at the radius, stops at the stop distance, so it never hunts for the centre).
@@ -3317,6 +3419,12 @@ void UpdateEyesLocked()
         const float w[3] = {lean.x, lean.y, 0.0f};
         SetLean(w, stickX, stickY);
         headOffset.x = headOffset.y = 0.0f; // the body carries the horizontal head movement now
+        if (sideOnly) // (SIDEWAYS ONLY: the forward / back part is the view's own -- the head point's, as the body would have carried it)
+        {
+            const Vec3 fw = Rotate(game, V3(0.0f, d.y, 0.0f));
+            headOffset.x = fw.x;
+            headOffset.y = fw.y;
+        }
         snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "fwd %+.0f cm (%.0f%%), side %+.0f cm (%.0f%%)", d.y * 100.0f,
                  std::fabs(stickY) * 100.0f, d.x * 100.0f, std::fabs(stickX) * 100.0f);
     }
@@ -3574,9 +3682,14 @@ void UpdateEyesLocked()
                 if (!wasScene || nowScene >= nextLog)
                 {
                     nextLog = nowScene + 5000;
-                    BPVR_LOG("scene view: game camera at %.2f %.2f %.2f, forward %.3f %.3f %.3f (pitch %.1f deg), up %.3f %.3f %.3f; headset look %s",
+                    // (2026-12-23, DRONE AIM AT THE VIEW CENTRE: how far where you look is from the camera's own forward -- if the drone
+                    // still aims off the dot, this says whether its aim follows the camera, not the view)
+                    const Vec3 vf = ForwardOf(headRot);
+                    const float vc = std::acos(std::fmax(-1.0f, std::fmin(1.0f, vf.x * f.x + vf.y * f.y + vf.z * f.z))) * 57.29578f;
+                    BPVR_LOG("scene view: game camera at %.2f %.2f %.2f, forward %.3f %.3f %.3f (pitch %.1f deg), up %.3f %.3f %.3f; headset look %s; "
+                             "the view centre %.1f deg from the camera's forward%s",
                              cam.pos[0], cam.pos[1], cam.pos[2], f.x, f.y, f.z, std::asin(std::fmax(-1.0f, std::fmin(1.0f, f.z))) * 57.29578f, u.x,
-                             u.y, u.z, settings::kSceneHeadLook ? "on top" : "off");
+                             u.y, u.z, settings::kSceneHeadLook ? "on top" : "off", vc, g_aimCentred ? " (eye frusta centred)" : "");
                 }
             }
         }
@@ -3658,6 +3771,25 @@ void UpdateEyesLocked()
     {
         aerEye = 1;
         pairValid = false;
+    }
+    // DRONE AIM AT THE VIEW CENTRE (settings::kRemoteCentredFrusta, 2026-12-23; user: "The drone aim is offset down and to the right
+    // so I can't tell where the aim actually is"). The game aims its screen-centre things by unprojecting screen (0, 0) through the
+    // active render view (game.cpp VIEW CENTRE AIM: GRB.exe+364D380 -> GRB.exe+1A00110 -> GRB.exe+61B5A0, view +0x5A0) -- our eye, whose
+    // exact frustum is off-centre: its image middle ~13 deg below and ~15 deg outward of where you look (Quest 3). While the drone /
+    // remote camera has the stereo scene view, each eye renders a frustum CENTRED on its forward instead (projection mode 0's: the
+    // widest eye tangents either way, the worker crops each eye's own out of it, no row / column trim) -- the game's screen centre is
+    // the view centre; the HUD per eye's shift goes to 0 by itself. Latched at a pair's left eye in AER, so both eyes of a pair
+    // (one stamp) render alike.
+    {
+        const bool want = settings::kRemoteCentredFrusta && settings::gSceneView && RemoteCameraOn();
+        if (!aer || aerEye == 0)
+        {
+            if (want != g_aimCentred)
+                BPVR_LOG("drone aim: the eye frusta %s", want ? "CENTRED on each eye's forward while the drone / remote camera has the view (the game's "
+                                                                "screen centre = where you look; ~20% less sharp)"
+                                                              : "exact again (the headset's own)");
+            g_aimCentred = want;
+        }
     }
     // The head's animated turn, pre-multiplied onto the headset's rotation: each frame's own. (The AER pair hold of
     // the turn and the anchor -- kAerHoldPairPosition, 2026-11-27 -- was removed 2026-11-29: live, holding the left
@@ -4098,6 +4230,8 @@ void UpdateEyesLocked()
         // (HEAD POSITION LAG, 2026-12-17: ARM IK and WORLD TO TRACKING in this mode moved below the body IK -- they read the eyes'
         // centre, which the lag fix moves once this frame's head target is known. Neither reads what the body IK changes.)
         double hbLag[3] = {0.0, 0.0, 0.0}; // (HEAD POSITION LAG: added to the eyes' centre; the hands are rebased net of it)
+        Vec3 hbSideFwd = V3(0.0f, 1.0f, 0.0f); // (LEAN: SIDEWAYS ONLY, 2026-12-23: the model's forward in the world, when hbSideOn)
+        bool hbSideOn = false;
         // HEAD BONE BODY IK (game.cpp HeadBoneIk): the headset's pivot -- its position less the eye offset turned with
         // it -- against the reference (the pivot at the recenter, at the standing eye height), so nodding / turning the head
         // doesn't move the body; into the world through the head's frame (place). And the headset's turn L in the head
@@ -4293,6 +4427,31 @@ void UpdateEyesLocked()
             const float qArr[4] = {localTurn.x, localTurn.y, localTurn.z, localTurn.w};
             SetHeadBoneIkTarget(dArr, qArr);
             SetFollowStick(sx, sy);
+            // LEAN: SIDEWAYS ONLY (settings::kLeanSideOnly, 2026-12-23; user: "give me a toggle to ignore forward/backwards lean,
+            // allowing only lateral leaning"): the solve (game.cpp HeadBoneIk) drops the target's forward / back part in the model's
+            // frame (+Y, the character rotation the Head bone is placed with), so the spine and hips stay centred that way; the
+            // eyes add that part themselves -- the view keeps your real head position. Body Follows still reads the whole offset.
+            {
+                static int lastSideOnly = -1;
+                if (lastSideOnly != (settings::kLeanSideOnly ? 1 : 0))
+                {
+                    if (lastSideOnly >= 0)
+                        BPVR_LOG("lean: sideways only %s (head bone IK)", settings::kLeanSideOnly ? "ON -- the spine / hips ignore forward / back, the view carries it"
+                                                                                                    : "off");
+                    lastSideOnly = settings::kLeanSideOnly ? 1 : 0;
+                }
+                float fq[4];
+                if (settings::kLeanSideOnly && settings::kHeadBoneIk && have && hbAnchored && hbKind != 2 && vehicle::CurrentPhase() == vehicle::Phase::None && !settings::gSceneView &&
+                    !settings::gTemporaryProfile && HeadBoneFrameRotation(fq))
+                {
+                    hbSideFwd = Rotate(NormalizeQ(Q(fq[0], fq[1], fq[2], fq[3])), V3(0.0f, 1.0f, 0.0f));
+                    const float along = dW.x * hbSideFwd.x + dW.y * hbSideFwd.y + dW.z * hbSideFwd.z;
+                    hbSideOn = true;
+                    anchor[0] += hbSideFwd.x * along;
+                    anchor[1] += hbSideFwd.y * along;
+                    anchor[2] += hbSideFwd.z * along;
+                }
+            }
             if (can)
                 snprintf(settings::gLeanNote, sizeof(settings::gLeanNote), "head %.0f cm from the body%s (bound %.0f)", r * 100.0f,
                          follow.on ? (userStick ? ", following (your stick)" : ", body following") : "", radius * 100.0f);
@@ -4335,6 +4494,8 @@ void UpdateEyesLocked()
                     {
                         const float w = std::clamp((0.015f - used.miss) / 0.01f, 0.0f, 1.0f);
                         Vec3 c = Rotate(place, pivotNow - V3(used.pivotUsed[0], used.pivotUsed[1], used.pivotUsed[2])) * w;
+                        if (hbSideOn) // (LEAN: SIDEWAYS ONLY: the forward part is already in the eyes, whole -- not twice)
+                            c = c - hbSideFwd * (c.x * hbSideFwd.x + c.y * hbSideFwd.y + c.z * hbSideFwd.z);
                         const float len = Length(c);
                         if (len > 0.05f)
                             c = c * (0.05f / len);
@@ -4489,6 +4650,13 @@ void UpdateEyesLocked()
         const double eyeC[3] = {anchor[0] + headOffset.x, anchor[1] + headOffset.y, anchor[2] + headOffset.z};
         const float r3[3] = {right.x, right.y, right.z}, f3[3] = {forward.x, forward.y, forward.z}, u3[3] = {up.x, up.y, up.z};
         audiolistener::Frame(true, eyeC, r3, f3, u3);
+        // VIEW CENTRE AIM (game.cpp, 2026-12-23; user: "fix the third person aim so it fires at center"): the centre eye and its
+        // axes for Third Person's shots, with the game camera's forward for the log.
+        Vec3 cf = cam.forward;
+        if (!Normalize(&cf))
+            cf = forward;
+        const float c3[3] = {cf.x, cf.y, cf.z};
+        SetViewCentreAim(eyeC, r3, f3, u3, c3);
     }
     // ADS POSITION TRACE (game.cpp AdsPosTrace): the eyes' centre and the game camera, relative to the player.
     {
@@ -4557,12 +4725,15 @@ void UpdateEyesLocked()
     const bool noTangents = halfH < 0.2f || halfV < 0.2f; // (ROW TRIM: never trimmed from the made-up 1.0)
     if (noTangents)
         halfH = halfV = 1.0f;
+    // DRONE AIM AT THE VIEW CENTRE (above, 2026-12-23): centred frusta this frame update -- not exact on either axis, no row / column
+    // trim, the stamp's half-extents for the worker's crop.
+    const bool aimCentred = g_aimCentred && !noTangents;
     // ROW TRIM: this frame's k (0 = none) and the trimmed views' top tangent and pixel aspect, from the output height the
     // engine sizes the rectangles with (kept at the back buffer's by SyncOutputSize).
     const float outH = size[1];
     float trimUp = 0.0f;
     // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: never trimmed -- exact frusta, each view its own whole output)
-    const int trimK = !aer && !fseq && settings::kTrimRows && !noTangents ? TrimRowsFor(eyes, outH, &trimUp) : 0;
+    const int trimK = !aer && !fseq && settings::kTrimRows && !noTangents && !aimCentred ? TrimRowsFor(eyes, outH, &trimUp) : 0;
     const float vtTrim = trimK > 0 ? halfV - 2.0f * halfV * static_cast<float>(trimK) / outH : halfV;
     const float trimAspect = trimK > 0 ? size[0] * 0.5f / (outH - static_cast<float>(trimK)) : eyeAspect;
     bool trimApplied = false; // (the main view got the trimmed rectangle this frame update)
@@ -4575,7 +4746,7 @@ void UpdateEyesLocked()
     const float outW = size[0], halfWpx = size[0] * 0.5f;
     int colTrim[2][2] = {};
     // (2026-12-20, frame-sequential merged to master: never in frame-sequential -- exact frusta, each eye a whole output)
-    if (!aer && !fseq && !noTangents && settings::ProjectionMode() < 2)
+    if (!aer && !fseq && !noTangents && !aimCentred && settings::ProjectionMode() < 2) // (DRONE AIM AT THE VIEW CENTRE: none)
         TrimColumnsFor(eyes, halfWpx, settings::kTrimColumns, colTrim);
     // Views of DIFFERENT widths ("Right eye") need "TAA history per eye": the game's one TAA object serves both views, and its
     // history check (slot 9, GRB.exe+37193B0) remakes its textures whenever the target's size differs -- without the per-view
@@ -4678,8 +4849,9 @@ void UpdateEyesLocked()
         const float l = eyes[e].tanLeft, r = eyes[e].tanRight;
         // Up-positive: SteamVR's raw "bottom" is the upward tangent, "top" the downward one (negative).
         const float t = eyes[e].tanBottom, b = eyes[e].tanTop;
-        // The frustum this half renders: [hl, hr] x [vb, vt] in tangents, up-positive. (FRAME-SEQUENTIAL: always exact.)
-        const bool exactH = fseq || settings::ProjectionMode() >= 2, exactV = fseq || settings::ProjectionMode() >= 1;
+        // The frustum this half renders: [hl, hr] x [vb, vt] in tangents, up-positive. (FRAME-SEQUENTIAL: always exact -- but with DRONE
+        // AIM AT THE VIEW CENTRE centred on both axes, 2026-12-23.)
+        const bool exactH = !aimCentred && (fseq || settings::ProjectionMode() >= 2), exactV = !aimCentred && (fseq || settings::ProjectionMode() >= 1);
         // ROW TRIM (above): a trimmed view's top is vtTrim and its pixel aspect the rectangle's (never on an exact vertical).
         const bool trimView = trimK > 0 && !exactV;
         // COLUMN TRIM (above): this view's left-out columns (the job's view: 0 main, 1 second; AER: none).
@@ -4936,7 +5108,7 @@ void UpdateEyesLocked()
     // frustum (centred horizontally, the same trimmed vertical in both); AER: both eyes' exact frusta, built from the eye
     // tangents as the job loop does -- the views alternate, so the next frame's eye has its copy too. Cheap once they exist.
     {
-        const bool exactH = fseq || settings::ProjectionMode() >= 2, exactV = fseq || settings::ProjectionMode() >= 1;
+        const bool exactH = !aimCentred && (fseq || settings::ProjectionMode() >= 2), exactV = !aimCentred && (fseq || settings::ProjectionMode() >= 1);
         const float vtCentred = trimApplied ? vtTrim : halfV;
         float frusta[2][4] = {
             {exactH ? eyes[0].tanLeft : -halfH, exactH ? eyes[0].tanRight : halfH, exactV ? eyes[0].tanTop : -halfV,
@@ -5102,8 +5274,9 @@ void UpdateEyesLocked()
     // of this frame (hooks.cpp / vr::BeginBothEyes / PublishEyes); eye stays -1 (both eyes' cameras in the stamp, as two views)
     stamp.bothEyes = both;
     // Per axis: a centred axis is cropped by the worker, an exact one is submitted whole.
-    stamp.tanHalfH = fseq || settings::ProjectionMode() >= 2 ? 0.0f : halfH;
-    stamp.tanHalfV = fseq || settings::ProjectionMode() >= 1 ? 0.0f : halfV;
+    // (DRONE AIM AT THE VIEW CENTRE, 2026-12-23: centred on both axes -> cropped, AER's pair textures too)
+    stamp.tanHalfH = !aimCentred && (fseq || settings::ProjectionMode() >= 2) ? 0.0f : halfH;
+    stamp.tanHalfV = !aimCentred && (fseq || settings::ProjectionMode() >= 1) ? 0.0f : halfV;
     game::ScopeForStamp(&stamp.scope); // SCOPE VIEW: the optic for this frame
     PushStamp(stamp);
     // FRAME-SEQUENTIAL (2026-12-19; user: "There should be no element of the split screen code from the engine tainting the
@@ -5691,7 +5864,26 @@ void FrameUpdate()
         // scene runs whole) and gives the eyes the game camera's whole transform (UpdateEyesLocked SCENE VIEW); mode 2 = the
         // flat screen (menuState below).
         const bool cutStereo = cutsceneNow && settings::kCutsceneView == 1;
-        const bool wantThird = (settings::kConversationThirdPerson && page == kConversationPage) || cutStereo;
+        // DRONE / REMOTE CAMERA (settings::kRemoteCameraView, game.cpp RemoteCameraFrame; 2026-12-23, user: "find the Armoros
+        // interface camera change when lb+rb is pressed as pathfinder class. It's a class special ability that moves the camera to
+        // a drone in the sky"): the cutscene's handling -- the Third Person profile in force (no body IK, gun drive or mesh hide,
+        // the camera steering off so the right stick is the game's: it flies the drone) and, in Stereo, the SCENE VIEW (the eyes
+        // take the game camera whole, the headset's look on top per kSceneHeadLook); Flat screen = the menus' flat path (menuState).
+        const bool remoteNow = !cutsceneNow && RemoteCameraOn();
+        const bool remoteStereo = remoteNow && settings::kRemoteCameraView == 1;
+        const bool remoteFlat = remoteNow && settings::kRemoteCameraView == 2;
+        {
+            static bool lastRemote = false;
+            if (remoteNow != lastRemote)
+            {
+                BPVR_LOG("remote camera: %s (%s)", remoteNow ? (remoteStereo ? "stereo -- the eyes take the game camera, the Third Person profile for now"
+                                                                              : "flat screen")
+                                                             : "over -- your view comes back",
+                         RemoteCameraReason());
+                lastRemote = remoteNow;
+            }
+        }
+        const bool wantThird = (settings::kConversationThirdPerson && page == kConversationPage) || cutStereo || remoteStereo || remoteFlat;
         if (wantThird)
         {
             convOffAt = 0;
@@ -5719,17 +5911,25 @@ void FrameUpdate()
         const bool convScene = settings::kConversationThirdPerson && page == kConversationPage;
         static bool sceneView = false;
         static bool sceneIsConv = false;
-        if (cutStereo || convScene)
+        static bool sceneIsRemote = false; // (DRONE / REMOTE CAMERA)
+        if (cutStereo || convScene || remoteStereo)
         {
+            sceneIsRemote = remoteStereo && !cutStereo;
             sceneView = true;
-            sceneIsConv = !cutStereo;
+            sceneIsConv = !cutStereo && !remoteStereo;
         }
         else if (!convThird) // (held through the conversation page's short drops between its parts, as the profile is)
             sceneView = false;
         if (sceneView != settings::gSceneView)
-            BPVR_LOG("scene view: %s", sceneView ? (sceneIsConv ? "the eyes take the game camera's whole transform (conversation)"
-                                                               : "the eyes take the game camera's whole transform (cutscene)")
+            BPVR_LOG("scene view: %s", sceneView ? (sceneIsConv     ? "the eyes take the game camera's whole transform (conversation)"
+                                                    : sceneIsRemote ? "the eyes take the game camera's whole transform (drone / remote camera)"
+                                                                    : "the eyes take the game camera's whole transform (cutscene)")
                                                  : "off");
+        // (DRONE / REMOTE CAMERA: in force from its start until the profile it put in force goes back -- the steering's W keeper)
+        if (remoteNow)
+            g_remoteHeld = true;
+        else if (!convThird)
+            g_remoteHeld = false;
         settings::gSceneView = sceneView;
         g_convSceneHeld = sceneView && sceneIsConv; // (CONVERSATION UP held as long as the conversation's scene: the page drops between its parts)
         // SCENE DOUBLE, THIRD PERSON OFF (settings::kConversationSceneDouble, 2026-12-17; game.cpp scenedouble): the conversation
@@ -5757,7 +5957,8 @@ void FrameUpdate()
                 dblHeld && settings::kConversationSceneDouble && settings::FirstPersonFeatures() && settings::UserViewProfile() != 0;
         }
     }
-    const bool menuState = BackMenuOpen() || flatPage || (cutsceneNow && settings::kCutsceneView == 2); // (CUTSCENES: flat screen)
+    const bool menuState = BackMenuOpen() || flatPage || (cutsceneNow && settings::kCutsceneView == 2) || // (CUTSCENES: flat screen)
+                           (!cutsceneNow && settings::kRemoteCameraView == 2 && RemoteCameraOn()); // (DRONE / REMOTE CAMERA: flat screen)
     static bool lastMenu = false;
     static unsigned long long menuClosedAt = 0;
     if (menuState != lastMenu)
@@ -5897,6 +6098,17 @@ bool HookSlot10(void* self)
     // held on entry here (std::mutex isn't recursive) and both are released by now. Never the Present path (hooks.cpp OnPresent
     // calls FrameUpdate directly, not this callback; GameCalls also checks game::InPresent). Idle: one atomic exchange.
     hudsrc::GameCalls();
+    // PHONE SCREEN (phonewatch.cpp, 2026-12-23 later, review PHONE 5): the game's own SetHidden / 11BB590 on the intel phone that
+    // phonewatch::Step (HudScaleFrame, under g_stateMutex) only asked for -- made HERE, the same house rule as hudsrc::GameCalls just
+    // above: the game thread, no lock of ours held, never the Present path. Idle: one atomic exchange.
+    phonewatch::GameCalls();
+    // PHOENIX HUD CENSUS (phoenixcensus.cpp, 2026-12-23): its 3 game frames of reads (the HUD manager's cores) -- here, the game
+    // thread with no lock of ours held, after the frame's update. Idle: three atomic tests.
+    phoenixcensus::GameFrame();
+    // GAME HUD SCREENS (hudcap.cpp, 2026-12-23, user: "We need to find the actual hud object and use those panels to populate our
+    // wrist screen"): the HUD manager's live elements -- boxes, pages, the command hashes the draw runs are matched by. Reads only,
+    // the game thread with no lock of ours held. Off: one atomic.
+    hudcap::GameFrame();
     // AER WORLD MARKERS (aermark.cpp, 2026-12-17): the marker widget's shadow vtable put on / taken off -- here, the game's own
     // frame callback (the game thread), stereo or not, so the widget's vtable pointer is only ever written from this thread.
     aermark::Frame(g_setup);
@@ -6191,6 +6403,24 @@ bool CameraSteer(float* x, float* y)
     *x = g_steerX.load(std::memory_order_relaxed);
     *y = g_steerY.load(std::memory_order_relaxed);
     return true;
+}
+
+// RB MENU HAS THE RIGHT STICK (stereo.h; 2026-12-23, review stereo-input[1] / [3]).
+bool RbMenuHasStick()
+{
+    // (2026-12-23, RB WHEEL DETECTION; user: "RB Menu is still not appearing on the wrist screen" -- and the 20:25 log's RB presses
+    // kept the steer on the right stick, driving the wheel's selection: hudcap captured and nothing was learnt) the game's own wheel
+    // state first -- its input contexts 0x32 / 0x33 / 0x34 pushed (hudcap.h WheelUp), whether the game HUD is captured or not
+    if (hudcap::WheelUp())
+        return true; // (the wheel's contexts pushed; else, not readable: the learnt RB menu drew in the last 250 ms)
+    if (hudcap::WheelStateKnown())
+        return false; // (the game says closed)
+    if (hudcap::Active())
+        return false; // (hudcap captures the game HUD: its learnt answer alone -- not learnt yet, no release; the RB menu page says how)
+    // LIMIT: nothing sees the RB menu drawn without the capture, so RB held without LB (LB+RB is another binding), on foot, stands in
+    // for it -- the menu draws only while RB is held (hudcap's learning rule). A quick RB tap gives the stick back for the tap only.
+    const unsigned short b = hooks::LastPadButtons();
+    return (b & 0x0200) != 0 && (b & 0x0100) == 0 && vehicle::CurrentPhase() == vehicle::Phase::None && !settings::gInVehicle;
 }
 
 bool StampForPresent(vr::FrameStamp* out)

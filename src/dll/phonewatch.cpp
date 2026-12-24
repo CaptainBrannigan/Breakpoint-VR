@@ -48,6 +48,7 @@
 #include "game.h"
 #include "log.h"
 #include "settings.h"
+#include "vrhud.h" // (PHONE SCREEN, 2026-12-23: the wrist screen's offset and whether it shows)
 
 #include <windows.h>
 #include <intrin.h>
@@ -80,6 +81,22 @@ constexpr uintptr_t kEntityVt = 0x46A1368, kMeshVt = 0x45E2BD0, kPairVt = 0x468A
 constexpr uint32_t kNoiseClasses[] = {0x4845940, 0x4A39150, 0x4A39D90, 0x4A3A670}; // (ACTION WATCH's Noise kind)
 constexpr unsigned short kPadX = 0x4000;
 constexpr uint32_t kShowSlot = 0x1E8; // the mesh component's show / hide (GRB.exe+602A30)
+// INVESTIGATE PHONE TRACE (2026-12-23; user: "the phone is not appearing either, try tracing the code for investigate to find the
+// animation and mesh being made visible"). Static (analysis\invp_*.txt; FUNCTION_MAP.md "Investigate phone trace, RB wheel
+// detection"): the game shows / hides a hand prop from an ANIMATION EVENT, not from any state it polls -- the hold-prop sub-action
+// (vtable GRB.exe+484DA78, made from action data) subscribes event 0x45 (the only registration of 0x45 in the game) to GRB.exe+22E48E0,
+// which re-links the prop entity (sub-action +0x108) to the bone hash at +0x140 (GRB.exe+27E7000), clears +0xB0 bit 16
+// (GRB.exe+11BB590) and SETHIDDEN(e, 0) (GRB.exe+11BB510, a tail jump) -- and the interval's end hides it again. SetHidden's publish
+// (vt+0x148 = GRB.exe+11CC110) calls each component's vt+0x210(hidden): the 12-23 12:45 watch's "vt+0x210 arg 0 at +1.8 s". No heap
+// field makes the game show it (no new game call allowed), so no new show method: this watch now LOGS vt+0x210 like vt+0x1E8 (every
+// call in the window and its first armed call, with the GRB.exe stack) and names a frame inside the event callback -- the live proof
+// that the investigate's phone is this class (expected: 11CC110 <- GRB.exe+22E499A, the return of the callback's CALL to 11BB590;
+// 11BB590 itself tail-jumps to vt+0x148, so it is not on the stack). (2026-12-23 review) That tagged call is 11BB590's bit-16
+// publish -- its argument is still hidden = 1 -- so it only means "the event callback ran"; the real show / hide is the NEXT
+// vt+0x210 on the same prop in the same frame (SetHidden, tail-jumped from the callback: no callback frame). Bit 16 already 0 ->
+// no tagged call: the first vt+0x210 argument change while the prop's link moved is logged as the likely show / hide.
+constexpr uint32_t kHideSlot = 0x210; // a component's vt+0x210(hidden), called by SetHidden's publish GRB.exe+11CC110
+constexpr unsigned long long kPropEventCbLo = 0x22E48E0, kPropEventCbHi = 0x22E4A01; // the hold-prop event 0x45 callback (show / hide)
 constexpr uintptr_t kInputMgrGlobal = 0x5A67238;
 constexpr int kMaxProps = 256, kMaxComps = 10;
 constexpr unsigned long long kScanTimeoutMs = 9000, kLearnMs = 2000, kArmTimeoutMs = 60000, kWinMaxMs = 15000, kWinNoActionMs = 8000,
@@ -88,6 +105,7 @@ constexpr unsigned long long kScanTimeoutMs = 9000, kLearnMs = 2000, kArmTimeout
 constexpr int kPerDword = 8, kWinLines = 400, kPreLines = 100, kSlotFirstLines = 300, kSlotWinLines = 400, kPosLines = 300,
               kSessionLines = 8000;
 constexpr size_t kFastBudget = static_cast<size_t>(96) << 20; // bytes of link regions in one fast pass
+constexpr size_t kGentleYieldBytes = static_cast<size_t>(4) << 20; // (2026-12-23 review phone[5]: the gentle scan's 1 ms yield, per 4 MB read)
 // The bone slots SetBones fills (BonesWanted's order).
 enum : int
 {
@@ -401,7 +419,8 @@ struct Prop
     bool havePos = false;
     // the browser's: methods tried this session (bit per method), the game's rewrites / frames per method
     unsigned tried = 0;
-    int triedRewrites[5] = {}, triedFrames[5] = {}, triedWrites[5] = {};
+    int triedRewrites[settings::kHandItemShowMethods] = {}, triedFrames[settings::kHandItemShowMethods] = {},
+        triedWrites[settings::kHandItemShowMethods] = {};
 };
 std::vector<Prop> g_props;
 std::unordered_map<uintptr_t, int> g_linkIndex; // link -> prop
@@ -557,10 +576,11 @@ struct Job
     std::vector<Region> regions;   // one pass over these (no fastUntil), or the fast passes'
     unsigned long long fastUntil = 0, startAt = 0; // startAt: the job waits until then (the window's whole pass at +1 s)
     std::shared_ptr<std::atomic<bool>> done, cancel;
+    std::shared_ptr<std::atomic<bool>> gentle; // (2026-12-23 review phone[5]) the inventory's scan for the phone screen: Throttle (null: full speed)
 };
 struct JobHandle
 {
-    std::shared_ptr<std::atomic<bool>> done, cancel;
+    std::shared_ptr<std::atomic<bool>> done, cancel, gentle;
     unsigned long long started = 0;
     bool Running() const { return done && !done->load(); }
     bool Finished() const { return done && done->load(); }
@@ -569,12 +589,49 @@ struct JobHandle
         if (cancel)
             cancel->store(true);
     }
+    // (2026-12-23 review phone[5]) a gentle scan at full speed from now on (a phone diagnostic waits on it: the arm's 9 s, v2's 30 s)
+    void Hurry()
+    {
+        if (gentle)
+            gentle->store(false);
+    }
 };
 std::mutex g_scanMutex;
 std::vector<Hit> g_scanOut;                    // found, not taken yet (under g_scanMutex)
 std::vector<std::pair<Region, int>> g_regions; // where links were found, how many (under g_scanMutex)
 std::atomic<unsigned long long> g_lastWholeMs{0};
+std::atomic<unsigned long long> g_lastWholeBytes{0}; // (2026-12-23 review phone[5]: what the last whole pass read, for its log line)
 void Publish(std::vector<Hit>& out);
+
+// THE GENTLE SCAN (2026-12-23 review phone[5]: with the default settings -- the phone screen on -- the inventory's whole-memory scan
+// runs once per level / respawn after the first wrist look, and it streamed GBs unthrottled; it must not hitch the game). Its
+// worker thread at THREAD_PRIORITY_IDLE (it runs on the cores the game leaves idle; at normal priority only while it holds
+// g_scanMutex, which the game thread takes every frame -- Publish) and 1 ms given up (Sleep(1)) every 4 MB read. The same regions:
+// committed private PAGE_READWRITE runs only (Scannable). Hurried (JobHandle::Hurry): normal priority, no yields. The scan thread's
+// own counts (one job per thread):
+thread_local unsigned long long t_readBytes = 0; // bytes read (the whole pass's log line)
+thread_local size_t t_sinceYield = 0;           // bytes read since the last yield
+thread_local bool t_idle = false;               // this thread at idle priority now
+void Throttle(const Job& j, size_t bytes)
+{
+    if (!j.gentle)
+        return;
+    if (!j.gentle->load(std::memory_order_relaxed))
+    {
+        if (t_idle) // (hurried: back to normal priority, no more yields)
+        {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+            t_idle = false;
+        }
+        return;
+    }
+    t_sinceYield += bytes;
+    if (t_sinceYield >= kGentleYieldBytes)
+    {
+        t_sinceYield = 0;
+        Sleep(1);
+    }
+}
 
 void ScanRun(uintptr_t base, size_t size, const Job& j, uint64_t* buf, std::unordered_set<uintptr_t>& seen, std::vector<Hit>& out)
 {
@@ -586,6 +643,8 @@ void ScanRun(uintptr_t base, size_t size, const Job& j, uint64_t* buf, std::unor
         const size_t bytes = static_cast<size_t>(std::min<uintptr_t>(chunk, base + size - at));
         if (!ReadBytes(at, buf, bytes))
             continue;
+        t_readBytes += bytes; // (2026-12-23 review phone[5]: counted for the log line; the gentle scan yields -- Throttle)
+        Throttle(j, bytes);
         for (size_t i = 0, n = bytes / 8; i < n; ++i)
         {
             const uint64_t v = buf[i];
@@ -664,27 +723,39 @@ void Publish(std::vector<Hit>& out)
         if (to > from)
             regs.push_back({from, static_cast<size_t>(to - from)});
     }
-    std::lock_guard<std::mutex> lock(g_scanMutex);
-    g_scanOut.insert(g_scanOut.end(), out.begin(), out.end());
-    for (const Region& r : regs)
+    // (2026-12-23 review phone[5]) the gentle scan takes the lock at normal priority: preempted at idle priority while holding it, it
+    // would keep the game thread's TakeScan waiting until a core went idle
+    const bool idle = t_idle;
+    if (idle)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     {
-        bool known = false;
-        for (auto& g : g_regions)
-            if (g.first == r)
-            {
-                ++g.second;
-                known = true;
-                break;
-            }
-        if (!known && g_regions.size() < 4096)
-            g_regions.push_back({r, 1});
+        std::lock_guard<std::mutex> lock(g_scanMutex);
+        g_scanOut.insert(g_scanOut.end(), out.begin(), out.end());
+        for (const Region& r : regs)
+        {
+            bool known = false;
+            for (auto& g : g_regions)
+                if (g.first == r)
+                {
+                    ++g.second;
+                    known = true;
+                    break;
+                }
+            if (!known && g_regions.size() < 4096)
+                g_regions.push_back({r, 1});
+        }
     }
+    if (idle)
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     out.clear();
 }
 // (2026-12-19 review: the window's whole-memory pass ran inside the fast passes' loop and blocked it for its 2-3.5 s -- the fast
 // passes covered only 0-1 s. It is a job of its own now (startAt +1 s), so the link regions are read every ~5 ms to +2 s.)
 void ScanThread(Job j)
 {
+    // (2026-12-23 review phone[5]: the gentle scan's thread at idle priority -- Throttle)
+    if (j.gentle && j.gentle->load())
+        t_idle = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) != FALSE;
     while (j.startAt && Now() < j.startAt && !j.cancel->load(std::memory_order_relaxed))
         Sleep(10);
     const size_t chunk = 0x100000;
@@ -696,9 +767,13 @@ void ScanThread(Job j)
         if (j.whole)
         {
             const unsigned long long t0 = Now();
+            t_readBytes = 0;
             PassWhole(j, buf, seen, out);
             if (!j.cancel->load(std::memory_order_relaxed))
+            {
                 g_lastWholeMs.store(Now() - t0);
+                g_lastWholeBytes.store(t_readBytes);
+            }
             Publish(out);
         }
         else if (!j.fastUntil && !j.regions.empty())
@@ -716,7 +791,7 @@ void ScanThread(Job j)
     }
     j.done->store(true);
 }
-JobHandle StartJob(bool whole, std::vector<Region> regions, unsigned long long fastMs, unsigned long long delayMs)
+JobHandle StartJob(bool whole, std::vector<Region> regions, unsigned long long fastMs, unsigned long long delayMs, bool gentle = false)
 {
     Job j;
     j.h[0] = g_ownerHandle;
@@ -728,9 +803,12 @@ JobHandle StartJob(bool whole, std::vector<Region> regions, unsigned long long f
     j.startAt = delayMs ? now + delayMs : 0;
     j.done = std::make_shared<std::atomic<bool>>(false);
     j.cancel = std::make_shared<std::atomic<bool>>(false);
+    if (gentle)
+        j.gentle = std::make_shared<std::atomic<bool>>(true); // (2026-12-23 review phone[5]: Throttle)
     JobHandle h;
     h.done = j.done;
     h.cancel = j.cancel;
+    h.gentle = j.gentle;
     h.started = now;
     std::thread(ScanThread, std::move(j)).detach();
     return h;
@@ -784,7 +862,22 @@ struct SlotObj
 {
     int prop = -1;
     char label[64] = "";
+    uintptr_t link = 0, ent = 0; // (2026-12-23 review: the prop's link / entity, for SlotCall's link check on vt+0x210)
+    uint32_t hash0 = 0;          // its link's bone hash when traced
 };
+// (2026-12-23 review) per prop, SlotCall's vt+0x210 follow-up: the hold-prop callback's own vt+0x210 call is 11BB590's bit-16
+// publish (still hidden = 1); the real show / hide is the NEXT vt+0x210 on the same prop in the same frame (SetHidden, reached by
+// a tail jump: the callback's frame is gone by then).
+struct SlotHide
+{
+    bool hashKnown = false;
+    uint32_t hash = 0;            // the link's bone hash at its last vt+0x210 call
+    int arg = -1;                 // the last vt+0x210 argument (-1 none)
+    unsigned long long cbAt = 0;  // a tagged (bit-16 publish) call: when, on which thread
+    unsigned long cbTid = 0;
+};
+std::unordered_map<int, SlotHide> g_slotHide; // (under g_slotMutex)
+int g_slotHideLines = 0;                      // lines logged for it past the window's / armed budget
 struct SlotSeen
 {
     unsigned long long last = 0;
@@ -950,6 +1043,9 @@ struct Where
     char scope = 'e'; // 'l' a field of the link, 'e' of the entity, 'c' of a component or what hangs off it
     uintptr_t comp = 0;
     uintptr_t chkAt = 0, chkVal = 0; // [chkAt] == chkVal
+    // (2026-12-23 review phone[1]) reached THROUGH the handle record chkVal: it must still be valid (int [chkVal+0xC] < 0) and still
+    // name this target at every write and put-back (HandleHolds) -- the record outlives what it points at
+    uintptr_t hObj = 0;
 };
 Where AtEntity() { return Where{}; }
 Where AtLink()
@@ -978,6 +1074,12 @@ struct WRec
     int size = 4;
     uint64_t mask = 0, want = 0, orig = 0;
     bool wrote = false;
+    // (2026-12-23 review phone[1]) dead: its handle record stopped holding the target -- dropped, never written or put back again
+    bool dead = false;
+    // (2026-12-23 review phone[3]) gateMask != 0 (phone watch v2's learnt fields): written only while (cur & gateMask) == gateVal --
+    // the learnt HIDDEN state -- and put back only from the value we wrote, to that state (never forced over another value the
+    // game holds there: a count, a state)
+    uint64_t gateMask = 0, gateVal = 0;
     Where at;
 };
 struct WriteSet
@@ -1011,13 +1113,14 @@ uint64_t GameValue(uintptr_t addr, int size, uint64_t cur, const WriteSet* other
     {
         const uintptr_t lo = std::max(addr, q.addr), hi = std::min(addr + static_cast<uintptr_t>(size), q.addr + static_cast<uintptr_t>(q.size));
         uint64_t qc = 0;
-        if (lo >= hi || !q.wrote || !ReadN(q.addr, q.size, &qc) || (qc & q.mask) != q.want)
+        if (lo >= hi || !q.wrote || q.dead || !ReadN(q.addr, q.size, &qc) || (qc & q.mask) != q.want)
             continue;
+        const uint64_t qo = q.gateMask ? q.gateVal : q.orig; // (2026-12-23 review phone[3]: a gated field's game value = its learnt hidden state)
         for (uintptr_t b = lo; b < hi; ++b)
         {
             const unsigned rs = static_cast<unsigned>(b - addr) * 8u, qs = static_cast<unsigned>(b - q.addr) * 8u;
             const uint64_t m = ((q.mask >> qs) & 0xFFull) << rs;
-            v = (v & ~m) | ((((q.orig >> qs) & 0xFFull) << rs) & m);
+            v = (v & ~m) | ((((qo >> qs) & 0xFFull) << rs) & m);
         }
     }
     return v;
@@ -1059,6 +1162,17 @@ bool Reachable(const WriteSet& s, const WRec& w, const Reach& r)
     uintptr_t v = 0;
     return !w.at.chkAt || (Read(w.at.chkAt, &v) && v == w.at.chkVal);
 }
+// (2026-12-23 review phone[1]) A field reached through a handle record (Where::hObj): the record still held at [chkAt], still valid
+// (int [rec+0xC] < 0) and still naming the target the set was built on. Checked before every write and every put-back; once it
+// fails the record is dropped (WRec::dead): the target may be freed or re-used -- nothing is written there again.
+bool HandleHolds(const Where& w)
+{
+    if (!w.hObj)
+        return true;
+    uintptr_t rec = 0, obj = 0;
+    int f = 0;
+    return Read(w.chkAt, &rec) && rec == w.chkVal && Read(rec + 0xC, &f) && f < 0 && Read(rec, &obj) && obj == w.hObj;
+}
 // Each frame: our value where it isn't (a later rewrite by the game counted). Records no longer reachable are skipped.
 void Apply(WriteSet& s, unsigned long long now)
 {
@@ -1067,8 +1181,17 @@ void Apply(WriteSet& s, unsigned long long now)
     for (WRec& r : s.w)
     {
         uint64_t cur = 0;
-        if (!Reachable(s, r, reach) || !ReadN(r.addr, r.size, &cur) || (cur & r.mask) == r.want)
+        if (r.dead || !Reachable(s, r, reach))
             continue;
+        if (!HandleHolds(r.at))
+        {
+            r.dead = true; // (2026-12-23 review phone[1]: dropped for good, nothing written)
+            continue;
+        }
+        if (!ReadN(r.addr, r.size, &cur) || (cur & r.mask) == r.want)
+            continue;
+        if (r.gateMask && (cur & r.gateMask) != r.gateVal)
+            continue; // (2026-12-23 review phone[3]: not in the learnt hidden state -- the game's other value there is left alone)
         if (r.wrote)
         {
             ++s.rewrites;
@@ -1091,9 +1214,14 @@ int Restore(WriteSet& s, WriteSet* other)
     for (WRec& r : s.w)
     {
         uint64_t cur = 0;
-        if (!r.wrote || !Reachable(s, r, reach) || !ReadN(r.addr, r.size, &cur))
+        // (2026-12-23 review phone[1]: a field through a handle record only while the record still holds its target -- else not put back)
+        if (!r.wrote || r.dead || !Reachable(s, r, reach) || !HandleHolds(r.at) || !ReadN(r.addr, r.size, &cur))
             continue;
-        if ((cur & r.mask) == r.want && WriteN(r.addr, r.size, (cur & ~r.mask) | (r.orig & r.mask)))
+        // (2026-12-23 review phone[3]) a gated field only from the value we wrote (its whole gated part) and back to the learnt hidden
+        // state -- the only value it ever replaced
+        const bool ours = r.gateMask ? (cur & r.gateMask) == (((r.gateVal & ~r.mask) | r.want) & r.gateMask) : (cur & r.mask) == r.want;
+        const uint64_t put = r.gateMask ? r.gateVal : r.orig;
+        if (ours && WriteN(r.addr, r.size, (cur & ~r.mask) | (put & r.mask)))
         {
             ++n;
             if (other)
@@ -1136,6 +1264,123 @@ void LearntRecs(const Prop& p, WriteSet& s, const WriteSet* other)
     }
 }
 
+// ---------------------------------------------------------------- PHONE WATCH V2's learnt fields (2026-12-23; the watch: below)
+// A field of the phone's own objects the game flipped while showing it and flipped back when hiding it. Kinds: 'e' entity, 'l' link,
+// 'm' a mesh component, 'n' its render node [comp+0x40], 'c' another component (by vtable), 'x' a sub-object one pointer away from
+// the entity ('e': the render proxy [e+0x128] among them) or from a component ('m' / 'c'), the pointer read again each time (and
+// checked before every write). Never the handle record / resource object, nor a sub-object another prop shares, nor past the
+// object's own bytes (the next known object's start). In memory only: a new player / level forgets them.
+// (2026-12-23 review phone[0] / [1] / [3]) Nor past the object's REAL size (V2RealSize); a field through a handle record only while
+// the record still holds its target (HandleHolds, every write and put-back); each written only from its learnt hidden state (the
+// WRec gate), never forced over another value the game holds there.
+struct V2Field
+{
+    char kind = 0, parent = 0; // parent: 'x' only ('e', 'm' or 'c')
+    int comp = -1;             // the component's index on the phone ('m' / 'n' / 'c' / 'x' under one)
+    uintptr_t compVt = 0;
+    uint32_t ptrOff = 0;       // 'x': the parent's field holding the pointer
+    bool handle = false;       // 'x': through a handle record ([[parent+ptrOff]] when its +0xC < 0)
+    uint32_t off = 0, mask = 0, shown = 0, hidden = 0;
+    char what[96] = "";
+};
+std::vector<V2Field> g_v2Learnt;
+int g_v2Gen = 0; // (++ each time g_v2Learnt changes: the show methods using it build again)
+
+// (2026-12-23 review phone[0]) An object's REAL size where it is known -- FUNCTION_MAP "Sizes" (adjacent allocations in the 15:56
+// list): pooled prop entity <= 0x1A0, mesh component 0x60, 468AF20 component <= 0x28, render node <= 0xD0, handle record 0x18. Past
+// it lie other heap objects (other props' records, nodes, entities), so it bounds what may be learnt, written and walked for
+// sub-object pointers. Size not known: only the bytes known to be its own -- the render proxy's +0x130 count / +0x1A8 nodes (0x1B0),
+// the animated owner's fields to +0xC40 (its 0x300 read), the clip sampler's owner at +0x148 (0x150) -- else 0x40. The kinds never
+// learnt (link, resource object) are not cut here.
+uint32_t V2RealSize(char kind, uintptr_t compVt, char parent, uint32_t ptrOff)
+{
+    const uintptr_t b = Base();
+    switch (kind)
+    {
+    case 'e': return 0x1A0u;
+    case 'm': return 0x60u;
+    case 'n': return 0xD0u;
+    case 'r': return 0x18u;
+    case 'c': return compVt == b + kPairVt ? 0x28u : compVt == b + kOwnerVt ? 0x300u : compVt == b + kClipVt ? 0x150u : 0x40u;
+    case 'x': return parent == 'e' && ptrOff == 0x128 ? 0x1B0u : 0x40u;
+    default: return 0xFFFFFFFFu;
+    }
+}
+
+// The sub-object at [base + ptrOff] (or through the handle record there), with its check: [chkAt] == chkVal.
+uintptr_t V2Sub(uintptr_t base, uint32_t ptrOff, bool handle, uintptr_t* chkVal)
+{
+    uintptr_t raw = 0;
+    if (!base || !Read(base + ptrOff, &raw) || !HeapPtr(raw))
+        return 0;
+    *chkVal = raw;
+    const uintptr_t sub = handle ? ResolveHandle(base + ptrOff) : raw;
+    return HeapPtr(sub) ? sub : 0;
+}
+// The learnt fields' writes on prop p (method "Learnt from watch v2"). How many fields could be placed.
+int V2LearntRecs(const Prop& p, WriteSet& s, const WriteSet* other)
+{
+    int placed = 0;
+    for (const V2Field& f : g_v2Learnt)
+    {
+        uintptr_t obj = 0;
+        Where at;
+        const Comp* c = nullptr;
+        if (f.kind == 'm' || f.kind == 'n' || f.kind == 'c' || (f.kind == 'x' && f.parent != 'e'))
+        {
+            // the component: the same index with the same vtable, else the first one with that vtable
+            if (f.comp >= 0 && f.comp < p.nComps && p.c[f.comp].vt == f.compVt)
+                c = &p.c[f.comp];
+            for (int k = 0; !c && k < p.nComps; ++k)
+                if (p.c[k].vt == f.compVt)
+                    c = &p.c[k];
+            if (!c)
+                continue;
+        }
+        if (f.off + 4 > V2RealSize(f.kind, f.compVt, f.parent, f.ptrOff))
+            continue; // (2026-12-23 review phone[0]: never past the object's real size)
+        switch (f.kind)
+        {
+        case 'e': obj = p.ent; at = AtEntity(); break;
+        case 'l': obj = p.link; at = AtLink(); break;
+        case 'm':
+        case 'c': obj = c->at; at = AtComp(*c); break;
+        case 'n':
+            obj = c->node;
+            at = AtNode(*c);
+            break;
+        case 'x':
+        {
+            uintptr_t chk = 0;
+            const uintptr_t base = f.parent == 'e' ? p.ent : c->at;
+            obj = V2Sub(base, f.ptrOff, f.handle, &chk);
+            at = f.parent == 'e' ? AtEntity() : AtComp(*c);
+            at.chkAt = base + f.ptrOff;
+            at.chkVal = chk;
+            if (f.handle)
+                at.hObj = obj; // (2026-12-23 review phone[1]: the record re-checked against this target at every write / put-back)
+            break;
+        }
+        default: break;
+        }
+        if (!obj)
+            continue;
+        const size_t before = s.w.size();
+        AddRec(s, obj + f.off, 4, f.mask, f.shown, at, other);
+        if (s.w.size() > before)
+        {
+            // (2026-12-23 review phone[3]) written only from the learnt HIDDEN state: the whole dword for a small int (a count or a
+            // state holding another value then is never forced), the learnt bits of a flag word
+            WRec& r = s.w.back();
+            const bool small = f.hidden < 0x10000u && (f.hidden ^ f.mask) < 0x10000u;
+            r.gateMask = small ? 0xFFFFFFFFull : static_cast<uint64_t>(f.mask);
+            r.gateVal = f.hidden & r.gateMask;
+        }
+        ++placed;
+    }
+    return placed;
+}
+
 // ---------------------------------------------------------------- bones (from the frame callback)
 void WantBones(int testA, int testB)
 {
@@ -1163,7 +1408,8 @@ unsigned long long SetDrive(const DriveReq& r)
 {
     std::lock_guard<std::mutex> lock(g_driveMutex);
     const bool same = g_driveReq.mode == r.mode && g_driveReq.bone == r.bone && g_driveReq.ent == r.ent && g_driveReq.owner == r.owner &&
-                      g_driveReq.anchor == r.anchor && g_driveReq.anchor2 == r.anchor2 && !memcmp(g_driveReq.off, r.off, sizeof(r.off));
+                      g_driveReq.anchor == r.anchor && g_driveReq.anchor2 == r.anchor2 && !memcmp(g_driveReq.off, r.off, sizeof(r.off)) &&
+                      !memcmp(g_driveReq.offQ, r.offQ, sizeof(r.offQ)); // (PHONE SCREEN, 2026-12-23: its rotation too)
     if (!same || g_driveReq.mode == kDriveNone)
     {
         g_driveReq = r;
@@ -1219,6 +1465,9 @@ int TraceComps(int i, int* already, int* refused)
             std::lock_guard<std::mutex> lock(g_slotMutex);
             SlotObj o;
             o.prop = i;
+            o.link = p.link;
+            o.ent = p.ent;
+            o.hash0 = p.hash;
             if (c.vt == Base() + kMeshVt)
                 snprintf(o.label, sizeof(o.label), "mesh[%d] %llX", k, static_cast<unsigned long long>(c.id));
             else
@@ -1370,6 +1619,7 @@ void UntraceProps()
         std::lock_guard<std::mutex> lock(g_slotMutex);
         g_slotObjs.clear();
         g_slotSeen.clear();
+        g_slotHide.clear();
     }
     std::vector<uintptr_t> live;
     int left = 0;
@@ -1397,6 +1647,7 @@ void ForgetTrace()
     std::lock_guard<std::mutex> lock(g_slotMutex);
     g_slotObjs.clear();
     g_slotSeen.clear();
+    g_slotHide.clear();
 }
 
 // ---------------------------------------------------------------- the per-frame diff
@@ -1786,6 +2037,7 @@ void ResetWatchData()
         s.clear();
     std::fill(g_slotShowArg.begin(), g_slotShowArg.end(), -1);
     g_slotFirstLogs = g_slotWinLogs = 0;
+    g_slotHideLines = 0;
 }
 void Arm(const char* why, unsigned long long now)
 {
@@ -2295,14 +2547,22 @@ void WatchStep(unsigned long long now, unsigned buttons)
 // ---------------------------------------------------------------- the hand item browser
 // THE INVENTORY: one whole-memory scan per owner handle while the watch or the browser is on (the browser's list; the watch's arm
 // then re-reads only the link regions -- ms, not the whole memory's seconds while you stand at the prompt).
-void Inventory(unsigned long long now)
+// (2026-12-23 review phone[5]) need = PhoneScanWanted(): the phone screen being on (the default) no longer starts it by itself --
+// only once the phone is needed; never re-run for the same owner handle (no timed re-scans).
+// (2026-12-23 review phone[5], finished) for the phone screen alone it is THE GENTLE SCAN (Throttle: idle priority, 1 ms given up
+// every 4 MB -- longer, but it can't hitch the game); hurry = PhoneDiagnostic(): a phone diagnostic waits on it -- full speed, as
+// before (and a gentle one under way is hurried).
+void Inventory(unsigned long long now, bool need, bool hurry)
 {
-    if (g_ownerHandle && g_b.scannedFor != g_ownerHandle && !g_b.scan.Running() && g_w.phase == kOff)
+    if (need && g_ownerHandle && g_b.scannedFor != g_ownerHandle && !g_b.scan.Running() && g_w.phase == kOff)
     {
-        g_b.scan = StartJob(true, {}, 0, 0);
+        g_b.scan = StartJob(true, {}, 0, 0, !hurry);
         g_b.scannedFor = g_ownerHandle;
-        Line("hand items: scanning the memory for the links to the owner (a few seconds)");
+        Line("hand items: scanning the memory for the links to the owner (%s)",
+             hurry ? "a few seconds" : "in the background: idle priority, 1 ms given up every 4 MB read -- a few seconds or more");
     }
+    else if (hurry && g_b.scan.Running())
+        g_b.scan.Hurry();
     TakeScan(now);
     if (g_b.scan.Finished())
     {
@@ -2311,7 +2571,9 @@ void Inventory(unsigned long long now)
         for (Prop& p : g_props)
             if (!p.gone && !LinkValid(p))
                 p.gone = true;
-        Line("hand items: the scan found %zu link(s) (%llu ms for the whole memory)", g_props.size(), g_lastWholeMs.load());
+        const unsigned long long bytes = g_lastWholeBytes.load();
+        Line("hand items: the scan found %zu link(s) (%llu ms for the whole memory: %llu MB, %llu pages read)", g_props.size(), g_lastWholeMs.load(),
+             bytes >> 20, bytes >> 12);
     }
 }
 bool IsItem(const Prop& p) { return p.type == 2 && p.onOwner && !IsGun(p); } // (the weapon in your hands left out -- 2026-12-19 review)
@@ -2441,6 +2703,28 @@ bool BuildShow(int method, const Prop& p, WriteSet& ws, char* what, size_t n, co
         LearntRecs(p, ws, other);
         snprintf(what, n, "the learnt field %s on %zu object(s)", g_learnt.what, ws.w.size());
         break;
+    case 5: // (2026-12-23, PHONE VISIBILITY) the entity's own hidden bit +0xB0 bit 7 cleared (static: SetHidden GRB.exe+11BB510)
+    {
+        // (2026-12-23 later: no dirty bit makes the game republish it -- the render-update record's hidden bit is written only inside
+        // the setters' publish calls 117DD10 / 117DC50; FUNCTION_MAP.md "Render-update records: no dirty bit". Kept as a data probe.)
+        uint32_t v = 0;
+        Read(p.ent + 0xB0, &v);
+        AddRec(ws, p.ent + 0xB0, 4, 0x80u, 0, AtEntity(), other);
+        snprintf(what, n, "entity +0xB0 bit 7 (hidden) cleared (was %s; +0xB0 %08X; bit 16, the parent's hidden, %s)", (v & 0x80u) ? "set" : "clear", v,
+                 (v & 0x10000u) ? "SET -- still hidden through it" : "clear");
+        break;
+    }
+    case 6: // (2026-12-23) PHONE WATCH V2's learnt fields
+    {
+        if (g_v2Learnt.empty())
+        {
+            snprintf(what, n, "nothing learnt yet (Phone watch v2: arm, do an intel investigate)");
+            return false;
+        }
+        const int placed = V2LearntRecs(p, ws, other);
+        snprintf(what, n, "%d of %zu field(s) phone watch v2 learnt placed on this item", placed, g_v2Learnt.size());
+        break;
+    }
     default:
         snprintf(what, n, "identify only");
         return false;
@@ -2457,7 +2741,7 @@ void RestoreBrowser(const char* why)
     {
         const int back = SafeRestore(g_b.show, &g_t.ws);
         if (g_b.num > 0)
-            Line("hand item %d: %s put back (%d field(s); %s)", g_b.num, settings::kHandItemShowNames[std::clamp(g_b.method, 0, 4)], back, why);
+            Line("hand item %d: %s put back (%d field(s); %s)", g_b.num, settings::kHandItemShowNames[std::clamp(g_b.method, 0, settings::kHandItemShowMethods - 1)], back, why);
     }
     g_b.reported = false;
 }
@@ -2547,10 +2831,10 @@ void BrowserStep(unsigned long long now)
         g_b.method = -1;
     }
     // THE SHOW METHOD: written every frame while selected; the game's rewrites in the first 1 s reported once.
-    const int method = std::clamp(settings::kHandItemShow, 0, 4);
-    if (method == 4 && g_b.method == 4 && g_b.learntGen != g_learntGen)
+    const int method = std::clamp(settings::kHandItemShow, 0, settings::kHandItemShowMethods - 1);
+    if (((method == 4 && g_b.method == 4) || (method == 6 && g_b.method == 6)) && g_b.learntGen != g_learntGen + (g_v2Gen << 16))
     {
-        RestoreBrowser("a new field was learnt"); // (built again below -- 2026-12-19 review)
+        RestoreBrowser("a new field was learnt"); // (built again below -- 2026-12-19 review; 2026-12-23: phone watch v2's too)
         g_b.method = -1;
     }
     if (method != g_b.method)
@@ -2560,7 +2844,7 @@ void BrowserStep(unsigned long long now)
         g_b.reported = false;
         if (method && live)
         {
-            g_b.learntGen = g_learntGen;
+            g_b.learntGen = g_learntGen + (g_v2Gen << 16);
             if (BuildShow(method, p, g_b.show, g_b.showWhat, sizeof(g_b.showWhat), &g_t.ws))
             {
                 g_b.show.prop = pi;
@@ -2868,6 +3152,1619 @@ void TestStep(unsigned long long now, unsigned buttons)
         EndTest("3 s");
 }
 
+// ---------------------------------------------------------------- PHONE SCREEN (2026-12-23)
+// User: "solve for that camera as the screen holder" (the phone from the intel INVESTIGATE). The 12-23 12:45 phone watch named it:
+// prop #22 = mesh id 18196D0A60A, pooled on Prop_LeftHand (104) at rest and re-linked to Prop_RightHand (404) by the investigate;
+// T1 (its render node's +0x84 bit 31 set: shown, the game rewrote it 0 times in 264 frames) and T2 (its link bone driven at point 6:
+// the node 0.000 m from the target over 257 frames) both held. T3 (link +0x50) moved it 0.100 m; T4's re-point did NOT move it (the
+// node stayed 0.000 m from the old bone), so only T1 + T2 are used here. Heap writes only (the WriteSet rules), no game call:
+//  - FOUND by its mesh id among the inventory scan's hand items (the whole-memory scan once per owner handle; a new player /
+//    level forgets everything and scans again). The watch's learnt candidate's mesh id counts too. (2026-12-23 review phone[5]:
+//    the scan starts only once the phone is needed -- PhoneScanWanted: the wrist screen showing or "Phone: always shown", in game,
+//    or a phone diagnostic -- and is never repeated on a timer: not found, the "Write hand item list" button or a new player /
+//    level scans again. Without a diagnostic it is the gentle scan -- idle priority, 1 ms given up every 4 MB: Throttle.)
+//  - SHOWN by T1's write (BuildShow method 1, render node +0x84 bit 31 on each of its meshes) while the wrist screen shows
+//    (vrhud::WristShown: the panel up with a picture -- the game HUD panel stamps it too), or always with "Phone: always shown".
+//  - PLACED by T2's mechanism, the drive at point 6 (game.cpp PhoneDrivePoint6, mode kDriveCtrl): its link bone -- whichever hand's
+//    prop bone the game left it on -- onto the off controller x the wrist screen's offset (vrhud::WristPanelOffset, the formula the
+//    overlay is placed with, OpenVR -> rig axes as PanelGrabBox) x the calibration ("Phone right / behind / up / turn / tilt / roll":
+//    the phone in the screen's own frame, x right, y into the screen, z up). So its screen face is where the panel is. That bone's
+//    other links (pooled, hidden items) ride along for the frame; any shown one on it is logged once.
+//    (2026-12-23, PHONE RIDES THE FOREARM, settings.h kPhoneForearmTwist; user: "The only axis it should follow is what I would guess
+//    is the roll"): the "controller" there is the HOLDER when one is fresh -- the off arm's IK'd forearm at the wrist with only the
+//    controller's twist about its long axis (game.cpp ForearmTwistPoint6); vrhud puts the screen on the same holder.
+//  - GIVEN BACK to the game (both put back / cleared, nothing written) while the game uses it: any running action that isn't
+//    locomotion, crouch, reload or a weapon swap (an interaction, an item use, the investigate's unnamed classes), for 1.5 s after,
+//    and whenever its link moves to another bone (the investigate re-links it); also while the phone watch is armed, a T1-T4 test
+//    runs or the hand item browser holds it. (2026-12-23 review phone[2]: given back BEFORE the browser or a test builds its set on
+//    it -- PhoneYieldFirst -- so they never take our written value for the game's original.)
+//    (2026-12-23 later, review PHONE 1) Only an action that TAKES THE PHONE leaves it to the game (PhoneTrack: its link moved, the
+//    game shows it during an action, or shows it off its rest bone); any other action (doors, looting, healing, takedowns, ladders,
+//    vehicles) only withdraws our show -- with our own hide call under method 5 -- and a menu / third person / not on foot always
+//    hides ours, the game holding the phone or not.
+constexpr uint64_t kPhoneMeshId = 0x18196D0A60Aull;
+constexpr uint32_t kPhoneKeepClasses[] = {0x4845940, 0x4A39150, 0x4A39D90, 0x4A3A670, // ACTION WATCH's noise
+                                          0x4A32F18, 0x484B350, 0x484B208, 0x484B490, // jump / vault, prone
+                                          0x484E0F8, 0x484E860, 0x484F2A8, 0x4A39938}; // reload, holster, draw, crouch / stand
+constexpr unsigned long long kPhoneBusyHoldMs = 1500, kPhoneLogMs = 10000; // (2026-12-23 review phone[5]: the 60 s re-scans removed)
+constexpr int kPhoneLogCap = 300;
+// (2026-12-23 later, review PHONE 7) "the game hid it by itself" re-shows: at most this many for one phone (a new phone / player /
+// level starts again), each at least kPhoneReshowGapMs apart
+constexpr int kPhoneReshowCap = 8;
+constexpr unsigned long long kPhoneReshowGapMs = 2000;
+// (2026-12-23 later, review PHONE 5) What the phone screen wants of the game-call side this frame: kPcNone = leave it (the game holds
+// the phone), kPcShown = our show in force, kPcHidden = ours (or the game's show left over after it gave the phone back) withdrawn.
+enum : int
+{
+    kPcNone = 0,
+    kPcShown = 1,
+    kPcHidden = 2,
+};
+// The phone as found (frozen then): GameCalls re-reads each of these LIVE before every call (PcStillThePhone, review PHONE 6).
+struct PcId
+{
+    uintptr_t ent = 0, link = 0, meshComp = 0; // the entity, its link, its first mesh component
+    uint64_t meshId = 0;                       // [[meshComp+0x38]+0x10] when found
+    int type = 0;                              // the link's +0x08
+    int nComps = 0;
+    uintptr_t comps[kMaxComps] = {};           // the entity's components when found (each must still be listed)
+};
+struct PhoneScreen
+{
+    int prop = -1;
+    PcId id; // (2026-12-23 later: the identity GameCalls checks; set with prop)
+    uintptr_t ent = 0, link = 0;
+    uint64_t meshId = 0;
+    uint32_t hash = 0;          // the link's bone hash when last seen
+    WriteSet show;
+    unsigned long long driveId = 0, busyUntil = 0, logAt = 0, shownSince = 0;
+    int frames = 0;
+    bool shown = false, notFoundLogged = false, othersLogged = false;
+    uint32_t busyClass = 0;
+    int method = -1, v2Gen = -1; // (2026-12-23, PHONE SHOW METHOD: the method / learnt generation the show set was built with)
+    // (2026-12-23, PHONE: GAME'S OWN SHOW) gameOwns = the game took the phone itself (PhoneTrack: its link moved, or it shows it
+    // during an action / off its rest bone): nothing driven, nothing called while it holds it unless a menu / third person / not on
+    // foot hides ours; restHash = its link's bone when found (and where the game left it at each give-back).
+    // (2026-12-23 later, review PHONE 1-7) The game calls are no longer made here: the phone screen only WANTS a state (want / why,
+    // published by PcPublish at the end of each Step) and phonewatch::GameCalls -- stereo.cpp's frame callback, after FrameUpdate, no
+    // lock of ours held -- makes them and owns what is in force (g_pcs).
+    bool gameOwns = false;
+    uint32_t restHash = 0;
+    int want = kPcHidden;      // what the game-call side should make of the phone this frame
+    const char* wantWhy = "";  // (a string literal)
+    unsigned long long reshowAt = 0, actionUntil = 0, actionAt = 0; // re-show no sooner than; an action's hold; the last non-noise action
+    int reshows = 0;           // "the game hid it by itself" re-shows for this phone (kPhoneReshowCap)
+    bool reshowCapLogged = false;
+};
+PhoneScreen g_ps;
+int g_psLogs = 0;
+// (2026-12-23, PHONE: GAME'S OWN SHOW) every game call logged, at most kPhoneCallLogCap lines a session (an atomic count: the calls
+// are logged from GameCalls, the rest from Step -- both the game thread, but a Present-driven Step may run on another)
+constexpr int kPhoneCallLogCap = 200;
+std::atomic<int> g_psCallLogs{0};
+#define PS_CALL_LOG(...)                                                                                                                 \
+    do                                                                                                                                   \
+    {                                                                                                                                    \
+        const int psN_ = g_psCallLogs.fetch_add(1, std::memory_order_relaxed);                                                         \
+        if (psN_ < kPhoneCallLogCap)                                                                                                     \
+            BPVR_LOG(__VA_ARGS__);                                                                                                       \
+        else if (psN_ == kPhoneCallLogCap)                                                                                               \
+            BPVR_LOG("phone screen: %d game calls logged -- no more call lines this session", kPhoneCallLogCap);                         \
+    } while (0)
+#define PS_LOG(...)                                                                                                                      \
+    do                                                                                                                                   \
+    {                                                                                                                                    \
+        if (g_psLogs++ < kPhoneLogCap)                                                                                                   \
+            BPVR_LOG(__VA_ARGS__);                                                                                                       \
+    } while (0)
+
+void PsQMul(const float a[4], const float b[4], float o[4])
+{
+    o[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    o[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    o[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    o[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
+void PsQRot(const float q[4], const float v[3], float o[3])
+{
+    const float p[4] = {v[0], v[1], v[2], 0.0f}, c[4] = {-q[0], -q[1], -q[2], q[3]};
+    float t[4], r[4];
+    PsQMul(q, p, t);
+    PsQMul(t, c, r);
+    o[0] = r[0];
+    o[1] = r[1];
+    o[2] = r[2];
+}
+// The phone's pose in the off controller's own frame (rig axes, metres): the wrist screen's offset (vrhud's one formula) x the
+// calibration in the screen's frame (rig: x right, y into the screen, z up) -- turn about z, tilt about x, roll about y.
+void PhoneOffset(int side, float pos[3], float rot[4])
+{
+    float op[3], oq[4], wM = 0.0f, hM = 0.0f, pr[3], qr[4];
+    vrhud::WristPanelOffset(side, op, oq, &wM, &hM);
+    vrhud::OpenVrToRig(op, oq, pr, qr);
+    constexpr float kHalfDeg = 3.14159265f / 360.0f;
+    const float qz[4] = {0.0f, 0.0f, std::sin(settings::kPhoneScreenYawDeg * kHalfDeg), std::cos(settings::kPhoneScreenYawDeg * kHalfDeg)};
+    const float qx[4] = {std::sin(settings::kPhoneScreenTiltDeg * kHalfDeg), 0.0f, 0.0f, std::cos(settings::kPhoneScreenTiltDeg * kHalfDeg)};
+    const float qy[4] = {0.0f, std::sin(settings::kPhoneScreenRollDeg * kHalfDeg), 0.0f, std::cos(settings::kPhoneScreenRollDeg * kHalfDeg)};
+    float t[4], cal[4];
+    PsQMul(qz, qx, t);
+    PsQMul(t, qy, cal);
+    const float calP[3] = {settings::kPhoneScreenCm[0] * 0.01f, settings::kPhoneScreenCm[1] * 0.01f, settings::kPhoneScreenCm[2] * 0.01f};
+    float d[3];
+    PsQRot(qr, calP, d);
+    for (int k = 0; k < 3; ++k)
+        pos[k] = pr[k] + d[k];
+    PsQMul(qr, cal, rot);
+    const float n = std::sqrt(rot[0] * rot[0] + rot[1] * rot[1] + rot[2] * rot[2] + rot[3] * rot[3]);
+    if (n > 1e-6f)
+        for (int k = 0; k < 4; ++k)
+            rot[k] /= n;
+}
+// ---- (2026-12-23, PHONE: GAME'S OWN SHOW; user: "allow the call") the game's own SetHidden on the phone ----
+// (2026-12-23 later, review PHONE 5 -- the house rule of review F1: game calls outside every lock of ours) Step runs in stereo's
+// FrameUpdate under its g_stateMutex, so it only WANTS a state (PcWant); PcPublish copies the frame's wish into g_pcReq (g_pcMutex, a
+// leaf: one struct copy, nothing called under it). GameCalls -- stereo.cpp HookSlot10 right after FrameUpdate returned, as
+// hudsrc::GameCalls: the game thread, no lock of ours held, never the Present path -- takes the latest wish, re-validates the phone
+// LIVE and makes the calls; it alone owns what is in force (g_pcs) and publishes it (atomics) for the next Step. A wish is a LEVEL,
+// not an edge: "not now" (0) is tried again at the next frame callback, so a hide is never lost to a Present-driven frame (review
+// PHONE 4), and Step keeps running while anything of ours is in force or the game holds the phone (Wanted).
+struct PcReq
+{
+    PcId id;                    // the phone Step names (all 0: none -- what is in force on the old one is withdrawn)
+    int want = kPcNone;
+    const char* why = "";       // (a string literal)
+    uintptr_t gunEnt = 0;       // the weapon in the hands this frame (never called on)
+    unsigned forgetGen = 0;     // ++: forget what is in force WITHOUT a call (a new player / level, no body: the entity may be freed)
+    const char* forgetWhy = ""; // (a string literal)
+    unsigned takeGen = 0;       // ++: the game took the phone (our show's state read again before the next show)
+    unsigned doneGen = 0;       // ++: the game gave it back (its own show left over: hidden by the next hide, kept by a show)
+    unsigned reshowSeq = 0;     // ++: Step saw the game hide it by itself under our show (our show made again)
+};
+std::mutex g_pcMutex; // (leaf: g_pcReq copies only)
+PcReq g_pcReq;        // (under g_pcMutex)
+std::atomic<bool> g_pcPending{false};  // a wish not taken yet (GameCalls idle otherwise: one atomic exchange)
+std::atomic<bool> g_pcOurs{false};     // (GameCalls) our show is in force and checked: the phone shown by our call
+std::atomic<bool> g_pcInForce{false};  // (GameCalls) our SetHidden(phone, 0) or 11BB590(phone, 0) is in force, checked or not
+std::atomic<bool> g_pcHold{false};     // (GameCalls) in force, or a left-over show still to hide: Step must keep running
+std::atomic<bool> g_psOwns{false};     // (Step) the game holds the phone: Step must keep running to see it give it back
+unsigned g_pcForgetGen = 0, g_pcTakeGen = 0, g_pcDoneGen = 0, g_pcReshowSeq = 0; // (Step's; never reset -- GameCalls compares them)
+const char* g_pcForgetWhy = "";
+// GameCalls' own (the game thread's frame callback only)
+struct PcState
+{
+    PcId id;               // the phone what is in force is on
+    bool ours = false;     // our SetHidden(phone, 0) is in force (or the phone was already shown when we wanted it shown)
+    bool bit16 = false;    // our 11BB590(phone, 0) cleared +0xB0 bit 16 (put back by 11BB590(phone, 1) at our hide)
+    bool stale = false;    // the game had the phone (or hid it by itself) since: its bits read again before the next show
+    bool leftover = false; // the game gave it back: a shown phone is hidden by the next hide even with nothing of ours in force
+    unsigned forgetGen = 0, takeGen = 0, doneGen = 0, reshowSeq = 0;
+};
+PcState g_pcs;
+
+// The phone is still the phone, every field read LIVE (review PHONE 6: no cached value compared with another): the link still names
+// the entity and the entity the link, the link's type, the entity class GRB.exe+46A1368, each component it had when found still
+// listed, its first mesh component still a mesh (vtable GRB.exe+45E2BD0) with the same mesh id [[c+0x38]+0x10], not the weapon in
+// the hands. Before EVERY game call -- never a call on a stale pointer (PwCallHidden checks the entity's vtable once more).
+bool PcStillThePhone(const PcId& id, uintptr_t gunEnt)
+{
+    if (!id.ent || !id.link || !id.meshComp || (gunEnt && id.ent == gunEnt))
+        return false;
+    uintptr_t node = 0, back = 0, rec = 0;
+    int type = 0;
+    uint64_t mesh = 0;
+    if (!Read(id.link, &node) || node != id.ent || !Read(id.ent + 0x10, &back) || back != id.link || !Read(id.link + 0x08, &type) || type != id.type)
+        return false;
+    if (GameVt(id.ent) != Base() + kEntityVt)
+        return false;
+    for (int k = 0; k < id.nComps; ++k)
+        if (!EntityHolds(id.ent, id.comps[k]))
+            return false;
+    return GameVt(id.meshComp) == Base() + kMeshVt && Read(id.meshComp + 0x38, &rec) && rec && Read(rec + 0x10, &mesh) && mesh == id.meshId;
+}
+bool PcSame(const PcId& a, const PcId& b) { return a.ent == b.ent && a.link == b.link; }
+// One game call (game.cpp PwCallHidden; which 0 = SetHidden GRB.exe+11BB510, 1 = GRB.exe+11BB590), logged with +0xB0 before / after.
+// 1 called, 0 not now (tried again at the next frame callback), -1 refused (logged once). GameCalls only.
+int PhoneGameCall(uintptr_t ent, int which, bool hidden, const char* what, const char* why)
+{
+    uint64_t before = 0, after = 0;
+    Read(ent + 0xB0, &before);
+    const char* err = nullptr;
+    const int r = game::PwCallHidden(which, ent, hidden, &err);
+    if (r > 0)
+    {
+        Read(ent + 0xB0, &after);
+        PS_CALL_LOG("phone screen: %s(phone %p, %d) -- game's own %s (%s); entity +0xB0 %llX -> %llX (bit 7 hidden %s, bit 16 parent-hidden %s)",
+                    which ? "11BB590" : "SetHidden", reinterpret_cast<void*>(ent), hidden ? 1 : 0, what, why, static_cast<unsigned long long>(before),
+                    static_cast<unsigned long long>(after), (after & 0x80u) ? "set" : "clear", (after & 0x10000u) ? "set" : "clear");
+        return 1;
+    }
+    static bool refusedLogged = false, notNowLogged = false;
+    if (r < 0 && !refusedLogged)
+    {
+        refusedLogged = true;
+        PS_CALL_LOG("phone screen: %s(phone %p, %d) NOT called -- %s", which ? "11BB590" : "SetHidden", reinterpret_cast<void*>(ent), hidden ? 1 : 0, err);
+    }
+    else if (r == 0 && !notNowLogged)
+    {
+        notNowLogged = true;
+        PS_CALL_LOG("phone screen: %s(phone, %d) postponed -- %s (tried again at the next frame callback; logged once)", which ? "11BB590" : "SetHidden",
+                    hidden ? 1 : 0, err);
+    }
+    return r;
+}
+// SHOW, as the hold-prop event callback GRB.exe+22E48E0 does: 11BB590(phone, 0) while +0xB0 bit 16 is set, then SetHidden(phone, 0)
+// while bit 7 is set -- each only when its bit needs it (state changes only). In force and not stale: nothing read, nothing called.
+// 1 in force, 0 not now, -1 not the phone / refused (nothing marked; Step's next wish decides again). GameCalls only.
+int PcShow(const char* why, uintptr_t gunEnt)
+{
+    if (g_pcs.ours && !g_pcs.stale)
+        return 1;
+    uint64_t b0 = 0;
+    if (!PcStillThePhone(g_pcs.id, gunEnt) || !Read(g_pcs.id.ent + 0xB0, &b0))
+        return -1;
+    if (b0 & 0x10000u)
+    {
+        const int r = PhoneGameCall(g_pcs.id.ent, 1, false, "show (bit 16, hidden through the parent, cleared)", why);
+        if (r <= 0)
+            return r;
+        g_pcs.bit16 = true;
+    }
+    if (b0 & 0x80u)
+    {
+        const int r = PhoneGameCall(g_pcs.id.ent, 0, false, "show", why);
+        if (r <= 0)
+            return r;
+    }
+    else if (!g_pcs.ours && !(b0 & 0x10000u))
+        PS_CALL_LOG("phone screen: the phone is already shown (+0xB0 %llX: the game's show left over) -- kept as our show, nothing called (%s)",
+                    static_cast<unsigned long long>(b0), why);
+    g_pcs.ours = true;
+    g_pcs.stale = g_pcs.leftover = false;
+    return 1;
+}
+// HIDE, the game's own end order: 11BB590(phone, 1) where we cleared bit 16 and it is still clear, then SetHidden(phone, 1) where our
+// show -- or the game's show left over after it gave the phone back -- is in force and the phone shows (review PHONE 3). The phone no
+// longer the phone: nothing called, everything forgotten; a refused call forgets it too. 1 done (or nothing to do), 0 not now (kept,
+// tried again), -1 forgotten. GameCalls only.
+int PcHide(const char* why, uintptr_t gunEnt)
+{
+    if (!g_pcs.ours && !g_pcs.bit16 && !g_pcs.leftover)
+        return 1;
+    uint64_t b0 = 0;
+    if (!PcStillThePhone(g_pcs.id, gunEnt) || !Read(g_pcs.id.ent + 0xB0, &b0))
+    {
+        if (g_pcs.ours || g_pcs.bit16)
+            PS_CALL_LOG("phone screen: not hidden by a game call (%s) -- the link no longer holds the same phone entity: our show forgotten, nothing called", why);
+        g_pcs.ours = g_pcs.bit16 = g_pcs.stale = g_pcs.leftover = false;
+        return -1;
+    }
+    if (g_pcs.bit16 && !(b0 & 0x10000u))
+    {
+        const int r = PhoneGameCall(g_pcs.id.ent, 1, true, "hide (bit 16 put back)", why);
+        if (r == 0)
+            return 0;
+    }
+    g_pcs.bit16 = false;
+    if ((g_pcs.ours && !(b0 & 0x80u)) || (!g_pcs.ours && g_pcs.leftover && !(b0 & 0x10080u)))
+    {
+        const int r = PhoneGameCall(g_pcs.id.ent, 0, true, g_pcs.ours ? "hide" : "hide (the game's show left over after it gave the phone back)", why);
+        if (r == 0)
+            return 0;
+    }
+    g_pcs.ours = g_pcs.stale = g_pcs.leftover = false;
+    return 1;
+}
+// (Step) the frame's wish for the game-call side; the last one made in a Step is the one published
+void PcWant(int want, const char* why)
+{
+    g_ps.want = want;
+    g_ps.wantWhy = why ? why : "";
+}
+// (Step) forget what is in force WITHOUT a call (the entity may be freed: a new player / level, no body)
+void PcForget(const char* why)
+{
+    ++g_pcForgetGen;
+    g_pcForgetWhy = why;
+}
+// (Step, at the end of every Step) the frame's wish published for GameCalls -- a level: the latest wins.
+void PcPublish()
+{
+    PcReq r;
+    if (g_ps.prop >= 0)
+        r.id = g_ps.id;
+    r.want = g_ps.prop >= 0 ? g_ps.want : kPcHidden;
+    r.why = g_ps.prop >= 0 ? g_ps.wantWhy : "the phone screen has no phone";
+    r.gunEnt = g_ctx.gunEnt;
+    r.forgetGen = g_pcForgetGen;
+    r.forgetWhy = g_pcForgetWhy;
+    r.takeGen = g_pcTakeGen;
+    r.doneGen = g_pcDoneGen;
+    r.reshowSeq = g_pcReshowSeq;
+    {
+        std::lock_guard<std::mutex> lock(g_pcMutex);
+        g_pcReq = r;
+    }
+    g_psOwns.store(g_ps.gameOwns, std::memory_order_relaxed);
+    g_pcPending.store(true, std::memory_order_release);
+}
+
+// Nothing of ours left on the phone: the drive cleared, the shown bit put back where ours is still there (the game's own value
+// kept where it rewrote it).
+// (2026-12-23, PHONE: GAME'S OWN SHOW) and the game-call side's wish for the frame (PcWant; GameCalls acts on it after FrameUpdate):
+// kPcHidden = our SetHidden show withdrawn by the game's own hide (and a show the game left over after giving the phone back);
+// kPcNone = the game holds the phone (PhoneTrack): nothing called -- it shows / hides it itself; once it gives it back the step
+// decides again (shown again by our call, or hidden by it) BEFORE anything is forgotten (review PHONE 3).
+void PhoneHide(const char* why, int want = kPcHidden)
+{
+    if (g_ps.driveId)
+    {
+        ClearDrive(g_ps.driveId);
+        g_ps.driveId = 0;
+    }
+    PcWant(want, why);
+    const int frames = g_ps.show.frames, rewrites = g_ps.show.rewrites;
+    const int back = g_ps.show.Empty() ? 0 : Restore(g_ps.show, &g_b.show);
+    g_ps.method = -1; // (2026-12-23: the show set is built again -- by the method then chosen -- at the next show)
+    if (g_ps.shown)
+        PS_LOG("phone screen: %s (%s) after %.1f s: shown %d frames, the game rewrote our show fields %d times, %d field(s) put back",
+               want == kPcNone ? "given back" : "hidden", why, (Now() - g_ps.shownSince) / 1000.0, frames, rewrites, back);
+    g_ps.shown = false;
+    settings::gPhoneScreenUp = false;
+}
+// In game for the phone: no menu page, first person, on foot (no vehicle / seat / scene / conversation / cutscene). Out of it, OUR
+// show is always hidden by our call -- the game holding the phone or not (review PHONE 1).
+bool PhoneInGame() { return g_ctx.menuPage == 0 && settings::FirstPersonFeatures() && g_ctx.onFoot; }
+// A hide that leaves the phone to the game while it holds it (in game): nothing called until it gives it back -- Step keeps running
+// meanwhile (Wanted: g_psOwns), so the hide still happens then even when the phone screen was turned off (review PHONE 4).
+void PhoneHideUnlessGame(const char* why) { PhoneHide(why, g_ps.gameOwns && PhoneInGame() ? kPcNone : kPcHidden); }
+// The first running action outside kPhoneKeepClasses (an interaction, an item use, a takedown, a ladder, a vehicle ...), 0 none.
+uint32_t BusyClass()
+{
+    for (int i = 0; i < g_ctx.actionN; ++i)
+    {
+        bool keep = false;
+        for (uint32_t k : kPhoneKeepClasses)
+            keep = keep || g_ctx.actions[i].cls == k;
+        if (!keep)
+            return g_ctx.actions[i].cls ? g_ctx.actions[i].cls : 1u;
+    }
+    return 0;
+}
+// Any running action that isn't ACTION WATCH's noise (keep-list ones too: reload, crouch, jump ...).
+bool AnyAction()
+{
+    for (int i = 0; i < g_ctx.actionN; ++i)
+        if (!IsNoise(g_ctx.actions[i].cls))
+            return true;
+    return false;
+}
+// THE GAME TAKES THE PHONE (2026-12-23 later, review PHONE 1). Only when the phone ITSELF is taken -- not for any action:
+//  - its link moved to another bone (the investigate's hold-prop event callback GRB.exe+22E48E0 re-links it, GRB.exe+27E7000, and
+//    shows it in the same callback);
+//  - the game shows it (+0xB0 bits 7 and 16 clear) during an action, with nothing of ours in force -- the same re-link onto the bone
+//    it is already on (a second investigate) moves nothing;
+//  - while taken: it is shown off its rest bone, or a non-keep action still runs.
+// The hold-prop sub-action (vtable GRB.exe+484DA78) is not in ACTION WATCH's top-level list, and the two unnamed X-press classes the
+// logs have (484DB80, 4A39718) also run for looting / interact -- neither is used. Held kPhoneBusyHoldMs after the last sign; given
+// back then: restHash = the bone it was left on (the hide path doesn't re-attach it), doneGen++ (GameCalls: its show may be left
+// over). Runs every Step the phone screen has a phone -- before its early returns, and from Teardown -- so a hold always ends.
+// Also: the actions' holds (actionUntil: our show withdrawn; actionAt: PhoneReshowCheck's "an action ran").
+void PhoneTrack(unsigned long long now)
+{
+    const uint32_t busyCls = BusyClass();
+    if (busyCls)
+    {
+        if (busyCls != g_ps.busyClass && g_ps.prop >= 0)
+            PS_LOG("phone screen: action GRB.exe+%X running -- our show withdrawn (the phone left alone unless the game takes it)", busyCls);
+        g_ps.actionUntil = now + kPhoneBusyHoldMs;
+    }
+    g_ps.busyClass = busyCls;
+    if (AnyAction())
+        g_ps.actionAt = now;
+    if (g_ps.prop < 0 || g_ps.prop >= static_cast<int>(g_props.size()) || g_props[g_ps.prop].link != g_ps.link || !g_ps.ent)
+    {
+        g_ps.gameOwns = false;
+        return;
+    }
+    uint32_t hashNow = 0;
+    if (!Read(g_ps.link + 0x20, &hashNow))
+        return;
+    uint64_t b0 = 0;
+    const bool visible = Read(g_ps.ent + 0xB0, &b0) && !(b0 & 0x10080u);
+    const char* how = nullptr;
+    if (hashNow != g_ps.hash)
+    {
+        PS_LOG("phone screen: its link moved from %08X to %08X (%s) -- the game took it: left to the game for %.1f s after", g_ps.hash, hashNow,
+               g_sk.Name(g_sk.ByHash(hashNow)), kPhoneBusyHoldMs / 1000.0);
+        g_ps.hash = hashNow;
+        g_ps.othersLogged = false;
+        how = "its link moved";
+    }
+    else if (!g_ps.gameOwns && busyCls && visible && !g_pcInForce.load(std::memory_order_relaxed))
+        how = "the game shows it during an action";
+    else if (g_ps.gameOwns && ((visible && hashNow != g_ps.restHash) || busyCls))
+        how = "still held";
+    if (how)
+    {
+        g_ps.busyUntil = now + kPhoneBusyHoldMs;
+        if (!g_ps.gameOwns)
+        {
+            g_ps.gameOwns = true;
+            ++g_pcTakeGen;
+            PS_CALL_LOG("phone screen: the game took the phone (%s; +0xB0 %llX) -- nothing driven or called while it holds it, unless a menu / third "
+                        "person / not on foot hides ours",
+                        how, static_cast<unsigned long long>(b0));
+        }
+    }
+    else if (g_ps.gameOwns && now >= g_ps.busyUntil)
+    {
+        g_ps.gameOwns = false;
+        ++g_pcDoneGen;
+        PS_CALL_LOG("phone screen: the game gave the phone back -- its link on %08X (%s its rest bone %08X, now its rest bone), +0xB0 %llX: shown again "
+                    "or hidden by our call as the step decides",
+                    hashNow, hashNow == g_ps.restHash ? "back on" : "NOT on", g_ps.restHash, static_cast<unsigned long long>(b0));
+        g_ps.restHash = hashNow;
+    }
+}
+// (2026-12-23 later, review PHONE 7) The game hid the phone by itself with our show in force (+0xB0 bit 7 or 16 set again, no action
+// taking it): shown again only where nothing else explains it -- no action (but noise) for kPhoneBusyHoldMs, on foot, no remote /
+// drone camera -- at most every kPhoneReshowGapMs and kPhoneReshowCap times for this phone; each cause logged once a session.
+void PhoneReshowCheck(unsigned long long now)
+{
+    if (!g_pcOurs.load(std::memory_order_relaxed) || now < g_ps.reshowAt)
+        return;
+    uint64_t b0 = 0;
+    if (!Read(g_ps.ent + 0xB0, &b0) || !(b0 & 0x10080u))
+        return;
+    static unsigned logged = 0; // bit 1 / 2 / 3: re-shown for bit 7 / bit 16 / both; bit 4 / 5 / 6: not re-shown (remote / not on foot / action)
+    const unsigned cause = ((b0 & 0x80u) ? 1u : 0u) | ((b0 & 0x10000u) ? 2u : 0u);
+    const int blocked = g_ctx.remoteCam ? 4 : !g_ctx.onFoot ? 5 : (g_ps.actionAt && now - g_ps.actionAt < kPhoneBusyHoldMs) ? 6 : 0;
+    g_ps.reshowAt = now + kPhoneReshowGapMs;
+    if (blocked)
+    {
+        if (!(logged & (1u << blocked)))
+        {
+            logged |= 1u << blocked;
+            PS_CALL_LOG("phone screen: the game hid the phone by itself (+0xB0 %llX) -- NOT shown again: %s (checked again later; logged once)",
+                        static_cast<unsigned long long>(b0), blocked == 4 ? "a remote / drone camera" : blocked == 5 ? "not on foot" : "an action ran");
+        }
+        return;
+    }
+    if (g_ps.reshows >= kPhoneReshowCap)
+    {
+        if (!g_ps.reshowCapLogged)
+        {
+            g_ps.reshowCapLogged = true;
+            PS_CALL_LOG("phone screen: the game hid the phone by itself %d times -- left hidden by the game for this phone (+0xB0 %llX)", kPhoneReshowCap,
+                        static_cast<unsigned long long>(b0));
+        }
+        return;
+    }
+    ++g_ps.reshows;
+    ++g_pcReshowSeq;
+    if (!(logged & (1u << cause)))
+    {
+        logged |= 1u << cause;
+        PS_CALL_LOG("phone screen: the game hid the phone by itself (+0xB0 %llX: bit %s) -- shown again by our call (%d of %d for this phone; this cause "
+                    "logged once)",
+                    static_cast<unsigned long long>(b0), cause == 1 ? "7" : cause == 2 ? "16" : "7 and 16", g_ps.reshows, kPhoneReshowCap);
+    }
+}
+// ---------------------------------------------------------------- PHONE WATCH V2 (2026-12-23)
+// User: "Where are we on finding the phone mesh? I tried walking through every prop but none appeared". The first build's show
+// (render node +0x84 bit 31) was already set on the phone this session (phone watch T1: "mask 80000000 -> 80000000") and the
+// browser showed nothing either. STATIC (this build; analysis\pv_show.txt, pv_entb0*.txt, pv_entbit7.txt, pv_entvt148.txt,
+// pv_pair210.txt; Ghidra base 0x7FF6174C0000):
+//  - the entity's own HIDDEN bit is +0xB0 bit 7: SetHidden GRB.exe+11BB510 (183 callers) writes it and calls entity vt+0x148 =
+//    GRB.exe+11CC110, which (a) takes hidden = +0xB0 & 0x10080 (bit 16 = hidden through the parent) into the children's bit 16,
+//    (b) publishes the flags (GRB.exe+117DD10: this frame's render-update record of the entity, +0xE8 bit 0x80 = hidden when
+//    +0xB0 & 0x8000010080, bit 0x10 = flags present) and (c) calls each component's vt+0x210(hidden): the mesh component's is an
+//    empty stub, the 468AF20 component's (GRB.exe+1077690) forwards to its handle target's vt+0x108(hidden). The 12-23 12:45 watch's
+//    "vt+0x210 arg 0 at +1.8 s, 1 at +9.9 s" is exactly this: the game un-hid the phone at +1.8 s and hid it again at +9.9 s.
+//  - bpvr_hand_items.txt (15:56): every pooled hand prop has +0xB0 bit 7 SET (4EDA20FC / 6EDAA0FC / 6EDAA1FC), the visible weapons
+//    (in the hands, holstered on bone 46, on the back 512) have it CLEAR (6EDA207C). Their mesh flags are all 00A1.
+//  - mesh +0x58: bit 0x02 = the mesh's own hidden bit (GRB.exe+61DAE0 sets it to !show, then the render node's vt+0x128), 0x04 =
+//    the ADS hide; both clear on the phone -- its mesh isn't what hides it.
+//  - so a data write of bit 7 alone reaches the render side only when the game publishes the entity again (117DD10); the render
+//    side's copy (likely the entity's render proxy [e+0x128], per entity: its +0x130 count, +0x1A8 the nodes) is what this watch
+//    reads to find the field the game flips.
+// THE WATCH (Diagnostics "Phone watch v2: diff the phone during intel"): pressed, the phone (the PHONE SCREEN's prop, else the
+// mesh id / the old watch's candidate) is read EVERY FRAME: entity 0x400, link 0x100, render proxy [e+0x128] 0x400, each component
+// 0x300, each mesh's render node 0x300, handle record 0x18 and resource object 0x100 (shared: logged, never learnt), and one level of
+// heap sub-objects (0x100) of the entity, the proxy and the components (re-listed each second; one another prop shares is logged,
+// never learnt). Every INT dword change is logged with its time (24 a dword); float-like changes (positions, matrices: both values
+// float-like and more than 4 bits apart) are counted apart. The phone's link bone (taken off its rest bone = the game uses it),
+// the running action classes and the X presses are logged on the same clock. It ends 3 s after the link is back on its rest bone,
+// at the button again, or after 3 min (2026-12-23 later: also 3 s after the investigate action ends, 20 s after the take, a new
+// player / level, the game's exit -- and the file is written as it goes, see V2State): bpvr_phone_watch2.txt (the arm's hex
+// dumps, every change, the summary) and in bpvr.log
+// "phone watch v2: field X a -> b when shown (+t s), back at +t s"; the A -> B -> A int fields of the phone's own objects become
+// the LEARNT fields ("Phone: show method" = "Learnt from watch v2", the browser's method 6). The PHONE SCREEN yields while armed.
+// (2026-12-23 review phone[0] / [3] / [4]) Read at their REAL sizes where FUNCTION_MAP has them (entity 0x1A0, mesh 0x60, node
+// 0xD0, 468AF20 0x28, a handle record 0x18 -- shared like 'r'); learnt and walked for sub-objects only within V2RealSize. Learnt only
+// when the watch saw the game take the phone, with the take and the give-back, never a count / refcount / state (V2Finish), the
+// entity's +0xB0 ranked first; no take seen: nothing learnt, the earlier set kept.
+constexpr unsigned long long kV2MaxMs = 180000, kV2AfterBackMs = 3000, kV2SubMs = 1000, kV2PendingMs = 30000;
+constexpr int kV2MaxObjs = 96, kV2SubPerParent = 16, kV2PerDword = 24, kV2FileLines = 12000, kV2LogLines = 80, kV2Learn = 8;
+struct V2Dw
+{
+    uint16_t n = 0, nFloat = 0;   // int changes / float-like changes
+    uint32_t t1 = 0, v1 = 0;      // the first int change: its time (ms since the arm) and new value
+    uint32_t tBack = 0;           // the first return to the arm's value after it (0: never)
+    bool back = false;
+};
+struct V2Obj
+{
+    uintptr_t at = 0;
+    uint32_t size = 0, own = 0;   // read / its own bytes (up to the next known object's start)
+    char kind = 0, parent = 0;
+    int comp = -1;
+    uintptr_t compVt = 0;
+    uint32_t ptrOff = 0;
+    bool handle = false, shared = false, lost = false;
+    bool ptrChanged = false;      // a pointer in it changed while armed (its small ints may be counts of what they point at)
+    char label[72] = "";
+    std::vector<uint32_t> base, last;
+    std::vector<V2Dw> dw;
+    int subs = 0;                 // sub-objects added under it
+};
+// (2026-12-23, PHONE WATCH V2 ENDS + WRITES AS IT GOES; the 17:47 run armed, saw the game take the phone, and never wrote anything:
+// it ended only 3 s after the phone was back on its rest bone, which didn't happen before the game was quit) bpvr_phone_watch2.txt
+// gets the text as it is made (each ~0.25 s), and the summary + LEARNT lines also end it at: the button again; the investigate
+// action(s) running when the game took the phone ended 3 s ago (the action watch); 20 s after the take; a new player entity (a
+// level change / loading: ResetForPlayer); the game's exit (OnProcessExit, DllMain's process detach).
+constexpr unsigned long long kV2AfterTakeMs = 20000, kV2AfterActionMs = 3000, kV2TakeActsMs = 1500, kV2FlushMs = 250;
+struct V2State
+{
+    bool on = false, pending = false;
+    unsigned long long armAt = 0, pendingAt = 0, nextSub = 0, takeAt = 0, backAt = 0;
+    std::vector<std::pair<uintptr_t, uint32_t>> takeActs; // (2026-12-23) the non-noise actions running at the take (+ 1.5 s)
+    unsigned long long actsEndAt = 0, nextFlush = 0;
+    int prop = -1;
+    uintptr_t ent = 0, link = 0;
+    uint32_t restHash = 0, hashNow = 0;
+    std::vector<V2Obj> objs;
+    std::vector<std::pair<uintptr_t, uint32_t>> actions; // running now
+    int fileLines = 0, intChanges = 0, floatChanges = 0, logLines = 0;
+    unsigned short padWas = 0;
+    std::string text;
+};
+V2State g_v2;
+std::atomic<bool> g_v2On{false};
+
+// THE FILE, AS IT GOES (2026-12-23): g_v2.text (the game thread's) is queued here by V2Flush; one writer at a time (g_fileMutex)
+// appends whatever is queued, so the pieces land in order. The session's first arm starts the file new (the last one to _prev).
+std::mutex g_v2OutMutex;
+std::string g_v2Out;
+bool g_v2OutNew = false;     // (g_v2OutMutex) the next write starts the file new
+bool g_v2FileStarted = false; // (the game thread) this session's file started
+bool g_v2Exiting = false;     // (the game exits: DllMain's process detach -- every other thread is gone; no thread made, no lock waited
+                              // on, nothing to bpvr.log)
+void V2DrainOut(bool exiting)
+{
+    std::string t;
+    bool fresh = false;
+    {
+        std::unique_lock<std::mutex> lock(g_v2OutMutex, std::defer_lock);
+        if (!exiting)
+            lock.lock();
+        else if (!lock.try_lock())
+            return; // (at the exit a writer was cut off holding it: the queued text is lost, the file keeps what it had)
+        t.swap(g_v2Out);
+        fresh = g_v2OutNew;
+        g_v2OutNew = false;
+    }
+    if (t.empty() && !fresh)
+        return;
+    const std::string path = ModuleFolder() + "bpvr_phone_watch2.txt";
+    if (fresh)
+    {
+        std::string prev = path;
+        prev.insert(prev.size() - 4, "_prev");
+        MoveFileExA(path.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), fresh ? "wb" : "ab") || !f)
+        return;
+    fwrite(t.data(), 1, t.size(), f);
+    fclose(f);
+}
+// The text so far to the file (a writer thread; at the exit, here and now).
+void V2Flush()
+{
+    bool any = !g_v2.text.empty();
+    {
+        std::unique_lock<std::mutex> lock(g_v2OutMutex, std::defer_lock);
+        if (!g_v2Exiting)
+            lock.lock();
+        else if (!lock.try_lock())
+            return; // (see V2DrainOut)
+        g_v2Out += g_v2.text;
+        any = any || g_v2OutNew;
+    }
+    g_v2.text.clear();
+    if (!any)
+        return;
+    if (g_v2Exiting)
+    {
+        V2DrainOut(true);
+        return;
+    }
+    std::thread([]() {
+        std::lock_guard<std::mutex> lock(g_fileMutex);
+        V2DrainOut(false);
+    }).detach();
+}
+
+void V2Text(const char* fmt, ...)
+{
+    if (g_v2.fileLines >= kV2FileLines)
+        return;
+    if (++g_v2.fileLines == kV2FileLines)
+    {
+        g_v2.text += "(the file's line budget is out -- the rest counted only)\n";
+        return;
+    }
+    char buf[1200];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    g_v2.text += buf;
+    g_v2.text += '\n';
+}
+// bpvr.log (its own cap) and the file.
+void V2Log(const char* fmt, ...)
+{
+    char buf[1200];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (g_v2.logLines++ < kV2LogLines * 4 && !g_v2Exiting) // (2026-12-23: not at the game's exit -- the file only)
+        BPVR_LOG("%s", buf);
+    g_v2.text += buf;
+    g_v2.text += '\n';
+}
+double V2Sec(unsigned long long t) { return g_v2.armAt && t >= g_v2.armAt ? (t - g_v2.armAt) / 1000.0 : 0.0; }
+
+// Every address we know an object starts at (the props' and v2's): an object's own bytes end at the next one.
+uint32_t V2OwnSize(uintptr_t at, uint32_t size)
+{
+    uint32_t own = size;
+    auto cut = [&](uintptr_t a) {
+        if (a > at && a < at + own)
+            own = static_cast<uint32_t>(a - at);
+    };
+    for (const Prop& q : g_props)
+    {
+        cut(q.ent);
+        cut(q.link);
+        for (int k = 0; k < q.nComps; ++k)
+        {
+            cut(q.c[k].at);
+            cut(q.c[k].node);
+            cut(q.c[k].rec);
+            cut(q.c[k].res);
+        }
+    }
+    for (const V2Obj& o : g_v2.objs)
+        cut(o.at);
+    return own;
+}
+// A pointer another prop holds at the same place (the parent's kind / class and offset): a shared object.
+bool V2SharedPtr(char parent, uintptr_t parentVt, uint32_t off, uintptr_t val)
+{
+    for (int i = 0; i < static_cast<int>(g_props.size()); ++i)
+    {
+        if (i == g_v2.prop || g_props[i].gone)
+            continue;
+        const Prop& q = g_props[i];
+        uintptr_t v = 0;
+        if (parent == 'e' && q.ent && Read(q.ent + off, &v) && v == val)
+            return true;
+        if (parent != 'e')
+            for (int k = 0; k < q.nComps; ++k)
+                if (q.c[k].vt == parentVt && Read(q.c[k].at + off, &v) && v == val)
+                    return true;
+    }
+    return false;
+}
+int V2Add(uintptr_t at, uint32_t size, char kind, char parent, int comp, uintptr_t compVt, uint32_t ptrOff, bool handle, bool shared, const char* label)
+{
+    if (!at || static_cast<int>(g_v2.objs.size()) >= kV2MaxObjs)
+        return -1;
+    for (const V2Obj& o : g_v2.objs)
+        if (o.at == at)
+            return -1;
+    V2Obj o;
+    o.at = at;
+    o.size = size;
+    o.kind = kind;
+    o.parent = parent;
+    o.comp = comp;
+    o.compVt = compVt;
+    o.ptrOff = ptrOff;
+    o.handle = handle;
+    o.shared = shared;
+    snprintf(o.label, sizeof(o.label), "%s", label);
+    // (an object near the end of its memory region: read less rather than not at all)
+    for (uint32_t s : {size, std::min<uint32_t>(size, 0x100u), std::min<uint32_t>(size, 0x40u)})
+    {
+        o.base.assign(s / 4, 0);
+        if (ReadBytes(at, o.base.data(), s))
+        {
+            o.size = s;
+            break;
+        }
+        o.size = 0;
+    }
+    if (!o.size)
+        return -1;
+    // (2026-12-23 review phone[0]) its own bytes end at the next known object AND at its real size (V2RealSize) -- the mesh's 0x60
+    // was the only size used before, so the entity / node / 468AF20 / sub-objects were learnable to 0x400 / 0x300 / 0x100
+    o.own = std::min(V2OwnSize(at, o.size), V2RealSize(kind, compVt, parent, ptrOff));
+    o.last = o.base;
+    o.dw.assign(o.size / 4, V2Dw{});
+    g_v2.objs.push_back(std::move(o));
+    const V2Obj& b = g_v2.objs.back();
+    V2Text("object %s at %p: %u bytes read, %u its own%s", b.label, reinterpret_cast<void*>(b.at), b.size, b.own,
+           b.shared ? " (SHARED: logged, never learnt)" : "");
+    for (size_t k = 0; k < b.base.size(); k += 8)
+    {
+        char line[200];
+        int u = snprintf(line, sizeof(line), "    +0x%03zX:", k * 4);
+        for (size_t j = k; j < k + 8 && j < b.base.size() && u > 0 && u < static_cast<int>(sizeof(line)) - 10; ++j)
+            u += snprintf(line + u, sizeof(line) - u, " %08X", b.base[j]);
+        V2Text("%s", line);
+    }
+    return static_cast<int>(g_v2.objs.size()) - 1;
+}
+// One level of heap sub-objects under the entity, the render proxy and the components (each second; new ones logged).
+void V2Subs(unsigned long long now)
+{
+    const size_t n0 = g_v2.objs.size();
+    for (size_t oi = 0; oi < n0 && static_cast<int>(g_v2.objs.size()) < kV2MaxObjs; ++oi)
+    {
+        // (copies: V2Add grows the vector)
+        const char kind = g_v2.objs[oi].kind;
+        const bool proxy = kind == 'x' && g_v2.objs[oi].parent == 'e' && g_v2.objs[oi].ptrOff == 0x128;
+        if (!(kind == 'e' || kind == 'm' || kind == 'c' || proxy) || g_v2.objs[oi].subs >= kV2SubPerParent)
+            continue;
+        const uintptr_t at = g_v2.objs[oi].at, vt = g_v2.objs[oi].compVt;
+        const uint32_t own = g_v2.objs[oi].own;
+        const int comp = g_v2.objs[oi].comp;
+        char plabel[72];
+        snprintf(plabel, sizeof(plabel), "%s", g_v2.objs[oi].label);
+        for (uint32_t off = 8; off + 8 <= own && g_v2.objs[oi].subs < kV2SubPerParent; off += 8)
+        {
+            if (kind == 'e' && (off == 0x10 || off == 0x90 || off == 0x128)) // (its link, its component list, the proxy: watched already)
+                continue;
+            if (kind == 'm' && (off == 0x10 || off == 0x38 || off == 0x40)) // (its entity, record, node: watched already)
+                continue;
+            uintptr_t q = 0;
+            if (!Read(at + off, &q) || !HeapPtr(q) || q == g_entity || q == g_owner || q == g_v2.ent || q == g_v2.link || !PointerLike(q))
+                continue;
+            bool known = false;
+            for (const V2Obj& o : g_v2.objs)
+                known = known || o.at == q;
+            for (const Prop& p : g_props)
+                known = known || q == p.ent || q == p.link;
+            if (known)
+                continue;
+            // the parent for a learnt write: the entity, or a component ('x' under the proxy is two levels: logged, never learnt)
+            const char parent = kind == 'e' ? 'e' : kind == 'm' ? 'm' : kind == 'c' ? 'c' : 0;
+            const bool shared = !parent || V2SharedPtr(parent, vt, off, q);
+            // (2026-12-23 review phone[0]) one that looks like a HANDLE RECORD ([q+0xC] < 0: the valid bit + refcount) is read at its own
+            // 0x18 bytes and is SHARED like 'r' -- logged, never learnt (its neighbours in the pool are other objects' records); its
+            // target is followed below (written only while the record still holds it: HandleHolds)
+            int f = 0;
+            const bool rec = Read(q + 0xC, &f) && f < 0;
+            char label[72];
+            snprintf(label, sizeof(label), "[%s+0x%X]%s", plabel, off, rec ? " (handle record)" : "");
+            if (V2Add(q, rec ? 0x18 : 0x100, 'x', parent ? parent : 'p', comp, vt, off, false, shared || rec, label) >= 0)
+            {
+                ++g_v2.objs[oi].subs;
+                if (now != g_v2.armAt)
+                    V2Text("+%.3f new sub-object %s = %p", V2Sec(now), label, reinterpret_cast<void*>(q));
+            }
+            // a handle record: its target too
+            uintptr_t t = 0;
+            if (rec && Read(q, &t) && HeapPtr(t) && PointerLike(t))
+            {
+                snprintf(label, sizeof(label), "[[%s+0x%X]] (handle)", plabel, off);
+                if (V2Add(t, 0x100, 'x', parent ? parent : 'p', comp, vt, off, true, shared || !parent, label) >= 0)
+                    ++g_v2.objs[oi].subs;
+            }
+        }
+    }
+}
+// The phone among the props: the PHONE SCREEN's, else by its mesh id (or the old watch's learnt candidate's).
+int V2FindPhone()
+{
+    if (g_ps.prop >= 0 && g_ps.prop < static_cast<int>(g_props.size()) && !g_props[g_ps.prop].gone)
+        return g_ps.prop;
+    for (int i = 0; i < static_cast<int>(g_props.size()); ++i)
+    {
+        const Prop& p = g_props[i];
+        if (!IsItem(p) || p.gone || !LinkValid(p))
+            continue;
+        const uint64_t id = MeshId(p);
+        if (id && (id == kPhoneMeshId || (g_learnt.ok && id == g_learnt.meshId)))
+            return i;
+    }
+    return -1;
+}
+// One line per object: what the static read compares (the entity's flags, the proxy, each mesh's flags / node).
+void V2Compare(const char* tag, const Prop& p)
+{
+    uint32_t b0 = 0, b4 = 0;
+    uintptr_t e128 = 0;
+    Read(p.ent + 0xB0, &b0);
+    Read(p.ent + 0xB4, &b4);
+    Read(p.ent + 0x128, &e128);
+    std::string meshes;
+    for (int k = 0; k < p.nComps; ++k)
+        if (p.c[k].vt == Base() + kMeshVt)
+        {
+            uint16_t fl = 0;
+            uint32_t n74 = 0, n84 = 0;
+            Read(p.c[k].at + 0x58, &fl);
+            if (p.c[k].node)
+            {
+                Read(p.c[k].node + 0x74, &n74);
+                Read(p.c[k].node + 0x84, &n84);
+            }
+            char t[96];
+            snprintf(t, sizeof(t), " | mesh %llX flags %04X node +0x74 %08X +0x84 %08X", static_cast<unsigned long long>(p.c[k].id), fl, n74, n84);
+            meshes += t;
+        }
+    V2Log("phone watch v2: %s: bone %d %s, entity %p +0xB0 %08X (hidden bit 7 %s, bit 16 %s) +0xB4 %08X, render proxy [e+0x128] %p%s", tag, p.bone,
+          BoneLabel(p), reinterpret_cast<void*>(p.ent), b0, (b0 & 0x80u) ? "SET" : "clear", (b0 & 0x10000u) ? "SET" : "clear", b4,
+          reinterpret_cast<void*>(e128), meshes.c_str());
+}
+void V2Arm(int pi, unsigned long long now)
+{
+    g_v2 = V2State{};
+    g_v2.on = true;
+    g_v2.armAt = now;
+    g_v2.prop = pi;
+    const Prop& p = g_props[pi];
+    g_v2.ent = p.ent;
+    g_v2.link = p.link;
+    Read(p.link + 0x20, &g_v2.restHash);
+    g_v2.hashNow = g_v2.restHash;
+    g_v2.padWas = g_ctx.pad;
+    PhoneHideUnlessGame("phone watch v2 armed"); // (nothing of ours on it while armed; 2026-12-23 later: left to the game while it holds it)
+    if (!g_v2FileStarted) // (2026-12-23: the session's first arm starts bpvr_phone_watch2.txt new; later arms append)
+    {
+        g_v2FileStarted = true;
+        std::lock_guard<std::mutex> lock(g_v2OutMutex);
+        g_v2OutNew = true;
+    }
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    V2Text("Breakpoint VR phone watch v2, %04d-%02d-%02d %02d:%02d:%02d: prop #%d (hand item %d), times in s since the arm", st.wYear, st.wMonth, st.wDay,
+           st.wHour, st.wMinute, st.wSecond, pi, ItemNumberOf(pi));
+    V2Log("phone watch v2: armed on prop #%d (mesh id %llX), link %p on bone %d %s (hash %08X) -- do an intel INVESTIGATE now; it ends 3 s after the phone is "
+          "back on that bone (or press the button again)",
+          pi, static_cast<unsigned long long>(MeshId(p)), reinterpret_cast<void*>(p.link), p.bone, BoneLabel(p), g_v2.restHash);
+    if (g_b.prop == pi && !g_b.show.Empty())
+        V2Log("phone watch v2: NOTE -- the hand item browser writes on the phone (Hand item %d): set Hand item to 0 for a clean diff", g_b.num);
+    // THE STATIC COMPARISON: the phone against the visible weapons (the gun in the hands, the holstered ones: not on a prop bone)
+    V2Compare("the phone", p);
+    int refs = 0;
+    for (int i = 0; i < static_cast<int>(g_props.size()) && refs < 3; ++i)
+    {
+        const Prop& q = g_props[i];
+        if (i == pi || q.gone || q.type != 2 || !q.onOwner || g_sk.PropBone(BoneOf(q)) || FirstMesh(q) < 0)
+            continue;
+        char tag[48];
+        snprintf(tag, sizeof(tag), "visible reference #%d%s", i, IsGun(q) ? " (the gun in your hands)" : "");
+        V2Compare(tag, q);
+        ++refs;
+    }
+    // THE OBJECTS (2026-12-23 review phone[0]: the entity, the meshes, their nodes and the 468AF20 components read at their real
+    // sizes; the link, the render proxy and other components at the old sizes -- learnt only within V2RealSize)
+    V2Add(p.ent, 0x1A0, 'e', 0, -1, 0, 0, false, false, "entity");
+    V2Add(p.link, 0x100, 'l', 0, -1, 0, 0, false, false, "link");
+    uintptr_t proxy = 0;
+    if (Read(p.ent + 0x128, &proxy) && HeapPtr(proxy))
+        V2Add(proxy, 0x400, 'x', 'e', -1, 0, 0x128, false, V2SharedPtr('e', 0, 0x128, proxy), "render proxy [e+0x128]");
+    for (int k = 0; k < p.nComps; ++k)
+    {
+        const Comp& c = p.c[k];
+        char l[72];
+        if (c.vt == Base() + kMeshVt)
+        {
+            snprintf(l, sizeof(l), "mesh[%d] %llX", k, static_cast<unsigned long long>(c.id));
+            V2Add(c.at, 0x60, 'm', 0, k, c.vt, 0, false, false, l);
+            snprintf(l, sizeof(l), "node[%d] [mesh+0x40]", k);
+            V2Add(c.node, 0xD0, 'n', 0, k, c.vt, 0, false, false, l);
+            snprintf(l, sizeof(l), "record[%d] [mesh+0x38]", k);
+            V2Add(c.rec, 0x18, 'r', 0, k, c.vt, 0, false, true, l);
+            snprintf(l, sizeof(l), "resource[%d] [record]", k);
+            V2Add(c.res, 0x100, 's', 0, k, c.vt, 0, false, true, l);
+        }
+        else
+        {
+            snprintf(l, sizeof(l), "comp[%d] GRB.exe+%llX", k, Rva(c.vt));
+            V2Add(c.at, c.vt == Base() + kPairVt ? 0x28 : 0x300, 'c', 0, k, c.vt, 0, false, false, l);
+        }
+    }
+    V2Subs(now);
+    g_v2.nextSub = now + kV2SubMs;
+    g_v2On.store(true);
+    V2Log("phone watch v2: %zu objects watched every frame; bpvr_phone_watch2.txt is written as it goes (it ends at: the button again, the "
+          "investigate action's end + 3 s, 20 s after the game takes the phone, the phone back on its rest bone + 3 s, a new player / level, "
+          "the game's exit, 3 min)",
+          g_v2.objs.size());
+    V2Flush();
+    g_v2.nextFlush = now + kV2FlushMs;
+}
+// The end: the summary, the learnt fields, the file.
+void V2Finish(const char* why, unsigned long long now)
+{
+    if (!g_v2.on)
+        return;
+    g_v2.on = false;
+    g_v2On.store(false);
+    V2Log("phone watch v2 (%s): %.1f s, %zu objects; the phone's link %s; %d int changes, %d float-like changes", why, V2Sec(now), g_v2.objs.size(),
+          g_v2.takeAt ? "was taken by the game" : "never left its rest bone", g_v2.intChanges, g_v2.floatChanges);
+    if (g_v2.takeAt)
+        V2Log("phone watch v2: the link left its rest bone at +%.2f s%s", V2Sec(g_v2.takeAt), g_v2.backAt ? "" : " and never came back");
+    if (g_v2.backAt)
+        V2Log("phone watch v2: the link came back to its rest bone at +%.2f s", V2Sec(g_v2.backAt));
+    // THE FIELDS: A -> B -> A first (the "when shown" ones), then the ones that changed and didn't come back
+    struct Cand
+    {
+        int obj, dw, bits, rank;
+    };
+    std::vector<Cand> learn;
+    int shownLines = 0, otherLines = 0;
+    // (2026-12-23 review phone[3] / phone[4]) THE TAKE AND THE GIVE-BACK on the arm's clock (ms; -1 not seen). A field is learnt only
+    // when the watch saw the game take the phone (no take: nothing learnt, the earlier set kept), and only if it turned WITH the take
+    // (in [take - 2 s, take + 4 s]) and stayed turned at least 1 s (a lock or a reference held for a moment is not a show); and, when
+    // the give-back was seen (the link back on its rest bone, else the investigate action(s) ended), for about half the time the game
+    // held the phone at least (a state of the take-out is not a show either), back no later than 3 s after it.
+    const long long take = g_v2.takeAt ? static_cast<long long>(g_v2.takeAt - g_v2.armAt) : -1;
+    const long long give = g_v2.backAt      ? static_cast<long long>(g_v2.backAt - g_v2.armAt)
+                           : g_v2.actsEndAt ? static_cast<long long>(g_v2.actsEndAt - g_v2.armAt)
+                                            : -1;
+    for (int oi = 0; oi < static_cast<int>(g_v2.objs.size()); ++oi)
+    {
+        const V2Obj& o = g_v2.objs[oi];
+        for (int i = 0; i < static_cast<int>(o.dw.size()); ++i)
+        {
+            const V2Dw& d = o.dw[i];
+            if (!d.n)
+                continue;
+            const uint32_t off = static_cast<uint32_t>(i) * 4u, a = o.base[i], b = d.v1, mask = a ^ b;
+            const bool inOwn = off + 4 <= o.own;
+            const long long t1 = d.t1, tb = d.tBack, held = tb - t1;
+            const bool inWindow = take >= 0 && d.back && t1 + 2000 >= take && t1 <= take + 4000 && held >= 1000 &&
+                                  (give < 0 || (2 * held + 1000 >= give - take && tb <= give + 3000));
+            if (d.back)
+            {
+                // LEARNABLE: the phone's own object, 1-8 bits, a few changes, not a pointer's half, not the link's bone fields
+                const size_t q0 = static_cast<size_t>(i) & ~static_cast<size_t>(1);
+                uint64_t qa = 0, qb = 0;
+                if (q0 + 1 < o.base.size())
+                {
+                    qa = (static_cast<uint64_t>(o.base[q0 + 1]) << 32) | o.base[q0];
+                    qb = (i & 1) ? ((static_cast<uint64_t>(b) << 32) | (qa & 0xFFFFFFFFull)) : ((qa & ~0xFFFFFFFFull) | b);
+                }
+                const int bits = PopCount(mask);
+                // (the link is never learnt: its fields are the attachment -- the bone hash / index the game re-links it with. Nor a
+                // small int of an object whose pointers changed too -- a count of what they point at, e.g. the render proxy's node
+                // count +0x130 (static: GRB.exe+4CDE20 walks +0x1A8 by it): written alone it would point the renderer at nothing.)
+                const bool kindOk = o.kind == 'e' || o.kind == 'm' || o.kind == 'n' || o.kind == 'c' || (o.kind == 'x' && o.parent != 'p');
+                // (2026-12-23 review phone[3]) Nor anything else that reads as a COUNT, A REFCOUNT OR A STATE -- the show forces it every
+                // frame: a small int (both values < 0x10000) changed in more than one bit (1 -> 2, 0 -> 3) or by one between two non-zero
+                // values (2 -> 3), and the dword(s) right after an object's first pointer (+0x8 / +0xC after a vtable or a record's
+                // target: a refcount there).
+                const bool small = a < 0x10000u && b < 0x10000u;
+                const bool afterPtr = (off == 0x8 || off == 0xC) && o.base.size() >= 2 && PointerLike((static_cast<uint64_t>(o.base[1]) << 32) | o.base[0]);
+                const bool countLike = (o.ptrChanged && small) || (o.kind == 'x' && o.parent == 'e' && o.ptrOff == 0x128 && off == 0x130) ||
+                                       (small && bits > 1) || (small && a && b && (a + 1 == b || b + 1 == a)) || afterPtr;
+                if (shownLines++ < kV2LogLines)
+                    V2Log("phone watch v2: field %s+0x%03X %08X -> %08X when shown (+%.2f s), back at +%.2f s (%d change(s)%s%s%s%s)", o.label, off, a, b,
+                          d.t1 / 1000.0, d.tBack / 1000.0, d.n, inWindow ? "" : take < 0 ? ", no take seen" : ", not with the take / give-back",
+                          inOwn ? "" : ", past the object's own bytes", o.shared ? ", shared" : "", countLike ? ", count-like" : "");
+                if (kindOk && !o.shared && inOwn && inWindow && !countLike && d.n <= 6 && bits >= 1 && bits <= 8 && !PointerLike(qa) && !PointerLike(qb))
+                {
+                    // (2026-12-23 review phone[3]) the entity's +0xB0 (its hidden bit 7) always first; then single-bit flags before wider
+                    // ones, each entity < proxy / sub-object < node < mesh < component, then fewer bits -- sub-object fields never push
+                    // the entity's out of the kV2Learn kept
+                    const int kr = o.kind == 'e' ? 0 : o.kind == 'x' ? 1 : o.kind == 'n' ? 2 : o.kind == 'm' ? 3 : 4;
+                    const int rank = o.kind == 'e' && off == 0xB0 ? 0 : (bits == 1 ? 100 : 200) + kr * 16 + bits;
+                    learn.push_back(Cand{oi, i, bits, rank});
+                }
+            }
+            else if (otherLines++ < kV2LogLines / 2)
+                V2Log("phone watch v2: field %s+0x%03X %08X -> %08X (+%.2f s), not back (%d change(s); now %08X)", o.label, off, a, b, d.t1 / 1000.0, d.n,
+                      o.last[i]);
+        }
+    }
+    if (shownLines > kV2LogLines)
+        V2Log("phone watch v2: ... %d more 'when shown' fields in bpvr_phone_watch2.txt's changes", shownLines - kV2LogLines);
+    // floats: per object, how many dwords moved (positions, matrices)
+    for (const V2Obj& o : g_v2.objs)
+    {
+        int moved = 0, total = 0;
+        for (const V2Dw& d : o.dw)
+            if (d.nFloat)
+            {
+                ++moved;
+                total += d.nFloat;
+            }
+        if (moved)
+            V2Text("floats: %s -- %d dword(s) moved %d time(s) in all", o.label, moved, total);
+    }
+    // THE LEARNT FIELDS
+    std::sort(learn.begin(), learn.end(), [](const Cand& x, const Cand& y) { return x.rank < y.rank; });
+    if (learn.size() > static_cast<size_t>(kV2Learn))
+        learn.resize(kV2Learn);
+    if (learn.empty()) // (2026-12-23 review phone[4]: also every watch that never saw the take -- it learns nothing, keeps the set)
+        V2Log("phone watch v2: nothing learnt (no int field of the phone's own objects went A -> B -> A%s) -- the earlier learnt fields (%zu) kept",
+              g_v2.takeAt ? " with the take and the give-back, not count-like" : "; the phone's link never left its rest bone: was the investigate done?",
+              g_v2Learnt.size());
+    else
+    {
+        g_v2Learnt.clear();
+        for (const Cand& c : learn)
+        {
+            const V2Obj& o = g_v2.objs[c.obj];
+            V2Field f;
+            f.kind = o.kind;
+            f.parent = o.parent;
+            f.comp = o.comp;
+            f.compVt = o.compVt;
+            f.ptrOff = o.ptrOff;
+            f.handle = o.handle;
+            f.off = static_cast<uint32_t>(c.dw) * 4u;
+            f.hidden = o.base[c.dw];
+            f.mask = o.base[c.dw] ^ o.dw[c.dw].v1;
+            f.shown = o.dw[c.dw].v1 & f.mask;
+            snprintf(f.what, sizeof(f.what), "%s+0x%03X mask %08X shown %08X (hidden %08X)", o.label, f.off, f.mask, f.shown, f.hidden & f.mask);
+            g_v2Learnt.push_back(f);
+            V2Log("phone watch v2: LEARNT %s", f.what);
+        }
+        ++g_v2Gen;
+        V2Log("phone watch v2: %zu field(s) learnt -- \"Phone: show method\" = \"Learnt from watch v2\" (or the hand item browser's method 6) writes them",
+              g_v2Learnt.size());
+    }
+    V2Text("(end of this arm)");
+    V2Flush(); // (2026-12-23: the rest of the file -- written as it went)
+    if (learn.empty()) // (2026-12-23 review phone[4]: the kept set is not shown as just learnt)
+        snprintf(settings::gPhoneWatch2Note, sizeof(settings::gPhoneWatch2Note), "done (%s): nothing new learnt (%zu kept); see bpvr_phone_watch2.txt", why,
+                 g_v2Learnt.size());
+    else
+        snprintf(settings::gPhoneWatch2Note, sizeof(settings::gPhoneWatch2Note), "done (%s): %zu field(s) learnt; see bpvr_phone_watch2.txt", why,
+                 g_v2Learnt.size());
+}
+// Each frame while armed: every object's dwords against the last read.
+void V2Frame(unsigned long long now)
+{
+    const uint32_t t = static_cast<uint32_t>(now - g_v2.armAt);
+    std::vector<uint32_t> buf;
+    for (V2Obj& o : g_v2.objs)
+    {
+        buf.resize(o.size / 4);
+        if (!ReadBytes(o.at, buf.data(), o.size))
+        {
+            if (!o.lost)
+            {
+                o.lost = true;
+                V2Text("+%.3f %s unreadable now", t / 1000.0, o.label);
+            }
+            continue;
+        }
+        if (o.lost)
+        {
+            o.lost = false;
+            V2Text("+%.3f %s readable again", t / 1000.0, o.label);
+        }
+        for (size_t i = 0; i < buf.size(); ++i)
+        {
+            const uint32_t from = o.last[i], to = buf[i];
+            if (from == to)
+                continue;
+            o.last[i] = to;
+            V2Dw& d = o.dw[i];
+            // float-like: both values floats of ordinary size (or 0) and more than 4 bits apart; or the aligned qword a double that moved
+            const size_t q0 = i & ~static_cast<size_t>(1);
+            bool fl = (FloatLike(from) || from == 0) && (FloatLike(to) || to == 0) && PopCount(from ^ to) > 4;
+            if (!fl && q0 + 1 < buf.size())
+            {
+                const uint64_t now64 = (static_cast<uint64_t>(buf[q0 + 1]) << 32) | buf[q0];
+                fl = DoubleLike(now64) && PopCount(from ^ to) > 4;
+            }
+            if (fl)
+            {
+                ++d.nFloat;
+                ++g_v2.floatChanges;
+                if (d.nFloat <= 2)
+                    V2Text("+%.3f float %s+0x%03zX: %08X -> %08X (%g -> %g)", t / 1000.0, o.label, i * 4, from, to, AsFloat(from), AsFloat(to));
+                continue;
+            }
+            ++g_v2.intChanges;
+            if (!o.ptrChanged && q0 + 1 < buf.size())
+            {
+                const uint64_t after = (static_cast<uint64_t>(buf[q0 + 1]) << 32) | buf[q0];
+                const uint64_t before = (i & 1) ? ((static_cast<uint64_t>(from) << 32) | (after & 0xFFFFFFFFull)) : ((after & ~0xFFFFFFFFull) | from);
+                o.ptrChanged = PointerLike(before) || PointerLike(after);
+            }
+            if (!d.n)
+            {
+                d.t1 = t;
+                d.v1 = to;
+            }
+            if (d.n < 0xFFFF)
+                ++d.n;
+            if (!d.back && d.n > 1 && to == o.base[i])
+            {
+                d.back = true;
+                d.tBack = t;
+            }
+            if (d.n <= kV2PerDword)
+                V2Text("+%.3f %s+0x%03zX: %08X -> %08X (%d bit(s))%s", t / 1000.0, o.label, i * 4, from, to, PopCount(from ^ to),
+                       to == o.base[i] ? " = back to the arm's value" : "");
+            else if (d.n == kV2PerDword + 1)
+                V2Text("+%.3f %s+0x%03zX: more changes (counted only)", t / 1000.0, o.label, i * 4);
+        }
+    }
+}
+// The button (Step, before anything else: a press while no player body is up is kept as a pending arm): arm, or stop / cancel.
+void V2Button(unsigned long long now, unsigned buttons)
+{
+    if (!(buttons & settings::kPhoneBtnV2))
+        return;
+    if (g_v2.on)
+        V2Finish("stopped by the button", now);
+    else if (g_v2.pending)
+    {
+        g_v2.pending = false;
+        snprintf(settings::gPhoneWatch2Note, sizeof(settings::gPhoneWatch2Note), "cancelled");
+    }
+    else
+    {
+        g_v2.pending = true;
+        g_v2.pendingAt = now;
+        snprintf(settings::gPhoneWatch2Note, sizeof(settings::gPhoneWatch2Note), "arming ...");
+    }
+}
+void V2Step(unsigned long long now)
+{
+    char* note = settings::gPhoneWatch2Note;
+    const size_t nn = sizeof(settings::gPhoneWatch2Note);
+    if (g_v2.pending)
+    {
+        // (2026-12-23 review phone[5]: the inventory scan of THIS owner handle done -- it runs while v2 is pending, PhoneScanWanted)
+        const int pi = (g_entity && g_ownerHandle && !g_b.scan.Running() && g_b.scannedAt && g_b.scannedFor == g_ownerHandle) ? V2FindPhone() : -1;
+        if (pi >= 0)
+        {
+            g_v2.pending = false;
+            V2Arm(pi, now);
+        }
+        else if (now - g_v2.pendingAt > kV2PendingMs)
+        {
+            g_v2.pending = false;
+            V2Log("phone watch v2: the phone wasn't found in 30 s (%s) -- not armed", !g_ownerHandle ? "draw a weapon once" : "not among the hand items");
+            snprintf(note, nn, "not armed: the phone wasn't found");
+            return;
+        }
+        else
+        {
+            snprintf(note, nn, "%s", !g_ownerHandle ? "draw a weapon once (the owner's handle)" : "looking for the phone (the memory scan) ...");
+            return;
+        }
+    }
+    if (!g_v2.on)
+        return;
+    // the phone's link: off its rest bone = the game uses it; back = it put it away. (Re-parented through another link object: the
+    // entity's own [e+0x10] followed.)
+    uintptr_t own = 0;
+    if (Read(g_v2.ent + 0x10, &own) && HeapPtr(own) && own != g_v2.link)
+    {
+        uintptr_t node = 0;
+        if (Read(own, &node) && node == g_v2.ent)
+        {
+            V2Log("phone watch v2: +%.2f s the phone's link object changed %p -> %p (followed)", V2Sec(now), reinterpret_cast<void*>(g_v2.link),
+                  reinterpret_cast<void*>(own));
+            g_v2.link = own;
+            V2Add(own, 0x100, 'l', 0, -1, 0, 0, false, false, "link (the new one)");
+        }
+    }
+    uint32_t hash = 0;
+    uintptr_t back = 0;
+    const bool linkOk = Read(g_v2.link, &back) && back == g_v2.ent && Read(g_v2.link + 0x20, &hash);
+    static bool linkLostLogged = false;
+    if (!linkOk && !linkLostLogged)
+    {
+        linkLostLogged = true;
+        V2Log("phone watch v2: +%.2f s the phone's link no longer holds it -- still watching (the button / 3 min end it)", V2Sec(now));
+    }
+    else if (linkOk)
+        linkLostLogged = false;
+    if (linkOk && hash != g_v2.hashNow)
+    {
+        V2Log("phone watch v2: +%.2f s the phone's link: bone hash %08X -> %08X (%s)%s", V2Sec(now), g_v2.hashNow, hash, g_sk.Name(g_sk.ByHash(hash)),
+              hash == g_v2.restHash ? " -- back on its rest bone" : " -- the game took it");
+        g_v2.hashNow = hash;
+        if (hash != g_v2.restHash && !g_v2.takeAt)
+            g_v2.takeAt = now;
+        if (hash == g_v2.restHash && g_v2.takeAt && !g_v2.backAt)
+            g_v2.backAt = now;
+    }
+    // the running action classes (starts / ends) and the X presses, on the same clock
+    std::vector<std::pair<uintptr_t, uint32_t>> running;
+    for (int i = 0; i < g_ctx.actionN; ++i)
+    {
+        const std::pair<uintptr_t, uint32_t> a{g_ctx.actions[i].action, g_ctx.actions[i].cls};
+        running.push_back(a);
+        if (std::find(g_v2.actions.begin(), g_v2.actions.end(), a) == g_v2.actions.end() && !IsNoise(a.second))
+            V2Text("+%.3f action GRB.exe+%X starts (%p)", V2Sec(now), a.second, reinterpret_cast<void*>(a.first));
+    }
+    for (const auto& a : g_v2.actions)
+        if (std::find(running.begin(), running.end(), a) == running.end() && !IsNoise(a.second))
+            V2Text("+%.3f action GRB.exe+%X ends", V2Sec(now), a.second);
+    g_v2.actions.swap(running);
+    // (2026-12-23, PHONE WATCH V2 ENDS) THE INVESTIGATE ACTION(S): the non-noise actions running when the game took the phone, and
+    // those that start in the 1.5 s after; once all of them have ended, the watch ends 3 s later (the phone hidden again by then).
+    if (g_v2.takeAt && !g_v2.actsEndAt)
+    {
+        if (now - g_v2.takeAt <= kV2TakeActsMs)
+            for (const auto& a : g_v2.actions)
+                if (!IsNoise(a.second) && std::find(g_v2.takeActs.begin(), g_v2.takeActs.end(), a) == g_v2.takeActs.end())
+                {
+                    g_v2.takeActs.push_back(a);
+                    V2Log("phone watch v2: +%.2f s action GRB.exe+%X runs with the take -- the watch ends 3 s after it (and the others) end",
+                          V2Sec(now), a.second);
+                }
+        bool anyRunning = false;
+        for (const auto& a : g_v2.takeActs)
+            anyRunning = anyRunning || std::find(g_v2.actions.begin(), g_v2.actions.end(), a) != g_v2.actions.end();
+        if (!g_v2.takeActs.empty() && !anyRunning && now - g_v2.takeAt > kV2TakeActsMs)
+        {
+            g_v2.actsEndAt = now;
+            V2Log("phone watch v2: +%.2f s the investigate action(s) ended -- the watch ends in 3 s", V2Sec(now));
+        }
+    }
+    if ((g_ctx.pad & kPadX) && !(g_v2.padWas & kPadX))
+        V2Text("+%.3f X pressed", V2Sec(now));
+    g_v2.padWas = g_ctx.pad;
+    V2Frame(now);
+    if (now >= g_v2.nextSub)
+    {
+        g_v2.nextSub = now + kV2SubMs;
+        V2Subs(now);
+    }
+    snprintf(note, nn, "armed +%.0f s: %d int changes, link %s -- do an intel investigate (press again: stop)", V2Sec(now), g_v2.intChanges,
+             !g_v2.takeAt ? "at rest" : g_v2.backAt ? "back" : "taken by the game");
+    if (g_v2.backAt && now - g_v2.backAt >= kV2AfterBackMs)
+        V2Finish("the phone is back on its rest bone", now);
+    else if (g_v2.actsEndAt && now - g_v2.actsEndAt >= kV2AfterActionMs)
+        V2Finish("the investigate action ended 3 s ago", now);
+    else if (g_v2.takeAt && now - g_v2.takeAt >= kV2AfterTakeMs)
+        V2Finish("20 s after the game took the phone", now);
+    else if (now - g_v2.armAt >= kV2MaxMs)
+        V2Finish("3 min", now);
+    else if (now >= g_v2.nextFlush) // (2026-12-23: the file as it goes)
+    {
+        g_v2.nextFlush = now + kV2FlushMs;
+        V2Flush();
+    }
+}
+// (2026-12-23, PHONE WATCH V2 ENDS: the game's exit) DllMain's process detach: every other thread is gone -- an armed watch is
+// finished here, its last text written in place (no thread, no lock waited on, nothing to bpvr.log).
+void V2Exit()
+{
+    if (!g_v2.on)
+        return;
+    g_v2Exiting = true;
+    V2Finish("the game exits", Now());
+}
+
+// (2026-12-23, PHONE SHOW METHOD; settings.h kPhoneScreenShow) the phone's show set by the chosen method -- the browser's builders.
+bool BuildPhoneShow(int method, const Prop& p, WriteSet& ws, char* what, size_t n)
+{
+    switch (method)
+    {
+    case 1: return BuildShow(2, p, ws, what, n, &g_b.show);
+    case 2:
+    {
+        char a[160], b[160];
+        WriteSet extra;
+        BuildShow(1, p, ws, a, sizeof(a), &g_b.show);
+        BuildShow(2, p, extra, b, sizeof(b), &g_b.show);
+        ws.w.insert(ws.w.end(), extra.w.begin(), extra.w.end());
+        snprintf(what, n, "%s; %s", a, b);
+        return !ws.w.empty();
+    }
+    case 3: return BuildShow(6, p, ws, what, n, &g_b.show);
+    case 4: return BuildShow(5, p, ws, what, n, &g_b.show);
+    case settings::kPhoneShowGameCall: // (2026-12-23, user: "allow the call") no field written: PhoneScreenStep calls the game's SetHidden
+    {
+        uint64_t b0 = 0;
+        Read(p.ent + 0xB0, &b0);
+        snprintf(what, n, "the game's own SetHidden(phone, 0) (GRB.exe+11BB510; +11BB590 first while +0xB0 bit 16 is set) -- no field written; +0xB0 now %llX",
+                 static_cast<unsigned long long>(b0));
+        return false;
+    }
+    default: return BuildShow(1, p, ws, what, n, &g_b.show);
+    }
+}
+
+// (2026-12-23 review phone[2]) The hand item browser's selection THIS frame (BrowserStep's own pick) is the phone, with a show method:
+// the phone screen leaves the phone to it -- before the browser builds (PhoneYieldFirst) and in PhoneScreenStep's yield alike, so the
+// two never take turns.
+bool BrowserOnPhone()
+{
+    if (settings::kHandItem <= 0 || settings::kHandItemShow == 0 || g_ps.prop < 0)
+        return false;
+    const int num = std::min(settings::kHandItem, static_cast<int>(g_b.items.size()));
+    return num > 0 && g_b.items[static_cast<size_t>(num) - 1] == g_ps.prop;
+}
+// (2026-12-23 review phone[2]) Step, BEFORE BrowserStep / TestStep: the phone screen gives the phone back (its fields put back) when
+// the browser is about to build on it or a T1-T4 test starts. A set takes the field's value at its build as the game's original;
+// with our own show still written there (the same field: e.g. the entity's hidden bit, the v2 learnt fields) that value would be
+// "put back" as the game's for the rest of the session.
+void PhoneYieldFirst(unsigned buttons)
+{
+    const unsigned tests = settings::kPhoneBtnT1 | settings::kPhoneBtnT2 | settings::kPhoneBtnT3 | settings::kPhoneBtnT4;
+    if ((g_ps.shown || !g_ps.show.Empty()) && ((buttons & tests) || BrowserOnPhone()))
+        PhoneHideUnlessGame((buttons & tests) ? "a T1-T4 test starts" : "the hand item browser takes it");
+}
+// (2026-12-23 review phone[5]) THE INVENTORY's whole-memory scan is wanted only when the phone is actually needed: a phone diagnostic
+// (the phone watch on, a hand item selected, phone watch v2 pending / armed), or the phone screen able to show it now -- in game,
+// first person, the wrist screen showing or "Phone: always shown". The phone screen being on (the default) is not enough by itself.
+// (2026-12-23 review phone[5], finished) A diagnostic waits on it (the arm's 9 s, v2's 30 s): its scan at full speed; the phone
+// screen's alone is the gentle one (Inventory).
+bool PhoneDiagnostic() { return settings::kPhoneWatch || settings::kHandItem != 0 || g_v2.on || g_v2.pending; }
+bool PhoneScanWanted()
+{
+    if (PhoneDiagnostic())
+        return true;
+    return settings::kPhoneScreen && settings::kVrHud && settings::kVrHudWrist && g_ctx.menuPage == 0 && settings::FirstPersonFeatures() &&
+           (vrhud::WristShown() || settings::kPhoneScreenAlways || (settings::kPhoneScreenAlwaysOn && g_ctx.onFoot)); // (+ ALWAYS ON, 2026-12-23)
+}
+
+void PhoneScreenStepInner(unsigned long long now);
+// (2026-12-23, PHONE + SCREEN ALWAYS ON; user: "Leave the phone visible, and the screen, after we verify the phone is showing") the
+// wrist screen's keep-up flag (settings::gPhoneScreenUp, vrhud.cpp's look rule): written once a frame, after the step -- the phone
+// shown by us (with the game's own show: the SetHidden call made) and "Phone + screen always on".
+void PhoneScreenStep(unsigned long long now)
+{
+    PhoneScreenStepInner(now);
+    // (2026-12-23 later: with the game's call, "the call made" = GameCalls' published state -- in force and checked)
+    settings::gPhoneScreenUp = settings::kPhoneScreenAlwaysOn && g_ps.shown &&
+                               (g_ps.method != settings::kPhoneShowGameCall || g_pcOurs.load(std::memory_order_relaxed));
+}
+void PhoneScreenStepInner(unsigned long long now)
+{
+    char* note = settings::gPhoneScreenNote;
+    const size_t nn = sizeof(settings::gPhoneScreenNote);
+    // (2026-12-23 later, review PHONE 1 / 4) the game's hold on the phone followed every frame, before any early return -- every path
+    // below makes the frame's wish (PcWant through PhoneHide*, or the show)
+    PhoneTrack(now);
+    PcWant(g_ps.gameOwns && PhoneInGame() ? kPcNone : kPcHidden, "the phone screen isn't showing it");
+    if (!settings::kPhoneScreen || !settings::kVrHud || !settings::kVrHudWrist)
+    {
+        PhoneHideUnlessGame("turned off");
+        snprintf(note, nn, "%s", settings::kPhoneScreen ? "off: needs the wrist screen" : "off");
+        return;
+    }
+    if (!g_ownerHandle || !g_owner)
+    {
+        PhoneHideUnlessGame("no owner");
+        snprintf(note, nn, "draw a weapon once (the owner's handle)");
+        return;
+    }
+    // the phone: kept while its link still holds the same entity with the same components
+    if (g_ps.prop >= 0)
+    {
+        bool ok = g_ps.prop < static_cast<int>(g_props.size());
+        if (ok)
+        {
+            Prop& p = g_props[g_ps.prop];
+            ok = !p.gone && p.link == g_ps.link && p.ent == g_ps.ent && PropIntact(p) && !IsGun(p);
+        }
+        if (!ok)
+        {
+            PhoneHide("its link or entity changed");
+            PS_LOG("phone screen: prop #%d no longer holds the phone (link / entity / components changed) -- looking for it again", g_ps.prop);
+            g_ps = PhoneScreen{};
+        }
+    }
+    if (g_ps.prop < 0)
+    {
+        // (2026-12-23 review phone[5]) the scan of THIS owner handle, done: it starts only once the phone is needed (PhoneScanWanted)
+        if (g_b.scan.Running() || !g_b.scannedAt || g_b.scannedFor != g_ownerHandle)
+        {
+            snprintf(note, nn, "%s", g_b.scan.Running() ? "looking for the phone (scanning the memory)"
+                                                         : "looked for when the wrist screen first shows (one memory scan)");
+            return;
+        }
+        int found = -1;
+        for (int i = 0; i < static_cast<int>(g_props.size()) && found < 0; ++i)
+        {
+            const Prop& p = g_props[i];
+            if (!IsItem(p) || p.gone || !LinkValid(p))
+                continue;
+            const uint64_t id = MeshId(p);
+            if (id && (id == kPhoneMeshId || (g_learnt.ok && id == g_learnt.meshId)))
+                found = i;
+        }
+        if (found < 0)
+        {
+            // (2026-12-23 review phone[5]: no automatic re-scans -- the 60 s whole-memory re-scans are gone; the "Write hand item list"
+            // button's scan adds its links here, a new player / level scans again)
+            if (!g_ps.notFoundLogged)
+            {
+                g_ps.notFoundLogged = true;
+                PS_LOG("phone screen: the phone (mesh id %llX%s) is not among the %zu links found -- not scanned again by itself: the \"Write hand item "
+                       "list\" button or a new level scans again (the phone watch on an intel INVESTIGATE finds it)",
+                       static_cast<unsigned long long>(kPhoneMeshId), g_learnt.ok ? ", or the phone watch's learnt candidate" : "", g_props.size());
+            }
+            snprintf(note, nn, "phone not found (mesh %llX): \"Write hand item list\" or a new level scans again", static_cast<unsigned long long>(kPhoneMeshId));
+            return;
+        }
+        const Prop& p = g_props[found];
+        g_ps.prop = found;
+        g_ps.ent = p.ent;
+        g_ps.link = p.link;
+        g_ps.meshId = MeshId(p);
+        g_ps.hash = p.hash;
+        g_ps.restHash = p.hash; // (2026-12-23, PHONE: GAME'S OWN SHOW: its rest bone, named at the hand-back's end)
+        // (2026-12-23 later, review PHONE 5 / 6) its identity frozen for GameCalls, which reads each field again live before a call
+        g_ps.id = PcId{};
+        g_ps.id.ent = p.ent;
+        g_ps.id.link = p.link;
+        g_ps.id.type = p.type;
+        g_ps.id.meshId = g_ps.meshId;
+        const int mk = FirstMesh(p);
+        g_ps.id.meshComp = mk >= 0 ? p.c[mk].at : 0;
+        g_ps.id.nComps = std::min(p.nComps, kMaxComps);
+        for (int k = 0; k < g_ps.id.nComps; ++k)
+            g_ps.id.comps[k] = p.c[k].at;
+        PS_LOG("phone screen: the phone is prop #%d (hand item %d): link %p bone %d %s (hash %08X), entity %p, mesh id %llX, %d component(s)", found,
+               ItemNumberOf(found), reinterpret_cast<void*>(p.link), p.bone, BoneLabel(p), p.hash, reinterpret_cast<void*>(p.ent),
+               static_cast<unsigned long long>(g_ps.meshId), p.nComps);
+    }
+    Prop& p = g_props[g_ps.prop];
+    // THE GAME'S OWN USE: its link's bone (PhoneTrack re-read it this frame: g_ps.hash) and the running actions
+    short boneNow = -1;
+    Read(p.link + 0x24, &boneNow);
+    p.hash = g_ps.hash;
+    p.bone = boneNow;
+    const bool action = now < g_ps.actionUntil; // (a non-keep action now or within kPhoneBusyHoldMs)
+    const bool yield = g_w.phase != kOff || g_t.which != 0 || g_b.front || (g_b.prop == g_ps.prop && !g_b.show.Empty()) ||
+                       BrowserOnPhone() || // (2026-12-23 review phone[2]: the same rule as PhoneYieldFirst, before the browser builds)
+                       g_v2.on || g_v2.pending; // (2026-12-23: PHONE WATCH V2 diffs the game's own show -- nothing of ours on it)
+    // (2026-12-23, PHONE: GAME'S OWN SHOW: and on foot -- vehicles, seats, scenes, conversations and cutscenes hide it, as menus and
+    // third person do; "Phone + screen always on": shown whether the wrist screen is looked at or not)
+    const bool inGame = PhoneInGame();
+    const bool screen = vrhud::WristShown();
+    if (!inGame || g_ps.gameOwns || action || yield || (!screen && !settings::kPhoneScreenAlways && !settings::kPhoneScreenAlwaysOn))
+    {
+        // (2026-12-23 later, review PHONE 1) THE ORDER IS THE PRIORITY: a menu / third person / not on foot hides OUR show by our call
+        // even while the game holds the phone; the game holding it (PhoneTrack: the phone itself taken) -- nothing called, it shows /
+        // hides it itself; any other action (doors, looting, healing, takedowns, ladders ...), a diagnostic, the screen not shown --
+        // our show withdrawn by our call (nothing of the game's is in use then).
+        const bool game = inGame && g_ps.gameOwns;
+        const char* why = !inGame ? (g_ctx.menuPage != 0 ? "a menu" : !settings::FirstPersonFeatures() ? "third person" : "not on foot (vehicle / scene)")
+                        : game    ? "the game uses it"
+                        : action  ? "an action runs (one that doesn't take the phone)"
+                        : yield   ? "a phone watch / a test / the hand item browser has it"
+                                  : "the screen isn't shown";
+        PhoneHide(why, game ? kPcNone : kPcHidden);
+        snprintf(note, nn, "%s: %s (prop #%d, bone %d %s)", game ? "the game's" : "hidden", why, g_ps.prop, BoneOf(p), BoneLabel(p));
+        return;
+    }
+    const int bone = BoneOf(p);
+    if (bone <= 0 || g_sk.Desc(bone) != 0)
+    {
+        PhoneHide("no leaf bone");
+        snprintf(note, nn, "its link bone %d %s isn't a leaf prop bone: not placed", bone, BoneLabel(p));
+        return;
+    }
+    // THE SHOW (2026-12-23, PHONE SHOW METHOD; user: "I tried walking through every prop but none appeared"): the chosen method's set,
+    // built again when the method (or watch v2's learnt fields, for that method) changes -- the old one put back first.
+    const int method = std::clamp(settings::kPhoneScreenShow, 0, settings::kPhoneShowMethods - 1);
+    if (g_ps.method >= 0 && (method != g_ps.method || (method == 3 && g_ps.v2Gen != g_v2Gen)))
+    {
+        const int back = g_ps.show.Empty() ? 0 : Restore(g_ps.show, &g_b.show);
+        PS_LOG("phone screen: show method %s -> %s (%d field(s) put back)", settings::kPhoneScreenShowNames[g_ps.method], settings::kPhoneScreenShowNames[method],
+               back);
+        // (2026-12-23: the game's own show undone by its own hide -- 2026-12-23 later: by the wish below, any method but 5 wants it
+        // hidden, also after a switch made while the game held the phone, review PHONE 3)
+        g_ps.show = WriteSet{};
+        g_ps.method = -1;
+    }
+    if (g_ps.method < 0)
+    {
+        char what[220];
+        g_ps.method = method;
+        g_ps.v2Gen = g_v2Gen;
+        if (BuildPhoneShow(method, p, g_ps.show, what, sizeof(what)))
+        {
+            g_ps.show.prop = g_ps.prop;
+            g_ps.show.start = now;
+            PS_LOG("phone screen: show method %s: %s", settings::kPhoneScreenShowNames[method], what);
+        }
+        else if (method == settings::kPhoneShowGameCall)
+            PS_LOG("phone screen: show method %s: %s", settings::kPhoneScreenShowNames[method], what);
+        else
+            PS_LOG("phone screen: show method %s: %s -- nothing written (placed only)", settings::kPhoneScreenShowNames[method], what);
+    }
+    if (!g_ps.show.Empty())
+        Apply(g_ps.show, now);
+    // (2026-12-23, PHONE: GAME'S OWN SHOW; user: "allow the call") the game's own SetHidden(phone, 0) -- on the change to shown.
+    // (2026-12-23 later, review PHONE 5) WANTED here, made by GameCalls after FrameUpdate (outside every lock of ours; it re-validates
+    // the phone live first and only calls where a bit needs it). Any other method wants our call's show withdrawn.
+    if (method == settings::kPhoneShowGameCall)
+    {
+        PcWant(kPcShown, g_ps.shown ? "shown" : "the phone shown");
+        PhoneReshowCheck(now); // (review PHONE 7: the game hid it by itself -- limited, capped, logged once per cause)
+    }
+    else
+        PcWant(kPcHidden, "the show method isn't the game's call");
+    const int side = g_ctx.weaponHand == 0 ? 1 : 0; // (the off hand: the wrist screen's)
+    DriveReq r;
+    r.owner = g_owner;
+    r.ent = p.ent;
+    r.bone = bone;
+    r.hash = g_sk.Hash(bone);
+    r.mode = kDriveCtrl;
+    r.anchor = side;
+    PhoneOffset(side, r.off, r.offQ);
+    g_ps.driveId = SetDrive(r);
+    if (!g_ps.shown)
+    {
+        g_ps.shown = true;
+        g_ps.shownSince = now;
+        g_ps.logAt = now + kPhoneLogMs;
+        PS_LOG("phone screen: shown on the %s controller -- prop #%d bone %d %s, the phone %.1f / %.1f / %.1f cm from the controller", side ? "right" : "left",
+               g_ps.prop, bone, g_sk.Name(bone), r.off[0] * 100.0f, r.off[1] * 100.0f, r.off[2] * 100.0f);
+        // the other links on that bone ride along with it: any of them shown (its node's in-range bit set) is named once
+        if (!g_ps.othersLogged)
+        {
+            g_ps.othersLogged = true;
+            for (int i = 0; i < static_cast<int>(g_props.size()); ++i)
+            {
+                const Prop& q = g_props[i];
+                if (i == g_ps.prop || q.gone || q.type != 2 || BoneOf(q) != bone)
+                    continue;
+                for (int k = 0; k < q.nComps; ++k)
+                {
+                    uint32_t v = 0;
+                    if (q.c[k].vt == Base() + kMeshVt && q.c[k].node && Read(q.c[k].node + 0x84, &v) && (v & 0x80000000u))
+                    {
+                        PS_LOG("phone screen: note -- prop #%d (mesh id %llX) on the same bone has its in-range bit set: it moves with the phone while shown", i,
+                               static_cast<unsigned long long>(MeshId(q)));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const DriveRes res = DriveResult(g_ps.driveId);
+    if (now >= g_ps.logAt)
+    {
+        g_ps.logAt = now + kPhoneLogMs;
+        PS_LOG("phone screen (10 s): shown %.0f s, bone %d driven %d frames (%d put back), node %.3f m from the target at the callback (avg of %d), our show "
+               "fields rewritten by the game %d times",
+               (now - g_ps.shownSince) / 1000.0, bone, res.frames, res.held, res.distN ? res.distSum / res.distN : -1.0, res.distN, g_ps.show.rewrites);
+    }
+    snprintf(note, nn, "shown%s: prop #%d on bone %d %s; node %.1f cm off",
+             method != settings::kPhoneShowGameCall              ? ""
+             : g_pcOurs.load(std::memory_order_relaxed) ? " (game's SetHidden)"
+                                                         : " (SetHidden call pending / refused: see bpvr.log)",
+             g_ps.prop,
+             bone, g_sk.Name(bone), res.distLast >= 0.0 ? res.distLast * 100.0 : -1.0);
+}
+
 // ---------------------------------------------------------------- the hand item list
 void WriteItemList()
 {
@@ -2938,7 +4835,7 @@ void WriteItemList()
                 add("  [%d] %p GRB.exe+%llX", k, reinterpret_cast<void*>(c.at), Rva(c.vt));
         }
         if (p.tried)
-            for (int m = 1; m <= 4; ++m)
+            for (int m = 1; m < settings::kHandItemShowMethods; ++m)
                 if (p.tried & (1u << m))
                     add("  tried: %s -- written %d time(s) in %d frames, the game rewrote it %d time(s); visible? ____", settings::kHandItemShowNames[m], p.triedWrites[m],
                         p.triedFrames[m], p.triedRewrites[m]);
@@ -3044,6 +4941,11 @@ void Teardown()
     RestoreBrowser("turned off");
     EndFront("turned off");
     EndTest("turned off");
+    // (PHONE SCREEN, 2026-12-23; 2026-12-23 later, review PHONE 4: turned off while the game holds the phone -- the hold still followed
+    // and nothing called until it gives it back, then our show hidden by our call: Step keeps running meanwhile, Wanted)
+    PhoneTrack(Now());
+    PhoneHideUnlessGame("turned off");
+    snprintf(settings::gPhoneScreenNote, sizeof(settings::gPhoneScreenNote), "off");
     g_b.num = 0;
     g_b.prop = -1;
     g_b.method = -1;
@@ -3066,10 +4968,19 @@ void ResetForPlayer(uintptr_t entity, uintptr_t owner)
         FlushWatchFile();
     }
     g_w.candidate = -1;
+    // (2026-12-23, PHONE WATCH V2: its file written, the arm dropped; its learnt fields -- offsets on the phone's objects, the
+    // pointers read again at each write -- are kept for the next phone)
+    V2Finish("a new player entity / owner", Now());
+    g_v2.pending = false;
     g_b.show = WriteSet{};
     g_t.ws = WriteSet{};
     g_t = TestRun{};
     g_b.front = false;
+    g_ps = PhoneScreen{}; // (PHONE SCREEN, 2026-12-23: its writes forgotten unwritten, the phone looked for again after the new scan)
+    // (2026-12-23, PHONE: GAME'S OWN SHOW: a new player / level -- our SetHidden show forgotten WITHOUT a call, the old entity may be freed;
+    // 2026-12-23 later: GameCalls forgets it at the next frame callback -- this Step publishes the wish, whichever way it returns)
+    PcForget("a new player entity / owner");
+    settings::gPhoneScreenUp = false;
     ClearDrive();
     g_b.items.clear();
     g_b.sorted = false;
@@ -3078,6 +4989,7 @@ void ResetForPlayer(uintptr_t entity, uintptr_t owner)
     g_b.prop = -1;
     g_b.method = -1;
     g_b.scannedFor = 0;
+    g_b.scannedAt = 0; // (2026-12-23 review phone[5]: the new player's phone is looked for only after its own scan)
     g_b.scan.Cancel();
     g_b.scan = JobHandle{};
     g_learnt = Learnt{};
@@ -3098,6 +5010,7 @@ void ResetForPlayer(uintptr_t entity, uintptr_t owner)
         g_slotPropShow.clear();
         g_slotPropSlots.clear();
         g_slotShowArg.clear();
+        g_slotHide.clear(); // (2026-12-23 review: keyed by prop index)
     }
     settings::gHandItemCount = 0;
     g_entity = entity;
@@ -3110,7 +5023,17 @@ std::atomic<bool> g_busy{false};
 } // namespace
 
 // ================================================================ the interface (phonewatch.h)
-bool Wanted() { return settings::kPhoneWatch || settings::kHandItem != 0 || settings::PhoneButtonsPending() || g_busy.load(std::memory_order_relaxed); }
+void OnProcessExit() { V2Exit(); } // (2026-12-23, PHONE WATCH V2 ENDS: DllMain's process detach)
+// (2026-12-23: and the PHONE SCREEN -- on by default, so this runs every frame with it: the inventory scan once per owner handle;
+// 2026-12-23 review phone[5]: and only once the phone is needed -- PhoneScanWanted)
+bool Wanted()
+{
+    // (2026-12-23 later, review PHONE 4: and while anything of our game-call show is in force -- or a left-over show still to hide --
+    // or the game holds the phone: the step runs on until it is withdrawn, even with the phone screen turned off)
+    return settings::kPhoneWatch || settings::kHandItem != 0 || settings::PhoneButtonsPending() || g_busy.load(std::memory_order_relaxed) ||
+           (settings::kPhoneScreen && settings::kVrHud && settings::kVrHudWrist) || g_v2On.load(std::memory_order_relaxed) ||
+           g_pcHold.load(std::memory_order_relaxed) || g_psOwns.load(std::memory_order_relaxed);
+}
 
 void Step(const GameCtx& c)
 {
@@ -3126,7 +5049,9 @@ void Step(const GameCtx& c)
     g_playerHandle = c.playerHandle;
     if (g_owner)
         ReadSkeleton(g_owner);
-    const bool on = settings::kPhoneWatch || settings::kHandItem != 0;
+    V2Button(now, buttons); // (PHONE WATCH V2, 2026-12-23)
+    const bool on = settings::kPhoneWatch || settings::kHandItem != 0 || (settings::kPhoneScreen && settings::kVrHud && settings::kVrHudWrist) || // (+ PHONE SCREEN)
+                    g_v2.on || g_v2.pending;                                                                                                 // (+ PHONE WATCH V2)
     if (!on)
     {
         if (buttons & (settings::kPhoneBtnT1 | settings::kPhoneBtnT2 | settings::kPhoneBtnT3 | settings::kPhoneBtnT4 | settings::kPhoneBtnArm))
@@ -3136,19 +5061,32 @@ void Step(const GameCtx& c)
         g_bonesOn.store(false);
         g_busy.store(g_b.listPending);
         Notes(now);
+        PcPublish(); // (2026-12-23 later: Teardown's wish for the game-call side)
         return;
     }
     if (!g_entity)
     {
+        // (2026-12-23, PHONE: GAME'S OWN SHOW: no player body (a level loading, a death) -- our show forgotten WITHOUT a call: the phone
+        // entity may be freed with it; nothing is ever called on it from here. 2026-12-23 later: GameCalls forgets, logging it)
+        if (g_pcHold.load(std::memory_order_relaxed) || g_ps.gameOwns || g_ps.want != kPcNone)
+            PcForget("no player body");
+        PcWant(kPcNone, "no player body"); // (and no earlier wish left standing: nothing called on the old entity)
+        g_ps.gameOwns = false;
+        settings::gPhoneScreenUp = false;
         Notes(now);
         g_busy.store(true);
+        PcPublish();
         return; // (no player body now: loading, dead -- nothing read)
     }
     WatchStep(now, buttons);
-    Inventory(now);
+    Inventory(now, PhoneScanWanted(), PhoneDiagnostic()); // (2026-12-23 review phone[5]: the whole-memory scan only once the phone is needed; gentle unless a diagnostic waits)
     BuildItems(); // (the browser's count follows every scan's links, selected or not: the selector wraps at it)
+    PhoneYieldFirst(buttons); // (2026-12-23 review phone[2]: the phone screen's fields put back before the browser / a test builds)
     BrowserStep(now);
     TestStep(now, buttons);
+    V2Step(now);          // (PHONE WATCH V2, 2026-12-23: before the phone screen -- it yields while armed)
+    PhoneScreenStep(now); // (PHONE SCREEN, 2026-12-23: after the browser / tests -- it yields to them)
+    PcPublish();          // (2026-12-23 later, review PHONE 5: the frame's wish; GameCalls makes the calls after FrameUpdate)
     ListStep(now, buttons);
     // The bones the callback reports: the hands, forearms, head, the test's / the selected item's link bone, T4's spare.
     const bool bones = g_w.phase != kOff || g_t.which || g_b.front || (g_b.prop >= 0);
@@ -3174,6 +5112,73 @@ void Step(const GameCtx& c)
     }
     Notes(now);
     g_busy.store(true);
+}
+
+// (2026-12-23 later, review PHONE 5) THE PHONE'S GAME CALLS, deferred: stereo.cpp HookSlot10 right after FrameUpdate returned (the game's
+// own frame callback: the game thread, stereo's g_stateMutex and g_ikMutex released, no lock of ours held -- review F1's house rule,
+// as hudsrc::GameCalls), never the Present path. Takes Step's latest wish (g_pcMutex for one copy, released before anything is
+// called), forgets / withdraws / shows as it says, and publishes what is in force for the next Step. Idle: one atomic exchange.
+void GameCalls()
+{
+    if (game::InPresent())
+        return;
+    if (!g_pcPending.exchange(false, std::memory_order_acq_rel))
+        return;
+    PcReq r;
+    {
+        std::lock_guard<std::mutex> lock(g_pcMutex);
+        r = g_pcReq;
+    }
+    // a new player / level, no body: forgotten WITHOUT a call (the entity may be freed)
+    if (r.forgetGen != g_pcs.forgetGen)
+    {
+        if (g_pcs.ours || g_pcs.bit16 || g_pcs.leftover)
+            PS_CALL_LOG("phone screen: %s -- our SetHidden show forgotten, nothing called", r.forgetWhy);
+        g_pcs = PcState{};
+        g_pcs.forgetGen = r.forgetGen;
+        g_pcs.takeGen = r.takeGen;
+        g_pcs.doneGen = r.doneGen;
+        g_pcs.reshowSeq = r.reshowSeq;
+    }
+    // another phone named (or none): what is in force on the old one withdrawn first (re-validated live; no longer it: forgotten)
+    int res = 1;
+    if ((g_pcs.ours || g_pcs.bit16 || g_pcs.leftover) && !PcSame(g_pcs.id, r.id))
+        res = PcHide("the phone screen's phone changed", r.gunEnt);
+    if (res != 0)
+    {
+        if (!g_pcs.ours && !g_pcs.bit16 && !g_pcs.leftover)
+            g_pcs.id = r.id;
+        const bool same = PcSame(g_pcs.id, r.id);
+        if (r.takeGen != g_pcs.takeGen)
+        {
+            g_pcs.takeGen = r.takeGen;
+            if (g_pcs.ours || g_pcs.bit16)
+                g_pcs.stale = true; // (the game had it: our show's bits read again before the next show)
+        }
+        if (r.doneGen != g_pcs.doneGen)
+        {
+            g_pcs.doneGen = r.doneGen;
+            if (same && r.id.ent)
+                g_pcs.leftover = true; // (its own show may be left over: the next hide hides a shown phone)
+            if (g_pcs.ours)
+                g_pcs.stale = true;
+        }
+        if (r.reshowSeq != g_pcs.reshowSeq)
+        {
+            g_pcs.reshowSeq = r.reshowSeq;
+            if (g_pcs.ours)
+                g_pcs.stale = true; // (the game hid it by itself: shown again where a bit needs it)
+        }
+        if (same && r.want == kPcShown && r.id.ent)
+            res = PcShow(r.why, r.gunEnt);
+        else if (same && r.want == kPcHidden)
+            res = PcHide(r.why, r.gunEnt);
+    }
+    if (res == 0)
+        g_pcPending.store(true, std::memory_order_release); // (not now: tried again at the next frame callback, a new wish or not)
+    g_pcOurs.store(g_pcs.ours && !g_pcs.stale, std::memory_order_relaxed);
+    g_pcInForce.store(g_pcs.ours || g_pcs.bit16, std::memory_order_relaxed);
+    g_pcHold.store(g_pcs.ours || g_pcs.bit16 || g_pcs.leftover, std::memory_order_relaxed);
 }
 
 bool WantsPrompts() { return settings::kPhoneWatch; }
@@ -3254,6 +5259,9 @@ void SlotCall(uintptr_t self, uint32_t slot, uintptr_t orig, uintptr_t ret, uint
     int prop = -1, kind = 0;
     long long ms = 0;
     bool stack = false;
+    const bool hide = slot == kHideSlot; // (2026-12-23 review: every vt+0x210 walked + checked for the follow-up, logged or not)
+    uintptr_t objLink = 0, objEnt = 0;
+    uint32_t objHash0 = 0;
     {
         std::lock_guard<std::mutex> lock(g_slotMutex);
         const auto it = g_slotObjs.find(self);
@@ -3261,6 +5269,9 @@ void SlotCall(uintptr_t self, uint32_t slot, uintptr_t orig, uintptr_t ret, uint
             return;
         prop = it->second.prop;
         memcpy(label, it->second.label, sizeof(label));
+        objLink = it->second.link;
+        objEnt = it->second.ent;
+        objHash0 = it->second.hash0;
         SlotSeen& s = g_slotSeen[(static_cast<uint64_t>(self) << 16) ^ slot];
         if (inWin)
         {
@@ -3287,12 +5298,13 @@ void SlotCall(uintptr_t self, uint32_t slot, uintptr_t orig, uintptr_t ret, uint
                 ++g_slotPropShow[prop];
                 g_slotShowArg[prop] = static_cast<int>(arg & 0xFF);
             }
-            if ((s.quiet || slot == kShowSlot) && s.winLogs < 8 && g_slotWinLogs < kSlotWinLines)
+            // (2026-12-23, INVESTIGATE PHONE TRACE: vt+0x210 -- SetHidden's publish -- always, with its stack, like the show slot)
+            if ((s.quiet || slot == kShowSlot || slot == kHideSlot) && s.winLogs < 8 && g_slotWinLogs < kSlotWinLines)
             {
                 ++s.winLogs;
                 ++g_slotWinLogs;
                 kind = 2;
-                stack = slot == kShowSlot || s.winLogs == 1;
+                stack = slot == kShowSlot || slot == kHideSlot || s.winLogs == 1;
                 ms = static_cast<long long>(now - win);
             }
         }
@@ -3301,12 +5313,12 @@ void SlotCall(uintptr_t self, uint32_t slot, uintptr_t orig, uintptr_t ret, uint
             ++g_slotFirstLogs;
             kind = 1;
             ms = static_cast<long long>(now - g_slotArmAt.load(std::memory_order_relaxed));
-            stack = slot == kShowSlot;
+            stack = slot == kShowSlot || slot == kHideSlot; // (2026-12-23, INVESTIGATE PHONE TRACE)
         }
         ++s.calls;
         s.last = now;
     }
-    if (!kind)
+    if (!kind && !hide)
         return;
     char from[48];
     if (ret >= Base() && ret < ImageEnd())
@@ -3315,23 +5327,90 @@ void SlotCall(uintptr_t self, uint32_t slot, uintptr_t orig, uintptr_t ret, uint
         snprintf(from, sizeof(from), "%p", reinterpret_cast<void*>(ret));
     char st[600];
     st[0] = 0;
-    if (stack)
+    bool propEvent = false; // (2026-12-23, INVESTIGATE PHONE TRACE: a frame inside the hold-prop event 0x45 callback)
+    if (stack || hide)
     {
         uintptr_t frames[24];
         const int nf = game::PwRtWalk(frames, 24);
         size_t u = 0;
         int shown = 0;
-        for (int i = 0; i < nf && shown < 10 && u + 40 < sizeof(st); ++i)
+        for (int i = 0; i < nf; ++i)
         {
             if (frames[i] < Base() || frames[i] >= ImageEnd())
                 continue; // (our own frames and the stub)
-            const int w = snprintf(st + u, sizeof(st) - u, "%sGRB.exe+%llX", shown ? " <- " : "; stack ", Rva(frames[i]));
+            const unsigned long long r = Rva(frames[i]);
+            propEvent |= r >= kPropEventCbLo && r <= kPropEventCbHi;
+            if (shown >= 10 || u + 40 >= sizeof(st))
+                continue; // (shown: 10; the callback looked for in all)
+            const int w = snprintf(st + u, sizeof(st) - u, "%sGRB.exe+%llX", shown ? " <- " : "; stack ", r);
             u = w > 0 ? std::min(sizeof(st) - 1, u + static_cast<size_t>(w)) : u;
             ++shown;
         }
     }
-    Line("phone watch: +%lld ms slot call #%d %s vt+0x%X arg %llX from %s%s (GRB.exe+%llX; %s)", ms, prop, label, slot, static_cast<unsigned long long>(arg), from, st,
-         Rva(orig), kind == 1 ? "its first call since traced, armed" : "in the window");
+    // (2026-12-23 review) vt+0x210 follow-up. The callback's tagged vt+0x210 is 11BB590's bit-16 publish (its argument is still
+    // hidden = 1 -- SetHidden hasn't run): it only says the callback ran. The NEXT vt+0x210 on the same prop in the same frame (same
+    // thread, within 16 ms) is SetHidden's publish, reached by a tail jump (callback frame gone): the real show (0) / hide (1).
+    // Bit 16 already 0 -> no tagged call: the first vt+0x210 argument change while the prop's link moved (the callback re-links
+    // before both publishes) is the likely show / hide.
+    int follow = 0; // 1 the real show / hide after a tagged call, 2 likely (link moved, no tagged call)
+    uint32_t hashWas = 0, hashNow = 0;
+    if (hide && prop >= 0)
+    {
+        uintptr_t back = 0;
+        const bool linkOk = objLink && Read(objLink, &back) && back == objEnt && Read(objLink + 0x20, &hashNow);
+        const unsigned long tid = GetCurrentThreadId();
+        const int a = static_cast<int>(arg & 0xFF);
+        std::lock_guard<std::mutex> lock(g_slotMutex);
+        SlotHide& h = g_slotHide[prop];
+        if (!h.hashKnown)
+        {
+            h.hashKnown = true;
+            h.hash = objHash0;
+        }
+        hashWas = h.hash;
+        if (propEvent)
+        {
+            h.cbAt = now;
+            h.cbTid = tid;
+        }
+        else if (h.cbAt && h.cbTid == tid && now - h.cbAt <= 16)
+        {
+            follow = 1;
+            h.cbAt = 0;
+        }
+        else if (linkOk && hashNow != h.hash && a != h.arg)
+            follow = 2;
+        if (h.cbAt && now - h.cbAt > 16)
+            h.cbAt = 0;
+        if (linkOk)
+            h.hash = hashNow;
+        h.arg = a;
+        if (!kind && (propEvent || follow))
+        {
+            if (g_slotHideLines >= 100)
+                return;
+            ++g_slotHideLines;
+            kind = 3;
+            const unsigned long long win = g_slotWinAt.load(std::memory_order_relaxed);
+            ms = static_cast<long long>(now - (win && now >= win ? win : g_slotArmAt.load(std::memory_order_relaxed)));
+        }
+    }
+    if (!kind)
+        return;
+    char tail[200];
+    tail[0] = 0;
+    if (follow == 1)
+        snprintf(tail, sizeof(tail), " -- THE REAL %s: SetHidden(e, %d) right after the hold-prop event callback's bit-16 publish (same frame)",
+                 (arg & 0xFF) ? "HIDE" : "SHOW", static_cast<int>(arg & 0xFF));
+    else if (follow == 2)
+        snprintf(tail, sizeof(tail), " -- LIKELY THE %s: no callback-tagged call, the first argument change while its link moved (bone hash %08X -> %08X)",
+                 (arg & 0xFF) ? "HIDE" : "SHOW", hashWas, hashNow);
+    else if (propEvent)
+        snprintf(tail, sizeof(tail), "%s", slot == kHideSlot
+                                               ? " -- FROM THE HOLD-PROP EVENT CALLBACK GRB.exe+22E48E0: the event callback ran (bit-16 publish; the next vt+0x210 is the show / hide)"
+                                               : " -- FROM THE HOLD-PROP EVENT CALLBACK GRB.exe+22E48E0 (animation event 0x45)");
+    Line("phone watch: +%lld ms slot call #%d %s vt+0x%X arg %llX from %s%s (GRB.exe+%llX; %s)%s", ms, prop, label, slot, static_cast<unsigned long long>(arg), from, st,
+         Rva(orig), kind == 1 ? "its first call since traced, armed" : kind == 3 ? "the vt+0x210 follow-up" : "in the window", tail);
 }
 
 } // namespace bpvr::phonewatch

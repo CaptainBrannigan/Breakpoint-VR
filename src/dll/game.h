@@ -57,6 +57,13 @@ bool ReadBytes(uintptr_t address, void* out, size_t size);
 bool WriteBytes(uintptr_t address, const void* data, size_t size);
 template <typename T> bool Read(uintptr_t address, T* out) { return ReadBytes(address, out, sizeof(T)); }
 template <typename T> bool Write(uintptr_t address, const T& v) { return WriteBytes(address, &v, sizeof(T)); }
+// PHOENIX HUD CENSUS (2026-12-23, phoenixcensus.cpp): the HUD watch's UI string reader (FindUiStrings') -- a printable ASCII or
+// UTF-16 string of at least 4 characters at p, guarded reads only.
+bool UiStringAt(uintptr_t p, char* out, size_t n);
+// RB WHEEL DETECTION (2026-12-23, hudcap.cpp; user: "RB Menu is still not appearing on the wrist screen"): the input contexts the
+// game has pushed now (game.cpp PushedInputContexts: the input manager's layers, reads only, the game thread) -- ids with their
+// layer, bottom layer first; the count, -1 = no input manager, -2 = busy (a writer holds its lock).
+int InputContextsPushed(int* ids, int* layers, int max);
 
 struct GateInputs
 {
@@ -264,6 +271,9 @@ void SetHeadPivot(const double rel[3]);
 // ADS POSITION TRACE (stereo.cpp, every frame): the eyes' centre and the game camera's position, relative to the
 // player's position, world axes (m).
 void SetEyeTrace(const double eyeRel[3], const double camRel[3]);
+// VIEW CENTRE AIM (game.cpp, 2026-12-23): the centre eye this frame update (world position, its right / forward / up) and the
+// game camera's forward (for the log), from stereo.cpp UpdateEyesLocked -- Third Person's shots go through it.
+void SetViewCentreAim(const double pos[3], const float right[3], const float fwd[3], const float up[3], const float camFwd[3]);
 bool LeanStick(float* x, float* y);
 // CROUCH IK (game.cpp): the headset's height change (world m) each frame; the head drop the body made for it (m).
 void SetCrouchTarget(float dz);
@@ -373,6 +383,11 @@ int MenuPageId();                  // the page on screen: 0 = none (gameplay), -
 bool CutsceneUpdate(bool worldUp); // worldUp = the player camera is active (the start menu holds the same input set)
 bool PlayingInWorld();             // in the world, no cutscene, no menu page (the backdrop learner's gameplay time)
 bool CutsceneOn();
+// REMOTE CAMERA (game.cpp RemoteCameraFrame, 2026-12-23): the game's camera is held by something that isn't the player (the
+// Pathfinder drone, the d-pad drone, ...) -- the camera director's owner stack or the camera far from the head, held 0.2 s; false
+// with "Drone / remote camera" Off. Any thread. The reason, for the log.
+bool RemoteCameraOn();
+const char* RemoteCameraReason();
 void ReticleReaderFrame(uintptr_t gunEnt, int sight, int scopeMode); // RETICLE READER: the gun's reticle pieces, every 0.5 s
 void ReticleDrawn(uintptr_t view);   // RETICLE READER: the game drew this reticle view (from hudeye)
 uintptr_t CurrentReticleView();     // RETICLE READER: the reticle view for the optic + mode now (0 = none)

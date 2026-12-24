@@ -1,10 +1,9 @@
 #pragma once
-// DEFAULT SETTINGS (2026-12-23; user: "Go ahead and use my graphics and mod settings as the new defaults" -- with seat view pitch 0,
-// vehicle tilt follow 0 and AER (StereoMethod=2) as the default view mode; earlier 2026-12-18, beta
+// DEFAULT SETTINGS (2026-12-23 evening; user: "Save my settings as the defaults"; earlier 2026-12-23, 2026-12-18, beta
 // 2026-12-14, alpha 3 2026-12-13, 2026-12-10, v0.85 2026-12-07): the user's bpvr_settings.ini of that day, every key with its
 // view profiles (P<n>.), weapon profiles (W<weapon>.), optic (O<optic>.), NVG (N<nvg>.) and vehicle (V<vehicle>.) profiles.
 // settings::Load reads it first, then bpvr_settings.ini over it: a key the user's file lacks keeps this value. Generated
-// from configs/defaults-2026-12-23/bpvr_settings.ini (raw-string chunks of at most ~14 KB, under the compiler's string
+// from configs/defaults-2026-12-23b/bpvr_settings.ini (raw-string chunks of at most ~14 KB, under the compiler's string
 // literal limit). The game graphics baseline (settings.cpp kGfxBaseline) is from that folder's GRB.ini.
 namespace bpvr::settings {
 inline const char* const kDefaultIniChunks[] = {
@@ -61,6 +60,9 @@ DepthOfField=0
 ConversationThirdPerson=1
 CutsceneView=1
 SceneHeadLook=1
+RemoteCameraView=1
+RemoteCentredFrusta=1
+CentreDot=1
 SceneHeadView=1
 SceneHeadMeters=4.0000
 SceneHeadAnim=1
@@ -109,16 +111,16 @@ VrHudWatchRollDeg=180.0000
 VrHudWatchWidthCm=6.0000
 VrHudWatchLook=1
 VrHudWrist=1
-VrHudWristPage=2
+VrHudWristPage=0
 VrHudWristPageWeapon=1
 VrHudWristPageStatus=1
 VrHudWristPageMarkers=1
 VrHudWristPageSlots=1
 VrHudWristRightCm=-1.5000
-VrHudWristUpCm=9.0000
-VrHudWristBackCm=17.0000
+VrHudWristUpCm=13.0000
+VrHudWristBackCm=19.0000
 VrHudWristYawDeg=-90.0000
-VrHudWristTiltDeg=0.0000
+VrHudWristTiltDeg=-10.0000
 VrHudWristRollDeg=60.0000
 VrHudWristWidthCm=8.0000
 VrHudWristLook=1
@@ -129,6 +131,33 @@ VrHudWristGrabMarginCm=2.0000
 VrHudWristGrabDepthCm=8.0000
 VrHudWristGrabPriority=8
 VrHudMirrorLeft=1
+VrHudGameHud=1
+VrHudGameHudPage=1
+VrHudGameHudPageWeapon=1
+VrHudGameHudPageStatus=1
+VrHudGameHudPageTopLeft=1
+VrHudGameHudPageCompass=0
+VrHudGameHudPageTopRight=1
+VrHudGameHudPagePrompts=1
+VrHudGameHudPageWhole=0
+VrHudGameHudPageMarkers=1
+VrHudGameHudPageRbMenu=0
+VrHudGameHudHide=1
+VrHudGameHudWheel=1
+VrHudGameHudLoot=1
+VrHudGameHudMsaa=1
+VrHudGameHudWidthCm=12.0000
+PhoneScreen=1
+PhoneScreenAlways=1
+PhoneScreenShowMethod=5
+PhoneScreenAlwaysOn=1
+PhoneForearmTwist=1
+PhoneScreenRightCm=0.0000
+PhoneScreenIntoCm=0.5000
+PhoneScreenUpCm=0.0000
+PhoneScreenYawDeg=90.0000
+PhoneScreenTiltDeg=0.0000
+PhoneScreenRollDeg=-90.0000
 NvgLensCut=1
 NvgLensView=1
 ThermalFill=0
@@ -175,6 +204,7 @@ ViewProfile=3
 NoAutoCover=1
 HbAnimEdit=0
 Lean=1
+LeanOnlySideways=0
 LeanCameraCm=23.0000
 PositionalMove=2
 FollowStopCm=12.0000
@@ -194,6 +224,7 @@ HandoffSeated=1
 HandoffBoarding=2
 HandoffUseArms=1
 HandoffUseArmsInteract=1
+AutoPickupNoAnim=1
 HandoffUseArmsSeconds=0.2500
 SeatHeadSmoothSeconds=0.0000
 SeatZeroYaw=1
@@ -628,6 +659,8 @@ V00000197592CC9EF.StickTwistDeg=35.0000
 V00000197592CC9EF.CollectiveCm=12.0000
 V00000197592CC9EF.VehicleDeadzone=0.0600
 V00000197592CC9EF.VehicleTiltFollow=0.0000
+)",
+    R"(
 ; vehicle 1AAEB7D0579
 V000001AAEB7D0579.VehicleType=0
 V000001AAEB7D0579.VehicleControls=3
@@ -648,8 +681,6 @@ O00000140A1D1F13B.OpticLensUp=4.0000
 O00000140A1D1F13B.OpticLensRadius=1.6000
 O00000140A1D1F13B.OpticZeroM=100.0000
 O00000140A1D1F13B.OpticElevCm=0.0000
-)",
-    R"(
 O00000140A1D1F13B.OpticWindCm=0.0000
 O00000140A1D1F13B.OpticDotMoa=10.0000
 O00000140A1D1F13B.OpticReticle=0
@@ -1061,6 +1092,8 @@ WCF695F06.GunRotZ=0.0000
 WCF695F06.AdsSightHeightCm=10.0000
 WCF695F06.StaticGrip=0
 WCF695F06.Attach0Right=0.0000
+)",
+    R"(
 WCF695F06.Attach0Forward=0.0000
 WCF695F06.Attach0Up=0.0000
 WCF695F06.Attach0Pitch=0.0000
@@ -1086,8 +1119,6 @@ WCF695F06.Attach3Yaw=0.0000
 WCF695F06.Attach3Roll=0.0000
 WCF695F06.Attach4Right=0.0000
 WCF695F06.Attach4Forward=0.0000
-)",
-    R"(
 WCF695F06.Attach4Up=0.0000
 WCF695F06.Attach4Pitch=0.0000
 WCF695F06.Attach4Yaw=0.0000
@@ -1196,6 +1227,7 @@ WE8B5A6BF.Attach4Roll=0.0000
 P0.RecenterOnMenuExit=0
 P0.TpHeadLook=1
 P0.TpYawFollowsHead=0
+P0.TpViewCentreShots=1
 P0.TpHeadYawDeg=80.0000
 P0.TpHeadPitchDeg=50.0000
 P0.TpNeckShare=0.3500
@@ -1207,7 +1239,7 @@ P0.HeadBoneEyeRightCm=0.0000
 P0.HeadBoneEyeForwardCm=9.2500
 P0.HeadBoneEyeUpCm=6.1500
 P0.PositionalHead=0
-P0.StandingHeightCm=89.0000
+P0.StandingHeightCm=91.5000
 P0.AutoStandingHeight=1
 P0.RecentreCreepS=10.0000
 P0.ViewAnchor=0
@@ -1420,10 +1452,11 @@ P0.MeshShown23=1
 P0.MeshShownOther=1
 P0.BoneMotionLog=0
 P0.SkeletonViewer=0
-; view profile 1: First Person Immersive
+; view profile 1: (removed 2026-12-23)
 P1.RecenterOnMenuExit=1
 P1.TpHeadLook=1
 P1.TpYawFollowsHead=0
+P1.TpViewCentreShots=1
 P1.TpHeadYawDeg=80.0000
 P1.TpHeadPitchDeg=50.0000
 P1.TpNeckShare=0.3500
@@ -1648,10 +1681,13 @@ P1.MeshShown23=1
 P1.MeshShownOther=1
 P1.BoneMotionLog=0
 P1.SkeletonViewer=0
-; view profile 2: First Person Smoothed
+)",
+    R"(
+; view profile 2: (removed 2026-12-23)
 P2.RecenterOnMenuExit=1
 P2.TpHeadLook=1
 P2.TpYawFollowsHead=0
+P2.TpViewCentreShots=1
 P2.TpHeadYawDeg=80.0000
 P2.TpHeadPitchDeg=50.0000
 P2.TpNeckShare=0.3500
@@ -1684,8 +1720,6 @@ P2.HbAnim1RotSmooth=0.0000
 P2.HbAnim1PosX=1.0000
 P2.HbAnim1PosY=1.0000
 P2.HbAnim1PosZ=1.0000
-)",
-    R"(
 P2.HbAnim1PosSmooth=0.0000
 P2.HbAnim1Full=1.0000
 P2.HbAnim2RotX=1.0000
@@ -1882,6 +1916,7 @@ P2.SkeletonViewer=0
 P3.RecenterOnMenuExit=1
 P3.TpHeadLook=1
 P3.TpYawFollowsHead=0
+P3.TpViewCentreShots=1
 P3.TpHeadYawDeg=80.0000
 P3.TpHeadPitchDeg=50.0000
 P3.TpNeckShare=0.3500
@@ -1893,7 +1928,7 @@ P3.HeadBoneEyeRightCm=0.0000
 P3.HeadBoneEyeForwardCm=10.5500
 P3.HeadBoneEyeUpCm=5.9000
 P3.PositionalHead=0
-P3.StandingHeightCm=90.0000
+P3.StandingHeightCm=91.5000
 P3.AutoStandingHeight=1
 P3.RecentreCreepS=10.0000
 P3.ViewAnchor=0

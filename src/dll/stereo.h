@@ -24,6 +24,12 @@ void OnGBufferPass();
 // CAMERA STEER (settings::kCameraFollowsHead): the virtual right stick that turns the game camera to the head; false =
 // the player's turn stick as before.
 bool CameraSteer(float* x, float* y);
+// RB MENU HAS THE RIGHT STICK (2026-12-23, review stereo-input[1] / [3]): the RB menu (item wheel / teammate orders) is up, so the
+// player's own right stick goes to the game whole (hooks.cpp), the turn stick doesn't turn the view and the camera steer's live checks
+// pause. hudcap tells it (the learnt RB menu drawn) while it captures the game HUD -- VR HUD, wrist screen and "Screens: the game's own
+// HUD" on, a first-person profile. LIMIT: without that capture (any of those off, or Third Person) the RB menu can't be seen drawn, so
+// RB held without LB, on foot, stands in for it. Any thread.
+bool RbMenuHasStick();
 // Present thread: the swap chain's buffer size, which the main output is kept at (kRenderScale).
 void NoteBackBuffer(unsigned width, unsigned height);
 // Any thread: the frustum a view renders this frame (view 0 main, 1 second): hl, hr, vb, vt in tangents, up-positive,

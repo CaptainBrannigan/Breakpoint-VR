@@ -3,6 +3,9 @@
 #include "aerconst.h"
 #include "culltrace.h"
 #include "dlss.h" // (DLSS / DLAA, 2026-12-18: the own-work guard)
+#include "phoenixcensus.h" // (PHOENIX HUD CENSUS, 2026-12-23: the buffers' CPU contents while a census runs)
+#include "hudcap.h"        // (GAME HUD SCREENS, 2026-12-23: the Phoenix pixel constants' CPU copies for the wrist panel's replay)
+#include "hudeye.h"        // (SOFT MASKS PER EYE, 2026-12-23: the Phoenix soft-mask constants' CPU copies for the per-eye shift)
 
 #include "log.h"
 #include "settings.h"
@@ -224,6 +227,7 @@ template <int K> void STDMETHODCALLTYPE UnmapDetour(ID3D11DeviceContext* c, ID3D
         return;
     }
     culltrace::BeforeUnmap(res); // (CULLING TRACE: the discard map's data, while a trace runs)
+    phoenixcensus::BeforeUnmap(c, res); // (PHOENIX HUD CENSUS: the buffer's contents, while a census runs; idle: one thread-local test)
     if (res && t_mapCount > 0)
         for (int i = t_mapCount - 1; i >= 0; --i)
             if (t_maps[i].res == res)
@@ -249,6 +253,9 @@ void STDMETHODCALLTYPE UpdateDetour(ID3D11DeviceContext* c, ID3D11Resource* dst,
         return;
     }
     culltrace::BeforeUpdate(dst, box, src); // (CULLING TRACE)
+    phoenixcensus::OnUpdate(c, dst, box, src); // (PHOENIX HUD CENSUS: while a census runs; idle: one atomic)
+    hudcap::OnUpdate(c, dst, box, src);        // (GAME HUD SCREENS, 2026-12-23: cb6 / cb9's writes copied; off: one atomic)
+    hudeye::OnConstantsUpdate(c, dst, box, src); // (SOFT MASKS PER EYE, 2026-12-23: cb8 / cb9's writes copied; not learnt yet: one atomic)
     if (dst && src && !box)
         if (const UINT size = CandidateSize(dst); size && size <= kMaxCopy)
         {
@@ -286,6 +293,7 @@ bool Hook(void* target, void* detour, void** original, const char* what)
 void AfterMap(ID3D11Resource* res, D3D11_MAP type, HRESULT hr, const D3D11_MAPPED_SUBRESOURCE* out)
 {
     culltrace::AfterMap(res, type, hr, out); // (CULLING TRACE)
+    phoenixcensus::AfterMap(res, type, hr, out); // (PHOENIX HUD CENSUS: while a census runs; idle: one atomic)
     if (type != D3D11_MAP_WRITE_DISCARD || FAILED(hr) || !res || !out || !out->pData)
         return;
     const UINT size = CandidateSize(res);

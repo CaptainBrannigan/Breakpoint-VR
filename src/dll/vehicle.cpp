@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <unordered_map>
 
 // VEHICLES (vehicle.h). Live 2026-12-10 (helicopter, dirt bike, Humvee): boarding attaches the player to a parent (a
 // generic entity, vtable GRB.exe+46A1368, a different object per vehicle) within ~0.1 s, and the game's Steam Input
@@ -83,12 +84,132 @@ float Deadzone(float v)
 
 SHORT Thumb(float v) { return static_cast<SHORT>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); }
 
-Type ResolveType(int actionSet)
+// AUTOMATIC VEHICLE TYPE (vehicle.h; 2026-12-23, user: "we also need to find a way to automatically identify motorcycles still").
+// Where a type came from: the first-set log line and the dashboard note ("bike (auto: game)") say it.
+enum class TypeSource
 {
-    if (actionSet == 4)
-        return Type::Passenger;
-    if (actionSet == 8)
-        return Type::Drone;
+    None = 0,
+    InputSet,     // passenger 4, drone 8, helicopter 6, airplane 7 (as before)
+    Manual,       // the profile's Type
+    GameClass,    // the vehicle's agent class (game.cpp VehicleGameClass)
+    GameType,     // the vehicle data's type
+    GameContext,  // the driver's input context
+    Remembered,   // this vehicle's earlier result this session (the game's reads failing now)
+    BoardingTime, // set 5 under kFastBoardMs after the attach
+    Default,      // car, as before
+};
+
+const char* SourceName(TypeSource s)
+{
+    switch (s)
+    {
+    case TypeSource::InputSet: return "the input set";
+    case TypeSource::Manual: return "the profile";
+    case TypeSource::GameClass: return "game class";
+    case TypeSource::GameType: return "game type";
+    case TypeSource::GameContext: return "game context";
+    case TypeSource::Remembered: return "this vehicle's earlier boarding";
+    case TypeSource::BoardingTime: return "boarding time";
+    case TypeSource::Default: return "nothing read: car";
+    default: return "none";
+    }
+}
+
+// The Type row's note after the type, on Auto.
+const char* AutoNote(TypeSource s)
+{
+    switch (s)
+    {
+    case TypeSource::GameClass:
+    case TypeSource::GameType:
+    case TypeSource::GameContext: return " (auto: game)";
+    case TypeSource::Remembered: return " (auto: remembered)";
+    case TypeSource::BoardingTime: return " (auto: boarding time)";
+    default: return " (auto)";
+    }
+}
+
+// THE BOARDING TIME (Frame, at the first vehicle input set after the attach; the research's 5 bike boardings 0.74-0.86 s, 7
+// car-like ones 1.84-1.87 s, passenger seats 1.88-1.90 s, a helicopter 2.12 s): set 5 under kFastBoardMs = a bike. Only when the
+// game's own reads gave nothing. Not under kFastBoardMinMs: that is no boarding -- the set already in at the attach (a seat
+// link that flickered while driving, a seat change), which would otherwise read as the fastest bike. Game thread only.
+constexpr unsigned long long kFastBoardMs = 1300, kFastBoardMinMs = 300;
+bool g_fastBoard = false;
+long long g_boardDelayMs = -1; // the attach to the first vehicle input set; -1 = none yet
+// Per vehicle key, the last type the game's reads (or the helicopter / airplane input sets) gave this session -- used when a
+// later boarding's reads fail. Game thread only.
+std::unordered_map<unsigned long long, Type> g_known;
+
+// The vehicle's own type from the game, the first rule that applies (the user's Type and the input sets are decided before):
+Type GameRules(int actionSet, const GameVehicle& g, unsigned long long key, TypeSource* src)
+{
+    // Boat: the data type 4 or the boat context 8; or the non-land class on set 5 with the type unread (helicopters get set 6,
+    // airplanes set 7).
+    if (g.dataType == 4 || g.context == 8 || (g.agentClass == 3 && g.dataType < 0 && actionSet == 5))
+    {
+        *src = g.dataType == 4 ? TypeSource::GameType : g.context == 8 ? TypeSource::GameContext : TypeSource::GameClass;
+        return Type::Boat;
+    }
+    // Bike: the motorbike class -- the class decides bike or not over the type and the context (a disagreement is logged at the
+    // first vehicle set) -- or, with no class found, the type 2 or the motorbike context 5.
+    if (g.agentClass == 1)
+    {
+        *src = TypeSource::GameClass;
+        return Type::Bike;
+    }
+    if (g.agentClass == 0 && (g.dataType == 2 || g.context == 5))
+    {
+        *src = g.dataType == 2 ? TypeSource::GameType : TypeSource::GameContext;
+        return Type::Bike;
+    }
+    // Helicopter / airplane by the type: what counts while boarding, before their input set (6 / 7, AutoType) arrives.
+    if (g.dataType == 3 || g.dataType == 8)
+    {
+        *src = TypeSource::GameType;
+        return g.dataType == 3 ? Type::Helicopter : Type::Airplane;
+    }
+    // Car: any other class, type or the car-type context 4.
+    if (g.agentClass || g.dataType > 0 || g.context == 4)
+    {
+        *src = g.agentClass ? TypeSource::GameClass : g.dataType > 0 ? TypeSource::GameType : TypeSource::GameContext;
+        return Type::Car;
+    }
+    // Nothing read: this vehicle's earlier result, the boarding time, car (as before).
+    if (key)
+    {
+        const auto it = g_known.find(key);
+        if (it != g_known.end())
+        {
+            *src = TypeSource::Remembered;
+            return it->second;
+        }
+    }
+    if (g_fastBoard)
+    {
+        *src = TypeSource::BoardingTime;
+        return Type::Bike;
+    }
+    *src = TypeSource::Default;
+    return Type::Car;
+}
+
+// Auto: the input sets that say it (passenger, drone, helicopter, airplane -- unchanged), then the game's own rules.
+Type AutoType(int actionSet, const GameVehicle& g, unsigned long long key, TypeSource* src)
+{
+    *src = TypeSource::InputSet;
+    switch (actionSet)
+    {
+    case 4: return Type::Passenger;
+    case 8: return Type::Drone;
+    case 6: return Type::Helicopter;
+    case 7: return Type::Airplane;
+    default: return GameRules(actionSet, g, key, src); // 5, the boarding before the set, or a set that never updates
+    }
+}
+
+// The profile's Type (1-5), None on Auto.
+Type ManualType()
+{
     switch (settings::kVehicleType)
     {
     case 1: return Type::Car;
@@ -96,14 +217,56 @@ Type ResolveType(int actionSet)
     case 3: return Type::Boat;
     case 4: return Type::Helicopter;
     case 5: return Type::Airplane;
-    default: break;
+    default: return Type::None;
     }
-    switch (actionSet)
+}
+
+// The type in force: passenger (set 4) and drone (set 8) first, then the profile's Type -- the user's Type always wins -- then
+// Auto (autoType / autoSrc: AutoType's this frame).
+Type ResolveType(int actionSet, Type autoType, TypeSource autoSrc, TypeSource* src)
+{
+    if (actionSet != 4 && actionSet != 8)
     {
-    case 6: return Type::Helicopter;
-    case 7: return Type::Airplane;
-    default: return Type::Car; // 5, or a set that never updates
+        const Type manual = ManualType();
+        if (manual != Type::None)
+        {
+            *src = TypeSource::Manual;
+            return manual;
+        }
     }
+    *src = autoSrc;
+    return autoType;
+}
+
+// (the first-set log) The family each of the game's signals says -- 1 motorbike, 2 car-type, 3 non-land, 0 none -- and whether
+// two of them differ.
+int FamilyOfType(int t) { return t == 2 ? 1 : (t == 1 || (t >= 5 && t <= 7)) ? 2 : (t == 3 || t == 4 || t == 8) ? 3 : 0; }
+int FamilyOfContext(int c) { return c == 5 ? 1 : c == 4 ? 2 : (c >= 6 && c <= 8) ? 3 : 0; }
+void Disagreement(const GameVehicle& g, char* out, size_t n)
+{
+    static const char* const kClass[4] = {"none", "motorbike", "car-type", "non-land"};
+    const int f[3] = {g.agentClass, FamilyOfType(g.dataType), FamilyOfContext(g.context)};
+    bool differ = false;
+    for (int a = 0; a < 3; ++a)
+        for (int b = a + 1; b < 3; ++b)
+            differ = differ || (f[a] && f[b] && f[a] != f[b]);
+    if (differ)
+        snprintf(out, n, " -- the game's signals DISAGREE (class %s, type %d, context %d)", kClass[std::clamp(g.agentClass, 0, 3)], g.dataType, g.context);
+    else
+        out[0] = 0;
+}
+
+void FormatContexts(const GameVehicle& g, char* out, size_t n)
+{
+    if (g.contextCount < 0)
+    {
+        snprintf(out, n, "unread");
+        return;
+    }
+    size_t used = static_cast<size_t>(snprintf(out, n, "{"));
+    for (int i = 0; i < g.contextCount && used + 16 < n; ++i)
+        used += static_cast<size_t>(snprintf(out + used, n - used, "%s%d", i ? " " : "", g.contexts[i]));
+    snprintf(out + used, n - used, "} (driver context %d)", g.context);
 }
 
 int ResolveScheme(Type t)
@@ -166,7 +329,7 @@ const char* TypeName(Type t)
     }
 }
 
-void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
+void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key, const GameVehicle& game)
 {
     static bool wasAttached = false;
     static unsigned long long attachAt = 0;
@@ -174,6 +337,7 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
     static uintptr_t lastSeat = 0;
     // SEAT TYPE HELD (2026-12-15, review SL-9): the type resolved at this seat's last vehicle input set (4-8).
     static Type seatType = Type::None;
+    static TypeSource seatSrc = TypeSource::None; // (AUTOMATIC VEHICLE TYPE: where seatType came from)
     const unsigned long long now = GetTickCount64();
     const bool vehicleSet = actionSet >= 4 && actionSet <= 8;
     if (attached && (!wasAttached || seat != lastSeat))
@@ -181,6 +345,9 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
         attachAt = now;
         sawVehicleSet = false;
         seatType = Type::None;
+        seatSrc = TypeSource::None;
+        g_fastBoard = false; // (AUTOMATIC VEHICLE TYPE: this boarding's time comes at its first vehicle input set)
+        g_boardDelayMs = -1;
         if (key)
             settings::SetActiveVehicle(key);
         const unsigned n = g_attachCount.fetch_add(1, std::memory_order_relaxed) + 1; // (SEAT ZERO)
@@ -190,6 +357,31 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
         BPVR_LOG("vehicle: off the seat (input set %d)", actionSet);
     wasAttached = attached;
     lastSeat = attached ? seat : 0;
+    // DRONE PROFILE (settings.h kDroneVehicleKey; 2026-12-23, user: "give it it's own profile"): only a new seat switched the
+    // vehicle profile, so the d-pad drone (input set 8 without a seat) flew on whichever vehicle's was last in force. It has its
+    // own now, switched to as the drone starts -- before this frame's ResolveScheme reads its Controls. When the drone ends the
+    // profile stays in force, as a vehicle's does after its seat, until the next boarding switches it: the drone's key is never a
+    // real vehicle's, so a boarding with a vehicle key always does (one whose key wasn't found switches nothing, as before). So
+    // the dashboard still names the drone after it lands, to tune it then, and a menu or pop-up mid-flight (input set 10 / 11,
+    // then 8 again) doesn't swap the profiles back and forth. The drone flown from a seat, if the game allows it, keeps the
+    // seat's profile (the seat logic is unchanged).
+    static bool wasDrone = false;
+    const bool drone = !attached && actionSet == 8;
+    if (drone && !wasDrone)
+    {
+        settings::SetActiveVehicle(settings::kDroneVehicleKey);
+        static int droneLogs = 0;
+        if (droneLogs++ < 40)
+            BPVR_LOG("vehicle: the drone's own profile (input set 8, no seat)");
+    }
+    wasDrone = drone;
+    // AUTOMATIC VEHICLE TYPE: the boarding time, at the first vehicle input set after the attach (before ResolveType below uses it).
+    const bool firstSet = attached && vehicleSet && !sawVehicleSet;
+    if (firstSet)
+    {
+        g_boardDelayMs = static_cast<long long>(now - attachAt);
+        g_fastBoard = actionSet == 5 && now - attachAt >= kFastBoardMinMs && now - attachAt < kFastBoardMs;
+    }
     if (attached && vehicleSet)
         sawVehicleSet = true;
     Phase phase = Phase::None;
@@ -210,11 +402,59 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
     // helicopter or a plane into a car and back -- the scheme 4 -> 2 -> 4, which resets the grab: a held flight stick
     // re-centred wherever the hand was and the collective reset; a passenger briefly got the wheel. Once this seat has had
     // a vehicle set, a non-vehicle set keeps the type resolved there (and so its scheme).
-    Type type = active ? ResolveType(actionSet) : Type::None;
+    // (AUTOMATIC VEHICLE TYPE: Auto's answer every frame, the game's reads included -- the profile's Type still wins in ResolveType.)
+    const unsigned long long typeKey = attached ? key : 0;
+    TypeSource autoSrc = TypeSource::None, src = TypeSource::None;
+    const Type autoType = active ? AutoType(actionSet, game, typeKey, &autoSrc) : Type::None;
+    Type type = active ? ResolveType(actionSet, autoType, autoSrc, &src) : Type::None;
     if (attached && vehicleSet)
-        seatType = type;
+        seatType = type, seatSrc = src;
     else if (attached && sawVehicleSet && seatType != Type::None)
-        type = seatType;
+        type = seatType, src = seatSrc;
+    // Remembered per vehicle once its input set is in: the game's own answer (or the helicopter / airplane set), for a later
+    // boarding of this vehicle whose reads fail.
+    // (2026-12-23 review finding 2: a bike found only by its boarding time is remembered too -- measured once, at the first vehicle
+    // set of a real boarding -- so a one-frame link drop or a seat change mid-ride (which measures ~0 s) keeps the handlebars
+    // instead of falling to car and resetting the grab.)
+    if (typeKey && vehicleSet &&
+        (autoSrc == TypeSource::GameClass || autoSrc == TypeSource::GameType || autoSrc == TypeSource::GameContext ||
+         (autoSrc == TypeSource::InputSet && (autoType == Type::Helicopter || autoType == Type::Airplane)) ||
+         (firstSet && autoSrc == TypeSource::BoardingTime && autoType == Type::Bike)))
+        g_known[typeKey] = autoType;
+    // The first vehicle input set's line (40 a session): the boarding time, the game's contexts, what Auto says and from what,
+    // and the profile's Type against it.
+    if (firstSet)
+    {
+        static int logs = 0;
+        if (logs++ < 40)
+        {
+            char ctx[128], disagree[128], profile[96], vehicleNote[96] = "";
+            FormatContexts(game, ctx, sizeof(ctx));
+            Disagreement(game, disagree, sizeof(disagree));
+            const char* typeName = settings::kVehicleTypeNames[std::clamp(settings::kVehicleType, 0, 5)];
+            const Type manual = ManualType();
+            if (actionSet == 4 || actionSet == 8)
+                snprintf(profile, sizeof(profile), "%s (not used: %s)", typeName, actionSet == 4 ? "a passenger seat" : "the drone's set");
+            else if (manual == Type::None)
+                snprintf(profile, sizeof(profile), "Auto");
+            else
+                snprintf(profile, sizeof(profile), "%s (manual) -- %s", typeName, manual == autoType ? "agrees" : "DISAGREES");
+            if (actionSet == 4)
+            {
+                // A passenger seat: what the vehicle itself is (a bike's pillion should stay "passenger").
+                TypeSource vs = TypeSource::None;
+                const Type vt = GameRules(5, game, typeKey, &vs);
+                snprintf(vehicleNote, sizeof(vehicleNote), "; the vehicle itself: %s (from %s)", TypeName(vt), SourceName(vs));
+            }
+            const char* rule = actionSet != 5 ? "not used off set 5"
+                               : g_boardDelayMs < static_cast<long long>(kFastBoardMinMs) ? "not used: under 0.3 s, no boarding"
+                               : g_fastBoard ? "bike, under 1.3 s"
+                                             : "car, 1.3 s or more";
+            BPVR_LOG("vehicle: input set %d %.2f s after the attach (boarding-time rule: %s); game input contexts %s; auto type %s (from %s)%s%s; "
+                     "the profile's Type %s",
+                     actionSet, g_boardDelayMs / 1000.0, rule, ctx, TypeName(autoType), SourceName(autoSrc), vehicleNote, disagree, profile);
+        }
+    }
     const int scheme = active ? ResolveScheme(type) : 0;
     const int prevPhase = g_phase.exchange(static_cast<int>(phase));
     const int prevType = g_type.exchange(static_cast<int>(type));
@@ -234,8 +474,10 @@ void Frame(bool attached, uintptr_t seat, int actionSet, unsigned long long key)
         BPVR_LOG("vehicle: %s, %s, controls %s (input set %d)", kPhase[static_cast<int>(phase)], TypeName(type),
                  settings::kVehicleControlNames[scheme == 0 ? 1 : scheme], actionSet);
     }
+    // (AUTOMATIC VEHICLE TYPE: on Auto the note says where the type came from -- "bike (auto: game)", "(auto: boarding time)",
+    // "(auto: remembered)"; "(auto)" for the input sets and the plain car.)
     if (active)
-        snprintf(settings::gVehicleNote, sizeof(settings::gVehicleNote), "%s%s, %s", TypeName(type), settings::kVehicleType == 0 ? " (auto)" : "",
+        snprintf(settings::gVehicleNote, sizeof(settings::gVehicleNote), "%s%s, %s", TypeName(type), src != TypeSource::Manual ? AutoNote(src) : "",
                  phase == Phase::Boarding ? "boarding" : phase == Phase::Leaving ? "leaving" : phase == Phase::Seated ? "seated" : "flying");
     else
         snprintf(settings::gVehicleNote, sizeof(settings::gVehicleNote), "not in a vehicle");

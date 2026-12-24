@@ -332,8 +332,13 @@ inline bool kSceneBodyCensus = false;
 inline bool kPhoneWatch = false;
 inline int kHandItem = 0;
 inline int kHandItemShow = 0;
-inline const char* const kHandItemShowNames[5] = {"None (identify only)", "Render node in-range bit", "Mesh hide bits", "Entity flag +0xB0 bit 19",
-                                                  "Learnt from the phone watch"};
+// (2026-12-23, PHONE VISIBILITY; user: "I tried walking through every prop but none appeared") 5 = the entity's own hidden bit
+// (+0xB0 bit 7 cleared: the static trace's SetHidden, GRB.exe+11BB510 -- every pooled prop has it set, the visible weapons clear),
+// 6 = the fields PHONE WATCH V2 learnt. Values appended.
+constexpr int kHandItemShowMethods = 7;
+inline const char* const kHandItemShowNames[kHandItemShowMethods] = {"None (identify only)", "Render node in-range bit", "Mesh hide bits",
+                                                                     "Entity flag +0xB0 bit 19", "Learnt from the phone watch",
+                                                                     "Entity hidden bit +0xB0 bit 7 cleared", "Learnt from phone watch v2"};
 inline bool kHandItemFront = false;
 inline volatile int gHandItemCount = 0; // (phonewatch.cpp: the scan's hand items now; the selector wraps at it)
 inline char gPhoneWatchNote[112] = "off";
@@ -347,7 +352,15 @@ enum : unsigned
     kPhoneBtnT3 = 8u,
     kPhoneBtnT4 = 16u,
     kPhoneBtnList = 32u,
+    kPhoneBtnV2 = 64u, // (2026-12-23, PHONE WATCH V2: arm / stop)
 };
+// PHONE WATCH V2 (2026-12-23, phonewatch.cpp; user: "Where are we on finding the phone mesh? I tried walking through every prop but
+// none appeared"). A Diagnostics button, no setting: armed, the phone's entity (0x400), link, render proxy [entity+0x128], its
+// components (0x300 each), render node(s) and their one-level sub-objects are read every frame while the user does an intel
+// INVESTIGATE; every int field that changes is logged with its time, floats counted apart; on the phone's return (3 s after its link
+// is back on its rest bone), the stop button or 3 min: the fields that went A -> B -> A "when shown" are logged and learnt
+// (bpvr_phone_watch2.txt, "phone watch v2: ..." in bpvr.log) for the show methods "Learnt from watch v2".
+inline char gPhoneWatch2Note[112] = "press, then do an intel investigate";
 unsigned ConsumePhoneButtons(); // (game thread) the buttons pressed since the last call
 bool PhoneButtonsPending();
 // BLOCK AUTOMATIC SHOULDER SWAPS (game.cpp sidewatch, 2026-12-11; user: "We do stop the automatic switches"): the game's
@@ -544,6 +557,26 @@ inline const char* const kCutsceneViewNames[3] = {"Off (your view)", "Stereo, th
 // SCENE HEAD LOOK: in a scene that has the camera (a cutscene, or a conversation in third person), the headset's turn and
 // movement since the scene began go on top of the scene camera (on), or the eyes are the scene camera exactly (off).
 inline bool kSceneHeadLook = true;
+// DRONE / REMOTE CAMERA (game.cpp REMOTE CAMERA, stereo.cpp FrameUpdate; 2026-12-23, user: "find the Armoros interface camera
+// change when lb+rb is pressed as pathfinder class. It's a class special ability that moves the camera to a drone in the sky").
+// While the game's camera belongs to something that isn't the player (the camera director's owner stack), or sits far from the
+// player's head: 0 Off (nothing changes), 1 Stereo -- the scene path cutscenes use (the Third Person profile for now, the eyes
+// take the game camera whole, the right stick the game's), 2 Flat screen (as menus).
+inline int kRemoteCameraView = 1;
+inline const char* const kRemoteCameraViewNames[3] = {"Off", "Stereo (game camera)", "Flat screen"};
+inline char gRemoteCameraNote[96] = "";
+// DRONE AIM AT THE VIEW CENTRE (stereo.cpp UpdateEyesLocked, 2026-12-23; user: "The drone aim is offset down and to the right so I
+// can't tell where the aim actually is. It may be the same issue that third person head aim has"). The game aims its screen-centre
+// things (the per-bullet spread in GRB.exe+364D380, and by the same idiom the drones' aim) by unprojecting screen point (0, 0)
+// through the active render view -- our eye, whose frustum is the headset's own, off-centre one (Quest 3: the image centre ~13 deg
+// below the eye's forward and ~15 deg outward), while the HUD per eye puts the game's reticle on the eye's forward. On: while the
+// drone / remote camera has the stereo view, each eye renders a frustum centred on its forward (as wide as the widest eye tangent,
+// cropped back to the eye's own at submit): the game's screen centre is where you look. Costs ~20% sharpness while it lasts.
+inline bool kRemoteCentredFrusta = true;
+// CENTRE DOT (vrhud.cpp panel kCentreDot, 2026-12-23): a small dot straight ahead of the headset (a SteamVR overlay 10 m out on the
+// headset's forward = the view centre the shots and the drone's aim go through) in Third Person and while the drone / remote camera
+// has the view. Needs VR HUD on (its overlays).
+inline bool kCentreDot = true;
 // A scene has the camera now (set by stereo.cpp FrameUpdate): the eyes are the game camera's transform (SCENE VIEW), and
 // the camera steering and the third-person head follow are off.
 inline volatile bool gSceneView = false;
@@ -643,6 +676,11 @@ inline float kCrouchMaxCm = 60.0f;
 // rides the head), up to the camera radius; past the input radius the lean walks you (left stick), up to full at the max
 // radius, shaped by the curve (0 linear, 1 relaxed, 2 more relaxed, 3 steep, 4 more steep). First person only.
 inline bool kLean = true;
+// LEAN: SIDEWAYS ONLY (2026-12-23, user: "give me a toggle to ignore forward/backwards lean, allowing only lateral leaning (having
+// the body not centered forward and backwards gets annoying)"). On: the head's forward / back offset (the body's facing) leans
+// nothing -- the upper-body lean, Head Bone IK's spine lean / hip shift and the lean-to-move forward input ignore it; the view
+// keeps your real head position. Sideways as before. Global (LeanRow).
+inline bool kLeanSideOnly = false;
 inline float kLeanCameraCm = 25.0f;
 // POSITIONAL MOVEMENT (2026-12-10, user: "a positional movement mode rather than lean to move by default"; stereo.cpp):
 // 0 off (the lean only leans), 1 lean to move (past the lean starts the lean walks you, the settings below), 2 follow:
@@ -1125,6 +1163,106 @@ inline const char* const kVrHudWristGrabHoldNames[2] = {"Previous page", "Nothin
 inline float kVrHudWristGrabMarginCm = 2.0f; // the box past the screen's edges
 inline float kVrHudWristGrabDepthCm = 8.0f;  // the box's depth through the screen (its centre 1 cm in front of the face)
 inline int kVrHudWristGrabPriority = 8;
+// GAME HUD SCREENS (2026-12-23; hudcap.cpp, vrhud.cpp's "game hud" panel; user: "replace the current screens (except markers) with
+// the ingame hud screens, including the rb wheel screens for useables and teammate orders"). With the wrist screen on:
+//  - kVrHudGameHud (saved, "VrHudGameHud", on): the wrist screen shows the GAME'S OWN HUD instead of the mod's Weapon / Status /
+//    Slots pages; the mod's Markers page stays as a page of its own. Off: the mod's pages as before (the fallback).
+//    (2026-12-23, PER-ELEMENT REPLAY; user: "We need to find the actual hud object and use those panels to populate our wrist
+//    screen, not what we're currently doing") Each page is a set of the game's own HUD elements (Phoenix movies), each replayed
+//    on its own into the panel at the panel's resolution (hudcap.cpp) -- no crop of a screen-sized copy any more.
+//  - kVrHudGameHudPage / kVrHudGameHudPageOn[]: the page shown and the pages in the cycle (values APPENDED, never reordered: 0..6 =
+//    hudcap::Page -- an element's page is where it sits on the HUD (the census, 2026-12-23: bottom right = the weapon / ammo line
+//    and the d-pad quick items, bottom left = health bar, stamina gauge, stance, top left = the objective tracker) -- 7 = the
+//    mod's Markers page). The page swap (the gun hand's quick grip, Next / Previous) steps through these.
+//  - kVrHudGameHudHide: the elements of the pages turned on (not "Whole HUD": it only shows) are left out of the eyes -- their
+//    draws skipped; world markers and the crosshair's middle stay. kVrHudGameHudWheel: the RB menu (usable items / team orders:
+//    shown whenever the game draws it -- 2026-12-23: once learnt, see LOOT POPUP RELABELLED below) on the screen, looked at or
+//    not, and out of the eyes.
+//  - kVrHudGameHudMsaa (saved, "VrHudGameHudMsaa", on): the panel is drawn with 4x MSAA (smooth shape edges; text is sharp
+//    either way: its distance-field edge is rescaled).
+//  - kVrHudGameHudWidthCm: the screen's width (16:9) at the wrist screen's place.
+//  - (2026-12-23, RB MENU PAGE; user: "The selection wheel did not appear as a selectable panel in the settings, but everything
+//    else worked perfectly") page 8 = the RB menu (hudcap::kPageWheel; learnt -- not #0/5, see below) as a page of its own
+//    ("VrHudGameHudPageRbMenu", on): chosen, the screen shows the RB menu while the game draws it, else a "RB menu closed" note
+//    (vrhud's wrist panel). "RB menu on the screen" (kVrHudGameHudWheel) still shows it on any page while it is open.
+//  - (2026-12-23, LOOT POPUP RELABELLED; user: "the rb menu doesn't appear on the page, and right stick isn't consumed while it's
+//    open. But right stick is consumed when an item popup appears on the wrist screen, and stays consumed until it goes away")
+//    element #0/5 is the LOOT / ITEM PICKUP POPUP, not the RB menu. kVrHudGameHudLoot ("VrHudGameHudLoot", on; "Loot popup pops
+//    up on the screen"; user: "I do like [it] appearing as the current page until it's done so we should keep that, and the rb
+//    wheel can do the same"): while the game draws it, it shows over the current page (looked at or not) and is out of the eyes;
+//    off, it is a Prompts element. It never releases the right stick. The RB menu is LEARNT from RB presses (hudcap.cpp; session
+//    only): until then "RB menu pops up on the screen" (kVrHudGameHudWheel) has nothing to show, the right stick is never
+//    released, and the RB menu page shows "RB menu: not identified yet". (2026-12-23, review stereo-input[3]: that is while hudcap
+//    captures the game HUD; without the capture -- the wrist screen or these screens off, Third Person -- RB held without LB on foot
+//    releases it instead: stereo::RbMenuHasStick.)
+//  - (2026-12-23, EMPTY PAGES; user: "Compass was always black") a game page with no live element (the compass when the game
+//    draws none) is skipped in the page cycle and never shown as a black plate: the next page with content shows instead (the
+//    saved page kept). Markers and the RB menu page always count as content. hudcap.cpp logs once which elements feed each page.
+constexpr int kGameHudPages = 9;
+inline bool kVrHudGameHud = true;
+inline int kVrHudGameHudPage = 0;
+inline const char* const kGameHudPageNames[kGameHudPages] = {"Weapon + items (bottom right)", "Status (bottom left)", "Objectives (top left)",
+                                                             "Compass (top)", "Top right", "Prompts (bottom centre)", "Whole HUD",
+                                                             "Markers (the mod's page)", "RB menu (items / team orders)"};
+inline bool kVrHudGameHudPageOn[kGameHudPages] = {true, true, true, true, false, false, true, true, true};
+inline bool kVrHudGameHudHide = true;
+inline bool kVrHudGameHudWheel = true;
+inline bool kVrHudGameHudLoot = true; // (2026-12-23, LOOT POPUP RELABELLED)
+inline bool kVrHudGameHudMsaa = true;
+inline float kVrHudGameHudWidthCm = 12.0f;
+inline char gGameHudNote[160] = "-";
+// PHONE SCREEN (2026-12-23; phonewatch.cpp, game.cpp's point-6 drive; user: "solve for that camera as the screen holder" -- the
+// phone the character pulls out in the intel INVESTIGATE). The phone (pooled hand item, mesh id 18196D0A60A -- the 12-23 phone
+// watch's candidate, else whatever the watch learns) shown by its render node's in-range bit (T1) and its link bone driven at point 6
+// (T2's mechanism) so that its screen face is where the wrist screen is: the phone = the screen's pose x the offset below (the
+// screen's frame: x right, y into the screen, z up). Shown while the wrist screen shows; never while the game uses it (any action
+// that isn't locomotion / reload / weapon swap, or its link moved to another bone: given back to the game, put back).
+inline bool kPhoneScreen = true;
+inline bool kPhoneScreenAlways = false; // (calibration: shown whenever in game, the screen looked at or not)
+inline float kPhoneScreenCm[3] = {0.0f, 0.0f, 0.0f}; // the phone from the screen: right, into, up
+inline float kPhoneScreenYawDeg = 0.0f;  // about the screen's up
+inline float kPhoneScreenTiltDeg = 0.0f; // about its right
+inline float kPhoneScreenRollDeg = 0.0f; // about its normal
+inline char gPhoneScreenNote[160] = "-";
+// PHONE RIDES THE FOREARM, TWIST ONLY (2026-12-23, saved "PhoneForearmTwist" -- a new key, added by hand to default_settings.h; user:
+// "have it ignore one of the axis, I'm not sure which exactly. The only axis it should follow is what I would guess is the roll, so
+// raising or lowering my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move
+// away from my forearm"): on, the phone AND the screen it holds (the wrist / game HUD panel, its page-swap box) ride the off arm's
+// IK'd forearm instead of the controller -- anchored at the hand bone (the wrist), turned with the forearm plus ONLY the controller's
+// twist about the forearm's long axis (a swing-twist split: wrist bend up / down and side to side dropped, palm up / down kept).
+// game.cpp ForearmTwistPoint6 works it out at point 6 as the controller -> holder offset (so vrhud applies the same offset to the
+// tracked controller); no IK'd forearm this frame (Third Person, arm IK off, the hand untracked / given to the game): the controller's
+// whole pose, as with it off. The calibration rows (screen offset, Phone right / behind / up / turn / tilt / roll) apply in the new
+// frame -- calibrate once again after turning it on.
+inline bool kPhoneForearmTwist = true;
+inline char gPhoneForearmNote[96] = "-";
+// PHONE SHOW METHOD (2026-12-23, saved "PhoneScreenShowMethod", values appended; user: "I tried walking through every prop but none
+// appeared" -- the render node's in-range bit was already set on the phone, so it isn't the visibility): how the phone is made
+// visible while it holds the screen. 0 the render node's +0x84 bit 31 (the first build's), 1 the mesh component's +0x58 hide bits
+// 0x02 / 0x04 cleared (0x04 = the body's ADS hide, 0x02 = the game's mesh hide -- both already clear on the phone, static read),
+// 2 both, 3 the fields PHONE WATCH V2 learnt, 4 the entity's own hidden bit +0xB0 bit 7 cleared (static trace: the game's
+// SetHidden; data only -- the render side takes it when the game next publishes the entity's flags).
+// (2026-12-23 later, user: "still no phone showing"; method 4 written at 17:47:41, the phone stayed invisible) STATIC, no fix: the
+// game publishes an entity's flags only from inside its setters (GRB.exe+117DD10 / +117DC50, called by SetHidden and the like) --
+// there is NO heap-side dirty bit that makes a later update republish them (FUNCTION_MAP.md "Render-update records: no dirty bit").
+// Method 4 therefore stays a data write the render side doesn't see; the watch-v2 learnt fields (3) remain the path.
+// (2026-12-23, PHONE: GAME'S OWN SHOW; user: "allow the call") 5 = the game's own SetHidden GRB.exe+11BB510 (and +11BB590 for +0xB0
+// bit 16), as the investigate's hold-prop event callback shows the phone -- called on the game thread on state changes only
+// (phonewatch.cpp PhoneGameShow / PhoneGameHide; game.cpp PwCallHidden checks the build's bytes, the entity, __try). The default
+// for new installs (default_settings.h); an existing ini keeps its value.
+constexpr int kPhoneShowMethods = 6;
+constexpr int kPhoneShowGameCall = 5;
+inline int kPhoneScreenShow = kPhoneShowGameCall;
+inline const char* const kPhoneScreenShowNames[kPhoneShowMethods] = {"Render node bit (first build)", "Mesh flags +0x58 0x02/0x04 cleared", "Both",
+                                                                     "Learnt from watch v2", "Entity hidden bit +0xB0 bit 7 cleared",
+                                                                     "Game's own show (SetHidden)"};
+// PHONE + SCREEN ALWAYS ON (2026-12-23, saved "PhoneScreenAlwaysOn"; user: "Leave the phone visible, and the screen, after we verify
+// the phone is showing"): on, the phone is shown whenever in game, first person, on foot -- not only while the wrist screen is looked
+// at -- and stays shown (given back to the game while an action takes it, shown again after); the wrist screen (the InGame Hud
+// Screens panel the phone holds) stays up with it: gPhoneScreenUp (phonewatch.cpp sets it, vrhud.cpp's look rule reads it). Off:
+// the old rule (the phone with the screen, "Phone: always shown (calibrate)" aside).
+inline bool kPhoneScreenAlwaysOn = true;
+inline volatile bool gPhoneScreenUp = false; // the phone is shown by us with "Phone + screen always on" (the wrist screen stays up)
 // VR HUD DIAGNOSTICS (Technical > Diagnostics). Test content: every panel shows a test picture (its name, frame, sample
 // content, the test panel's axis cross +X right / +Y up and live numbers) without game data -- VR HUD still on. The report
 // button logs the panels / overlays, the controller roles, each pad button's hand and (vrinput) every pad action's origin
@@ -1202,6 +1340,14 @@ bool ConsumeForgetBackdropButton();
 // Phoenix player core (by the cores' vtables), the ones outside the menu list get the same size / offset (written to the
 // core directly); bpvr_ui_scan.txt lists them.
 inline char gUiScanNote[96] = "not run";
+// PHOENIX HUD CENSUS (2026-12-23; phoenixcensus.cpp, a logging-only diagnostic; user: "We need to find the actual hud object and
+// use those panels to populate our wrist screen"): one press = 3 frames of the HUD's draws with their state (bpvr_phoenix_draws.txt),
+// 3 game frames of every HUD-manager entry's Phoenix core / render lists (bpvr_phoenix_cores.txt) and "phoenix census:" MATCH
+// lines in bpvr.log. Taken by the Present thread; the note shows the last census written.
+bool ConsumePhoenixCensusButton();
+// (2026-12-23, DELAYED CENSUS; the RB menu closes when the dashboard opens) "Phoenix HUD census in 5 s": armed, it starts 5 s later.
+bool ConsumePhoenixCensusDelayButton();
+inline char gPhoenixCensusNote[96] = "set HUD elements to Always first";
 // (2026-12-02: the index settings "attach to bone" (400) and "while the game holds it on bone" (460) were removed: gear
 // such as NVGs shifts bone indices. Prop_RightHand by name, the in-hand weapon bone by its hash, game.cpp.)
 inline float kGunOffsetCm[3] = {0.0f, 0.5f, 0.0f}; // the gun moved along its own X right / Y forward / Z up (with the grip; else the bone's axes), cm
@@ -1330,8 +1476,9 @@ inline char gOpticProfileNote[96] = "no optic yet";
 void SetActiveOptic(unsigned long long key);
 // VEHICLE PROFILES (vehicle.h; 2026-12-10): the "Vehicle profile" settings per vehicle (settings.cpp: "V<key>.<setting>",
 // key = the vehicle body's first mesh piece id), the plain keys = the default. Type 0 = Auto (from the game's input action
-// set; car, bike and boat share one set, so pick it once per vehicle). Controls 0 = Auto (car / boat steering wheel, bike
-// handlebars, helicopter / airplane / drone flight stick, passenger none).
+// set; car, bike and boat share one set -- since 2026-12-23 (untested) Auto tells them apart by the game's own vehicle class,
+// type and input context, else the boarding time: vehicle.h AUTOMATIC VEHICLE TYPE; a Type set here still always wins).
+// Controls 0 = Auto (car / boat steering wheel, bike handlebars, helicopter / airplane / drone flight stick, passenger none).
 inline const char* const kVehicleTypeNames[6] = {"Auto", "Car", "Bike", "Boat", "Helicopter", "Airplane"};
 inline int kVehicleType = 0;
 inline const char* const kVehicleControlNames[5] = {"Auto", "Off", "Steering wheel", "Handlebars", "Flight stick"};
@@ -1352,6 +1499,13 @@ inline char gVehicleProfileNote[96] = "not in a vehicle";
 inline char gVehicleNote[96] = "not in a vehicle";
 // The vehicle the player sits in (game thread): its profile into the settings. 0 = none / unknown.
 void SetActiveVehicle(unsigned long long key);
+// DRONE PROFILE (vehicle.cpp, 2026-12-23, user: "give it it's own profile"): the flyable d-pad drone (the game's input set 8
+// without a seat) is a vehicle profile of its own under this reserved key -- "V<key>.<setting>" lines like a vehicle's, the
+// dashboard's note says "drone". A real vehicle key is a mesh resource id (game.cpp VehicleKey: the body's first mesh piece
+// id), and every resource id seen (vehicles, optics, NVG pieces, magazines) is under 2^41: one with the top 16 bits set can't
+// be one. The low 8 = the drone's input set. Without its own values the drone has the default's, but Type and Controls on Auto
+// (drone, flight stick) -- settings.cpp VehicleBase.
+constexpr unsigned long long kDroneVehicleKey = 0xFFFF000000000008ull;
 // NVG PROFILES (2026-12-11, user: "Next we just need to setup profiles"): the "NVG profile" settings (the lens holes per
 // eye) per NVG model (settings.cpp: "N<key>.<setting>", the key = game.cpp's hash of the pieces the NVG adds to the
 // player; 0 = no NVG: the default).
@@ -1380,6 +1534,11 @@ inline float kHandoffUseArmsSeconds = 0.25f;
 // (2026-12-16, user: "interact could be a few things but I wouldn't call them constant"; the logs: loot 1.8 s, short pickups
 // 0.6 s, a weapon pickup 0.5 s) the same hand-off while an action of kind Interact runs (loot, pick up), its own toggle.
 inline bool kHandoffUseArmsInteract = true;
+// AUTO PICKUPS: NO ANIMATION (game.cpp actionwatch AUTO PICKUP; 2026-12-23, user: "trace the pickup animation for auto pickups
+// (ammunition, syringes, etc) and cancel the animation"). An interaction-family action (vt+0x130 = GRB.exe+2332120) that starts
+// with no X / interact input in the last 600 ms gets the game's own "give it without an animation" value (0xF0) in its +0x134
+// before its fork runs: the item goes straight to the inventory. Global; first-person profiles only.
+inline bool kAutoPickupNoAnim = true;
 inline char gUseArmsNote[96] = "";
 // SEAT HEAD (game.cpp, First Person Head Bone; 2026-12-13, user: driving with the hand-off at "Below the shoulders" / "Nothing"
 // "was allowing head animation through"): in a seat with the hand-off below Everything the head is ours -- the view turns
@@ -1617,6 +1776,14 @@ inline bool ThirdPersonHeadOn() { return kThirdPersonMode && kTpHeadLook; }
 inline bool ArmIkOn() { return kArmIk && FirstPersonFeatures(); }
 inline bool WeaponToControllerOn() { return kWeaponToController && FirstPersonFeatures(); }
 inline bool AimFromGunOn() { return kAimFromGun && FirstPersonFeatures(); }
+// THIRD PERSON SHOTS THROUGH THE VIEW CENTRE (game.cpp VIEW CENTRE AIM, 2026-12-23; user: "in that mode and other drone modes we
+// should revert to third person and fix the third person aim so it fires at center"). Third Person only (the profile's own value):
+// the aim interface's ray (+0x18 / +0x40) and target point (+0x3a8) follow the centre eye's forward, and each shot goes from the
+// muzzle to the point on that ray; the game's spread is kept but centred there (zeroed for the per-bullet code, which would centre
+// it on the eye image's off-centre middle, and put back around the view centre). Off: the game's own aim (the game camera's ray).
+inline bool kTpViewCentreShots = true;
+inline char gViewCentreNote[72] = "";
+inline bool ViewCentreShotsOn() { return kTpViewCentreShots && kThirdPersonMode; }
 inline bool AdsFromAlignmentOn() { return kAdsFromAlignment && FirstPersonFeatures(); }
 inline bool ShooterStanceOn() { return kShooterStance && FirstPersonFeatures(); }
 // (SHOOTER STANCE INPUTS test, 22:1x, user, shooter stance on: stance variable alone or aiming flag alone = the normal

@@ -210,7 +210,7 @@ Entity layout: `+0x10` parent, `+0x20` position (doubles), `+0x40` rotation rows
 | Base character vtable / ctor | `GRB.exe+49BBC00` / `GRB.exe+326B400` | Character interface at component `+0xb0`, hash `0x34d62165` (vtable `GRB.exe+49BC100`) |
 | Intermediate classes | `GRB.exe+49BCBF0` (ctor `GRB.exe+326B930`) → `GRB.exe+49BDAF8` | `+49BCBF0` holds an entity-forward shot delegate at component `+0x5c0` |
 | **Player character** vtable / ctor | `GRB.exe+49D4668` / `GRB.exe+32CA4C0` | Interface vtable `GRB.exe+49D4B60`; the only class implementing interface slot `+0x3b0` |
-| Character QueryInterface | `GRB.exe+328E9D0` | |
+| Character QueryInterface | `GRB.exe+328E9D0` | (2026-12-23, static) shared by the whole AI agent family -- humans, the player AND the three vehicle agent classes; see "Automatic vehicle type" at the end |
 | Module init | `GRB.exe+327FCF0` | Fetches ~37 modules with `GRB.exe+2955AF0(container, index)` + IsA into component `+0x3c0`..`+0x5f0` |
 
 Modules: `0x5d` → component `+0x4c8` **fire subsystem** (IsA `0xac18d050`); `0xa5` → component `+0x5a0`
@@ -243,7 +243,8 @@ Input struct (built by the on-foot handler):
 | `+0x60`..`+0x63` | Buttons `0x31`, `0x27` (fire), `0x28`, `0x29` |
 | `+0x64` | Button `0x1f` |
 
-Other handlers: tactical map / binoculars `GRB.exe+3538F30` (actions `0x193`, `0x194`, `0x254`);
+Other handlers: **the RB wheel's state Update** `GRB.exe+3538F30` (actions `0x193` Y swap, `0x194` selection stick, `0x254`; was
+labelled "tactical map / binoculars" -- corrected 2026-12-23, see "Investigate phone trace, RB wheel detection");
 grenade throw `GRB.exe+34CD890` (action `0x4f`).
 
 ---
@@ -10823,3 +10824,968 @@ code, no new game calls, no image writes.
   known). With -1 in AER (one eye-target clear a frame, K 1) the shader's view counter `((n - 1) * 2) / K` gives 0, the left
   lens, for both eyes. The new `g_nvAerEye` = `stamp.eye ^ 1` whenever the presented stamp is AER, whatever the HUD state.
   `g_aerEye` is kept for the HUD shift.
+
+## Phone screen + game HUD screens (2026-12-23; built, not deployed, untested)
+
+User: "solve for that camera as the screen holder" (= the phone from the intel INVESTIGATE) "and replace the current screens
+(except markers) with the ingame hud screens, including the rb wheel screens for useables and teammate orders". Code:
+`hudcap.cpp` / `hudcap.h` (new), `hudeye.cpp` (three draw-path points), `vrhud.cpp` (panel 6 "game hud"), `phonewatch.cpp`
+(`PhoneScreenStep`), `game.cpp` (`PhoneDrivePoint6` mode `kDriveCtrl`), settings rows in InGame Hud Screens. Data reads, heap
+writes (the phone's existing WriteSet rules), D3D11 calls through hooks the mod already has. No game call, no inline hook, no
+write into GRB.exe's image.
+
+### Facts used
+- **The phone** (bpvr_phone_watch.txt 12-23 12:45): prop #22, mesh id `18196D0A60A`, entity vtable `46A1368`, components
+  mesh + `468AF20`. At rest on Prop_LeftHand (104, hash `85562B5C`); the investigate re-links it to Prop_RightHand (404,
+  `53135E44`: link `+0x20` / `+0x24` change) and the game flips its render node `+0x84` bit 31 (learnt field). Slot calls in
+  the window: mesh vt+0x210 (arg 0 at +1.8 s, 1 at +9.9 s), vt+0x28, vt+0x278 -- no vt+0x1E8.
+- **T1** (node `+0x84` bit 31 set): 264 frames, 0 game rewrites. **T2** (link bone driven at point 6): node 0.000 m from the
+  target, 257 frames. **T3** (link `+0x50` x +0.10): moved 0.100 m -- the link's local offset holds. **T4** (link `+0x20`/`+0x24`
+  re-pointed to spare 406): the node stayed 0.000 m from the OLD bone, 0.302 m from the spare's target -- a re-point does NOT move
+  the prop (as with the gun). Only T1 + T2 are used.
+- **The UI target** (hudeye.cpp): the eye-sized texture the scene is laid into (non-indexed Draw 3/6, learnt lay-in ps, F3),
+  the Phoenix HUD drawn over it as indexed draws with a whole-target viewport (world markers among them, same shaders), then a
+  Draw(6) composites it into the back buffer. AER: a pair the game swaps (`g_uiTarget` / `g_uiTarget2`); two views: one shared.
+  The marker dump had it at 3168x3564 format 24 (R10G10B10A2: 2-bit alpha).
+- **HUD layout**: Phoenix layout mode 2 fits 16:9 into the view (73 of 81 entries), the HUD entries use the safe-zone rect scaled
+  by `[mgr+0xB0]` / `+0xB4` = HUD size (`kHudScale`, default 0.6), centred.
+
+### Capture (hudcap.cpp, the recording threads; hudeye.cpp `GameHudDup` / `GameHudLayIn` / `GameHudComposite`)
+- After each indexed draw (`DrawIndexed`, `DrawIndexedInstanced`) into a UI target with one viewport covering the whole target:
+  inside a `dlss::Guard` (every other detour passes our calls straight through), `BeginDup` takes the bound RTVs / DSV
+  (`OMGetRenderTargets`), binds the mod's texture (same size; `R8G8B8A8_UNORM`, `_SRGB` for an sRGB view, `R16G16B16A16_FLOAT`
+  for a float one; full mip chain, `MISC_GENERATE_MIPS`) with the game's DSV only when its texture is the same size, the game's
+  UNSHIFTED viewport / scissor (hudeye's `Ctx::vp` / `sc`) through the originals, the game's draw again, then the game's targets
+  back (`EndDup`) and `s.applied = 0` (BeforeDraw re-applies the HUD-per-eye shift on the next draw).
+- Not repeated: draws whose depth-stencil state writes depth or stencil (`DepthWriteMask ALL` or a non-KEEP stencil op with a
+  write mask) -- a mask shape's increment would double in the shared stencil -- and draws with `RenderTargetWriteMask` 0 on RT0;
+  views that aren't plain Texture2D mip 0; viewports that aren't the whole target (counted, `game hud (10 s)`).
+- Cleared to (0,0,0,0) at each learnt lay-in (`AfterLayIn`; two views: each view's, so it ends with the last view's HUD), else at
+  the first HUD draw of a Present (`g_epoch`), the latter only when no lay-in was seen in the last 2 frames.
+- Result: premultiplied HUD over transparent black. Read-back alpha = max(a, r, g, b) (a 10:10:10:2 target's blend may leave
+  alpha unwritten).
+
+### Regions (hudcap.cpp `Analyse`, the Present thread)
+- Every 0.4 s (0.1 s with the wheel open): `GenerateMips`, the first mip at most 256 wide (16-px cells at 3168) copied to a
+  staging texture, mapped 2+ Presents later `DO_NOT_WAIT` (blocking after 30): the coverage map (cell lit above 0.03).
+- HUD frame = the 16:9 rect fitted and centred in the target, scaled by `kHudScale` about the centre. Zones (frame fractions,
+  `kZoneFrac`): weapon 0.62-1 x 0.58-1, status 0-0.38 x 0.58-1, top left 0-0.38 x 0-0.42, compass 0.30-0.70 x 0-0.17, top right
+  0.62-1 x 0-0.42, prompts 0.30-0.70 x 0.66-1, whole 0-1, wheel 0.18-0.82 x 0.06-0.94. **Defaults from the HUD's usual layout,
+  not measured** -- the log below is what confirms them.
+- Each zone's crop = the bounding box of the cells lit in the last 3 s inside it, +1 cell, kept unless an edge moves more than
+  1.5 cells ("fitted"); nothing lit = the zone's rect ("default"). The wheel's from the cells lit NOW (at least 12).
+- Log `game hud: regions (target WxH, coverage map, HUD frame, HUD size): N blob(s) | #k cells: px x,y wxh = frame fx0-fx1 x
+  fy0-fy1 -> zone || zone Z: crop (fitted / default)` -- 8-connected blobs of the lit cells, at each change, every 5 s at most,
+  60 a session. **This is the element -> rect table** (nothing named from game data yet).
+
+### Crops (Present)
+- The zone the screen shows (`hudcap::Want`, set by vrhud each loop; the wheel's while open): `CopySubresourceRegion` of its
+  crop (mip 0) into one of two staging textures every 50 ms, mapped 2+ Presents later, converted to premultiplied RGBA8 and
+  published (`hudcap::Latest`, seq per crop).
+
+### RB wheel
+- The pad the game is given (`vrinput::GetPad`): RB `0x0200` held 0.2 s without LB `0x0100` (LB + RB = the Pathfinder drone),
+  in game, first person -> `WheelOpen`. No game state read: the confirmation is the log's "centre zone % lit" at the change and
+  0.5 s in. Open: the screen shows the wheel zone regardless of its page and of the look test; the wheel's crop is hidden in the
+  view.
+
+### Hide in the view
+- `AfterLayIn` (right after the learnt lay-in, same context): the rects of the zones whose page is on AND whose crop is fitted to
+  content (plus the wheel's while open) are copied from the UI target into a save texture of the target's own desc (one per
+  target, 4 slots, LRU) with the epoch.
+- `BeforeComposite` (right before a draw of at most 6 vertices into another target whose bound SRVs include a UI target): the
+  saved rects copied back -- the HUD drawn there in between is gone; only a save from that target's last 2 Presents (AER: the pair
+  alternates), else counted "too old" and nothing written.
+- Needs a learnt lay-in (hudeye F3, "HUD placed per eye" on). World markers inside a hidden crop are hidden too.
+
+### The screen (vrhud.cpp)
+- Panel 6 "game hud", 1024 x 576, created with the wrist screen on and "Screens: the game's own HUD" on; placed with
+  `WristPanelOffset` on the off controller (the wrist screen's offset); width `kVrHudGameHudWidthCm`. `WristPanelOffset` now
+  returns that width / 16:9 in game HUD mode (game.cpp's page-swap box covers the panel).
+- Pages: `kGameHudPageNames` (append-only): 0-6 = hudcap zones on panel 6, 7 = the mod's Markers page on panel 5 (kWrist). The
+  page swap (`g_wristStep`, the dashboard's Next / Previous) steps the game HUD cycle in this mode; saved to `VrHudGameHudPage`.
+- Visible: a zone page (or the wheel), off controller tracked, in game / first person, looked at (the wrist's 40 / 55 deg rule)
+  unless the wheel is open, the off hand not gripping unless the wheel is open. Drawn in pixels (`ComposeGameHud`): a dark plate,
+  the crop fitted with its aspect (area average), page dots (the wheel: an amber bar), the grab border. Redrawn when the crop's
+  seq / border / page change. Shown -> `g_wristShownAt` stamped (the grab box, the phone).
+
+### The phone (phonewatch.cpp `PhoneScreenStep`; game.cpp `PhoneDrivePoint6` kDriveCtrl)
+- Found: `IsItem` props of the inventory scan (whole memory, once per owner handle; a new player / owner forgets all) with mesh
+  id `18196D0A60A`, or the watch's learnt candidate's mesh id. (2026-12-23 review fix phone[5]) The scan runs only when the
+  phone is needed (the wrist screen shows with the phone screen on, "Phone: always shown", or a phone diagnostic armed), once
+  per owner handle, no automatic re-scans; the phone screen's scan is gentle (idle-priority worker, yields every chunk; a
+  diagnostic hurries it).
+- Kept while `PropIntact` and the same link / entity; else forgotten and looked for again.
+- Given back (drive cleared, the shown bit put back where ours is still there -- before the game shows it, ~1.8 s into the
+  investigate): any running action (ACTION WATCH's list) not in `kPhoneKeepClasses` (noise, jump / prone, reload, holster,
+  draw, crouch), and 1.5 s after; its link's bone hash changing (the game re-linking it); the phone watch armed, a T1-T4 test,
+  the browser's front / show on it; a menu page; third person.
+- Shown while `vrhud::WristShown()` (or "Phone: always shown"): `BuildShow` method 1 (node `+0x84` bit 31 on each mesh,
+  `Apply` each frame) + the drive request `kDriveCtrl`: bone = its link bone now (leaf only), anchor = the off side, offset =
+  `OpenVrToRig(WristPanelOffset(side))` x calibration (`kPhoneScreenCm` right / into / up, Rz(yaw) Rx(tilt) Ry(roll) in the
+  screen's rig frame). At point 6: target = `XfOf(target[side].ctrlPos, ctrlRot)` x offset, the bone's local written (position
+  AND rotation), mirrored into `[owner+0x200]`, put back at the frame callback -- T2's path.
+- Logs `phone screen: ...` (300 a session): found prop, shown / hidden with frames and rewrites, link moved, the busy action
+  class, any other shown prop on the same bone (it rides along), and every 10 s the drive's frames / held / node-to-target.
+
+### Settings (InGame Hud Screens; new keys in default_settings.h's last chunk, added by hand)
+`VrHudGameHud`=1, `VrHudGameHudPage`=0, `VrHudGameHudPage{Weapon,Status,TopLeft,Compass,TopRight,Prompts,Whole,Markers}`
+=1,1,1,1,0,0,1,1, `VrHudGameHudHide`=1, `VrHudGameHudWheel`=1, `VrHudGameHudWidthCm`=12, `PhoneScreen`=1,
+`PhoneScreenAlways`=0, `PhoneScreen{Right,Into,Up}Cm`=0, `PhoneScreen{Yaw,Tilt,Roll}Deg`=0. Notes `gGameHudNote`,
+`gPhoneScreenNote`. EntryVisible: game HUD rows with the wrist screen and the master on; the mod's `VrHudWristPage*` rows only
+with game HUD off; phone rows with the wrist screen and the phone on.
+
+### Open (live)
+- Whether the duplicated draws reproduce the HUD faithfully (blend into transparent black, masks via stencil: mask writers are
+  not repeated, the content reads the game's stencil only when its DSV is the UI target's size). Text over a missing mask would
+  overflow its box.
+- The zone rects are guesses until the `game hud: regions` lines are read; whether HUD size (`kHudScale`) is the whole safe-zone
+  factor (the game's own `[mgr+0xB0]` may differ).
+- Whether the RB wheel is really RB-held (vs a tap / another button) and whether the team orders wheel is the same region.
+- Hide: whether a 6-vertex draw reading the UI target is always the composite (a copy back before any other reader is harmless);
+  whether the lay-in is learnt in every method.
+- The phone's screen offset / rotation against its bone (calibration rows); which face is the glass; whether the link bone it
+  rests on (104 or 404) is a leaf in every skeleton (NVG skeletons shift indices; the hash is checked).
+- Whether any pooled prop on that bone is visible (logged); coop untested.
+- Cost: every HUD draw twice (hundreds a frame), a GenerateMips each 0.4 s, a crop copy each 50 ms.
+
+### Files
+- New: hudcap.cpp, hudcap.h. Changed: hudeye.cpp, vrhud.cpp, vrhud.h, phonewatch.cpp, phonewatch.h, game.cpp, settings.h,
+  settings.cpp, default_settings.h, build.ps1 (hudcap.cpp after hudeye.cpp).
+- Built with build.ps1: dxgi.dll 3,481,088 bytes, 0 warnings. Not deployed.
+- **SUPERSEDED (same day):** "Capture", "Regions", "Crops", "RB wheel", "Hide in the view" and the CPU-composed "The screen"
+  above were replaced by the per-element replay ("Per-element HUD replay" at the end; user: "it leaves bad aliasing and visible
+  boxes. We need to find the actual hud object and use those panels"). The phone part stands.
+
+## Auto pickup without animation, camera owner stack / drone camera, lean sideways only (2026-12-23; built, not deployed, untested)
+
+User: "trace the pickup animation for auto pickups (ammunition, syringes, etc) and cancel the animation"; "find the Armoros
+interface camera change when lb+rb is pressed as pathfinder class"; "give me a toggle to ignore forward/backwards lean".
+Static sources: analysis/pickup_vt_4847B50.txt, pickup_dec1.txt, drone_*.txt. No game code, no new game calls, no image writes.
+
+### Interaction actions (game.cpp `actionwatch` AUTO PICKUP)
+- Short pickup class `GRB.exe+4847B50` = the generic interaction-action family: start body `GRB.exe+22F2730`; update vt+0xC0
+  `GRB.exe+22FD3C0` -> `GRB.exe+22FD730`. State int **+0x10C**: 0 (posts "TaskInteract" unless +0x134 == 0xF0) -> 1 -> vt+0x130
+  = the fork **`GRB.exe+2332120`** (the family test: an action's vtable slot +0x130 reads it).
+- Fork: int **+0x134 == 0xF0** -> perform-interaction `GRB.exe+23ACB60(interactable, player)` (item to the inventory) and end
+  (vt+0x1A8 `GRB.exe+22FC3B0`), no animation request; else the animation request vt+0x158 `GRB.exe+231CAA0` and state 2, which
+  waits for an animation event to grant the item (so dropping the graph inputs would stall it forever).
+- Auto vs manual: no flag found; the watch uses the input context (pad 0x4000 = X, input ids 0x100 / 0x16F within 600 ms =
+  manual). Unnamed pad-0000 candidates for the auto class: 484B6D8, 4845A98, 484AAD8, 4999E50.
+- Built: `InteractStart` (every family start: class, verdict, +0x10C, +0x134, vt+0x130, +0x200, +0x204, +0x1F8, +0x1FC; the
+  write of 0xF0 to +0x134 at state 0 / 1 when auto and `kAutoPickupNoAnim`; "too late" at state 2; `SigOpenWindow("interaction",
+  2500)`), `InteractTrack` (+0x10C changes). `Publish` skips auto family actions for the Interact kind (no boost / arm hand-off).
+- Open: whether the watch sees auto pickups before their fork (they may start and fork inside one game update).
+
+### Camera director / owner stack (game.cpp `RemoteCameraFrame`, before HudScaleFrame)
+- D = `[GRB.exe+5B59838]` (built `GRB.exe+23DFE20`). D+0x00 active camera object (blend vtable `GRB.exe+4867588`: +0x10 old,
+  +0x18 new); D+0x08 registered camera entities (u16 count D+0x12); **D+0x14 owner stack** (packed: pointer at +0x14, u16 depth
+  D+0x1E) of handle-object pointers; entity = [h] when int [h+0xC] < 0; D+0xC0 transition time; D+0xF8 lock.
+- Push `GRB.exe+2447B80` (registered entities only; array insert at D+0x14, then re-evaluate), pop `GRB.exe+24463A0`,
+  re-evaluate `GRB.exe+245D0D0` (walks the stack from the LAST entry down, first whose camera (QI 0xDF715532) vt+0x148 is the
+  current world; builds the blend object). Drone candidate push / pop pair: `GRB.exe+3308360` / `GRB.exe+3309F60`.
+- Final pose writer `GRB.exe+2444EA0`: camera manager `[GRB.exe+5A65B68]` +0x180 rotation, +0x190 position (4 doubles), +0x1B0
+  vFOV (radians, 45 deg fallback), +0x140 offset; mode +0x5C / +0x60.
+- Player aim interface +0x740 = pointer to a flag-byte array (set / clear / test in drone_b.txt); logged as diffs (0x54 bytes).
+- Verdict: top entity != the player's learnt camera owner (2 s stable on foot within 3 m of the head) and the camera > 3 m from
+  the head, or the camera > 8 m from the head; not in a seat / cutscene / conversation / menu page; 0.2 s hold.
+  `RemoteCameraOn()` / `RemoteCameraReason()` (game.h) -> stereo.cpp FrameUpdate: `remoteStereo` joins `wantThird` and the SCENE
+  VIEW (`sceneIsRemote`), `remoteFlat` joins `menuState`; `g_remoteHeld` keeps W (UpdateEyesLocked: saved at the start, put
+  back at the end, 1 s of `focusJustEnded`).
+- Open: whether the player's camera owner is the player entity; whether the drone pushes onto this stack at all (else the 8 m
+  fallback); cm mode in the drone; whether set 8 "Drone" is the input set there.
+
+### Lean sideways only (settings::kLeanSideOnly, ini `LeanOnlySideways`, global via LeanRow)
+- Upper body lean (stereo.cpp, `LeanOn()`): lean = the side offset only (clamped to the bound); forward goes into `headOffset`
+  (the view); mode 1's forward stick input 0.
+- Head Bone IK: game.cpp HeadBoneIk zeroes the model-frame target's +Y (and `lagMoveModel[1]`) on foot; stereo.cpp adds the
+  target's component along the model's forward (`HeadBoneFrameRotation`) to the eyes' centre and takes it out of the lag fix's
+  correction. Body Follows / the safety net still use the whole offset.
+
+### Files
+- Changed: game.cpp, game.h, stereo.cpp, settings.h, settings.cpp, default_settings.h (RemoteCameraView, LeanOnlySideways,
+  AutoPickupNoAnim added by hand), README.md. Built with build.ps1: dxgi.dll 3,489,792 bytes, 0 warnings. Not deployed.
+
+## Third-person and drone aim through the view centre (2026-12-23; built, not deployed, untested)
+
+User: "The drone aim is offset down and to the right so I can't tell where the aim actually is. It may be the same issue that
+third person head aim has. So I guess in that mode and other drone modes we should revert to third person and fix the third
+person aim so it fires at center." Static: analysis/aim_unproject.txt, aim_unproject_callers.txt (DecompileList, 2026-12-23),
+bullet_weight.txt, per_bullet.txt. No game code changed, no image writes, no new game calls.
+
+### The offset, read
+- Per bullet `GRB.exe+3630EA0`: spread (setting 0x3b, +0x14c) > ~0 -> `GRB.exe+364D380(firing, out, int, radius, angle)`: view =
+  GetActiveCamera (`GRB.exe+10C27F0`, mode 3 -> the main output's first view = stereo's main view = the frame's eye), aspect
+  view+0xAD0; NDC offset (sin / cos x radius, x / aspect) -> `GRB.exe+1A00110(out, xy)` -> **`GRB.exe+61B5A0(view, {x, y, z},
+  out)`: unproject through view +0x5A0** (the inverse view-projection, built from our projection: vFOV +0x44, aspect scale
+  +0x38, off-centre +0x48 / +0x4C). With `GRB.exe+1A08C40` true (|[GRB.exe+59651C8]+0x2B8 / +0x2BC| > eps, an input state; 0x7FF61CE251C8 - base 0x7FF6174C0000) it
+  first writes the aim interface's pose (vfunc +0xE0) into view +0xE0 (`GRB.exe+61FBF0`), rebuilds (`GRB.exe+623F00`), unprojects,
+  restores.
+- So screen (0, 0) = the eye image's middle: AER Quest 3, left eye tangents x -1.376..0.839, y -1.428..0.966 -> the middle at
+  (-0.2685, -0.231) = ~15 deg out, ~13 deg down from the eye's forward (right eye mirrored). The HUD per eye moves the reticle to
+  the forward (left +12.1%, right -12.1% of the width, -9.7% of the height). Two views untrimmed are centred (no offset); the
+  row trim puts ~k/2 rows of vertical offset back.
+- Other unproject users (`GRB.exe+1A00110` callers `GRB.exe+3544CE0`, `+3676B90`, `+36A8A70`, `+36C5020`): all unproject an input
+  screen offset `[GRB.exe+59651C8]+0x260 / +0x264` (only when non-zero: pointer aim) at depth 0 and 1 for a ray. `+36A8A70` is
+  the aim-target raycast: else origin = aim interface vfunc +0x10, direction = vfunc **+0x40** (through the vtable -> our hook).
+- The drone's own aim code is not found; the centred frusta cover it if it uses the screen centre through the active view.
+
+### Third Person shots (game.cpp VIEW CENTRE AIM, settings::ViewCentreShotsOn = kTpViewCentreShots && kThirdPersonMode)
+- stereo.cpp UpdateEyesLocked -> `SetViewCentreAim(eye centre, right, forward, up, game camera forward)` every frame update
+  (game.cpp `ViewCentreAimSet`, under g_aimMutex; fresh 250 ms).
+- The AIM TARGET / AIM RAY vtable copy (installed in every profile with a gun): `FreshGunAim` gives the view aim when
+  AimFromGunOn is off and ViewCentreShotsOn: +0x18 origin = the eye centre, +0x40 = its forward, +0x3a8 = the game's point moved
+  onto that ray at its distance (2 m .. 2 km); the distance kept per shot (thread_local, the provider's +0x3a8 call) and last.
+- ShotWrapper: after the provider, `ViewCentreShot`: `SpreadTakeForShot` (setting 0x3b read, zeroed for this shot: the per-bullet
+  code returns before its spread step and keeps the provider's direction), direction = muzzle -> eye centre + forward x
+  distance, turned by a random offset of radius spread x sqrt(u) x the eye view's vertical half-tangent (the cone the unproject
+  gave, around the view centre). Shot origin untouched. Log `view centre aim (5 s, Third Person)`; note gViewCentreNote.
+- Limit: one offset per shot (pellets together).
+
+### Drone (stereo.cpp DRONE AIM AT THE VIEW CENTRE, settings::kRemoteCentredFrusta)
+- `g_aimCentred` latched at a pair's left eye (or every frame in two views) = setting && gSceneView && RemoteCameraOn().
+  `aimCentred` (and tangents known): exactH / exactV false in the job loop and the AO block -> [-halfH, halfH] x [-halfV, halfV]
+  (offCenter 0), no row / column trim, stamp tanHalfH / tanHalfV = halfH / halfV (the worker crops each eye, the pair-texture
+  path too). hudeye's shift (from the stamp) and aermark's off-centre (from the view) go to 0 by themselves; vrs.cpp ChooseAxis:
+  a centred AER frustum -> Axis{}. Logs `drone aim: the eye frusta CENTRED / exact again`; `scene view:` adds "the view centre X
+  deg from the camera's forward".
+- Not adjusted: the AER HUD size match (game.cpp, ~20% larger in the drone).
+
+### Centre dot (vrhud.cpp panel 7 kCentreDot, settings::kCentreDot)
+- 64 x 64 canvas, 0.19 m wide, 10 m on the HMD's -Z (device-relative to `k_unTrackedDeviceIndex_Hmd`) = the view centre.
+  Snapshot `centreDotMode` (setting && (kThirdPersonMode || RemoteCameraOn())) makes the overlay exist; `centreDot` (+ stereo,
+  in game) shows it. Needs VR HUD on.
+
+### Files
+- Changed: game.cpp, game.h, stereo.cpp, vrs.cpp, vrhud.cpp, vrhud.h, hudsrc.cpp, settings.h, settings.cpp, default_settings.h
+  (RemoteCentredFrusta, CentreDot, P0..P3.TpViewCentreShots added by hand), README.md. dxgi.dll 3,498,496 bytes, 0 warnings.
+  Not deployed.
+
+## Phoenix HUD census (2026-12-23; diagnostic, built, not deployed, untested)
+
+User: "We need to find the actual hud object and use those panels to populate our wrist screen". phoenixcensus.cpp checks the
+static finding (analysis/hudobj_rl1..rl4.txt, hudobj_wg1/wg2.txt, hudobj_vt_*.txt, ui_player2.txt; the shader container's
+Phoenix_* disassemblies) live before per-element wrist panels are built. Reads only: no game call, no image write, no new hook.
+
+### The finding it tests (image base 0x7FF6174C0000 in the Ghidra outputs)
+- HUD manager `[GRB.exe+5B5D628]`: groups +0x10 (u16 count +0x1A), group by handle +0x28 (`[[h+0x18]]`, tag +0xC < 0); group
+  entries +0x3C (u16 count +0x46); entry -> player +0x48 -> core [player+8]. One core = one Phoenix movie (16:9 stage, one element).
+- Core: update `GRB.exe+3E2A790` (0x7FF61B2EA790 - base) calls the renderer at **core+0x88 (embedded)**: `GRB.exe+3EC5D10`
+  (0x7FF61B385D10) / `+3EC5E90` (0x7FF61B385E90) take `core+0x88`. Renderer: list `[+0x140]`, partner `[+0x148]`, counter +0x150,
+  stamps +0x158..+0x170 (copied to the list's +0x60 / +0x78). So list = `[core+0x1C8]`, partner `[core+0x1D0]`. Scene =
+  `[core+0x3B0]` (a pointer, ui_player2.txt), root widget `[scene+0x20]`. Core rect ints: position +0x328 / +0x32C, size +0x318 /
+  +0x31C, native +0x320 / +0x324; state +0x3C8, dirty +0x3CC, play time +0x390.
+- List: commands `[+0x10]` (0x98 each, u32 count +0x88), u16 indices `[+0x28]` (count +0x84), vertices `[+0x40]` (0x18: float3
+  pos, BGRA, float2 uv; count +0x80); stamps +0x60..+0x78. Command copy `GRB.exe+3EC50A0` (0x7FF61B3850A0): +0x00 small vector of
+  u32 (cap|1, count +0x08, data +0x10 -- inline when small) = soft-mask ids; +0x18 vector of 16-byte {u64, ref-counted ptr} (count
+  +0x20, data +0x28); +0x30 (copied by `GRB.exe+3E0F170`, 0x7FF61B2CF170); +0x58 ref-counted mask chain; +0x60..+0x78 by kind (2: +0x60 / +0x68 ref
+  / +0x70 byte; 3: +0x60 / +0x68 ref / +0x70 / +0x78 ref; 4: +0x60 / +0x68 ref); +0x80 kind, +0x81..+0x83, +0x84 index count, +0x88
+  vertex count, +0x8C base vertex, +0x90 start index, +0x94 byte.
+- Shaders: Phoenix_VS_* `SV_Position.i = dot(float4(v0.xyz, 1), cb5[4 + i])` (cb5 = World 4x4, ViewProj 4x4 @64, TextureWeights
+  @128, AlphaTestThreshold @136, bUseHDR @140; World unused by the VS); PS cb6 = Phoenix_DistanceFieldConstantBuffer
+  (InnerColorAndSize, OuterColorAndSize, InnerOffset / OuterOffset, Thickness, Gradient, Inner / OuterGradient); cb8 SoftMaskCount;
+  cb9 SoftMaskParams0..3[8]; t0 shaderTexture, t3..t10 softMaskTexture0..7, s12 TrilinearClamp.
+
+### Code
+- Button "PhoenixCensus" (settings.cpp, Diagnostics; note `settings::gPhoenixCensusNote`), consumed by `phoenixcensus::OnPresent`
+  (hooks.cpp OnPresent): Present 0 starts (uploads tracked only), Presents 1..3 record draws, Present 4 ends the D3D side. Game side
+  `phoenixcensus::GameFrame` (stereo.cpp HookSlot10, after hudsrc::GameCalls): 3 game frames, LIVE = +0x390 moved, the dump on the
+  third. A worker thread waits for both (15 s / +3 s), writes both files (appended per census; the session's first truncates),
+  the MATCH lines, frees everything.
+- D3D: hudeye.cpp `CensusDraw` after BeforeDraw in the DrawIndexed / Draw / DrawIndexedInstanced / DrawInstanced detours (the
+  context's VS / PS / target / game viewport, `IsUiTarget`); kept: indexed into a UI target, or PS named `Phoenix_*`
+  (nvg::ShaderName); cap 6000 draws. State by Get calls inside a dlss::Guard (IA, `*GetConstantBuffers1` slots 5 / 6 / 8 / 9 VS +
+  PS, PSGetShaderResources t0..t10, OM blend / depth-stencil / DSV, RS state / scissors / viewports). hudeye::UiTargets for the
+  header.
+- Buffer contents: suntiles.cpp `AfterMap` (both Map hooks) / `UnmapDetour` / `UpdateDetour` -> `phoenixcensus::AfterMap /
+  BeforeUnmap / OnUpdate` (vertex / index / constant buffers, while capturing): thread-local pending maps; at Unmap constant
+  buffers <= 4 KB and VB / IB <= 64 KB copied whole, larger ones keep the mapped pointer (read SEH-guarded later: "mapped pointer");
+  UpdateSubresource patches kept for buffers <= 4 MB; 256 MB budget; every op an event (first 32 bytes), written for the buffers the
+  kept draws use.
+- MATCH (bpvr.log `phoenix census:`): draw runs per frame / context, split where start index = base vertex = 0 or the target
+  changes; per core list, the in-order commands (index count, start, base; index count > 0) a run repeats; ties broken by the raw
+  vertex bbox (core list vs run). game.h `UiStringAt` = game.cpp ReadUiString (FindUiStrings' reader) for the strings.
+- Files: phoenixcensus.cpp / .h (new), hudeye.cpp / .h, suntiles.cpp, hooks.cpp, stereo.cpp, game.cpp / .h, settings.cpp / .h,
+  build.ps1, README.md. dxgi.dll 3,564,544 bytes, 0 warnings. Not deployed.
+
+### The census, read (bpvr.log 15:50:25-15:52:19, bpvr_phoenix_draws.txt / _cores.txt; 2026-12-23)
+Six presses, HUD elements on Always: 1 weapon out, 2 after damage, 3 at a pickup prompt, 4 ADS, 5 RB item wheel, 6 teammate
+orders wheel. AER, UI target **3292 x 3528, format 24** (R10G10B10A2), HUD size 0.6: every HUD core's stage (+0x328 / +0x318)
+= **443,1087 2405 x 1353** (16:9), entries' rect 443,475 2405 x 2578, layout mode 2. 33 HUD-manager entries in every census.
+- **Matching confirmed.** Each LIVE core with commands is exactly one run: N/N commands (index count, start, base) in order, for
+  both lists (+0x140 and +0x148 identical while static). 8 runs a frame in censuses 1-4 (152 draws), 9 in 5 / 6. The census's
+  two false pairs (#H/4 "2/7", #H/20 "6/6") are idle cores (play time still) whose lists aren't drawn -- **drawn = LIVE (play
+  time moving) and commands > 0**; LIVE cores with 0 commands (#H/9, #H/21, #H/23) draw nothing. Entry +0x8C low bits: C0
+  shown, C2 / C3 hidden (#0/5 went C3 -> C0 when RB opened it; #H/4 is C0 but idle).
+- **Each core has its OWN vertex buffer** (dynamic, CPU write, stride 24), the same pointer in every frame of censuses 1-4 (90 s
+  apart); #0/5's was a different one in census 6 than in 5 (re-made bigger) -- so a run is identified by its VB (+ IB) once,
+  matched by the hash of its command sequence. Each run restarts start / base at 0 on its buffer (WRITE_DISCARD once a frame).
+- **ViewProj** (cb5 rows 4..7, the VS's clip rows) = x [2/3292 0 0 -1], y [0 -2/3528 0 1], w [0 0 0 1]: vertices are
+  pre-transformed UI-target pixels (z 0); a scaled / offset viewport alone moves an element anywhere.
+- **Upload path:** VB / IB dynamic (Map WRITE_DISCARD); the constants are singletons updated whole with UpdateSubresource before
+  the draws that change them: cb5 (144 B) `...54A0`, cb6 (64 B, DistanceField) `...3EA0`, cb8 (16 B, SoftMaskCount) `...3BE0`,
+  cb9 (512 B, soft-mask rows) `...4160` (same objects for every draw). A replay needs no CPU copy of the VB / IB (the game's
+  bound ones, re-issued right after its draw); patched copies of cb6 / cb9 need their CPU contents: the UpdateSubresource hook.
+- **One deferred context a frame** records the whole HUD (slots 6 / 4 / 8 / 5 / 9 / 2 seen, varying by frame).
+- **Shaders / state:** TexturedAB 2300 draws, DistanceFieldAB 585, TexturedAB_AlphaTest 18, TexturedAdd 18 (of 2921); **no
+  LayersBlend**, no Untextured / AlphaStencil. Blend: colour ONE / INV_SRC_ALPHA add (premultiplied), alpha ONE / ONE **MAX**;
+  TexturedAdd ONE / ONE. One mask pair a frame, in #H/14 only: TexturedAB_AlphaTest with RT write mask 0 and stencil REPLACE ref
+  1, then a draw with stencil LESS_EQUAL ref 1 (DSV 3292 x 3528 format 19). Soft masks (cb8 count 1) on 195 draws. One
+  rasterizer state, scissor off. Game viewport 0,0 3292 x 3528 (bound: hudeye's per-eye shift, -399.2,-340.8).
+- cb6[3] = (0.5, 0.3) / (0.52, 0.33): the DistanceField PS's edge (x) and its width (y), a smoothstep over x -+ y/2 in
+  distance units (Phoenix_DistanceFieldAB_ps). cb9: Params0[i] / Params1[i] = rows (a, b, c) on (SV_Position.x, .y, 1) -> the
+  mask's u / v; outside [0,1] discarded; Params2 / 3 act on u / v.
+- **Observation (not changed, inferred):** the eye view's HUD shift moves the viewport but not cb9's pixel rows, so soft-masked
+  draws (195; the objective tracker's: #1187's row u = 0.0016096 x - 0.84206 spans exactly its x 523..1144) would be masked
+  399 / 341 px off in the eyes while "HUD placed per eye" is on -- part of the tracker discarded. Same cure as the replay's (cb9
+  rows remapped for the shifted viewport) if it shows. **Fixed 2026-12-23** (user: "Fix it"): see "Soft masks per eye" below.
+
+| Slot | Commands (VB bytes) | Box (UI px) | Stage frac (centre) | Element (inferred from place, shape, census) | Page |
+|---|---|---|---|---|---|
+| #H/14 | 76 (52512) | 520..1369 x 1257..1597 (849 x 340) | 0.21, 0.25 | Objective tracker: header bar, two text lines, 5 rows of icon + text; the one stencil mask pair; soft masks | Objectives (top left) |
+| #H/19 | 15 (4896) | 634..900 x 2178..2336 (266 x 158) | 0.14, 0.87 | Stance / status block (icons, small digits) | Status (bottom left) |
+| #H/15 | 4 (960) | 598..702 x 2122..2372 (104 x 251) | 0.09, 0.86 | Vertical gauge with an additive fill (stamina?) | Status |
+| #H/11 | 17 (5664) | 678..1040 x 2347..2385 (362 x 38) | 0.17, 0.94 | Health bar: 4 segments of ~98 px | Status |
+| #0/2 | 25 (3552) | 2307..2843 x 1931..2467 (536 x 536) | 0.89, 0.82 | D-pad quick items: a cross of 4 slots (226 px) with counts | Weapon + items (bottom right) |
+| #H/13 | 13 (6048) | 2247..2690 x 2343..2386 (443 x 43) | 0.84, 0.94 | Weapon / ammo text line (inside the d-pad's box) | Weapon + items |
+| #0/5 | 25-26 / 36 (other VBs) | 2115..2890 x 1631..1921 | 0.86, 0.51 | **RB menu**: rows of 642 x 112 above the d-pad (icon box with corner ticks, a key glyph, text); 3 rows in census 5, 4 in 6; only in 5 / 6, play time restarted at the open | RB menu -- **WRONG (2026-12-23 later): the LOOT POPUP**, see "Loot popup relabelled" |
+| (no core) | 1 (288) | -3..3 x -6..6 | -- | a run of one draw at the origin: not a HUD-manager core | (left alone) |
+| (no core) | 1 (10176) | 1645..1650 x 2435..2440 | -- | a 5 px dot, bottom centre: not a HUD-manager core | (left alone) |
+
+Not seen as new runs: damage (2), the pickup prompt (3) and ADS (4) drew the same 8 runs / 456 draws as 1 -- the health bar is
+always drawn ("Always"); the pickup prompt and the ADS reticle aren't HUD-manager elements (or weren't up). No compass element
+drew (the compass core, if any, idle). The RB wheels: one core, #0/5, its rows; no full-target command (no dimmer) in it.
+
+## Per-element HUD replay (2026-12-23; built, not deployed, untested)
+
+User: "The screen shows our hud but because you're ripping it out of the actual hud, it leaves bad aliasing and visible boxes. We
+need to find the actual hud object and use those panels to populate our wrist screen, not what we're currently doing." Code:
+hudcap.cpp / .h (rewritten), hudeye.cpp (DrawIndexed detour), suntiles.cpp (UpdateSubresource), stereo.cpp (frame callback),
+vrhud.cpp / .h (panel 6), settings (InGame Hud Screens). No game call, no inline hook, no write into GRB.exe's image; D3D11
+through the hooks the mod already has.
+
+### Game thread (`hudcap::GameFrame`, stereo.cpp after phoenixcensus::GameFrame)
+- Entries re-walked every 2 s (`[GRB.exe+5B5D628]`, groups +0x10 / +0x28, entries +0x3C); per entry each frame: core
+  `[[entry+0x48]+8]`, play time +0x390 (LIVE = moved within 0.5 s), stage +0x328 / +0x318.
+- Per LIVE core, both lists `[core+0x1C8]` / `[core+0x1D0]`: the box = its commands' vertices (indices from +0x90 for +0x84,
+  + base +0x8C into the 0x18-byte vertices), commands over 80% of the UI target left out; every frame for the shown page's
+  members and the RB menu, else every 0.1 s. The command hash (FNV-1a of index count, start, base for count > 0) + count, only
+  when the render side has asked.
+- Page = where the box centre sits on the stage: y > 0.67 -> x < 0.33 Status, > 0.67 Weapon + items, else Prompts; else x <
+  0.33 Top left (objectives), > 0.67 Top right, y < 0.33 Compass, the middle -> none. RB menu = slot #0/5, or a group-0 element
+  in the middle band. Page rects = union of members (+6 px), grow at once, shrink after 3 s. Published under a leaf lock.
+- Learn / verify requests answered: one LIVE core whose list hash + count equals the run's -> the VB / IB pair is that core;
+  mapped pairs re-checked each second (no match 5 times, and no list of the run's length -> forgotten; another single match ->
+  remapped). Log `game hud: draw run (vertex buffer P, N draws) = HUD element #g/i (page)`; the element table `game hud: N live
+  HUD elements ... | #H/14 76 cmds: x,y wxh on stage ... -> page` at each change (2 s, 80 lines).
+
+### Recording threads (hudeye.cpp DrawIndexedDetour -> `GameHudDraw` -> `hudcap::OnHudDraw` / `Replay`)
+- Only indexed draws into a UI target whose game viewport is the whole target (else counted). Bound VB read each draw; a run =
+  start 0 / base 0, another VB or another context. Run start: (VB, IB) looked up (unknown: its hash submitted at the run's end,
+  every 0.1 s, after 30 tries every 2 s; known: every 1 s for the check). The Phoenix cb6 / cb9 objects learnt from slots 6 / 9
+  (64 / 512 bytes) of a matched draw whose pixel shader is a `Phoenix_` one (size alone only until the shader names are read),
+  re-checked every 256th matched draw and swapped (logged "RE-LEARNT") if the game re-made them (2026-12-23 review fix
+  hud-render[5]); their UpdateSubresource writes copied per context (+ any) by `hudcap::OnUpdate`.
+- **Hide:** a known element whose page is on (region pages only; "Whole HUD" only shows) with "Hide those parts in the view",
+  and the RB menu with "RB menu on the screen": the game's draw is skipped (kHudSkip) -- the eyes never get it. Replaces the
+  lay-in save / composite copy-back.
+- **Replay** (kHudReplay; members of the page vrhud wants, or the RB menu while it is the wanted page): the panel (1024 x 576
+  RGBA8, 4x MSAA with "4x anti-aliasing", own D24S8) under g_panelMutex. A member starting with another page, a repeat, or a gap
+  > 3 ms with a Present in between starts a NEW PASS: cleared to the plate (10,12,16) and stencil 0, the mapping fixed for the
+  pass: s = min(content w / rect w, content h / rect h) in [0.25, 8] (and under D3D11's +-32767 viewport bounds), content = 8 px
+  margin, 22 px dots band; viewport x = ox - rx s, y = oy - ry s, w = W s, h = H s. A repeat in the same Present epoch = a
+  second view: skipped for that epoch. Per draw, inside a dlss::Guard: the bound RTs / DSV / viewports / scissors / RS state /
+  PS cb6 + cb9 (`PSGetConstantBuffers1`) read, ours bound (scissor = the content area via a ScissorEnable twin of the game's RS
+  state, cached), **cb6 copy with [3].y / s**, **cb9 copy with rows (a / s, b / s, c - (a vx + b vy) / s)** (all 8 rows of
+  Params0 / 1), `DrawIndexed` again, everything put back (`PSSetConstantBuffers1` with the game's first / count).
+- Alpha: **the panel is opaque** -- cleared to the dark plate and drawn with the game's own blend states, exactly as the game
+  composites over its opaque scene (premultiplied over, additive glows, alpha MAX all behave as in the eyes); the overlay
+  needs no alpha. (A transparent clear would need alpha-correct twins of each blend state and still lose the additive parts.)
+
+### Present thread (`hudcap::OnPresent`, hudeye::OnPresent)
+- Active = VR HUD && wrist screen && "Screens: the game's own HUD" && in-game HUD && first person; 5 s off -> panel, shared
+  texture, twins, element table released.
+- While vrhud wants a page: the shared texture (1024 x 576 RGBA8, RT + SRV, `MISC_SHARED_KEYEDMUTEX`) AcquireSync(0, 0) (else
+  vrhud hasn't taken the last frame: none this Present); the panel resolved (MSAA) / copied in if a pass of that page ran in the
+  last 4 Presents, else the plate; page dots / the RB menu's amber bar / the grab border by `ID3D11DeviceContext1::ClearView`;
+  ReleaseSync(1); `Frame {handle, seq, page, empty}` published.
+- Note `gGameHudNote`: "N live elements, K draw runs known; <page> xS 4x AA; H hidden in the view; RB MENU". Log `game hud (10
+  s): UI draws, runs (known), draws replayed in passes (second-view runs skipped), hidden, constants patched text / masks / no
+  copy, page, last pass rect xS (samples), frames to the screen (waits)`.
+
+### vrhud.cpp (panel 6)
+- kSpecs[kGameHud] = hudcap::kPanelW x kPanelH. Page = the RB menu while `hudcap::WheelOpen()` (its run started within 250 ms),
+  else the game HUD page 0..6; `hudcap::Want(visible ? page : -1, dots, border)`. Visible: `Gpu::CopyShared` -- the handle
+  opened once (OpenSharedResource + IDXGIKeyedMutex), AcquireSync(1, 0), CopyResource into the panel's own alternating MISC_SHARED
+  texture, ReleaseSync(0), Flush, pending -> SetOverlayTexture as before; a frame of another page is given back unread
+  (`DropShared`). The loop runs every 8 ms while the panel shows. `ComposeGameHud` and the CPU crops are gone.
+
+### Settings (InGame Hud Screens)
+- New `VrHudGameHudMsaa` "Game HUD screen: 4x anti-aliasing" (1; default_settings.h by hand). Renamed rows: page toggles
+  "Weapon + items" (ammo line, d-pad items), "Status" (health, stamina, stance), "Objectives (top left)"; "RB menu on the
+  screen" (items / team orders, while the game draws it). `kGameHudPageNames` 0 / 2 renamed (values unchanged, append-only).
+
+### Open (live)
+- The element pages are inferred from the census's places; names (stamina, stance) unconfirmed. Elements not seen in the census
+  (compass, prompts, top right) land by the same rule if the game has them as HUD-manager cores.
+- Whether the VB / IB pair stays one core's for a session (re-made buffers re-learn; a reused address is caught by the 1 s check).
+- Whether skipping a hidden element's draws leaves the shared stencil as the next elements expect (masks are per element in the
+  census: only #H/14 has one).
+- Two views: whether the second view's pass is recognised (same epoch) and the recording order equals the GPU order.
+- The keyed mutex round trip between the game's immediate context (Present thread) and vrhud's device.
+- RB menu identity: slot #0/5 from one session; the log's element table shows it if it moves.
+
+### Files
+- Changed: hudcap.cpp / hudcap.h (rewritten), hudeye.cpp, suntiles.cpp, stereo.cpp, vrhud.cpp, vrhud.h, settings.h,
+  settings.cpp, default_settings.h, README.md. Built with build.ps1: dxgi.dll 3,569,152 bytes, 0 warnings. Not deployed.
+
+## Soft masks per eye (2026-12-23; built, not deployed, untested)
+
+User: "Fix it" (the census's Observation above). No game call, no inline hook, no write into GRB.exe's image; D3D11 through the
+hooks the mod already has.
+- **Where the shift happens:** only `hudeye.cpp BeforeDraw` (every draw detour calls it; `ViewportsDetour` / `ScissorsDetour` /
+  `Restore` / `FinishDetour` only put the game's back). A draw into a UI target with an eye (`UiEye`: half-width viewport = its
+  eye, whole-target = AER's frame eye or, two views trimmed, `kShared`; COLUMN TRIM's view-width viewport = `kShared`) gets
+  viewport `TopLeftX += dx`, `TopLeftY += dy`, and with the column trim `Width = Wm` (x scaled about the game's x0), scissors
+  likewise; `Ctx.applied / appliedDx / appliedDy / appliedW` hold what is bound. So p'x = p sx + tx (sx = appliedW / w or 1, tx
+  = x0 + dx - x0 sx), p'y = p + dy.
+- **Remap** (`softmask::Before` / `After`, DrawIndexedDetour only -- Phoenix draws are DrawIndexed): for a draw with `applied`,
+  learnt Phoenix cb8 (16 B) / cb9 (512 B) bound at PS slots 8 / 9 (`PSGetConstantBuffers1`; an offset bind of cb9 is left
+  alone) and SoftMaskCount > 0: cb9's CPU copy with Params0 / 1 rows (a, b, c) -> (a / sx, b, c - a tx / sx - b dy), into our
+  512-byte constant buffer (one per context slot, `Ctx.maskOwn`) by `UpdateSubresource` on the recording context, bound at slot
+  9 for the draw; the game's binding (with its range, `PSSetConstantBuffers1`) put back right after, before `hudcap::Replay`.
+  Inside a `dlss::Guard`. Skipped draws (kHudSkip) aren't touched.
+- **Buffers learnt** (`softmask::Learn`): a shifted indexed UI-target draw's slots 8 / 9 by size + constant-buffer flag (and a
+  `Phoenix_` PS name when the names are read); first draw, then every 64th until known, every 256th after (re-made -> learnt
+  again, the copies' generation moved on).
+- **Contents** (`hudeye::OnConstantsUpdate`, from suntiles.cpp `UpdateDetour` after hudcap's): whole writes of the two buffers
+  copied into the writing context's `Ctx` (valid until its FinishCommandList / an ExecuteCommandList on it) and as the last
+  write on any context (the fallback: the buffer written in an earlier list still holds it). Partial writes invalidate. Kept
+  whether the shift is on or not, once learnt.
+- Log: `hud per eye: soft masks: the Phoenix cb8 = P (SoftMaskCount), cb9 = P (mask rows)` at learning; `hud per eye: N
+  soft-masked draws remapped (10 s)` every 10 s while nonzero (with the counts left with the game's rows: no copy / offset bind).
+- Files: hudeye.cpp / .h, suntiles.cpp, README.md. Built with build.ps1: dxgi.dll 3,574,784 bytes, 0 warnings. Not deployed.
+
+## RB menu page, empty pages skipped, phone visibility + phone watch v2 (2026-12-23; built, not deployed, untested)
+
+User: "The selection wheel did not appear as a selectable panel in the settings, but everything else worked perfectly ...
+Compass was always black ... Where are we on finding the phone mesh? I tried walking through every prop but none appeared".
+Code: `hudcap.cpp` / `.h`, `vrhud.cpp`, `phonewatch.cpp`, `settings.h` / `.cpp`, `default_settings.h`. Static sources (Ghidra
+base 0x7FF6174C0000, `tools/ghidra/run.ps1`): `analysis\pv_show.txt`, `pv_entb0.txt`, `pv_entb0_fn.txt`, `pv_entbit7.txt`,
+`pv_entvt.txt`, `pv_entvt_tail.txt`, `pv_entvt148.txt`, `pv_pair210.txt`, `pv_pairvt.txt`. No game call, no hook, no image write.
+
+### RB menu page / empty pages (hudcap.cpp, vrhud.cpp)
+- `kGameHudPageNames` appended: 8 = "RB menu (items / team orders)" (= `hudcap::kPageWheel`, static_assert), `kGameHudPages` 9,
+  `VrHudGameHudPageRbMenu` (on; default_settings.h by hand). Chosen: the game HUD panel shows element #0/5 while it draws
+  (`hudcap::WheelDrawn`: `g_wheelAt` now stamped whatever "RB menu on the screen" says; `WheelOpen` = that setting && drawn), else
+  the wrist panel (kWrist) shows `kPageRbClosed`, a "RB menu closed" note (not a settings page; `WristPageName`). Hidden in the
+  eyes with "RB menu on the screen" OR the RB page on.
+- `hudcap::PageLive(p)`: the page had a live member with a box in the last 1.5 s (`g_pageLiveAt[]`, stamped in GameFrame from the
+  page-rect union's `any[]`); Markers always; every page during the first 1.5 s of a capture (`g_activeSince`); false while not
+  capturing. vrhud: content = Markers, the RB page, or PageLive (everything while `hudcap::Active()` is false); with any page of
+  content on, pages without content are skipped by the steps and in what shows (the saved page kept; the note says "(the chosen
+  page: off or empty)"); dots count the usable pages. Logs: `game hud: page "X" is fed by N element(s): #H/11, ...` (on change, 4
+  a page, on the 0.1 s scans) and `vrhud: game HUD page X has no live element ... -- skipped, Y shows instead (logged once)`.
+- The 16:47 log's element table never had a compass element (7 live: #H/4, #H/11, #H/14, #H/15, #H/19, #H/20, #0/2) -- the
+  Compass page was empty, hence black.
+
+### Prop visibility, static (what hides the pooled hand props)
+- **Entity +0xB0 bit 7 = the entity's own HIDDEN bit.** Setter `GRB.exe+11BB510(entity, hidden)` (183 callers): writes bit 7, calls
+  entity vt+0x148 = `GRB.exe+11CC110`, and (classes 10/11/13/18 in +0xB0 bits 44-48 with bit 19) `GRB.exe+11AEDA0`.
+  `11CC110`: hidden = `+0xB0 & 0x10080` (bit 16 = hidden through the parent); for each attached child entity (when
+  `[[e+0x10]+0x3C]`) copies it into the child's bit 16 and calls the child's vt+0x148; then `GRB.exe+117DD10(entity)`; then each
+  component's vt+0x210(comp, hidden).
+- **`GRB.exe+117DD10` = publish the entity's flags to the render side:** only with `[e+0x128]` != 0 and (bit 19 clear or `[e+0x18]`):
+  `GRB.exe+611F10(entity)` = this frame's render-update record (array `[GRB.exe+5991958]` stride 0x120, the entity's slot
+  `+0x134` valid while `+0x130` == the frame counter `[GRB.exe+5991950]`; a new record has `+0xE8` = 0); record `+0xE8`: 0x80 =
+  hidden (`+0xB0 & 0x8000010080`), 0x100 (`+0xB0 & 0xE0000000000`), 0x200..0x8000 = +0xB0 bits 8..14, 0x10 = flags present,
+  bits 16-20 = +0xB0 bits 49-53; `+0x104` = e+0xC8, `+0x10C` = e+0xC4 or +0xCC. So a data write of bit 7 is taken by the
+  render side only when the game publishes the entity again.
+- Component vt+0x210: mesh `45E2BD0` slot 66 = empty stub; 468AF20 = `GRB.exe+1077690` -> its handle `[c+0x20]` target's
+  vt+0x108(hidden). The 12-23 12:45 phone watch's "mesh vt+0x210 (arg 0 at +1.8 s, 1 at +9.9 s)" is this propagation: the game
+  un-hid the phone at +1.8 s and hid it at +9.9 s (SetHidden, no vt+0x1E8).
+- **Data (bpvr_hand_items.txt 15:56):** every pooled hand prop's `+0xB0` has bit 7 set (4EDA20FC, 6EDAA0FC, 6EDAA1FC, 4EDA21F8);
+  the visible weapons (gun in hand on 462, holstered on 46, back 512, prop #33) have it clear (6EDA207C). Their mesh flags are all
+  00A1; render node +0x84 bit 31 is set on hidden props too (19 of 43; the phone this session).
+- **Mesh +0x58:** `GRB.exe+61DAE0(comp, hidden)` sets bit 0x02 = hidden (the show slot `602A30` passes show ^ 1), calls the render
+  node's vt+0x128, and on a change with `[e+0x128]` (and `[[e+0x128]+0x5C] & 0xF` == 0) `GRB.exe+4CDE20([e+0x128])` -- which
+  rebuilds the proxy's node cache (`+0x1A8`, count `+0x130 & 0x3FF`). 0x04 = the ADS hide. Both clear on the phone. Clone
+  (`GRB.exe+60D8F0`, mesh slot 3) copies 0x01/0x02/0x04/0x10/0x20/0x40/0x80/0x100/0x200/0x3C00/0x4000.
+- **Sizes (adjacent allocations in the 15:56 list):** pooled prop entity <= 0x1A0, mesh component 0x60, 468AF20 component <= 0x28
+  (so the hand item list's "468AF20 +0x38 = another prop entity" is the NEXT component's field, not its own), render node <= 0xD0.
+- Entity ctor `GRB.exe+11548E0` (vtable `46A1368`); entity clone `GRB.exe+1175570` copies bit 7 through `11BB510`.
+
+### Phone show method (phonewatch.cpp `BuildPhoneShow`; settings `kPhoneScreenShow`, "PhoneScreenShowMethod", saved)
+0 render node +0x84 bit 31 (the first build's), 1 mesh +0x58 0x02/0x04 cleared, 2 both, 3 the v2 learnt fields, 4 entity +0xB0
+bit 7 cleared, (2026-12-23 later) 5 the game's own SetHidden call (`kPhoneShowGameCall`; see "Phone: game's own show" at the end).
+Built at each show (method / v2 generation change: put back and built again; `PhoneHide` resets it); a method
+with nothing to write still places the phone. The hand item browser's methods appended: 5 entity bit 7, 6 v2 learnt
+(`kHandItemShowMethods` 7).
+
+### Phone watch v2 (phonewatch.cpp `V2*`; button "PhoneWatchV2", `kPhoneBtnV2` 64, note `gPhoneWatch2Note`)
+- Press: pending until the phone is found (the phone screen's prop, else mesh id `18196D0A60A` / the old watch's learnt mesh id;
+  needs the inventory scan; 30 s). Second press: stop (or cancel a pending arm). The phone screen yields while pending / armed.
+- Objects (`V2Add`, read sizes 0x300 / 0x100 / 0x40 fallback): entity 0x400, link 0x100, render proxy `[e+0x128]` 0x400, each
+  component 0x300, each mesh's node 0x300, record 0x18 and resource 0x100 (shared), and each second one level of heap
+  sub-objects (0x100; `PointerLike`; 16 a parent, 96 objects) of the entity, the proxy and the components, a handle record's
+  target too. A sub-object another prop holds at the same field = shared (logged, never learnt). Each object's OWN bytes end at
+  the next known object (all props' entity / link / components / nodes / records / resources; mesh 0x60).
+- Every frame: each dword vs the last read. Float-like (both values float / 0 and > 4 bits apart, or the aligned qword a double)
+  = counted (2 a dword in the file); else an int change, logged with its time (24 a dword). Also the link (followed through
+  `[e+0x10]` if re-parented) bone hash vs the rest hash (taken / back), the running action classes (not Noise) and X presses.
+- End: 3 s after the link is back on the rest hash, the button, 3 min, or a new player (`ResetForPlayer`).
+  `bpvr_phone_watch2.txt` (rotated to `_prev` once a session): the arm's hex dumps, every change, the summary; bpvr.log:
+  `phone watch v2: field <obj>+0xOFF a -> b when shown (+t s), back at +t s` (A -> B -> A), `... not back`, `LEARNT ...`.
+- Learnt (`g_v2Learnt`, kept across players / levels, `g_v2Gen`): A -> B -> A int fields of kinds e / m / n / c / x (x with parent
+  entity or component, not shared), inside own bytes, first change within [take - 2 s, back + 1 s] (any time without a take),
+  <= 6 changes, 1-8 bits, the aligned qword not pointer-like before or after; never the link; never a small int (< 0x10000) of an
+  object whose pointers changed too (a count), nor the proxy's +0x130. Ranked proxy/x < node < mesh < entity < comp, then bits; 8
+  at most. Applied (`V2LearntRecs`) on the target's objects: the component by index + vtable (else the first with that vtable), an
+  'x' through `[parent + ptrOff]` (handle resolved) with that pointer checked before every write / put-back.
+- Expected: entity +0xB0 4EDA20FC -> 4EDA207C (bit 7) and whatever the render proxy's flags do when shown.
+
+### Open (live)
+- Does writing entity +0xB0 bit 7 (method 4) show the phone, immediately or only after the game republishes it?
+- What does v2 find in the render proxy / node? Does the learnt set show it, and hold while it is driven?
+- If the render side keeps only published state, the remaining route is a flag the publish reads each frame, or the proxy's own
+  visibility field written directly.
+- Files: hudcap.cpp / .h, vrhud.cpp, phonewatch.cpp, settings.h / .cpp, default_settings.h, README.md. Built with build.ps1:
+  dxgi.dll 3,610,624 bytes, 0 warnings. Not deployed.
+
+## Loot popup relabelled, RB menu learnt, delayed census, phone watch v2 ends + writes as it goes (2026-12-23; built, not deployed, untested)
+
+User: "Pressed phone watch v2 and then investigated, still no phone showing. Also the rb menu doesn't appear on the page, and
+right stick isn't consumed while it's open. But right stick is consumed when an item popup appears on the wrist screen, and stays
+consumed until it goes away." Then: "I do like [the loot popup] appearing as the current page until it's done so we should keep
+that, and the rb wheel can do the same". Code: `hudcap.cpp` / `.h`, `vrhud.cpp`, `hooks.cpp` (comment), `phoenixcensus.cpp`,
+`phonewatch.cpp` / `.h`, `dllmain.cpp`, `settings.h` / `.cpp`, `default_settings.h`. Static: `analysis\pv_dirty.txt`
+(DecompileList: 117DD10 and every other caller of 611F10). No game call, no hook, no image write.
+
+### #0/5 = the loot popup (hudcap.cpp)
+- Census presses 5 / 6 were made through the SteamVR dashboard, which takes the input from the game: the RB wheel had closed. The
+  only new element, #0/5 (rows of 642 x 112 above the d-pad), is the **loot / item pickup popup** -- it appears with item popups
+  (the user's right stick was held exactly while one showed). The old "#0/5 or a group-0 element in the middle band" wheel rule
+  is gone.
+- `kLootGroup / kLootIdx` 0 / 5 -> `GState::loot` / `Elem::loot` (not when it is a learnt wheel). Its region page is forced to
+  **Prompts** (`s.page = kPagePrompts`: by position it wanders between Weapon / Top right / none with its row count); also
+  `hudcap::kPageLoot` (= 9, NOT a settings page, `kPages` 10; `PageName` "Loot popup"): its own pop-up rect (`add(kPageLoot)`).
+- Pop-up: `g_lootAt` stamped by OnHudDraw; `LootDrawn()` (250 ms), `LootOpen()` = `kVrHudGameHudLoot` && drawn. vrhud: `loot =
+  !wheel && LootOpen()` -> the game HUD panel shows `kPageLoot` (looked at or not, grip or not; "shown: the loot popup"), the
+  wrist panel shows nothing meanwhile. Decorate: the amber bar for both pop-ups.
+- Helpers: `RolePage(wheel, loot, page)`, `HideElem(...)` (Hide on: wheel = WheelOn || RB page on; loot && LootOn; else region page
+  on), `MemberOf(want, ...)` (wheel only kPageWheel; loot also kPageLoot; else page / Whole HUD).
+- Settings: `kVrHudGameHudLoot` "VrHudGameHudLoot" ("Loot popup pops up on the screen", on; default_settings.h by hand); the
+  `VrHudGameHudWheel` row renamed "RB menu pops up on the screen" (key kept).
+
+### The RB menu, learnt (hudcap.cpp, the game thread)
+- `RbPoll` (each GameFrame while capturing): `hooks::LastPadButtons()` (the pad the game was given) RB 0x0200 edges; a press is
+  "clean" if LB 0x0100 was never down with it. Released presses kept in `g_rbDone[4]`.
+- Drawing episodes per element: drawing = live && box of commands (`boxOk && cmds`); start = first scan drawing (`drawFrom`), end
+  = last scan drawing (`drawLast`), or, when it went not-live, `min(liveAt, drawLast)` (the play time's last move -- the 500 ms
+  live grace left out). Unknown-page / wheel / loot elements get their box every frame, the rest on the 0.1 s scans.
+- `EpisodeEnded`: start in [press - 50 ms, press + 300 ms] and end in [release - 100 ms, release + 300 ms] of a clean press ->
+  `g_rbHits[id]++` (log `game hud: element #g/e drew with an RB press ... N of 2`); 2 -> learnt (`g_wheelList`, published as
+  `g_wheelIds[4]` packed `(group + 2) << 16 | idx` + `g_wheelCount`; log `game hud: learnt the RB menu = #g/e`). Up to 4 (item
+  wheel + team orders wheel may be two). Session only (survives `ReleaseAll` / level changes, not saved).
+- `WheelDrawn` / `WheelOpen` are only the learnt element(s) -> the right-stick release (hooks.cpp) and stereo.cpp's turn gates are
+  off until learnt. `WheelKnown()`, `WheelLabel()`; vrhud's RB page note (`RbClosedPage`) = "RB menu: not identified yet / Run
+  the delayed census with RB held / (or open the RB menu twice: learnt)" until then; the game HUD note ends "RB menu <label>".
+
+### Delayed census (phoenixcensus.cpp OnPresent; settings "PhoenixCensusDelayed" button, `ConsumePhoenixCensusDelayButton`)
+- Press: log `phoenix census: census armed: starts in 5 s ...`, note "armed: starts in 5 s"; 5 s later (Present thread,
+  GetTickCount64) logs the pad (`%04X (RB HELD/up, LB ...)`) and runs the usual `Start()`.
+
+### Phone watch v2: ends + file (phonewatch.cpp)
+- File as it goes: `V2Flush()` moves `g_v2.text` into `g_v2Out` (g_v2OutMutex) every 0.25 s (V2Step), at the arm and at the end;
+  a detached writer takes `g_fileMutex` then drains the queue (so pieces land in order); the session's first arm starts the file
+  new (`g_v2OutNew`: old one to `_prev`), later arms append. "(end of this arm)" closes each arm.
+- Ends (`V2Finish`, summary + LEARNT as before): button; **investigate action ended + 3 s** (`takeActs` = the non-noise actions
+  running at the take + those starting in the next 1.5 s; all gone -> `actsEndAt`); **20 s after the take**; back on the rest
+  bone + 3 s; 3 min; a new player entity / owner -- incl. the entity going 0 at a loading screen = the level change
+  (`ResetForPlayer`); **the game's exit**: `dllmain.cpp` DLL_PROCESS_DETACH with reserved != null -> `phonewatch::OnProcessExit`
+  -> `V2Exit`: `g_v2Exiting` = no BPVR_LOG, no thread, the queue lock only try-locked, the file written in place.
+- Learning rules unchanged.
+
+### Render-update records: no dirty bit (static, `analysis\pv_dirty.txt`)
+- `GRB.exe+611F10(entity)` = this frame's render-update record (slot via e+0x130 frame / +0x134 index, spinlock e+0x13C; array
+  `[GRB.exe+5991958]` stride 0x120, counter `[GRB.exe+5991960]`; a new record's +0xE8 = 0). Every caller fills its own bits and
+  ORs a "what's in it" bit; all are called from inside setters, synchronously:
+  - `117DD10` full flags (+0xE8 0x80 hidden = `+0xB0 & 0x8000010080`, 0x100, 0x200..0x8000, **0x10 = flags present**, 0x10000..
+    0x100000, 0x1000000000, 0x2000000000; +0x104, +0x10C) -- 52 callers (SetHidden's vt+0x148 `11CC110`, the entity ctor
+    `11548E0` and clone `1175570`, ...).
+  - `117DC50`: the hidden bit too + 0x200000 + bits 22..27 (from +0xB0 bit 24 / bits 44-48) -- callers `11548E0`, `1175570`,
+    `11CB230`, `11CB330`.
+  - `117E010` transform(s) (+0x00..+0x9F, +0xE8 bit 1 / 2, bounds bit 0) -- only when the transform changed (or forced).
+  - `117E2C0` 0x10000000 + bits 29-31 (from +0xB0 bits 25-27); `119C550` / `119C5F0` / `11B9FE0` 0x200000000 + +0x100 (a float
+    at e+0x118 changed; also sets e+0xB0 bit 23); `11B99E0` / `11B9A90` 0x40 + +0x110 (e+0x80..0x8F changed); `11BCBF0` 0x20 +
+    +0x108 (e+0xD0 changed); `602A30` / `61E970` / `6226C0` 0x100000000 (component show / resource changes).
+- So there is **no heap-side dirty flag** that makes a later update republish an entity's render flags: the publish is a call made
+  by the setter itself. (e+0xB0 bit 23 is set by the float setters but nothing here reads it as "republish".) Show method 4 (bit 7
+  alone) can't reach the renderer. The only data route left would be writing the record itself (`+0xE8`: 0x80 clear, 0x10 set)
+  when the entity already has one this frame (+0x130 == `[GRB.exe+5991950]`) -- an unsynchronised write into the game's render
+  hand-off (the e+0x13C spinlock not taken), its effect unknown: **not done**. Note the render hidden bit also takes +0xB0 bit 16
+  (hidden through the parent) and bit 39. The watch v2's learnt fields remain the path.
+
+### Open (live)
+- Which element is the RB wheel (census in 5 s with RB held; or the learning log)? Item wheel and team orders: one element or two?
+- Does the learning see the wheel's episodes (its play time / commands stop when closed)? If not, the census decides it by hand.
+- Phone watch v2's first complete file: what flips on the proxy / node when the phone shows?
+- Built with build.ps1: dxgi.dll 3,620,864 bytes, 0 warnings. Not deployed.
+
+## Drone vehicle profile (2026-12-23; not deployed, untested)
+
+User: "give it it's own profile" (the flyable d-pad drone). Code: `vehicle.cpp` / `.h`, `settings.cpp` / `.h`. No game code, no
+new game calls, no image writes; no new ini key.
+
+- **`settings::kDroneVehicleKey` = `0xFFFF000000000008`** (settings.h): the drone's pseudo vehicle key, saved as
+  `VFFFF000000000008.<setting>` under `; vehicle FFFF000000000008 (the drone)`. Real keys are mesh resource ids (game.cpp
+  `VehicleKey`, `MeshResourceId` = [[comp+0x38]+0x10]); every id seen (vehicles, optics, NVG pieces, magazines) is under 2^41,
+  so the top 16 bits set can't be one. Low 8 = the drone's input set.
+- **`vehicle::Frame`**: `drone = !attached && actionSet == 8`; on its rising edge `settings::SetActiveVehicle(kDroneVehicleKey)`
+  (before ResolveScheme reads Controls that frame) and the log `vehicle: the drone's own profile (input set 8, no seat)` (40
+  max). No switch back when it ends: the profile stays until the next boarding's `SetActiveVehicle(key)` (key != 0, unchanged),
+  as a vehicle's does after its seat -- so set 10 / 11 bounces mid-flight don't swap profiles and it can be tuned after landing.
+  A boarding with key 0 switches nothing, so it would keep the drone's (it kept the last vehicle's before). Seat logic
+  unchanged: set 8 while attached keeps the seat's profile.
+- **`settings.cpp VehicleBase(key)`**: a vehicle's values without its own profile = `g_vehicleDefault`; for the drone with
+  `VehicleType` / `VehicleControls` 0 (Auto: drone, flight stick). Used by `ApplyVehicle` (the switch and the VehicleReset
+  button), `CaptureVehicle`'s same-as-base test (the Auto pair alone never makes the drone a profile; until an edit its other
+  rows follow the default) and Load's first line of a key. `CaptureVehicle` now refreshes `gVehicleProfileNote` when it
+  creates a profile (any vehicle; it waited for the next switch).
+- Notes / logs: reset note `drone: the default (Type, Controls Auto)` / `drone: its own profile`; `vehicle profile: the drone,
+  key FFFF000000000008 (...)`; `dashboard: the drone, key FFFF000000000008 back to the default profile`. The Type row's note
+  (vehicle.cpp) already said `drone (auto), flying`.
+- Open (live): no set 8 in the 12-23 logs yet -- that the d-pad drone is set 8 without a seat is from the set names; whether the
+  Pathfinder LB+RB drone uses set 8 too (it would share the profile; see "camera owner stack / drone camera" above, Open).
+
+## Automatic vehicle type: agent class, vehicle data type, driver input context (2026-12-23; not built with build.ps1, not deployed, untested)
+
+User: "we also need to find a way to automatically identify motorcycles still". Code: `game.cpp` (`VehicleGameClass`,
+`VehicleTypeFrame`, `PushedInputContexts`, `LogVehicleClass`, the bpvr_vehicles.txt diagnostic), `vehicle.cpp` / `.h`
+(`GameVehicle`, `GameRules`, `AutoType`, `ResolveType`, the boarding time). Static research only (Ghidra outputs
+`analysis\bike_*.txt`: bike_v_agentmap / bike_v_factories / bike_v_ifslots, bike_if90, bike_ctx48_dis, bike_ctxmap_dis, bike_board,
+bike_vdata_vt / bike_vdata_ctors, bike_ctxpush / bike_ctxpop / bike_actset, bike_1c8cmp); **nothing here has been read live yet**.
+Heap data reads only (Read / ReadVt / ResolveHandle): no game call, no hook, no write. No new setting. Dump base 0x7FF6174C0000.
+
+### The vehicle's agent component (on the vehicle entity = the seat parent, chain depth 0 live)
+
+| Item | Offset | Notes |
+|---|---|---|
+| **Motorbike agent class** | vtable `GRB.exe+49C2D08` (set by `+3267570`), size 0x690, type hash 0x02c64bc9 | +0x660 handle, +0x668 u32 list (u16 count +0x672), +0x674 / +0x678 / +0x67C (the vtable setter: +0x674 = 1, +0x678 = 0, +0x67C = 0; the clone `+328A7B0` copies them as dwords), **+0x680 the EjectionBike sub-component** (slot 83 `GRB.exe+32A1D10` sets it from module [+0x420] if IsA 0xae791644); update slot +0x3F8 `GRB.exe+32A6ED0` = the only reference to the "m_EjectionBikeSubComponent->UpdateWobblyRide(_fDt)" anti-tamper text; interface (component +0xB0) vtable `GRB.exe+49C3200`, its slot +0x4D0 = the empty stub `GRB.exe+82460` (no flipped-over check) |
+| Land / car-type agent class | vtable `GRB.exe+49C50A0` (set by `+3267450`), size 0x670, hash 0x614590a3 | interface `GRB.exe+49C5598`; ejects on a rollover past 85° (`GRB.exe+32A7230`, tilt test `GRB.exe+CD7040`) |
+| Non-land agent class | vtable `GRB.exe+49C4058` (set by `+3267340`), size 0x640, hash 0xc7385c7b | interface `GRB.exe+49C4550`; no flip / rollover logic, a stuck check (iface +0x4E0 `GRB.exe+32C8910`). Boats and / or aircraft |
+| Land base (abstract) | `GRB.exe+49C1D60` (set by `+326B810`) | its interface's flipped-over check +0x4D0 = `GRB.exe+32C8730` (land and car-type) |
+| Agent QueryInterface (shared) | `GRB.exe+328E9D0` | the whole AI agent family (humans `49BDAF8` / `49BE9B0`, the player `49D4668`, these three); not vehicle-specific |
+| GetType (iface slot +0x90) | `GRB.exe+32C6E50` | p = [iface+0xA0] = [component+0x150]; D = [p] when int [p+0xC] < 0 (= `ResolveHandle(comp+0x150)`); returns int [D+0x1C8], 0xB with no data. The null handle = `GRB.exe+5968418` |
+| Type → driver context (iface slot +0x978) | `GRB.exe+32C9150` | [D+0x1C8]: 2 → context 5, 3 → 6, 4 → 8, 8 → 7, anything else → 4 (ActivateInputContext on [GRB.exe+5A67238]) |
+| Boarding (the seat action) | `GRB.exe+350E490` | passenger: ActivateInputContext(3); driver: ActivateInputContext(2), then iface +0x308 unless GetType == 2, then iface +0x978 (above); GetType == 4 with an escort target: "TARGET MUST STAY ON LAND" |
+
+### The vehicle data (behind component +0x150)
+
+| Item | Offset | Notes |
+|---|---|---|
+| **Vehicle data** | vtable `GRB.exe+48E6120` (type info `GRB.exe+56B6090`, size 0x508, hash 0xecdc434a); subclass `GRB.exe+48E6580` (0x4135cf12) | human data `GRB.exe+48E5348` is not a vehicle |
+| **+0x1C8 int: the vehicle type** | | 2 motorbike (singled out at many of the 48 GetType compare sites, left out of the 1 / 5 / 6 group), 3 helicopter, 4 boat, 8 airplane; 1 / 5 / 6 / 7 car-type (the anim variable 0x86cae87d `GRB.exe+329B650` and AI `GRB.exe+323B860` treat 1, 5, 6 together); `GRB.exe+2B41150` / `+2B2C550` / `+2B1DF30` map 1..8 to eight localized names |
+| +0x1B8 int | | a helicopter sub-type: `GRB.exe+32C6D88` on type 3 maps 0 → 2, 1 → 1, 5 → 0 |
+| +0x4D8 int, +0x4DC / +0x4E0 / +0x4E4 floats, +0x4FC..+0x502 bytes | | logged by the diagnostic only; the constructor's values 5; 5.0, 2.0, 5.0; 00 00 00 01, 01 01, 00 |
+
+### The driver's input context
+
+| Item | Offset | Notes |
+|---|---|---|
+| Input action manager | `[GRB.exe+5A67238]`, vtable `GRB.exe+46BAA80` | pushed layers [mgr+0x718] (u16 count +0x722), registered [mgr+0x724] (u16 count +0x72E); 0xC-byte records: a qword context list at +0, its u16 count at +0xA; a context's id = int [ctx+8]; **lock word +0x730**: readers +1, writers +0x100000 (writer bits 0x7FF00000) |
+| ActivateInputContext(mgr, id) | `GRB.exe+1250100` | read lock; returns if the id is already pushed, else the push `GRB.exe+123A510` (write lock): the registered context goes into the layer with the same record index, then the action set is picked top-down |
+| DeactivateInputContext | `GRB.exe+124C6F0` | write lock; picks the action set again (`GRB.exe+1254D60`, top-down) |
+| Context → Steam set table (its fill) | `GRB.exe+2585390` | 0→1, 0xF→2, 0x10→3, **3→4, 2→5, 4→5**, 6→6, 7→7, 0xB→8, 0xA→9, 1 / 0x21 / 0x11 / 0x1C→10. Contexts **5 and 8 have no set**: the walk falls through to context 2 = set 5, which is why cars, bikes and boats all show "Vehicle" (set 5) |
+
+Expected while driving (prediction): bike {.., 2, 5}, boat {.., 2, 8}, car-type {.., 2, 4}, helicopter {.., 2, 6}, airplane
+{.., 2, 7}; a passenger {.., 3}. The d-pad drone's set 8 comes from context 0xB, not 8.
+
+### The mod
+
+- **`game.cpp VehicleGameClass(seat, &read, dump)`** (by VehicleKey): the seat's chain as VehicleKey walks it (depth ≤ 8; the
+  type-1 / type-2 link's parent); per entity the list [E+0x90] (u16 count [E+0x9A], ≤ 256), each component's ReadVt − base
+  against the three classes, the first match kept; then `ResolveHandle(C+0x150)`, its ReadVt against 48E6120 / 48E6580, int
+  [D+0x1C8] (0..63 taken, else unread). Logged `vehicle class: <key> seat <p>: agent GRB.exe+<vt> (<class> class) [component i
+  of n, depth d], vehicle data <D> (GRB.exe+<vt>) type <t> (<name>)` (+ "the class and the type DISAGREE" when the type's family
+  isn't the class's) or `... no vehicle agent among <n> components -- auto type falls back to the boarding time` (40 a session).
+- **`PushedInputContexts(ids, layers, max)`** (by WriteInputBindings): the manager and its vtable; the lock word's writer bits
+  before and after (set = -2, busy); -1 = no manager; else the ids bottom layer first.
+- **`VehicleTypeFrame(attached, seat, key, set)`** (WorldFrame, right before `vehicle::Frame`, its only call site): the class read
+  once per seat at the attach, again once at the first vehicle input set when the attach found no agent or no data (logged
+  "read again"); the contexts at the first frame of each vehicle input set 4-8 on the seat (a busy manager: the next frame, 30 at
+  most), the driver context picked 8 > 5 > 4 > 6 > 7; on set 5 with none of 4 / 5 / 8, one re-read 0.5 s later (logged). Out:
+  `vehicle::GameVehicle {agentClass 0 / 1 motorbike / 2 car-type / 3 non-land, dataType (-1 unread), context (0 none), contextCount,
+  contexts[16]}`; on foot all defaults.
+- **`vehicle.cpp`**: the boarding time at the first vehicle input set after the attach (before the type that frame): delay =
+  now − attachAt, `g_fastBoard` = set 5 && 300 ≤ delay < 1300 ms (research: bikes 0.74-0.86 s, cars 1.84-1.87 s, passengers
+  1.88-1.90 s, a helicopter 2.12 s; under 0.3 s = the set was already in at the attach -- a link flicker or a seat change -- no
+  boarding). `AutoType` = sets 4 / 8 / 6 / 7 as before, then `GameRules`: **boat** (type 4, context 8, or the non-land
+  class on set 5 with the type unread) > **bike** (the motorbike class; with no class, type 2 or context 5) > helicopter /
+  airplane by type (before set 6 / 7) > **car** (any class, type > 0 or context 4) > this vehicle's remembered result (per key,
+  this session: the game-sourced results and the 6 / 7 sets, stored once a vehicle set is in) > the boarding time (bike) > car.
+  `ResolveType`: passenger (4) / drone (8) first, then the profile's Type -- **always wins** -- then AutoType. The class decides bike
+  or not over the type / context, except against the boat signals (they come first). The Type note: " (auto: game)", " (auto:
+  remembered)", " (auto: boarding time)", " (auto)" (input sets, plain car); none on a manual Type.
+- Log at the first vehicle input set (40 a session): `vehicle: input set <s> <x.xx> s after the attach (boarding-time rule: ...);
+  game input contexts {..} (driver context c); auto type <t> (from <source>)[; the vehicle itself: <t> (from ...) -- passenger
+  seats][ -- the game's signals DISAGREE (class, type, context)]; the profile's Type <Auto | X (manual) -- agrees | DISAGREES | X
+  (not used: a passenger seat)>`.
+- **bpvr_vehicles.txt** (diagnostic): once per new vehicle key (key 0: every boarding), 12 a session, appended from a worker
+  thread (a session header first): every component vtable along the seat's chain (the agent marked, mesh pieces marked), the
+  agent's handle record, the data's vtable and fields (+0x1B8, +0x1C8, +0x4D8, +0x4DC / +0x4E0 / +0x4E4, +0x4FC..+0x502), for the
+  motorbike class +0x678 / +0x67C (hex and float) and +0x680 with its vtable, and the pushed contexts per layer at the attach, at
+  the first vehicle input set and 2 s later (or "left the seat before the 2 s sample").
+
+### Open (live)
+- Never read live. Settled when every two-wheeler shows 49C2D08 / type 2 / context 5, every car 49C50A0 / a type in {1, 5, 6, 7}
+  / context 4, and the boat type 4 / context 8 (class 49C4058?) -- and its boarding time, for the fallback.
+- If bikes show the class with another type: the class already decides. A quad as type 7 with handlebars: map 7 to Bike. No agent
+  found on the seat entity: the component dump shows where it lives.
+- Not done (optional in the plan): the DRIVE prompt's vehicle name ("Trail TX", hudsrc's prompt list 0x41, action 0x11 entry
+  +0x28) in the diagnostic -- hudsrc has no accessor for it.
+
+## Investigate phone trace, RB wheel detection (2026-12-23; not built with build.ps1, not deployed, untested)
+
+User: "RB Menu is still not appearing on the wrist screen and the phone is not appearing either, try tracing the code for
+investigate to find the animation and mesh being made visible". Static traces (read-only Ghidra, base 0x7FF6174C0000 = GRB.exe+0):
+`analysis\invp_*.txt` (phone), `analysis\rbw_ctxpush.txt`, `rbw_wheelfns.txt`, `rbw_statevt.txt` (wheel). Code: `hudcap.cpp` /
+`.h`, `stereo.cpp` (RbMenuHasStick), `vrhud.cpp` (RbClosedPage), `hooks.cpp` (comment), `game.cpp` / `.h`
+(`InputContextsPushed`), `phonewatch.cpp`. No new setting. No new game call, no hook on game code, no image write; heap reads only.
+A syntax-only compile (`cl /Zs`) of the changed files is clean.
+
+### The phone during INTEL "investigate": an animation event, not a polled state
+- **The hold-prop sub-action**, vtable `GRB.exe+484DA78`: ctor `GRB.exe+22863D0`, made by the data factory `GRB.exe+30F3B80`
+  (0x148 bytes; from action data); base ctor `GRB.exe+299A960`, base vtable `GRB.exe+4845E90` (not 4845940, not 4848008's base).
+  ACTION WATCH never logs it (it reads the manager's top-level running list only).
+  - Fields: +0x18 owner entity handle (`GRB.exe+FE4EE0` reads it); +0x55 / +0x56 state (finish vt+0x80 = `GRB.exe+2A13FE0` sets
+    +0x56); +0x100 handle of the animated object (must resolve for the pose flag); **+0x108 handle of the prop entity** (the
+    phone: the pre-spawned pooled entity, chosen by data, not by index); +0x110 the animation component (its +0x110 = the graph
+    input object the mod hooks); +0x118..+0x138 a "done" callback; **+0x140 u32 bone hash** (default 0x85562B5C Prop_LeftHand;
+    the investigate presumably 0x53135E44 Prop_RightHand -- the re-link the mod logged).
+  - vt+0xA0 `GRB.exe+22ED9A0`: subscribes two animation events through `GRB.exe+2966AB0` (dispatcher, type, event id, callback;
+    map at dispatcher+0x28): **event 0x11 -> `GRB.exe+22D9940`** (graph flag 0xDDD24CF6 = 0, the done callback, finish) and
+    **event 0x45 -> `GRB.exe+22E48E0`** -- the only registration of 0x45 among all 186 + 26 registration sites
+    (`invp_evreg_ids.txt`).
+  - vt+0xB0 `GRB.exe+22F1830` (end): `GRB.exe+2801F20`, `11BB590(e, 1)`, `SetHidden(e, 1)`. vt+0xB8 `GRB.exe+22F7000` / vt+0xF8
+    `GRB.exe+22D7360`: if +0x100 resolves, `AF65C0([+0x110]+0x110, 0xDDD24CF6, 1)` -- the pose request through the graph input
+    object's +0x30 slot (the one the mod stubs, `g_sigOrigCell[2]`).
+- **The show / hide callback `GRB.exe+22E48E0(action, event, on)`** (body to `GRB.exe+22E4A01`): on -> e = handle(+0x108), owner
+  = handle(+0x18), skeleton `GRB.exe+1195480(owner)`; if `GRB.exe+ADEA20(skel, +0x140)` finds the bone, **`GRB.exe+27E7000(e,
+  owner, bone)`** (the attach: Prop_LeftHand -> Prop_RightHand); `GRB.exe+11BB590(e, 0)` (+0xB0 bit 16 "hidden through the
+  parent" cleared, vt+0x148 publish); **`GRB.exe+11BB510(e, 0)`** = SetHidden (tail jump). Off: `2801F20`, `11BB590(e, 1)`,
+  `11BB510(e, 1)`. The v1 watch's "mesh vt+0x210 arg 0 at +1.8 s, 1 at +9.9 s" is `11CC110` passing this down.
+- Not the phone: the shared action subscription `GRB.exe+22EB560`'s event 0x88 handler `GRB.exe+22D9370` (the pickup attach of the
+  action's target item). The interact action's own vt+0xA0 = `GRB.exe+22ED340` (adds handlers at +0x40A / +0x40B).
+- **So no data write shows the phone**: show and hide are SetHidden calls inside an animation-event callback that is only
+  subscribed while a 484DA78 instance runs; the render side takes the hidden flag only from the record `117DD10` writes. Writing
+  flag 0xDDD24CF6 = 1 might play the pose, never the prop. No new show method was built.
+- Ways left (not built): (a) a NEW game call (user's OK needed): on the game thread, `__try`-wrapped like `CallQueueGameAction`,
+  show = `11BB590(phone, 0)` only if +0xB0 bit 16 is set, then `11BB510(phone, 0)`; hide = `11BB510(phone, 1)`; vtable 46A1368
+  and the link checked before each; hidden before the game's investigate takes it and before handing back. (b) data only: the
+  render proxy's own visibility field -- the record buffer hand-off is `GRB.exe+786640` (copies `[GRB.exe+5991968]` / count
+  `[GRB.exe+5991964]` into obj+0x3A8 / +0x3B0 / +0x3B4); the reader of record +0xE8 bit 0x80 into the proxy (record+0xE0 /
+  entity +0x128) is NOT traced. Phone watch v2's proxy reads would show such a field flipping.
+- Open: what moves the phone back to Prop_LeftHand after the investigate (the hide path doesn't re-attach); what `2801F20` does
+  before a hide; coop replication of SetHidden.
+
+### The diagnostic built (phonewatch.cpp `SlotCall`)
+- `kHideSlot` = 0x210 (a component's vt+0x210(hidden), called by SetHidden's publish `11CC110`) is logged like `kShowSlot` 0x1E8:
+  every call in the window (8 a slot a window) and its first armed call, always with the GRB.exe stack (`PwRtWalk`).
+- Each stack is searched (all frames, 10 shown) for a return inside `GRB.exe+22E48E0..22E4A01` (`kPropEventCbLo / Hi`); found ->
+  the line ends `-- FROM THE HOLD-PROP EVENT CALLBACK GRB.exe+22E48E0: the event callback ran (bit-16 publish ...)`.
+- (2026-12-23 review) That tagged vt+0x210 is **11BB590's bit-16 publish**, not the show: the callback CALLs `11BB590(e, 0)` at
+  `7ff6197a4995` (returns to `GRB.exe+22E499A`), and 11BB590 tail-jumps to vt+0x148, so the expected stack is **`11CC110 <-
+  GRB.exe+22E499A`** (11BB590 is never on it); +0xB0 bit 7 is still set then, so its argument is hidden = 1. The real un-hide is
+  `SetHidden(e, 0)`, reached by a **tail jump** (`ADD RSP,0x30; POP RDI; JMP` at `7ff6197a49a9`) -- the callback's frame is gone.
+  So SlotCall walks every vt+0x210 on a traced prop: the NEXT vt+0x210 on the same prop in the same frame (same thread, within
+  16 ms) after a tagged one is logged `-- THE REAL SHOW / HIDE: SetHidden(e, 0 / 1) ...` (argument 0 = shown, 1 = hidden). If
+  bit 16 was already 0, 11BB590 publishes nothing and nothing is tagged: the first vt+0x210 argument change while the prop's
+  link bone hash moved (the callback re-links before both publishes) is logged `-- LIKELY THE SHOW / HIDE ...`.
+
+### RB wheel: the game's state object and its input contexts
+- **State object** vtable `GRB.exe+4A2B918` (size 0x48, ctor reference in `GRB.exe+34F3C00`): slot 1 Enter `GRB.exe+351C1A0`,
+  slot 2 Update `GRB.exe+3538F30`, slot 3 Exit `GRB.exe+3521C20`, slot 5 stay / transition check `GRB.exe+35061E0` (action
+  0x184 = LB+RB). +0x1C mode: 0 item wheel, 1 team orders, 2 closed.
+- Enter: mode 0 -> `ActivateInputContext(mgr, 0x32)` (`GRB.exe+1250100`, after IsContextPushed `GRB.exe+1248030`); mode 1 ->
+  0x33 or 0x34 (by `GRB.exe+35B7BC0` / `GRB.exe+3515F30`, meaning not traced); then HUD store property 0x90 = mode
+  (`GRB.exe+20F7B50(store = GRB.exe+3939C0([GRB.exe+5B5D628]), 0x90, &mode)`).
+- Update: Y (0x193) swaps 0 <-> 1 (pop / push 0x32 <-> 0x33/0x34, property 0x90); each frame `Value(mgr, 0x194)`
+  (`GRB.exe+1244B30`; the selection stick, axis binding vt `GRB.exe+487D7B8`, device 3) -> property 0x91 via `GRB.exe+2995910`;
+  keyboard 0x199..0x19B -> 0x92. Exit: pops 0x32 / 0x33 / 0x34 (`GRB.exe+124C6F0`), mode 2 -> property 0x90 = 2.
+- **Only these three functions push / pop 0x32-0x34** (every immediate id among the 77 Activate / 117 Deactivate callers;
+  register-passed ids such as `GRB.exe+2133619` R15D not followed). Context 0x32 = 20 actions (0x191 RB OPENFASTWHEEL, 0x192, 0x194,
+  0x193, 0x254, 0x26A, 0x195 / 0x196 / 0x19A / 0x19B d-pad, 0x19C..0x1A4 keys 1-9); 0x33 14, 0x34 12. Not in the context -> Steam
+  set table (`GRB.exe+2585390`): the input set stays 1; no menu page (MenuPageId 0).
+- **The UI**: a Phoenix movie with `pwl::SelectionWheel` (RTTI `.?AVSelectionWheel@pwl@@` at `GRB.exe+58CA920`), driven by HUD
+  properties 0x90 / 0x91 / 0x92. Its entry is in the **Phoenix manager's list** `[GRB.exe+5A52388]+0x5C` (u16 count +0x66),
+  **not** in the HUD manager's groups (`HudEntries`). Same entry class (player +0x48, core [player+8], play time +0x390, render
+  lists core+0x88+0x140 / +0x148). Live 20:25: entry 00000248651CAED0 LIVE ~0.345 s into each RB hold (the hold threshold), play
+  time idle ~2 s after release; 17:31 team orders = the adjacent entry. "Steam Input tacticalWheel" (`GRB.exe+456F968`) is Steam
+  Input only (`GRB.exe+1D4F60`).
+- Why the learning never fired (20:25): the wheel's core was never in hudcap's table (wrong list); 300 / 300 ms windows vs. the
+  ~345 ms open and the ~1 s play-time tail; and `RbMenuHasStick` returned false while capturing with nothing learnt, so the steer
+  drove 0x194.
+
+### RB wheel detection built (hudcap.cpp, stereo.cpp, vrhud.cpp, game.cpp)
+- `game::InputContextsPushed(ids, layers, max)` (game.h; wraps `PushedInputContexts`: `[GRB.exe+5A67238]` layers +0x718 / u16
+  +0x722, id int [ctx+8], writer bits of +0x730 before and after; -1 no manager, -2 busy).
+- `hudcap::GameFrame` -> `ReadWheelContexts` EVERY game frame (before the capture check): mode = the top-most of 0x32 (1, item
+  wheel) / 0x33 / 0x34 (2, team orders), else 0 -> `g_ctxMode`, stamped `g_ctxAt`; busy keeps the last value. `CtxModeNow()` = -1
+  when never read or older than 0.5 s (`kCtxStaleMs`). Each change logged (300 a session): `game hud: RB wheel OPEN -- item wheel
+  (game input context 0x32 pushed[, swapped]; RB held x.xx s; game HUD captured | not captured ...)` / `game hud: RB wheel CLOSED
+  (contexts 0x32-0x34 popped; open x.xx s)`. `RbPoll` now also runs every frame.
+- Interface: `WheelUp()` = the state when known, else the press-learnt element's draws (250 ms, captured); `WheelStateKnown()`;
+  `WheelMode()`; `WheelDrawn()` = captured && WheelUp; `WheelOpen()` = "RB menu pops up on the screen" && WheelDrawn (so the
+  pop-up and the RB page follow the contexts, frame-exact); `WheelKnown()` also true while the state is readable; `WheelLabel()`
+  "items #P/i, orders ?" by state.
+- `stereo::RbMenuHasStick`: `WheelUp()` -> true; `WheelStateKnown()` -> false; then the old fallbacks (captured: false; else RB held
+  without LB on foot). So the right stick passes whole to the game while a wheel context is pushed, captured or not, and the
+  steer's live checks / turn gates pause on the same test.
+- **The picture**: `AddPhoenixEntries` appends the Phoenix list's movies not in HudEntries as group `kPhxGroup` 100 (label
+  `#P/i`, i = list index), re-walked every 2 s and at once at a push (`g_rewalk`). `GState::phx`; `GState::liveFrom` = when the play
+  time started moving after > 0.5 s still (all entries). A phx entry that isn't the wheel: play time only (no box, no hash, page -1,
+  never published, never matched).
+  `WheelLearnStep` (after the element pass, captured only): 0.7 s after a push (captured at the push), the candidates = live
+  entries (not the loot popup, not the other mode's wheel) whose `liveFrom` is within -0.2..+0.7 s of the push with a box of
+  commands; sorted phx first, then centred on the stage (|fx-0.5| < 0.25, |fy-0.5| < 0.3), then nearest the centre; the first ->
+  `g_ctxWheelEntry[mode]` / `g_ctxWheelIds[mode]` (log `game hud: learnt the RB wheel (item wheel) = #P/i (n candidate(s), first
+  taken: | label dt, cmds, box[ centred] ...)`); every unmatched vertex-buffer entry's tries reset (asked again at once). 1 s after
+  each later push: still live -> logged (`its element #P/i is live (play time started +x.xx s from the push, n cmds)`), else
+  forgotten and learnt again. Gone from the lists -> forgotten. Learnt elements are `wheel` (`s.wheel`): kPageWheel member, hashed,
+  matched by Answer, hidden in the view by the existing rules.
+- Press learning (fallback when the contexts can't be read): windows widened to start +600 ms / stop +1200 ms; skips phx and
+  context-learnt elements.
+- vrhud `RbClosedPage`: a "Picture: items #P/i, orders ?" row while the state is readable.
+- (2026-12-23 review) Press learning (`EpisodeEnded`) is skipped entirely while `CtxModeNow() >= 0` (a wrong guess could hide a
+  HUD element for the session). After a push the lists are re-walked every 100 ms (`kWheelRewalkMs`, `WheelRewalkWanted`) until
+  that mode's learning step has run (+0.7 s), so a movie linked a frame late is still a candidate. A learnt element is forgotten
+  only when its ENTRY is gone from the walked lists (`ents`), not when its player (+0x48) is null while closed. The other mode's
+  learnt element stays a candidate (items and team orders may share one movie) and, after a Y swap (`CtxPush::swapped`), counts
+  though its play time started before the push; it is dropped when any other candidate exists. `hudcap::WheelLearning()` (open by
+  state, captured, the mode not learnt): vrhud shows the RB menu note page (`RB menu open` / `Learning the RB wheel...`) on the
+  wrist panel and nothing on the game HUD panel, instead of a blank plate.
+
+### Open (live)
+- Does `RB wheel OPEN -- item wheel` come ~0.3 s into the hold, and `learnt the RB wheel (item wheel) = #P/...` with one candidate?
+  Then `draw run ... = HUD element #P/... (RB menu)` and the wheel on the wrist screen.
+- 0x33 vs 0x34: which team-orders variant is which.
+- Phone: the `FROM THE HOLD-PROP EVENT CALLBACK` line on the phone's vt+0x210 during an investigate (then `THE REAL SHOW`, or
+  `LIKELY THE SHOW` with no tagged line) confirms section one; then (a)
+  needs the user's OK for a new game call, (b) the record consumer still to trace.
+
+## Phone: game's own show (SetHidden call), phone + screen always on (2026-12-23; not built with build.ps1, not deployed, untested)
+User: "allow the call" (the mod may call the game's own SetHidden to show the intel phone) and "Leave the phone visible, and the
+screen, after we verify the phone is showing". Way (a) of "Investigate phone trace" built.
+
+### The two setters (bytes from `Scylla\GRB_dump.exe`; .rsrc-first layout, file offset = RVA - 0x1000 + 0x600 there)
+- **`GRB.exe+11BB510` SetHidden(entity*, uint8 hidden)** (dump `7ff61867b510`, file offset 0x11BAB10, 124 bytes): `40 53 48 83 EC 20
+  4C 8B 81 B0 00 00 00 48 8B D9 49 8B C0 0F B6 CA 48 C1 E8 07 83 E0 01 48 3B C1` ... r8 = +0xB0; equal to bit 7 -> return (a
+  no-op); else bit 7 = hidden, store, `call [vt+0x148]` (= `11CC110`, the publish); then while (+0xB0 >> 0x2C) & 0x1F is one of
+  the kinds in mask 0x42C00 and +0xB0 bit 19 is set, tail jump `GRB.exe+11AEDA0` (E9 at +0x71: 0x11BB586 - 0xC7E6).
+- **`GRB.exe+11BB590` SetParentHidden(entity*, uint8 hidden)** (dump `7ff61867b590`, file offset 0x11BAB90): `4C 8B 89 B0 00 00 00
+  49 8B C1 44 0F B6 C2 48 C1 E8 10 83 E0 01 49 3B C0 74 1D 48 8B 01 49 0F BA` ... +0xB0 bit 16 = hidden (no-op when equal), tail
+  jump `[vt+0x148]`. Its first 8 bytes equal its neighbour `11BB5D0`'s (bit 39 setter: `48 C1 E8 27`), so the call bridge checks 32.
+- Both added to `game::VerifyBuild` (8 bytes each, "SetHidden" / "SetParentHidden").
+
+### The mod (phonewatch.cpp PHONE SCREEN; game.cpp `PwCallHidden`; settings `kPhoneShowGameCall` 5, `kPhoneScreenAlwaysOn`)
+- **`game::PwCallHidden(which, entity, hidden, &why)`** (declared in phonewatch.h): 0 (not now) on a Present-driven FrameUpdate
+  (`t_inPresent`); the 32 first bytes of both setters checked once against the dump (differs -> -1 for the session, logged); the
+  entity's vtable `46A1368` through `ReadVt`; the call `void(*)(uintptr_t, uint8_t)` in `__try` (`CallEntityHiddenSetter`; a fault
+  -> off for the session). Caller: `PhoneWatchStep` -> `phonewatch::Step` -> `PhoneScreenStep`, in HudScaleFrame on the game thread
+  (where SLOT GAME ACTIONS queue theirs).
+- **Show** (`PhoneGameShow`, only when `g_ps.called` is false): `PhoneStillThePhone` (same prop / link / entity, `PropIntact`, not
+  the gun, same mesh id), then `11BB590(phone, 0)` only if +0xB0 bit 16 is set (`clearedBit16`), then `SetHidden(phone, 0)`.
+  **Hide** (`PhoneGameHide`): the game's own end order -- `11BB590(phone, 1)` if we cleared bit 16, `SetHidden(phone, 1)`; a phone
+  that is no longer the phone: nothing called, forgotten. Each call logged `phone screen: SetHidden(phone <p>, 0) -- game's own show
+  (...); entity +0xB0 X -> Y (bit 7 ..., bit 16 ...)`, at most 200 call lines a session (`kPhoneCallLogCap`).
+- **Hand-back:** busy (an action outside `kPhoneKeepClasses`, or the link's bone hash changed; held 1.5 s) -> `PhoneHide(why, true)`:
+  the drive cleared, nothing called, `gameOwns` (our flags kept). Game done (not busy): to be shown -> `called` forced false and
+  shown again by our call (logged with the link's bone against `restHash`, the bone when found: the investigate may leave it on
+  Prop_RightHand); to be hidden -> hidden by our call. Any other hide while busy calls nothing. Shown with our call in force but
+  +0xB0 & 0x10080 set again (the game hid it by itself, no action) -> shown again, at most every 2 s.
+- **Hidden by our call:** a menu page, third person, not on foot (`GameCtx::onFoot` = vehicle phase None, not seated, not
+  `gInVehicle`, not `SceneFrameActive` -- scene view, temporary profile, conversation, cutscene), a phone watch / test / browser
+  taking it, the show method changed away from 5, the phone screen turned off. **Forgotten without a call:** a new player entity /
+  owner (`ResetForPlayer`), no player body (`Step`'s `!g_entity`: loading, death), the prop no longer holding the same entity.
+- **Always on** (`kPhoneScreenAlwaysOn`, "PhoneScreenAlwaysOn", default 1): shown in game / first person / on foot whether the wrist
+  screen shows or not (`PhoneScanWanted` too). `settings::gPhoneScreenUp` (volatile, written once a frame after the step) = always
+  on && shown && (method 5 ? the call made : true). **vrhud.cpp does not read it yet**: its wrist screen (plan ~2060) and game HUD
+  panel (~2189) visibility need `|| settings::gPhoneScreenUp` in the look rule (and, if wanted, the grip rule).
+- Defaults: `kPhoneScreenShow = kPhoneShowGameCall`; default_settings.h `PhoneScreenShowMethod=5`, `PhoneScreenAlwaysOn=1` (hand
+  added). An existing ini keeps its method.
+
+### Open (live)
+- First call: `match the analysed build: calls allowed`, then the show line with bit 7 clear -- and the phone visible in the headset.
+- Coop: SetHidden's replication (another player seeing the phone) untested.
+- Hand-back around an investigate: `handed back`, the game's own show / hide, `the game is done ... back on / NOT on its rest bone`.
+
+### Review fixes PHONE 1-7 (2026-12-23 later; not built with build.ps1, not deployed, untested; `cl /Zs` of phonewatch.cpp, stereo.cpp, game.cpp clean)
+Supersedes "Hand-back" and the call placement above. No new setting, no new game call (still only SetHidden `11BB510` / `11BB590`),
+no image write, no hook.
+- **Calls deferred (PHONE 5, review F1's house rule):** `phonewatch::Step` (HudScaleFrame, under stereo's `g_stateMutex`) makes NO game
+  call. Each frame's wish (`PcWant`: `kPcNone` leave it to the game / `kPcShown` / `kPcHidden`) is published by `PcPublish` into
+  `g_pcReq` (`g_pcMutex`, a leaf: one struct copy) with generation counters (`forgetGen` new player / no body, `takeGen` the game took
+  it, `doneGen` it gave it back, `reshowSeq`). `phonewatch::GameCalls()` (phonewatch.h) runs from stereo.cpp `HookSlot10` right after
+  `hudsrc::GameCalls` -- the game thread, no lock of ours held, `game::InPresent` refused -- takes the latest wish and alone owns what is
+  in force (`g_pcs`: `ours`, `bit16`, `stale`, `leftover`), published as atomics `g_pcOurs` (in force and checked: `gPhoneScreenUp`, the
+  note, the re-show check), `g_pcInForce`, `g_pcHold`. A wish is a level: a "not now" (0) is retried at the next frame callback (PHONE 4).
+- **Live identity (PHONE 6):** `PcId` frozen when the phone is found (entity, link, link type, components, first mesh component, mesh
+  id); `PcStillThePhone` re-reads each LIVE before every call (link -> entity -> back-link, type, entity vtable `46A1368`, each component
+  listed at entity +0x90 / +0x9A, the mesh component's vtable `45E2BD0` and `[[c+0x38]+0x10]`, not the gun). Another phone named (or none):
+  what is in force on the old one is withdrawn first (or forgotten when it no longer validates).
+- **Show / hide:** show = `11BB590(e, 0)` while +0xB0 bit 16 is set, then `SetHidden(e, 0)` while bit 7 is set (already shown: taken as
+  ours, nothing called); hide = `11BB590(e, 1)` where we cleared bit 16 and it is still clear, then `SetHidden(e, 1)` where ours is in
+  force and bit 7 is clear, or (`leftover`, after the game gave it back) where the phone shows (+0xB0 & 0x10080 == 0) (PHONE 3).
+- **The game takes the phone (PHONE 1, `PhoneTrack`, every Step before any early return and from `Teardown`):** only (a) its link bone
+  hash changed, (b) it shows (+0xB0 & 0x10080 == 0) during a non-keep action with nothing of ours in force (a re-link onto the bone it
+  is already on), (c) while taken: shown off `restHash`, or a non-keep action still runs; held 1.5 s after the last sign. Given back:
+  `restHash` = the bone it was left on (the hide path doesn't re-attach), `doneGen`++. The hold-prop sub-action `484DA78` is not in
+  ACTION WATCH's list and the unnamed X-press classes `484DB80` / `4A39718` also run for looting: not used.
+- **Priority in `PhoneScreenStepInner`:** menu / third person / not on foot -> `kPcHidden` (ours hidden even while the game holds it) ->
+  the game holds it -> `kPcNone` -> any other non-keep action within 1.5 s (`actionUntil`: doors, looting, healing, takedowns, ladders,
+  vehicles) -> `kPcHidden` -> watch / test / browser / v2 -> hidden -> screen not shown -> hidden -> the show; method 5 wants
+  `kPcShown`, any other method `kPcHidden` (a switch away from 5 made while the game held it hides once it is given back).
+  `PhoneHideUnlessGame` (turned off, no owner, v2 armed, browser / test yield): `kPcNone` while the game holds it in game.
+- **Kept running (PHONE 4):** `Wanted()` also while `g_pcHold` or `g_psOwns` (the game holds it) -- turning the phone screen off during
+  a hand-back still hides it once the game is done (`Teardown` -> `PhoneTrack` + `PhoneHideUnlessGame`, then `PcPublish`).
+- **Re-show (PHONE 7, `PhoneReshowCheck`):** ours checked in force and +0xB0 & 0x10080 set again: shown again (`reshowSeq`++ -> `stale`)
+  only with no non-noise action for 1.5 s (`actionAt`), on foot and no remote camera (`GameCtx::remoteCam` = game.cpp
+  `remotecam::g_rcOn`, the verdict whatever "Drone / remote camera" is set to), at most every 2 s and `kPhoneReshowCap` (8) times per
+  phone; "shown again" logged once per cause (bit 7 / 16 / both), "NOT shown again: ..." once per reason, the cap once per phone.
+- `settings.h` ~1239's comment still names `PhoneGameShow` / `PhoneGameHide` (now `PcShow` / `PcHide` in GameCalls).
+
+## Phone rides the forearm, twist only (2026-12-23; built with build.ps1, 0 warnings; not deployed, untested)
+User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering my
+hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".
+Setting `kPhoneForearmTwist` ("PhoneForearmTwist", default 1, hand-added to default_settings.h), dashboard row "Phone follows the
+forearm (twist only)" in InGame Hud Screens with the note `gPhoneForearmNote`.
+- **`game.cpp ForearmTwistFrame(s, side, fm, hm, &out)`**: the HOLDER in the character frame from the off arm's IK'd ForeArm / Hand
+  model transforms. a = normalize(hand.p - fore.p) in the forearm's frame; r = conj(fore.q) x `IkHand::rot` (the hand target =
+  controller x hand settings x HAND BASE); twist = normalize(a (a . r.xyz), r.w) (swing-twist; the swing = wrist bend, dropped);
+  holder.q = fore.q x twist x conj(IkHand::rot) x `ctrlRot` (= ctrlRot when there is no swing; invariant to the forearm bone's own
+  animated twist); holder.p = hand.p - holder.q x conj(ctrlRot)(`pos` - `ctrlPos`) (the wrist target's place in the controller).
+  False: forearm < 5 cm, twist undefined (swing ~180 deg), no controller / hand rotation.
+- **`game.cpp ForearmTwistPoint6()`**: HookedPoint at point 6 (after ApplyPoseEdits / GunMagApply / AttachApply, before
+  `PhoneDrivePoint6`), gated `kPhoneForearmTwist && FirstPersonFeatures() && ((kVrHud && kVrHudWrist) || phonewatch::DriveActive())`.
+  Off side = 1 - weaponSide; needs `armsOn`, `haveWrittenFore`, `IkShared::armIkCall[side] == g_pointCalls[6]` (ApplyPoseEdits'
+  main arm loop stamps it when ArmIk solved that side at the last stage -- so not the item hand-off's game arms, which also update
+  writtenFore), hand's parent = fore, target valid. Reads `[owner+0x1F8]` (as
+  PhoneDrivePoint6), requires the forearm's local = `writtenFore[side]` (the IK's / item blend's write still in the pose), WalkParents,
+  ForearmTwistFrame, then D = inv(ctrl) x holder -> `IkShared::forearmD[side]` (pos xyz, rot xyzw, rig axes), `forearmTick[side]`,
+  and `vrhud::SetForearmTwist(side, D)`. Nothing stamped otherwise.
+- **`ForearmFresh(s, side, now)`** (game.cpp, after PanelGrabBox): setting on, tick within `vrhud::kForearmTwistFreshMs` (150 ms).
+  **`ScreenHolder(s, side, now)`**: a copy of `target[side]` with ctrlPos / ctrlRot = ctrl x D when fresh.
+- **Users:** `PhoneDrivePoint6` kDriveCtrl: target = ctrl x D (fresh) x (WristPanelOffset x calibration); BodySlotsFrame's wrist
+  page-swap box: `PanelGrabBox(ScreenHolder(...))`; the note (hold 0 off / 1 forearm / 2 Third Person / 3 no IK'd forearm / 4 idle),
+  logged `phone forearm: ...` on a change (60 lines). The compass watch box and panel are NOT changed (still the controller).
+- **vrhud** (`SetForearmTwist` / `ForearmTwist`, a leaf mutex `g_forearmMutex`, `g_forearm[2]`): D converted with `RigToOpenVr`
+  (controller-relative both ends, so the same offset holds in tracking space -- no tracking <-> character mapping). `WristHolder(side,
+  offset)` = Compose(FromPose(D), offset) when fresh and the setting on, else the offset. Used for the wrist panel (`pl.xf`, and the
+  look-to-show `face`) and the game HUD panel (`pl.xf`); both stay device-relative on the off controller. So panel = tracked
+  controller x D x WristPanelOffset and phone = controller x D x WristPanelOffset x calibration: the screen stays on the phone.
+- Latency: D is from the game frame's pose, applied to SteamVR's controller pose (device-relative overlay); D only changes with the
+  wrist's bend against the forearm, so a rigid arm movement is followed at the controller's rate as before.
+- Open (live): the frame equals the controller only with no swing against the skeleton's forearm (HAND BASE / hand settings decide
+  "straight"), so recalibration of the screen offset and phone rows is expected; check the twist sign / no jump at the 150 ms
+  fallback edges (arm IK flickering off), and that the panel doesn't stutter (its transform now changes most loops).

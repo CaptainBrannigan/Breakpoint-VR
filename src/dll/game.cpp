@@ -97,6 +97,11 @@ bool VerifyBuild()
         {"window-size read", 0x76C5F0, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B}},
         {"GetGlobalBoneTransform core", kGlobalBoneTransform, {0x4C, 0x8B, 0xDC, 0x55, 0x56, 0x57, 0x48, 0x81}},
         {"GetGlobalPose", kAnimGetGlobalPose, {0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74}},
+        // (2026-12-23, PHONE: GAME'S OWN SHOW; user: "allow the call") the entity setters the phone screen calls (phonewatch.cpp):
+        // SetHidden and the hidden-through-the-parent setter. Read from GRB_dump.exe (file offsets 0x11BAB10 / 0x11BAB90).
+        // PwCallHidden checks 32 bytes of each again before its first call (11BB590's first 8 match its neighbour 11BB5D0's).
+        {"SetHidden", 0x11BB510, {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8B}},
+        {"SetParentHidden", 0x11BB590, {0x4C, 0x8B, 0x89, 0xB0, 0x00, 0x00, 0x00, 0x49}},
     };
     auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(Base() + reinterpret_cast<const IMAGE_DOS_HEADER*>(Base())->e_lfanew);
     BPVR_LOG("GRB.exe base %p, SizeOfImage 0x%X (analysed build: 0x2038E000)", reinterpret_cast<void*>(Base()),
@@ -2028,6 +2033,13 @@ struct IkShared
     float ikReach[2] = {};
     float writtenFore[2][4] = {};
     bool haveWrittenFore[2] = {};
+    // PHONE RIDES THE FOREARM (2026-12-23; settings.h kPhoneForearmTwist, ForearmTwistPoint6): per side, the holder -- the IK'd forearm
+    // at the wrist with only the controller's twist about it -- in the controller's own frame (pos xyz, rot xyzw; rig axes), and the
+    // point-6 tick it was worked out at (0 never). PhoneDrivePoint6, the page-swap box (ScreenHolder) and vrhud take it while fresh.
+    float forearmD[2][7] = {{0, 0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 1}};
+    unsigned long long forearmTick[2] = {};
+    long long armIkCall[2] = {-1, -1}; // g_pointCalls[kLastEditPoint] when the arm IK last solved this side at the last stage (not
+                                       // the item hand-off's game arms, whose forearm the writtenFore check alone would accept)
     // WEAPON SOCKET: Prop_RightHand (the gun's attach bone) at the weapon hand's controller.
     int prop = -1, propLeft = -1; // Prop_RightHand, Prop_LeftHand (the palm points)
     int propHand[2] = {-1, -1};          // Prop_LeftHand / Prop_RightHand (MAGAZINE DROP HOLD: the dropped magazine's bone)
@@ -3220,6 +3232,8 @@ void NvgPartSearch(uintptr_t comps, unsigned count, uintptr_t meshVt, const std:
 // class always, with the pad / input ids / gait / gun / vehicle; + / - lines for the first 25 of each non-Noise class; a 30 s
 // summary of every class that ended; 5000 lines a session (+500 NEW lines past it).
 void ActionWatchGameContext(char* out, size_t n); // (below REAL CROUCH: its gait, the stance / speed inputs, the live gun)
+void SigOpenWindow(const char* label, unsigned ms); // (AUTO PICKUP's diagnostic window: ANIMATION REQUESTS, below)
+bool SigWindowOpen(); // (2026-12-23, review game-heap[3]: a logging window still open -- ANIMATION REQUESTS, below)
 namespace actionwatch {
 enum : unsigned
 {
@@ -3302,6 +3316,11 @@ struct Running
     uint32_t off;
     int stat; // g_stats index (-1: the table is full)
     unsigned long long since;
+    // (AUTO PICKUP, 2026-12-23) the interaction family (vt+0x130 = the fork GRB.exe+2332120), started with no X / interact input
+    // in the last 600 ms, and the +0x10C state last logged (-1: not read)
+    bool interact;
+    bool autoPick;
+    int iState;
 };
 Running g_running[kMaxRunning];
 int g_runningN = 0;
@@ -3436,6 +3455,110 @@ void Context(char* out, size_t n, unsigned long long now)
     char gameCtx[200];
     ActionWatchGameContext(gameCtx, sizeof(gameCtx));
     snprintf(out, n, "pad %04X (last 600 ms %04X), input ids on in the last 600 ms (%d):%s, %s", hooks::LastPadButtons(), recent, c, c ? ids : " none", gameCtx);
+}
+
+// AUTO PICKUP (2026-12-23; user: "trace the pickup animation for auto pickups (ammunition, syringes, etc) and cancel the
+// animation"). Static (analysis/pickup_vt_4847B50.txt, pickup_dec1.txt): the short pickup GRB.exe+4847B50 is one of the game's
+// generic INTERACTION actions (start GRB.exe+22F2730; update vt+0xC0 GRB.exe+22FD3C0 -> GRB.exe+22FD730). Their state int +0x10C
+// goes 0 -> 1 -> the fork vt+0x130 = GRB.exe+2332120: if the action's int +0x134 == 0xF0 the game performs the interaction at
+// once (GRB.exe+23ACB60(interactable, player): the item goes to the inventory) and ends the action (vt+0x1A8 GRB.exe+22FC3B0)
+// with NO animation request; otherwise it asks for the animation (vt+0x158 GRB.exe+231CAA0) and waits in state 2 for its event
+// to grant the item. (State 0 with +0x134 != 0xF0 also posts a "TaskInteract"; 0xF0 skips that as well -- the game's own path.)
+// The graph inputs must NOT be dropped instead: state 2 would wait forever and the item would never be given.
+// No flag tells an auto pickup from an X one, so the verdict is the input context: X (pad 0x4000) or the input ids 0x100 /
+// 0x16F on in the last 600 ms = manual, else auto. An auto one seen at state 0 or 1 gets 0xF0 in +0x134 (heap data, like the
+// reload action fields) with "Auto pickups: no animation" on (first-person profiles). Every interaction-family start is logged
+// with its fields and each +0x10C change over its life; the ANIMATION REQUESTS window records its graph inputs.
+constexpr uintptr_t kInteractFork = 0x2332120;
+int g_pickLines = 0;
+bool InteractionFamily(uintptr_t action)
+{
+    uintptr_t vt = 0, slot = 0;
+    return ReadVt(action, &vt) && Read(vt + 0x130, &slot) && slot == Base() + kInteractFork;
+}
+bool ManualInteractInput(unsigned long long now)
+{
+    auto recent = [&](unsigned long long t) { return t && now >= t && now - t <= 600; };
+    return recent(g_padAt[14]) || recent(g_idAt[0x100]) || recent(g_idAt[0x16F]);
+}
+void InteractStart(Running& r, unsigned long long now)
+{
+    r.interact = InteractionFamily(r.action);
+    r.autoPick = false;
+    r.iState = -1;
+    if (!r.interact)
+        return;
+    r.autoPick = !ManualInteractInput(now);
+    int st = -1, fork = -1, f200 = 0, f204 = 0, f1f8 = 0, f1fc = 0;
+    uintptr_t vt = 0, slot = 0;
+    Read(r.action + 0x10C, &st);
+    Read(r.action + 0x134, &fork);
+    Read(r.action + 0x200, &f200);
+    Read(r.action + 0x204, &f204);
+    Read(r.action + 0x1F8, &f1f8);
+    Read(r.action + 0x1FC, &f1fc);
+    if (ReadVt(r.action, &vt))
+        Read(vt + 0x130, &slot);
+    r.iState = st;
+    char did[96];
+    did[0] = 0;
+    if (r.autoPick && settings::kAutoPickupNoAnim && settings::FirstPersonFeatures())
+    {
+        if (st == 0 || st == 1)
+        {
+            if (fork == 0xF0)
+                snprintf(did, sizeof(did), " -- NO ANIMATION: +0x134 already 0xF0 (state %d)", st);
+            else
+            {
+                const int v = 0xF0;
+                const bool ok = WriteBytes(r.action + 0x134, &v, sizeof(v));
+                snprintf(did, sizeof(did), " -- NO ANIMATION: +0x134 0x%X -> 0xF0 at state %d%s", fork, st, ok ? "" : " (WRITE FAILED)");
+            }
+        }
+        else
+            snprintf(did, sizeof(did), " -- no animation wanted, too late: state %d", st);
+    }
+    else if (r.autoPick)
+        snprintf(did, sizeof(did), " -- left alone (%s)", !settings::kAutoPickupNoAnim ? "Auto pickups: no animation off" : "third person");
+    const bool logged = g_pickLines < 400; // (review game-heap[3], below: the window follows a logged start only)
+    if (logged)
+    {
+        ++g_pickLines;
+        char ctx[480];
+        Context(ctx, sizeof(ctx), now);
+        BPVR_LOG("auto pickup: interaction GRB.exe+%X [%s] (action %p) %s: +0x10C %d, +0x134 0x%X, vt+0x130 GRB.exe+%llX, +0x200 %d, +0x204 0x%X, +0x1F8 %d, "
+                 "+0x1FC %d%s -- %s",
+                 r.off, ClassName(r.off), reinterpret_cast<void*>(r.action), r.autoPick ? "AUTO (no X / interact input in 600 ms)" : "manual", st, fork,
+                 static_cast<unsigned long long>(slot >= Base() ? slot - Base() : slot), f200, f204, f1f8, f1fc, did, ctx);
+    }
+    // (2026-12-23, review game-heap[3]: this window -- 2.5 s, so up to 800 request lines and 40 stack walks -- opened at EVERY
+    // interaction-family start in every profile, outside the pickup lines' budget and with no session cap, and it cut short any
+    // window still open: the Diagnostics "Record animation inputs" 10 s, a boarding / leaving window, an ADS edge's. Now the other
+    // windows' rules: the first 12 a session (as the ADS edges' and the boardings'), only after a start line that was logged (the
+    // 400-line budget), and never over a window still open.)
+    static int interactWindows = 0; // (the game thread: actionwatch)
+    if (logged && interactWindows < 12 && !SigWindowOpen())
+    {
+        ++interactWindows;
+        SigOpenWindow("interaction", 2500);
+    }
+}
+// Each frame: an interaction action's +0x10C change (its life: 0 -> 1 -> 2 waiting for the animation, or ended at the fork).
+void InteractTrack(Running& r)
+{
+    if (!r.interact)
+        return;
+    int st = -1, fork = -1;
+    if (!Read(r.action + 0x10C, &st) || st == r.iState)
+        return;
+    Read(r.action + 0x134, &fork);
+    if (g_pickLines < 400)
+    {
+        ++g_pickLines;
+        BPVR_LOG("auto pickup: interaction GRB.exe+%X (action %p, %s) +0x10C %d -> %d (+0x134 0x%X, %llu ms in)", r.off, reinterpret_cast<void*>(r.action),
+                 r.autoPick ? "auto" : "manual", r.iState, st, fork, GetTickCount64() - r.since);
+    }
+    r.iState = st;
 }
 
 // The running (state 1) actions a manager lists: its +0x20 list and the three at +0x78 / +0x88 / +0x98. out = nullptr: only counted.
@@ -3598,6 +3721,10 @@ void Publish(unsigned long long now)
         }
         else if (st.kind == kKindUse || st.kind == kKindInteract)
         {
+            // (AUTO PICKUP, 2026-12-23 stopgap: an auto pickup -- no X / interact input -- never counts as Interact, so neither the
+            // full-animation boost (kHbAnimBoostInteract) nor "Interacting: arms to the game" (UseArmsShare) follows it.)
+            if (st.kind == kKindInteract && r.interact && r.autoPick)
+                continue;
             if (now - r.since >= kLongMs)
             {
                 if (!st.longLogged)
@@ -3757,6 +3884,7 @@ void Frame(uintptr_t entity, uintptr_t comps, unsigned count)
             still = cur[k].action == g_running[i].action && cur[k].off == g_running[i].off;
         if (still)
         {
+            InteractTrack(g_running[i]); // (AUTO PICKUP: its +0x10C over its life)
             ++i;
             continue;
         }
@@ -3771,8 +3899,9 @@ void Frame(uintptr_t entity, uintptr_t comps, unsigned count)
         if (known || g_runningN >= kMaxRunning)
             continue;
         Running& r = g_running[g_runningN++];
-        r = Running{cur[k].action, cur[k].off, StatFor(cur[k].off), now};
+        r = Running{cur[k].action, cur[k].off, StatFor(cur[k].off), now, false, false, -1};
         Start(r, now);
+        InteractStart(r, now); // (AUTO PICKUP, 2026-12-23: the interaction family's verdict, fields and the no-animation write)
     }
     Publish(now);
     Summary(now);
@@ -5669,6 +5798,421 @@ unsigned long long VehicleKey(uintptr_t seat)
     return key;
 }
 
+// ==== VEHICLE TYPE (2026-12-23, user: "we also need to find a way to automatically identify motorcycles still") ====
+// What the game itself says the vehicle is, for vehicle.cpp's Auto type (vehicle.h GameVehicle). Static research only so far
+// (analysis\bike_*.txt; FUNCTION_MAP "Automatic vehicle type"); nothing here has been read live yet. Heap data reads only (Read /
+// ReadVt / ResolveHandle, SEH-guarded): no game call, no hook, nothing written anywhere.
+//  - THE AGENT CLASS: the vehicle entity carries one AI agent component (the family whose QueryInterface is GRB.exe+328E9D0 --
+//    FUNCTION_MAP's "Character QueryInterface"; humans and the player are agents too). Its vtable is the vehicle's class:
+//    GRB.exe+49C2D08 = the MOTORBIKE class (vtable set by GRB.exe+3267570, size 0x690; the only class with the EjectionBike
+//    sub-component at +0x680 and the only user of the game's "m_EjectionBikeSubComponent->UpdateWobblyRide(_fDt)" text, its
+//    update slot +0x3F8 = GRB.exe+32A6ED0; its interface GRB.exe+49C3200 turns the land class's flipped-over check off),
+//    +49C50A0 = the LAND / car-type class (set by +3267450; ejects on a rollover past 85 deg), +49C4058 = the NON-LAND class
+//    (set by +3267340; boats and / or aircraft). The same component list VehicleKey walks ([E+0x90], u16 count [E+0x9A]),
+//    along the same chain of attachment parents (live, the seat entity is the vehicle itself: depth 0).
+//  - THE VEHICLE DATA: the agent's interface (at component +0xB0) answers GetType (iface slot +0x90 = GRB.exe+32C6E50) from the
+//    data behind the handle at component +0x150 (the interface's +0xA0; ResolveHandle: valid only while the record's int +0xC <
+//    0), class vtable GRB.exe+48E6120 (size 0x508) or its subclass +48E6580: int +0x1C8 = the game's vehicle type -- 2
+//    motorbike, 3 helicopter, 4 boat (the boarding GRB.exe+350E490 says "TARGET MUST STAY ON LAND" on it), 8 airplane; 1 / 5 /
+//    6 / 7 the car-type ones. The driver's input context comes from it (GRB.exe+32C9150: 2 -> 5, 3 -> 6, 4 -> 8, 8 -> 7, else 4).
+//  - THE DRIVER'S INPUT CONTEXT (PushedInputContexts, by WRITE INPUT BINDINGS): the boarding pushes context 2 for a driver (3 for
+//    a passenger) and then the type's own one; contexts 5 and 8 have no Steam set of their own, which is why cars, bikes and
+//    boats all show input set 5.
+// Read once per seat at the attach (VehicleKey's moment), again once at the first vehicle input set if the attach found no agent
+// or no data; the contexts at the first frame of a vehicle input set (4-8), again once 0.5 s later on set 5 if none of 4 / 5 / 8
+// was pushed yet. ONE-SESSION DIAGNOSTIC: once per new vehicle key (12 a session) an entry appended to bpvr_vehicles.txt -- every
+// component vtable along the seat's chain, the agent's and the data's fields, the pushed contexts at the attach, at the first
+// vehicle set and 2 s later. Read here on the game thread; written from a worker thread.
+constexpr unsigned long long kAgentMotorbikeVt = 0x49C2D08, kAgentLandVt = 0x49C50A0, kAgentNonLandVt = 0x49C4058;
+constexpr unsigned long long kVehicleDataVt = 0x48E6120, kVehicleDataSubVt = 0x48E6580;
+const char* const kAgentClassNames[4] = {"none", "motorbike", "car-type", "non-land"};
+void TextAppendf(std::string& out, const char* fmt, ...); // WRITE INPUT BINDINGS, below
+// The input contexts pushed now: ids (with their layer) up to max; the count, -1 = no input manager, -2 = busy. Below.
+int PushedInputContexts(int* ids, int* layers, int max);
+
+// A pointer's offset in GRB.exe's image (0 = not in it).
+unsigned long long ImageRva(uintptr_t p)
+{
+    return p >= Base() && p < Base() + 0x30000000 ? static_cast<unsigned long long>(p - Base()) : 0ull;
+}
+
+const char* VehicleDataTypeName(int t)
+{
+    switch (t)
+    {
+    case 2: return "motorbike";
+    case 3: return "helicopter";
+    case 4: return "boat";
+    case 8: return "airplane";
+    case 1:
+    case 5:
+    case 6:
+    case 7: return "car-type";
+    default: return "unknown";
+    }
+}
+
+// The class a data type belongs with: 1 motorbike, 2 land / car-type, 3 non-land; 0 unknown.
+int VehicleTypeFamily(int t)
+{
+    return t == 2 ? 1 : (t == 1 || (t >= 5 && t <= 7)) ? 2 : (t == 3 || t == 4 || t == 8) ? 3 : 0;
+}
+
+struct VehicleClassRead
+{
+    int agentClass = 0;  // vehicle.h GameVehicle::agentClass
+    int dataType = -1;   // int [data+0x1C8], -1 unread
+    int index = -1, count = 0, depth = -1; // the agent component: its index in its entity's list of count, the chain depth
+    int scanned = 0;     // components looked at, all entities
+    uintptr_t comp = 0, handle = 0, data = 0;
+    int handleFlags = 0; // the handle record's int +0xC (< 0 = loaded)
+    unsigned long long compVt = 0, dataVt = 0; // GRB.exe offsets
+};
+
+// The seat's chain walked as VehicleKey does: the first agent component of a vehicle class, then its vehicle data. dump: every
+// component's vtable (the diagnostic). False = no vehicle agent found.
+bool VehicleGameClass(uintptr_t seat, VehicleClassRead* r, std::string* dump)
+{
+    *r = VehicleClassRead{};
+    uintptr_t e = seat;
+    for (int depth = 0; depth < 8 && e; ++depth)
+    {
+        uintptr_t list = 0, evt = 0;
+        unsigned short n = 0;
+        Read(e, &evt);
+        if (!Read(e + 0x90, &list) || !list || !Read(e + 0x9A, &n))
+            n = 0;
+        if (dump)
+            TextAppendf(*dump, "  entity %p (chain depth %d), vtable GRB.exe+%llX, %u components\n", reinterpret_cast<void*>(e), depth, ImageRva(evt), n);
+        for (unsigned i = 0; i < n && i < 256; ++i)
+        {
+            uintptr_t c = 0, vt = 0;
+            if (!Read(list + 8 * static_cast<uintptr_t>(i), &c) || c < 0x10000 || !ReadVt(c, &vt))
+                continue;
+            ++r->scanned;
+            const unsigned long long rva = ImageRva(vt);
+            const int cls = rva == kAgentMotorbikeVt ? 1 : rva == kAgentLandVt ? 2 : rva == kAgentNonLandVt ? 3 : 0;
+            if (dump)
+            {
+                char vts[48];
+                if (rva)
+                    snprintf(vts, sizeof(vts), "GRB.exe+%llX", rva);
+                else
+                    snprintf(vts, sizeof(vts), "%p (not in GRB.exe)", reinterpret_cast<void*>(vt));
+                TextAppendf(*dump, "    [%3u] %p vtable %s%s%s%s\n", i, reinterpret_cast<void*>(c), vts, cls ? "  <- the vehicle agent: " : "",
+                            cls ? kAgentClassNames[cls] : "", cls ? " class" : rva == 0x45E2BD0 ? "  (mesh piece)" : "");
+            }
+            if (cls && !r->agentClass)
+            {
+                r->agentClass = cls;
+                r->index = static_cast<int>(i);
+                r->count = n;
+                r->depth = depth;
+                r->comp = c;
+                r->compVt = rva;
+            }
+        }
+        if (r->agentClass)
+            break;
+        uintptr_t link = 0, parent = 0;
+        int type = 0;
+        if (Read(e + 0x10, &link) && link > 0x10000 && Read(link + 0x08, &type) && (type == 1 || type == 2))
+            parent = ResolveHandle(link + (type == 1 ? 0x10 : 0x18));
+        if (!parent || parent == e)
+            break;
+        e = parent;
+    }
+    if (!r->agentClass)
+        return false;
+    Read(r->comp + 0x150, &r->handle);
+    if (r->handle >= 0x10000)
+        Read(r->handle + 0xC, &r->handleFlags);
+    const uintptr_t d = ResolveHandle(r->comp + 0x150);
+    uintptr_t dvt = 0;
+    if (d && ReadVt(d, &dvt))
+    {
+        r->data = d;
+        r->dataVt = ImageRva(dvt);
+        int t = -1;
+        if ((r->dataVt == kVehicleDataVt || r->dataVt == kVehicleDataSubVt) && Read(d + 0x1C8, &t) && t >= 0 && t < 64)
+            r->dataType = t;
+    }
+    return true;
+}
+
+// "vehicle class: ..." (40 a session): at the attach, and again at the first vehicle set when the attach read missed.
+void LogVehicleClass(unsigned long long key, uintptr_t seat, const VehicleClassRead& r, bool again)
+{
+    static int logs = 0;
+    if (logs++ >= 40)
+        return;
+    const char* when = again ? " (read again at the first vehicle input set)" : "";
+    if (!r.agentClass)
+    {
+        BPVR_LOG("vehicle class: %llX seat %p%s: no vehicle agent among %d components -- auto type falls back to the boarding time", key,
+                 reinterpret_cast<void*>(seat), when, r.scanned);
+        return;
+    }
+    char data[200];
+    if (r.dataType >= 0)
+        snprintf(data, sizeof(data), "vehicle data %p (GRB.exe+%llX) type %d (%s)", reinterpret_cast<void*>(r.data), r.dataVt, r.dataType,
+                 VehicleDataTypeName(r.dataType));
+    else if (r.data)
+        snprintf(data, sizeof(data), "vehicle data %p (GRB.exe+%llX): not the vehicle data class GRB.exe+48E6120 / +48E6580 -- type unread",
+                 reinterpret_cast<void*>(r.data), r.dataVt);
+    else
+        snprintf(data, sizeof(data), "no vehicle data (the handle at +0x150: record %p, +0xC %08X, not loaded) -- type unread",
+                 reinterpret_cast<void*>(r.handle), static_cast<unsigned>(r.handleFlags));
+    const int family = VehicleTypeFamily(r.dataType);
+    BPVR_LOG("vehicle class: %llX seat %p%s: agent GRB.exe+%llX (%s class) [component %d of %d, depth %d], %s%s", key, reinterpret_cast<void*>(seat),
+             when, r.compVt, kAgentClassNames[r.agentClass], r.index, r.count, r.depth, data,
+             family && family != r.agentClass ? " -- the class and the type DISAGREE (the class decides bike or not)" : "");
+}
+
+// (diagnostic) The agent's and the vehicle data's fields.
+void VehicleDiagFields(const VehicleClassRead& r, std::string& t)
+{
+    if (!r.agentClass)
+    {
+        TextAppendf(t, "no vehicle agent (GRB.exe+49C2D08 motorbike / +49C50A0 car-type / +49C4058 non-land) among the %d components above\n", r.scanned);
+        return;
+    }
+    TextAppendf(t, "agent component %p, vtable GRB.exe+%llX (%s class) [component %d of %d, depth %d]: +0x150 handle record %p (+0xC %08X)",
+                reinterpret_cast<void*>(r.comp), r.compVt, kAgentClassNames[r.agentClass], r.index, r.count, r.depth, reinterpret_cast<void*>(r.handle),
+                static_cast<unsigned>(r.handleFlags));
+    if (!r.data)
+        TextAppendf(t, " -> no vehicle data (not loaded)\n");
+    else
+    {
+        const bool isData = r.dataVt == kVehicleDataVt || r.dataVt == kVehicleDataSubVt;
+        TextAppendf(t, " -> data %p, vtable GRB.exe+%llX%s\n", reinterpret_cast<void*>(r.data), r.dataVt,
+                    isData ? "" : " (NOT the vehicle data class GRB.exe+48E6120 / +48E6580)");
+        int i1b8 = 0, i1c8 = 0, i4d8 = 0;
+        float f[3] = {};
+        uint8_t b[7] = {};
+        Read(r.data + 0x1B8, &i1b8);
+        Read(r.data + 0x1C8, &i1c8);
+        Read(r.data + 0x4D8, &i4d8);
+        ReadBytes(r.data + 0x4DC, f, sizeof(f));
+        ReadBytes(r.data + 0x4FC, b, sizeof(b));
+        TextAppendf(t, "vehicle data: int +0x1B8 %d, +0x1C8 %d (%s), +0x4D8 %d; float +0x4DC %g, +0x4E0 %g, +0x4E4 %g; bytes +0x4FC..+0x502 %02X %02X %02X "
+                       "%02X %02X %02X %02X\n",
+                    i1b8, i1c8, VehicleDataTypeName(i1c8), i4d8, f[0], f[1], f[2], b[0], b[1], b[2], b[3], b[4], b[5], b[6]);
+    }
+    if (r.agentClass == 1)
+    {
+        uint32_t u678 = 0, u67c = 0;
+        uintptr_t sub = 0, subVt = 0;
+        float f678 = 0.0f, f67c = 0.0f;
+        Read(r.comp + 0x678, &u678);
+        Read(r.comp + 0x67C, &u67c);
+        Read(r.comp + 0x680, &sub);
+        if (sub >= 0x10000)
+            ReadVt(sub, &subVt);
+        memcpy(&f678, &u678, sizeof(f678));
+        memcpy(&f67c, &u67c, sizeof(f67c));
+        TextAppendf(t, "motorbike class: +0x678 %08X (%g), +0x67C %08X (%g), +0x680 %p (the EjectionBike sub-component) vtable GRB.exe+%llX\n", u678,
+                    f678, u67c, f67c, reinterpret_cast<void*>(sub), ImageRva(subVt));
+    }
+}
+
+// (diagnostic) "{L0: 0 1; L1: 2 5}" -- the ids per layer, bottom first -- or why they didn't read.
+std::string ContextsText(const int* ids, const int* layers, int n)
+{
+    if (n == -1)
+        return "unread (no input manager, or not this build's)";
+    if (n == -2)
+        return "unread (the manager was busy)";
+    std::string s = "{";
+    int last = -1;
+    for (int i = 0; i < n; ++i)
+    {
+        char buf[32];
+        if (layers[i] != last)
+        {
+            snprintf(buf, sizeof(buf), "%sL%d:", last >= 0 ? "; " : "", layers[i]);
+            s += buf;
+            last = layers[i];
+        }
+        snprintf(buf, sizeof(buf), " %d", ids[i]);
+        s += buf;
+    }
+    return s + "}";
+}
+
+// The driver's vehicle context among the pushed ids (one is pushed by the data type; see above): 8 boat, 5 motorbike, 4
+// car-type, 6 helicopter, 7 airplane; 0 = none of them.
+int DriverContext(const int* ids, int n)
+{
+    static const int kOrder[5] = {8, 5, 4, 6, 7};
+    for (int want : kOrder)
+        for (int i = 0; i < n; ++i)
+            if (ids[i] == want)
+                return want;
+    return 0;
+}
+
+void SetGameContexts(vehicle::GameVehicle& g, const int* ids, int n)
+{
+    g.contextCount = n < 0 ? -1 : std::min(n, vehicle::GameVehicle::kMaxContexts);
+    for (int i = 0; i < g.contextCount; ++i)
+        g.contexts[i] = ids[i];
+    g.context = n > 0 ? DriverContext(ids, n) : 0;
+}
+
+std::mutex g_vehDiagFileMutex; // (the writer threads' appends)
+
+// (diagnostic) One entry appended to bpvr_vehicles.txt from a worker thread (the reads were made on the game thread).
+void VehicleDiagWrite(std::string text)
+{
+    static bool session = false;
+    if (!session)
+    {
+        session = true;
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        char head[300];
+        snprintf(head, sizeof(head),
+                 "\n######## session %04d-%02d-%02d %02d:%02d:%02d -- VEHICLE TYPE diagnostic (game.cpp VehicleTypeFrame): one entry per new vehicle "
+                 "key, 12 a session ########\n",
+                 st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        text.insert(0, head);
+    }
+    std::thread([path = ModuleFolder() + "bpvr_vehicles.txt", t = std::move(text)] {
+        std::lock_guard<std::mutex> lock(g_vehDiagFileMutex);
+        FILE* f = nullptr;
+        if (fopen_s(&f, path.c_str(), "a") || !f)
+        {
+            BPVR_LOG("vehicle class: %s couldn't be opened", path.c_str());
+            return;
+        }
+        fwrite(t.data(), 1, t.size(), f);
+        fclose(f);
+    }).detach();
+}
+
+// Per frame (WorldFrame, game thread, before vehicle::Frame): the game's view of the vehicle the player sits in. seat = the
+// attachment parent (0 = none), key = VehicleKey's.
+vehicle::GameVehicle VehicleTypeFrame(bool attached, uintptr_t seat, unsigned long long key, int actionSet)
+{
+    struct Diag
+    {
+        bool open = false;
+        unsigned long long attachAt = 0, at2s = 0;
+        std::string text;
+    };
+    static vehicle::GameVehicle g;
+    static uintptr_t lastSeat = 0;
+    static int ctxSet = 0;                 // the vehicle input set the contexts were read for (0 = none yet this seat)
+    static unsigned long long retryAt = 0; // the one re-read 0.5 s after set 5 (0 = none)
+    static int busyFrames = 0;             // frames the manager was busy (30 at most, then taken as unread)
+    static bool reread = false;            // the class read repeated at the first vehicle set
+    static Diag diag;
+    static std::vector<unsigned long long> dumped; // keys with a diagnostic entry this session
+    static int dumps = 0;
+    const unsigned long long now = GetTickCount64();
+    int ids[24], layers[24];
+    if (!attached || seat != lastSeat)
+    {
+        if (diag.open)
+        {
+            TextAppendf(diag.text, "(%s before the 2 s sample)\n", attached ? "another seat" : "left the seat");
+            VehicleDiagWrite(std::move(diag.text));
+            diag = Diag{};
+        }
+        g = vehicle::GameVehicle{};
+        lastSeat = attached ? seat : 0;
+        ctxSet = 0;
+        retryAt = 0;
+        busyFrames = 0;
+        reread = false;
+        if (!attached)
+            return g;
+        // A new seat: the class read (VehicleKey ran this frame), the diagnostic for a new key.
+        const bool wantDiag = dumps < 12 && (!key || std::find(dumped.begin(), dumped.end(), key) == dumped.end());
+        VehicleClassRead r;
+        std::string comps;
+        VehicleGameClass(seat, &r, wantDiag ? &comps : nullptr);
+        g.agentClass = r.agentClass;
+        g.dataType = r.dataType;
+        LogVehicleClass(key, seat, r, false);
+        if (wantDiag)
+        {
+            ++dumps;
+            if (key)
+                dumped.push_back(key);
+            diag.open = true;
+            diag.attachAt = now;
+            SYSTEMTIME st;
+            GetLocalTime(&st);
+            TextAppendf(diag.text, "\n=== %02d:%02d:%02d.%03d vehicle %llX, seat %p (input set %d at the attach) ===\ncomponents along the seat's chain:\n", st.wHour,
+                        st.wMinute, st.wSecond, st.wMilliseconds, key, reinterpret_cast<void*>(seat), actionSet);
+            diag.text += comps;
+            VehicleDiagFields(r, diag.text);
+            const int n = PushedInputContexts(ids, layers, 24);
+            TextAppendf(diag.text, "input contexts pushed at the attach (input set %d): %s\n", actionSet, ContextsText(ids, layers, n).c_str());
+        }
+    }
+    // The driver's context: at the first frame of each vehicle input set on this seat (a passenger who moves to the wheel
+    // without leaving the seat reads again).
+    const bool vehicleSet = actionSet >= 4 && actionSet <= 8;
+    if (vehicleSet && actionSet != ctxSet)
+    {
+        const int n = PushedInputContexts(ids, layers, 24);
+        if (n != -2 || ++busyFrames >= 30)
+        {
+            const bool first = ctxSet == 0;
+            ctxSet = actionSet;
+            busyFrames = 0;
+            SetGameContexts(g, ids, n);
+            retryAt = actionSet == 5 && n >= 0 && g.context != 4 && g.context != 5 && g.context != 8 ? now + 500 : 0;
+            if (first && !reread && (!g.agentClass || g.dataType < 0))
+            {
+                reread = true;
+                VehicleClassRead r;
+                VehicleGameClass(seat, &r, nullptr);
+                if (r.agentClass && (!g.agentClass || (g.dataType < 0 && r.dataType >= 0)))
+                {
+                    g.agentClass = r.agentClass;
+                    g.dataType = r.dataType;
+                }
+                LogVehicleClass(key, seat, r, true);
+            }
+            if (first && diag.open)
+            {
+                TextAppendf(diag.text, "input contexts pushed at the first vehicle input set (set %d, %.2f s after the attach): %s -> driver context %d\n", actionSet,
+                            (now - diag.attachAt) / 1000.0, ContextsText(ids, layers, n).c_str(), g.context);
+                diag.at2s = now + 2000;
+            }
+        }
+    }
+    if (retryAt && now >= retryAt)
+    {
+        const int n = PushedInputContexts(ids, layers, 24);
+        if (n != -2 || ++busyFrames >= 30)
+        {
+            retryAt = 0;
+            busyFrames = 0;
+            if (n >= 0)
+                SetGameContexts(g, ids, n);
+            static int logs = 0;
+            if (logs++ < 40)
+                BPVR_LOG("vehicle class: %llX the game's input contexts read again 0.5 s after input set 5 (none of 4 / 5 / 8 the first time): %s -> "
+                         "driver context %d",
+                         key, ContextsText(ids, layers, n).c_str(), g.context);
+        }
+    }
+    if (diag.open && diag.at2s && now >= diag.at2s)
+    {
+        const int n = PushedInputContexts(ids, layers, 24);
+        TextAppendf(diag.text, "input contexts pushed 2 s after the first vehicle input set (input set %d now): %s\n", actionSet,
+                    ContextsText(ids, layers, n).c_str());
+        VehicleDiagWrite(std::move(diag.text));
+        diag = Diag{};
+    }
+    return g;
+}
+
 // GUN PARTS / OPTICS (2026-12-06, user: "can you identify scopes?"). Every attachment is one of the gun's mesh pieces,
 // each with a resource id stable across launches. On a new gun, a change of its pieces, or the dashboard's Optic row:
 // each piece's id and flags, and the printable strings its component and its resource [comp+0x38] point to (one and
@@ -6585,6 +7129,28 @@ void PanelGrabBox(const IkHand& oc, const float op[3], const float oq[4], float 
     sizeCm[1] = depthCm;
     sizeCm[2] = hM * 100.0f + 2.0f * marginCm;
 }
+// PHONE RIDES THE FOREARM (2026-12-23; settings.h kPhoneForearmTwist, ForearmTwistPoint6): side's holder is fresh -- worked out at a
+// point 6 within vrhud::kForearmTwistFreshMs (the window vrhud::ForearmTwist uses too), the setting on. (A tick past `now`: stamped on
+// an animation worker after this thread read the clock -- fresh.)
+bool ForearmFresh(const IkShared& s, int side, unsigned long long now)
+{
+    if (!settings::kPhoneForearmTwist || side < 0 || side > 1 || !s.forearmTick[side])
+        return false;
+    return s.forearmTick[side] >= now || now - s.forearmTick[side] <= vrhud::kForearmTwistFreshMs;
+}
+// The screen's holder for PanelGrabBox: the off controller's own pose, or (fresh) that pose x the forearm-twist offset -- the frame
+// vrhud puts the wrist / game HUD panel on, so the page-swap box stays on the panel.
+IkHand ScreenHolder(const IkShared& s, int side, unsigned long long now)
+{
+    IkHand c = s.target[side];
+    if (c.ctrlValid && ForearmFresh(s, side, now))
+    {
+        const Xf h = XfMul(XfOf(c.ctrlPos, c.ctrlRot), XfOf(s.forearmD[side], s.forearmD[side] + 3));
+        memcpy(c.ctrlPos, h.p, sizeof(h.p));
+        memcpy(c.ctrlRot, h.q, sizeof(h.q));
+    }
+    return c;
+}
 // BodySlotsFrame -> NvgGrabFrame: a quick grip (0x80000000 | hand << 16 | held ms), when; the pad path's d-pad right until
 // (SlotPadButtons); the last tap (the view's "held" for 0.3 s).
 std::atomic<uint32_t> g_nvgGrabAsk{0};
@@ -6720,6 +7286,26 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     // the screen, z its up). Live only while vrhud shows the screen (vrhud::WristShown: stamped within 150 ms) with "Page swap" on;
     // only the GUN hand takes it (the screen rides the other forearm). Its press: below, before the NVG grab.
     const int wristOff = 1 - s.weaponSide;
+    // PHONE RIDES THE FOREARM (2026-12-23): its dashboard note, on a change -- what holds the phone and the screen now.
+    {
+        static int lastHold = -1;
+        const int hold = !settings::kPhoneForearmTwist                                                    ? 0
+                         : ForearmFresh(s, wristOff, nowTick)                                             ? 1
+                         : !settings::FirstPersonFeatures()                                               ? 2
+                         : !(settings::kVrHud && settings::kVrHudWrist) && !phonewatch::DriveActive()     ? 4
+                                                                                                          : 3;
+        if (hold != lastHold)
+        {
+            lastHold = hold;
+            static const char* const kHold[5] = {"off: the controller's whole turn", "on the forearm (its twist only)",
+                                                 "the controller now: Third Person", "the controller now: no arm IK'd forearm (arm IK off, untracked, the game's arms)",
+                                                 "idle: no wrist screen or phone"};
+            snprintf(settings::gPhoneForearmNote, sizeof(settings::gPhoneForearmNote), "%s", kHold[hold]);
+            static int holdLogs = 0;
+            if (holdLogs++ < 60)
+                BPVR_LOG("phone forearm: the phone and its screen held by %s", kHold[hold]);
+        }
+    }
     bool wristValid = false;
     float wristCenter[3] = {}, wristQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, wristSizeCm[3] = {};
     static unsigned long long wristPressAt[2] = {};
@@ -6729,7 +7315,8 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         float op[3], oq[4];
         float wM = 0.08f, hM = 0.06f;
         vrhud::WristPanelOffset(wristOff, op, oq, &wM, &hM);
-        PanelGrabBox(s.target[wristOff], op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
+        // (2026-12-23, PHONE RIDES THE FOREARM: on the screen's holder -- the forearm-twist frame vrhud puts the panel on)
+        PanelGrabBox(ScreenHolder(s, wristOff, nowTick), op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
                      std::clamp(settings::kVrHudWristGrabDepthCm, 2.0f, 30.0f), wristCenter, wristQ, wristSizeCm);
         wristValid = true;
     }
@@ -8563,6 +9150,136 @@ float g_headTarget[4] = {0, 0, 0, 1};               // the headset's view rotati
 unsigned long long g_headTargetTick = 0;
 std::atomic<float> g_lastShotTurnDeg{0.0f};
 
+// ==== VIEW CENTRE AIM (2026-12-23) ====
+// User: "The drone aim is offset down and to the right so I can't tell where the aim actually is. It may be the same issue that
+// third person head aim has. So I guess in that mode and other drone modes we should revert to third person and fix the third
+// person aim so it fires at center." (Third Person earlier: "It's going after per eye reticles like it did before".)
+// WHY THE OFFSET (read, analysis/aim_unproject.txt): in Third Person the game's spread is its own again (NoSpreadFrame gates on
+// first person since 2026-12-23), so the per-bullet code GRB.exe+3630EA0 takes its spread path: GRB.exe+364D380 builds the
+// bullet's end point by UNPROJECTING the screen point (0, 0) + the spread offset (x / aspect +0xAD0) through the ACTIVE RENDER VIEW
+// (GRB.exe+1A00110 -> GRB.exe+61B5A0: view +0x5A0, its inverse view-projection) -- in camera mode 3 that is stereo's main view,
+// i.e. the eye of the frame, with the headset's own off-centre frustum (AER: left eye x -1.376..0.839, y -1.428..0.966 on the
+// Quest 3; off-centre -0.2425 / -0.1932). Screen (0, 0) is the IMAGE's middle, ~13 deg below the eye's forward and ~15 deg
+// outward (left in the left eye, right in the right eye) -- while the HUD per eye moves the game's reticle onto the forward
+// (hud per eye: left +12.1%, right -12.1% of the width, -9.7% of the height). So the shots went down and out from the reticle,
+// to whichever eye's image centre the frame had ("per eye reticles"). Without spread the shot goes to the aim interface's target
+// (+0x3a8), on the GAME CAMERA's ray -- which in Third Person isn't the view either (the headset's look is on top of it, and its
+// pitch is the stick's).
+// FIX (Third Person, settings::ViewCentreShotsOn): the centre eye's ray (stereo.cpp: SetViewCentreAim, every frame update) is the
+// aim -- the aim interface's ray origin +0x18 / direction +0x40 and target point +0x3a8 (the vtable copy of AIM TARGET / AIM RAY,
+// installed in every profile) follow it; per shot (ShotWrapper) the game's current spread (setting 0x3b) is read and zeroed for
+// the per-bullet code (which then keeps the provider's direction), and the provider's direction is set from the muzzle to the
+// point on the view-centre ray at the target point's distance, turned by that spread around the view centre (radius = the spread
+// x the eye view's vertical half-tangent: the cone the game's own unprojection gave through our view, which the reticle's bloom
+// shows -- only no longer off-centre). The muzzle stays the game's (cover still blocks shots). Known limit: one spread offset per
+// shot, so a shotgun's pellets fly together (as with first person's No spread).
+GunAim g_viewAim;                 // (under g_aimMutex) origin = the centre eye, dir = its forward, up = its up
+float g_viewAimRight[3] = {};     // (under g_aimMutex) its right
+float g_viewAimCamDeg = -1.0f;    // (under g_aimMutex) the view centre's angle from the game camera's forward (log)
+std::atomic<float> g_vcLastDist{100.0f};            // the last target distance along the view-centre ray (m)
+thread_local float t_vcPointDist = -1.0f;           // the target point's distance asked during this shot's provider (-1 none)
+std::atomic<long long> g_vcShots{0}, g_vcShotsTotal{0}, g_vcStale{0}, g_vcNoPoint{0}, g_vcPoints{0}, g_vcRays{0};
+std::atomic<float> g_vcTurnDeg{0.0f}, g_vcSpread{0.0f}, g_vcSpreadDeg{0.0f};
+float SpreadTakeForShot(); // (NO SPREAD, below)
+
+void ViewCentreAimSet(const double pos[3], const float right[3], const float fwd[3], const float up[3], const float camFwd[3])
+{
+    GunAim a;
+    for (int k = 0; k < 3; ++k)
+    {
+        a.origin[k] = static_cast<float>(pos[k]);
+        a.dir[k] = fwd[k];
+        a.up[k] = up[k];
+    }
+    a.valid = std::fabs(fwd[0]) + std::fabs(fwd[1]) + std::fabs(fwd[2]) > 0.5f;
+    a.tick = GetTickCount64();
+    const float c = camFwd[0] * fwd[0] + camFwd[1] * fwd[1] + camFwd[2] * fwd[2];
+    std::lock_guard<std::mutex> lock(g_aimMutex);
+    g_viewAim = a;
+    memcpy(g_viewAimRight, right, sizeof(g_viewAimRight));
+    g_viewAimCamDeg = std::acos(std::fmax(-1.0f, std::fmin(1.0f, c))) * 57.29578f;
+}
+
+bool FreshViewAim(GunAim* aim, float right[3])
+{
+    std::lock_guard<std::mutex> lock(g_aimMutex);
+    *aim = g_viewAim;
+    if (right)
+        memcpy(right, g_viewAimRight, sizeof(g_viewAimRight));
+    return aim->valid && GetTickCount64() - aim->tick <= 250;
+}
+
+// Per shot, Third Person (ShotWrapper, game thread, after the provider): the direction from the shot's origin (the muzzle) to the
+// view-centre ray's point, the game's spread centred on it. shot: +0x00 origin, +0x10 direction (float4).
+void ViewCentreShot(float* shot)
+{
+    GunAim a;
+    float right[3];
+    if (!FreshViewAim(&a, right))
+    {
+        ++g_vcStale; // (no stereo frame for 250 ms: the game's own aim)
+        return;
+    }
+    // The game's spread now, zeroed for this shot: the per-bullet code returns at once and keeps our direction.
+    const float spread = SpreadTakeForShot();
+    float d = t_vcPointDist;
+    if (d <= 0.0f)
+    {
+        ++g_vcNoPoint; // (the provider took its other branch: the last distance the target point gave)
+        d = g_vcLastDist.load(std::memory_order_relaxed);
+    }
+    float to[3], len = 0.0f;
+    for (int k = 0; k < 3; ++k)
+    {
+        to[k] = a.origin[k] + a.dir[k] * d - shot[k];
+        len += to[k] * to[k];
+    }
+    len = std::sqrt(len);
+    float dir[3];
+    const float ahead = to[0] * a.dir[0] + to[1] * a.dir[1] + to[2] * a.dir[2];
+    for (int k = 0; k < 3; ++k)
+        dir[k] = ahead > 0.5f && len > 1e-3f ? to[k] / len : a.dir[k]; // (the point behind / at the muzzle: along the view)
+    // The spread, centred on the view: a random angle, a radius uniform over the disc (the game's own radius distribution was not
+    // read), in the eye view's tangents (as the game's unprojection through it gave).
+    float halfV = 1.0f, fr[4];
+    bool alt = false;
+    if (stereo::ViewFrustum(0, fr, &alt) && fr[3] - fr[2] > 0.1f)
+        halfV = 0.5f * (fr[3] - fr[2]);
+    float tx = 0.0f, ty = 0.0f;
+    if (spread > 1e-6f)
+    {
+        thread_local uint32_t seed = static_cast<uint32_t>(GetTickCount64()) | 1u;
+        auto next = [&]() {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            return static_cast<float>(seed >> 8) * (1.0f / 16777216.0f);
+        };
+        const float ang = next() * 6.2831853f, r = std::fmin(spread, 1.0f) * std::sqrt(next()) * halfV;
+        tx = r * std::cos(ang);
+        ty = r * std::sin(ang);
+    }
+    float out[3], ol = 0.0f;
+    for (int k = 0; k < 3; ++k)
+    {
+        out[k] = dir[k] + right[k] * tx + a.up[k] * ty;
+        ol += out[k] * out[k];
+    }
+    ol = std::sqrt(ol);
+    if (ol < 1e-4f)
+        return;
+    const float dot = (shot[4] * out[0] + shot[5] * out[1] + shot[6] * out[2]) / ol;
+    g_vcTurnDeg.store(std::acos(std::fmax(-1.0f, std::fmin(1.0f, dot))) * 57.29578f, std::memory_order_relaxed);
+    g_vcSpread.store(spread, std::memory_order_relaxed);
+    g_vcSpreadDeg.store(std::atan(std::sqrt(tx * tx + ty * ty)) * 57.29578f, std::memory_order_relaxed);
+    shot[4] = out[0] / ol;
+    shot[5] = out[1] / ol;
+    shot[6] = out[2] / ol;
+    shot[7] = 0.0f;
+    ++g_vcShots;
+    ++g_vcShotsTotal;
+}
+
 uintptr_t ResolveHandle(uintptr_t at); // THE GUN, below
 std::atomic<long long> g_spreadZeroed{0}, g_recoilDropped{0};
 void NoSpreadFrame(); // NO SPREAD, below
@@ -8574,12 +9291,19 @@ void ShotWrapper(void* object, float* shot, void* item, void* extra)
             orig = h.orig;
     if (!orig)
         return; // can't happen: only objects we hooked point here
+    t_vcPointDist = -1.0f; // (VIEW CENTRE AIM: the target point's distance, if the provider asks for it now)
     orig(object, shot, item, extra);
     ++g_shotsSeen;
     ++g_shotsTotal;
     TraceStage(8, "shot provider (our wrapper)", -999); // FIRE TRACE (below)
     NoSpreadFrame(); // NO SPREAD, per shot: the game rewrites setting 0x3b every frame with the current spread, so
                      // it is zeroed here, right before Shoot / the per-bullet code reads it
+    // VIEW CENTRE AIM (above, 2026-12-23): Third Person's shots through the centre of the view, the game's spread centred there.
+    if (shot && settings::ViewCentreShotsOn())
+    {
+        ViewCentreShot(shot);
+        return;
+    }
     if (!settings::AimFromGunOn() || !shot)
         return;
     GunAim a;
@@ -8707,8 +9431,11 @@ std::atomic<long long> g_aimRayCalls{0};
 
 bool FreshGunAim(void* iface, GunAim* aim)
 {
-    if (!settings::AimFromGunOn() || reinterpret_cast<uintptr_t>(iface) != g_aimIface.load(std::memory_order_relaxed))
+    if (reinterpret_cast<uintptr_t>(iface) != g_aimIface.load(std::memory_order_relaxed))
         return false;
+    // (VIEW CENTRE AIM, 2026-12-23: in Third Person the same slots follow the centre eye's ray instead of the gun's barrel)
+    if (!settings::AimFromGunOn())
+        return settings::ViewCentreShotsOn() && FreshViewAim(aim, nullptr);
     {
         std::lock_guard<std::mutex> lock(g_aimMutex);
         *aim = g_gunAim;
@@ -8738,7 +9465,7 @@ double* AimOriginHook(void* iface, void* a, void* b, void* c)
     buf[1] = aim.origin[1];
     buf[2] = aim.origin[2];
     buf[3] = r[3];
-    ++g_aimRayCalls;
+    ++(settings::AimFromGunOn() ? g_aimRayCalls : g_vcRays);
     return buf;
 }
 
@@ -8799,6 +9526,40 @@ void NoSpreadFrame()
     g_spreadSeen.store(v);
 }
 
+// VIEW CENTRE AIM (above, 2026-12-23): per Third Person shot, the game's current spread (setting 0x3b's value, the same record as
+// NoSpreadFrame) read and zeroed -- only for this shot: the game writes it again every frame, so nothing is saved or put back.
+// 0 when the record can't be read.
+// (2026-12-23, review game-heap[2]: a second shot before the game's next per-frame rewrite read our own 0 and flew with no spread
+// at all. The value taken is kept with its record and time: a 0 read within 8 ms of a take -- that frame's other shots -- gets the
+// taken value again. Nothing more is written; a 0 the game wrote itself at most gets the value it had under 8 ms before.)
+std::atomic<uintptr_t> g_spreadTakenRec{0};
+std::atomic<float> g_spreadTaken{0.0f};
+std::atomic<long long> g_spreadTakenNs{0}; // (steady clock)
+float SpreadTakeForShot()
+{
+    uintptr_t mgr = 0, table = 0, array = 0, slot = 0, rec = 0;
+    if (!Read(Base() + 0x5B5D628, &mgr) || !mgr || !Read(mgr + 0x88, &table) || !table || !Read(table, &array) || !array ||
+        !Read(array + 0x3b * 8, &slot) || !slot || !Read(slot, &rec) || !rec)
+        return 0.0f;
+    float v = 0.0f;
+    if (!Read(rec + 0x24, &v))
+        return 0.0f;
+    const long long nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (v != 0.0f)
+    {
+        Write(rec + 0x24, 0.0f);
+        const float taken = std::isfinite(v) ? std::fabs(v) : 0.0f;
+        g_spreadTaken.store(taken, std::memory_order_relaxed);
+        g_spreadTakenRec.store(rec, std::memory_order_relaxed);
+        g_spreadTakenNs.store(nowNs, std::memory_order_relaxed);
+        return taken;
+    }
+    const long long takenNs = g_spreadTakenNs.load(std::memory_order_relaxed);
+    if (takenNs && rec == g_spreadTakenRec.load(std::memory_order_relaxed) && nowNs >= takenNs && nowNs - takenNs < 8000000ll)
+        return g_spreadTaken.load(std::memory_order_relaxed);
+    return 0.0f;
+}
+
 // NO RECOIL (settings::kNoRecoil, 2026-11-29). The recoil GRB.exe+36E0620 (read in full, FUNCTION_MAP) adds its kick
 // straight into the aim component -- not through the interface's vtable (an AddAimAngle filter there caught nothing):
 // the interface's angle array +0x4B0 [layer][source][axis] (floats, +0x4B0 + ((layer * 11 + source) * 3 + axis) * 4) at
@@ -8841,21 +9602,24 @@ void NoRecoilFrame()
 float* AimPointHook(void* iface, float* out, void* a, void* b)
 {
     float* r = g_origAimPoint(iface, out, a, b);
-    if (!settings::AimFromGunOn() || reinterpret_cast<uintptr_t>(iface) != g_aimIface.load(std::memory_order_relaxed) || !r)
-        return r;
     GunAim aim;
-    {
-        std::lock_guard<std::mutex> lock(g_aimMutex);
-        aim = g_gunAim;
-    }
-    if (!aim.valid || GetTickCount64() - aim.tick > 250)
+    if (!r || !FreshGunAim(iface, &aim)) // (VIEW CENTRE AIM, 2026-12-23: the gun's barrel, or in Third Person the view centre's ray)
         return r;
+    const bool view = !settings::AimFromGunOn();
     float d[3] = {r[0] - aim.origin[0], r[1] - aim.origin[1], r[2] - aim.origin[2]};
     float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    dist = std::fmin(2000.0f, std::fmax(5.0f, dist));
+    // (VIEW CENTRE AIM: from the centre eye, which in Third Person is the game camera's place -- 2 m keeps the point off yourself)
+    dist = std::fmin(2000.0f, std::fmax(view ? 2.0f : 5.0f, dist));
     for (int k = 0; k < 3; ++k)
         r[k] = aim.origin[k] + aim.dir[k] * dist;
-    ++g_aimPointCalls;
+    if (view)
+    {
+        t_vcPointDist = dist; // (this shot's, when the provider asked: ShotWrapper)
+        g_vcLastDist.store(dist, std::memory_order_relaxed);
+        ++g_vcPoints;
+    }
+    else
+        ++g_aimPointCalls;
     return r;
 }
 
@@ -13718,6 +14482,12 @@ void SigOpenWindow(const char* label, unsigned ms)
     g_sigWinMs.store(ms);
     g_sigWinAt.store(GetTickCount64());
 }
+// (2026-12-23, review game-heap[3]) A logging window opened less than its length ago: the interaction window doesn't replace it.
+bool SigWindowOpen()
+{
+    const unsigned long long at = g_sigWinAt.load(std::memory_order_relaxed), now = GetTickCount64();
+    return at && now >= at && now - at < g_sigWinMs.load(std::memory_order_relaxed);
+}
 
 // The reload action that is the player's, in the registers or on the stack at the request, 0 if none.
 uintptr_t SigFindAction(const uintptr_t* regs, uintptr_t stackFrom)
@@ -17883,6 +18653,15 @@ void HeadBoneIk(IkShared& s)
         lagMove[0] = lagMove[1] = lagMove[2] = 0.0f;
         lagMoveModel[0] = lagMoveModel[1] = lagMoveModel[2] = 0.0f;
     }
+    // LEAN: SIDEWAYS ONLY (settings::kLeanSideOnly, 2026-12-23; user: "give me a toggle to ignore forward/backwards lean, allowing
+    // only lateral leaning (having the body not centered forward and backwards gets annoying)"): the head target's forward / back
+    // part in the model's frame (+Y) leans nothing -- no spine lean, no hip shift that way; the eyes carry it themselves
+    // (stereo.cpp HEAD BONE BODY IK adds it to the eyes' centre). Height and sideways as before.
+    else if (settings::kLeanSideOnly && !settings::gSceneView && !settings::gTemporaryProfile)
+    {
+        d[1] = 0.0f;
+        lagMoveModel[1] = 0.0f;
+    }
     if (valid(s.hips))
     {
         memcpy(g_hipsModel, M(s.hips), sizeof(g_hipsModel)); // (HandsCenterYaw's origin)
@@ -19798,7 +20577,12 @@ void ApplyPoseEdits(int point)
     if (s.armsOn && handoff < 2 && !armsGame) // (HAND-OFF everything / USING ITEMS at a full share: the game's arms)
         for (int side = 0; side < 2; ++side)
             if (s.target[side].valid && !vehicle::HandOnControls(side)) // (VEHICLES: a hand on the controls is the game's)
-                armsEdited |= ArmIk(s, side, model, raw, h.bones);
+            {
+                const bool solved = ArmIk(s, side, model, raw, h.bones);
+                armsEdited |= solved;
+                if (solved && !dry)
+                    s.armIkCall[side] = g_pointCalls[point]; // (PHONE RIDES THE FOREARM: our forearm at this last stage)
+            }
     edited |= armsEdited;
     // (2026-12-03, user: removed) The WEAPON SOCKET -- Prop_RightHand put at the controller when Arm IK was off -- is
     // gone: the gun doesn't hang from that bone (live 2026-11-28 17:35); the GUN DRIVE below moves the gun.
@@ -22006,6 +22790,104 @@ bool PwPutBack(IkShared& s)
     return d < 1e-5f && WriteBytes(h.bones + 0x20 * static_cast<uintptr_t>(b), g_pwDrive.saved, sizeof(g_pwDrive.saved));
 }
 
+// PHONE RIDES THE FOREARM, TWIST ONLY (2026-12-23; settings.h kPhoneForearmTwist; user: "The only axis it should follow is what I
+// would guess is the roll, so raising or lowering my hand so the palm faces towards or away as well as cranking my wrist up or down
+// doesn't make the mesh move away from my forearm"). The HOLDER of side's phone / screen in the character frame, from the off arm's
+// IK'd ForeArm (fm: model pos xyz, rot xyzw) and Hand (hm) as the pose holds them now:
+//  - the forearm's long axis a = ForeArm -> Hand, in the forearm's own frame;
+//  - the hand's target rotation (IkHand::rot = the controller x the hand settings x HAND BASE -- the rotation ArmIk gives the hand)
+//    in the forearm's frame, r = conj(fore) * hand, split swing x twist about a (the twist = r's vector part projected on a, with
+//    r's w, normalised): the twist is the forearm roll -- pronation / supination, palm up / down -- the swing is the wrist's bend
+//    (flexion / extension, side to side), dropped;
+//  - holder rotation = fore * twist * conj(hand) * controller: the controller's own rotation when the wrist is straight against the
+//    skeleton's forearm (no swing), otherwise the controller with the wrist's bend taken out. Invariant to the forearm bone's own
+//    twist from the animation (fore * T(x) * T(-x) * twist), so only the controller's roll about the forearm turns it;
+//  - holder position = the Hand bone (the wrist, on the forearm) less the holder's turn of the wrist target's place in the controller
+//    (IkHand::pos - ctrlPos, the WristInController offset): the controller's tracking origin when the wrist is straight and the arm
+//    reaches, so the calibration rows keep their meaning.
+// False: degenerate (a forearm under 5 cm, a swing of half a turn with no twist defined, no controller rotation).
+bool ForearmTwistFrame(const IkShared& s, int side, const float* fm, const float* hm, Xf* out)
+{
+    const IkHand& t = s.target[side];
+    if (!t.ctrlValid || !t.rotValid)
+        return false;
+    const float axisM[3] = {hm[0] - fm[0], hm[1] - fm[1], hm[2] - fm[2]};
+    const float len = std::sqrt(axisM[0] * axisM[0] + axisM[1] * axisM[1] + axisM[2] * axisM[2]);
+    if (len < 0.05f)
+        return false;
+    float fInv[4], a[3], r[4];
+    QConj(fm + 4, fInv);
+    QuatRotate(fInv, axisM, a);
+    for (float& v : a)
+        v /= len;
+    QuatMul(fInv, t.rot, r); // (the hand in the forearm's frame)
+    const float along = r[0] * a[0] + r[1] * a[1] + r[2] * a[2];
+    float tw[4] = {a[0] * along, a[1] * along, a[2] * along, r[3]};
+    const float tl = std::sqrt(tw[0] * tw[0] + tw[1] * tw[1] + tw[2] * tw[2] + tw[3] * tw[3]);
+    if (tl < 1e-3f)
+        return false;
+    for (float& v : tw)
+        v /= tl;
+    float fh[4], hInv[4], hc[4], q[4];
+    QuatMul(fm + 4, tw, fh);         // the hand without the wrist's bend
+    QConj(t.rot, hInv);
+    QuatMul(hInv, t.ctrlRot, hc);    // hand -> controller (the fixed hand mapping)
+    QuatMul(fh, hc, q);
+    NormalizeQuat(q);
+    float cInv[4], rel[3], wrist[3], w[3];
+    QConj(t.ctrlRot, cInv);
+    for (int k = 0; k < 3; ++k)
+        rel[k] = t.pos[k] - t.ctrlPos[k];
+    QuatRotate(cInv, rel, wrist); // (the wrist target in the controller's frame)
+    QuatRotate(q, wrist, w);
+    for (int k = 0; k < 3; ++k)
+        out->p[k] = hm[k] - w[k];
+    memcpy(out->q, q, sizeof(q));
+    return true;
+}
+
+// HookedPoint, point 6, after every edit of ours (an animation worker), before PhoneDrivePoint6 -- only with "Phone follows the
+// forearm" on, first person, and the wrist screen or the phone drive on: the off side's holder (ForearmTwistFrame) from the pose as
+// it now stands, kept as the controller -> holder offset D = conj(controller) x holder (s.forearmD / forearmTick) for PhoneDrivePoint6
+// and the page-swap box, and handed to vrhud (SetForearmTwist). A controller-relative offset is the same in every frame the
+// controller is mapped into, so vrhud puts the panel at the TRACKED controller x D x the screen offset -- no tracking <-> character
+// mapping needed. Only while the arm IK's forearm is in the pose (its local = what ArmIk / the item blend wrote this frame, the frame
+// callback's own check): otherwise nothing is stamped and everyone falls back to the controller after kForearmTwistFreshMs.
+void ForearmTwistPoint6()
+{
+    std::lock_guard<std::mutex> lock(g_ikMutex);
+    IkShared& s = g_ik;
+    const int side = 1 - s.weaponSide;
+    const int n = static_cast<int>(s.parents.size());
+    if (side < 0 || side > 1 || !s.owner || !s.armsOn || !s.haveWrittenFore[side] || s.armIkCall[side] != g_pointCalls[kLastEditPoint])
+        return; // (the arm IK didn't solve this side at this last stage: hand-off, item use at a full share, a vehicle's controls)
+    const int f = s.fore[side], hb = s.hand[side];
+    if (f <= 0 || f >= n || hb <= 0 || hb >= n || s.parents[hb] != f || !s.target[side].valid)
+        return;
+    uintptr_t pose = 0;
+    PoseHeader h;
+    if (!Read(s.owner + 0x1F8, &pose) || !ReadExactPose(pose, &h) || h.count != n || !h.Global())
+        return;
+    static std::vector<float> raw, model;
+    raw.resize(static_cast<size_t>(n) * 8);
+    if (!ReadBytes(h.bones, raw.data(), raw.size() * sizeof(float)))
+        return;
+    const float* fl = &raw[8 * static_cast<size_t>(f) + 4];
+    if (std::fabs(fl[0] - s.writtenFore[side][0]) + std::fabs(fl[1] - s.writtenFore[side][1]) + std::fabs(fl[2] - s.writtenFore[side][2]) +
+            std::fabs(fl[3] - s.writtenFore[side][3]) >= 1e-4f)
+        return; // (not our forearm this frame: the game's arms, or the IK didn't run)
+    WalkParents(s.parents, raw, &model);
+    Xf holder;
+    if (!ForearmTwistFrame(s, side, &model[8 * static_cast<size_t>(f)], &model[8 * static_cast<size_t>(hb)], &holder))
+        return;
+    const IkHand& t = s.target[side];
+    const Xf d = XfMul(XfInv(XfOf(t.ctrlPos, t.ctrlRot)), holder);
+    memcpy(s.forearmD[side], d.p, sizeof(d.p));
+    memcpy(s.forearmD[side] + 3, d.q, sizeof(d.q));
+    s.forearmTick[side] = GetTickCount64();
+    vrhud::SetForearmTwist(side, d.p, d.q);
+}
+
 // HookedPoint, point 6, after every edit of ours (an animation worker).
 void PhoneDrivePoint6()
 {
@@ -22070,6 +22952,23 @@ void PhoneDrivePoint6()
         for (int k = 0; k < 3; ++k)
             target.p[k] = fm[k] + 0.7f * (hm[k] - fm[k]) + r[k];
         memcpy(target.q, fm + 4, sizeof(target.q));
+    }
+    else if (req.mode == phonewatch::kDriveCtrl)
+    {
+        // PHONE SCREEN (2026-12-23; phonewatch.cpp; user: "solve for that camera as the screen holder" -- the intel phone): the
+        // controller of side `anchor` (its own pose, character frame -- IkHand::ctrlPos / ctrlRot, what PanelGrabBox builds the wrist
+        // screen's box on) x the request's offset: the wrist screen's pose x the phone's calibration. Position and rotation both.
+        const int side = req.anchor;
+        if (side < 0 || side > 1 || !s.target[side].ctrlValid)
+            return;
+        // (2026-12-23, PHONE RIDES THE FOREARM, user: "The only axis it should follow is what I would guess is the roll"): with "Phone
+        // follows the forearm" on and a fresh holder (ForearmTwistPoint6, run just before this at the same point), the controller x
+        // the holder offset -- the IK'd forearm at the wrist + only the controller's twist about it; the screen sits on the same
+        // holder (vrhud WristHolder), so the phone keeps holding it. Otherwise the controller's own pose, as before.
+        Xf holder = XfOf(s.target[side].ctrlPos, s.target[side].ctrlRot);
+        if (ForearmFresh(s, side, GetTickCount64()))
+            holder = XfMul(holder, XfOf(s.forearmD[side], s.forearmD[side] + 3));
+        target = XfMul(holder, XfOf(req.off, req.offQ));
     }
     else
         return;
@@ -22200,6 +23099,11 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
         ApplyPoseEdits(P);
         GunMagApply(P, true); // GUN MAGAZINE IN THE HAND: after the player's stage too (the gun has no animation component)
         AttachApply();        // MOVABLE ATTACHMENTS
+        // PHONE RIDES THE FOREARM (2026-12-23): the off side's forearm-twist holder for the phone drive below and vrhud's screen
+        // (off: a few setting reads)
+        if (P == kLastEditPoint && settings::kPhoneForearmTwist && settings::FirstPersonFeatures() &&
+            ((settings::kVrHud && settings::kVrHudWrist) || phonewatch::DriveActive()))
+            ForearmTwistPoint6();
         // PHONE WATCH / HAND ITEM BROWSER (2026-12-19): a hand item's bone, after every edit of ours (off: one atomic read)
         if (P == kLastEditPoint && phonewatch::DriveActive())
             PhoneDrivePoint6();
@@ -23184,7 +24088,10 @@ void WorldFrame(uintptr_t entity, uintptr_t owner, bool haveGun)
             }
             if (!attached)
                 keySeat = 0;
-            vehicle::Frame(attached, attached ? parent : 0, actionSet, attached ? vehKey : 0);
+            // VEHICLE TYPE (2026-12-23, VehicleTypeFrame by VehicleKey): what the game says the vehicle is -- its agent class and
+            // data type (once per seat), the driver's input context (at the vehicle input set) -- for Frame's Auto type.
+            const vehicle::GameVehicle gameVehicle = VehicleTypeFrame(attached, attached ? parent : 0, attached ? vehKey : 0, actionSet);
+            vehicle::Frame(attached, attached ? parent : 0, actionSet, attached ? vehKey : 0, gameVehicle);
         }
         // RECORD ANIMATION INPUTS (the dashboard's Diagnostics button): 10 s of every graph input that changes.
         // COVER WATCH (2026-12-11; user found a rock that auto-covers -- facing left of it also swaps the shoulder): the
@@ -23427,6 +24334,41 @@ void GunSystemsFrame(uintptr_t entity, bool haveGun, const GunPath& gun, bool gu
     AimBehaviorFrame(); // NO GAME ADS CAMERA: the aim behavior chooser through ours
     NoSpreadFrame(); // NO SPREAD: setting 0x3b kept at 0
     snprintf(settings::gAimNote, sizeof(settings::gAimNote), "%s", !haveGun ? "draw a gun" : g_shotsAimed.load() ? "shots from the muzzle" : "fire to check");
+    // VIEW CENTRE AIM (2026-12-23): Third Person's row note, and every 5 s with shots a line.
+    {
+        static unsigned long long nextVc = 0;
+        const unsigned long long nowVc = GetTickCount64();
+        GunAim va;
+        const bool fresh = FreshViewAim(&va, nullptr);
+        float camDeg = -1.0f;
+        {
+            std::lock_guard<std::mutex> lock(g_aimMutex);
+            camDeg = g_viewAimCamDeg;
+        }
+        if (!settings::kTpViewCentreShots)
+            snprintf(settings::gViewCentreNote, sizeof(settings::gViewCentreNote), "off: the game camera's aim");
+        else if (!fresh)
+            snprintf(settings::gViewCentreNote, sizeof(settings::gViewCentreNote), "no stereo view: the game's aim");
+        else if (!g_vcShotsTotal.load(std::memory_order_relaxed))
+            snprintf(settings::gViewCentreNote, sizeof(settings::gViewCentreNote), "fire to check (view %.0f deg off the camera)", camDeg);
+        else
+            snprintf(settings::gViewCentreNote, sizeof(settings::gViewCentreNote), "last shot %.1f deg off the game's (view %.0f deg off camera)",
+                     g_vcTurnDeg.load(std::memory_order_relaxed), camDeg);
+        if (nowVc >= nextVc)
+        {
+            nextVc = nowVc + 5000;
+            const long long shots = g_vcShots.exchange(0), stale = g_vcStale.exchange(0), noPoint = g_vcNoPoint.exchange(0);
+            const long long points = g_vcPoints.exchange(0), rays = g_vcRays.exchange(0);
+            static int vcLines = 0;
+            if ((shots || stale) && vcLines++ < 400)
+                BPVR_LOG("view centre aim (5 s, Third Person): %lld shots through the view centre (%lld without a fresh view: the game's aim; %lld "
+                         "without a target point this shot: the last distance %.1f m), the last %.1f deg from the game's own direction, its spread "
+                         "%.4f -> %.2f deg around the view centre; %lld target points and %lld aim rays put on the view-centre ray; the view centre "
+                         "%.1f deg from the game camera's forward",
+                         shots, stale, noPoint, g_vcLastDist.load(std::memory_order_relaxed), g_vcTurnDeg.load(std::memory_order_relaxed),
+                         g_vcSpread.load(std::memory_order_relaxed), g_vcSpreadDeg.load(std::memory_order_relaxed), points, rays, camDeg);
+        }
+    }
 }
 
 // ==== STATIC SECONDARY GRIP -- the game thread's half (2026-12-15 batch 2; settings.h kStaticGrip; the hook's half is StaticGripRoot,
@@ -24931,6 +25873,48 @@ void TextAppendf(std::string& out, const char* fmt, ...)
     va_end(args);
     if (len > 0)
         out.append(line, std::min(static_cast<size_t>(len), sizeof(line) - 1));
+}
+
+// VEHICLE TYPE (VehicleTypeFrame, by VehicleKey): the ids of the input contexts the game has pushed now -- WRITE INPUT BINDINGS'
+// walk of the layers (below; live 2026-12-16): [GRB.exe+5A67238], its vtable GRB.exe+46BAA80; the layer records [mgr+0x718],
+// u16 count [mgr+0x722], 0xC bytes each (a qword list of contexts at +0, its u16 count at +0xA); a context's id = int [ctx+8].
+// The manager's lock word mgr+0x730 (ActivateInputContext GRB.exe+1250100 takes +1 per reader, the push GRB.exe+123A510 and the
+// pop GRB.exe+124C6F0 0x100000 per writer) is read before and after: writer bits (0x7FF00000) set = busy, nothing taken. Reads
+// only, game thread. Up to max ids (with each one's layer index) bottom layer first; returns how many, -1 = no manager (or not
+// this build's), -2 = busy.
+int PushedInputContexts(int* ids, int* layers, int max)
+{
+    uintptr_t mgr = 0, vt = 0, recs = 0;
+    uint32_t lock0 = 0, lock1 = 0;
+    unsigned short nLayers = 0;
+    if (!Read(Base() + kInputMgrGlobal, &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != Base() + kInputMgrVtable)
+        return -1;
+    if (!Read(mgr + 0x730, &lock0) || (lock0 & 0x7FF00000u) != 0)
+        return -2;
+    if (!Read(mgr + 0x718, &recs) || !Read(mgr + 0x722, &nLayers))
+        return -1;
+    int k = 0;
+    for (int li = 0; recs && li < nLayers && li < 64 && k < max; ++li)
+    {
+        uintptr_t list = 0;
+        unsigned short n = 0;
+        const uintptr_t rec = recs + 0xC * static_cast<uintptr_t>(li);
+        if (!Read(rec, &list) || !list || !Read(rec + 0xA, &n) || n > 256)
+            continue;
+        for (int ci = 0; ci < n && k < max; ++ci)
+        {
+            uintptr_t ctx = 0;
+            int id = 0;
+            if (!Read(list + 8 * static_cast<uintptr_t>(ci), &ctx) || ctx < 0x10000 || !Read(ctx + 8, &id))
+                continue;
+            ids[k] = id;
+            layers[k] = li;
+            ++k;
+        }
+    }
+    if (!Read(mgr + 0x730, &lock1) || (lock1 & 0x7FF00000u) != 0)
+        return -2;
+    return k;
 }
 
 // WRITE INPUT BINDINGS (settings.h; the Diagnostics button): the manager's contexts -- the pushed layers (mgr+0x718, u16 count
@@ -27695,9 +28679,87 @@ int PwRtUntrace(const uintptr_t* objs, int n)
 }
 int PwRtWalk(uintptr_t* out, int max) { return RtWalk(out, max); }
 
+// PHONE: GAME'S OWN SHOW (2026-12-23; user: "allow the call" -- the mod may call the game's own SetHidden to show the intel phone).
+// Static (FUNCTION_MAP.md "Investigate phone trace"): the game shows the phone from the hold-prop event callback GRB.exe+22E48E0 as
+// 11BB590(e, 0) (+0xB0 bit 16 "hidden through the parent" cleared, tail jump to vt+0x148's publish) then SetHidden GRB.exe+11BB510(e, 0)
+// (+0xB0 bit 7, vt+0x148 publish = GRB.exe+11CC110, its components' vt+0x210, maybe GRB.exe+11AEDA0); both are plain functions,
+// (entity*, uint8 hidden), no-ops when the bit already has the value. Called ONLY from phonewatch.cpp's PHONE SCREEN -- (2026-12-23
+// later, review PHONE 5: review F1's house rule, game calls outside every lock of ours) from phonewatch::GameCalls, i.e. stereo.cpp
+// HookSlot10 right after FrameUpdate returned (the game's own frame callback: the game thread, g_stateMutex / g_ikMutex released, no
+// lock of ours held), as hudsrc::GameCalls; PhoneWatchStep (HudScaleFrame, under g_stateMutex) only asks for them -- never from a
+// FrameUpdate the Present fallback drives (t_inPresent: "not now", 0; tried again at the next frame callback). Each call: the 32 first bytes of both functions checked against GRB_dump.exe
+// once (a different build never calls them: -1 for the session), the entity's vtable GRB.exe+46A1368 (through our logging copies),
+// the call in __try (a fault turns the calls off for the session). which 0 = SetHidden, 1 = 11BB590. 1 called, 0 not now, -1 refused.
+namespace {
+constexpr uintptr_t kSetHidden = 0x11BB510, kSetParentHidden = 0x11BB590;
+std::atomic<int> g_pwHiddenState{0}; // 0 not checked yet, 1 the bytes match, -1 off for the session (differs / faulted)
+bool CallEntityHiddenSetter(uintptr_t fn, uintptr_t e, uint8_t hidden)
+{
+    __try
+    {
+        reinterpret_cast<void (*)(uintptr_t, uint8_t)>(fn)(e, hidden);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+} // namespace
+int PwCallHidden(int which, uintptr_t entity, bool hidden, const char** why)
+{
+    const char* dummy = nullptr;
+    if (!why)
+        why = &dummy;
+    *why = "";
+    if (t_inPresent)
+    {
+        *why = "a Present-driven frame (the game's frame callback silent): not now";
+        return 0;
+    }
+    int state = g_pwHiddenState.load(std::memory_order_relaxed);
+    if (state == 0)
+    {
+        static const unsigned char kSetHiddenBytes[32] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x4C, 0x8B, 0x81, 0xB0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9,
+                                                          0x49, 0x8B, 0xC0, 0x0F, 0xB6, 0xCA, 0x48, 0xC1, 0xE8, 0x07, 0x83, 0xE0, 0x01, 0x48, 0x3B, 0xC1};
+        static const unsigned char kParentBytes[32] = {0x4C, 0x8B, 0x89, 0xB0, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xC1, 0x44, 0x0F, 0xB6, 0xC2, 0x48, 0xC1,
+                                                       0xE8, 0x10, 0x83, 0xE0, 0x01, 0x49, 0x3B, 0xC0, 0x74, 0x1D, 0x48, 0x8B, 0x01, 0x49, 0x0F, 0xBA};
+        unsigned char a[32] = {}, b[32] = {};
+        const bool ok = ReadBytes(Base() + kSetHidden, a, sizeof(a)) && ReadBytes(Base() + kSetParentHidden, b, sizeof(b)) &&
+                        !memcmp(a, kSetHiddenBytes, sizeof(a)) && !memcmp(b, kParentBytes, sizeof(b));
+        state = ok ? 1 : -1;
+        g_pwHiddenState.store(state, std::memory_order_relaxed);
+        BPVR_LOG("phone screen: the game's SetHidden GRB.exe+11BB510 / 11BB590 %s", ok ? "match the analysed build: calls allowed"
+                                                                                       : "DIFFER from the analysed build: never called this session");
+    }
+    if (state < 0)
+    {
+        *why = "the game's SetHidden is off for the session (build differs or a call faulted)";
+        return -1;
+    }
+    uintptr_t vt = 0;
+    if (!entity || !ReadVt(entity, &vt) || vt != Base() + 0x46A1368)
+    {
+        *why = "not an entity (vtable isn't GRB.exe+46A1368)";
+        return -1;
+    }
+    if (!CallEntityHiddenSetter(Base() + (which ? kSetParentHidden : kSetHidden), entity, hidden ? 1 : 0))
+    {
+        g_pwHiddenState.store(-1, std::memory_order_relaxed);
+        BPVR_LOG("phone screen: the game's %s(%p, %d) FAULTED -- the phone's game calls are off for this session", which ? "11BB590" : "SetHidden",
+                 reinterpret_cast<void*>(entity), hidden ? 1 : 0);
+        *why = "the call faulted: off for the session";
+        return -1;
+    }
+    return 1;
+}
+
 // What the game thread knows for it this frame: the player, the animated owner and its attachment handle (the gun link's +0x18:
 // a weapon drawn once), the running actions (ACTION WATCH's list, read just before in MeshHideStep), the pad. HudScaleFrame,
 // after the headgear trace. Off: a few setting reads (phonewatch::Wanted).
+namespace remotecam {
+extern std::atomic<bool> g_rcOn; // (REMOTE CAMERA, below: its verdict -- 2026-12-23 later, the phone's re-show rule reads it)
+}
 void PhoneWatchStep()
 {
     if (!phonewatch::Wanted())
@@ -27728,6 +28790,13 @@ void PhoneWatchStep()
     c.pad = hooks::LastPadButtons();
     c.menuPage = MenuPageId();
     c.weaponHand = settings::gWeaponHand;
+    // (2026-12-23, PHONE: GAME'S OWN SHOW: the phone only on foot -- a vehicle, a seat, a scene / conversation / cutscene hide it)
+    c.onFoot = vehicle::CurrentPhase() == vehicle::Phase::None && !vehicle::Seated() && !settings::gInVehicle && !SceneFrameActive();
+    // (2026-12-23 later, review PHONE 7: a drone / remote camera -- last frame's verdict, RemoteCameraFrame runs after this step; the
+    // verdict itself, made whether "Drone / remote camera" is on or not)
+    c.remoteCam = remotecam::g_rcOn.load(std::memory_order_relaxed);
+    // (2026-12-23 later, review PHONE 5: Step makes no game call -- the phone's SetHidden calls it wants are made by
+    // phonewatch::GameCalls from stereo.cpp's frame callback after FrameUpdate, outside g_stateMutex and every other lock of ours)
     phonewatch::Step(c);
 }
 
@@ -27737,6 +28806,228 @@ void PhoneWatchStep()
 void MeshHideAfterSetup()
 {
     MeshHideStep(true);
+}
+
+// REMOTE CAMERA (2026-12-23; user: "find the Armoros interface camera change when lb+rb is pressed as pathfinder class. It's a
+// class special ability that moves the camera to a drone in the sky"). Static (analysis/drone_*.txt): the CAMERA DIRECTOR D =
+// [GRB.exe+5B59838] (built GRB.exe+23DFE20); its per-frame final pose writer GRB.exe+2444EA0 fills the camera manager
+// cm = [GRB.exe+5A65B68] +0x180 (rotation) / +0x190 (position, doubles) / +0x1B0 (vFOV) from *D. D+0x00 the active camera object
+// (during a switch a blend object, vtable GRB.exe+4867588: +0x10 old, +0x18 new); D+0x08 the registered camera entities (u16 count
+// D+0x12); D+0x14 the CAMERA OWNER STACK -- handle-object pointers, 8 bytes each, u16 depth D+0x1E (the entity = [h] when int
+// [h+0xC] < 0). Push GRB.exe+2447B80, pop GRB.exe+24463A0; the re-evaluate GRB.exe+245D0D0 walks it from the LAST entry down and
+// takes the first whose camera is in the current world -- so the top is the last entry. Best drone candidate push / pop:
+// GRB.exe+3308360 / GRB.exe+3309F60. Reads only, game thread, every frame (HudScaleFrame).
+//  - DIAGNOSTIC "camera owner watch": the depth, the top handle, its entity + vtable (player or not), the active camera's vtable
+//    (blend or not), the registered count, D+0xC0 (transition time), the game's input action set, cm mode +0x5C / +0x60, the camera's
+//    distance from the player's head (the player's position + 1.6 m) and vFOV; on every change and once a second while the top isn't
+//    the player; plus the player's aim-interface flag bytes [[iface+0x740] + 0..0x53] as diffs ("aim flags: +i a->b").
+//  - REMOTE: the top's entity is neither the player nor the camera owner learnt in plain play (2 s stable on foot with the camera
+//    within 3 m of the head -- the player's own camera may be a separate entity), OR the camera is more than 8 m from the head;
+//    never in a vehicle seat, a cutscene, a conversation or a menu page; held 0.2 s either way. stereo.cpp FrameUpdate acts on it
+//    (settings::kRemoteCameraView).
+namespace remotecam {
+std::atomic<bool> g_rcOn{false};
+std::atomic<int> g_rcReason{0}; // 1 the owner stack, 2 the distance
+int g_rcLines = 0, g_rcFlagLines = 0;
+// (2026-12-23, review game-heap[4]: the "camera owner watch: depth ..." lines -- every change, and once a second while the top isn't
+// the player -- spent the same 600 as ENTER / EXIT and the owner-learnt line, and ~45 min of menus and drones used it up: those then
+// went silently. The watch lines have their own 600 now; g_rcLines is ENTER / EXIT and the learnt line only.)
+int g_rcWatchLines = 0;
+}
+bool RemoteCameraOn() { return settings::kRemoteCameraView != 0 && remotecam::g_rcOn.load(std::memory_order_relaxed); }
+const char* RemoteCameraReason()
+{
+    const int r = remotecam::g_rcReason.load(std::memory_order_relaxed);
+    return r == 1 ? "the camera owner stack" : r == 2 ? "the camera's distance" : "none";
+}
+void RemoteCameraFrame()
+{
+    std::atomic<bool>& g_on = remotecam::g_rcOn;
+    std::atomic<int>& g_reason = remotecam::g_rcReason;
+    int& g_lines = remotecam::g_rcLines;
+    int& g_watchLines = remotecam::g_rcWatchLines; // (review game-heap[4])
+    int& g_flagLines = remotecam::g_rcFlagLines;
+    const unsigned long long now = GetTickCount64();
+    const GateInputs g = ReadGate();
+    auto rel = [](uintptr_t a) { return static_cast<unsigned long long>(a >= Base() && a - Base() < 0x10000000ull ? a - Base() : a); };
+    // the camera owner stack
+    uintptr_t D = 0, stack = 0, h = 0, ent = 0, entVt = 0, active = 0, activeVt = 0, firstEnt = 0;
+    unsigned short depth = 0, regs = 0;
+    float trans = 0.0f;
+    bool stackOk = false;
+    if (Read(Base() + 0x5B59838, &D) && D > 0x10000)
+    {
+        Read(D + 0x14, &stack);
+        Read(D + 0x1E, &depth);
+        Read(D + 0x12, &regs);
+        Read(D + 0xC0, &trans);
+        if (Read(D, &active) && active > 0x10000)
+            Read(active, &activeVt);
+        auto entityOf = [](uintptr_t hp) -> uintptr_t {
+            int hi = 0;
+            uintptr_t e = 0;
+            return hp > 0x10000 && Read(hp + 0xC, &hi) && hi < 0 && Read(hp, &e) && e > 0x10000 ? e : 0;
+        };
+        if (stack > 0x10000 && depth >= 1 && depth <= 16 && Read(stack + 8 * static_cast<uintptr_t>(depth - 1), &h))
+        {
+            ent = entityOf(h);
+            if (ent)
+                Read(ent, &entVt);
+            uintptr_t h0 = 0;
+            if (depth > 1 && Read(stack, &h0))
+                firstEnt = entityOf(h0);
+            stackOk = ent != 0;
+        }
+    }
+    const bool topIsPlayer = stackOk && ent == g.localPlayer;
+    // the camera and the player's head
+    uintptr_t cm = 0;
+    int mode = -1, mode2 = -1;
+    double camPos[3] = {}, pp[3] = {};
+    float vfov = 0.0f;
+    bool camOk = false, playerOk = false;
+    if (Read(Base() + kCamMan, &cm) && cm > 0x10000)
+    {
+        Read(cm + 0x5C, &mode);
+        Read(cm + 0x60, &mode2);
+        Read(cm + 0x1B0, &vfov);
+        camOk = ReadBytes(cm + 0x190, camPos, sizeof(camPos)) && std::isfinite(camPos[0]) && std::isfinite(camPos[1]) && std::isfinite(camPos[2]);
+    }
+    if (g.localPlayer && ReadBytes(g.localPlayer + 0x20, pp, sizeof(pp)))
+        playerOk = true;
+    double dist = -1.0;
+    if (camOk && playerOk)
+    {
+        const double dx = camPos[0] - pp[0], dy = camPos[1] - pp[1], dz = camPos[2] - (pp[2] + 1.6);
+        dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+    const int set = GameInputActionSet();
+    // what can't be a remote camera
+    // (2026-12-23, review game-heap[0]: WorldFrame also sets gInVehicle for the game's input set 8 "Drone", attached or not, so the
+    // d-pad drone counted as a seat and the verdict was excluded in exactly the drone it was built for. A seat is a real one --
+    // attached: vehicle::CurrentPhase() -- or gInVehicle with any set but 8, which keeps its 0.5 s hold after leaving a seat.)
+    const bool seat = vehicle::CurrentPhase() != vehicle::Phase::None || (settings::gInVehicle && set != 8);
+    const int page = MenuPageId();
+    const bool excluded = seat || CutsceneOn() || settings::gConversation || page > 0 || !g.localPlayer;
+    // the player's own camera owner, learnt in plain play
+    static uintptr_t home = 0, homeCand = 0, homePlayer = 0;
+    static unsigned long long homeSince = 0;
+    if (homePlayer != g.localPlayer)
+    {
+        homePlayer = g.localPlayer;
+        home = homeCand = 0;
+        homeSince = 0;
+    }
+    if (!excluded && stackOk && dist >= 0.0 && dist < 3.0 && !g_on.load(std::memory_order_relaxed))
+    {
+        if (ent != homeCand)
+        {
+            homeCand = ent;
+            homeSince = now;
+        }
+        else if (ent != home && now - homeSince >= 2000)
+        {
+            home = ent;
+            if (g_lines < 600)
+            {
+                ++g_lines;
+                BPVR_LOG("camera owner watch: the player's own camera owner learnt: entity %p vtable GRB.exe+%llX (%s; depth %u, camera %.1f m from the head)",
+                         reinterpret_cast<void*>(ent), rel(entVt), ent == g.localPlayer ? "the player entity itself" : "NOT the player entity", depth, dist);
+            }
+        }
+    }
+    // (the stack's verdict needs the player's own owner learnt, and the camera at least 3 m from the head -- an ADS / binocular /
+    // cover camera of the player's own, near the head, never counts; it is learnt as the owner after 2 s instead)
+    const bool byStack = stackOk && home && !topIsPlayer && ent != home && dist > 3.0;
+    const bool byDist = dist > 8.0;
+    const bool want = !excluded && (byStack || byDist);
+    static unsigned long long flipSince = 0;
+    const bool was = g_on.load(std::memory_order_relaxed);
+    if (want != was)
+    {
+        if (!flipSince)
+            flipSince = now;
+        else if (now - flipSince >= 200)
+        {
+            flipSince = 0;
+            g_on.store(want, std::memory_order_relaxed);
+            g_reason.store(want ? (byStack ? 1 : 2) : 0, std::memory_order_relaxed);
+            if (g_lines < 600)
+            {
+                ++g_lines;
+                BPVR_LOG("remote camera: %s -- %s (top entity %p vt GRB.exe+%llX, %s; camera %.1f m from the head; depth %u; input set %d; cm mode %d / %d)%s",
+                         want ? "ENTER" : "EXIT", want ? (byStack ? "by the camera owner stack" : "by the camera's distance (> 8 m)") : "the camera is the player's again",
+                         reinterpret_cast<void*>(ent), rel(entVt), topIsPlayer ? "the player" : ent == home && home ? "the player's camera owner" : "not the player",
+                         dist, depth, set, mode, mode2, settings::kRemoteCameraView == 0 ? " -- \"Drone / remote camera\" is Off: nothing changes" : "");
+            }
+        }
+    }
+    else
+        flipSince = 0;
+    if (g_on.load(std::memory_order_relaxed))
+        snprintf(settings::gRemoteCameraNote, sizeof(settings::gRemoteCameraNote), "now: remote (%s), %.0f m away", RemoteCameraReason(), dist);
+    else
+        snprintf(settings::gRemoteCameraNote, sizeof(settings::gRemoteCameraNote), "now: your camera%s", home ? "" : " (owner not learnt yet)");
+    // the diagnostic line: on a change, and once a second while the top isn't the player's
+    static uintptr_t lastH = 0, lastEnt = 0, lastActiveVt = 0;
+    static int lastDepth = -1, lastSet = -2, lastMode = -2;
+    static unsigned long long nextLine = 0;
+    const bool changed = h != lastH || ent != lastEnt || activeVt != lastActiveVt || depth != lastDepth || set != lastSet || mode != lastMode;
+    const bool notPlayer = stackOk && !topIsPlayer && ent != home;
+    // (2026-12-23, review game-heap[4]: their own budget, and no once-a-second repeat while excluded -- a seat, a cutscene, a
+    // conversation or a menu page: most of the session's watch lines were menus' -- changes are still logged there)
+    if ((changed || (notPlayer && !excluded && now >= nextLine)) && g_watchLines < 600)
+    {
+        ++g_watchLines;
+        nextLine = now + 1000;
+        BPVR_LOG("camera owner watch: depth %u, top handle %p -> entity %p vt GRB.exe+%llX (%s)%s; active camera vt GRB.exe+%llX%s, registered %u, D+0xC0 %.3f; "
+                 "input set %d, cm mode %d / %d, camera %.1f m from the head, vFOV %.1f deg%s",
+                 depth, reinterpret_cast<void*>(h), reinterpret_cast<void*>(ent), rel(entVt),
+                 topIsPlayer ? "the player" : ent && ent == home ? "the player's camera owner" : ent ? "NOT the player" : "no entity",
+                 firstEnt && firstEnt != ent ? " (the first entry's entity differs)" : "", rel(activeVt), activeVt == Base() + 0x4867588 ? " = a BLEND" : "", regs,
+                 trans, set, mode, mode2, dist, vfov * 57.2958f, excluded ? " [seat / cutscene / conversation / menu]" : "");
+    }
+    lastH = h;
+    lastEnt = ent;
+    lastActiveVt = activeVt;
+    lastDepth = depth;
+    lastSet = set;
+    lastMode = mode;
+    // the player's aim-interface flag bytes
+    {
+        static uint8_t lastFlags[0x54] = {};
+        static uintptr_t lastIface = 0;
+        const uintptr_t iface = LiveAimIface();
+        uintptr_t fp = 0;
+        uint8_t flags[0x54];
+        if (iface && Read(iface + 0x740, &fp) && fp > 0x10000 && ReadBytes(fp, flags, sizeof(flags)))
+        {
+            if (iface == lastIface && g_flagLines < 300)
+            {
+                char line[400];
+                size_t u = 0;
+                line[0] = 0;
+                int nDiff = 0;
+                for (int i = 0; i < 0x54; ++i)
+                    if (flags[i] != lastFlags[i])
+                    {
+                        ++nDiff;
+                        if (u + 16 < sizeof(line))
+                        {
+                            const int w = snprintf(line + u, sizeof(line) - u, " +%X %u->%u", i, lastFlags[i], flags[i]);
+                            u = w > 0 ? std::min(sizeof(line) - 1, u + static_cast<size_t>(w)) : u;
+                        }
+                    }
+                if (nDiff)
+                {
+                    ++g_flagLines;
+                    BPVR_LOG("camera owner watch: aim flags:%s (input set %d, remote %s)", line, set, g_on.load(std::memory_order_relaxed) ? "yes" : "no");
+                }
+            }
+            memcpy(lastFlags, flags, sizeof(flags));
+            lastIface = iface;
+        }
+    }
 }
 
 void SceneBodyCensusStep(); // SCENE BODY CENSUS (below, after the cutscene detection; Diagnostics, off = one setting read)
@@ -27755,6 +29046,7 @@ void HudScaleFrame(bool stereo)
     SceneBodyCensusStep(); // SCENE BODY CENSUS (2026-12-16, Diagnostics): after the mesh hide, whose piece list it copies
     SceneDoubleStep(stereo); // SCENE DOUBLE (2026-12-17): the conversation's stand-in -- found, kept, its head pieces hidden (game.h)
     GameFrame(); // GAME FRAME (2026-12-15 review game-3 S4-2): the game systems on the frames no pose read reaches them
+    RemoteCameraFrame(); // REMOTE CAMERA (2026-12-23): the camera owner watch and the drone / remote camera verdict (stereo.cpp acts on it)
     struct Movie
     {
         uintptr_t obj = 0, core = 0;
@@ -28820,6 +30112,12 @@ void SetEyeTrace(const double eyeRel[3], const double camRel[3])
     memcpy(g_eyeTraceRel, eyeRel, sizeof(g_eyeTraceRel));
     memcpy(g_camTraceRel, camRel, sizeof(g_camTraceRel));
     g_eyeTraceTick = GetTickCount64();
+}
+
+// VIEW CENTRE AIM (2026-12-23, game.h): stereo.cpp's centre eye for Third Person's shots.
+void SetViewCentreAim(const double pos[3], const float right[3], const float fwd[3], const float up[3], const float camFwd[3])
+{
+    ViewCentreAimSet(pos, right, fwd, up, camFwd);
 }
 
 void SetHeadPivot(const double rel[3])
@@ -32347,5 +33645,12 @@ float CurrentSupersampling()
 
 // SHOULDER SIDE: hooks.cpp's pad notes each RB press (to tell RB's swap from an automatic one).
 void RbPressed() { NoteRbPress(); }
+
+// PHOENIX HUD CENSUS (2026-12-23, game.h): FindUiStrings' string reader for phoenixcensus.cpp's one-level string search.
+bool UiStringAt(uintptr_t p, char* out, size_t n) { return ReadUiString(p, out, n); }
+
+// RB WHEEL DETECTION (2026-12-23, game.h; hudcap.cpp): PushedInputContexts for hudcap -- the RB wheel's state object (vtable
+// GRB.exe+4A2B918) is the only code that pushes / pops contexts 0x32 (item wheel) / 0x33 / 0x34 (team orders).
+int InputContextsPushed(int* ids, int* layers, int max) { return PushedInputContexts(ids, layers, max); }
 
 } // namespace bpvr::game
