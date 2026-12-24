@@ -39,8 +39,13 @@ void ServiceReport();
 struct PadState
 {
     unsigned short buttons = 0; // XINPUT_GAMEPAD_* bits
-    unsigned char leftTrigger = 0, rightTrigger = 0;
+    unsigned char leftTrigger = 0, rightTrigger = 0; // on / off (0 or 255): the click, as the game gets them on foot
     float moveX = 0, moveY = 0, turnX = 0, turnY = 0; // -1..1
+    // ANALOG VEHICLE THROTTLE (2026-12-24, settings.h kVehicleAnalogTriggers): the same two triggers' pull, 0..1 (LT / RT as above:
+    // the gun hand's trigger is RT). From the TriggerPull actions; a hand whose pull action isn't bound (custom SteamVR bindings
+    // made before them) gives its click as 0 / 1 and its *Analog flag false. Only the vehicle's triggers use these (hooks.cpp).
+    float leftTriggerPull = 0, rightTriggerPull = 0;
+    bool leftTriggerAnalog = false, rightTriggerAnalog = false;
 };
 // Any thread (the XInput hook). False while there's no SteamVR Input.
 bool GetPad(PadState* out);

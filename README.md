@@ -1246,6 +1246,9 @@ Right column, Attachments, under Grip Slots.
     stick's left / right. The left hand's grip, moved up / down, is RT / LT.
   - Letting go gives the normal sticks back. A hand holding the controls is left to the game's animation, which
     keeps it on the vehicle's own wheel or stick.
+  - **Analog throttle / brake** (2026-12-24, untested): in a vehicle you drive, RT / LT follow how far you pull the triggers
+    (they were on / off), shaped by the profile's "Triggers: ..." rows (dead zone, response curve, start, the RT / LT caps, a
+    pulse fallback). See Versions, "Analog vehicle throttle".
   - **The d-pad drone has a profile of its own** (2026-12-23, untested), switched to as it takes off; the reset
     button's note then says "drone: ...". A new one has Type and Controls on Auto (flight stick) and the other rows
     at the default. It stays in force after the drone until you board a vehicle.
@@ -2058,6 +2061,58 @@ Everything since Beta 1 (2026-12-17); the dated entries below have the details a
   Screens ...).
 - **New defaults:** the author's settings and graphics of 2026-12-23 (configs/defaults-2026-12-23).
 - **AI Tuner 0.4.0** (separate optional version.dll): Behaviour tab, profiles, squad clusters.
+
+### Analog vehicle throttle (2026-12-24, untested)
+User: "are our triggers being utilized as a variable input when driving, or is it 0 or 100 input? If it's just being used as a
+button press please fix that, but if the game ignores the variable amount I'd like you to trace into the vehicle driving system
+and find a way for us to customize how much throttle a trigger press gives". Built (build.ps1, 0 warnings) on branch
+feature/vehicle-throttle, copied beside the game as `dxgi.dll.feature-vehicle-throttle` (not deployed as dxgi.dll), not tested.
+- **The answer: they were on / off.** The mod sent each trigger's click as 0 or 255, in vehicles too. Now, in a vehicle you
+  drive (car, bike, boat, helicopter, plane, the d-pad drone; not a passenger seat), RT / LT carry the trigger's real pull. On
+  foot nothing changes: the triggers stay on / off there (fire, aim, the reload all test them that way).
+- **The game's side** (static trace, FUNCTION_MAP "Analog vehicle throttle"): throttle (RT) and brake / reverse (LT) are read as
+  analog values and passed unthresholded into the vehicle's input module, and the physics' pedals (Havok's analog driver input)
+  take the position as it is. So a half pull should be half throttle. Whether the game's own trigger binding keeps it analog is
+  the one link only a live drive can show: the **throttle probe** logs it (below).
+- **New SteamVR actions:** "Trigger pull - right / left hand" (analog), bound by default to the same trigger as the click. **If
+  you saved your own SteamVR binding for Breakpoint VR, they are not in it**: the vehicle's trigger then stays on / off and the
+  "Triggers: analog" row's note says "pull NOT bound". Fix: SteamVR binding UI, pick the Breakpoint VR default again (or bind
+  "Trigger pull" to the trigger's pull yourself).
+- **Vehicle profile rows** (per vehicle; the drone has its own):
+  - "Triggers: analog throttle / brake" (on). Off = the old on / off triggers.
+  - "Triggers: dead zone" (0.05): pulls below this give nothing. A pull of 0.97 or more counts as full (some controllers never
+    report 1.0), so a full pull always reaches the cap (and the pulse's solid on).
+  - "Triggers: response curve" (1.0): 1 = linear; above 1 gives finer light throttle (2 = a half pull gives a quarter);
+    below 1 comes in quicker.
+  - "Triggers: start at" (0): past the dead zone the output starts here, if the game ignores small values (like the move stick's
+    "skip the game's dead zone").
+  - "Throttle (RT) at a full pull" (1.0) and "Brake / reverse (LT) at a full pull" (1.0): caps; 0.6 = a full pull gives 60%.
+  - "Triggers: pulse (game reads on / off)" (off) and "Triggers: pulse period" (100 ms): the fallback if a half pull drives like
+    a full one. The trigger is switched fully on and off, on for the shaped value's share of each period (a half pull = on half
+    the time). Each on / off lasts at least 35 ms so the game sees it; full pull = solidly on.
+  - The flight stick's collective (left hand up / down) is unchanged, but the pulse applies to it too.
+- Only the virtual pad changes: no game code called, nothing written in the game.
+
+Tests:
+1. Start the game. Expect `trigger pull (left hand): analog (the TriggerPull action is bound)` and the same for the right hand,
+   and the "Triggers: analog throttle / brake" row's note "trigger pull: analog, both hands". "NOT bound" = see the binding fix
+   above.
+2. Drive a car. Pull RT slowly from nothing to full and back, then LT. Expect `vehicle triggers: analog (car) -- dead zone ...`
+   once, then `vehicle triggers: pull LT 0.00 RT 0.50 -> pad LT 0 RT 125 ...` lines as the pull moves (0.50 past the 0.05 dead
+   zone, over 0.05..0.97 = 49% = 125 / 255), and **throttle probe** lines: `throttle probe (car, set 5): sent RT 125 LT 0 (pull
+   0.50 / 0.00) | 0x26 RT ctx 0x4 ... value 0.490 children [...] | 0x25 LT ... | module ... +0xE4 throttle 0.490 +0xE8 brake
+   0.000 ...`
+   (the game may take its own dead zone off, so near, not equal). Send the log: what matters is whether "value" and "+0xE4
+   throttle" follow the pull (analog) or jump between 0 and 1 (on / off).
+3. Feel: hold RT at about half on a straight road. The car should accelerate more gently and settle at a lower top speed than at
+   a full pull. Do the same on a bike, a boat, a helicopter (RT / LT = collective) and a plane, and tell me which ones ignore it.
+4. Tune one vehicle: "Throttle (RT) at a full pull" 0.6 -- a full pull should give about 60% throttle; "Triggers: response curve"
+   2.0 -- the first half of the pull should creep. Another vehicle keeps its own values.
+5. Only if test 2 or 3 shows on / off: turn on "Triggers: pulse", hold RT at half: the throttle should feel like about half (the
+   log's lines then say `(pulse duty 0% / 49%)`, LT / RT). Try 60-150 ms for the period.
+6. On foot nothing should change: fire, aim (LT), the manual reload, the auto-reload block. A passenger seat's triggers are on /
+   off as before (shooting from the seat).
+
 ### Phone rides the forearm, twist only (2026-12-23, untested)
 User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
 my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".

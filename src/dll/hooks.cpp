@@ -244,10 +244,17 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     game::NoteUserCrouchButton((pad.wButtons & XINPUT_GAMEPAD_B) != 0);
     if (!inVehicle && game::RealCrouchPress())
         pad.wButtons |= XINPUT_GAMEPAD_B;
-    if (vr.leftTrigger > pad.bLeftTrigger)
-        pad.bLeftTrigger = vr.leftTrigger;
-    if (vr.rightTrigger > pad.bRightTrigger)
-        pad.bRightTrigger = vr.rightTrigger;
+    // ANALOG VEHICLE THROTTLE (vehicle.cpp TriggerBytes, 2026-12-24; user: "are our triggers being utilized as a variable input when
+    // driving, or is it 0 or 100 input? If it's just being used as a button press please fix that"): in a driven vehicle (the seat
+    // or the drone, not a passenger seat) the triggers are the analog pull shaped by the vehicle profile; else -- on foot, a
+    // passenger, the profile's analog triggers off -- on / off as before.
+    unsigned char vrLt = vr.leftTrigger, vrRt = vr.rightTrigger;
+    if (inVehicle)
+        vehicle::TriggerBytes(vr.leftTriggerPull, vr.rightTriggerPull, vr.leftTriggerAnalog, vr.rightTriggerAnalog, &vrLt, &vrRt);
+    if (vrLt > pad.bLeftTrigger)
+        pad.bLeftTrigger = vrLt;
+    if (vrRt > pad.bRightTrigger)
+        pad.bRightTrigger = vrRt;
     // ADS FROM ALIGNMENT (game.cpp): an eye lined up with the gun's sights holds LT (the game's ADS).
     // (Not with the SHOOTER STANCE: the graph gets the shooter stance instead, game.cpp CustomAdsActive.)
     // (Not in a vehicle: LT / RT are the brake / throttle there.)
@@ -271,6 +278,9 @@ DWORD AddVrPad(DWORD user, XINPUT_STATE* state, DWORD result)
     // VEHICLES (vehicle.cpp): a held steering wheel / handlebars / flight stick sets the sticks (and the collective the
     // triggers) over the above.
     vehicle::ApplyPad(&pad);
+    // ANALOG VEHICLE THROTTLE (vehicle.cpp PulseTriggers, 2026-12-24): the pulse fallback on the final triggers (the profile's
+    // "Triggers: pulse"; nothing unless TriggerBytes shaped them this poll), and the sent values for the logs / the throttle probe.
+    vehicle::PulseTriggers(&pad);
     // SHOULDER SIDE (game.cpp): each RB press is noted, so a side change without one shows as automatic.
     {
         static bool lastRb = false;

@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <unordered_map>
 
 // VEHICLES (vehicle.h). Live 2026-12-10 (helicopter, dirt bike, Humvee): boarding attaches the player to a parent (a
@@ -650,5 +653,230 @@ bool ApplyPad(_XINPUT_GAMEPAD* pad)
     for (int side = 0; side < 2; ++side)
         g_handOn[side].store(on[side], std::memory_order_relaxed);
     return set;
+}
+
+// ==== ANALOG VEHICLE THROTTLE (vehicle.h, settings.h kVehicleAnalogTriggers; 2026-12-24, untested) ====
+// User (2026-12-24): "Also are our triggers being utilized as a variable input when driving, or is it 0 or 100 input? If it's
+// just being used as a button press please fix that, but if the game ignores the variable amount I'd like you to trace into the
+// vehicle driving system and find a way for us to customize how much throttle a trigger press gives".
+// They were on / off: vr_input.cpp sent the trigger's click as 0 or 255. The game's side (static only, FUNCTION_MAP "Analog
+// vehicle throttle"): actions 0x26 (RT, throttle) / 0x25 (LT, brake / reverse) are read as floats by the shared agent input
+// handler GRB.exe+353D2E0, clamped at 0 and copied unthresholded into the vehicle's input module (component +0x5A0, +0xE4 / +0xE8);
+// the physics' driver input class is Havok's analog one (accelerator = the pedal position, unscaled). So the analog pull should
+// give a partial throttle; the throttle probe (game.cpp VehicleThrottleProbe) logs the game's values against ours to prove it, and
+// the PULSE fallback is there if it turns out on / off after all. Everything here is the virtual pad: no game call, no write.
+namespace {
+std::atomic<float> g_sentPull[2] = {}; // [0] LT, [1] RT
+std::atomic<int> g_sentByte[2] = {};
+std::atomic<int> g_shapedByte[2] = {}; // (2026-12-24 review fix) before the pulse: the probe's change test while the pulse runs
+std::atomic<bool> g_sentPulse{false};
+std::atomic<unsigned long long> g_sentMs{0};
+thread_local bool t_shaped = false; // TriggerBytes shaped this poll's triggers (PulseTriggers reads and clears it)
+thread_local bool t_driven = false; // TriggerBytes found a driven vehicle this poll, shaped or not (the analog triggers off)
+thread_local float t_pull[2] = {};
+
+// A driven vehicle: the state current, active (a seat or the drone), and not a passenger seat.
+bool DrivenNow()
+{
+    if (!Fresh() || !g_active.load(std::memory_order_relaxed))
+        return false;
+    const Type t = static_cast<Type>(g_type.load(std::memory_order_relaxed));
+    return t != Type::None && t != Type::Passenger;
+}
+
+// out = 0 at or below the dead zone, else Start + (Max - Start) * t^Curve, t = (pull - dz) / (kTriggerFull - dz). Start >= Max = Max.
+// (2026-12-24 review fix) Top saturation: some controllers report a full trigger pull a little under 1.0 (0.97 or so), which never
+// reached the profile's max and, with the pulse on, never reached the solid 250 -- a held trigger dropped out for 35 ms every
+// second. A pull of kTriggerFull or more now counts as a full pull ("the throttle to answer the trigger").
+constexpr float kTriggerFull = 0.97f;
+float ShapeTrigger(float pull, float maxOut)
+{
+    const float dz = std::clamp(settings::kVehicleTriggerDeadzone, 0.0f, 0.5f);
+    if (!(pull > dz))
+        return 0.0f;
+    float t = std::fmin(1.0f, (pull - dz) / std::fmax(0.01f, kTriggerFull - dz));
+    t = std::pow(t, std::clamp(settings::kVehicleTriggerCurve, 0.25f, 4.0f));
+    const float m = std::clamp(maxOut, 0.0f, 1.0f);
+    const float s = std::clamp(settings::kVehicleTriggerStart, 0.0f, 0.6f);
+    return s >= m ? m : s + (m - s) * t;
+}
+
+unsigned char TriggerByte(float v) { return static_cast<unsigned char>(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f)); }
+
+// THE PULSE (PWM): on for duty x period, off for the rest. Each phase lasts at least kPulseMinMs (the game samples the pad once a
+// frame -- a shorter phase could fall between two polls), the other one stretched to keep the duty; no phase over kPulseMaxMs (a
+// tiny duty would otherwise wait seconds). 250 / 255 and up = solidly on, 0 = off.
+// (2026-12-24 review fix) The phase keeps its START, and its length is recomputed from the CURRENT value on every poll: a pull that
+// changes mid-phase ends the phase as soon as the new length has passed, instead of waiting out up to 1 s of a phase computed for
+// the old duty (a light pull's long off phase delayed a harder pull -- the user wants the throttle to answer the trigger).
+constexpr double kPulseMinMs = 35.0, kPulseMaxMs = 1000.0;
+struct Pulse
+{
+    bool on = false;
+    bool running = false; // a phase is under way (start valid)
+    double start = 0.0;   // when the current phase began
+};
+Pulse g_pulse[2]; // (XInput thread)
+
+double NowMs()
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+unsigned char PulseOne(Pulse& p, unsigned char value, double now)
+{
+    if (value == 0)
+    {
+        p = Pulse{};
+        return 0;
+    }
+    if (value >= 250)
+    {
+        p.on = true; // (solidly on; a drop below continues this on phase from the last solid poll)
+        p.running = true;
+        p.start = now;
+        return 255;
+    }
+    if (!p.running)
+    {
+        p.on = true; // (a fresh pull starts with its on phase)
+        p.running = true;
+        p.start = now;
+        return 255;
+    }
+    // The current phase's length for the value NOW.
+    const double d = value / 255.0;
+    const double period = std::clamp(static_cast<double>(settings::kVehicleThrottlePulseMs), 40.0, 500.0);
+    double onMs = d * period, offMs = (1.0 - d) * period;
+    if (onMs < kPulseMinMs)
+    {
+        offMs *= kPulseMinMs / onMs;
+        onMs = kPulseMinMs;
+    }
+    if (offMs < kPulseMinMs)
+    {
+        onMs *= kPulseMinMs / offMs;
+        offMs = kPulseMinMs;
+    }
+    if (now >= p.start + std::fmin(kPulseMaxMs, p.on ? onMs : offMs))
+    {
+        p.on = !p.on;
+        p.start = now;
+    }
+    return p.on ? 255 : 0;
+}
+} // namespace
+
+bool TriggerBytes(float ltPull, float rtPull, bool analogL, bool analogR, unsigned char* lt, unsigned char* rt)
+{
+    t_shaped = false;
+    t_driven = DrivenNow() && lt && rt;
+    t_pull[0] = ltPull;
+    t_pull[1] = rtPull;
+    if (!t_driven || !settings::kVehicleAnalogTriggers)
+        return false; // (a driven vehicle with the analog triggers off: still noted for the logs and the probe -- the A / B test)
+    *lt = TriggerByte(ShapeTrigger(ltPull, settings::kVehicleBrakeMax));
+    *rt = TriggerByte(ShapeTrigger(rtPull, settings::kVehicleThrottleMax));
+    t_shaped = true;
+    // The profile's trigger rows, logged when they change (20 a session) -- with the pull's source.
+    {
+        static float last[7] = {-1, -1, -1, -1, -1, -1, -1};
+        static int logs = 0;
+        const float now[7] = {settings::kVehicleTriggerDeadzone, settings::kVehicleTriggerCurve, settings::kVehicleTriggerStart,
+                              settings::kVehicleThrottleMax,     settings::kVehicleBrakeMax,     settings::kVehicleThrottlePulse ? 1.0f : 0.0f,
+                              settings::kVehicleThrottlePulseMs};
+        if (memcmp(last, now, sizeof(now)) != 0 && logs < 20)
+        {
+            ++logs;
+            memcpy(last, now, sizeof(now));
+            char pulse[48];
+            if (settings::kVehicleThrottlePulse)
+                snprintf(pulse, sizeof(pulse), "on, %.0f ms period", settings::kVehicleThrottlePulseMs);
+            else
+                snprintf(pulse, sizeof(pulse), "off");
+            BPVR_LOG("vehicle triggers: analog (%s) -- dead zone %.2f, curve %.2f, start %.2f, RT max %.2f, LT max %.2f, pulse %s; pull source LT %s, RT %s",
+                     TypeName(CurrentType()), now[0], now[1], now[2], now[3], now[4], pulse, analogL ? "analog" : "CLICK (pull not bound)",
+                     analogR ? "analog" : "CLICK (pull not bound)");
+        }
+    }
+    return true;
+}
+
+void PulseTriggers(_XINPUT_GAMEPAD* padIn)
+{
+    XINPUT_GAMEPAD* pad = reinterpret_cast<XINPUT_GAMEPAD*>(padIn);
+    const bool shaped = t_shaped, driven = t_driven;
+    t_shaped = t_driven = false;
+    if (!driven || !pad)
+    {
+        g_pulse[0] = g_pulse[1] = Pulse{};
+        return;
+    }
+    const unsigned char before[2] = {pad->bLeftTrigger, pad->bRightTrigger};
+    const bool pulse = shaped && settings::kVehicleThrottlePulse; // (the pulse only on the analog triggers: its row shows with them)
+    if (pulse)
+    {
+        const double now = NowMs();
+        pad->bLeftTrigger = PulseOne(g_pulse[0], before[0], now);
+        pad->bRightTrigger = PulseOne(g_pulse[1], before[1], now);
+    }
+    else
+        g_pulse[0] = g_pulse[1] = Pulse{};
+    const unsigned long long ms = GetTickCount64();
+    g_sentPull[0].store(t_pull[0], std::memory_order_relaxed);
+    g_sentPull[1].store(t_pull[1], std::memory_order_relaxed);
+    g_sentByte[0].store(pad->bLeftTrigger, std::memory_order_relaxed);
+    g_sentByte[1].store(pad->bRightTrigger, std::memory_order_relaxed);
+    g_shapedByte[0].store(before[0], std::memory_order_relaxed);
+    g_shapedByte[1].store(before[1], std::memory_order_relaxed);
+    g_sentPulse.store(pulse, std::memory_order_relaxed);
+    g_sentMs.store(ms, std::memory_order_relaxed);
+    // DIAGNOSTIC (150 lines a session): the pull and what the game gets, when either trigger's value (before the pulse) moves by
+    // 20 / 255 or reaches 0 / 255, at most every 150 ms.
+    static int lastLogged[2] = {-1000, -1000};
+    static unsigned long long lastAt = 0;
+    static int logs = 0;
+    if (logs >= 150 || ms - lastAt < 150)
+        return;
+    bool move = false;
+    for (int i = 0; i < 2; ++i)
+    {
+        const int v = before[i], d = std::abs(v - lastLogged[i]);
+        move = move || d >= 20 || (d > 0 && (v == 0 || v == 255));
+    }
+    if (!move)
+        return;
+    ++logs;
+    lastAt = ms;
+    lastLogged[0] = before[0];
+    lastLogged[1] = before[1];
+    char pulseNote[64] = "";
+    if (pulse)
+        snprintf(pulseNote, sizeof(pulseNote), " (pulse duty %.0f%% / %.0f%%)", before[0] / 2.55, before[1] / 2.55);
+    BPVR_LOG("vehicle triggers: pull LT %.2f RT %.2f -> pad LT %d RT %d%s (%s%s)", t_pull[0], t_pull[1], static_cast<int>(before[0]),
+             static_cast<int>(before[1]), pulseNote,
+             TypeName(CurrentType()), shaped ? "" : "; analog triggers OFF: on / off");
+}
+
+bool SentTriggers(float* ltPull, float* rtPull, int* ltByte, int* rtByte, int* ltShaped, int* rtShaped, bool* pulsing)
+{
+    const unsigned long long t = g_sentMs.load(std::memory_order_relaxed);
+    if (!t || GetTickCount64() - t > 500)
+        return false;
+    if (ltPull)
+        *ltPull = g_sentPull[0].load(std::memory_order_relaxed);
+    if (rtPull)
+        *rtPull = g_sentPull[1].load(std::memory_order_relaxed);
+    if (ltByte)
+        *ltByte = g_sentByte[0].load(std::memory_order_relaxed);
+    if (rtByte)
+        *rtByte = g_sentByte[1].load(std::memory_order_relaxed);
+    if (ltShaped)
+        *ltShaped = g_shapedByte[0].load(std::memory_order_relaxed);
+    if (rtShaped)
+        *rtShaped = g_shapedByte[1].load(std::memory_order_relaxed);
+    if (pulsing)
+        *pulsing = g_sentPulse.load(std::memory_order_relaxed);
+    return true;
 }
 } // namespace bpvr::vehicle

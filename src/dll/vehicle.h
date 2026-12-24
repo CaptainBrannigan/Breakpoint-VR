@@ -86,4 +86,21 @@ bool HandOnControls(int side);
 // XInput thread: the vehicle controls on the pad. True if they set the sticks (the caller skips its own).
 bool ApplyPad(_XINPUT_GAMEPAD* pad);
 
+// ANALOG VEHICLE THROTTLE (2026-12-24, untested; settings.h kVehicleAnalogTriggers; user: "are our triggers being utilized as a
+// variable input when driving, or is it 0 or 100 input? ... find a way for us to customize how much throttle a trigger press
+// gives"). XInput thread (hooks.cpp AddVrPad), only while in a vehicle (the seat or the drone):
+//  - TriggerBytes: the triggers' pull (vr_input.h PadState: 0..1, LT / RT) shaped by the vehicle profile -- dead zone, response
+//    curve, start, RT / LT max -- into the pad's 0..255. False = not for this vehicle (a passenger seat, the state stale, or the
+//    profile's analog triggers off): the caller keeps the old on / off triggers. analogL / analogR: the pull came from the
+//    analog action (logs only).
+//  - PulseTriggers: after ApplyPad (the flight stick's collective included), the PULSE fallback when the profile has it on: each
+//    trigger's final value becomes on / off at that duty cycle. Nothing when off. The virtual pad only: no game call.
+bool TriggerBytes(float ltPull, float rtPull, bool analogL, bool analogR, unsigned char* lt, unsigned char* rt);
+void PulseTriggers(_XINPUT_GAMEPAD* pad);
+// The last values the pad sent in a driven vehicle, the analog triggers on or off (any thread: game.cpp's throttle probe). pulls
+// 0..1, bytes 0..255 (after the pulse); false = none in the last 0.5 s. (2026-12-24 review fix) ltShaped / rtShaped: the bytes
+// BEFORE the pulse (= the sent ones when it is off); pulsing: the pulse changed them this poll.
+bool SentTriggers(float* ltPull, float* rtPull, int* ltByte, int* rtByte, int* ltShaped = nullptr, int* rtShaped = nullptr,
+                  bool* pulsing = nullptr);
+
 } // namespace bpvr::vehicle

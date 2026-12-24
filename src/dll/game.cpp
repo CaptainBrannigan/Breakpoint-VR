@@ -5829,6 +5829,9 @@ const char* const kAgentClassNames[4] = {"none", "motorbike", "car-type", "non-l
 void TextAppendf(std::string& out, const char* fmt, ...); // WRITE INPUT BINDINGS, below
 // The input contexts pushed now: ids (with their layer) up to max; the count, -1 = no input manager, -2 = busy. Below.
 int PushedInputContexts(int* ids, int* layers, int max);
+// ANALOG VEHICLE THROTTLE (2026-12-24): the throttle probe, per frame after vehicle::Frame (WorldFrame). Below, after
+// PushedInputContexts.
+void VehicleThrottleProbe(uintptr_t seat, int actionSet);
 
 // A pointer's offset in GRB.exe's image (0 = not in it).
 unsigned long long ImageRva(uintptr_t p)
@@ -24092,6 +24095,8 @@ void WorldFrame(uintptr_t entity, uintptr_t owner, bool haveGun)
             // data type (once per seat), the driver's input context (at the vehicle input set) -- for Frame's Auto type.
             const vehicle::GameVehicle gameVehicle = VehicleTypeFrame(attached, attached ? parent : 0, attached ? vehKey : 0, actionSet);
             vehicle::Frame(attached, attached ? parent : 0, actionSet, attached ? vehKey : 0, gameVehicle);
+            // ANALOG VEHICLE THROTTLE (2026-12-24): the game's throttle / brake values against what the pad sent (log only).
+            VehicleThrottleProbe(attached ? parent : 0, actionSet);
         }
         // RECORD ANIMATION INPUTS (the dashboard's Diagnostics button): 10 s of every graph input that changes.
         // COVER WATCH (2026-12-11; user found a rock that auto-covers -- facing left of it also swaps the shoulder): the
@@ -25915,6 +25920,202 @@ int PushedInputContexts(int* ids, int* layers, int max)
     if (!Read(mgr + 0x730, &lock1) || (lock1 & 0x7FF00000u) != 0)
         return -2;
     return k;
+}
+
+// ==== ANALOG VEHICLE THROTTLE: THE THROTTLE PROBE (2026-12-24, untested; vehicle.h, FUNCTION_MAP "Analog vehicle throttle") ====
+// User (2026-12-24): "if the game ignores the variable amount I'd like you to trace into the vehicle driving system and find a way
+// for us to customize how much throttle a trigger press gives". The static trace (analysis\vehicle-throttle_*.txt) says the game's
+// own path is analog up to the vehicle's input module; this probe shows it live, in one drive, at two places:
+//  1. THE GAME'S ACTION VALUES: actions 0x26 (RT: throttle; heli collective up) and 0x25 (LT: brake / reverse; collective down),
+//     as Value(mgr, id) GRB.exe+1244B30 sees them -- its lookup GRB.exe+12458A0 walks the pushed layers top-down to the first
+//     context with the action and takes that entry's current binding object (entry +0x10); Value = the float at object +0x30
+//     (object +0x20 the active byte, +0x24 a dword). Vehicle contexts bind both to the composite GRB.exe+487E3A0 (device 3):
+//     its children (list +0x98, u16 count +0xA2; each +0x14 device, +0x20 active, +0x30 value) are logged too -- the pad trigger's
+//     child shows whether the game's trigger binding is analog.
+//  2. THE VEHICLE'S INPUT MODULE: the agent component (VehicleGameClass's, once per seat) +0x5A0 -> the module the shared input
+//     handler GRB.exe+353D2E0 copies its input struct into (iface +0x5C8 = GRB.exe+32C93C0: struct +0x00.. -> module +0x90..):
+//     +0xE4 = struct +0x54 (throttle, from 0x26), +0xE8 = struct +0x58 (brake, 0x25), +0x90 = the move x (steering, 0x1C).
+// Reads only (SEH-guarded Read / ReadVt), the game thread, the manager's lock word checked before and after like
+// PushedInputContexts: no game call, no write, no hook. Every 250 ms in a driven vehicle (vehicle::SentTriggers: the seat or the
+// drone, not a passenger), a line when what we sent or what the game holds moved (16 / 255, 0.05); 150 lines a session (the
+// pulse's lines: their own 50, moved = the bytes before the pulse only).
+// Reading it: pad RT 128 with 0x26 ~0.50 and module +0xE4 ~0.50 = analog end to end (then the driving feel is the physics'); a
+// 0x26 of 0 / 1 at half pulls = the game's pad binding is on / off (use "Triggers: pulse"); 0x26 analog but +0xE4 0 / 1 = a step
+// between them thresholds it (pulse again).
+namespace {
+struct ProbeBinding
+{
+    bool found = false;
+    int ctxId = 0, layer = -1, kids = 0;
+    unsigned long long vt = 0;
+    uint8_t active = 0;
+    uint32_t w24 = 0;
+    float value = 0.0f;
+    struct Kid
+    {
+        unsigned long long vt = 0;
+        int device = -1;
+        uint8_t active = 0;
+        float value = 0.0f;
+    } kid[4];
+};
+
+void ProbeAction(uintptr_t recs, unsigned short nLayers, uint32_t action, ProbeBinding* b)
+{
+    *b = ProbeBinding{};
+    for (int li = std::min<int>(nLayers, 64) - 1; li >= 0; --li)
+    {
+        uintptr_t list = 0;
+        unsigned short n = 0;
+        const uintptr_t rec = recs + 0xC * static_cast<uintptr_t>(li);
+        if (!Read(rec, &list) || !list || !Read(rec + 0xA, &n) || n > 256)
+            continue;
+        for (int ci = static_cast<int>(n) - 1; ci >= 0; --ci)
+        {
+            uintptr_t ctx = 0, binds = 0;
+            int id = 0;
+            unsigned short nb = 0;
+            if (!Read(list + 8 * static_cast<uintptr_t>(ci), &ctx) || ctx < 0x10000 || !Read(ctx + 8, &id) || !Read(ctx + 0x18, &binds) || !binds ||
+                !Read(ctx + 0x22, &nb) || nb > 1024)
+                continue;
+            for (int bi = 0; bi < nb; ++bi)
+            {
+                const uintptr_t entry = binds + 32 * static_cast<uintptr_t>(bi);
+                uint32_t eid = 0;
+                uintptr_t cur = 0, vt = 0;
+                if (!Read(entry, &eid) || eid != action || !Read(entry + 0x10, &cur) || cur < 0x10000)
+                    continue;
+                b->found = true;
+                b->ctxId = id;
+                b->layer = li;
+                if (ReadVt(cur, &vt))
+                    b->vt = ImageRva(vt);
+                Read(cur + 0x20, &b->active);
+                Read(cur + 0x24, &b->w24);
+                Read(cur + 0x30, &b->value);
+                uintptr_t kids = 0;
+                unsigned short nk = 0;
+                if (b->vt == 0x487E3A0 && Read(cur + 0x98, &kids) && kids && Read(cur + 0xA2, &nk) && nk <= 64)
+                    for (int k = 0; k < nk && b->kids < 4; ++k)
+                    {
+                        uintptr_t c = 0, cvt = 0;
+                        if (!Read(kids + 8 * static_cast<uintptr_t>(k), &c) || c < 0x10000)
+                            continue;
+                        ProbeBinding::Kid& kd = b->kid[b->kids++];
+                        if (ReadVt(c, &cvt))
+                            kd.vt = ImageRva(cvt);
+                        Read(c + 0x14, &kd.device);
+                        Read(c + 0x20, &kd.active);
+                        Read(c + 0x30, &kd.value);
+                    }
+                return;
+            }
+        }
+    }
+}
+
+std::string ProbeText(const char* name, const ProbeBinding& b)
+{
+    if (!b.found)
+        return std::string(name) + " not in a pushed context";
+    std::string s;
+    TextAppendf(s, "%s ctx 0x%X (layer %d) obj GRB.exe+%llX act %u +24 %08X value %.3f", name, b.ctxId, b.layer, b.vt, static_cast<unsigned>(b.active),
+                b.w24, b.value);
+    for (int k = 0; k < b.kids; ++k)
+        TextAppendf(s, "%s[GRB.exe+%llX dev %d act %u %.3f]", k ? " " : " children ", b.kid[k].vt, b.kid[k].device, static_cast<unsigned>(b.kid[k].active),
+                    b.kid[k].value);
+    return s;
+}
+} // namespace
+
+void VehicleThrottleProbe(uintptr_t seat, int actionSet)
+{
+    // (2026-12-24 review fix) Two budgets: the pulse's lines (its bytes flip every phase) no longer use up the analog A / B run's.
+    static int logs = 0, pulseLogs = 0;
+    static unsigned long long nextAt = 0, compRetryAt = 0;
+    static uintptr_t compSeat = 0, comp = 0;
+    static int lastByte[2] = {-1000, -1000};
+    static float lastGame[2] = {-9.0f, -9.0f}, lastModule[2] = {-9.0f, -9.0f};
+    if (logs >= 150 && pulseLogs >= 50)
+        return;
+    float pull[2] = {};
+    int sent[2] = {}, shaped[2] = {};
+    bool pulsing = false;
+    if (actionSet < 5 || actionSet > 8 || // (4 = a passenger: nothing sent analog there)
+        !vehicle::SentTriggers(&pull[0], &pull[1], &sent[0], &sent[1], &shaped[0], &shaped[1], &pulsing))
+    {
+        compSeat = comp = 0; // (2026-12-24 review fix) off the vehicle: forget its agent (a later seat at the same address re-resolves)
+        return;
+    }
+    if (pulsing ? pulseLogs >= 50 : logs >= 150)
+        return;
+    const unsigned long long now = GetTickCount64();
+    if (now < nextAt)
+        return;
+    nextAt = now + 250;
+    // (2026-12-24 review fix) The cached agent still one of the agent classes (a freed / reused component re-resolves).
+    bool compStale = false;
+    if (comp && seat == compSeat)
+    {
+        uintptr_t cvt = 0;
+        const unsigned long long crva = ReadVt(comp, &cvt) ? ImageRva(cvt) : 0ull;
+        compStale = crva != kAgentMotorbikeVt && crva != kAgentLandVt && crva != kAgentNonLandVt;
+    }
+    // The vehicle's agent component, once per seat (again every 2 s while not found; none for the d-pad drone: no seat).
+    if (seat != compSeat || compStale || (seat && !comp && now >= compRetryAt))
+    {
+        compSeat = seat;
+        comp = 0;
+        compRetryAt = now + 2000;
+        if (seat)
+        {
+            VehicleClassRead r;
+            VehicleGameClass(seat, &r, nullptr);
+            comp = r.comp;
+        }
+    }
+    uintptr_t mgr = 0, vt = 0, recs = 0;
+    uint32_t lock0 = 0, lock1 = 0;
+    unsigned short nLayers = 0;
+    if (!Read(Base() + kInputMgrGlobal, &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != Base() + kInputMgrVtable)
+        return;
+    if (!Read(mgr + 0x730, &lock0) || (lock0 & 0x7FF00000u) != 0 || !Read(mgr + 0x718, &recs) || !recs || !Read(mgr + 0x722, &nLayers))
+        return;
+    ProbeBinding b26, b25;
+    ProbeAction(recs, nLayers, 0x26, &b26);
+    ProbeAction(recs, nLayers, 0x25, &b25);
+    if (!Read(mgr + 0x730, &lock1) || (lock1 & 0x7FF00000u) != 0)
+        return; // (a writer came in: the next sample)
+    uintptr_t inputModule = 0, mvt = 0;
+    float throttle = -1.0f, brake = -1.0f, steer = 0.0f;
+    bool haveModule = false;
+    if (comp && Read(comp + 0x5A0, &inputModule) && inputModule >= 0x10000 && ReadVt(inputModule, &mvt))
+        haveModule = Read(inputModule + 0xE4, &throttle) && Read(inputModule + 0xE8, &brake) && Read(inputModule + 0x90, &steer);
+    // (2026-12-24 review fix) The change test on the bytes BEFORE the pulse; while the pulse runs the game's values flip with each
+    // phase, so only the shaped bytes count then (the line still shows both, sampled at this moment of the pulse).
+    const bool moved = std::abs(shaped[0] - lastByte[0]) >= 16 || std::abs(shaped[1] - lastByte[1]) >= 16 ||
+                       (!pulsing && (std::fabs(b25.value - lastGame[0]) >= 0.05f || std::fabs(b26.value - lastGame[1]) >= 0.05f ||
+                                     (haveModule && (std::fabs(brake - lastModule[0]) >= 0.05f || std::fabs(throttle - lastModule[1]) >= 0.05f))));
+    if (!moved)
+        return;
+    lastByte[0] = shaped[0];
+    lastByte[1] = shaped[1];
+    lastGame[0] = b25.value;
+    lastGame[1] = b26.value;
+    lastModule[0] = brake;
+    lastModule[1] = throttle;
+    ++(pulsing ? pulseLogs : logs);
+    char mod[160];
+    if (haveModule)
+        snprintf(mod, sizeof(mod), "module %p (GRB.exe+%llX) +0xE4 throttle %.3f +0xE8 brake %.3f +0x90 steer %.3f", reinterpret_cast<void*>(inputModule),
+                 ImageRva(mvt), throttle, brake, steer);
+    else
+        snprintf(mod, sizeof(mod), "no module (%s)", !seat ? "no seat: the drone" : !comp ? "no vehicle agent found" : "agent +0x5A0 unreadable");
+    char pulseNote[64] = "";
+    if (pulsing)
+        snprintf(pulseNote, sizeof(pulseNote), " PULSE of RT %d LT %d", shaped[1], shaped[0]);
+    BPVR_LOG("throttle probe (%s, set %d): sent RT %d LT %d%s (pull %.2f / %.2f) | %s | %s | %s", vehicle::TypeName(vehicle::CurrentType()), actionSet,
+             sent[1], sent[0], pulseNote, pull[1], pull[0], ProbeText("0x26 RT", b26).c_str(), ProbeText("0x25 LT", b25).c_str(), mod);
 }
 
 // WRITE INPUT BINDINGS (settings.h; the Diagnostics button): the manager's contexts -- the pushed layers (mgr+0x718, u16 count
