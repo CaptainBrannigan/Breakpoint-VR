@@ -2078,8 +2078,13 @@ dxgi.dll.feature-pistol-grip (rename it to dxgi.dll to try it; the game's dxgi.d
   switches it to the two-handed line or the weapon-hand-only mode; the pistol keeps its one-handed answer ("Calibrated
   aim one-handed too", or the weapon profile's hold). Its grip box stays on the pistol (not moved out to the calibrated
   handguard point). The calibration button refuses a pistol ("a pistol can't calibrate -- draw a long gun").
-- **Not changed:** long guns (two-handed turn, Gunstock Calibration), the pistol-grip hand switch ("Grab the pistol grip to
-  switch hands" -- a deliberate hand swap, not aim), magazines, attachments. Third Person and the drone never ran the
+- **Hand switch only when the gun hand lets go** (user: "only allow a primary grip to switch if the current primary grip
+  is not held, otherwise for pistols we secondary grip without changing the aim"): "Grab the pistol grip to switch hands"
+  now takes the gun only while the weapon hand's own grip button is released. With the weapon hand still holding its grip,
+  the off hand's grab on a pistol's grip cups it (the two-handed grip, aim unchanged), and on a long gun's pistol grip it
+  does nothing (logged: `hand switch: not taken -- the gun hand is holding its grip`). On a pistol the two boxes (support
+  point and pistol grip) can overlap: inside both, with the gun hand let go, the nearer centre decides switch or cup.
+- **Not changed:** long guns (two-handed turn, Gunstock Calibration), magazines, attachments. Third Person and the drone never ran the
   two-handed grip. Shots, the aim ray and the optics follow the gun, so they follow this too.
 - **Settings:** none added. "Two-handed grip (off-hand grip)"'s note now reads "wb-HandLeft; pistols: aim kept".
 - **Log lines (bpvr.log):**

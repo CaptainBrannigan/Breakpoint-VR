@@ -25492,31 +25492,53 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             if (pressEdge[off] && usable && !magBusy && !attachBusy)
             {
                 // WEAPON PROFILES: the off hand inside the secondary grip box (it replaced the barrel line's radius / reach).
-                const bool onBarrel = InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].grab);
-                s.twoHanded = onBarrel;
-                if (onBarrel)
-                    TakePress(s, off, kByTwoHanded); // (PRESS ARBITRATION)
+                const bool inSupport = InGunBox(s.gunBoxCenter[1], s.gunBoxQ[1], settings::kGripBoxSizeCm, s.target[off].grab);
                 float d[3];
                 for (int k = 0; k < 3; ++k)
                     d[k] = s.target[off].grab[k] - s.gunBoxCenter[1][k];
-                BPVR_LOG("two-handed grip: %s (%s hand %.1f cm from the grip box's centre)%s", onBarrel ? "ON" : "not in the grip box",
-                         off ? "right" : "left", std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f,
-                         onBarrel && s.gunPistol ? " -- a PISTOL: the off hand only cups it, the aim stays the weapon hand's (PISTOL GRIP)" : "");
-                // LEFT-HAND SWITCHING (settings::kGripSwitchHands): not on the support grip but on the gun's pistol grip --
-                // the off hand takes the gun: the game's shoulder swap makes it the gun hand.
-                if (!onBarrel && settings::kGripSwitchHands && HandSwitchActive() && s.gunGripValid)
+                const float dSupportCm = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f;
+                // The off hand on the gun's pistol grip (LEFT-HAND SWITCHING's box).
+                bool inPistolGrip = false;
+                float dPgCm = -1.0f;
+                if (s.gunGripValid)
                 {
                     const Xf root = XfOf(s.gunRoot, s.gunRoot + 3);
                     float pg[3];
                     QuatRotate(root.q, s.gunGrip, pg);
+                    float dd = 0.0f;
                     for (int k = 0; k < 3; ++k)
-                        pg[k] += root.p[k];
-                    static const float kPistolGripBoxCm[3] = {9.0f, 12.0f, 14.0f};
-                    if (InGunBox(pg, root.q, kPistolGripBoxCm, s.target[off].grab))
                     {
-                        TakePress(s, off, kByPistolGrip); // (PRESS ARBITRATION: before the switch -- `off` is this press's hand)
-                        SetGunHand(off, "the off hand took the pistol grip");
+                        pg[k] += root.p[k];
+                        dd += (s.target[off].grab[k] - pg[k]) * (s.target[off].grab[k] - pg[k]);
                     }
+                    dPgCm = std::sqrt(dd) * 100.0f;
+                    static const float kPistolGripBoxCm[3] = {9.0f, 12.0f, 14.0f};
+                    inPistolGrip = InGunBox(pg, root.q, kPistolGripBoxCm, s.target[off].grab);
+                }
+                // SWITCH ONLY WHEN THE GUN HAND LETS GO (2026-12-24, user: "Perhaps only allow a primary grip to switch if the
+                // current primary grip is not held, otherwise for pistols we secondary grip without changing the aim"): the off
+                // hand's press on the pistol grip takes the gun only while the weapon hand's own grip is released. With the weapon
+                // hand still holding, a pistol's pistol grip is cupped instead (the two-handed grip, aim kept by PISTOL GRIP) and a
+                // long gun's is ignored. A pistol's two boxes sit ~13 cm apart and can overlap: inside both, the nearer centre wins.
+                const bool gunHandHolding = s.gripNow[wside];
+                const bool switchWanted = inPistolGrip && settings::kGripSwitchHands && HandSwitchActive() && !gunHandHolding &&
+                                          (!inSupport || (s.gunPistol && dPgCm >= 0.0f && dPgCm < dSupportCm));
+                const bool onBarrel = !switchWanted && (inSupport || (s.gunPistol && inPistolGrip && gunHandHolding));
+                s.twoHanded = onBarrel;
+                if (onBarrel)
+                    TakePress(s, off, kByTwoHanded); // (PRESS ARBITRATION)
+                BPVR_LOG("two-handed grip: %s (%s hand %.1f cm from the grip box's centre, %.1f cm from the pistol grip; gun hand %s)%s",
+                         onBarrel ? "ON" : (switchWanted ? "no -- switching hands" : "not in the grip box"), off ? "right" : "left", dSupportCm,
+                         dPgCm, gunHandHolding ? "holding its grip" : "grip released",
+                         onBarrel && s.gunPistol ? " -- a PISTOL: the off hand only cups it, the aim stays the weapon hand's (PISTOL GRIP)" : "");
+                if (inPistolGrip && !switchWanted && !onBarrel && gunHandHolding && settings::kGripSwitchHands)
+                    BPVR_LOG("hand switch: not taken -- the gun hand is holding its grip (let it go to switch hands)");
+                // LEFT-HAND SWITCHING (settings::kGripSwitchHands): the off hand takes the gun: the game's shoulder swap makes it
+                // the gun hand.
+                if (switchWanted)
+                {
+                    TakePress(s, off, kByPistolGrip); // (PRESS ARBITRATION: before the switch -- `off` is this press's hand)
+                    SetGunHand(off, "the off hand took the pistol grip (the gun hand had let go)");
                 }
             }
             else if ((!grip || !usable) && s.twoHanded)

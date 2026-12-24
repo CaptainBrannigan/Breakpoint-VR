@@ -11806,6 +11806,13 @@ slot cross-check is reads only, through hudsrc's existing SEH-safe Resolve). No 
   `IkShared::gunPistol` = (HL.y - HR.y < 10 cm) || (|HL - HR| < 12 cm); hysteresis: stays a pistol while < 12 cm ahead || < 14 cm
   span; reset (entry thresholds) on every new gun entity; false without wb-HandLeft (no two-handed grip there anyway). The _SYM bones
   (gun in the left hand) mirror x only, so y and the distance are unchanged. `gunPistolAheadCm` / `gunPistolSpanCm` for the log.
+- **Hand switch gated on the gun hand's grip** (2026-12-24 follow-up, user: "only allow a primary grip to switch if the current
+  primary grip is not held, otherwise for pistols we secondary grip without changing the aim"; IkFrame's off-hand press block):
+  `switchWanted = inPistolGrip && kGripSwitchHands && HandSwitchActive() && !s.gripNow[wside] && (!inSupport || (gunPistol &&
+  dPg < dSupport))`; `onBarrel (= s.twoHanded) = !switchWanted && (inSupport || (gunPistol && inPistolGrip && s.gripNow[wside]))`.
+  So: gun hand holding -> a pistol's pistol grip is cupped (two-handed, aim kept), a long gun's is ignored (log "hand switch: not
+  taken"); gun hand released -> switch, and on a pistol inside both boxes the nearer centre decides. The press log line now gives
+  both distances and the gun hand's grip state.
   StaticGripFrame's `notPistol` ("Gunstock calibration on every gun") now uses the same flag.
 - **Hook** (`ApplyPoseEdits` point 6, gun drive): `twoHand` (the off hand holds the gun) is unchanged and still drives HANDS ON THE
   GUN's off hand and the off-hand re-solve onto wb-HandLeft. New `twoHandAim = twoHand && !gunPistol` gates the two-handed QFromTo
