@@ -32,7 +32,8 @@ struct Box
 // system: a box's overlays are made only while "Show grip slots" is on and the box is valid -- a slot of priority 0 never is --
 // and every one is destroyed when the view is turned off.)
 // (2026-12-15 batch 3: + the NVG grab's box on the goggles, last -> 19; game.cpp BodySlotsFrame's static_assert checks it.)
-constexpr int kBoxes = 19; // settings::kSlotCount, the weapon's magazine box and secondary grip box, the 5 attachment sockets, the NVG grab
+constexpr int kBoxes = 24; // settings::kSlotCount, the weapon's magazine box and secondary grip box, the 5 attachment sockets, the NVG grab,
+                           // (2026-12-24) the reload mechanism's 5 boxes (handle / slide, bolt catch / slide stop, feed cover, belt, tray)
 
 void Publish(const Box boxes[kBoxes]);                                  // game thread, every frame while the view is on
 void Start(::vr::IVROverlay* overlay, ::vr::IVRCompositor* compositor); // worker thread, after VR_Init

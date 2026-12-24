@@ -824,10 +824,22 @@ inline int kSlotEdit = 0;            // the dashboard's slot selector (which slo
 // (2026-12-23, DASHBOARD REORGANISED; user: "Make the NVG settings appear only when the NVG grip box is selected in Grip Slots")
 // kSlotCount + 2 = the NVG grab box: the NVG grab rows show only with it selected (settings.cpp EntryVisible). Appended.
 constexpr int kSlotEditNvg = kSlotCount + 2;
+// (2026-12-24, user: "These mechanics all need grip boxes, and attachments need to add their grip boxes to the list so I can
+// manually select them as well") Appended: the reload mechanism's 5 boxes (kMechBox*), then the 5 attachment sockets' boxes
+// (kAttachBox*; picking one also selects it in Attachments). All per weapon.
+constexpr int kSlotEditMech0 = kSlotCount + 3;
+constexpr int kSlotEditAttach0 = kSlotEditMech0 + 5;
 inline const char* const kSlotEditNames[] = {"Left stomach", "Right stomach", "Left chest", "Right chest", "Left hip", "Right hip",
                                              "Left shoulder", "Right shoulder", "Magazine pouch", "Left hip rear", "Right hip rear",
-                                             "Gun: magazine box (this gun)", "Gun: grip box (this gun)", "NVG grab box"};
-static_assert(sizeof(kSlotEditNames) / sizeof(kSlotEditNames[0]) == kSlotCount + 3, "the slots, the gun's two boxes, the NVG grab box");
+                                             "Gun: magazine box (this gun)", "Gun: grip box (this gun)", "NVG grab box",
+                                             "Gun: charging handle / slide (this gun)", "Gun: bolt catch / slide stop (this gun)",
+                                             "Gun: feed cover (this gun)", "Gun: belt (this gun)", "Gun: feed tray (this gun)",
+                                             "Attachment: scope (this gun)", "Attachment: side rail (this gun)",
+                                             "Attachment: underbarrel / foregrip (this gun)", "Attachment: muzzle device (this gun)",
+                                             "Attachment: stock (this gun)"};
+static_assert(sizeof(kSlotEditNames) / sizeof(kSlotEditNames[0]) == kSlotEditAttach0 + 5,
+              "the slots, the gun's two boxes, the NVG grab box, the 5 mechanism boxes, the 5 attachment boxes");
+constexpr int kSlotEditLast = kSlotEditAttach0 + 4;
 // MOVABLE ATTACHMENTS (2026-12-14, v0.1; game.cpp ATTACHMENTS; user: "if a player grabs the grip box of an attachment
 // wherever they move that socket to becomes that rifle's new attachment point. On rails only allows forward/backward
 // movement from the current position, free allows any position"). With kAttachMove on, each attachment socket the gun
@@ -842,6 +854,11 @@ inline bool kAttachMove = false;
 inline int kAttachEdit = 0;
 inline float kAttachOffCm[kAttachCount][3] = {};
 inline float kAttachRotDeg[kAttachCount][3] = {}; // per weapon: pitch / yaw / roll about the socket, the gun's axes
+// ATTACHMENT BOXES (2026-12-24; Grip Slots' "Slot" list, kSlotEditAttach0 + n; per weapon "AttachBox..."): each socket's grab box
+// -- for moving it (Move attachments on) and for its action (off) -- offset from the socket (cm, the gun's frame) and sized
+// (was the fixed {7,14,8} {7,12,7} {7,12,10} {6,14,6} {8,16,12}).
+inline float kAttachBoxOffCm[kAttachCount][3] = {};
+inline float kAttachBoxSizeCm[kAttachCount][3] = {{7, 14, 8}, {7, 12, 7}, {7, 12, 10}, {6, 14, 6}, {8, 16, 12}};
 inline bool kAttachLock[kAttachCount][6] = {{false, false, false, true, true, true}, {false, false, false, true, true, true},
                                             {false, false, false, true, true, true}, {false, false, false, true, true, true},
                                             {false, false, false, true, true, true}};
@@ -1058,7 +1075,17 @@ inline int kReloadMechKind = 0;
 inline char gMechKindNote[96] = "0 auto";
 inline bool kReloadMechChamber = true;  // an empty gun's new magazine fires only after the handle is racked / the bolt catch pressed
 inline bool kReloadMechBoltLock = true; // the bolt (AR / side cocking / pistol slide) drawn locked back while the gun is empty
-inline float kReloadMechBoxCm = 6.0f;   // the mechanism grab boxes' size (cm)
+// MECHANISM BOXES (2026-12-24, user: "These mechanics all need grip boxes"): per weapon (settings.cpp PerWeapon "MechBox..."),
+// picked in Grip Slots' "Slot" list (kSlotEditMech0 + n) and drawn with "Show grip slots". The offset (cm, the gun's frame: right /
+// forward along the barrel / up) moves the box from where the mechanism puts it (the handle where it is now, the cover's rear as it
+// turns, the hanging belt's end); the size is its width / depth / height (a pistol's slide box x 1.3; a box with nothing pending
+// takes presses only inside half of it, as before). Replaces the one global "Mechanism grab box" size (6 cm).
+// (The 5th, the feed tray, is where a held belt is let go to place it -- the cover open.)
+constexpr int kMechBoxCount = 5;
+inline const char* const kMechBoxNames[kMechBoxCount] = {"Charging handle / slide", "Bolt catch / slide stop", "Feed cover", "Belt",
+                                                         "Feed tray (place the belt)"};
+inline float kMechBoxOffCm[kMechBoxCount][3] = {};
+inline float kMechBoxSizeCm[kMechBoxCount][3] = {{6, 6, 6}, {4.2f, 4.2f, 4.2f}, {6, 6, 6}, {6, 6, 6}, {7.8f, 7.8f, 7.8f}};
 inline float kReloadMechTravel = 1.0f;  // x the built-in handle / bolt travel (AR 7, AK 9, belt 8, side 7, pistol 3.5 cm)
 inline float kReloadMechChamberPct = 80.0f; // a pull past this share of the travel, then let go = racked
 inline float kReloadMechCoverDeg = 75.0f;   // the belt-fed feed cover's open angle

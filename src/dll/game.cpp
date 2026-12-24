@@ -2178,6 +2178,14 @@ struct IkShared
     float attachQ[4] = {0, 0, 0, 1};
     int attachHeld = -1, attachHover = -1;
     unsigned long long attachTick = 0;
+    // MECHANISM BOXES (2026-12-24; ReloadMechFrame -> BodySlotsFrame's view): the reload mechanism's 4 boxes (character frame, the gun's
+    // rotation; settings::kMechBoxNames order), whether each exists on this gun / takes a press now, the held / hovered one.
+    float mechCenter[settings::kMechBoxCount][3] = {};
+    float mechSize[settings::kMechBoxCount][3] = {}; // (cm, as drawn: the per-weapon size x the kind's scale)
+    bool mechValid[settings::kMechBoxCount] = {}, mechLive[settings::kMechBoxCount] = {};
+    float mechQ[4] = {0, 0, 0, 1};
+    int mechHeld = -1, mechHover = -1;
+    unsigned long long mechTick = 0;
     // ATTACHMENT ACTIONS (2026-12-15 batch 3): this frame's attachment boxes are action boxes (Move attachments off: a grip runs the
     // attachment's action) rather than drag boxes.
     bool attachActBoxes = false;
@@ -2223,7 +2231,7 @@ std::mutex g_ikMutex;
 IkShared g_ik;
 // MOVABLE ATTACHMENTS (AttachApply / AttachFrame below): the sockets by bone name CRC32 and their grab boxes (cm).
 constexpr uint32_t kAttachHash[settings::kAttachCount] = {0x63E0810Eu, 0xC52894E4u, 0x8AB836E2u, 0xCB9CE76Du, 0x287982BDu};
-constexpr float kAttachBoxCm[settings::kAttachCount][3] = {{7, 14, 8}, {7, 12, 7}, {7, 12, 10}, {6, 14, 6}, {8, 16, 12}};
+// (2026-12-24: the grab boxes' sizes are per weapon now -- settings::kAttachBoxSizeCm, offset by kAttachBoxOffCm; Grip Slots' list)
 // In the hands: the game holds the gun on its in-hand weapon bone (found by hash; any bone when the hash is missing).
 bool GunInHand(const IkShared& s, int bone) { return bone >= 0 && (s.gunInHandBone < 0 || bone == s.gunInHandBone); }
 
@@ -7620,8 +7628,19 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     if (!slotsView && !attachView)
         return;
     // THE VIEW (slotview.cpp): each box into the world (player + character rotation), then tracking space.
-    static_assert(slotview::kBoxes == settings::kSlotCount + 2 + settings::kAttachCount + 1,
-                  "one view box per slot, the weapon's two, the attachments, the NVG grab's");
+    static_assert(slotview::kBoxes == settings::kSlotCount + 2 + settings::kAttachCount + 1 + settings::kMechBoxCount,
+                  "one view box per slot, the weapon's two, the attachments, the NVG grab's, the reload mechanism's");
+    // (2026-12-24) Picking an attachment's box in Grip Slots' "Slot" list selects that attachment in Attachments too (on the change
+    // only: Attachments' own selector still works while the list stays there).
+    {
+        static int lastSlotEdit = -1;
+        if (settings::kSlotEdit != lastSlotEdit)
+        {
+            lastSlotEdit = settings::kSlotEdit;
+            if (lastSlotEdit >= settings::kSlotEditAttach0 && lastSlotEdit < settings::kSlotEditAttach0 + settings::kAttachCount)
+                settings::kAttachEdit = lastSlotEdit - settings::kSlotEditAttach0;
+        }
+    }
     int hover[2] = {-1, -1};
     for (int side = 0; side < 2; ++side)
         if (s.target[side].valid)
@@ -7679,7 +7698,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         const double world[3] = {r[0], r[1], r[2]};
         b.valid = stereo::WorldToTrackingRel(world, q, b.pos, b.rot);
         for (int k = 0; k < 3; ++k)
-            b.size[k] = kAttachBoxCm[i][k] * 0.01f;
+            b.size[k] = settings::kAttachBoxSizeCm[i][k] * 0.01f;
         // (ATTACHMENT ACTIONS: held while its action runs -- AttachActionFrame's)
         const bool running = s.attachActBoxes && g_attachActRunning.load(std::memory_order_relaxed) == i;
         b.state = s.attachHeld == i || running                         ? slotview::kHeld
@@ -7710,6 +7729,27 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                       : settings::kSlotEdit == settings::kSlotEditNvg                                      ? slotview::kEdited
                                                                                                            : slotview::kReady;
         }
+    }
+    // MECHANISM BOXES (2026-12-24): the reload mechanism's boxes while fresh (ReloadMechFrame, the gun in the hands) -- every box the
+    // gun has, live or not (one that takes no press now drawn as off), so each can be found and placed.
+    for (int i = 0; i < settings::kMechBoxCount; ++i)
+    {
+        slotview::Box& b = boxes[settings::kSlotCount + 2 + settings::kAttachCount + 1 + i];
+        if (!slotsView || !s.mechValid[i] || !s.mechTick || nowTick - s.mechTick > 250)
+            continue;
+        float r[3], q[4];
+        QuatRotate(frameRot, s.mechCenter[i], r);
+        QuatMul(frameRot, s.mechQ, q);
+        NormalizeQuat(q);
+        const double world[3] = {r[0], r[1], r[2]};
+        b.valid = stereo::WorldToTrackingRel(world, q, b.pos, b.rot);
+        for (int k = 0; k < 3; ++k)
+            b.size[k] = s.mechSize[i][k] * 0.01f;
+        b.state = s.mechHeld == i                                   ? slotview::kHeld
+                  : s.mechHover == i                                ? slotview::kHover
+                  : settings::kSlotEdit == settings::kSlotEditMech0 + i ? slotview::kEdited
+                  : s.mechLive[i]                                   ? slotview::kReady
+                                                                    : slotview::kOff;
     }
     slotview::Publish(boxes);
 }
@@ -8651,7 +8691,10 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     // THE GAME RELOADED ON ITS OWN (X with its animation, or any reload but our seat): the rounds in the gun rose with no seat of ours
     // in the last 3 s -- its clip racked it. (2026-12-24 fix: any rise of GunRoundsTotal, not only back from exactly 0 + 0 -- a game
     // reload with rounds left kept the pending steps, the trigger held until a weapon switch.)
-    if (haveRounds && m.lastTotal >= 0 && total > m.lastTotal && (!m.seatAt || now - m.seatAt > 3000))
+    // (2026-12-24, live: "The m4 had no extra steps") Not while OUR manual reload is under way (the magazine out / a new one in the
+    // hand): the game's reload the drop asks for refills the gun about a second in, before the seat -- that rise is ours, and it
+    // cleared the chambering the empty pull had set (09:59:15 0 -> 30, the seat at 09:59:17).
+    if (haveRounds && m.lastTotal >= 0 && total > m.lastTotal && (!m.seatAt || now - m.seatAt > 3000) && seated)
     {
         char why[96];
         snprintf(why, sizeof(why), "the rounds in the gun rose %d -> %d without our seat (the game's own reload)", m.lastTotal, total);
@@ -8715,7 +8758,11 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     auto CoverHandDeg = [&](const float hg[3]) {
         return std::atan2(hg[2] - m.coverRest[2], -(hg[1] - m.coverRest[1])) * 57.29578f;
     };
-    const float box = std::clamp(settings::kReloadMechBoxCm, 3.0f, 15.0f);
+    // MECHANISM BOXES (2026-12-24): each box's size per weapon (cm; Grip Slots' "Gun: ..." entries), the kind's scale on top below.
+    auto boxSizeCm = [&](int which, float scale, float out[3]) {
+        for (int k = 0; k < 3; ++k)
+            out[k] = std::clamp(settings::kMechBoxSizeCm[which][k], 2.0f, 30.0f) * scale;
+    };
     const bool handleKind = kind != kMechPistol;
     const int pullBone = handleKind ? m.handle : m.carrier; // (the part the hand pulls: the pistol's slide itself)
     // The boxes (the gun's frame): the handle's (where it is now), the bolt catch / slide stop, the cover's rear, the hanging belt's end.
@@ -8763,12 +8810,45 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         }
     for (int k = 0; k < 3; ++k)
         beltBox[k] = chainTarget[4][k];
+    // MECHANISM BOXES (2026-12-24, user: "These mechanics all need grip boxes"): each box moved by its per-weapon offset (cm, the gun's
+    // frame) -- the place the mechanism computes is the start; the offset puts the box where this gun's part really is.
+    {
+        float* const boxesG[settings::kMechBoxCount] = {handleBox, catchBox, coverBox, beltBox, trayBox};
+        for (int i = 0; i < settings::kMechBoxCount; ++i)
+            for (int k = 0; k < 3; ++k)
+                boxesG[i][k] += settings::kMechBoxOffCm[i][k] * 0.01f;
+    }
     // (2026-12-24 review 2: the AR's catch only with a wb-Magwell, as `rackable` -- without one its box sat at the gun frame's
     // origin, the stock's rear by the shoulder, and took chest-slot / pouch presses with the AR kind forced on such a gun.)
     const bool catchLive = ((kind == kMechAr && m.haveMagwell) || kind == kMechPistol) && m.boltLocked && seated && feed; // (2026-12-24 fix: feed, not mag > 0)
     const bool coverLive = kind == kMechBelt && m.cover >= 0;
     const bool beltLive = kind == kMechBelt && m.chain[4] >= 0 && !m.beltPlaced && seated && m.chainRestAt;
     const bool handFree = !g_mrHandHasMag;
+    // MECHANISM BOXES (2026-12-24): this frame's boxes to the slot view (BodySlotsFrame) -- every box this gun's mechanism has, whether
+    // it takes a press now, the one the off hand is in, the held one.
+    if (usable)
+    {
+        const float* const boxesG[settings::kMechBoxCount] = {handleBox, catchBox, coverBox, beltBox, trayBox};
+        const bool beltGun = kind == kMechBelt && m.chain[4] >= 0;
+        const bool has[settings::kMechBoxCount] = {pullBone >= 0, (kind == kMechAr && m.haveMagwell) || kind == kMechPistol,
+                                                   kind == kMechBelt && m.cover >= 0, beltGun, beltGun};
+        const bool live[settings::kMechBoxCount] = {pullBone >= 0 && seated, catchLive, coverLive, beltLive, m.held == kHeldBelt};
+        memcpy(s.mechQ, root.q, sizeof(s.mechQ));
+        s.mechHover = -1;
+        s.mechHeld = m.held == kHeldHandle ? 0 : m.held == kHeldCover ? 2 : m.held == kHeldBelt ? 3 : -1;
+        for (int i = 0; i < settings::kMechBoxCount; ++i)
+        {
+            s.mechValid[i] = has[i];
+            s.mechLive[i] = has[i] && live[i];
+            if (!has[i])
+                continue;
+            toChar(boxesG[i], s.mechCenter[i]);
+            boxSizeCm(i, i == 0 && kind == kMechPistol ? 1.3f : 1.0f, s.mechSize[i]);
+            if (s.mechHover < 0 && s.target[off].valid && InGunBox(s.mechCenter[i], root.q, s.mechSize[i], s.target[off].grab))
+                s.mechHover = i;
+        }
+        s.mechTick = now;
+    }
     // THE PRESS: inside a live box, the nearest box's centre; against the magazine box / the support grip box (in both), the
     // nearer centre wins.
     if (usable && pressed && handFree && m.held == kHeldNone)
@@ -8778,7 +8858,8 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         auto consider = [&](int which, const float g[3], float scale) {
             float c[3];
             toChar(g, c);
-            const float size[3] = {box * scale, box * scale, box * scale};
+            float size[3];
+            boxSizeCm(which, scale, size);
             if (!InGunBox(c, root.q, size, s.target[off].grab))
                 return;
             const float d = Dist3(c, s.target[off].grab);
@@ -8915,7 +8996,8 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         {
             float tray[3];
             toChar(trayBox, tray);
-            const float size[3] = {box * 1.3f, box * 1.3f, box * 1.3f};
+            float size[3];
+            boxSizeCm(4, 1.0f, size); // (MECHANISM BOXES: the feed tray's own box, 7.8 cm = the old 6 x 1.3 by default)
             const bool inTray = usable && InGunBox(tray, root.q, size, s.target[off].grab);
             const bool open = m.coverDeg >= 0.5f * coverMax;
             if (inTray && open)
@@ -25316,8 +25398,10 @@ bool AttachFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed
     {
         if (bone[i] < 0)
             continue;
-        const float p[3] = {base[i][0] + settings::kAttachOffCm[i][0] * 0.01f, base[i][1] + settings::kAttachOffCm[i][1] * 0.01f,
-                            base[i][2] + settings::kAttachOffCm[i][2] * 0.01f};
+        // (2026-12-24: + the box's own offset from the socket, Grip Slots' "Attachment: ..." entry -- the box only, not the socket)
+        const float p[3] = {base[i][0] + (settings::kAttachOffCm[i][0] + settings::kAttachBoxOffCm[i][0]) * 0.01f,
+                            base[i][1] + (settings::kAttachOffCm[i][1] + settings::kAttachBoxOffCm[i][1]) * 0.01f,
+                            base[i][2] + (settings::kAttachOffCm[i][2] + settings::kAttachBoxOffCm[i][2]) * 0.01f};
         float w[3];
         QuatRotate(root.q, p, w);
         for (int k = 0; k < 3; ++k)
@@ -25335,8 +25419,9 @@ bool AttachFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed
             const int v = std::clamp(settings::kAttachAction[i], 0, settings::kAttachChoiceCount - 1);
             if (bone[i] < 0 || v == 0 || !*settings::kAttachActionNames.names[v])
                 continue;
-            const float p[3] = {sockPos[i][0] + settings::kAttachOffCm[i][0] * 0.01f, sockPos[i][1] + settings::kAttachOffCm[i][1] * 0.01f,
-                                sockPos[i][2] + settings::kAttachOffCm[i][2] * 0.01f};
+            const float p[3] = {sockPos[i][0] + (settings::kAttachOffCm[i][0] + settings::kAttachBoxOffCm[i][0]) * 0.01f,
+                                sockPos[i][1] + (settings::kAttachOffCm[i][1] + settings::kAttachBoxOffCm[i][1]) * 0.01f,
+                                sockPos[i][2] + (settings::kAttachOffCm[i][2] + settings::kAttachBoxOffCm[i][2]) * 0.01f};
             float w[3];
             QuatRotate(root.q, p, w);
             for (int k = 0; k < 3; ++k)
@@ -25356,7 +25441,7 @@ bool AttachFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pressed
         QuatRotate(inv, rel, hand);
     }
     for (int i = 0; (editing || s.attachActBoxes) && haveHand && i < settings::kAttachCount && s.attachHover < 0; ++i)
-        if (s.attachValid[i] && InGunBox(s.attachCenter[i], s.attachQ, kAttachBoxCm[i], s.target[off].grab))
+        if (s.attachValid[i] && InGunBox(s.attachCenter[i], s.attachQ, settings::kAttachBoxSizeCm[i], s.target[off].grab))
             s.attachHover = i;
     // The off hand's turn in the gun's frame (any constant hand offset cancels in the delta below).
     float handRot[4] = {0.0f, 0.0f, 0.0f, 1.0f};

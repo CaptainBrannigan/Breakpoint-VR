@@ -818,7 +818,8 @@ const Entry kEntries[] = {
     // BODY SLOTS (settings.h): the view, the slot selector, and that slot's rows (only the selected slot's are shown).
     {"ShowBodySlots", "Grip Slots", "Show grip slots", Column::Weapons, Kind::Toggle, &kShowBodySlots, 0, 1, 1, 0, "", "boxes in the world"},
     // (2026-12-23: the selector's last entry, "NVG grab box" = kSlotEditNvg, shows the NVG grab rows -- settings.h)
-    {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotEditNvg, 1, 0, "", nullptr, 0, 10, kSlotEditNames},
+    // (2026-12-24: then the reload mechanism's 4 boxes and the 5 attachment boxes, all per weapon -- settings.h kSlotEditMech0)
+    {"SlotEdit", "Grip Slots", "Slot", Column::Weapons, Kind::Choice, &kSlotEdit, 0, kSlotEditLast, 1, 0, "", nullptr, 0, 10, kSlotEditNames},
 #define BPVR_SLOT_ROWS(i)                                                                                                                         \
     {"Slot" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kSlotOffCm[i][0], -60.0f, 60.0f, 0.5f, 1, "cm", "from its bone"},  \
     {"Slot" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kSlotOffCm[i][1], -60.0f, 60.0f, 0.5f, 1, "cm", nullptr},      \
@@ -850,6 +851,25 @@ const Entry kEntries[] = {
     {"GripBoxWidth", "Grip Slots", "Grip box width", Column::Weapons, Kind::Float, &kGripBoxSizeCm[0], 2, 60, 0.5f, 1, "cm", nullptr},
     {"GripBoxDepth", "Grip Slots", "Grip box depth", Column::Weapons, Kind::Float, &kGripBoxSizeCm[1], 2, 120, 0.5f, 1, "cm", "along the barrel"},
     {"GripBoxHeight", "Grip Slots", "Grip box height", Column::Weapons, Kind::Float, &kGripBoxSizeCm[2], 2, 60, 0.5f, 1, "cm", nullptr},
+    // MECHANISM BOXES / ATTACHMENT BOXES (settings.h, 2026-12-24): per weapon, shown with their entry picked in "Slot".
+#define BPVR_MECHBOX_ROWS(i)                                                                                                                           \
+    {"MechBox" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kMechBoxOffCm[i][0], -20, 20, 0.5f, 1, "cm", "from the part"},   \
+    {"MechBox" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kMechBoxOffCm[i][1], -30, 30, 0.5f, 1, "cm", "along the barrel"}, \
+    {"MechBox" #i "Up", "Grip Slots", "Box up", Column::Weapons, Kind::Float, &kMechBoxOffCm[i][2], -20, 20, 0.5f, 1, "cm", nullptr},                \
+    {"MechBox" #i "Width", "Grip Slots", "Box width", Column::Weapons, Kind::Float, &kMechBoxSizeCm[i][0], 2, 30, 0.5f, 1, "cm", nullptr},           \
+    {"MechBox" #i "Depth", "Grip Slots", "Box depth", Column::Weapons, Kind::Float, &kMechBoxSizeCm[i][1], 2, 30, 0.5f, 1, "cm", "along the barrel"}, \
+    {"MechBox" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kMechBoxSizeCm[i][2], 2, 30, 0.5f, 1, "cm", nullptr},
+    BPVR_MECHBOX_ROWS(0) BPVR_MECHBOX_ROWS(1) BPVR_MECHBOX_ROWS(2) BPVR_MECHBOX_ROWS(3) BPVR_MECHBOX_ROWS(4)
+#undef BPVR_MECHBOX_ROWS
+#define BPVR_ATTACHBOX_ROWS(i)                                                                                                                         \
+    {"AttachBox" #i "Right", "Grip Slots", "Box right", Column::Weapons, Kind::Float, &kAttachBoxOffCm[i][0], -20, 20, 0.5f, 1, "cm", "from the socket"}, \
+    {"AttachBox" #i "Forward", "Grip Slots", "Box forward", Column::Weapons, Kind::Float, &kAttachBoxOffCm[i][1], -30, 30, 0.5f, 1, "cm", "along the barrel"}, \
+    {"AttachBox" #i "Up", "Grip Slots", "Box up", Column::Weapons, Kind::Float, &kAttachBoxOffCm[i][2], -20, 20, 0.5f, 1, "cm", nullptr},            \
+    {"AttachBox" #i "Width", "Grip Slots", "Box width", Column::Weapons, Kind::Float, &kAttachBoxSizeCm[i][0], 2, 40, 0.5f, 1, "cm", nullptr},       \
+    {"AttachBox" #i "Depth", "Grip Slots", "Box depth", Column::Weapons, Kind::Float, &kAttachBoxSizeCm[i][1], 2, 40, 0.5f, 1, "cm", "along the barrel"}, \
+    {"AttachBox" #i "Height", "Grip Slots", "Box height", Column::Weapons, Kind::Float, &kAttachBoxSizeCm[i][2], 2, 40, 0.5f, 1, "cm", nullptr},
+    BPVR_ATTACHBOX_ROWS(0) BPVR_ATTACHBOX_ROWS(1) BPVR_ATTACHBOX_ROWS(2) BPVR_ATTACHBOX_ROWS(3) BPVR_ATTACHBOX_ROWS(4)
+#undef BPVR_ATTACHBOX_ROWS
     // NVG GRAB (settings.h kNvgGrab; 2026-12-15 batch 3): global (not per slot, weapon or profile); its other rows only while it is
     // on, "Goggles on =" only in On / off (EntryVisible). (2026-12-23: all of them only with "NVG grab box" picked in "Slot".)
     {"NvgGrab", "Grip Slots", "NVG grab (quick grip on the goggles)", Column::Weapons, Kind::Toggle, &kNvgGrab, 0, 1, 1, 0, "", gNvgGrabNote},
@@ -1099,7 +1119,6 @@ const Entry kEntries[] = {
      "rack the handle / press the bolt catch"},
     {"ReloadMechBoltLock", "Reload", "Bolt locks back on empty", Column::Weapons, Kind::Toggle, &kReloadMechBoltLock, 0, 1, 1, 0, "",
      "AR, side cocking, pistol slide"},
-    {"ReloadMechBoxCm", "Reload", "Mechanism grab box", Column::Weapons, Kind::Float, &kReloadMechBoxCm, 3.0f, 15.0f, 0.5f, 1, "cm", nullptr},
     {"ReloadMechTravel", "Reload", "Handle / bolt travel", Column::Weapons, Kind::Float, &kReloadMechTravel, 0.5f, 2.0f, 0.05f, 2, "x",
      "AR 7, AK 9, belt 8, pistol 3.5 cm"},
     {"ReloadMechChamberPct", "Reload", "Pull to chamber", Column::Weapons, Kind::Float, &kReloadMechChamberPct, 50.0f, 100.0f, 5.0f, 0, "%",
@@ -1277,6 +1296,7 @@ bool PerWeapon(const Entry& e)
            (strcmp(e.group, "Weapon profile") == 0 || strcmp(e.key, "StaticGrip") == 0 || strcmp(e.key, "ReloadMechKind") == 0 ||
             strncmp(e.key, "MagBox", 6) == 0 ||
             strncmp(e.key, "GripBox", 7) == 0 ||
+            strncmp(e.key, "MechBox", 7) == 0 || strncmp(e.key, "AttachBox", 9) == 0 || // (2026-12-24: the mechanism / attachment boxes)
             (strncmp(e.key, "Attach", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9'));
 }
 std::vector<float> g_weaponDefault;              // per entry index (only the weapon settings used)
@@ -1837,6 +1857,10 @@ bool EntryVisible(int i)
         return kSlotEdit == kSlotCount;
     if (strncmp(e.key, "GripBox", 7) == 0)
         return kSlotEdit == kSlotCount + 1;
+    if (strncmp(e.key, "MechBox", 7) == 0) // (2026-12-24: the selected mechanism box's rows)
+        return kSlotEdit == kSlotEditMech0 + (e.key[7] - '0');
+    if (strncmp(e.key, "AttachBox", 9) == 0) // (2026-12-24: the selected attachment box's rows)
+        return kSlotEdit == kSlotEditAttach0 + (e.key[9] - '0');
     if (strncmp(e.key, "Slot", 4) == 0 && e.key[4] >= '0' && e.key[4] <= '9')
     {
         // (2026-12-15 batch 2: the slot number parsed whole -- "Slot10Right" was read as slot 1 by the old one-digit parse.)

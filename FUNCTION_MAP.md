@@ -11955,6 +11955,18 @@ while two-handed, the turn composed first in qk about the same wrist pivot and t
 (0.09 rad, 2.5 cm). Feel off -> the reload's own spring as before. The `sound` lambda also calls `weaponfeel::MechHaptic` (handle back /
 bolt lock 0, handle forward / bolt release 1, cover open 2, cover close 3, belt 4; mag_out / mag_in left to ReloadHaptic).
 
+**Live test 1 (2026-12-24) and its fixes.** (a) The reload's arm clip was dropped every time ("reload animation: +156 ms DROPPED ...
+0x0760BE06"); the M4's missing chambering step was ReloadMechFrame's "rounds rose without our seat" clear: the game's reload asked at
+the drop refills ~1 s in (09:59:15 0 -> 30), before the seat (09:59:17), and wiped needChamber. Now that clear also needs `seated`
+(g_mrStateNow == 0). (b) LMG: the cover was never pressed (no "feed cover grabbed"), the belt let go outside the tray box twice; the
+belt's bone write survived 0 of ~600 frames (bone 17) -- open. (c) MECHANISM / ATTACHMENT BOXES: settings kMechBoxOffCm / kMechBoxSizeCm
+[5] (handle, catch, cover, belt end, tray; "MechBox<n>..." per weapon) and kAttachBoxOffCm / kAttachBoxSizeCm [5] ("AttachBox<n>...",
+per weapon; replace game.cpp's constexpr kAttachBoxCm), picked in SlotEdit (kSlotEditMech0 = kSlotCount + 3, kSlotEditAttach0 = +5,
+kSlotEditLast; appended). ReloadMechFrame adds the offset to each computed box (gun frame) and sizes `consider` / the tray test per
+axis (handle x 1.3 on a pistol, the 0.5 "nothing pending" scale kept); publishes IkShared mechCenter / mechSize / mechValid /
+mechLive / mechHover / mechHeld / mechTick; BodySlotsFrame draws them as slotview boxes 19..23 (kBoxes 24). Attachment centres add
+kAttachBoxOffCm (box only, not the socket). Picking an attachment entry sets kAttachEdit (on the change). kReloadMechBoxCm removed.
+
 User: "We need to add a weightiness and recoil to guns. We can base the weight on the weapon's handling stat. I don't know what types
 are best to simulate weight of a weapon, simulated sway isn't one I want to fight against, but that sense of lagging behind movement is
 a good place to start. If you know of other ways to give a sense of weight to a weapon held in hand please add them as testing

@@ -2178,6 +2178,17 @@ timeout, handle and cover boxes no longer take chest-slot grabs; built with buil
     lightest) and "Two hands: recoil" steadies it while the support hand holds the gun. Each mechanical step also buzzes with
     "Vibration on reloads": handle back / bolt locked (off hand), handle forward / bolt released (off hand, and the gun hand feels
     the slam), cover open, cover closed (both), belt taken / placed. With Weapon feel off, the reload's own spring works as before.
+- **Mechanism and attachment boxes in Grip Slots (2026-12-24, untested):** Grip Slots' "Slot" list now ends with the gun's
+  mechanism boxes -- "Gun: charging handle / slide", "Gun: bolt catch / slide stop", "Gun: feed cover", "Gun: belt" (the hanging
+  belt's end, to grab it) and "Gun: feed tray" (where you let the belt go, cover open) -- and the five attachment boxes
+  ("Attachment: scope", side rail, underbarrel / foregrip, muzzle device, stock). Each has Box right / forward / up (moved from
+  where the mod puts it, in the gun's frame) and width / depth / height, saved per gun. With "Show grip slots" on, the gun's
+  mechanism boxes are drawn (dim when they take no press right now, bright when they do, highlighted while picked). Attachment
+  boxes are drawn with "Move attachments" on, or for an attachment that has an action. Picking an attachment here also picks it in
+  Attachments. The old single "Mechanism grab box" size is gone (each box has its own; same 6 cm default, tray 7.8 cm).
+- **Fix (2026-12-24):** an empty reload's chambering step was cleared by the game's own refill, which comes about a second after
+  the magazine is dropped -- before you seat the new one -- so the M4 needed no rack. A refill during the manual reload no longer
+  counts as "the game reloaded by itself".
 - **Sounds** ("Mechanism sounds", on; "Mechanism sound volume", 80%). The game's own reload sounds are numeric Wwise events
   inside its data, and posting one would be a new call into the game, so the mod plays its own WAV files instead:
   - Put them in `bpvr_sounds\` next to dxgi.dll.
