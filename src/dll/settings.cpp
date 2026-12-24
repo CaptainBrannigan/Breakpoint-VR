@@ -986,6 +986,14 @@ const Entry kEntries[] = {
     {"AttachLock" #i "R", "Attachments", "lock", Column::Weapons, Kind::Toggle, &kAttachLock[i][5], 0, 1, 1, 0, "", nullptr},
     BPVR_ATTACH_ROWS(0) BPVR_ATTACH_ROWS(1) BPVR_ATTACH_ROWS(2) BPVR_ATTACH_ROWS(3) BPVR_ATTACH_ROWS(4)
 #undef BPVR_ATTACH_ROWS
+    // BINOCULARS (settings.h, 2026-12-24): global; the other rows only while it is on.
+    {"Binoculars", "Binoculars", "Binocular view (d-pad down)", Column::Weapons, Kind::Toggle, &kBino, 0, 1, 1, 0, "", gBinoNote},
+    {"BinoMag", "Binoculars", "Magnification", Column::Weapons, Kind::Float, &kBinoMag, 1.0f, 12.0f, 0.5f, 1, "x", "x the game's zoom steps"},
+    {"BinoRadiusDeg", "Binoculars", "Eyepiece size", Column::Weapons, Kind::Float, &kBinoRadiusDeg, 10.0f, 45.0f, 1.0f, 0, "deg", "its radius"},
+    {"BinoShape", "Binoculars", "Eyepiece shape", Column::Weapons, Kind::Choice, &kBinoShape, 0, 1, 1, 0, "", nullptr, 0, 10, kBinoShapeNames},
+    {"BinoDarkPct", "Binoculars", "Outside the eyepieces", Column::Weapons, Kind::Float, &kBinoDarkPct, 0.0f, 100.0f, 5.0f, 0, "% dark", nullptr},
+    {"BinoGesture", "Binoculars", "Raise both hands to the eyes", Column::Weapons, Kind::Toggle, &kBinoGesture, 0, 1, 1, 0, "",
+     "opens them; lowering closes"},
     {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},
     {"OpticSight", "Optic profile", "Sight", Column::Weapons, Kind::Choice, &kOpticSight, 0, 2, 1, 0, "", nullptr, 0, 10, kOpticSightNames},
     {"OpticMag", "Optic profile", "Magnification", Column::Weapons, Kind::Float, &kOpticMag, 1.0f, 12.0f, 0.5f, 1, "x", "magnified only"},
@@ -1813,6 +1821,9 @@ bool EntryVisible(int i)
     // of "Scenes: First Person View Within").
     if (strcmp(e.key, "ConversationThirdPerson") == 0 || strcmp(e.key, "ConversationSceneDouble") == 0 || strcmp(e.key, "SceneHeadView") == 0)
         return false;
+    // BINOCULARS (2026-12-24): its rows only while the view is on.
+    if (strncmp(e.key, "Bino", 4) == 0)
+        return kBino;
     // AER (2026-12-23): its sub-section only while AER is chosen or in force (settings.h AerChosen).
     if (strcmp(e.group, "AER") == 0)
         return AerChosen();

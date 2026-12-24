@@ -1472,6 +1472,20 @@ inline float kOpticAltReticleDeg = 2.5f;
 inline float kOpticAltReticleGain = 1.0f;
 inline float kOpticAltTubeCm = 12.0f;
 inline char gOpticProfileNote[96] = "no optic yet";
+// BINOCULARS (2026-12-24; binoview.cpp; user: "Did you see any sort of binocular type item?" ... "Look into it" ... "Build it now";
+// "leave the binoculars in the useable item branch"). The game's binoculars (d-pad down, game action 0x37) switch its input to the
+// "Binoculars" set (3) and ask its camera for a narrower field (40 deg vertical against the normal 50); its camera already follows the
+// headset there, so marking works, but the eyes keep the headset's field -- nothing looked zoomed. While the set is 3: an eyepiece in
+// front of each eye, the eye's own picture magnified about its centre (the magnified optic's way: no second render), kBinoMag at the
+// zoom the binoculars open with, times the game's own zoom steps from there; dark outside.
+inline bool kBino = true;            // the binocular view
+inline float kBinoMag = 4.0f;        // x, at the binoculars' first zoom step
+inline float kBinoRadiusDeg = 24.0f; // each eyepiece's angular radius
+inline int kBinoShape = 0;           // 0 round, 1 figure eight (two overlapping circles in each eye). APPEND ONLY
+inline const char* const kBinoShapeNames[] = {"Round", "Figure eight"};
+inline float kBinoDarkPct = 100.0f;  // outside the eyepieces: 100 black .. 0 the scene as it is
+inline bool kBinoGesture = false;    // both controllers raised to the eyes opens them (game action 0x37), lowered closes them
+inline char gBinoNote[96] = "off";
 // The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.
 void SetActiveOptic(unsigned long long key);
 // VEHICLE PROFILES (vehicle.h; 2026-12-10): the "Vehicle profile" settings per vehicle (settings.cpp: "V<key>.<setting>",

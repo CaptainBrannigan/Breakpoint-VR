@@ -8,6 +8,7 @@
 #include "readback.h"
 #include "rendersize.h"
 #include "scopeview.h"
+#include "binoview.h" // BINOCULARS (2026-12-24)
 #include "sharpen.h"
 #include "smaa.h"
 #include "hudeye.h"
@@ -618,6 +619,7 @@ void OnPresent(IDXGISwapChain* swapChain)
         sharpen::Draw(device, context, backBuffer, passStamp); // VR SHARPENING: before the optic's window
 
         scopeview::Draw(device, context, backBuffer, passStamp); // SCOPE VIEW: the optic's window into the eye half / halves
+        binoview::Draw(device, context, backBuffer, passStamp);  // BINOCULARS (2026-12-24): the eyepieces while the game's binoculars are up
         if (stamp.bothEyes && !stamp.skip)
         {
             if (vr::BeginBothEyes(device, context, backBuffer, stamp))
@@ -626,6 +628,7 @@ void OnPresent(IDXGISwapChain* swapChain)
                 smaa::Draw(device, context, backBuffer, passStamp);
                 sharpen::Draw(device, context, backBuffer, passStamp);
                 scopeview::Draw(device, context, backBuffer, passStamp);
+                binoview::Draw(device, context, backBuffer, passStamp);
             }
             else
                 stamp.skip = true;

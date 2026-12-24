@@ -11,6 +11,7 @@
 #include "hooks.h"         // (2026-12-23, review stereo-input[3]: RbMenuHasStick's RB-held stand-in reads the pad the game got)
 #include "log.h"
 #include "settings.h"
+#include "binoview.h" // BINOCULARS (2026-12-24): the game's camera field for the zoom
 #include "postfx.h"
 #include "taa.h"
 #include "aerconst.h"
@@ -4915,7 +4916,12 @@ void UpdateEyesLocked()
             static float loggedFov = -1.0f;
             static int fovLogs = 0;
             float gameFov = 0.0f;
-            if (Read(target + kViewVFov, &gameFov) && std::fabs(gameFov - vfov) > 0.001f && std::fabs(gameFov - loggedFov) > 0.0175f &&
+            const bool haveGameFov = Read(target + kViewVFov, &gameFov);
+            // (BINOCULARS, 2026-12-24: the game's own field each frame -- the binoculars' zoom steps narrow it. Before ours is written:
+            // a frame whose value is still ours from the last one, about the eyes' 100 deg, is left out.)
+            if (haveGameFov && std::fabs(gameFov - vfov) > 0.001f)
+                binoview::NoteGameFov(gameFov);
+            if (haveGameFov && std::fabs(gameFov - vfov) > 0.001f && std::fabs(gameFov - loggedFov) > 0.0175f &&
                 fovLogs < 40)
             {
                 ++fovLogs;

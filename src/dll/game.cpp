@@ -6,6 +6,7 @@
 #include "log.h"
 #include "settings.h"
 #include "slotview.h"
+#include "binoview.h" // BINOCULARS (2026-12-24)
 #include "stereo.h"
 #include "vehicle.h"
 #include "nvg.h"
@@ -25492,6 +25493,85 @@ void StaticGripAfter(IkShared& s, int wside, const float frameRot[4], const doub
     }
 }
 
+// ==== BINOCULARS (2026-12-24; binoview.h; settings.h kBino...) ====
+// IkFrame, every frame: the game's input set to the view (binoview::Frame), and the gesture -- with "Raise both hands to the eyes" on,
+// both controllers held up at the face (each within 22 cm of the headset and in front of it) for 0.25 s queues the game's own
+// binoculars action 0x37 (the d-pad down's, through the existing QueueGameAction); binoculars opened that way close the same way when
+// a hand drops away (past 35 cm for 0.25 s). Binoculars opened with the d-pad are never closed by the gesture.
+bool QueueGameAction(uint32_t id, uintptr_t* mgrOut, const char** why); // (below)
+int GameInputActionSet();                                               // (below)
+void BinocularsFrame()
+{
+    const int set = GameInputActionSet();
+    binoview::Frame(set);
+    static bool openedByGesture = false;
+    static unsigned long long nearSince = 0, farSince = 0, sentAt = 0;
+    const unsigned long long now = GetTickCount64();
+    if (!settings::kBino || !settings::kBinoGesture || !settings::FirstPersonFeatures() || settings::gInVehicle)
+    {
+        nearSince = farSince = 0;
+        openedByGesture = false;
+        return;
+    }
+    vr::HeadSample head, hands[2];
+    if (!vr::LatestHeadAndHands(&head, hands) || !head.valid || !hands[0].valid || !hands[1].valid)
+        return;
+    const float hp[3] = {head.m[0][3], head.m[1][3], head.m[2][3]};
+    const float fwd[3] = {-head.m[0][2], -head.m[1][2], -head.m[2][2]}; // (OpenVR: the headset looks down -z)
+    bool atEyes[2] = {}, away[2] = {}; // (not "near" / "far": Windows macros)
+    float dist[2] = {};
+    for (int h = 0; h < 2; ++h)
+    {
+        const float d[3] = {hands[h].m[0][3] - hp[0], hands[h].m[1][3] - hp[1], hands[h].m[2][3] - hp[2]};
+        dist[h] = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        const float ahead = d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2];
+        atEyes[h] = dist[h] < 0.22f && ahead > 0.0f;
+        away[h] = dist[h] > 0.35f;
+    }
+    auto send = [&](const char* what) {
+        uintptr_t mgr = 0;
+        const char* why = nullptr;
+        const bool ok = QueueGameAction(0x37, &mgr, &why);
+        sentAt = now;
+        static int logs = 0;
+        if (logs++ < 100)
+            BPVR_LOG("binoculars: gesture -- %s: the game's binoculars action 0x37 %s (hands %.0f / %.0f cm from the headset; input set %d)", what,
+                     ok ? "queued" : why ? why : "not queued", dist[0] * 100.0f, dist[1] * 100.0f, set);
+        return ok;
+    };
+    if (set != 3)
+    {
+        farSince = 0;
+        if (openedByGesture && now - sentAt > 2000)
+            openedByGesture = false; // (closed some other way, or never opened)
+        if (atEyes[0] && atEyes[1])
+        {
+            if (!nearSince)
+                nearSince = now;
+            if (now - nearSince >= 250 && now - sentAt > 1500 && send("both hands raised to the eyes"))
+                openedByGesture = true;
+        }
+        else
+            nearSince = 0;
+    }
+    else
+    {
+        nearSince = 0;
+        if (openedByGesture && (away[0] || away[1]))
+        {
+            if (!farSince)
+                farSince = now;
+            if (now - farSince >= 250 && now - sentAt > 800)
+            {
+                send("a hand lowered");
+                openedByGesture = false;
+            }
+        }
+        else
+            farSince = 0;
+    }
+}
+
 bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose& e, const PoseHeader& frame, const double player[3])
 {
     memcpy(g_playerWorld, player, sizeof(g_playerWorld));
@@ -26396,6 +26476,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         }
     }
     BodySlotsFrame(s, player, frame.rot); // BODY SLOTS: grips in the slot boxes, their actions, the view
+    BinocularsFrame();                    // BINOCULARS (2026-12-24): the view's state, the raise-to-the-eyes gesture
     hudsrc::MagazineWorld(frame.rot);     // VR HUD (hudsrc.cpp): the magazine's frame in tracking space (Count follows: World)
     // GAME FRAME (2026-12-15 review game-3 S4-2): VR aim, the reticle reader, the sight / scope mode, optics, fire gate, the
     // reload watches, toggle watch, NVG state search, shoulder side, gun parts, animation requests, no recoil / no game ADS

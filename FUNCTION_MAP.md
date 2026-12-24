@@ -11790,6 +11790,22 @@ forearm (twist only)" in InGame Hud Screens with the note `gPhoneForearmNote`.
   "straight"), so recalibration of the screen offset and phone rows is expected; check the twist sign / no jump at the 150 ms
   fallback edges (arm IK flickering off), and that the panel doesn't stutter (its transform now changes most loops).
 
+## Binoculars (2026-12-24; branch feature/usable-items; built, untested)
+
+Live (bpvr.log 2026-12-24 12:30): d-pad down -> the game's Steam Input action set 3 "Binoculars" ([[[GRB.exe+59651C8]+0x2E0]+0x9F0];
+GameInputActionSet), its camera field 40 deg (50 on foot; read from the main view's +kViewVFov before ours is written), gun drive off,
+an action of class GRB.exe+484F3C8 for ~265 ms (the raise; not the item-use family GRB.exe+484F8B0); "game camera check" had the camera
+within ~2 deg of the head, pitch included, and the looked-at marker (mgr+0x108) followed -- marking works as it is. The exe's Steam
+Input names: "toggleBinoculars", "binocularsZoomIn" / "binocularsZoomOut" (analysis\camera_leads.txt). No binocular prop seen.
+Build: `binoview.cpp/.h` + `shaders/binoculars.hlsl` (-> binoculars_ps.h, build_binoculars.cmd; VS = scope_view's triangle).
+stereo.cpp feeds `binoview::NoteGameFov` (the game's own field each frame, ours left out); IkFrame's `BinocularsFrame` (after
+BodySlotsFrame) calls `binoview::Frame(GameInputActionSet())` (active = kBino && first person && set 3; the field at the rise = the
+zoom reference: mag = kBinoMag x tan(f0/2) / tan(f/2)) and the gesture (both controllers < 22 cm from the headset and ahead of it for
+250 ms -> QueueGameAction(0x37), the existing call; closed the same way only when opened by it, a hand > 35 cm for 250 ms). At Present
+after scopeview::Draw (both passes of frame-sequential both eyes): per eye region, the eyepiece centred on the projection of the eye's
+forward (camAxes row 1), radius tan(R) / (hr - hl) in uv x, round in angle (y per x = (hr - hl) / (vt - vb)), Map magnifying about it
+from a copy of only the sampled box; outside darkened (alpha = kBinoDarkPct). No game writes, no new game calls.
+
 ## Usable items: held in the hand with an offset (2026-12-24; branch feature/usable-items; `cl /Zs` only, not built, untested)
 
 User: "Useable items attach themselves to the end of our wrist without an offset ... the rocket launcher will play it's animation,
