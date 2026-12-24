@@ -11789,3 +11789,120 @@ forearm (twist only)" in InGame Hud Screens with the note `gPhoneForearmNote`.
 - Open (live): the frame equals the controller only with no swing against the skeleton's forearm (HAND BASE / hand settings decide
   "straight"), so recalibration of the screen offset and phone rows is expected; check the twist sign / no jump at the 150 ms
   fallback edges (arm IK flickering off), and that the panel doesn't stutter (its transform now changes most loops).
+
+## Weapon weight and recoil (2026-12-24; branch feature/weapon-weight; `cl /Zs` only -- not built with build.ps1, not deployed, untested)
+
+User: "We need to add a weightiness and recoil to guns. We can base the weight on the weapon's handling stat. I don't know what types
+are best to simulate weight of a weapon, simulated sway isn't one I want to fight against, but that sense of lagging behind movement is
+a good place to start. If you know of other ways to give a sense of weight to a weapon held in hand please add them as testing
+alternatives." Static research: `analysis\weapon-weight_*.txt` (q1-q11, statdescs, statcallers, kickfields, consts, xor, xorkeys;
+scripts WwMulti / WwXorStrings / WwXorKeys / WwGlobalRange in the session scratchpad). Image base 0x7ff6174c0000 = GRB.exe+0.
+
+### Engine facts (static; high confidence unless marked)
+- **No "Handling" / "Recoil" / "Stability" names** in the exe's plain strings or its 133 decoded XOR-hidden debug strings: weapon stats
+  are descriptor-based.
+- **Generic weapon-stat getter `GRB.exe+26D9E30`** (`FUN_7ff619b99e30`, (item, default, descriptor)): owner = `GRB.exe+214F9C0`(item)
+  (Resolve(item+0xC0), else Resolve(item+0x28)+0x10); statComp = `GRB.exe+20AA220`(owner) (MsStatComponent's); if the item is the
+  owner's current weapon (`GRB.exe+26A5A90`) it returns `[[statComp+0x48]]` vt+0xE0(statObj, desc), else the default. That slot is
+  the one game.cpp StatHook already wraps (`GRB.exe+26DA450`, vtable `GRB.exe+4886730`; installed by MoveSpeedFrame whenever the
+  on-foot driver is found).
+- **Descriptor globals** (heap pointers in .arch; the weapon block `GRB.exe+5B144A8`..`+5B14758`, bound by `GRB.exe+26E4D70`):
+  | Global | Meaning | Evidence |
+  |---|---|---|
+  | `GRB.exe+5B14558` | vertical recoil per shot, degrees (kick pitch = random in [min x V, V]) | AddKick -> kick +0x7C -> curve +0x48 -> aim pitch; `GRB.exe+26D7AA0` |
+  | `GRB.exe+5B14548` / `+5B14550` | horizontal recoil right / left, degrees (yaw = rand x R - rand x L) | kick +0x80 / +0x84 |
+  | `GRB.exe+5B14540` | overall recoil multiplier (kick +0x8C) | `GRB.exe+26D7A90` |
+  | `GRB.exe+5B145C0` | **aim-down-sights time, s** (the core of "handling") | x 30000 ticks/s for the aim-state timer `GRB.exe+3659AC0`; ADS zoom blend `GRB.exe+3613CB0` via `GRB.exe+26CE100`; capped by `GRB.exe+36C3F50` |
+  | `GRB.exe+5B145C8` | the weapon's base value for that stat (UI stat enum 1) | `GRB.exe+214F440` |
+  | `GRB.exe+5B145B0` | ADS zoom rate | `GRB.exe+3613CB0` |
+  | `GRB.exe+5B14740`, `+5B14720` / `+5B14728` | recoil rate (aim state 1), recoil pattern | `GRB.exe+26D06A0`, `GRB.exe+26D7C10` / `+26D7C50` |
+  Units: `GRB.exe+45ADB8C` = pi/180 (the kicks are degrees); `GRB.exe+4569920` = 30000 game ticks / s.
+- **UI stat bars:** `GRB.exe+20A9C80`(item, enum 0..0x2A); bar widget `GRB.exe+20932F0` (vtable ref `GRB.exe+480E9D0`) normalises
+  between data min / max. Which enum is "Handling" is data (enum 1/2 = aim time inferred, medium) -- the census settles it.
+- **Firearm data chain (read only):** item -> S = Resolve(item+0xD8) (attachment state, vtable `GRB.exe+4877FD0`; its slot +0xB8
+  `GRB.exe+1369F20` = Resolve(this+0x80)) -> F = Resolve(S+0x80) (what hudsrc's `GRB.exe+2147170` path gives) -> RP =
+  Resolve(F+0x290): +0xC4 kick duration s (high), +0xD8 least vertical share, +0xDC layer blend, +0xC8 / +0xCC max angles (x pi/180;
+  medium), +0xB4 push back (medium), +0x9C, +0xA4, +0xB8 / +0xBC rate per state, +0x10C / +0x10D pattern flags, +0x7C / +0x80 / +0x84
+  = UI enums 0x13-0x15 (low-medium). In aim state 0 the per-shot block comes from the scope attachment: [S+0xB0]+0x10+4*8 -> Resolve(+0xC8).
+- **Recoil internals:** AddKick `GRB.exe+36A5B90`(recoilModule, item), once per shot from the shot event handler `GRB.exe+36EAD60`
+  (DATA refs `GRB.exe+4A4F220`, `+4A52DF8`): a 0xB8-byte kick appended to recoil +0x20 (count u16 +0x2A), reading 5B14540/48/50/58
+  through the hooked slot. Recoil module vtable `GRB.exe+4A510D0`, update `GRB.exe+36E0620` (slot +0xB8), debug `GRB.exe+36B6C50`,
+  embedded at +0x980 of the object `GRB.exe+36A1030` builds (vtable `GRB.exe+4A53AA0`; aim-target module at +0xB10); settings
+  singleton `[GRB.exe+5B54508]`. Output: (1-w)*delta into aim component +0x4D0 / +0x4D4 (= interface +0x4B0 / +0x4B4) and w*delta
+  into +0x554 / +0x558, the push back into the double +0x258 -- exactly what NoRecoilFrame clears.
+- **Other weight proxy (medium-low):** the speed factor `GRB.exe+35A8C30` multiplies the ADS move speed by weapon float +0xE4 (enabled
+  by byte +0xEA) on an object from the driver's +0x1880. Not used.
+
+### The mod (no new game call, no game write)
+- **`weaponfeel.h / .cpp`** (new; build.ps1 list): `OnShot` (ShotWrapper, after the provider: the shot counter and the shot's
+  vibration), `OnStat(desc, value, ret)` (StatHook, after `g_origStat`, for `self == g_statObject`: the weapon stats kept per weapon
+  key + a 128-slot census of every descriptor asked, with value range, count and the caller's return address), `RefreshDescriptors`
+  (MoveSpeedFrame's descriptor read and GunFrame every 5 s: the 7 globals above and the 87-global weapon block for the census labels),
+  `NoteGameKick` (NoRecoilFrame: the game's own per-frame kick before it is cleared, deg), `GunFrame` (IkFrame via
+  `WeaponFeelGunFrame`, after StaticGripAfter: in hands = gun drive + arms + the in-hand bone + first person; weapon key; hand;
+  two-handed; pistol = wb-HandLeft under 10 cm ahead of wb-HandRight; length = wb-Muzzle's y in the gun's frame, once per gun entity;
+  the weight, the class, the note, the logs, the firearm chain once per weapon), `ReloadHaptic(kind, offHand)` (manual reload: magazine
+  grabbed / taken from the pouches 0, out of the magwell 1, clicked back in 2, seated 3), `HoldAds()`, `Step(in, T)`.
+- **Where T goes (game.cpp `WeaponFeelApply` / `WeaponFeelGuard`):** ApplyPoseEdits at the last stage, right after RefreshHandTargets
+  (HANDS AT THE SOLVE) and before the arm IK, the gun drive, StaticGripRoot and the two-handed turn. T (character frame, p' = q p + p,
+  rot' = q rot) moves the weapon hand's IkHand (pos, grab, ctrlPos, rot, ctrlRot) and, while two-handed, the support hand's the same
+  way; the guard (declared after the lock_guard, so destroyed first) restores both targets when ApplyPoseEdits returns. So IkFrame's
+  grab tests, StaticGripAfter's calibration and RefreshHandTargets' next carry (dq = crNew x conj(ctrlRot) cancels T anyway) read the
+  real controllers. Gate: `kWeaponFeel && FirstPersonFeatures()`, handoff < 2, not armsGame, weaponOn, armsOn, gunDriveBone >= 0,
+  the weapon target and controller valid, not a vehicle phase / hand on controls.
+- **Shot consistency (decided: NOT visual-only):** the gun drive builds the gun from the moved hand; UpdateGunAim reads the gun as the
+  engine drew it at the frame callback -> g_gunAim -> ShotWrapper / AimOrigin / AimDir / AimPoint. A shot uses the pose before its own
+  kick (one frame), which is right. The optic (scopeview) and ADS from alignment follow the drawn gun; AdsAlignFrame keeps an aligned
+  ADS while `HoldAds()` (400 ms after a kick) and the sights stay within 4x kAdsAlignCm of the eye (2026-12-24 review fix: lowering
+  the gun mid-burst leaves ADS; no sight found = no hold).
+- **T = K after L.** L (lag): `vr::LatestHands` -> PoseFromOpenVR (tracking space, rig axes) of the weapon controller c; the followed
+  pose F = (c.p + e, exp(r) c.q) with e / r advanced by the exact critically damped step x(t) = (x0 + (v0 + w x0) t) e^-wt (target held
+  for dt; no overshoot from rest or a ramp), after re-expressing last step's F against this sample; w = 2 pi max(1.5, 12 - 8 x weight)
+  Hz / (kWeaponFeelLag x two hands x gunstock); rotation w / kWeaponFeelLagTurn; clamps LagMaxCm / LagMaxDeg (outward rate dropped);
+  snap past 0.5 m / 60 deg or a 0.25 s gap. Handed over as D = c^-1 F (the same in any frame): L = C D C^-1 with C = (ctrlPos,
+  ctrlRot), so stick turns, walking, recentres and the capsule's turn (all in the tracking -> character mapping) never lag. K: springs
+  (same closed form, w_k = 6 / RecoverS) on pitch / yaw / roll / push; per shot impulse v0 = A w e (peak A at 1/w); pitch = V x mult x
+  (minFrac + (1 - minFrac) rand) (minFrac = RP+0xD8 when in [0, 1], else 0.6), yaw = (rand R - rand L) x mult (stats), or the class
+  (pistol 1.6, length < 0.70 m 0.8, < 1.00 m 1.0, else 1.5 deg; push 1.0 / 1.2 / 1.5 / 2.5 cm x RecoilPush x strength), or the measured
+  kick (NoteGameKick added to x each frame: the per-frame deltas are SIGNED -- 36E0620's curves fall too -- so only those within the
+  kick time after a shot (RP+0xC4 when 0.02-1 s, else 0.15 s, + 50 ms) count; the pitch-up sign is learnt by a vote of each shot's
+  first non-zero pitch delta in that window, pitch passes as rise only (max(0, sign x delta)), yaw signed; first 200 deltas logged
+  "weapon feel: game kick delta"); x strength x per-weapon scale x two-hand recoil; per shot pitch <= 3 deg, yaw <= 1.5; totals pitch -2..12 deg, yaw
+  +-6, roll +-4, push -1..6 cm; at most 4 shots a step. ADS settle: on g_adsWanted's rising edge an impulse of -AdsSettleDeg at w = 12.
+  Droop: weight > 0.6, one hand, no gunstock, not a pistol -> -DroopDeg x min(1, (w - 0.6) / 0.4), first order 2 s down / 0.3 s back.
+  K turns about the wrist target after L on the last drawn gun's axes (s.gunRoot: +X right, +Y barrel, +Z up) and pushes back along
+  -barrel.
+- **Weight:** aim time t (5B145C0 as last read for this weapon key; ms converted; valid 0.03..3 s): w = (t - 0.15) / 0.30, else length
+  (0.45 m -> 0, 1.20 m -> 1), pistol <= 0.1, x kWeaponFeelWeightScale (per weapon), 0..2. The ranges are guesses for the census to fix.
+- **Vibration (vr_input.cpp):** manifest actions `/actions/main/out/HapticLeft` / `HapticRight` ("type": "vibration"), each default
+  binding file gets `"haptics": [{output, path: /user/hand/<side>/output/haptic}]`; handles at Init. `vrinput::Haptic(hand, s, Hz, amp,
+  legacy)` queues one request per hand (a stronger replaces a waiting one); Update (the worker, after the pad) sends it with
+  `IVRInput::TriggerHapticVibrationAction(action, 0, s, Hz, amp, invalid)`, or `IVRSystem::TriggerHapticPulse(device, 0, 400 + 3600 x amp
+  us)` when legacy is asked or the action is missing / errors. Shot: gun hand 25-55 ms, 140 Hz, amp = Haptics x (0.45 + 0.55 x V / 3
+  deg), support hand x 0.5 when two-handed. Reload: 120 Hz, 20-50 ms, 0.30 / 0.55 / 0.60 / 0.85 x Haptics (gun hand x 0.7 for kinds 1-3).
+- **Settings** (settings.h after StaticGripCalibrated; settings.cpp "Weapon feel" after Gunstock Calibration, rows below the toggle only
+  while on, the two vibration rows only with Vibration > 0; default_settings.h last chunk by hand): WeaponFeel 1, WeaponFeelWeightFrom 0
+  (Game's aim time (handling) / Gun length), WeaponFeelLag 1.0, WeaponFeelLagTurn 1.0, WeaponFeelLagMaxCm 5, WeaponFeelLagMaxDeg 6,
+  WeaponFeelTwoHandLag 0.35, WeaponFeelTwoHandRecoil 0.6, WeaponFeelGunstockLag 0.5, WeaponFeelRecoil 0.5, WeaponFeelRecoilFrom 0 (Game's
+  recoil stats / Weapon class / Game's measured kick), WeaponFeelRecoilPush 1.0, WeaponFeelRecoverS 0.25, WeaponFeelHaptics 0.6,
+  WeaponFeelHapticsVia 0 (SteamVR Input / Legacy pulse), WeaponFeelHapticReload 1, WeaponFeelDroopDeg 4, WeaponFeelAdsSettleDeg 0.4; per
+  weapon in "Weapon profile": WeaponFeelWeightScale 1.0, WeaponFeelRecoilScale 1.0. Note `gWeaponFeelNote`.
+- **Log lines (all capped):** `weapon feel: weapon stat descriptors: ...` (once); `weapon feel stat census: descriptor %p (global
+  GRB.exe+X, name) = v, asked from GRB.exe+ret (weapon K)` (each new descriptor, 160); `weapon feel stat census (weapon K, ...)` (the weapon
+  block's descriptors with value [lo..hi] x reads, after 5 s windows with shots, 30); `weapon feel: weapon K in the hands: ...` (40);
+  `weapon feel: weapon K item -> state S -> firearm F -> recoil parameters RP` + `weapon feel: RP K: +0xC4 ...` + 3 rows of RP floats
+  0x000..0x11C (24 weapons); `weapon feel (5 s): weapon K weight w (source, aim time, length); shots (the game's kick reads = AddKick's
+  reads of 5B14558, kicks applied, source); lag up to cm / deg; kick up to deg, push cm; droop; hands; vibration sent / failed` (300);
+  `weapon feel: vibration <hand> ms Hz amplitude via <path>: sent / NOT sent (input error)` (12); `SteamVR Input ready (...; vibration
+  outputs left / right)`.
+
+### Open (live)
+1. Census: 5B14558 / 48 / 50 / 40 read once per shot (the census count vs shots) with plausible degrees; 5B145C0 read at ADS with the
+   mod's ADS from alignment; compare the weight with the UI's Handling for 3-4 guns (and see whether the UI's reads reach the hook at all).
+2. The firearm chain: S's vtable = `GRB.exe+4877FD0`; RP+0xC4 / +0xD8 plausible; dump RP for a pistol, rifle, sniper, LMG.
+3. Vibration: the action binds on the user's controllers (SteamVR's cached custom bindings may hide new actions -> Legacy pulse).
+4. Recoil vs ADS from alignment (the 400 ms hold), the full-auto build-up, ShotWrapper's count against shots in burst / full auto /
+   shotguns.
+5. The lag's feel at 25-30 fps (the step runs once per game frame; the headset's reprojection shows the hand between), the clamps, and
+   gunstock users (the 0.5 x).
+6. The length ranges (0.45 / 1.20 m) and the class thresholds (0.70 / 1.00 m) against the logged lengths.

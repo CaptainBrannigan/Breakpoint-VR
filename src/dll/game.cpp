@@ -14,6 +14,7 @@
 #include "viewsteer.h"
 #include "vr_input.h"
 #include "vrhud.h"
+#include "weaponfeel.h" // (WEAPON FEEL, 2026-12-24)
 
 #include <windows.h>
 #include <d3d11.h>
@@ -8549,6 +8550,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             memcpy(r.gunGrabQ, gripped.q, sizeof(r.gunGrabQ));
             r.haveGunGrab = true;
             BPVR_LOG("manual reload: magazine grabbed (hand %.1f cm from it)", d * 100.0f);
+            weaponfeel::ReloadHaptic(0, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: a light tap on the off hand)
         }
         else if (pressed && d <= 0.30f)
             BPVR_LOG("manual reload: grip %.1f cm from the magazine, outside its box", d * 100.0f);
@@ -8626,6 +8628,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             }
             BPVR_LOG("manual reload: magazine out of the magwell (%.1f cm, %s): free in the hand", r.pathS * 100.0f,
                      r.pathS >= travel ? "pulled clear" : !grip ? "let go past halfway" : "the hand pulled away past halfway");
+            weaponfeel::ReloadHaptic(1, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: the magazine leaves -- both hands)
             break;
         }
         if (!grip || broke)
@@ -8643,6 +8646,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
         {
             r.movedOut = false;
             BPVR_LOG("manual reload: pushed back in, it clicks into place (still held: pull again to take it out)");
+            weaponfeel::ReloadHaptic(2, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: the click)
         }
         publishMove(pathMove);
         break;
@@ -8998,6 +9002,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             BPVR_LOG("manual reload: took a magazine from the pouches (hand %.0f cm ahead of / %.0f cm below the chest, %.1f cm from the zone's "
                      "centre)",
                      fwd * 100.0f, down * 100.0f, d * 100.0f);
+            weaponfeel::ReloadHaptic(0, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: a light tap on the off hand)
         }
         else
             BPVR_LOG("manual reload: grip outside the pouch box (hand %.0f cm ahead of / %.0f cm below the chest, %.1f cm from its centre)",
@@ -9083,6 +9088,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
             r.blending = false;
             g_reloadBlockFire.store(false);
             BPVR_LOG("manual reload: magazine seated (%.1f cm)", away * 100.0f);
+            weaponfeel::ReloadHaptic(3, 1 - s.weaponSide); // (WEAPON FEEL, 2026-12-24: the seat -- both hands, the strongest)
         }
         break;
     }
@@ -9295,6 +9301,7 @@ void ShotWrapper(void* object, float* shot, void* item, void* extra)
     orig(object, shot, item, extra);
     ++g_shotsSeen;
     ++g_shotsTotal;
+    weaponfeel::OnShot(); // WEAPON FEEL (2026-12-24): the kick's trigger and the shot's vibration (first person only, inside)
     TraceStage(8, "shot provider (our wrapper)", -999); // FIRE TRACE (below)
     NoSpreadFrame(); // NO SPREAD, per shot: the game rewrites setting 0x3b every frame with the current spread, so
                      // it is zeroed here, right before Shoot / the per-bullet code reads it
@@ -9589,6 +9596,9 @@ void NoRecoilFrame()
                 }
     if (!any)
         return;
+    // WEAPON FEEL (2026-12-24, "Recoil from: Game's measured kick"): what the game added this frame (we zeroed it last frame), deg --
+    // axis 0 yaw, 1 pitch, both layers.
+    weaponfeel::NoteGameKick((a[0][1] + a[1][1]) * 57.29578f, (a[0][0] + a[1][0]) * 57.29578f);
     const float zero[3] = {};
     WriteBytes(at[0], zero, sizeof(zero));
     WriteBytes(at[1], zero, sizeof(zero));
@@ -13860,6 +13870,9 @@ float StatHook(void* self, uintptr_t desc, uintptr_t a3, uintptr_t a4)
     const float r = g_origStat(self, desc, a3, a4);
     if (reinterpret_cast<uintptr_t>(self) != g_statObject.load(std::memory_order_relaxed) || !desc)
         return r;
+    // WEAPON FEEL (2026-12-24, weaponfeel.cpp): the game's own stat reads observed -- the weapon's recoil / aim-time stats and the
+    // census of every descriptor asked (the value returned is the game's, unchanged).
+    weaponfeel::OnStat(desc, r, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     int k = -1;
     for (int i = 0; i < kStatCount; ++i)
         if (desc == g_statDesc[i].load(std::memory_order_relaxed))
@@ -13967,6 +13980,7 @@ void MoveSpeedFrame(uintptr_t obj)
         Read(Base() + kStatDescAt[i], &d);
         g_statDesc[i].store(d, std::memory_order_relaxed);
     }
+    weaponfeel::RefreshDescriptors(); // (WEAPON FEEL, 2026-12-24: the weapon stats' descriptors, read from their globals)
     const uintptr_t mine = reinterpret_cast<uintptr_t>(&g_statVtCopy[1]);
     if (vt == mine)
     {
@@ -16316,7 +16330,11 @@ void AdsAlignFrame(bool inHands)
     g_eyeOffCm.store(best >= 0.0f ? best * 100.0f : -1.0f, std::memory_order_relaxed);
     const bool was = g_adsWanted.load();
     const float tol = kAdsAlignCm * 0.01f;
-    const bool want = best >= 0.0f && best <= (was ? tol * 1.5f : tol);
+    // (WEAPON FEEL, 2026-12-24: the kick moves the sights off the eye for a moment -- an aligned ADS is held through it, 400 ms after
+    // each kick, while a gun is in the hands -- 2026-12-24 review fix: and only while the sights are still near the eye (within 4x the
+    // tolerance), so lowering the gun mid-burst still leaves ADS; no sight found = no hold)
+    const bool want = (best >= 0.0f && best <= (was ? tol * 1.5f : tol)) ||
+                      (was && inHands && AdsFromAlignmentOn() && best >= 0.0f && best <= tol * 4.0f && weaponfeel::HoldAds());
     if (want != was)
     {
         g_adsWanted.store(want);
@@ -19849,6 +19867,77 @@ void RefreshHandTargets(IkShared& s, const std::vector<float>& raw)
     }
 }
 
+// WEAPON FEEL (2026-12-24; weaponfeel.h / .cpp; settings.h kWeaponFeel...; untested). User: "We need to add a weightiness and recoil
+// to guns ... that sense of lagging behind movement is a good place to start." At the solve, after HANDS AT THE SOLVE and before the
+// arm IK, the gun drive, the two-handed turn and the gunstock root: one rigid transform T (the lag behind the weapon controller, the
+// recoil kick, the ADS settle, the one-handed droop) moves the weapon hand's target -- position, grab point, controller origin,
+// rotations -- and, while the support hand holds the gun, the support hand's the same way, so the gun moves as one body with both
+// hands on it. Everything after reads the moved targets: the arms, the gun (and so the shot line -- "Shots follow the gun" takes the
+// gun as drawn -- and the optic). The guard puts the real targets back when the solve ends (before g_ikMutex is let go), so the frame
+// callback's grab tests, the gunstock calibration and the next solve see the controllers themselves.
+struct WeaponFeelGuard
+{
+    IkShared& s;
+    bool saved = false;
+    IkHand hand[2];
+    explicit WeaponFeelGuard(IkShared& shared) : s(shared) {}
+    ~WeaponFeelGuard()
+    {
+        if (saved)
+        {
+            s.target[0] = hand[0];
+            s.target[1] = hand[1];
+        }
+    }
+    WeaponFeelGuard(const WeaponFeelGuard&) = delete;
+    WeaponFeelGuard& operator=(const WeaponFeelGuard&) = delete;
+};
+void WeaponFeelMove(IkHand& t, const float p[3], const float q[4])
+{
+    auto point = [&](float v[3]) {
+        float r[3];
+        QuatRotate(q, v, r);
+        for (int k = 0; k < 3; ++k)
+            v[k] = r[k] + p[k];
+    };
+    point(t.pos);
+    point(t.grab);
+    point(t.ctrlPos);
+    float r[4];
+    QuatMul(q, t.rot, r);
+    NormalizeQuat(r);
+    memcpy(t.rot, r, sizeof(r));
+    QuatMul(q, t.ctrlRot, r);
+    NormalizeQuat(r);
+    memcpy(t.ctrlRot, r, sizeof(r));
+}
+void WeaponFeelApply(IkShared& s, WeaponFeelGuard& guard, bool allowed)
+{
+    const int ws = s.weaponSide == 0 ? 0 : 1, off = 1 - ws;
+    weaponfeel::StepIn in;
+    in.on = allowed && settings::kWeaponFeel && settings::FirstPersonFeatures() && s.weaponOn && s.armsOn && s.gunDriveBone >= 0 &&
+            s.target[ws].valid && s.target[ws].ctrlValid && !vehicle::HandOnControls(ws) && vehicle::CurrentPhase() == vehicle::Phase::None;
+    in.hand = ws;
+    in.twoHanded = s.twoHanded && s.gunGripValid && s.gunHandLeftValid && s.target[off].valid;
+    in.gunstock = s.staticOn && s.sgW > 0.5f;
+    in.adsNow = settings::AdsFromAlignmentOn() && g_adsWanted.load(std::memory_order_relaxed);
+    memcpy(in.ctrlPos, s.target[ws].ctrlPos, sizeof(in.ctrlPos));
+    memcpy(in.ctrlRot, s.target[ws].ctrlRot, sizeof(in.ctrlRot));
+    memcpy(in.pivot, s.target[ws].pos, sizeof(in.pivot));
+    in.gunValid = s.gunRootValid;
+    if (s.gunRootValid)
+        memcpy(in.gunQ, s.gunRoot + 3, sizeof(in.gunQ)); // (the gun as last drawn: its axes for the kick)
+    float p[3], q[4];
+    if (!weaponfeel::Step(in, p, q))
+        return;
+    guard.hand[0] = s.target[0];
+    guard.hand[1] = s.target[1];
+    guard.saved = true;
+    WeaponFeelMove(s.target[ws], p, q);
+    if (in.twoHanded)
+        WeaponFeelMove(s.target[off], p, q);
+}
+
 void ApplyPoseEdits(int point)
 {
     perf::Scope frameTiming(perf::kPoseEdits); // (FRAME TIMING)
@@ -20573,6 +20662,10 @@ void ApplyPoseEdits(int point)
     }
     if (!dry && settings::kHeadBoneView)
         RefreshHandTargets(s, raw); // HANDS AT THE SOLVE: the newest controller sample, on this solve's Head bone
+    // WEAPON FEEL (above): the gun's hand targets moved by the lag / kick for this solve only; the guard puts them back at the end.
+    WeaponFeelGuard feelGuard(s);
+    if (!dry && point == kLastEditPoint)
+        WeaponFeelApply(s, feelGuard, handoff < 2 && !armsGame);
     bool armsEdited = false;
     if (s.armsOn && handoff < 2 && !armsGame) // (HAND-OFF everything / USING ITEMS at a full share: the game's arms)
         for (int side = 0; side < 2; ++side)
@@ -24741,6 +24834,35 @@ void StaticGripAfter(IkShared& s, int wside, const float frameRot[4], const doub
     }
 }
 
+// WEAPON FEEL (2026-12-24; weaponfeel.h): the gun the feel works on this frame -- in the hands and driven (first person, the arms
+// and the gun drive on), its weapon key, hand, two-handed grip, pistol (MOHW's rule as the static grip has it: wb-HandLeft under 10 cm
+// ahead of wb-HandRight) and length (wb-Muzzle ahead of the gun's root, read once per gun entity). IkFrame, g_ikMutex held, after the
+// gun drive's decision.
+void WeaponFeelGunFrame(IkShared& s, bool haveGun, const GunPath& gun, short gunLinkBone, int wside)
+{
+    static uintptr_t lengthGun = 0;
+    static bool lengthOk = false;
+    static float length = 0.0f;
+    const bool inHands = haveGun && GunInHand(s, gunLinkBone) && s.gunDriveBone >= 0 && s.weaponOn && s.armsOn && settings::FirstPersonFeatures();
+    if (inHands && gun.ent != lengthGun)
+    {
+        lengthGun = gun.ent;
+        Xf mz;
+        lengthOk = GunBoneInGunFrame(gun.ent, kHashMuzzle, &mz, nullptr);
+        length = lengthOk ? mz.p[1] : 0.0f;
+    }
+    weaponfeel::GunInfo g;
+    g.inHands = inHands;
+    g.item = haveGun ? gun.item : 0;
+    g.key = g_heldWeaponKey;
+    g.hand = wside;
+    g.twoHanded = s.twoHanded;
+    g.pistol = s.gunGripValid && s.gunHandLeftValid && s.gunHandLeft[1] - s.gunGrip[1] < 0.10f;
+    g.lengthValid = inHands && lengthOk && length > 0.1f;
+    g.lengthM = length;
+    weaponfeel::GunFrame(g);
+}
+
 bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose& e, const PoseHeader& frame, const double player[3])
 {
     memcpy(g_playerWorld, player, sizeof(g_playerWorld));
@@ -25394,6 +25516,7 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
         QEuler(settings::kGunRotDeg[0], mir * settings::kGunRotDeg[2], mir * settings::kGunRotDeg[1], s.gunOffRot); // about X, Z, Y
         // STATIC SECONDARY GRIP: the calibration's capture (it needs this frame's gun offset), the shot line check and the 5 s line.
         StaticGripAfter(s, wside, frame.rot, player);
+        WeaponFeelGunFrame(s, haveGun, gun, gunLinkBone, wside); // WEAPON FEEL (2026-12-24): the gun it works on, its weight, the logs
     }
     if (meshList)
     {

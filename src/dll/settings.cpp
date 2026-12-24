@@ -916,6 +916,11 @@ const Entry kEntries[] = {
     {"GunRotZ", "Weapon profile", "Gun yaw", Column::Weapons, Kind::Float, &kGunRotDeg[2], -180, 180, 1, 0, "deg", "+ muzzle left", 0, 5},
     {"AdsSightHeightCm", "Weapon profile", "Sight line above the bore", Column::Weapons, Kind::Float, &kAdsSightHeightCm, 0.0f, 15.0f, 0.5f, 1,
      "cm", "for ADS from alignment"},
+    // WEAPON FEEL (settings.h; 2026-12-24): its per-weapon scales (per weapon by this group: PerWeapon), new keys.
+    {"WeaponFeelWeightScale", "Weapon profile", "Weight (this gun)", Column::Weapons, Kind::Float, &kWeaponFeelWeightScale, 0.0f, 3.0f, 0.05f, 2, "x",
+     "weapon feel: x the weight found", 0, 4},
+    {"WeaponFeelRecoilScale", "Weapon profile", "Recoil (this gun)", Column::Weapons, Kind::Float, &kWeaponFeelRecoilScale, 0.0f, 3.0f, 0.05f, 2, "x",
+     "weapon feel: x the kick", 0, 4},
     // GUNSTOCK CALIBRATION (2026-12-23, DASHBOARD REORGANISED; user: 'Move Static Grip below Gun and rename it to "Gunstock
     // Calibration". Hide its settings when it is toggled off.'): was "Static grip" (+ the per-weapon "StaticGrip" row from
     // "Weapon profile", now its first row). STATIC SECONDARY GRIP (settings.h kStaticGrip; 2026-12-15 batch 2): the first toggle
@@ -954,6 +959,42 @@ const Entry kEntries[] = {
      2, "cm", nullptr, 0, 10},
     {"StaticGripGrabUp", "Gunstock Calibration", "Grip box centre up", Column::Weapons, Kind::Float, &kStaticGripGrabCm[2], -100.0f, 100.0f, 0.1f, 2, "cm",
      nullptr, 0, 10},
+    // WEAPON FEEL (settings.h kWeaponFeel...; weaponfeel.cpp; 2026-12-24, untested). User: "We need to add a weightiness and recoil to guns
+    // ... that sense of lagging behind movement is a good place to start. If you know of other ways to give a sense of weight to a weapon
+    // held in hand please add them as testing alternatives." Global, first person; the rows below the toggle only while it is on
+    // (EntryVisible). New keys; Choice names append-only.
+    {"WeaponFeel", "Weapon feel", "Weapon feel (weight and recoil)", Column::Weapons, Kind::Toggle, &kWeaponFeel, 0, 1, 1, 0, "", gWeaponFeelNote},
+    {"WeaponFeelWeightFrom", "Weapon feel", "Weight from", Column::Weapons, Kind::Choice, &kWeaponFeelWeightFrom, 0, 1, 1, 0, "",
+     "until the stat is seen: the gun's length", 0, 10, kWeaponFeelWeightFromNames},
+    {"WeaponFeelLag", "Weapon feel", "Lag behind the hand", Column::Weapons, Kind::Float, &kWeaponFeelLag, 0.0f, 3.0f, 0.05f, 2, "x",
+     "0 off; heavier guns lag more", 0, 4},
+    {"WeaponFeelLagTurn", "Weapon feel", "Lag: turning", Column::Weapons, Kind::Float, &kWeaponFeelLagTurn, 0.0f, 2.0f, 0.05f, 2, "x",
+     "of the lag's time; 0 = position only", 0, 4},
+    {"WeaponFeelLagMaxCm", "Weapon feel", "Lag: at most", Column::Weapons, Kind::Float, &kWeaponFeelLagMaxCm, 0.5f, 15.0f, 0.5f, 1, "cm", nullptr},
+    {"WeaponFeelLagMaxDeg", "Weapon feel", "Lag: turned at most", Column::Weapons, Kind::Float, &kWeaponFeelLagMaxDeg, 0.5f, 20.0f, 0.5f, 1, "deg", nullptr},
+    {"WeaponFeelTwoHandLag", "Weapon feel", "Two hands: lag", Column::Weapons, Kind::Float, &kWeaponFeelTwoHandLag, 0.0f, 1.0f, 0.05f, 2, "x",
+     "the support hand steadies it", 0, 4},
+    {"WeaponFeelTwoHandRecoil", "Weapon feel", "Two hands: recoil", Column::Weapons, Kind::Float, &kWeaponFeelTwoHandRecoil, 0.0f, 1.0f, 0.05f, 2, "x",
+     nullptr, 0, 4},
+    {"WeaponFeelGunstockLag", "Weapon feel", "Gunstock calibration: lag", Column::Weapons, Kind::Float, &kWeaponFeelGunstockLag, 0.0f, 1.0f, 0.05f, 2, "x",
+     "a stock on your shoulder lags less", 0, 4},
+    {"WeaponFeelRecoil", "Weapon feel", "Recoil kick", Column::Weapons, Kind::Float, &kWeaponFeelRecoil, 0.0f, 3.0f, 0.05f, 2, "x",
+     "0 off; muzzle up, back, a little sideways", 0, 4},
+    {"WeaponFeelRecoilFrom", "Weapon feel", "Recoil from", Column::Weapons, Kind::Choice, &kWeaponFeelRecoilFrom, 0, 2, 1, 0, "",
+     "measured needs No recoil on", 0, 10, kWeaponFeelRecoilFromNames},
+    {"WeaponFeelRecoilPush", "Weapon feel", "Recoil: push back", Column::Weapons, Kind::Float, &kWeaponFeelRecoilPush, 0.0f, 3.0f, 0.05f, 2, "x",
+     "1-2.5 cm a shot by class, x Recoil kick", 0, 4},
+    {"WeaponFeelRecoverS", "Weapon feel", "Recoil: back within", Column::Weapons, Kind::Float, &kWeaponFeelRecoverS, 0.10f, 0.80f, 0.01f, 2, "s", nullptr, 0, 5},
+    {"WeaponFeelHaptics", "Weapon feel", "Vibration", Column::Weapons, Kind::Float, &kWeaponFeelHaptics, 0.0f, 1.0f, 0.05f, 2, "",
+     "0 off; shots, reload steps", 0, 4},
+    {"WeaponFeelHapticsVia", "Weapon feel", "Vibration through", Column::Weapons, Kind::Choice, &kWeaponFeelHapticsVia, 0, 1, 1, 0, "",
+     "try the other if nothing buzzes", 0, 10, kWeaponFeelHapticsViaNames},
+    {"WeaponFeelHapticReload", "Weapon feel", "Vibration on reloads", Column::Weapons, Kind::Toggle, &kWeaponFeelHapticReload, 0, 1, 1, 0, "",
+     "manual reload's steps"},
+    {"WeaponFeelDroopDeg", "Weapon feel", "One-handed droop (heavy guns)", Column::Weapons, Kind::Float, &kWeaponFeelDroopDeg, 0.0f, 15.0f, 0.5f, 1, "deg",
+     "0 off; not pistols", 0, 4},
+    {"WeaponFeelAdsSettleDeg", "Weapon feel", "ADS settle", Column::Weapons, Kind::Float, &kWeaponFeelAdsSettleDeg, 0.0f, 2.0f, 0.05f, 2, "deg",
+     "0 off; a dip as the sights line up", 0, 4},
     // MOVABLE ATTACHMENTS (settings.h): on / off, the selector, the selected attachment's offset and turn (per weapon),
     // each axis with its inline lock (the drag leaves a locked axis alone) and reset; steps 0.1 and 1 (cm / deg).
     {"AttachMove", "Attachments", "Move attachments", Column::Weapons, Kind::Toggle, &kAttachMove, 0, 1, 1, 0, "", gAttachNote},
@@ -1797,6 +1838,16 @@ bool EntryVisible(int i)
     // the button always and the rows once calibrated too.)
     if (strcmp(e.group, "Gunstock Calibration") == 0)
         return strcmp(e.key, "StaticGrip") == 0 || strcmp(e.key, "StaticGripAll") == 0 || kStaticGrip || kStaticGripAll;
+    // WEAPON FEEL (settings.h, 2026-12-24): its rows only while it is on; the vibration's two rows only with vibration above 0. (The
+    // per-weapon scales in "Weapon profile" stay shown: they are that group's rows.)
+    if (strcmp(e.group, "Weapon feel") == 0 && strcmp(e.key, "WeaponFeel") != 0)
+    {
+        if (!kWeaponFeel)
+            return false;
+        if (strcmp(e.key, "WeaponFeelHapticsVia") == 0 || strcmp(e.key, "WeaponFeelHapticReload") == 0)
+            return kWeaponFeelHaptics > 0.0f;
+        return true;
+    }
     // VR HUD (settings.h, 2026-12-16): its rows only while it is on; each panel's tuning rows only with that panel on.
     // (2026-12-23: the group is "InGame Hud Screens", in the Technical column.)
     if (strcmp(e.group, "InGame Hud Screens") == 0 && strcmp(e.key, "VrHud") != 0)

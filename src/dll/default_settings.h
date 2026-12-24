@@ -2141,6 +2141,27 @@ P3.MeshShown23=1
 P3.MeshShownOther=1
 P3.BoneMotionLog=0
 P3.SkeletonViewer=0
+; WEAPON FEEL (2026-12-24, untested): new keys, added by hand (settings.h kWeaponFeel...)
+WeaponFeel=1
+WeaponFeelWeightFrom=0
+WeaponFeelLag=1.0000
+WeaponFeelLagTurn=1.0000
+WeaponFeelLagMaxCm=5.0000
+WeaponFeelLagMaxDeg=6.0000
+WeaponFeelTwoHandLag=0.3500
+WeaponFeelTwoHandRecoil=0.6000
+WeaponFeelGunstockLag=0.5000
+WeaponFeelRecoil=0.5000
+WeaponFeelRecoilFrom=0
+WeaponFeelRecoilPush=1.0000
+WeaponFeelRecoverS=0.2500
+WeaponFeelHaptics=0.6000
+WeaponFeelHapticsVia=0
+WeaponFeelHapticReload=1
+WeaponFeelDroopDeg=4.0000
+WeaponFeelAdsSettleDeg=0.4000
+WeaponFeelWeightScale=1.0000
+WeaponFeelRecoilScale=1.0000
 )",
 };
 } // namespace bpvr::settings

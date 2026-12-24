@@ -1022,6 +1022,13 @@ Right column, the bottom of Gun (the Aiming section until 2026-12-23); first per
 - "Cancel ADS camera": the game's ADS camera rig is not switched in, so there is no view jump on ADS.
 - "Block automatic shoulder swaps" (see Cover and shoulder swaps) and "Scope glass clears within" (see Optics).
 
+### Weapon feel (2026-12-24, untested)
+
+Right column, "Weapon feel", below Gunstock Calibration; first person. The gun lags slightly behind your hand, more for heavier
+guns, and kicks on each shot. Two hands steady it, and the controllers vibrate on shots and reload steps. A heavy gun held in one
+hand sags, and the sights settle when they line up. The shots follow the gun as drawn. Per-gun "Weight" and "Recoil" scales are in
+Weapon profile. Details and tests: Versions, "Weapon weight and recoil (2026-12-24)".
+
 ### Weapon profiles
 
 Right column, "Weapon profile"; kept per weapon, keyed by its skeleton: the gun's offset and rotation in the hand,
@@ -2058,6 +2065,63 @@ Everything since Beta 1 (2026-12-17); the dated entries below have the details a
   Screens ...).
 - **New defaults:** the author's settings and graphics of 2026-12-23 (configs/defaults-2026-12-23).
 - **AI Tuner 0.4.0** (separate optional version.dll): Behaviour tab, profiles, squad clusters.
+### Weapon weight and recoil (2026-12-24, untested)
+User: "We need to add a weightiness and recoil to guns. We can base the weight on the weapon's handling stat ... simulated sway isn't
+one I want to fight against, but that sense of lagging behind movement is a good place to start. If you know of other ways to give a
+sense of weight to a weapon held in hand please add them as testing alternatives." Branch feature/weapon-weight; built with
+build.ps1 (0 warnings) and copied beside the game as dxgi.dll.feature-weapon-weight (the game's dxgi.dll is unchanged); not tested.
+- **New dashboard group "Weapon feel"** (Weapons column, below Gunstock Calibration; first person only, on foot, a gun in the
+  hands). Its rows show only while "Weapon feel (weight and recoil)" is on (on by default). The note on that row says the gun's
+  weight and where it came from, the kick per shot, and whether two hands hold the gun.
+- **What moves:** the gun and the hands holding it, never your view. The shots follow the moved gun ("Shots follow the gun"
+  already reads the gun as drawn), so the sights always show where the shot goes; it is not a visual-only effect. The gunstock
+  calibration and the grab tests still read your real controllers. With "ADS when the sights line up", ADS is held for 0.4 s after
+  each kick, so recoil doesn't drop you out of it.
+- **Weight per gun (0 light .. 1 heavy):** from the game's own aim-down-sights time stat, which is the core of "Handling" (0.15 s
+  gives 0, 0.45 s gives 1). The mod sees that stat only when the game reads it, which happens at the game's ADS. Until then, or with
+  "Weight from" = Gun length, the weight comes from the gun's length (0.45 m gives 0, 1.20 m gives 1). A pistol is at most 0.1.
+  "Weight (this gun)" in Weapon profile multiplies it.
+- **The testing alternatives (each its own row; defaults are moderate):**
+  1. **Lag behind the hand** (1.0 x): the gun follows your weapon controller through a critically damped spring. It runs at
+     12 Hz for a light gun and 4 Hz for a heavy one, and the setting scales that time. It never overshoots, so there is no sway.
+     Only your real hand movement lags; stick turns, walking and recentring don't. It is clamped by "Lag: at most" (5 cm) and
+     "Lag: turned at most" (6 deg). "Lag: turning" (1.0 x) sets the rotation's share; 0 lags position only.
+  2. **Two hands steady it:** with the support hand on the gun, "Two hands: lag" (0.35 x) and "Two hands: recoil" (0.6 x) apply.
+     "Gunstock calibration: lag" (0.5 x) applies while the gunstock calibration places the gun.
+  3. **Recoil kick** (0.5 x): each shot lifts the muzzle about the wrist, pushes the gun back along the barrel and adds a small
+     random yaw and roll. It peaks after about 40 ms and is about 95% back within "Recoil: back within" (0.25 s). Full auto builds
+     up a little and can't climb past 12 deg. "Recoil from":
+     - **Game's recoil stats:** the gun's own vertical and horizontal recoil as the game reads them per shot (degrees). The class is
+       used until the first shot is seen.
+     - **Weapon class:** pistol 1.6 deg, SMG 0.8, rifle 1.0, long gun 1.5.
+     - **Game's measured kick:** what "No recoil" removes from the game's aim each frame, its rise only, within the gun's kick
+       time after each shot (the game's own recovery is left to the mod's springs). This needs No recoil on. The log lines
+       "weapon feel: game kick delta" show the game's signed per-frame kick for checking.
+     "Recoil: push back" (1.0 x) scales the 1.0-2.5 cm push per class; "Recoil kick" scales the push too. "Recoil (this gun)" in Weapon profile scales both.
+  4. **Vibration** (0.6): a buzz on the gun hand at each shot, stronger for harder-kicking guns, and half as strong on the support
+     hand while it holds the gun. With "Vibration on reloads", the manual reload's steps buzz too: taking a magazine, pulling it
+     out, clicking it back in, and seating it. "Vibration through" picks SteamVR Input (new vibration actions in the bindings) or
+     Legacy pulse; if nothing buzzes, try the other one.
+  5. **One-handed droop** (4 deg): a heavy gun (weight over 0.6, not a pistol) held in one hand slowly sags (about 2 s) up to this
+     angle. It comes back up within 0.3 s once the support hand takes it.
+  6. **ADS settle** (0.4 deg): a small dip that settles back (about 0.3 s) when the sights line up.
+- **No game call and no game writes were added.** The stats come from the game's own reads through the stat hook the mod already
+  has for the move speeds.
+- **Test:**
+  1. Draw a rifle and sweep it quickly. The gun should trail your hand slightly and catch up without swinging past. Stand still and
+     it should sit exactly on your hand. Turn with the stick and walk: no lag.
+  2. Grip the support grip: the lag should shrink.
+  3. Fire single shots: the muzzle should kick up, the gun should push back, and it should come back. Then fire full auto,
+     preferably at a wall to see where the shots land. With ADS from alignment, ADS should hold through the shots.
+  4. Check that the shots vibrate. If nothing buzzes, set "Vibration through" to Legacy pulse. Do a manual reload and feel the
+     steps.
+  5. Try a pistol, a rifle, a sniper and an LMG. Use ADS once with each so its aim time is seen. Compare the weight in the note
+     with the game's Handling bars.
+  6. Hold an LMG with one hand for a few seconds: it should sag, then lift when you grip it.
+  7. Send bpvr.log. It has "weapon feel stat census" lines (every stat the game asked, with its value), "weapon feel: RP" (the
+     gun's recoil block), "weapon feel (5 s)" lines (shots, kicks, lag and kick sizes, vibrations sent) and "weapon feel: vibration".
+- **If SteamVR shows custom bindings for Breakpoint VR,** the new vibration actions may be unbound there. Bind "Vibration - left /
+  right hand" to each hand's haptics, or use Legacy pulse.
 ### Phone rides the forearm, twist only (2026-12-23, untested)
 User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
 my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".

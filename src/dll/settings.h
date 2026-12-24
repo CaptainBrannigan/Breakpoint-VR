@@ -1399,6 +1399,39 @@ inline bool StaticGripCalibrated()
 {
     return kStaticGripSecCm[0] * kStaticGripSecCm[0] + kStaticGripSecCm[1] * kStaticGripSecCm[1] + kStaticGripSecCm[2] * kStaticGripSecCm[2] >= 100.0f;
 }
+// WEAPON FEEL (2026-12-24, weaponfeel.h / .cpp, game.cpp WEAPON FEEL; untested). User: "We need to add a weightiness and recoil to
+// guns. We can base the weight on the weapon's handling stat. I don't know what types are best to simulate weight of a weapon,
+// simulated sway isn't one I want to fight against, but that sense of lagging behind movement is a good place to start. If you know
+// of other ways to give a sense of weight to a weapon held in hand please add them as testing alternatives." Global (not per view
+// profile), Weapons column group "Weapon feel"; first person only (`kWeaponFeel && FirstPersonFeatures()`), on foot, gun in the hands.
+// The gun (and the hands holding it) is moved, never the view -- and the shots follow the moved gun ("Shots follow the gun" reads the
+// gun as drawn), so what you see is where it shoots. Per weapon: "Weight (this gun)" / "Recoil (this gun)" in "Weapon profile".
+// New keys (default_settings.h, last chunk, by hand); Choice names append-only.
+inline bool kWeaponFeel = true;
+inline int kWeaponFeelWeightFrom = 0; // 0 the game's aim-down-sights time stat (handling), else the gun's length; 1 the gun's length
+inline const char* const kWeaponFeelWeightFromNames[2] = {"Game's aim time (handling)", "Gun length"};
+inline float kWeaponFeelLag = 1.0f;          // x the lag's time constant (0 = no lag); 12 Hz (light) .. 4 Hz (heavy) at 1
+inline float kWeaponFeelLagTurn = 1.0f;      // x that time constant for the rotation (0 = position only)
+inline float kWeaponFeelLagMaxCm = 5.0f;     // the lag never leaves the gun further than this behind the hand
+inline float kWeaponFeelLagMaxDeg = 6.0f;    // ... nor turned further than this
+inline float kWeaponFeelTwoHandLag = 0.35f;  // two-handed: x the lag's time constant
+inline float kWeaponFeelTwoHandRecoil = 0.6f; // two-handed: x the kick
+inline float kWeaponFeelGunstockLag = 0.5f;  // with Gunstock calibration holding the gun: x the lag's time constant
+inline float kWeaponFeelRecoil = 0.5f;       // x the kick per shot (0 = none)
+inline int kWeaponFeelRecoilFrom = 0;        // 0 the game's recoil stats (else the class), 1 the weapon class, 2 the game's own kick as
+                                             // measured by No recoil (needs No recoil on; else the stats)
+inline const char* const kWeaponFeelRecoilFromNames[3] = {"Game's recoil stats", "Weapon class", "Game's measured kick"};
+inline float kWeaponFeelRecoilPush = 1.0f;   // x the push back per shot (1.0-2.5 cm by class, x kWeaponFeelRecoil since 2026-12-24)
+inline float kWeaponFeelRecoverS = 0.25f;    // the kick is ~95% back after this
+inline float kWeaponFeelHaptics = 0.6f;      // controller vibration strength on shots / reload steps (0 = none)
+inline int kWeaponFeelHapticsVia = 0;        // 0 SteamVR Input vibration actions, 1 the legacy IVRSystem pulse
+inline const char* const kWeaponFeelHapticsViaNames[2] = {"SteamVR Input", "Legacy pulse"};
+inline bool kWeaponFeelHapticReload = true;  // vibration on the manual reload's steps too
+inline float kWeaponFeelDroopDeg = 4.0f;     // one-handed heavy gun (not a pistol): the muzzle sags at most this much (0 = off)
+inline float kWeaponFeelAdsSettleDeg = 0.4f; // a short settle dip when the sights line up (ADS from alignment; 0 = off)
+inline float kWeaponFeelWeightScale = 1.0f;  // per weapon ("Weapon profile"): x the weight found
+inline float kWeaponFeelRecoilScale = 1.0f;  // per weapon ("Weapon profile"): x the kick
+inline char gWeaponFeelNote[128] = "no gun in the hands";
 // OPTICS (2026-12-06, user: "can you identify scopes?"; game.cpp GUN PARTS): the gun's optic as detected (a mesh piece whose
 // resource names say scope / sight / optic ...), else "unknown"; the dashboard row re-scans the gun's pieces into the log.
 inline char gOpticNote[96] = "no weapon yet";
