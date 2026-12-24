@@ -2323,6 +2323,8 @@ Measured with CaptureStackBackTrace in our vtable copies on the weapon's firing 
   target (no per-weapon secondary-grip offsets: the gun's skeleton gives the support point), and the off arm's IK is
   solved again onto wb-HandLeft (the hand keeps the controller's rotation). Pistols (wb-HandLeft within 12 cm of
   wb-HandRight) keep the weapon hand's aim (MOHW's PISTOLS rule). Shots follow (they come from the gun's bone).
+  (2026-12-24: the 12 cm test missed the game's pistols, 12.9-14.2 cm; now PistolGripClassify -- see "Pistol aim ignores
+  the second hand" at the end.)
 - **Upper body lean:** stereo measures the headset's horizontal offset from the recentre spot (recentred frame); up to
   "Head moves the camera up to" (25 cm) the spine (s.spine) tips by asin(offset / spine-to-head) toward it (game.cpp,
   with the torso turn), so the head bone and the eyes riding it follow; from "Lean input begins at" (25 cm) to "full at"
@@ -5757,7 +5759,8 @@ no new writes beyond the existing gun-bone and arm-bone writes at point 6.
     the stock still, that is the noise.
   - Once: `two-handed grip: KNOWN ISSUE (left as it is) -- weapon X looks like a pistol (wb-HandLeft .. cm ahead of the
     grip) but its span .. cm is over the 12 cm pistol rule ...` (static.txt F4: pistols aren't exempt from the off-hand
-    turn. Changing the threshold is the user's decision.)
+    turn. Changing the threshold is the user's decision.) **(2026-12-24: fixed and the line removed -- see "Pistol aim ignores
+    the second hand" at the end: PistolGripClassify; a pistol's static grip gets the one-handed answer.)**
 
 ### Mesh hide test: extra flag bits on the hidden head (eyes; 2026-12-15; diagnostic, untested)
 
@@ -11789,3 +11792,48 @@ forearm (twist only)" in InGame Hud Screens with the note `gPhoneForearmNote`.
 - Open (live): the frame equals the controller only with no swing against the skeleton's forearm (HAND BASE / hand settings decide
   "straight"), so recalibration of the screen offset and phone rows is expected; check the twist sign / no jump at the 150 ms
   fallback edges (arm IK flickering off), and that the panel doesn't stutter (its transform now changes most loops).
+
+## Pistol aim ignores the second hand (2026-12-24; built clean with build.ps1, copied beside the game as dxgi.dll.feature-pistol-grip, not deployed, untested)
+
+User: "Also pistol aim shouldn't be affected by a second hand grip". Mod-side math only: no new game calls, no new game writes (the
+slot cross-check is reads only, through hudsrc's existing SEH-safe Resolve). No setting added.
+
+- **Why it was broken:** ApplyPoseEdits' two-handed turn spared a gun only when its wb-HandLeft was under 12 cm from wb-HandRight
+  (`spanLen >= 0.12f`); the game's pistols measure 12.9-14.2 cm (static.txt F4 / verify3 C9, the old "KNOWN ISSUE" log line), so
+  the off hand turned a pistol like a rifle. With "Gunstock calibration (this gun)" on for a pistol, StaticGripRoot's two-handed
+  modes (line / weapon-hand-only) also took over the moment the off hand gripped.
+- **Classification** (`game.cpp PistolGripClassify(s, gunEnt)`, IkFrame right after wb-HandRight / wb-HandLeft are read, g_ikMutex):
+  `IkShared::gunPistol` = (HL.y - HR.y < 10 cm) || (|HL - HR| < 12 cm); hysteresis: stays a pistol while < 12 cm ahead || < 14 cm
+  span; reset (entry thresholds) on every new gun entity; false without wb-HandLeft (no two-handed grip there anyway). The _SYM bones
+  (gun in the left hand) mirror x only, so y and the distance are unchanged. `gunPistolAheadCm` / `gunPistolSpanCm` for the log.
+  StaticGripFrame's `notPistol` ("Gunstock calibration on every gun") now uses the same flag.
+- **Hook** (`ApplyPoseEdits` point 6, gun drive): `twoHand` (the off hand holds the gun) is unchanged and still drives HANDS ON THE
+  GUN's off hand and the off-hand re-solve onto wb-HandLeft. New `twoHandAim = twoHand && !gunPistol` gates the two-handed QFromTo
+  turn and is what StaticGripRoot gets (so a pistol's static root is the one-handed one, or none -> the old one-handed path, with
+  or without the off hand). `pistolHeld = twoHand && gunPistol`: per frame the angle the old turn would have made
+  (StaticGripAngleDeg(span, want), want >= 8 cm) -> `pgFrames / pgWouldSum / pgWouldMax`, and `pgStaticFrames` (staticOn).
+- **StaticGripFrame:** with a pistol the grip box is NOT moved to the calibrated grab point (it stays on wb-HandLeft); the mode note
+  reads "a pistol, the off hand on it: the weapon hand's calibrated aim" / "... the weapon profile's hold". **StaticGripAfter:** the
+  calibration shows stage 4 "a pistol can't calibrate -- draw a long gun" and never captures from a pistol. The old one-shot
+  "KNOWN ISSUE" log block is removed.
+- **Untouched paths, checked:** the gun's pose is written only at ApplyPoseEdits (`s.gunRoot`, one writer), so the shots /
+  aim ray / target point / optics (UpdateGunAim from the driven bone) follow. VIEW CENTRE AIM is Third Person / drone only (the
+  two-handed grip's `usable` needs first person or Head Bone, and ApplyPoseEdits returns early in Third Person). Attachment drags move
+  attachment bones, not the gun. LEFT-HAND SWITCHING ("Grab the pistol grip to switch hands") is a deliberate hand swap, tested after
+  the support box (which wins on a pistol, its box being on the pistol's wb-HandLeft) -- unchanged.
+- **hudsrc `HeldGunSlot()`** (new, hudsrc.h): the weapon component slot k (0 / 1 / 2 = Primary / Sidearm / Secondary, LIKELY) whose
+  handle `[comp + kSlotHandle[k]]` resolves to the item NoteGun gave in the last 150 ms; -1 none / stale. Reads only, like
+  HeldGunRounds. Logged only; decides nothing.
+- **Log** (`PistolGripLog(s, gunEnt, wside)`, IkFrame after AttachActionPress):
+  - `pistol grip: weapon %08X is a PISTOL: the off hand only cups it, the aim stays the weapon hand's | a long gun: the off hand's
+    two-handed grip steers it | without a wb-HandLeft (...) -- wb-HandLeft A cm ahead of wb-HandRight, S cm from it (...); weapon
+    slot N (Sidearm; the slot names are LIKELY)[ -- the SLOT DISAGREES with the bones (the bones decide)]; right hand` -- once per
+    weapon key (32 remembered), 500 ms after it is in the hands; again only if that key's class flips (60 lines).
+  - `two-handed grip: ON (...) -- a PISTOL: the off hand only cups it, the aim stays the weapon hand's (PISTOL GRIP)` (the
+    existing ON line, suffix added).
+  - On release of a pistol's two-handed hold: `pistol grip: weapon %08X held two-handed T s, N frames posed by the weapon hand
+    alone (...); the old two-handed turn would have turned it avg a / max b deg; Gunstock Calibration on in K of them` (100 lines).
+- **Dashboard:** "Two-handed grip (off-hand grip)" note text "wb-HandLeft; pistols: aim kept" (a static note; key and default
+  unchanged; no default_settings.h line).
+- Open (live): confirm a pistol's numbers (expected ~13-14 cm span, under 10 cm ahead) and that no long gun (short SMGs) falls
+  under 10 cm ahead / 12 cm span; confirm the slot cross-check agrees (and so the Primary / Sidearm / Secondary map).

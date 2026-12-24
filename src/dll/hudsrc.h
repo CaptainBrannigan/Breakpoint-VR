@@ -43,6 +43,9 @@ void NoteGun(uintptr_t item, uintptr_t comp);
 // named in the last 150 ms read now (reads only): slot 0's magazine (item +0x1E8) and chamber (+0x198) counts, and the weapon
 // component's record of rounds in the gun (+0x42, -1 when it doesn't read). False = no fresh gun or the counts didn't read.
 bool HeldGunRounds(int* mag0, int* ch0, int* loaded);
+// PISTOL GRIP (2026-12-24; game.cpp PistolGripLog, game thread): the slot of the gun NoteGun named in the last 150 ms -- 0 / 1 / 2
+// (Primary / Sidearm / Secondary, LIKELY, unverified), -1 none or stale. Reads only; a logged cross-check, it decides nothing.
+int HeldGunSlot();
 // ManualReloadFrame (game thread, under g_ikMutex; pure math, a leaf mutex): the magazine for the VR HUD's count. valid; mode
 // 0 none, 1 the old magazine pulled out, 2 a new one from the pouch; rel7 = the magazine frame in the off-hand controller's
 // frame (x, y, z m + quaternion x, y, z, w; rig axes), magML7 = the magazine frame in the character frame (the same layout).

@@ -5977,6 +5977,20 @@ bool HeldGunRounds(int* mag0, int* ch0, int* loaded)
     return true;
 }
 
+// PISTOL GRIP (2026-12-24; game.cpp PistolGripLog's cross-check only): the weapon component's slot whose handle is the gun NoteGun
+// named in the last 150 ms -- 0 / 1 / 2 (Primary / Sidearm / Secondary, LIKELY), -1 none or stale. Reads only, like HeldGunRounds.
+int HeldGunSlot()
+{
+    const unsigned long long now = GetTickCount64(), tick = g_gunTick.load(std::memory_order_relaxed);
+    const uintptr_t item = g_gunItem.load(std::memory_order_relaxed), comp = g_gunComp.load(std::memory_order_relaxed);
+    if (!item || !comp || !tick || Age(now, tick) > kFreshMs)
+        return -1;
+    for (int k = 0; k < 3; ++k)
+        if (Resolve(comp + kSlotHandle[k]) == item)
+            return k;
+    return -1;
+}
+
 void NoteMagazine(bool valid, int mode, const float rel7[7], const float magML7[7])
 {
     std::lock_guard<std::mutex> lock(g_magMutex);

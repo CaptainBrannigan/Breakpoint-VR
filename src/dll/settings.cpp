@@ -876,7 +876,7 @@ const Entry kEntries[] = {
     {"WeaponToController", "Gun", "Gun follows the controller", Column::Weapons, Kind::Toggle, &kWeaponToController, 0, 1, 1, 0, "",
      gWeaponNote},
     {"GunUseGrip", "Gun", "Hold the gun by its grip", Column::Weapons, Kind::Toggle, &kGunUseGrip, 0, 1, 1, 0, "", "wb-HandRight on the hand"},
-    {"TwoHandedGrip", "Gun", "Two-handed grip (off-hand grip)", Column::Weapons, Kind::Toggle, &kTwoHandedGrip, 0, 1, 1, 0, "", "wb-HandLeft"},
+    {"TwoHandedGrip", "Gun", "Two-handed grip (off-hand grip)", Column::Weapons, Kind::Toggle, &kTwoHandedGrip, 0, 1, 1, 0, "", "wb-HandLeft; pistols: aim kept"}, // (PISTOL GRIP, 2026-12-24)
     // STOWED PRIMARY ON THE STOMACH (settings.h kStowPrimaryFront; 2026-12-15 batch 2): global (not per profile / weapon), first
     // person only; the offset rows only while it is on (EntryVisible). (2026-12-23, user: "Remove the Stowed Primary and place
     // its settings inside of Gun".)
