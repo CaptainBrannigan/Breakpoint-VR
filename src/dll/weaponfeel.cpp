@@ -97,6 +97,9 @@ std::atomic<int> g_censusFull{0};
 std::atomic<long long> g_shots{0};
 std::atomic<unsigned long long> g_lastShotMs{0}, g_gunFrameMs{0};
 std::atomic<bool> g_inHands{false}, g_twoHanded{false}, g_pistol{false};
+// RELOAD MECHANICS (merged): ReloadMechFrame -> the solve (gun frame; impulses summed until taken, targets the latest).
+std::atomic<float> g_mechImp[6]{}, g_mechTgt[6]{};
+std::atomic<unsigned long long> g_mechTgtMs{0};
 std::atomic<int> g_hand{1};
 std::atomic<float> g_weight{0.5f};
 std::atomic<float> g_classPitchDeg{1.0f}, g_classPushCm{1.5f};
@@ -365,6 +368,7 @@ struct Solve
     double lastT = 0.0;
     Lag lag;
     Spring pitch, yaw, roll, push, settle;
+    float mx[6] = {}, mv[6] = {}; // RELOAD MECHANICS' spring (gun frame: turn rad xyz, move m xyz) and its rate
     float droop = 0.0f;
     long long shotsTaken = 0;
     bool haveShots = false, adsWas = false;
@@ -374,6 +378,8 @@ void ResetKick(Solve& s)
 {
     s.pitch = s.yaw = s.roll = s.push = s.settle = Spring{};
     s.droop = 0.0f;
+    memset(s.mx, 0, sizeof(s.mx));
+    memset(s.mv, 0, sizeof(s.mv));
 }
 
 } // namespace
@@ -664,6 +670,38 @@ void ReloadHaptic(int kind, int offHand)
         vrinput::Haptic(1 - offHand, kSecs[kind], 120.0f, 0.7f * amp, legacy); // (the gun hand feels the magazine leave / seat)
 }
 
+bool TakesMechKick()
+{
+    return settings::kWeaponFeel && settings::FirstPersonFeatures() && g_inHands.load(std::memory_order_relaxed) &&
+           NowMs() - g_gunFrameMs.load(std::memory_order_relaxed) <= 500;
+}
+
+void MechKick(const float impulse[6], const float target[6])
+{
+    for (int i = 0; i < 6; ++i)
+    {
+        if (impulse[i] != 0.0f && std::isfinite(impulse[i]))
+            AtomicAdd(g_mechImp[i], impulse[i]);
+        g_mechTgt[i].store(std::isfinite(target[i]) ? target[i] : 0.0f, std::memory_order_relaxed);
+    }
+    g_mechTgtMs.store(NowMs(), std::memory_order_relaxed);
+}
+
+void MechHaptic(int kind, int offHand)
+{
+    if (!settings::kWeaponFeel || !settings::kWeaponFeelHapticReload || !settings::FirstPersonFeatures() || !(settings::kWeaponFeelHaptics > 0.0f))
+        return;
+    // the off hand works the part; the gun hand feels the slams (the bolt home, the cover shut)
+    static const float kOff[5] = {0.35f, 0.50f, 0.30f, 0.55f, 0.25f}, kGun[5] = {0.0f, 0.70f, 0.0f, 0.40f, 0.0f};
+    static const float kSecs[5] = {0.025f, 0.045f, 0.025f, 0.040f, 0.020f};
+    if (kind < 0 || kind > 4 || offHand < 0 || offHand > 1)
+        return;
+    const bool legacy = settings::kWeaponFeelHapticsVia == 1;
+    vrinput::Haptic(offHand, kSecs[kind], 120.0f, Clamp(settings::kWeaponFeelHaptics * kOff[kind], 0.0f, 1.0f), legacy);
+    if (kGun[kind] > 0.0f)
+        vrinput::Haptic(1 - offHand, kSecs[kind], 120.0f, Clamp(settings::kWeaponFeelHaptics * kGun[kind], 0.0f, 1.0f), legacy);
+}
+
 bool HoldAds()
 {
     if (!settings::kWeaponFeel || !settings::FirstPersonFeatures() || !(settings::kWeaponFeelRecoil > 0.0f))
@@ -692,6 +730,8 @@ bool Step(const StepIn& in, float outP[3], float outQ[4])
         g_droopDegNow.store(0.0f, std::memory_order_relaxed);
         g_gameKickPitch.store(0.0f, std::memory_order_relaxed); // (none piles up for a later "measured" kick)
         g_gameKickYaw.store(0.0f, std::memory_order_relaxed);
+        for (auto& a : g_mechImp)
+            a.store(0.0f, std::memory_order_relaxed); // (nor a reload jolt)
         return false;
     }
     const bool gap = !(dt > 0.0f) || dt > 0.25f;
@@ -860,6 +900,36 @@ bool Step(const StepIn& in, float outP[3], float outQ[4])
     AtomicMax(g_kickDegMax, s.pitch.x / kDeg);
     AtomicMax(g_pushCmMax, s.push.x * 100.0f);
 
+    // ---- (7) RELOAD MECHANICS' jolts and drags (merged 2026-12-24; MechKick): the reload's own spring, x'' = w^2 (target - x) -
+    // 2 z w x' (12 Hz, damping 0.7, 2 ms steps -- its tuned feel kept), with impulses and targets scaled by the weight (1.25x for the
+    // lightest gun .. 0.75x for the heaviest; 1.0 at 0.5) and by "Two hands: recoil" while the support hand holds the gun ----
+    {
+        const float massScale = Clamp(1.25f - 0.5f * w, 0.75f, 1.25f) * (in.twoHanded ? Clamp(settings::kWeaponFeelTwoHandRecoil, 0.0f, 2.0f) : 1.0f);
+        const bool tgtFresh = NowMs() - g_mechTgtMs.load(std::memory_order_relaxed) <= 250;
+        float tgt[6];
+        for (int i = 0; i < 6; ++i)
+        {
+            const float imp = g_mechImp[i].exchange(0.0f, std::memory_order_relaxed);
+            if (!gap)
+                s.mv[i] += imp * massScale;
+            tgt[i] = tgtFresh ? g_mechTgt[i].load(std::memory_order_relaxed) * massScale : 0.0f;
+        }
+        const float wm = 6.2831853f * 12.0f, zm = 0.7f;
+        for (float left = dt; left > 1e-6f;)
+        {
+            const float h = std::min(left, 0.002f);
+            left -= h;
+            for (int i = 0; i < 6; ++i)
+            {
+                const float a = wm * wm * (tgt[i] - s.mx[i]) - 2.0f * zm * wm * s.mv[i];
+                s.mv[i] += a * h;
+                s.mx[i] += s.mv[i] * h;
+            }
+        }
+        for (int i = 0; i < 6; ++i)
+            s.mx[i] = Clamp(s.mx[i], i < 3 ? -0.09f : -0.025f, i < 3 ? 0.09f : 0.025f); // (<= ~5 deg, 2.5 cm, as the reload's)
+    }
+
     // ---- (6) ADS SETTLE: the sights lining up (ADS from alignment's rising edge) dip the muzzle a little and settle back ----
     const float omegaS = 12.0f;
     if (in.adsNow && !s.adsWas && settings::kWeaponFeelAdsSettleDeg > 0.0f && !gap)
@@ -884,11 +954,13 @@ bool Step(const StepIn& in, float outP[3], float outQ[4])
     const Quat G = in.gunValid ? NormalizeQ(Q(in.gunQ[0], in.gunQ[1], in.gunQ[2], in.gunQ[3])) : Cq;
     const Vec3 right = Rotate(G, V3(1, 0, 0)), barrel = Rotate(G, V3(0, 1, 0)), up = Rotate(G, V3(0, 0, 1));
     const float pitch = s.pitch.x + s.settle.x + s.droop;
-    const Quat qk = NormalizeQ(Mul(Mul(FromAxisAngle(right, pitch), FromAxisAngle(up, s.yaw.x)), FromAxisAngle(barrel, s.roll.x)));
+    // (RELOAD MECHANICS: its turn on the gun's axes first, about the same wrist; its move along them)
+    const Quat qm = ExpV(right * s.mx[0] + barrel * s.mx[1] + up * s.mx[2]);
+    const Quat qk = NormalizeQ(Mul(qm, Mul(Mul(FromAxisAngle(right, pitch), FromAxisAngle(up, s.yaw.x)), FromAxisAngle(barrel, s.roll.x))));
     const Vec3 pv0 = V3(in.pivot[0], in.pivot[1], in.pivot[2]);
     const Vec3 pv = Rotate(Lq, pv0) + Lp;
     const Quat Tq = NormalizeQ(Mul(qk, Lq));
-    const Vec3 Tp = Rotate(qk, Lp) + pv - Rotate(qk, pv) - barrel * s.push.x;
+    const Vec3 Tp = Rotate(qk, Lp) + pv - Rotate(qk, pv) - barrel * s.push.x + right * s.mx[3] + barrel * s.mx[4] + up * s.mx[5];
     bool finite = std::isfinite(Tp.x) && std::isfinite(Tp.y) && std::isfinite(Tp.z) && std::isfinite(Tq.x) && std::isfinite(Tq.y) && std::isfinite(Tq.z) &&
                   std::isfinite(Tq.w);
     if (!finite)

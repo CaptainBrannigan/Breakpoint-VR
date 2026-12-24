@@ -51,6 +51,17 @@ void ReloadHaptic(int kind, int offHand);
 // ADS FROM ALIGNMENT (game.cpp AdsAlignFrame): keep the ADS through a kick -- true for 400 ms after a shot that kicked
 // (the caller also requires the sights within 4x its tolerance of the eye).
 bool HoldAds();
+// RELOAD MECHANICS, merged (2026-12-24, user: "merge the reload to the gun physics branch"): while the feel is on, the reload's jolts
+// (a magazine slam, the bolt slamming home, the cover / handle springing shut) and its sustained drags (a held handle, a lifted cover)
+// go through the feel's solve: the same 12 Hz spring the reload used, scaled by the gun's weight (heavier moves less) and steadied by
+// two hands like the recoil, and applied with the kick about the wrist -- so the shots, hands and gun all follow. Game thread / IkFrame
+// (ReloadMechFrame, g_ikMutex held). Gun frame: [0..2] a turn about x right, y barrel, z up (+x raises the muzzle); [3..5] a move along
+// them. impulse: rad/s and m/s, added once; target: rad and m, held while sent (dropped 250 ms after the last call).
+bool TakesMechKick();
+void MechKick(const float impulse[6], const float target[6]);
+// The reload's mechanical steps, a vibration (if "Vibration on reloads"): 0 handle back / bolt locked, 1 handle forward / bolt
+// released (the slam), 2 cover opened, 3 cover closed, 4 belt taken / placed.
+void MechHaptic(int kind, int offHand);
 
 // ---- the pose solve (game.cpp ApplyPoseEdits, g_ikMutex held; one thread) ----
 struct StepIn

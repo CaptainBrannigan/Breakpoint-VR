@@ -1091,6 +1091,30 @@ const Entry kEntries[] = {
     {"MagDropHold", "Reload", "Magazine drop", Column::Weapons, Kind::Int, &kMagDropHold, 0, 2, 1, 0, "", "0 game, 1 on let go, 2 from the hand"},
     {"MagThrowScale", "Reload", "Throw strength", Column::Weapons, Kind::Float, &kMagThrowScale, 0.5f, 3.0f, 0.1f, 1, "x", "times the hand's speed"},
     {"ReloadTrace", "Reload", "Reload trace (test)", Column::Weapons, Kind::Toggle, &kReloadTrace, 0, 1, 1, 0, "", "logs the reload's calls"},
+    // WEAPON MECHANICS (2026-12-24, v0.1; settings.h kReloadMech): the rows under the toggle only while it is on (EntryVisible);
+    // ReloadMechKind is per weapon (PerWeapon, by its key).
+    {"ReloadMech", "Reload", "Weapon mechanics", Column::Weapons, Kind::Toggle, &kReloadMech, 0, 1, 1, 0, "", gMechNote},
+    {"ReloadMechKind", "Reload", "Mechanism (this gun)", Column::Weapons, Kind::Int, &kReloadMechKind, 0, 6, 1, 0, "", gMechKindNote, 0, 1},
+    {"ReloadMechChamber", "Reload", "Empty reload needs the bolt", Column::Weapons, Kind::Toggle, &kReloadMechChamber, 0, 1, 1, 0, "",
+     "rack the handle / press the bolt catch"},
+    {"ReloadMechBoltLock", "Reload", "Bolt locks back on empty", Column::Weapons, Kind::Toggle, &kReloadMechBoltLock, 0, 1, 1, 0, "",
+     "AR, side cocking, pistol slide"},
+    {"ReloadMechBoxCm", "Reload", "Mechanism grab box", Column::Weapons, Kind::Float, &kReloadMechBoxCm, 3.0f, 15.0f, 0.5f, 1, "cm", nullptr},
+    {"ReloadMechTravel", "Reload", "Handle / bolt travel", Column::Weapons, Kind::Float, &kReloadMechTravel, 0.5f, 2.0f, 0.05f, 2, "x",
+     "AR 7, AK 9, belt 8, pistol 3.5 cm"},
+    {"ReloadMechChamberPct", "Reload", "Pull to chamber", Column::Weapons, Kind::Float, &kReloadMechChamberPct, 50.0f, 100.0f, 5.0f, 0, "%",
+     "of the travel, then let go"},
+    {"ReloadMechCoverDeg", "Reload", "Feed cover opens to", Column::Weapons, Kind::Float, &kReloadMechCoverDeg, 30.0f, 110.0f, 5.0f, 0, "deg",
+     "belt-fed"},
+    {"ReloadMechRockDeg", "Reload", "AK magazine rock-in", Column::Weapons, Kind::Float, &kReloadMechRockDeg, 0.0f, 30.0f, 1.0f, 0, "deg",
+     "0 = straight in"},
+    {"ReloadMechKick", "Reload", "Gun reacts to the hands", Column::Weapons, Kind::Float, &kReloadMechKick, 0.0f, 3.0f, 0.1f, 1, "x",
+     "pulls, pushes, slams; 0 = off"},
+    {"ReloadMechSounds", "Reload", "Mechanism sounds", Column::Weapons, Kind::Toggle, &kReloadMechSounds, 0, 1, 1, 0, "",
+     "WAVs in bpvr_sounds"},
+    {"ReloadMechVolume", "Reload", "Mechanism sound volume", Column::Weapons, Kind::Float, &kReloadMechVolume, 0.0f, 100.0f, 5.0f, 0, "%", nullptr},
+    {"ReloadMechBoneLog", "Reload", "Gun bone motion log (test)", Column::Weapons, Kind::Toggle, &kReloadMechBoneLog, 0, 1, 1, 0, "",
+     "which bones the game moves"},
     // (2026-12-23, DASHBOARD REORGANISED: "VR HUD" moved to the Technical column under "HUD", as "InGame Hud Screens".)
     {"ThumbrestBumpers", "Controls", "Thumbrest double tap = LB / RB", Column::Weapons, Kind::Toggle, &kThumbrestBumpers, 0, 1, 1, 0,
      "", "spare buttons"},
@@ -1249,7 +1273,9 @@ bool PerWeapon(const Entry& e)
 {
     return e.kind != Kind::Button && e.kind != Kind::Choice &&
            // (2026-12-23: "StaticGrip" moved from "Weapon profile" into "Gunstock Calibration" -- still per weapon, by its key)
-           (strcmp(e.group, "Weapon profile") == 0 || strcmp(e.key, "StaticGrip") == 0 || strncmp(e.key, "MagBox", 6) == 0 ||
+           // (2026-12-24, WEAPON MECHANICS: "ReloadMechKind" in the Reload group -- the gun's mechanism, per weapon by its key)
+           (strcmp(e.group, "Weapon profile") == 0 || strcmp(e.key, "StaticGrip") == 0 || strcmp(e.key, "ReloadMechKind") == 0 ||
+            strncmp(e.key, "MagBox", 6) == 0 ||
             strncmp(e.key, "GripBox", 7) == 0 ||
             (strncmp(e.key, "Attach", 6) == 0 && e.key[6] >= '0' && e.key[6] <= '9'));
 }
@@ -1766,6 +1792,9 @@ bool EntryVisible(int i)
     // of "Scenes: First Person View Within").
     if (strcmp(e.key, "ConversationThirdPerson") == 0 || strcmp(e.key, "ConversationSceneDouble") == 0 || strcmp(e.key, "SceneHeadView") == 0)
         return false;
+    // WEAPON MECHANICS (2026-12-24): its rows only while "Weapon mechanics" is on.
+    if (strncmp(e.key, "ReloadMech", 10) == 0 && e.key[10] != '\0')
+        return kReloadMech;
     // AER (2026-12-23): its sub-section only while AER is chosen or in force (settings.h AerChosen).
     if (strcmp(e.group, "AER") == 0)
         return AerChosen();

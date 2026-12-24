@@ -1041,6 +1041,32 @@ inline char gDropNote[96] = "0 leave, 1 in the hand, 2 hide";
 // RELOAD TRACE (test, game.cpp ReloadTraceFrame): the gun, its components, the weapon item and the player entity get
 // vtable copies that log, from the magazine pull for 3 s, each function the reload calls that wasn't called before.
 inline bool kReloadTrace = true;
+// WEAPON MECHANICS (2026-12-24, v0.1, game.cpp RELOAD MECHANICS / ReloadMechFrame / MechApply, mechsound.cpp; user: "a more
+// nuanced weapon reload system ... based on the animations of the guns themselves. Like an lmg has a bolt that needs locked to
+// the rear, the feed tray cover that needs to be lifted, then the ammo belt needs to be placed on the feed tray ... An m4 on empty
+// has a bolt lock to the rear ... either the bolt release needs pressed or the charging handle pulled back and released. An AK
+// has a hinged magazine with a charging handle on the side"). The gun's own mechanism bones (wb-ChargingHandle, wb-BoltCarrier,
+// wb-CoverBoard, wb-Chain0..4) driven by the off hand, after the manual reload's magazine. Gate: kReloadMech && kManualReload &&
+// FirstPersonFeatures(). No game calls: bone writes at the gun's animation stages (as the magazine / attachments), the trigger
+// held on our own VR pad, sounds from the mod's own WAV files.
+inline bool kReloadMech = true;
+inline char gMechNote[128] = "-";
+// The mechanism of the gun in the hands, PER WEAPON (an Int, not a Choice: settings.cpp PerWeapon skips Choice rows; listed there
+// by key): 0 auto (from its bone names), 1 none, 2 AR-15 (M4), 3 AK (side handle, rock-in magazine), 4 belt-fed (feed cover, belt),
+// 5 pistol (slide), 6 side cocking handle (HK / SCAR). gMechKindNote names the value and what auto found.
+inline int kReloadMechKind = 0;
+inline char gMechKindNote[96] = "0 auto";
+inline bool kReloadMechChamber = true;  // an empty gun's new magazine fires only after the handle is racked / the bolt catch pressed
+inline bool kReloadMechBoltLock = true; // the bolt (AR / side cocking / pistol slide) drawn locked back while the gun is empty
+inline float kReloadMechBoxCm = 6.0f;   // the mechanism grab boxes' size (cm)
+inline float kReloadMechTravel = 1.0f;  // x the built-in handle / bolt travel (AR 7, AK 9, belt 8, side 7, pistol 3.5 cm)
+inline float kReloadMechChamberPct = 80.0f; // a pull past this share of the travel, then let go = racked
+inline float kReloadMechCoverDeg = 75.0f;   // the belt-fed feed cover's open angle
+inline float kReloadMechRockDeg = 15.0f;    // the AK magazine's rock-in about its front lug (0 = straight in, as the AR)
+inline float kReloadMechKick = 1.0f;        // the gun's reaction to the hands' pulls / pushes / slams (0 = off)
+inline bool kReloadMechSounds = true;       // the mod's own WAVs from bpvr_sounds\ (a missing file plays nothing)
+inline float kReloadMechVolume = 80.0f;     // %
+inline bool kReloadMechBoneLog = true;      // MECH BONE WATCH: which mechanism bones the game's own clips move (log, capped)
 // VR HUD (2026-12-16, vrhud.h / vrhud.cpp / hudsrc.cpp; user: "X to Loot" popping up on the secondary hand where X is, "right
 // stick to carry" above the primary hand, a compass that can point to world markers / objectives with a pick of which one,
 // the ammo on the top of a magazine readable by pulling the magazine out). The mod's own panels as SteamVR overlays on the

@@ -1139,6 +1139,11 @@ Right column, Reload.
   reload. While the gun in your hands is empty the trigger is held back from the game (the game reads a trigger pull on an
   empty gun as a reload), and the game's own per-weapon-class automatic reload switch is held off (put back when the row
   is turned off).
+- **Weapon mechanics** (2026-12-24, v0.1, untested; see Versions, "Weapon-specific reload mechanics"): each gun's own charging
+  handle, bolt or slide, and a belt-fed's feed cover and belt, are worked by the off hand. The bolt locks back on empty, and an
+  empty reload must be racked (or the AR's bolt catch pressed) before the gun fires. The AK's magazine rocks in. A belt-fed's
+  cover opens and its belt goes on the tray. The gun reacts to pulls, pushes and slams. Optional WAV sounds go in
+  `bpvr_sounds\`.
 
 ### Grip Slots
 
@@ -2122,6 +2127,129 @@ build.ps1 (0 warnings) and copied beside the game as dxgi.dll.feature-weapon-wei
      gun's recoil block), "weapon feel (5 s)" lines (shots, kicks, lag and kick sizes, vibrations sent) and "weapon feel: vibration".
 - **If SteamVR shows custom bindings for Breakpoint VR,** the new vibration actions may be unbound there. Bind "Vibration - left /
   right hand" to each hand's haptics, or use Legacy pulse.
+### Weapon-specific reload mechanics (2026-12-24, untested)
+User: "I would also like to add a more nuanced weapon reload system. These should be based on the animations of the guns
+themselves. Like an lmg has a bolt that needs locked to the rear, the feed tray cover that needs to be lifted, then the ammo belt
+needs to be placed on the feed tray ... An m4 on empty has a bolt lock to the rear ... either the bolt release needs pressed or the
+charging handle pulled back and released. An AK has a hinged magazine with a charging handle on the side". v0.1, branch
+feature/reload-mechanics. Syntax-checked only (`cl /Zs`), not built with build.ps1 in this step, not deployed, not tested.
+(2026-12-24 fixes: reserve-fed empty test, parked bone writes on a gun switch, pending steps cleared by a game reload / death /
+timeout, handle and cover boxes no longer take chest-slot grabs; built with build.ps1, 0 warnings; not deployed, not tested.)
+- **What it does.** The gun's own mechanism parts now move: its charging handle, bolt carrier (or a pistol's slide), a belt-fed's
+  feed cover and ammo belt. They are the gun skeleton's own bones (wb-ChargingHandle, wb-BoltCarrier, wb-CoverBoard,
+  wb-Chain0..4), moved the same way the manual reload moves the magazine. It works on top of the manual reload: the magazine flow
+  is unchanged.
+- **Which mechanism a gun has** is worked out from its bone names when it comes into your hands. The log says what was found:
+  `reload mechanics: weapon XXXXXXXX (N bones): AR-15 (auto) -- handle ...`.
+  - **AR-15:** the handle on the centre line at the rear, the bolt carrier under it.
+  - **AK:** the handle on the right, no separate bolt.
+  - **Belt-fed:** a feed cover and belt bones.
+  - **Pistol:** a slide and no handle.
+  - **Side cocking:** the handle on the left and forward (HK / SCAR-like).
+  - To override it, use "Mechanism (this gun)": 0 auto, 1 none, 2 AR, 3 AK, 4 belt, 5 pistol, 6 side. It is saved per weapon.
+    The row's note shows what auto found.
+- **AR-15 (M4):**
+  - The bolt locks back when the gun runs empty. Firing the last round plays bolt_lock.
+  - After an empty reload, the new magazine fires only once a round is chambered. Either pull the charging handle back (at least
+    "Pull to chamber" of its travel, 80%) and let go, or press the bolt catch with the off hand's grip. The bolt catch box is on
+    the left of the lower receiver, above the rear of the magwell.
+  - Until then the trigger is held back from the game.
+- **AK:**
+  - Rack the side charging handle after an empty reload. There is no bolt hold-open.
+  - The magazine rocks in: brought to the magwell tilted forward, it hooks on its front lug and turns with your hand. It seats
+    only once rocked home (within 5 degrees). "AK magazine rock-in" sets the largest tilt; 0 = straight in like the AR.
+- **Belt-fed (LMG):**
+  - The feed cover lifts by its rear. Grip it and raise your hand: the cover turns about its front hinge, and the rear sight and
+    the optic ride it.
+  - Let go past half of "Feed cover opens to" (75 degrees) and it stays open. Let go below that and it falls shut.
+  - After a new box is seated, the belt hangs out of the box. Grip the belt's end, bring it to the feed tray, and let go there
+    with the cover open. Then close the cover: push it down, or let go below half-open.
+  - Firing waits for the belt on the tray and the cover shut, and for the charging handle after an empty reload.
+- **Pistol:** the slide locks back on empty. Pull the slide (grip its rear) or press the slide stop.
+- **The gun reacts to your hands** ("Gun reacts to the hands", 1.0x; 0 = off). This is a small spring on the gun's position
+  (12 Hz, damped):
+  - Pulling the charging handle off its track drags the gun toward your hand, turning it about the grip by up to a few degrees,
+    plus a small pull back as the handle comes back.
+  - Pushing the feed cover past shut dips the muzzle.
+  - A hard magazine slam (faster than 0.8 m/s into the magwell) kicks the gun up: about 2 degrees and 0.8 cm per 1 m/s over.
+  - The bolt going home nudges the gun forward and down.
+  - **Merged with Weapon feel (2026-12-24, untested):** while "Weapon feel (weight and recoil)" is on, these jolts and drags go
+    through the feel's solve with the recoil: the same spring, but a heavy gun moves less (0.75x for the heaviest, 1.25x for the
+    lightest) and "Two hands: recoil" steadies it while the support hand holds the gun. Each mechanical step also buzzes with
+    "Vibration on reloads": handle back / bolt locked (off hand), handle forward / bolt released (off hand, and the gun hand feels
+    the slam), cover open, cover closed (both), belt taken / placed. With Weapon feel off, the reload's own spring works as before.
+- **Sounds** ("Mechanism sounds", on; "Mechanism sound volume", 80%). The game's own reload sounds are numeric Wwise events
+  inside its data, and posting one would be a new call into the game, so the mod plays its own WAV files instead:
+  - Put them in `bpvr_sounds\` next to dxgi.dll.
+  - The names are `<event>.wav`, or `<kind>_<event>.wav` for one kind only (kind = ar, ak, lmg, pistol or side).
+  - Events: handle_back, handle_forward, bolt_release, bolt_lock, mag_out, mag_in, cover_open, cover_close, belt_grab,
+    belt_place.
+  - PCM or float, mono or stereo, played on the default Windows output device through XAudio2 (part of Windows).
+  - A missing file plays nothing. The row's note says "(no sounds)" when the folder has none.
+  - No sound files are shipped.
+- **Grabs.** Off hand only, and only while it isn't holding a magazine. A grip press inside a mechanism box ("Mechanism grab box",
+  6 cm) takes it before the magazine and the support grip. When the press is also inside the magazine box or the support grip box,
+  whichever box's centre is nearer wins (the bolt catch skips the magazine box's test).
+  - (2026-12-24 fix) When nothing is waiting to be done (no round to chamber, no belt or open cover), the charging handle and the
+    feed cover take a grip only when your hand is clearly on them: inside half the box, and not inside a body slot's box, the
+    support grip box or an attachment box. Reaching for a chest slot next to the handle now takes the slot. A locked-back bolt on
+    an empty gun counts as nothing waiting.
+- **Reserve-fed guns** (2026-12-24 fix): "empty" and "a round to chamber" now also read the gun's own rounds-in-the-gun record,
+  the same one the HUD and "Block automatic reload on empty" use. A gun whose magazine count stays 0 while it has rounds is no
+  longer shown with its bolt locked back while firing, and racking it after a reload works.
+- **Nothing waits forever** (2026-12-24 fix). A waiting step (chambering, the belt, the feed cover) is cleared, with a
+  `reload mechanics: ... the pending steps cleared` line, when:
+  - the game reloads by itself and the round count goes up (also with rounds left; before, only from a fully empty gun),
+  - you die, respawn or load,
+  - you switch weapons,
+  - or it has waited 60 seconds with the magazine in and no hand on the part (`safety timeout`). If you see that line, a grab box
+    is probably in the wrong place on that gun: say which gun.
+- **Switching guns** (2026-12-24 fix): a gun put away with its handle or bolt moved by the mod gets the parts put back as soon as
+  it is in your hands again (`gun owner ... in the hands again -- N mechanism bone write(s) left on it put back`).
+- **New rows** (right column, Reload; the rows under the toggle show only while it is on):
+
+  | Row | Default |
+  |---|---|
+  | Weapon mechanics | on |
+  | Mechanism (this gun) | 0 auto |
+  | Empty reload needs the bolt | on |
+  | Bolt locks back on empty | on |
+  | Mechanism grab box | 6 cm |
+  | Handle / bolt travel | 1.0x (AR 7, AK 9, belt 8, side 7, pistol 3.5 cm) |
+  | Pull to chamber | 80% |
+  | Feed cover opens to | 75 degrees |
+  | AK magazine rock-in | 15 degrees |
+  | Gun reacts to the hands | 1.0x |
+  | Mechanism sounds | on |
+  | Mechanism sound volume | 80% |
+  | Gun bone motion log (test) | on |
+
+  Needs "Manual reload" and a first-person profile.
+- **Diagnostics** (bpvr.log):
+  - `reload mechanics: ...` lines, at most 400: detection, grabs, racks, the bolt catch, the cover, the belt, the trigger
+    held / released, seats with their speed.
+  - Every 10 s while a part is moved: `our bone write held to the frame callback in N of M frames`.
+  - `mech bone watch: ...`, at most 150 lines: which mechanism bones the game's own animations move (fire, reload) and by how
+    much.
+  - `mechanism sounds: ...`: the files found and each sound played.
+- **Test (one session):**
+  1. Take an M4. Look for the `reload mechanics: weapon ... AR-15 (auto)` line.
+  2. Fire it dry. The bolt should show locked back (`the bolt locks back (the last round fired)`).
+  3. Pull the magazine and seat a new one. The trigger stays held (`the trigger is held back`).
+  4. Pull the charging handle back fully and let go: `racked ... a round chambered`, and the gun fires. Repeat with the bolt
+     catch box instead.
+  5. While pulling the handle, move your hand sideways: the gun should turn toward it a little.
+  6. Slam a magazine in hard: the gun kicks up (`into the magwell at X m/s: a slam`).
+  7. Take an AK: rock a magazine in from tilted forward. Empty reload, then rack.
+  8. Take an LMG:
+     - Open the cover, check that the optic rides it, and check which way it opens. If it opens downward, say so: the sign
+       is a guess.
+     - Do an empty box reload, place the hanging belt in the tray, close the cover, rack.
+  9. Take a pistol: fire it dry (the slide locks back), reload, rack the slide.
+  10. Optional: turn "No game reload animation" off and press X once on a rifle and once on the LMG. The `mech bone watch`
+      lines then say which parts the game's own clip moves.
+  11. Send bpvr.log. If a part doesn't move, the survival line says whether the game overwrote it. If a part moves the wrong
+      way or a box is in the wrong place, give the weapon key and what you saw.
 ### Phone rides the forearm, twist only (2026-12-23, untested)
 User: "have it ignore one of the axis ... The only axis it should follow is what I would guess is the roll, so raising or lowering
 my hand so the palm faces towards or away as well as cranking my wrist up or down doesn't make the mesh move away from my forearm".
