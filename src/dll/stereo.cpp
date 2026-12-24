@@ -20,6 +20,7 @@
 #include "perf.h"
 #include "viewsteer.h"
 #include "prof.h" // (GPU TIME PER VIEW / TWO IMAGES, 2026-12-19: the frame's views and outputs, our second output's image)
+#include "scoperender.h" // (SCOPE RENDER, 2026-12-24: our scope output's image and what is live, for the other threads)
 
 #include "../vr/bp_math.h"
 
@@ -1361,6 +1362,813 @@ void O2Log10s()
                 mainViews, offscreen);
 }
 
+// SCOPE RENDER (2026-12-24; settings::kScopeRender, off by default; user: "We need a better solution for long range magnified optics.
+// What are some options, and would adding a render call at a low resolution keep the performance hit down while giving us enough
+// resolution to magnify long distances?"; FUNCTION_MAP "Scope render"). What: while a magnified optic (the optic profile's sight 2)
+// is in the hands in first person with stereo up, a view of ours (view3) renders alone in an off-screen output of ours (O3, N x N, N =
+// settings::ScopeRenderPixels()): the optic's true field along the sight line -- from the objective (the window + the scope tube along
+// the barrel) toward the zero point, with the eye's up (the world through a scope stays upright; only the reticle turns with the gun).
+// It renders every frame, or every 2nd frame, while aiming (game::AdsWanted -- ADS from alignment --, the game's own ADS, or the eye
+// on the scope's axis behind the eyepiece; held 0.5 s), is skipped (+0x92) while the optic is only held, and parked (0 views, size 0:
+// out of the graph, as O2) once no magnified optic has been in the hands for 1 s, at every stereo teardown, and with the setting off.
+// scoperender.cpp captures O3's image at the switch to the main output's lists (prof.cpp) and scopeview.cpp draws it in the optic's
+// window in place of the eye's own pixels magnified. Why: the eye-pixel path shows only ~445 / mag source pixels across the window
+// (111 at 4x, 37 at 12x); 512 px of the optic's own field is ~1:1 with the headset there at any power, and the engine picks finer LODs
+// for a narrow field by itself (GRB.exe+5D2B10 scales the LOD metric by tan(vFOV)). The cost is per-view fixed work, not pixels.
+// How: only engine calls the mod already makes, each for its own purpose -- CreateView (view3; at most 4 a session), CreateOutput
+// GRB.exe+60C200 (O3; once per level, at most 4 a session -- its own cap, O2's untouched; it pushes onto the manager's growable
+// off-screen array GRB.exe+2097B0, so two outputs of ours can be listed), SetOutputSize, AddView (with its SetCamera + UpdateMatrices),
+// SetCamera + UpdateMatrices on the main view right after (AddView's SetCamera hands the camera component O3's post-FX block: spec
+// 0.3, as O2), the scene renderer's first-time setup (once per view), UpdateMatrices on view3 each rendered frame. Data writes into our
+// own objects only: O3's flags and scene (viewport mode 4, the near override +0x348 / +0x34C, own LOD at once +0x339), view3's fields,
+// O3's post-FX AA mode (+0x990, the main output's; its fixed scale +0x9A8 is NOT mirrored -- DLSS's lever writes the main one below 1).
+// O2 (frame-sequential both eyes) keeps its own state and code; O3 is counted as ours in OtherOutputsRendering. How verified: build
+// only -- untested in game (the "scope render" lines; FUNCTION_MAP "Scope render" test).
+enum class O3State
+{
+    None,   // not made (or forgotten: gone after a level load)
+    Parked, // made, 0 views, size 0 (out of the graph)
+    Live,   // view3 in it (rendering while aiming, skipped otherwise)
+    Failed, // off for this session (the eye's pixels); a made O3 kept so OtherOutputsRendering leaves it out
+};
+O3State g_o3State = O3State::None;
+uintptr_t g_o3 = 0;
+int g_o3Size = 0;            // the size it was given, square (Parked: 0)
+int g_o3Creations = 0;       // this session; a 5th is refused -> Failed
+uintptr_t g_view3 = 0;       // our scope view (CreateView; never in the main output)
+int g_view3Creations = 0;    // this session; a 5th is refused -> Failed
+uintptr_t g_view3InitDoneFor = 0;
+char g_o3FailWhy[96] = "";
+int g_o3ImgBase = -1;        // the path O3's image was found at (FindO3Image; as FindSecondImage's)
+uintptr_t g_o3ImgOff = 0, g_o3ImgPtr = 0;
+int g_o3ImgSize = 0;
+unsigned g_srEpisode = 0, g_srIndex = 0, g_srParity = 0; // aiming episodes, rendered frames in this one, the every-2nd-frame parity
+bool g_srAiming = false;
+unsigned long long g_srAimUntil = 0, g_srNoOpticSince = 0;
+unsigned long long g_srNotAimingSince = 0; // (2026-12-24, review: O3 parked after 3 s without aiming; 0 = aiming)
+// (2026-12-24, review: "the scope view's field is worked out from whichever eye rendered this frame" -- in AER / frame-sequential only
+// one eye is valid per frame, so the field swung ~20% frame to frame: TAA history at a new zoom, LOD pops, and with every 2nd frame a
+// far-eye field too small for the near eye.) Each eye's last distance to the eyepiece, m, from its own frames, and when (ms); the field
+// is sized from the nearer of the fresh ones (the larger field), steady whichever eye rendered.
+double g_srEyeDist[2] = {0.0, 0.0};
+unsigned long long g_srEyeDistAt[2] = {0, 0};
+// The scope view's near plane, m from the objective: past the scope's own front ring / sunshade (the camera sits at the objective);
+// nearer things are culled in the scope picture only. Not a setting (one less row; 2026-12-24).
+constexpr float kScopeNear = 0.3f;
+struct SrStats
+{
+    int frames = 0, aiming = 0, rendered = 0;
+    double tanSum = 0.0, eyeCmSum = 0.0, magSum = 0.0;
+};
+SrStats g_srStats;
+
+bool O3Valid()
+{
+    uintptr_t vt = 0;
+    return g_o3 && Read(g_o3, &vt) && vt == Base() + kOutputVtable && InOffscreenList(g_o3);
+}
+
+// What we leave in an O3 that isn't live (NotOurIdleO2's rules): 0 views, and parked, size 0x0 with its scene's viewport mode 4. Else
+// another output at its address after a level load freed ours: forgotten without a touch. nullptr = looks like ours.
+const char* NotOurIdleO3()
+{
+    unsigned short n = 0;
+    if (Read(g_o3 + kOutputCount, &n) && n != 0)
+        return "it has views";
+    if (g_o3State != O3State::Parked)
+        return nullptr;
+    float sz[2] = {};
+    if (g_o3Size == 0 && ReadBytes(g_o3 + kOutputSize, sz, sizeof(sz)) && (sz[0] != 0.0f || sz[1] != 0.0f))
+        return "it has a size";
+    uintptr_t scene = 0;
+    int mode = 4;
+    if (Read(g_o3 + kOutputScene, &scene) && scene && Read(scene + 0x1B4, &mode) && mode != 4)
+        return "its scene's viewport mode isn't 4";
+    return nullptr;
+}
+
+void ForgetO3Image()
+{
+    g_o3ImgBase = -1;
+    g_o3ImgOff = g_o3ImgPtr = 0;
+    g_o3ImgSize = 0;
+    scoperender::SetImage(nullptr);
+}
+
+// Off for the session (the optic window keeps the eye's pixels). The caller parks a live O3 first.
+bool FailScopeRender(const char* why)
+{
+    // (a made O3 left with a size and no view of ours -- a failure after CreateO3 -- emptied and sized 0: out of the graph, kept as ours)
+    if (g_o3 && O3Valid())
+    {
+        Write<unsigned short>(g_o3 + kOutputCount, 0);
+        if (GuardedSetOutputSize(g_o3, 0.0f, 0.0f))
+            g_o3Size = 0;
+    }
+    g_o3State = O3State::Failed;
+    snprintf(g_o3FailWhy, sizeof(g_o3FailWhy), "%s", why);
+    BPVR_ERROR("scope render off for this session: %s -- the optic window keeps the eye's pixels", why);
+    snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "off this session: %s", why);
+    scoperender::NoteLive(0, 0, 0, 0);
+    return false;
+}
+
+// O3's scene -- ours, the output base ctor's own (GRB.exe+5FF5C0) -- data writes: viewport mode 4 (custom rectangles, as O2's); the near
+// plane from the scene's own override (+0x348 = 1, +0x34C = kScopeNear: the per-view set-up GRB.exe+4D7070 takes it over the world's
+// near whenever it sets the view up -- analysis\scene_setup.txt 162-171, [view+0xA30]+0x30 is the scene); its own LOD at once (+0x339 =
+// 1: the LOD pick GRB.exe+4AD1C0 takes this view's target without holding the primary's through a fade). +0x34A (a forced vFOV) kept 0.
+void O3SceneWrites(uintptr_t o)
+{
+    uintptr_t scene = 0;
+    if (!Read(o + kOutputScene, &scene) || !scene)
+        return;
+    int mode = 0;
+    if (Read(scene + 0x1B4, &mode) && mode != 4)
+        Write(scene + 0x1B4, 4);
+    unsigned char b = 0;
+    if (Read(scene + 0x348, &b) && b != 1)
+        Write<unsigned char>(scene + 0x348, 1);
+    float nearV = 0.0f;
+    if (Read(scene + 0x34C, &nearV) && nearV != kScopeNear)
+        Write(scene + 0x34C, kScopeNear);
+    if (Read(scene + 0x339, &b) && b != 1)
+        Write<unsigned char>(scene + 0x339, 1);
+    if (Read(scene + 0x34A, &b) && b != 0)
+        Write<unsigned char>(scene + 0x34A, 0);
+}
+
+// O3's post-FX AA mode (+0x990) follows the main output's (a fresh block may not run TAA); the fixed scale (+0x9A8) is left alone.
+void MirrorAaO3(uintptr_t mainOutput)
+{
+    uintptr_t xm = 0, xo = 0;
+    if (!g_o3 || !PostFxBlock(mainOutput, &xm) || !PostFxBlock(g_o3, &xo))
+        return;
+    int modeM = 0, modeO = 0;
+    if (!Read(xm + 0x990, &modeM) || !Read(xo + 0x990, &modeO) || modeM == modeO)
+        return;
+    Write(xo + 0x990, modeM);
+    static int lines = 0;
+    if (lines++ < 20)
+        BPVR_LOG("scope render: O3's post-FX AA mode %d -> the main output's %d", modeO, modeM);
+}
+
+// Under g_stateMutex, the frame callback: O3 made (None -> Parked), CreateO2's checks and steps with O3's own state. False = not made.
+bool CreateO3(int n, uintptr_t mainOutput)
+{
+    if (g_o3Creations >= 4)
+        return FailScopeRender("our scope output was made 4 times this session");
+    unsigned char bytes[16] = {};
+    if (!ReadBytes(Base() + kCreateOutput, bytes, sizeof(bytes)) || memcmp(bytes, kCreateOutputBytes, sizeof(bytes)) != 0)
+        return FailScopeRender("CreateOutput GRB.exe+60C200's first bytes differ from this build's");
+    uintptr_t format = 0;
+    uint32_t dxgi = 0;
+    if (!Read(Base() + kOutputFormatRgba8, &format) || !InImage(format) || !Read(format, &dxgi) || dxgi != 28)
+        return FailScopeRender("the format object at GRB.exe+50AF4A0 isn't DXGI 28");
+    uintptr_t mgr = 0;
+    unsigned short offBefore = 0;
+    if (!Read(Base() + kOutputMgr, &mgr) || !mgr || !Read(mgr + 0x77, &offBefore))
+        return false; // (no output manager yet: tried again next frame)
+    uintptr_t listedBefore[16] = {};
+    unsigned nListedBefore = 0;
+    {
+        uintptr_t arr = 0;
+        if (Read(mgr + 0x6D, &arr) && arr)
+            for (; nListedBefore < offBefore && nListedBefore < 16; ++nListedBefore)
+                Read(arr + 8 * nListedBefore, &listedBefore[nListedBefore]);
+    }
+    ++g_o3Creations;
+    uintptr_t o = 0;
+    const int made = GuardedCreateOutput(mgr, n, n, format, &o);
+    if (made == 2)
+    {
+        // (as CreateO2: a new output listed in spite of the fault is kept as ours, parked, so OtherOutputsRendering leaves it out)
+        uintptr_t arr = 0;
+        unsigned short offNow = 0;
+        if (Read(mgr + 0x77, &offNow) && Read(mgr + 0x6D, &arr) && arr)
+            for (unsigned i = 0; i < offNow && i < 16; ++i)
+            {
+                uintptr_t e = 0, evt = 0;
+                if (!Read(arr + 8 * i, &e) || !e || e == g_o2 || std::find(listedBefore, listedBefore + nListedBefore, e) != listedBefore + nListedBefore)
+                    continue;
+                if (!Read(e, &evt) || evt != Base() + kOutputVtable)
+                    continue;
+                g_o3 = e;
+                g_o3Size = 0;
+                const bool sized = GuardedSetOutputSize(e, 0.0f, 0.0f);
+                BPVR_LOG("scope render: CreateOutput faulted but its output %p is listed: kept as ours, parked (size 0x0%s)", reinterpret_cast<void*>(e),
+                         sized ? "" : " -- SetOutputSize FAULTED");
+                break;
+            }
+    }
+    if (made != 0)
+        return FailScopeRender(made == 2 ? "CreateOutput GRB.exe+60C200 faulted" : "CreateOutput GRB.exe+60C200 returned nothing");
+    g_o3 = o;
+    uintptr_t vt = 0;
+    unsigned short offAfter = 0;
+    Read(o, &vt);
+    Read(mgr + 0x77, &offAfter);
+    if (vt != Base() + kOutputVtable || !InOffscreenList(o))
+    {
+        char why[96];
+        snprintf(why, sizeof(why), "the new output %p isn't recognised (vtable %p, %s the off-screen list)", reinterpret_cast<void*>(o),
+                 reinterpret_cast<void*>(vt), InOffscreenList(o) ? "in" : "not in");
+        return FailScopeRender(why);
+    }
+    unsigned char flags = 0;
+    if (Read(o + 0x6C, &flags))
+        Write<unsigned char>(o + 0x6C, static_cast<unsigned char>((flags | 8) & ~4)); // (the recipe's own, GRB.exe+513790)
+    uintptr_t scene = 0;
+    int sceneMode = -1;
+    if (Read(o + kOutputScene, &scene) && scene)
+        Read(scene + 0x1B4, &sceneMode);
+    O3SceneWrites(o);
+    if (!GuardedSetOutputSize(o, static_cast<float>(n), static_cast<float>(n)))
+        return FailScopeRender("SetOutputSize on our scope output faulted");
+    g_o3Size = n;
+    g_o3State = O3State::Parked;
+    ForgetO3Image();
+    MirrorAaO3(mainOutput);
+    BPVR_LOG("scope render: our scope output O3 %p made (CreateOutput GRB.exe+60C200: mgr %p, off-screen, %dx%d, format object %p = DXGI %u); off-screen "
+             "outputs %u -> %u (O2 %p); its scene %p mode %d -> 4, near override %.2f m, own LOD at once; creation %d this session",
+             reinterpret_cast<void*>(o), reinterpret_cast<void*>(mgr), n, n, reinterpret_cast<void*>(format), dxgi, offBefore, offAfter,
+             reinterpret_cast<void*>(g_o2), reinterpret_cast<void*>(scene), sceneMode, kScopeNear, g_o3Creations);
+    return true;
+}
+
+// Under g_stateMutex: Live -> Parked (count 0 first -- the view gather takes every off-screen output's views -- then size 0; ParkO2's
+// steps). Only an O3 that passes O3Valid is touched; a gone one is forgotten (Failed keeps its pointer).
+void ParkO3(const char* why)
+{
+    if (g_o3)
+    {
+        if (O3Valid())
+        {
+            Write<unsigned short>(g_o3 + kOutputCount, 0);
+            const bool sized = GuardedSetOutputSize(g_o3, 0.0f, 0.0f);
+            if (sized)
+                g_o3Size = 0;
+            if (g_o3State != O3State::Failed)
+                g_o3State = O3State::Parked;
+            static int lines = 0;
+            if (lines++ < 100)
+                BPVR_LOG("scope render: O3 %p parked (%s): 0 views, size 0x0%s", reinterpret_cast<void*>(g_o3), why, sized ? "" : " -- SetOutputSize FAULTED");
+        }
+        else if (g_o3State != O3State::Failed)
+        {
+            BPVR_LOG("scope render: O3 %p is gone (%s): forgotten", reinterpret_cast<void*>(g_o3), why);
+            g_o3 = 0;
+            g_o3State = O3State::None;
+            g_o3Size = 0;
+            g_view3 = 0; // (it may have gone with O3: never written or passed to the engine again)
+            g_view3InitDoneFor = 0;
+        }
+    }
+    g_srAiming = false;
+    ForgetO3Image();
+    scoperender::NoteLive(0, 0, 0, 0);
+}
+
+// Under g_stateMutex, the frame callback: O3 live with view3 in it (made, or found parked and sized; view3 made once). False = not now
+// (tried again next frame) or Failed.
+bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
+{
+    if (g_o3State == O3State::Failed)
+        return false;
+    if (g_o3State == O3State::Live)
+        return true;
+    if (g_o3State == O3State::Parked)
+    {
+        const bool valid = O3Valid();
+        const char* notOurs = valid ? NotOurIdleO3() : nullptr;
+        if (!valid || notOurs)
+        {
+            BPVR_LOG("scope render: O3 %p is gone (%s): made again", reinterpret_cast<void*>(g_o3), notOurs ? notOurs : "not valid");
+            g_o3 = 0;
+            g_o3State = O3State::None;
+            g_o3Size = 0;
+            ForgetO3Image();
+        }
+    }
+    if (g_o3State == O3State::None && !CreateO3(n, mainOutput))
+        return false;
+    if (g_view3 == 0)
+    {
+        if (g_view3Creations >= 4)
+            return FailScopeRender("our scope view was made 4 times this session");
+        ++g_view3Creations;
+        if (!GuardedCreateView(&g_view3))
+        {
+            g_view3 = 0;
+            return FailScopeRender("creating our scope view faulted");
+        }
+        g_view3InitDoneFor = 0;
+    }
+    float sz[2] = {};
+    ReadBytes(g_o3 + kOutputSize, sz, sizeof(sz));
+    if (std::fabs(sz[0] - static_cast<float>(n)) >= 0.5f || std::fabs(sz[1] - static_cast<float>(n)) >= 0.5f)
+        if (!GuardedSetOutputSize(g_o3, static_cast<float>(n), static_cast<float>(n)))
+            return FailScopeRender("SetOutputSize on our scope output faulted");
+    g_o3Size = n;
+    O3SceneWrites(g_o3);
+    // view3: the main view's parameters and pose to start from (written over before it first renders), the whole of O3, not primary,
+    // skipped until aiming.
+    unsigned char params[0x18], pose[0xA0];
+    ReadBytes(main + kViewNearFarFov, params, sizeof(params));
+    ReadBytes(main + kViewPose, pose, sizeof(pose));
+    WriteBytes(g_view3 + kViewNearFarFov, params, sizeof(params));
+    WriteBytes(g_view3 + kViewPose, pose, sizeof(pose));
+    Write<uintptr_t>(g_view3 + kViewFollow, 0);
+    Write(g_view3 + kViewMode, 4);
+    SetRect(g_view3, 0.0f, 1.0f, 1.0f);
+    Write<unsigned char>(g_view3 + kViewPrimary, 0);
+    Write<unsigned char>(g_view3 + kViewSkip, 1);
+    Write(g_view3 + kViewMinAspect, 0.0f);
+    if (!GuardedAddView(g_o3, g_view3, main + kViewHandle))
+    {
+        Write<unsigned short>(g_o3 + kOutputCount, 0);
+        if (GuardedSetOutputSize(g_o3, 0.0f, 0.0f))
+            g_o3Size = 0;
+        if (!GuardedSetCamera(main, main + kViewHandle))
+            BPVR_ERROR("scope render: re-applying the main view's camera after the failed AddView faulted too");
+        g_o3State = O3State::Parked;
+        return FailScopeRender("AddView of our scope view on O3 faulted");
+    }
+    // (spec 0.3, as O2) AddView's SetCamera handed the camera component O3's post-FX block: the main view's own back.
+    const bool camReapplied = GuardedSetCamera(main, main + kViewHandle);
+    const bool initBefore = g_view3InitDoneFor == g_view3;
+    bool firstInit = false;
+    if (!initBefore)
+    {
+        firstInit = GuardedSceneRendererFirstInit(g_view3);
+        g_view3InitDoneFor = g_view3;
+    }
+    g_o3State = O3State::Live;
+    g_srAiming = false;
+    MirrorAaO3(mainOutput);
+    static int lines = 0;
+    if (lines++ < 100)
+        BPVR_LOG("scope render: our scope view %p live on O3 %p (%dx%d, primary 0, the main view's camera, skipped until aiming); AddView ok, main "
+                 "camera re-applied %s, first-time setup %s",
+                 reinterpret_cast<void*>(g_view3), reinterpret_cast<void*>(g_o3), n, n, camReapplied ? "ok" : "FAULTED",
+                 initBefore ? "done before" : firstInit ? "run" : "FAULTED");
+    return true;
+}
+
+// Under g_stateMutex, every frame while Live: O3's final colour texture (FindSecondImage's look -- E = [O3+0x8B8], then [E+0x08] and
+// [E+0x38], an ID3D11Texture2D by its vtable at O3's size and a colour format), the same path re-read each frame; handed to
+// scoperender.cpp. Data reads; GetDesc under SEH.
+void FindO3Image()
+{
+    const uintptr_t vt = vr::Texture2DVtable();
+    uintptr_t e = 0;
+    Read(g_o3 + 0x8B8, &e);
+    auto baseOf = [&](int which) -> uintptr_t {
+        if (which == 0)
+            return e;
+        uintptr_t b = 0;
+        Read(e + (which == 1 ? 0x08 : 0x38), &b);
+        return b;
+    };
+    auto acceptable = [&](uintptr_t p, D3D11_TEXTURE2D_DESC* d) {
+        uintptr_t pvt = 0;
+        return p >= 0x10000 && Read(p, &pvt) && pvt == vt && GuardedTexDesc(p, d) && static_cast<int>(d->Width) == g_o3Size &&
+               static_cast<int>(d->Height) == g_o3Size && !NotColourFormat(static_cast<unsigned>(d->Format));
+    };
+    auto accept = [&](int which, uintptr_t off, uintptr_t p, const D3D11_TEXTURE2D_DESC& d) {
+        g_o3ImgBase = which;
+        g_o3ImgOff = off;
+        g_o3ImgSize = g_o3Size;
+        if (p == g_o3ImgPtr)
+            return;
+        g_o3ImgPtr = p;
+        static const char* const kPath[3] = {"[O3+0x8B8]+0x%X", "[[O3+0x8B8]+0x08]+0x%X", "[[O3+0x8B8]+0x38]+0x%X"};
+        char path[48];
+        snprintf(path, sizeof(path), kPath[which], static_cast<unsigned>(off));
+        static int lines = 0;
+        if (lines++ < 40)
+            BPVR_LOG("scope render: O3's image is %s = %p (%ux%u DXGI %u, bind 0x%X)", path, reinterpret_cast<void*>(p), d.Width, d.Height,
+                     static_cast<unsigned>(d.Format), d.BindFlags);
+        scoperender::SetImage(reinterpret_cast<ID3D11Texture2D*>(p));
+    };
+    if (!e || !vt || !g_o3Size)
+        return;
+    if (g_o3ImgBase >= 0)
+    {
+        const uintptr_t b = baseOf(g_o3ImgBase);
+        uintptr_t p = 0;
+        if (b && Read(b + g_o3ImgOff, &p))
+        {
+            if (p == g_o3ImgPtr && g_o3ImgSize == g_o3Size)
+                return;
+            D3D11_TEXTURE2D_DESC d{};
+            if (acceptable(p, &d))
+            {
+                accept(g_o3ImgBase, g_o3ImgOff, p, d);
+                return;
+            }
+        }
+    }
+    static const uintptr_t kSpan[3] = {0x100, 0x100, 0x80};
+    for (int which = 0; which < 3; ++which)
+    {
+        const uintptr_t b = baseOf(which);
+        uintptr_t q[32] = {};
+        if (b < 0x10000 || !ReadBytes(b, q, kSpan[which]))
+            continue;
+        for (uintptr_t i = 0; i < kSpan[which] / 8; ++i)
+        {
+            D3D11_TEXTURE2D_DESC d{};
+            if (acceptable(q[i], &d))
+            {
+                accept(which, i * 8, q[i], d);
+                return;
+            }
+        }
+    }
+    if (g_o3ImgPtr)
+        ForgetO3Image(); // (the image found before is no longer there: let go -- never a stale picture)
+    static unsigned long long nextLog = 0;
+    static int lines = 0;
+    const unsigned long long now = GetTickCount64();
+    if (now >= nextLog && lines < 60)
+    {
+        nextLog = now + 5000;
+        ++lines;
+        BPVR_LOG("scope render: O3's target set has no %dx%d colour texture yet (entry %p) -- the window keeps the eye's pixels", g_o3Size, g_o3Size,
+                 reinterpret_cast<void*>(e));
+    }
+}
+
+// Under g_stateMutex, every frame update (FrameUpdate, after O2Frame): O3 re-checked as O2Frame does -- gone (a level load freed it) or
+// another output at its address: forgotten (made again at the next magnified optic, at most 4 a session); a kept Failed one too.
+void O3FrameLocked()
+{
+    if (!g_o3)
+        return;
+    if (g_o3State == O3State::Failed)
+    {
+        const char* why = !InOffscreenList(g_o3) ? "no longer in the output manager's off-screen list" : NotOurIdleO3();
+        if (why)
+        {
+            BPVR_LOG("scope render: the kept O3 %p is not ours any more (%s): forgotten (scope render stays off this session)", reinterpret_cast<void*>(g_o3), why);
+            g_o3 = 0;
+        }
+        return;
+    }
+    const bool valid = O3Valid();
+    const char* notOurs = valid && g_o3State == O3State::Parked ? NotOurIdleO3() : nullptr;
+    if (valid && !notOurs)
+        return;
+    const bool live = g_o3State == O3State::Live;
+    BPVR_LOG("scope render: O3 %p is gone (%s)%s: forgotten", reinterpret_cast<void*>(g_o3), notOurs ? notOurs : "no longer listed / its vtable changed",
+             live ? " while live" : "");
+    g_o3 = 0;
+    g_o3State = O3State::None;
+    g_o3Size = 0;
+    g_srAiming = false;
+    ForgetO3Image();
+    scoperender::NoteLive(0, 0, 0, 0);
+    if (live)
+    {
+        g_view3 = 0; // (it may have gone with O3: never written or passed to the engine again)
+        g_view3InitDoneFor = 0;
+    }
+}
+
+// Under g_stateMutex: a live view3 skipped (+0x92) this frame and the aim episode ended -- nothing renders through O3 until the next
+// frame that reaches ScopeRenderFrameLocked.
+void SkipScopeViewLocked()
+{
+    if (g_o3State == O3State::Live && g_view3)
+        Write<unsigned char>(g_view3 + kViewSkip, 1);
+    g_srAiming = false;
+}
+
+// (2026-12-24, review: "UpdateEyesLocked has early returns before ScopeRenderFrameLocked" -- no head pose, ReadViewPose failing, the O2
+// resize-fault teardown, the UpdateMatrices fault. A view3 left un-skipped by the frame before kept rendering at its old pose, its image
+// thrown away, at the full per-view cost.) UpdateEyesLocked's guard: true once ScopeRenderFrameLocked ran this frame update; on any other
+// way out the guard skips view3 (SkipScopeViewLocked).
+bool g_srRanThisFrame = false;
+struct ScopeSkipUnlessRan
+{
+    ScopeSkipUnlessRan() { g_srRanThisFrame = false; }
+    ~ScopeSkipUnlessRan()
+    {
+        if (!g_srRanThisFrame)
+        {
+            if (g_o3State == O3State::Live && g_view3)
+            {
+                static int lines = 0;
+                if (lines++ < 20)
+                    BPVR_LOG("scope render: the frame update returned before the scope step (no head pose / a fault): our scope view skipped");
+            }
+            SkipScopeViewLocked();
+        }
+    }
+    ScopeSkipUnlessRan(const ScopeSkipUnlessRan&) = delete;
+    ScopeSkipUnlessRan& operator=(const ScopeSkipUnlessRan&) = delete;
+};
+
+// Under g_stateMutex, UpdateEyesLocked right after game::ScopeForStamp (both eyes' cameras are in the stamp): this frame's scope render --
+// O3 made / un-parked / parked, view3 placed and rendered or skipped -- and the stamp's sr* fields (vr_runtime.h ScopeStamp).
+void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
+{
+    g_srRanThisFrame = true;
+    vr::ScopeStamp& s = stamp.scope;
+    s.srLive = s.srRendered = false;
+    const unsigned long long now = GetTickCount64();
+    const int n = settings::ScopeRenderPixels();
+    auto skipIfLive = [&]() { SkipScopeViewLocked(); };
+    if (!settings::kScopeRender)
+    {
+        if (g_o3State == O3State::Live)
+            ParkO3("the setting is off");
+        if (g_o3State != O3State::Failed)
+            snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "off");
+        return;
+    }
+    if (g_o3State == O3State::Failed)
+        return; // (its note says why)
+    if (!settings::FirstPersonFeatures() || s.type != 2)
+    {
+        if (!g_srNoOpticSince)
+            g_srNoOpticSince = now;
+        if (g_o3State == O3State::Live)
+        {
+            if (!settings::FirstPersonFeatures() || now - g_srNoOpticSince >= 1000) // (a 1 s hold: a flicker of the optic never re-adds the view)
+                ParkO3(settings::FirstPersonFeatures() ? "no magnified optic in the hands" : "third person");
+            else
+                skipIfLive();
+        }
+        snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "waits for a magnified optic (first person)");
+        return;
+    }
+    g_srNoOpticSince = 0;
+    // (no engine call from the Present fallback: the frame callback only)
+    if (!t_inFrameCallback || !g_main || !g_output)
+    {
+        skipIfLive();
+        return;
+    }
+    // The eye nearest the optic: its up for the sight camera's, its distance for the window's angular size.
+    int e = -1;
+    double best = 1e30;
+    for (int i = 0; i < 2; ++i)
+        if (stamp.camValid[i])
+        {
+            double d2 = 0.0;
+            for (int k = 0; k < 3; ++k)
+                d2 += (stamp.camPos[i][k] - s.lens[k]) * (stamp.camPos[i][k] - s.lens[k]);
+            g_srEyeDist[i] = std::sqrt(d2);
+            g_srEyeDistAt[i] = now;
+            if (d2 < best)
+            {
+                best = d2;
+                e = i;
+            }
+        }
+    if (e < 0)
+    {
+        skipIfLive();
+        return;
+    }
+    // The field's eye distance: the nearer of both eyes' distances seen in the last 250 ms (this frame's eye included).
+    double fieldDist = std::sqrt(best);
+    for (int i = 0; i < 2; ++i)
+        if (g_srEyeDistAt[i] && now - g_srEyeDistAt[i] <= 250 && g_srEyeDist[i] < fieldDist)
+            fieldDist = g_srEyeDist[i];
+    // The sight camera: at the objective (the window + the scope tube along the barrel), toward the zero point, the eye's up.
+    double pos[3], fwd[3];
+    double len = 0.0;
+    for (int k = 0; k < 3; ++k)
+    {
+        pos[k] = s.lens[k] + static_cast<double>(s.lensFwd[k]) * s.tube;
+        fwd[k] = s.zero[k] - pos[k];
+        len += fwd[k] * fwd[k];
+    }
+    len = std::sqrt(len);
+    if (!(len > 1.0))
+    {
+        skipIfLive();
+        return;
+    }
+    for (double& f : fwd)
+        f /= len;
+    const float* eyeUp = stamp.camAxes[e] + 6;
+    double right[3] = {fwd[1] * eyeUp[2] - fwd[2] * eyeUp[1], fwd[2] * eyeUp[0] - fwd[0] * eyeUp[2], fwd[0] * eyeUp[1] - fwd[1] * eyeUp[0]};
+    const double rl = std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    for (int k = 0; k < 3; ++k)
+        right[k] = rl > 1e-3 ? right[k] / rl : s.lensRight[k];
+    const double up[3] = {right[1] * fwd[2] - right[2] * fwd[1], right[2] * fwd[0] - right[0] * fwd[2], right[0] * fwd[1] - right[1] * fwd[0]};
+    // Aiming: ADS from alignment, the game's ADS, or the eye on the scope's axis behind the eyepiece (35 cm at most); held 0.5 s.
+    double rel[3], along = 0.0;
+    for (int k = 0; k < 3; ++k)
+    {
+        rel[k] = stamp.camPos[e][k] - s.lens[k];
+        along += rel[k] * s.lensFwd[k];
+    }
+    double lat2 = 0.0;
+    for (int k = 0; k < 3; ++k)
+    {
+        const double l = rel[k] - along * s.lensFwd[k];
+        lat2 += l * l;
+    }
+    const bool nearAxis = along > -0.35 && along < 0.03 && std::sqrt(lat2) < std::fmax(0.035, 2.5 * s.lensRadius);
+    const bool aimNow = game::AdsWanted() || game::GameAdsOn() || nearAxis;
+    if (aimNow)
+        g_srAimUntil = now + 500;
+    const bool aiming = aimNow || now < g_srAimUntil;
+    // O3 live while aiming, parked after kSrIdleParkMs without aiming (2026-12-24, review: the direction says "O2 parked when not scoped";
+    // the first version kept O3 live -- N x N, view3 listed, only its skip byte set -- for as long as a magnified optic was in the hands,
+    // and +0x92 isn't verified to skip a view on an off-screen output, nor is O3's output-level work / the graph wait then free). The
+    // hold keeps quick ADS on / off from re-adding the view every time: an AddView + SetCamera per aim after a pause, not per ADS flicker.
+    constexpr unsigned long long kSrIdleParkMs = 3000;
+    if (aiming)
+        g_srNotAimingSince = 0;
+    else if (!g_srNotAimingSince)
+        g_srNotAimingSince = now;
+    if (!aiming)
+    {
+        if (g_o3State == O3State::Live && now - g_srNotAimingSince >= kSrIdleParkMs)
+            ParkO3("not aiming for 3 s");
+        if (g_o3State != O3State::Live)
+        {
+            snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "parked: waits for aiming");
+            return;
+        }
+    }
+    else if (g_o3State != O3State::Live && !EnsureO3Live(n, g_main, g_output))
+    {
+        if (g_o3State != O3State::Failed)
+            snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "waits for our scope output");
+        return;
+    }
+    // Still ours, our view its first (the per-frame O3FrameLocked catches a freed O3; this, a view list that isn't ours any more).
+    {
+        unsigned short cnt = 0;
+        uintptr_t list = 0, first = 0;
+        if (!O3Valid() || !Read(g_o3 + kOutputCount, &cnt) || cnt < 1 || !Read(g_o3 + kOutputViews, &list) || !list || !Read(list, &first) ||
+            first != g_view3)
+        {
+            // (2026-12-24, review: SECOND VIEW STILL LISTED's rule) view3 forgotten WITHOUT a touch -- the engine may have released it -- then
+            // O3 parked; a new view is made at the next aim (at most 4 a session). After 5 of these, scope render is off for the session.
+            static int recoveries = 0;
+            BPVR_LOG("scope render: our scope view %p isn't O3 %p's first view any more (%u views, first %p): forgotten", reinterpret_cast<void*>(g_view3),
+                     reinterpret_cast<void*>(g_o3), cnt, reinterpret_cast<void*>(first));
+            g_view3 = 0; // (not ours any more: never written or passed to the engine again)
+            g_view3InitDoneFor = 0;
+            ParkO3("our scope view isn't O3's first view any more: set up again");
+            if (++recoveries >= 5)
+                FailScopeRender("our scope view kept leaving our scope output (5 times)");
+            return;
+        }
+    }
+    if (n != g_o3Size)
+    {
+        if (!GuardedSetOutputSize(g_o3, static_cast<float>(n), static_cast<float>(n)))
+        {
+            ParkO3("its resize faulted");
+            FailScopeRender("SetOutputSize on our scope output faulted (resize)");
+            return;
+        }
+        BPVR_LOG("scope render: O3 %p resized %dx%d -> %dx%d (the setting)", reinterpret_cast<void*>(g_o3), g_o3Size, g_o3Size, n, n);
+        g_o3Size = n;
+        ForgetO3Image(); // (found again at the new size)
+    }
+    // The image's half field: the window's angular radius from this eye over the magnification, with a margin (every 2nd frame more:
+    // the reprojection shifts the picture by a frame's turn). tan(0.25 deg) .. tan(25 deg).
+    const double eyeDist = fieldDist; // (the nearer eye's, steady across AER frames -- see g_srEyeDist)
+    const double rw = s.lensRadius / std::fmax(eyeDist, 0.04);
+    const double margin = settings::kScopeRenderRate == 1 ? 1.3 : 1.15;
+    const float tanHalf = static_cast<float>(std::fmin(0.466, std::fmax(0.0044, rw * margin / std::fmax(1.0, static_cast<double>(s.mag)))));
+    // Episodes and the rate.
+    if (aiming && !g_srAiming)
+    {
+        ++g_srEpisode;
+        g_srIndex = 0;
+        g_srParity = 0;
+        static int lines = 0;
+        if (lines++ < 200)
+            BPVR_LOG("scope render: aiming (%s%s%s): episode %u, %dx%d, %s, magnification %.1f, field %.2f deg, eye %.1f cm from the eyepiece",
+                     game::AdsWanted() ? "ADS from alignment " : "", game::GameAdsOn() ? "game ADS " : "", nearAxis ? "eye on the axis" : "(held)",
+                     g_srEpisode, n, n, settings::kScopeRenderRateNames[settings::kScopeRenderRate & 1], s.mag, 2.0 * std::atan(tanHalf) * 57.2958,
+                     eyeDist * 100.0);
+    }
+    g_srAiming = aiming;
+    const bool render = aiming && (settings::kScopeRenderRate == 0 || (g_srParity++ & 1u) == 0);
+    Write<unsigned char>(g_view3 + kViewSkip, render ? 0 : 1);
+    if (render)
+    {
+        ++g_srIndex;
+        const Vec3 r3 = V3(static_cast<float>(right[0]), static_cast<float>(right[1]), static_cast<float>(right[2]));
+        const Vec3 f3 = V3(static_cast<float>(fwd[0]), static_cast<float>(fwd[1]), static_cast<float>(fwd[2]));
+        const Vec3 u3 = V3(static_cast<float>(up[0]), static_cast<float>(up[1]), static_cast<float>(up[2]));
+        WriteViewPose(g_view3, pos, r3, f3, u3);
+        Write<uintptr_t>(g_view3 + kViewFollow, 0);
+        Write(g_view3 + kViewNearFarFov, kScopeNear);
+        float farV = 0.0f;
+        if (Read(g_main + kViewNearFarFov + 4, &farV) && farV > 1.0f)
+            Write(g_view3 + kViewNearFarFov + 4, farV);
+        Write(g_view3 + kViewVFov, 2.0f * std::atan(tanHalf));
+        Write(g_view3 + kViewAspectScale, 1.0f); // (a square field on a square output: no stretch)
+        const float off[2] = {0.0f, 0.0f};       // (centred: the shadow cascade fit and the AO rebuild a centred frustum)
+        WriteBytes(g_view3 + kViewOffCenter, off, sizeof(off));
+        Write(g_view3 + kViewMinAspect, 0.0f);
+        unsigned char jm = 0, j3 = 0;
+        if (Read(g_main + 0x97, &jm) && Read(g_view3 + 0x97, &j3) && j3 != jm)
+            Write<unsigned char>(g_view3 + 0x97, jm); // (TAA jitter: the main view's flag, as view2's)
+        // (2026-12-24, review: "The scope view never gets the game's thermal flags" -- the game flags its own view only, so O3 rendered
+        // normal vision through the optic while both eyes showed heat.) THERMAL IN BOTH EYES' copy, for view3 too: the main view's
+        // +0x98 / +0x9C every rendered frame (zero again when the game clears them; THERMAL COLOUR FILL clears the main view's before
+        // this runs, so view3 gets the zeros then). With the setting off the optic keeps normal vision (the second eye's too): zeros.
+        {
+            uint32_t flags[2] = {}, mine[2] = {};
+            if (!settings::kThermalBothEyes || (ReadBytes(g_main + 0x98, &flags[0], 4) && ReadBytes(g_main + 0x9C, &flags[1], 4)))
+            {
+                ReadBytes(g_view3 + 0x98, &mine[0], 4);
+                ReadBytes(g_view3 + 0x9C, &mine[1], 4);
+                if (mine[0] != flags[0] || mine[1] != flags[1])
+                {
+                    Write(g_view3 + 0x98, flags[0]);
+                    Write(g_view3 + 0x9C, flags[1]);
+                    static int logs = 0;
+                    if (logs++ < 20)
+                        BPVR_LOG("scope render: thermal: our scope view +0x98 / +0x9C %08X %08X -> the main view's %08X %08X", mine[0], mine[1],
+                                 flags[0], flags[1]);
+                }
+            }
+        }
+        O3SceneWrites(g_o3);
+        if (!GuardedUpdateMatrices1(g_view3))
+        {
+            ParkO3("UpdateMatrices faulted");
+            FailScopeRender("UpdateMatrices on our scope view faulted");
+            return;
+        }
+    }
+    MirrorAaO3(g_output);
+    FindO3Image();
+    uintptr_t sr = 0;
+    Read(g_view3 + 0xA40, &sr);
+    scoperender::NoteLive(g_o3Size, g_o3, g_view3, sr);
+    s.srLive = aiming;
+    s.srRendered = render;
+    s.srEpisode = g_srEpisode;
+    s.srIndex = g_srIndex;
+    memcpy(s.srPos, pos, sizeof(pos));
+    const float axes[9] = {static_cast<float>(right[0]), static_cast<float>(right[1]), static_cast<float>(right[2]),
+                           static_cast<float>(fwd[0]),   static_cast<float>(fwd[1]),   static_cast<float>(fwd[2]),
+                           static_cast<float>(up[0]),    static_cast<float>(up[1]),    static_cast<float>(up[2])};
+    memcpy(s.srAxes, axes, sizeof(axes));
+    s.srTan = tanHalf;
+    // The note and every 10 s what the engine has of O3 (reads only).
+    snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "%s: %dx%d, %s, field %.2f deg", aiming ? "aiming" : "held (skipped)", n, n,
+             settings::kScopeRenderRateNames[settings::kScopeRenderRate & 1], 2.0 * std::atan(tanHalf) * 57.2958);
+    ++g_srStats.frames;
+    if (aiming)
+    {
+        ++g_srStats.aiming;
+        g_srStats.tanSum += tanHalf;
+        g_srStats.eyeCmSum += eyeDist * 100.0;
+        g_srStats.magSum += s.mag;
+    }
+    if (render)
+        ++g_srStats.rendered;
+    static unsigned long long next = 0;
+    if (now >= next)
+    {
+        const bool first = next == 0;
+        next = now + 10000;
+        if (!first)
+        {
+            unsigned char listed = 0, skip = 0;
+            unsigned short views = 0, offscreen = 0;
+            float size[2] = {}, px[2] = {};
+            uintptr_t mgr = 0, owner = 0, taa = 0;
+            Read(g_o3 + 0x958, &listed);
+            Read(g_o3 + kOutputCount, &views);
+            ReadBytes(g_o3 + kOutputSize, size, sizeof(size));
+            ReadBytes(g_view3 + 0xCC, px, sizeof(px));
+            Read(g_view3 + kViewSkip, &skip);
+            if (Read(g_o3 + 0x48, &owner) && owner)
+                Read(owner + 0x20, &taa);
+            if (Read(Base() + kOutputMgr, &mgr) && mgr)
+                Read(mgr + 0x77, &offscreen);
+            const int a = g_srStats.aiming;
+            static int lines = 0;
+            BPVR_LOG_AT(lines++ < 120 ? LogLevel::Event : LogLevel::Detail,
+                        "scope render (10 s, game): O3 %p listed %u (+0x958), %u view(s), size %.0fx%.0f, scope view %p pixel rect %.0fx%.0f skip %u; "
+                        "post-process owner %p TAA %p; off-screen outputs %u (O2 %p); %d frames: aiming %d, rendered %d; field %.2f deg, eye %.1f cm "
+                        "from the eyepiece, magnification %.1f (aiming averages); episode %u; image %p",
+                        reinterpret_cast<void*>(g_o3), listed, views, size[0], size[1], reinterpret_cast<void*>(g_view3), px[0], px[1], skip,
+                        reinterpret_cast<void*>(owner), reinterpret_cast<void*>(taa), offscreen, reinterpret_cast<void*>(g_o2), g_srStats.frames, a,
+                        g_srStats.rendered, a ? 2.0 * std::atan(g_srStats.tanSum / a) * 57.2958 : 0.0, a ? g_srStats.eyeCmSum / a : 0.0,
+                        a ? g_srStats.magSum / a : 0.0, g_srEpisode, reinterpret_cast<void*>(g_o3ImgPtr));
+        }
+        g_srStats = SrStats{};
+    }
+}
+
 // Under g_stateMutex.
 // CAMERA STEER (settings::kCameraFollowsHead; 2026-12-10). The view turns with our own yaw W (the controller's turn
 // stick at kTurnSpeedDeg, plus any jump of the game camera over 45 deg in a frame: respawn, scene cut); the game camera
@@ -1474,6 +2282,10 @@ void TeardownLocked(const char* why, bool resetup = false)
         g_setupTwoImages = false;
         g_setupMethod = 0;
     }
+    // SCOPE RENDER (2026-12-24): our scope output parked with stereo (its view holds the main view's camera handle: a later set-up may
+    // have another main view); un-parked at the next frame with a magnified optic in the hands.
+    if (g_o3State == O3State::Live)
+        ParkO3(why ? why : "stereo torn down");
     uintptr_t output = 0, camSys = 0, main = 0;
     Read(Base() + kMainOutput, &output);
     if (Read(Base() + kCamSys, &camSys) && camSys)
@@ -2207,6 +3019,7 @@ void AerPairStep(int eye, uint64_t pair, const double anchor[3], const Vec3& hea
 void UpdateEyesLocked()
 {
     perf::Scope frameTiming(perf::kView); // (FRAME TIMING)
+    ScopeSkipUnlessRan scopeSkipGuard;    // SCOPE RENDER (2026-12-24): view3 skipped on every return that misses ScopeRenderFrameLocked
     // The game camera: the main view's pose as the engine's camera update just wrote it. If that update didn't run this
     // frame, the view still holds our left eye from last frame: then the last real camera pose is used instead, so the
     // eye offset is never applied on top of itself.
@@ -5278,6 +6091,7 @@ void UpdateEyesLocked()
     stamp.tanHalfH = !aimCentred && (fseq || settings::ProjectionMode() >= 2) ? 0.0f : halfH;
     stamp.tanHalfV = !aimCentred && (fseq || settings::ProjectionMode() >= 1) ? 0.0f : halfV;
     game::ScopeForStamp(&stamp.scope); // SCOPE VIEW: the optic for this frame
+    ScopeRenderFrameLocked(stamp);     // SCOPE RENDER (2026-12-24): our scope view for this frame, and the stamp's sr* fields
     PushStamp(stamp);
     // FRAME-SEQUENTIAL (2026-12-19; user: "There should be no element of the split screen code from the engine tainting the
     // pipeline"): every 10 s what the engine has of the main view -- its modes (4 = split screen: never ours here), rectangle, pixel
@@ -5383,11 +6197,12 @@ bool OtherOutputsRendering()
     if (!Read(Base() + 0x59B8318, &mgr) || !mgr || !Read(mgr + 0x6B, &windows) || !Read(mgr + 0x77, &offscreen))
         return false;
     unsigned ours = 0;
-    if (g_o2 && offscreen && Read(mgr + 0x6D, &arr) && arr)
+    // (SCOPE RENDER, 2026-12-24: our scope output O3 is ours too -- else making it would read as "another output" and step stereo down)
+    if ((g_o2 || g_o3) && offscreen && Read(mgr + 0x6D, &arr) && arr)
         for (unsigned i = 0; i < offscreen && i < 16; ++i)
         {
             uintptr_t o = 0;
-            if (Read(arr + 8 * i, &o) && o == g_o2)
+            if (Read(arr + 8 * i, &o) && o && (o == g_o2 || o == g_o3))
                 ++ours;
         }
     const unsigned others = offscreen - ours;
@@ -5409,7 +6224,8 @@ bool GuardedSceneRendererFirstInit(uintptr_t view)
         return false;
     __try
     {
-        // GRB.exe+4CB1F0(sceneRenderer, 1): what the main output's creation does once for its view (GRB.exe+351CC60).
+        // GRB.exe+4CB1F0(sceneRenderer, 1): what the main output's creation does once for its view (GRB.exe+371CC60; 2026-12-24 correction,
+        // the scope-render research's decompile: the comment said +351CC60).
         reinterpret_cast<void (*)(uintptr_t, unsigned char)>(Base() + 0x4CB1F0)(sceneRenderer, 1);
         return true;
     }
@@ -5625,6 +6441,7 @@ void FrameUpdate()
     HudScaleFrame(g_setup); // HUD SIZE / OFFSET (game.cpp): every UI entry resized / moved (stereo or not)
     if (O2Frame()) // TWO IMAGES (above): our second output re-checked; gone with the right eye in it, set up again next frame
         return;
+    O3FrameLocked(); // SCOPE RENDER (2026-12-24): our scope output re-checked the same way (gone: forgotten, made again when needed)
     // TWO IMAGES (2026-12-19 review): two-image frames without a usable right eye (vr_runtime.cpp: none for 30 frames in a row, or
     // O2's image not copy-compatible with the back buffer) -- those frames aren't shown; two images off for the session and stereo
     // set up again next frame with two views, as the resize fault does. (Taken every frame update: a late one is dropped.)
@@ -5793,6 +6610,11 @@ void FrameUpdate()
                 {
                     Write(g_view2 + 0x98, 0u);
                     Write(g_view2 + 0x9C, 0u);
+                }
+                if (g_o3State == O3State::Live && g_view3) // (SCOPE RENDER, 2026-12-24: our scope view too -- the palette fills the lenses)
+                {
+                    Write(g_view3 + 0x98, 0u);
+                    Write(g_view3 + 0x9C, 0u);
                 }
                 if (sets == 1 || sets == 60)
                     BPVR_LOG("thermal colour fill: the game's thermal flag cleared (%u time(s); set again right after a clear %u time(s)%s)", sets, resets,
@@ -6031,6 +6853,18 @@ void FrameUpdate()
         // TWO IMAGES (2026-12-19; spec 2.2 d): our second output parked first (checked: forgotten if gone with the level).
         if (g_setupTwoImages)
             ParkO2("the main view / output changed");
+        // SCOPE RENDER (2026-12-24, review: this path goes around TeardownLocked, which parks O3 -- a live O3's view3 kept the OLD main
+        // view's camera handle from its AddView). Parked here too; un-parked (EnsureO3Live: AddView again with the new main view's handle)
+        // at the next aim. If O3 went with the level, view3 is forgotten without a touch, as g_view2 below.
+        if (g_o3State == O3State::Live)
+        {
+            ParkO3("the main view / output changed");
+            if (g_o3State != O3State::Parked || !O3Valid())
+            {
+                g_view3 = 0;
+                g_view3InitDoneFor = 0;
+            }
+        }
         g_setupTwoImages = false;
         g_setupMethod = 0;
         g_setupFseq = false; // (FRAME-SEQUENTIAL)

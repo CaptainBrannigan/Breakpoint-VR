@@ -8,6 +8,7 @@
 #include "readback.h"
 #include "rendersize.h"
 #include "scopeview.h"
+#include "scoperender.h" // (SCOPE RENDER, 2026-12-24: the scope image adopted once a Present)
 #include "sharpen.h"
 #include "smaa.h"
 #include "hudeye.h"
@@ -606,6 +607,9 @@ void OnPresent(IDXGISwapChain* swapChain)
         // check is stepped here.)
         vr::SecondImageCheckStep(context);
         prof::Mark(context, prof::kMarkCompose); // (GPU TIME PER VIEW, prof.h 2026-12-19: the Present-side segments)
+        // SCOPE RENDER (2026-12-24; scoperender.h): this Present's capture of our scope output's image adopted for the stamp (or dropped)
+        // once, before the optic's window is drawn for either eye
+        scoperender::OnPresent(context, stamp);
         // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the
         // same frame? That was my original intention"; vr_runtime.cpp BeginBothEyes): the back buffer is the left eye whole -- its
         // passes run as for a frame-sequential left eye; then the right eye from our second output goes over the back buffer and the

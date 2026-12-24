@@ -1020,6 +1020,12 @@ const Entry kEntries[] = {
     {"OpticAltReticleDeg", "Optic profile", "Alternate: game reticle size", Column::Weapons, Kind::Float, &kOpticAltReticleDeg, 0.0f, 20.0f, 0.1f, 1, "deg", "0 = dot / crosshair"},
     {"OpticAltReticleGain", "Optic profile", "Alternate: game reticle brightness", Column::Weapons, Kind::Float, &kOpticAltReticleGain, 0.1f, 4.0f, 0.1f, 1, "", nullptr},
     {"OpticAltTubeCm", "Optic profile", "Alternate: scope tube", Column::Weapons, Kind::Float, &kOpticAltTubeCm, 0.0f, 40.0f, 0.5f, 1, "cm", "magnified; 0 = none"},
+    // SCOPE RENDER (settings.h, 2026-12-24): global rows (group "Scope render", so not per optic -- PerOptic is "Optic profile" only)
+    {"ScopeRender", "Scope render", "Scope render: second view", Column::Weapons, Kind::Toggle, &kScopeRender, 0, 1, 1, 0, "", gScopeRenderNote},
+    {"ScopeRenderSize", "Scope render", "Scope render size (px square)", Column::Weapons, Kind::Choice, &kScopeRenderSize, 0, 4, 1, 0, "",
+     gScopeRenderGpuNote, 0, 10, kScopeRenderSizeNames},
+    {"ScopeRenderRate", "Scope render", "Scope render rate", Column::Weapons, Kind::Choice, &kScopeRenderRate, 0, 1, 1, 0, "",
+     "2nd: half the cost, reprojected", 0, 10, kScopeRenderRateNames},
     {"ManualReload", "Reload", "Manual reload (off hand)", Column::Weapons, Kind::Toggle, &kManualReload, 0, 1, 1, 0, "", gReloadNote},
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},

@@ -3,6 +3,7 @@
 #include "aerconst.h" // (2026-12-20, COLUMN TRIM: the context's pass view)
 #include "dxbc.h"
 #include "log.h"
+#include "scoperender.h" // (SCOPE RENDER, 2026-12-24: our scope view's G-buffer left at full rate)
 #include "settings.h"
 #include "stereo.h"
 #include "taa.h"
@@ -588,7 +589,25 @@ void OnSetTargets(ID3D11DeviceContext* c, unsigned count, ID3D11RenderTargetView
         return;
     Axis axis;
     // (2026-12-20, COLUMN TRIM: the G-buffer's width names the view where the views' widths differ -- read only while it is on)
-    const bool gbufferTargets = settings::kVrs && IsGBuffer(count, views);
+    bool gbufferTargets = settings::kVrs && IsGBuffer(count, views);
+    // SCOPE RENDER (2026-12-24; scoperender.h): our scope view's G-buffer (square, at most 1024 -- no eye's is) keeps full rate: the
+    // eye's rings would coarsen the optic's picture toward its edge. Only while the scope output is live (one GetDesc per G-buffer bind).
+    if (gbufferTargets && scoperender::LiveSize() > 0)
+    {
+        ID3D11Resource* res = nullptr;
+        views[0]->GetResource(&res);
+        ID3D11Texture2D* rt = nullptr;
+        if (res && SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&rt))) && rt)
+        {
+            D3D11_TEXTURE2D_DESC td{};
+            rt->GetDesc(&td);
+            if (td.Width == td.Height && td.Width <= 1024)
+                gbufferTargets = false;
+            rt->Release();
+        }
+        if (res)
+            res->Release();
+    }
     unsigned targetW = 0;
     if (gbufferTargets && stereo::ColumnTrim())
     {

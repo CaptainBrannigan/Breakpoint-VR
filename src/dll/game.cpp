@@ -28250,6 +28250,8 @@ void SetEyeWorld(const double eyes[2][3])
 }
 
 bool AdsWanted() { return settings::AdsFromAlignmentOn() && g_adsWanted.load(std::memory_order_relaxed); }
+// SCOPE RENDER (2026-12-24; stereo.cpp ScopeRenderFrameLocked): the game's own ADS request (the stance input's last value), read only.
+bool GameAdsOn() { return g_adsWant[0].load(std::memory_order_relaxed) == 1; }
 void SetMoveStick(float x, float y) { StoreMoveStick(x, y); } // CUSTOM MOVE SPEEDS (hooks.cpp AddVrPad: the stick the game gets)
 // BODY SLOTS (hooks.cpp AddVrPad): the held slots' pad buttons; (2026-12-15 batch 3) an attachment's grip-slot passthrough held
 // while its grip stays down (only while IkFrame stamps the slots: a stale one is dropped), and the NVG grab's pad d-pad right tap.

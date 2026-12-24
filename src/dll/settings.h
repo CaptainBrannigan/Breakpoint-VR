@@ -1474,6 +1474,22 @@ inline float kOpticAltTubeCm = 12.0f;
 inline char gOpticProfileNote[96] = "no optic yet";
 // The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.
 void SetActiveOptic(unsigned long long key);
+// SCOPE RENDER (2026-12-24; user: "We need a better solution for long range magnified optics. What are some options, and would
+// adding a render call at a low resolution keep the performance hit down while giving us enough resolution to magnify long
+// distances?"; stereo.cpp SCOPE RENDER, scoperender.cpp, scopeview.cpp). On: while a magnified optic is up (ADS, or the eye on the
+// scope's axis) a second view of the game renders the optic's narrow field along the sight line into an off-screen output of
+// ours (O3, CreateOutput GRB.exe+60C200 -- the same call frame-sequential both eyes uses for O2), at kScopeRenderSize square, and
+// the optic's window shows that image instead of the eye's own pixels magnified. Global (not per optic). Off by default
+// (untested). Choice names append-only. (2026-12-24, review: O3 is parked -- 0 views, size 0, out of the graph -- after 3 s
+// without aiming, not only when the optic leaves the hands: a scoped rifle at the hip costs nothing.)
+inline bool kScopeRender = false;
+inline const char* const kScopeRenderSizeNames[5] = {"256", "384", "512", "768", "1024"};
+inline int kScopeRenderSize = 2; // 512 px square: ~1:1 with the headset's pixels inside the optic window (FUNCTION_MAP SCOPE RENDER)
+inline const char* const kScopeRenderRateNames[2] = {"Every frame", "Every 2nd frame"};
+inline int kScopeRenderRate = 0;
+inline char gScopeRenderNote[96] = "off";
+inline char gScopeRenderGpuNote[96] = "-";
+inline int ScopeRenderPixels() { return kScopeRenderSize <= 0 ? 256 : kScopeRenderSize == 1 ? 384 : kScopeRenderSize == 2 ? 512 : kScopeRenderSize == 3 ? 768 : 1024; }
 // VEHICLE PROFILES (vehicle.h; 2026-12-10): the "Vehicle profile" settings per vehicle (settings.cpp: "V<key>.<setting>",
 // key = the vehicle body's first mesh piece id), the plain keys = the default. Type 0 = Auto (from the game's input action
 // set; car, bike and boat share one set -- since 2026-12-23 (untested) Auto tells them apart by the game's own vehicle class,

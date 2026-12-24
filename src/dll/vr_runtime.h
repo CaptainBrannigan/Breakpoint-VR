@@ -75,6 +75,19 @@ struct ScopeStamp
     // GAME RETICLE: the game's reticle view for this optic + mode (0 = none: the dot / crosshair), its width in degrees, gain
     uintptr_t reticleView = 0;
     float reticleDeg = 0.0f, reticleGain = 1.0f;
+    // SCOPE RENDER (2026-12-24; settings::kScopeRender; user: "would adding a render call at a low resolution keep the performance
+    // hit down while giving us enough resolution to magnify long distances?"; stereo.cpp ScopeRenderFrameLocked fills these after
+    // ScopeForStamp): this frame's sight camera -- from srPos toward the zero point, the eye's up (no roll against the eye: the
+    // world through a scope stays upright, only the reticle turns with the gun) -- whether our scope view (O3) renders it this
+    // frame, and its square half-tangent. scoperender.cpp adopts the image captured for a frame with srRendered; scopeview.cpp maps
+    // the window onto the image last adopted, reprojected from its camera to this frame's (every 2nd frame, a late capture).
+    bool srLive = false;      // the scope render is in force this frame (a magnified optic up, O3 live)
+    bool srRendered = false;  // the scope view renders this frame (not skipped)
+    unsigned srEpisode = 0;   // the aiming episode (a new one at each start: an image from an older one is never shown)
+    unsigned srIndex = 0;     // the rendered frames of this episode so far, this one included when srRendered
+    double srPos[3] = {};     // the sight camera's position (world)
+    float srAxes[9] = {};     // its right, forward, up (world)
+    float srTan = 0.0f;       // its half field (tangent; square)
 };
 
 // What one frame is. stereo: the back buffer holds both eyes side by side, each rendered with its exact frustum;
