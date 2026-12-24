@@ -1057,8 +1057,11 @@ Right column, "Optic profile"; kept per optic, found automatically from its mesh
   there is no second render, so magnified optics lose sharpness with the power (`scopeview.cpp`, `shaders/scope_view.hlsl`).
 - **Scope render: second view** (2026-12-24, off by default, untested; group "Scope render" under Optic profile, global):
   while you aim through a Magnified optic, the game renders the scope's own narrow field in a small second view and the
-  window shows that picture, sharp at any power. "Scope render size" (256 / 384 / 512 / 768 / 1024 px square, default 512)
-  and "Scope render rate" (every frame / every 2nd frame). See the Versions entry "Magnified optics: low-resolution scope
+  window shows that picture, sharp at any power. "Scope render size" (256 / 384 / 512 / 768 / 1024 px square, default 512;
+  the game makes the scope's picture once, at your first scoped aim, so a size change applies after a restart -- the yellow
+  banner says so) and "Scope render rate" (every frame / every 2nd frame). First live test (2026-12-24, 1024 px): about
+  4.2 ms GPU a rendered scope frame (mostly per-view work, not pixels; 256-1024 cost about the same), about 2.4 ms a frame
+  on average at every 2nd frame (a skipped frame still costs ~0.6 ms). See the Versions entry "Magnified optics: low-resolution scope
   render" for what it costs and how to test it.
 - **New optics start Holographic.** Iron sights are found as an optic too: set their "Sight" to Off.
 - **Keep the full optic (never LOD 0)** (2026-12-16, per optic): some optics' LOD 0 model, the one with the clear glass,

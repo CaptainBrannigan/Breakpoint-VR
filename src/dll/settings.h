@@ -2091,6 +2091,7 @@ bool GroupIsSub(const char* group);
 // restart are switched"): what this session can't apply without a restart -- empty when nothing. dashboard.cpp draws it.
 inline volatile bool gResolutionRestart = false; // (vr_runtime.cpp: SteamVR's requested size differs from the session's)
 inline volatile bool gGfxBaselineRestart = false; // (the graphics baseline was applied to GRB.ini this session)
+inline volatile int gScopeRenderBuiltPx = 0; // (stereo.cpp: the scope output's own size, fixed when it was made; 0 = none made)
 void RestartReasons(char* out, size_t size);
 // settings::Adjust step codes for the inline controls (dashboard.cpp)
 constexpr int kStepLock = 1 << 29, kStepReset = (1 << 29) + 1;

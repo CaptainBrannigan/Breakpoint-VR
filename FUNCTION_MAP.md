@@ -11878,8 +11878,14 @@ Ghidra = 0x7ff6174c0000 + RVA.
   - O3 made / un-parked when aiming starts with a magnified optic in the hands; parked after 3 s without aiming (2026-12-24 review:
     the first version kept it live while the optic was only held -- +0x92 isn't verified to skip a view on an off-screen output, and
     O3's output-level work / the serialised graph wait isn't free; now AddView + SetCamera once per aim after a 3 s pause). Per frame:
-    still ours with view3 first (else view3 forgotten WITHOUT a touch, O3 parked, a new view at the next aim; 5 of these -> Failed),
-    resize on the setting.
+    still ours with view3 first (else view3 forgotten WITHOUT a touch, O3 parked, a new view at the next aim; 5 of these -> Failed).
+    **Size fixed at creation (2026-12-24, live):** SetOutputSize to another size does NOT remake an output's targets -- after 384 ->
+    256 / 512 / 1024 O3's target set still held the 384 px texture (FindO3Image: "no NxN colour texture yet") while the view went on
+    rendering into it. O3 now keeps `g_o3BuiltSize` (the CreateOutput size, valid while `g_o3BuiltFor == g_o3`); the setting applies
+    to the next O3 (a level load or a restart); `settings::gScopeRenderBuiltPx` puts "Scope render size -> N px" in the restart banner.
+    **Live cost (1024 px, frame-sequential AER, GPU-bound):** 4.22 ms GPU a rendered scope frame; every 2nd frame 2.2-2.8 ms a frame
+    average, so the +0x92 skip DOES work on an off-screen output but a skipped frame still costs ~0.6 ms (O3's output-level work).
+    256 vs 384 px (the view rect inside the 384 targets) cost the same: per-view fixed work dominates.
   - Half field T = clamp(radius / max(eye distance, 4 cm) × margin / mag, tan 0.25°, tan 25°), margin 1.15 (every 2nd frame 1.3).
   - New aiming episode -> g_srEpisode++, index / parity 0. render = aiming && (rate 0 || parity even). view3 +0x92 = !render.
   - Rendered: WriteViewPose(view3, pos, right, forward, up), follow 0, +0x30 near 0.3, +0x34 = the main view's far, +0x44 = 2

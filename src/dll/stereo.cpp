@@ -1394,6 +1394,12 @@ enum class O3State
 O3State g_o3State = O3State::None;
 uintptr_t g_o3 = 0;
 int g_o3Size = 0;            // the size it was given, square (Parked: 0)
+// (2026-12-24, live: "switching between resolutions mid game doesn't work") The engine makes an output's targets once, at CreateOutput's
+// size: SetOutputSize to another size left O3's 384 px image in its target set (FindO3Image found no 512 / 1024 one, while the view
+// still rendered). So O3 keeps the size it was made at; a new size applies when O3 is made again (a level load, or the next launch:
+// settings::gScopeRenderBuiltPx feeds the restart banner). g_o3BuiltFor = the O3 that size belongs to (forgotten = no longer g_o3).
+uintptr_t g_o3BuiltFor = 0;
+int g_o3BuiltSize = 0;
 // (2026-12-24, review: "O3 may be made at most 4 times a session" -- O3 goes with each level load and is made again at the next aim,
 // so the 4th load with a scoped aim switched scope render off for the session.) Counted per level now: both counts are reset where the
 // main view / output changes (the level-load path, FrameUpdate). 4 a level still guards a make / free loop within one level; the
@@ -1596,6 +1602,8 @@ bool CreateO3(int n, uintptr_t mainOutput)
     if (!GuardedSetOutputSize(o, static_cast<float>(n), static_cast<float>(n)))
         return FailScopeRender("SetOutputSize on our scope output faulted");
     g_o3Size = n;
+    g_o3BuiltFor = o;
+    g_o3BuiltSize = n;
     g_o3State = O3State::Parked;
     ForgetO3Image();
     MirrorAaO3(mainOutput);
@@ -1927,7 +1935,10 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
     vr::ScopeStamp& s = stamp.scope;
     s.srLive = s.srRendered = false;
     const unsigned long long now = GetTickCount64();
-    const int n = settings::ScopeRenderPixels();
+    // (2026-12-24, live) O3's own size while we have it -- its targets can't change size; the setting's for the next O3.
+    const bool haveBuilt = g_o3 && g_o3BuiltFor == g_o3 && g_o3BuiltSize > 0;
+    const int n = haveBuilt ? g_o3BuiltSize : settings::ScopeRenderPixels();
+    settings::gScopeRenderBuiltPx = haveBuilt ? g_o3BuiltSize : 0;
     auto skipIfLive = [&]() { SkipScopeViewLocked(); };
     if (!settings::kScopeRender)
     {

@@ -2815,6 +2815,12 @@ void RestartReasons(char* out, size_t size)
         add("SteamVR resolution changed");
     if (gGfxBaselineRestart)
         add("game graphics baseline applied");
+    // (2026-12-24, live) The scope output's targets keep the size it was made at (stereo.cpp g_o3BuiltSize).
+    if (const int built = gScopeRenderBuiltPx; built > 0 && built != ScopeRenderPixels())
+    {
+        snprintf(tmp, sizeof(tmp), "Scope render size -> %d px (now %d)", ScopeRenderPixels(), built);
+        add(tmp);
+    }
 }
 
 void ApplyGraphicsBaseline()
