@@ -113,6 +113,7 @@ noted; your numbers will differ, the order won't.
 **Small wins worth keeping on.**
 - **Column trim, both eyes** (Rendering): skips what the headset can't show; about 8-9% faster. Trimming only the right eye
   is slower; use both.
+  - ** Update: ** Column in both eyes introduces visible object culling in the right eye
 - **Row trim:** the same for rows; no visible artefacts in testing.
 - **Wait for GPU readbacks:** keep it off.
 
