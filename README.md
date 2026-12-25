@@ -56,6 +56,7 @@ old "Render scale" row is hidden; see below).
   TAA's smoothing at full resolution, and the DLSS modes render each eye smaller and let DLSS rebuild it, for frame
   rate. It works in normal stereo and (since a later 2026-12-18 build, untested) in alternating eye. See "DLSS / DLAA"
   under Stereo and image.
+    - Update: DLAA is a complete fix for AA in Breakpoint, at the cost of 10%+ fps. AER with 2-4x AA history is my recommended setup, at the cost of slight ghosting of meshes.
 - **Ambient occlusion is one of the heaviest settings at high resolution.** Its cost grows with every pixel, so at
   render scale 2.0 and up it eats a large share of the GPU. Turn it down or off first. Most other graphics settings
   (textures, level of detail, vegetation, shadows) can stay fairly high with a much lighter impact.
