@@ -17,6 +17,8 @@ frame rate.
 **Resolution is by far the biggest thing for how the game looks in the headset, far more than anti-aliasing,
 sharpening or any graphics setting.** Set it before anything else.
 
+ - **Dev Note:** With a 4090, AER with 2x history at a SteamVR resolution of 3300x3500 seems to give me the best visual to performance balance with 70-80fps (90 in Erewhon). Above 70 seems to be significantly smoother than below. I have not much tested a lower resolution, and I don't think I can notice any higher resolution, but if you have a wired connection and higher bitrate you may want to verify that yourself. DLAA completely fixes aliasing at the cost of roughly 7fps for me, but I find the AA history at 2x to be good enough (in splitscreen stereo DLAA is somewhat essential as aliasing is far worse, but there is no AER feeling and it performs better than the second render pass stereo)
+ 
 **Since 2026-12-23 the resolution comes from SteamVR's resolution slider, not from your monitor.** Each eye is rendered
 at exactly the per-eye size SteamVR recommends (its "Render resolution" slider), whatever the monitor or window size --
 a 1080p monitor gets the same headset image as a 4K one. The mod has no resolution setting of its own any more (the
