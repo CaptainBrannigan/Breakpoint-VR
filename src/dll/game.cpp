@@ -17986,7 +17986,7 @@ void ScopeGlassFrame(uintptr_t gunEnt)
                     continue;
                 if (!Read(c + 0x40, &node) || !node || !Read(node + 0x74, &lod) || !Read(node + 0x28, &mesh) || !mesh || !ReadBytes(mesh + 0x180, d, sizeof(d)))
                     continue;
-                if ((lod & 7) != 0 && (d[0] == 0.0f || d[0] == settings::kScopeGlassDist) && d[1] > 0.0f && d[1] < 10000.0f)
+                if ((lod & 7) != 0 && d[0] == 0.0f && d[1] > 0.0f && d[1] < 10000.0f)
                 {
                     opticMesh = mesh;
                     g_opticResId.store(MeshResourceId(c), std::memory_order_relaxed); // (OPTIC PROFILES: the optic's id)
@@ -18000,34 +18000,21 @@ void ScopeGlassFrame(uintptr_t gunEnt)
     }
     if (!opticMesh)
         return;
-    const float want = settings::kScopeGlassDist;
     float cur = 0.0f;
     if (!Read(opticMesh + 0x180, &cur))
         return;
-    if (settings::kOpticNoLod0) // KEEP THE FULL OPTIC (2026-12-16, per optic): the game's hip value (0, never reached), ADS too
+    // ALWAYS THE FULL OPTIC (2026-12-24, user: "We can now force disable optic lod0 from ever hiding the optic body" -- GLASS NEAR THE
+    // EYE, All glass + Faded, clears the lens glass itself). The LOD 0 trick ("Scope glass clears within", per optic "Keep the full
+    // optic") is gone: the optic's LOD 0 distance is held at the game's hip value (0, never reached), in the game's ADS too, so its LOD 0
+    // model -- the one that hid part of the optic body -- never shows.
+    if (cur != 0.0f)
     {
-        if (cur != 0.0f)
-        {
-            Write(opticMesh + 0x180, 0.0f);
-            if (wroteMesh != opticMesh || wrote != 0.0f)
-                BPVR_LOG("scope glass: optic LOD 0 distance %g -> 0 (Keep the full optic: its LOD 0 model never shows)", cur);
-            wroteMesh = opticMesh;
-            wrote = 0.0f;
-        }
+        Write(opticMesh + 0x180, 0.0f);
+        if (wroteMesh != opticMesh || wrote != 0.0f)
+            BPVR_LOG("scope glass: optic LOD 0 distance %g -> 0 (always the full optic: its LOD 0 model never shows)", cur);
+        wroteMesh = opticMesh;
+        wrote = 0.0f;
     }
-    else if (want != 0.0f) // (2026-12-07: below the game's too, and negative -- the picker adds a margin to the threshold, so 0.01 still cleared far out)
-    {
-        if (cur != want)
-        {
-            Write(opticMesh + 0x180, want);
-            if (wroteMesh != opticMesh || wrote != want)
-                BPVR_LOG("scope glass: optic LOD 0 distance %g -> %g (the glass clears inside it)", cur, want);
-            wroteMesh = opticMesh;
-            wrote = want;
-        }
-    }
-    else if (wroteMesh)
-        restore();
 }
 
 // OPTICS (settings.h OPTIC PROFILES / SCOPE VIEW, 2026-12-09). Game thread, each frame after the gun is placed
@@ -31141,6 +31128,8 @@ void SetEyeWorld(const double eyes[2][3])
 }
 
 bool AdsWanted() { return settings::AdsFromAlignmentOn() && g_adsWanted.load(std::memory_order_relaxed); }
+// SCOPE RENDER (2026-12-24; stereo.cpp ScopeRenderFrameLocked): the game's own ADS request (the stance input's last value), read only.
+bool GameAdsOn() { return g_adsWant[0].load(std::memory_order_relaxed) == 1; }
 void SetMoveStick(float x, float y) { StoreMoveStick(x, y); } // CUSTOM MOVE SPEEDS (hooks.cpp AddVrPad: the stick the game gets)
 // BODY SLOTS (hooks.cpp AddVrPad): the held slots' pad buttons; (2026-12-15 batch 3) an attachment's grip-slot passthrough held
 // while its grip stays down (only while IkFrame stamps the slots: a stale one is dropped), and the NVG grab's pad d-pad right tap.

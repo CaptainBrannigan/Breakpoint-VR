@@ -107,3 +107,41 @@ float4 PSMain(VSOut i) : SV_Target
         c = float3(0.0, 0.0, 0.0);
     return float4(c, 1.0);
 }
+
+// SCOPE RENDER (2026-12-24; user: "would adding a render call at a low resolution keep the performance hit down while giving us
+// enough resolution to magnify long distances?"; scopeview.cpp, scoperender.cpp): the magnified window as PSMain draws it, but the
+// picture is our scope view's own image (Source = it, rendered along the sight line at the optic's narrow field) instead of the eye's
+// pixels magnified. The map is a full 2x2 (the window's roll against the image, the eye's perspective at the zero point, and the
+// reprojection from the camera the image was rendered with to this frame's sight line), linearised at the zero point:
+//   uv' = (dot(Map.xy, p), dot(Map.zw, p)) + Extra.zw, p = uv - Reticle.xy.
+// Everything else (the window, the tube shadow, the reticle) exactly as PSMain's magnified branch. Only bound for magnified optics.
+// Compiled to scope_view_render_ps.h (build_scope_view.cmd); PSMain and its header are unchanged.
+float4 PSScopeRender(VSOut i) : SV_Target
+{
+    float2 d = i.uv - Centre.xy;
+    float2 st = float2(dot(Inverse.xy, d), dot(Inverse.zw, d));
+    float r2 = dot(st, st);
+    clip(1.0 - r2);
+    float2 rd = i.uv - Reticle.xy;
+    float2 src = float2(dot(Map.xy, rd), dot(Map.zw, rd)) + Extra.zw;
+    float3 c = Source.SampleLevel(Linear, src, 0).rgb;
+    c *= saturate((1.0 - r2) * 6.0);
+    if (Params.y > 0.5)
+    {
+        float2 d2 = i.uv - Centre2.xy;
+        float2 st2 = float2(dot(Inverse2.xy, d2), dot(Inverse2.zw, d2));
+        c *= saturate((1.0 - dot(st2, st2)) * 8.0);
+    }
+    float2 p = float2(dot(Inverse.xy, rd), dot(Inverse.zw, rd));
+    float pixel = length(float2(dot(Inverse.xy, float2(fwidth(i.uv.x), 0.0)), dot(Inverse.zw, float2(fwidth(i.uv.x), 0.0))));
+    float fine = max(0.008, pixel * 0.75);
+    float heavy = max(0.035, pixel * 1.5);
+    float2 a = abs(p);
+    bool hair = a.x < fine || a.y < fine;
+    bool post = (a.y < heavy && a.x > 0.4) || (a.x < heavy && a.y > 0.4);
+    if (Params.z > 0.5)
+        return float4(saturate(c + GameReticle(i.uv)), 1.0);
+    if (hair || post)
+        c = float3(0.0, 0.0, 0.0);
+    return float4(c, 1.0);
+}

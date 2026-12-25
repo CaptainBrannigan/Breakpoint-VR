@@ -3,6 +3,7 @@
 #include "game.h"
 #include "log.h"
 #include "rendersize.h" // (2026-12-18, MV PER EYE diagnostic C: the uploads while the G-buffer is bound)
+#include "scoperender.h" // (2026-12-24, SCOPE RENDER: AER passes named while our scope output is live, for the SSBC AO copy)
 #include "settings.h"
 #include "stereo.h"
 #include "taa.h"
@@ -1560,7 +1561,9 @@ PvEntry* PvSlot(PvEntry* table, int n, const void* ctx, const void* buf)
     return oldest;
 }
 
-void NotePassView(const void* ctx, const void* buf, int view)
+// bufferOnly (2026-12-24, review: the AER scope-render labelling was documented as "buffer table only" but wrote view 0 into the
+// context table and the census count too): the (context, buffer) entry alone -- the context table (ContextView) and g_pvNoted untouched.
+void NotePassView(const void* ctx, const void* buf, int view, bool bufferOnly = false)
 {
     if (!ctx)
         return;
@@ -1571,7 +1574,7 @@ void NotePassView(const void* ctx, const void* buf, int view)
         PvEntry* e = PvSlot(g_pv, kPvEntries, ctx, buf);
         *e = PvEntry{ctx, buf, view, g_pvSeq};
     }
-    if (view >= 0)
+    if (!bufferOnly && (view == 0 || view == 1)) // (2026-12-24, SCOPE RENDER: the AER "not the eye" 2 stays out of the context table)
     {
         PvEntry* c = PvSlot(g_pvCtx, kPvContexts, ctx, nullptr);
         *c = PvEntry{ctx, nullptr, view, g_pvSeq};
@@ -2013,6 +2016,17 @@ void OnUpload(unsigned byteWidth, void* data, const void* dst, const void* ctx)
         // on (the only time the per-view fixes ask; an entry left from an earlier trim is overwritten by the first uploads after it).
         if (ctx && stereo::ColumnTrim())
             NotePassView(ctx, dst, view);
+        // SCOPE RENDER (2026-12-24, review: "every SSBC dispatch is given the main eye's off-centre AO shader copy. That includes the
+        // scope view's AO pass") In AER while our scope output is live: this buffer's pass named for the SSBC AO copy -- 0 an upload
+        // matched to the AER eye (status 1 / 2), 2 any other (our scope view's, centred: the game's own AO). Buffer table only
+        // (bufferOnly): the context table (ContextView: hudeye / suntiles / vrs) and the census count stay the column trim's.
+        else if (ctx && scoperender::LiveSize() > 0)
+        {
+            float fr[4];
+            bool aer = false;
+            if (stereo::ViewFrustum(0, fr, &aer) && aer)
+                NotePassView(ctx, dst, status == 3 ? 2 : 0, true);
+        }
         if (g_mvDiag.load(std::memory_order_relaxed)) // (MV PER EYE, diagnostic C, while AER runs: this buffer's last upload; an
         {                                             // upload while this thread's targets are the G-buffer, rendersize.cpp)
             if (dst)

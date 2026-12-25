@@ -2,6 +2,7 @@
 
 #include "game.h"
 #include "log.h"
+#include "scoperender.h" // (SCOPE RENDER, 2026-12-24: our scope output's lists tagged, its GPU time, its image captured at the switch)
 #include "settings.h"
 #include "taa.h"
 #include "vr_runtime.h"
@@ -92,13 +93,14 @@ enum : uint16_t
     kFSecondImage = 2,  // a draw into our second output's image
     kFGBuffer = 4,      // the game's G-buffer bound (vrs::IsGBufferTargets)
     kFTaa = 8,          // a draw inside a TAA run
+    kFScopeImage = 16,  // SCOPE RENDER (2026-12-24): a draw into our scope output's (O3's) image
 };
 
 // One command list's tags, built while it is recorded.
 struct Rec
 {
-    uint8_t pathView = 0;   // the render path's view at the list's first bind / draw: 1 main, 2 second, 0 unknown
-    uint8_t out = 0;        // the render path's output: 1 main (window), 2 our second output, 0 unknown
+    uint8_t pathView = 0;   // the render path's view at the list's first bind / draw: 1 main, 2 second, 3 scope (2026-12-24), 0 unknown
+    uint8_t out = 0;        // the render path's output: 1 main (window), 2 our second output, 3 our scope output O3 (2026-12-24), 0 unknown
     uint8_t taaView = 0;    // the TAA run's view (exact), 0 none
     bool tagged = false;    // the render path was read for this list
     uint16_t flags = 0;
@@ -130,7 +132,11 @@ std::atomic<ID3D11DeviceContext*> g_imm{nullptr}; // the game's immediate contex
 // frame?"): method 5 has the right eye in our second output too -- its image is captured at the switch exactly as in two images.
 bool SecondOutputMethod(int m) { return m == 2 || m == 5; }
 // Tagging runs while the log is on, and always while two images are live (the capture needs the tags).
-bool Active() { return settings::kLogGpuTime || SecondOutputMethod(g_method.load(std::memory_order_relaxed)); }
+// (SCOPE RENDER, 2026-12-24: and while our scope output is live -- its image is captured at the switch too)
+bool Active()
+{
+    return settings::kLogGpuTime || SecondOutputMethod(g_method.load(std::memory_order_relaxed)) || scoperender::LiveSize() > 0;
+}
 
 // ---- render target view -> its resource, per recording thread (no lock; all cleared every 2 s: the game remakes targets) ----
 struct RtvEntry
@@ -207,8 +213,11 @@ void Tag(Rec& r)
     game::Read(path + kPathTargetSet, &set);
     const uintptr_t mainSr = g_mainSr.load(std::memory_order_relaxed), secondSr = g_secondSr.load(std::memory_order_relaxed);
     const uintptr_t mainOut = g_mainOutput.load(std::memory_order_relaxed), secondOut = g_secondOutput.load(std::memory_order_relaxed);
-    r.pathView = sr && sr == mainSr ? 1 : sr && sr == secondSr ? 2 : 0;
-    r.out = set && mainOut && set == mainOut + kWindowTargetSet ? 1 : set && secondOut && set == secondOut + kOffscreenTargetSet ? 2 : 0;
+    // (SCOPE RENDER, 2026-12-24: 3 = our scope view / our scope output O3)
+    const uintptr_t scopeSr = scoperender::SceneRenderer(), scopeOut = scoperender::Output();
+    r.pathView = sr && sr == mainSr ? 1 : sr && sr == secondSr ? 2 : sr && sr == scopeSr ? 3 : 0;
+    r.out = set && mainOut && set == mainOut + kWindowTargetSet ? 1 : set && secondOut && set == secondOut + kOffscreenTargetSet ? 2
+          : set && scopeOut && set == scopeOut + kOffscreenTargetSet ? 3 : 0;
 }
 
 void TaaCheck(Rec& r)
@@ -220,7 +229,8 @@ void TaaCheck(Rec& r)
         return;
     r.flags |= kFTaa;
     const uintptr_t mainView = g_mainView.load(std::memory_order_relaxed), secondView = g_secondView.load(std::memory_order_relaxed);
-    r.taaView = rj.view && rj.view == mainView ? 1 : rj.view && rj.view == secondView ? 2 : 0;
+    const uintptr_t scopeView = scoperender::View(); // (SCOPE RENDER, 2026-12-24)
+    r.taaView = rj.view && rj.view == mainView ? 1 : rj.view && rj.view == secondView ? 2 : rj.view && rj.view == scopeView ? 3 : 0;
 }
 
 // ---- command list -> its record (Finish -> Execute), open addressing, under a lock ----
@@ -298,11 +308,14 @@ struct Frame
 enum Bucket
 {
     kBBefore, kBBetween, kBAfter, kBLeft, kBRight, kBComposite, kBGaps,
-    kBCapture, kBCompose, kBPasses, kBPublish, kBOther, kBPresent, kBFrame, kBucketCount
+    kBCapture, kBCompose, kBPasses, kBPublish, kBOther, kBPresent,
+    kBScope, // SCOPE RENDER (2026-12-24): our scope view's / our scope output's lists
+    kBFrame, kBucketCount
 };
 struct Acc
 {
     int frames = 0;
+    int scopeFrames = 0; // (SCOPE RENDER: frames with scope-output work)
     double ms[kBucketCount] = {};
 };
 // The 10 s window: timings per method (only the majority method's are logged), list / tag / order counts.
@@ -316,6 +329,8 @@ struct Window
     long long outTagged = 0;
     long long secondLists = 0, secondDraws = 0;
     int secondAfterMain = 0, captureFrames = 0, twoImageFrames = 0;
+    long long scopeLists = 0, scopeDraws = 0, scopeCaptures = 0; // (SCOPE RENDER, 2026-12-24)
+    int scopeLivePresents = 0;
 };
 
 std::mutex g_ringMutex;
@@ -336,6 +351,9 @@ std::atomic<bool> g_sawMain{false}, g_secondAfterMain{false}; // this Present in
 std::atomic<bool> g_sawSecond{false};    // a second-output list ran since the last capture
 std::atomic<bool> g_captured{false};     // a capture in this Present interval
 std::atomic<long long> g_immSecondDraws{0}; // the immediate context's own draws into the second image (P2; lists' at Execute)
+// SCOPE RENDER (2026-12-24): a scope-output list ran since the last scope capture (kept across a Present, as g_sawSecond: with the
+// deferred present the next frame's O3 lists run before this Present and its switch after it)
+std::atomic<bool> g_sawScope{false};
 
 thread_local Rec t_execRec;
 thread_local ID3D11CommandList* t_execList = nullptr;
@@ -480,6 +498,8 @@ int BucketOf(const Meta& m)
     }
     if (m.flags & kFBackBuffer)
         return kBComposite;
+    if (m.view == 3 || m.out == 3 || (m.flags & kFScopeImage)) // (SCOPE RENDER, 2026-12-24: its own term, never shared / left / right)
+        return kBScope;
     if (m.view == 1)
         return kBLeft;
     if (m.view == 2 || m.out == 2)
@@ -519,6 +539,8 @@ void AccumulateLocked(const Frame& f, const UINT64* t, UINT64 frequency)
     }
     Acc& a = g_win.acc[f.method];
     ++a.frames;
+    if (ms[kBScope] > 0.0)
+        ++a.scopeFrames; // (SCOPE RENDER: a frame its view rendered in -- or one with only O3's output-level work: the line says)
     for (int b = 0; b < kBucketCount; ++b)
         a.ms[b] += ms[b];
 }
@@ -609,11 +631,30 @@ void MaybeCapture(ID3D11DeviceContext* imm)
     g_captured.store(true, std::memory_order_relaxed);
 }
 
+// SCOPE RENDER (2026-12-24; scoperender.h): at the first main-output list (or back-buffer composite) after our scope output's lists, O3's
+// image is final and nothing has redrawn it -- copied into the scope capture texture (bracketed as a capture: its cost is in "capture").
+// Only a MAIN-output list triggers it, never O2's: with Stereo method 3 the order is O2, O3, main or O3, O2, main, and O2's lists of the
+// next frame can run before this frame's Present (the deferred present) -- the main output's first list is after it.
+void MaybeCaptureScope(ID3D11DeviceContext* imm)
+{
+    if (scoperender::LiveSize() <= 0 || g_inPresentSide.load(std::memory_order_relaxed) || !g_sawScope.load(std::memory_order_relaxed))
+        return;
+    Stamp(imm, kGap, nullptr);
+    scoperender::CaptureAtSwitch(imm);
+    Stamp(imm, kCapture, nullptr);
+    g_sawScope.store(false, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_ringMutex);
+    ++g_win.scopeCaptures;
+}
+
 void LogWindow(const Window& w, double secs)
 {
     if (!settings::kLogGpuTime)
     {
         snprintf(settings::gGpuTimeNote, sizeof(settings::gGpuTimeNote), "off");
+        // SCOPE RENDER (2026-12-24, review: the note below is only written past this return -- it stayed "-" with Log GPU time off)
+        if (w.scopeLivePresents > 0 || scoperender::LiveSize() > 0)
+            snprintf(settings::gScopeRenderGpuNote, sizeof(settings::gScopeRenderGpuNote), "turn on Log GPU time to measure");
         return;
     }
     int m = 0;
@@ -672,6 +713,26 @@ void LogWindow(const Window& w, double secs)
                 static_cast<unsigned>(deferredPresent), extra);
     snprintf(settings::gGpuTimeNote, sizeof(settings::gGpuTimeNote), "frame %.1f ms: shared %.1f, L %.1f, R %.1f, 8K %.1f, gaps %.1f", v[kBFrame],
              shared, v[kBLeft], v[kBRight], eightK, v[kBGaps]);
+    // SCOPE RENDER (2026-12-24; user: "would adding a render call at a low resolution keep the performance hit down"): the scope view's
+    // GPU time -- per frame it rendered in (its lists' segments; output-level work of a skipped frame counts as such a frame too) and
+    // averaged over every timed frame -- with the frame and the gaps beside it to compare with the setting off. Only while it ran.
+    if (w.scopeLivePresents > 0 || a.scopeFrames > 0)
+    {
+        const double perScope = a.scopeFrames ? a.ms[kBScope] / a.scopeFrames : 0.0;
+        static int scopeLines = 0;
+        BPVR_LOG_AT(scopeLines++ < 360 ? LogLevel::Event : LogLevel::Detail,
+                    "scope render gpu (%.1f s, %s): scope view %.2f ms per frame it ran in (%d of %d timed frames), %.2f ms a frame on average; "
+                    "lists a frame %.2f, lists drawing into its image a frame %.2f; captures at the switch %lld in %d Presents with it live; frame %.2f ms, "
+                    "gaps %.2f (CPU-bound when high); capture copies %.3f ms a frame",
+                    secs, kMethodNames[m], perScope, a.scopeFrames, a.frames, v[kBScope], w.scopeLists / pf, w.scopeDraws / pf, w.scopeCaptures,
+                    w.scopeLivePresents, v[kBFrame], v[kBGaps], v[kBCapture]);
+        if (a.scopeFrames > 0)
+            snprintf(settings::gScopeRenderGpuNote, sizeof(settings::gScopeRenderGpuNote), "GPU %.2f ms a scope frame (%d%% of frames)", perScope,
+                     a.frames ? 100 * a.scopeFrames / a.frames : 0);
+        else
+            snprintf(settings::gScopeRenderGpuNote, sizeof(settings::gScopeRenderGpuNote), "no scope frames timed%s",
+                     settings::kLogGpuTime ? "" : " (Log GPU time is off)");
+    }
 }
 
 } // namespace
@@ -714,10 +775,21 @@ void OnDraw(ID3D11DeviceContext* c, unsigned /*count*/)
     // TWO IMAGES: a back-buffer composite on the immediate context itself is a switch to the main output too -- the capture
     // before it (its Gap stamp takes the immediate context's work so far, so this draw's own tags come after it).
     if (intoBack && c == g_imm.load(std::memory_order_relaxed))
+    {
         MaybeCapture(c);
+        MaybeCaptureScope(c); // (SCOPE RENDER, 2026-12-24: a back-buffer composite is after O3's lists too)
+    }
     if (!r.tagged)
         Tag(r);
     TaaCheck(r);
+    // SCOPE RENDER (2026-12-24): a draw into O3's image (a list's, counted at its Execute; the immediate context's own re-arms the capture)
+    ID3D11Resource* const scopeImage = scoperender::ImageIdentity();
+    if (scopeImage && r.rt0 == scopeImage)
+    {
+        r.flags |= kFScopeImage;
+        if (c == g_imm.load(std::memory_order_relaxed))
+            g_sawScope.store(true, std::memory_order_relaxed);
+    }
     if (intoBack)
         r.flags |= kFBackBuffer;
     else if (r.rt0 && r.rt0 == g_secondImage.load(std::memory_order_relaxed))
@@ -767,7 +839,10 @@ void BeforeExecute(ID3D11DeviceContext* immediate, ID3D11CommandList* list)
         // window output presents in the NEXT frame's PreRenderer, after that frame's second-output lists, so the switch from frame
         // N's second-output lists to its main lists lies across Present N-1 -- the capture there is Present N's right eye.
         if (t_execHave && (t_execRec.out == 1 || (t_execRec.flags & kFBackBuffer)))
+        {
             MaybeCapture(immediate);
+            MaybeCaptureScope(immediate); // (SCOPE RENDER, 2026-12-24: O3's image, the same switch)
+        }
     }
     // (2026-12-19 review, d3d #4) The Lead timestamp: what ran since the previous one (the immediate context's own work, GPU idle)
     // ends here, so the List segment AfterExecute closes is the list alone (with DLSS's work for it). Nothing when no frame is open
@@ -797,6 +872,11 @@ void AfterExecute(ID3D11DeviceContext* immediate, ID3D11CommandList* list)
     if (isMain)
         g_sawMain.store(true, std::memory_order_relaxed);
     const uint8_t v = FinalView(rec);
+    // SCOPE RENDER (2026-12-24): our scope output's list (by its output tag, its view's, or a draw into its image) -- the capture waits
+    // for the next main-output list
+    const bool isScope = rec.out == 3 || v == 3 || (rec.flags & kFScopeImage);
+    if (isScope)
+        g_sawScope.store(true, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_ringMutex);
     Window& w = g_win;
     ++w.lists;
@@ -827,6 +907,10 @@ void AfterExecute(ID3D11DeviceContext* immediate, ID3D11CommandList* list)
     if (isSecond)
         ++w.secondLists;
     w.secondDraws += rec.secondDraws;
+    if (isScope)
+        ++w.scopeLists;
+    if (rec.flags & kFScopeImage)
+        ++w.scopeDraws; // (lists that drew into O3's image)
 }
 
 void OnPresentStart(IDXGISwapChain* sc)
@@ -879,6 +963,8 @@ void OnPresentEnd(IDXGISwapChain* /*sc*/)
             if (g_captured.load(std::memory_order_relaxed))
                 ++g_win.captureFrames;
         }
+        if (scoperender::LiveSize() > 0)
+            ++g_win.scopeLivePresents; // (SCOPE RENDER, 2026-12-24)
         if (ours && settings::kLogGpuTime && !g_failed && g_dev)
         {
             static bool announced = false;
@@ -908,6 +994,8 @@ void OnPresentEnd(IDXGISwapChain* /*sc*/)
     g_captured.store(false, std::memory_order_relaxed);
     if (!SecondOutputMethod(method))
         g_sawSecond.store(false, std::memory_order_relaxed); // (kept across the Present in two images: see BeforeExecute)
+    if (scoperender::LiveSize() <= 0)
+        g_sawScope.store(false, std::memory_order_relaxed); // (SCOPE RENDER: kept across the Present while live, as g_sawSecond)
     static unsigned long long nextRtvClear = 0;
     if (now >= nextRtvClear)
     {

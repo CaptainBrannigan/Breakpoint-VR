@@ -5,6 +5,7 @@
 #include "game.h"
 #include "glass.h" // (GLASS NEAR THE EYE, 2026-12-24: the glass shaders and the character vertex shaders noted at their creation)
 #include "gradelog.h"
+#include "scoperender.h" // (2026-12-24, SCOPE RENDER: the SSBC AO copy per pass while our scope output is live in AER)
 #include "stereo.h"
 #include "vrs.h"
 
@@ -2024,6 +2025,20 @@ ID3D11ComputeShader* SsbcShader(ID3D11ComputeShader* cs, int view, bool* perView
         }
         else
             key = key0;
+    }
+    else if (scoperender::LiveSize() > 0 && view != 0)
+    {
+        // SCOPE RENDER (2026-12-24, review: "every SSBC dispatch is given the main eye's off-centre AO shader copy. That includes the
+        // scope view's AO pass") AER while our scope output is live: the pass decides, as the column trim's -- at the bind the game's
+        // object (perView), at the Dispatch the eye's copy for a pass aerconst.cpp named the eye's (0), the game's for any other
+        // (our scope view's is centred) or one not named.
+        if (view < 0 && perView)
+        {
+            *perView = true;
+            return nullptr;
+        }
+        g_ssbcBindsDiffer.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
     }
     else if (!SsbcLiterals(fr, &x, &y, &key))
     {

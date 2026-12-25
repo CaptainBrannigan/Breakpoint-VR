@@ -944,8 +944,6 @@ const Entry kEntries[] = {
     {"CancelAdsCamera", "Gun", "Cancel ADS camera", Column::Weapons, Kind::Toggle, &kCancelAdsCamera, 0, 1, 1, 0, "", "hip camera kept in ADS"},
     {"BlockAutoShoulder", "Gun", "Block automatic shoulder swaps", Column::Weapons, Kind::Toggle, &kBlockAutoShoulder, 0, 1, 1, 0, "",
      "first person; RB still swaps"},
-    {"ScopeGlassDist", "Gun", "Scope glass clears within", Column::Weapons, Kind::Float, &kScopeGlassDist, -0.5f, 1.0f, 0.005f, 3, "",
-     "lower = closer; 0 = game"},
     // GLASS NEAR THE EYE (settings.h kGlassNearMode, glass.cpp; 2026-12-24, user: "Also try to see if you can narrow down the glass
     // shader for things like the optics, sunglasses, etc. If we can either hide that pass or make it more transparent we don't
     // have to worry about hiding the optic mesh to see through its"). New keys, off by default; the rows under the first only
@@ -1090,8 +1088,6 @@ const Entry kEntries[] = {
     {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},
     {"OpticSight", "Optic profile", "Sight", Column::Weapons, Kind::Choice, &kOpticSight, 0, 2, 1, 0, "", nullptr, 0, 10, kOpticSightNames},
     {"OpticMag", "Optic profile", "Magnification", Column::Weapons, Kind::Float, &kOpticMag, 1.0f, 12.0f, 0.5f, 1, "x", "magnified only"},
-    {"OpticNoLod0", "Optic profile", "Keep the full optic (never LOD 0)", Column::Weapons, Kind::Toggle, &kOpticNoLod0, 0, 1, 1, 0, "",
-     "if its LOD 0 hides too much"},
     {"OpticLensRight", "Optic profile", "Window right", Column::Weapons, Kind::Float, &kOpticLensCm[0], -10, 10, 0.1f, 1, "cm", "from wb-Scope"},
     {"OpticLensForward", "Optic profile", "Window forward", Column::Weapons, Kind::Float, &kOpticLensCm[1], -30, 30, 0.25f, 2, "cm", nullptr},
     {"OpticLensUp", "Optic profile", "Window up", Column::Weapons, Kind::Float, &kOpticLensCm[2], -5, 15, 0.1f, 1, "cm", nullptr},
@@ -1135,6 +1131,12 @@ const Entry kEntries[] = {
     {"ItemRotX", "Item profile", "Item pitch", Column::Weapons, Kind::Float, &kItemRotDeg[0], -180, 180, 1, 0, "deg", "about its own x", 0, 5},
     {"ItemRotY", "Item profile", "Item roll", Column::Weapons, Kind::Float, &kItemRotDeg[1], -180, 180, 1, 0, "deg", "about its own y", 0, 5},
     {"ItemRotZ", "Item profile", "Item yaw", Column::Weapons, Kind::Float, &kItemRotDeg[2], -180, 180, 1, 0, "deg", "about its own z", 0, 5},
+    // SCOPE RENDER (settings.h, 2026-12-24): global rows (group "Scope render", so not per optic -- PerOptic is "Optic profile" only)
+    {"ScopeRender", "Scope render", "Scope render: second view", Column::Weapons, Kind::Toggle, &kScopeRender, 0, 1, 1, 0, "", gScopeRenderNote},
+    {"ScopeRenderSize", "Scope render", "Scope render size (px square)", Column::Weapons, Kind::Choice, &kScopeRenderSize, 0, 4, 1, 0, "",
+     gScopeRenderGpuNote, 0, 10, kScopeRenderSizeNames},
+    {"ScopeRenderRate", "Scope render", "Scope render rate", Column::Weapons, Kind::Choice, &kScopeRenderRate, 0, 1, 1, 0, "",
+     "2nd: half the cost, reprojected", 0, 10, kScopeRenderRateNames},
     {"ManualReload", "Reload", "Manual reload (off hand)", Column::Weapons, Kind::Toggle, &kManualReload, 0, 1, 1, 0, "", gReloadNote},
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},
@@ -3116,6 +3118,12 @@ void RestartReasons(char* out, size_t size)
         add("SteamVR resolution changed");
     if (gGfxBaselineRestart)
         add("game graphics baseline applied");
+    // (2026-12-24, live) The scope output's targets keep the size it was made at (stereo.cpp g_o3BuiltSize).
+    if (const int built = gScopeRenderBuiltPx; built > 0 && built != ScopeRenderPixels())
+    {
+        snprintf(tmp, sizeof(tmp), "Scope render size -> %d px (now %d)", ScopeRenderPixels(), built);
+        add(tmp);
+    }
 }
 
 void ApplyGraphicsBaseline()

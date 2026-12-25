@@ -155,7 +155,7 @@ Entity `+0x20` = position (3 doubles), `+0x40` = rotation rows.
 | Main output view array | capacity 4 (live) | Room for a second view without reallocating |
 | Per-view prepare task | `GRB.exe+785620` | Registered by `GRB.exe+78A470` from the view ctor, so every view gets it: calls `GRB.exe+4CB1F0(view+0xA40 scene renderer, 0)` each frame (environment from the camera entity). The main output's one-time call passes 1 |
 | Scene renderer per-frame setup | `GRB.exe+4D7070(sceneRenderer, view)` | Scene renderer `+0x41D0` = its view. Copies the view's pose and matrices in, reads the environment from the camera entity, and sets flags at scene renderer `+0x250`: bit 0 = entity/scene condition, **bit 1 = view `+0x90` (primary)**, bit 2 = output slot 24 (`+0x7E8` == 0). Output-scene overrides: near `+0x348`/`+0x34C`, far `+0x349`/`+0x350`, **vFOV `+0x34A`/`+0x354` (writes view `+0x44`)**, then UpdateMatrices |
-| Primary-flag consumer | `GRB.exe+4AD1C0` | Copies scene renderer `+0x250` bit 1; for primary views it clears bit 29 of the per-frame feature dword (`+0x84` of its work struct) and the bit feeds an exposure-style calculation (`+0x1480` × …, output scene `+0x328`/`+0x32C`/`+0x334`). Likely source of the right-half desaturation, since the second view isn't primary |
+| Primary-flag consumer | `GRB.exe+4AD1C0` | Copies scene renderer `+0x250` bit 1; for primary views it clears bit 29 of the per-frame feature dword (`+0x84` of its work struct) and the bit feeds an exposure-style calculation (`+0x1480` × …, output scene `+0x328`/`+0x32C`/`+0x334`). Likely source of the right-half desaturation, since the second view isn't primary. **CORRECTION (2026-12-24, scope-render research, analysis\scope-render_*.txt):** this is the per-render-node MESH LOD SELECTION, not an exposure path: d = (dist × sr`+0x1480` + scene`+0x328`) × scene`+0x32C` against the mesh LOD distance table mesh`+0x180` (7 entries; the one SCOPE GLASS writes), clamped to the resident LOD (mesh`+0x1A0`), culled past the mesh's max distance. sr`+0x1480` = GRB.exe+5D2B10(view, vFOV) = tan(vFOV·k)·const (FOV-scaled LOD). Bit 1 of sr`+0x250` (primary) only gates the write of the node's stored LOD (node`+0x74` low 3 bits, `+0x80`, `+0x84`); a non-primary view takes its own target at once when scene`+0x339` != 0 or the node went unseen more than scene`+0x344` (4) frames. node`+0x78` (the fade timer) is written by any view |
 | Per-view feature resources | scene renderer `+0x41E8` | 29 features × 13 resource slots (stride 0x478). `GRB.exe+60FFC0(view, mask)` → `GRB.exe+4C3630` frees the resources of every masked feature; the renderer's own helper views use masks such as `0xFF3FFFF7`. Each view therefore owns its feature resources (history buffers etc.) |
 | **Live render settings + hidden switches (2026-11-25)** | `[GRB.exe+5991C00] + 0xFD8` (getter `GRB.exe+5122D0`) | The 7th 0x2A0-byte record after the quality presets (`+0x18 + n*0x2A0`, `GRB.exe+5125A0`). Each named setting object (0x18: vtable, wide name, flag byte; made by `GRB.exe+5FD910`) applies a preset value: slot `+0x28` reads it from a preset record, slot `+0x30` writes the live record and calls its observer `(live+0x138)->vfunc +0x50(hash)`. **Screen-space reflections: enable byte `+0x1AC`** (hash `0xF5756E4C`, quality `+0x158` / `+0x15C` / `+0x18C`; apply `GRB.exe+51BDF0`) — the menu's lowest quality still has it on. **Lens flare: byte `+0x1AD`** (hash `0xDF1CC853`; apply `GRB.exe+61FBB0`), not in the menu. **Display settings** `GRB.exe+5A30808` (+8 = the block the ini loader `GRB.exe+615060` fills): DisplayWidth/Height `+0x8C`, Temporal Injection byte `+0xAC`, SharpenLevel float `+0xB4`, **UseSharpening byte `+0xBF`** (GRB.ini had it on), EnableAntiAliasing byte `+0xC0`. GRB.ini: `Documents\My Games\Ghost Recon Breakpoint\GRB.ini`. **Read back live (2026-11-25) and matching GRB.ini:** AA 0, TI 0, sharpening 1 (level 1.00), SSR 1, **lens flare 0 (already off: not the flicker)**. Forcing SSR's byte off works live. Hidden sub-blocks, each with its own observer: **global illumination** u32 `+0x110` (observer `+0x100`, hash `0xB2F1C35E`, apply `GRB.exe+61FB90`), **clouds** 8 values `+0xE0`..`+0xFC` (observer `+0xD8`, apply `GRB.exe+51B950`), **water** `+0x280`/`+0x284`/`+0x288`/byte `+0x28C` (observer `+0x278`, apply `GRB.exe+51C1B0`). Scene renderer flags `+0x250` differ between the eyes: left (primary) `C1A603E2`, right `37C903B0`. **Volumetric fog:** u32 `+0x19C` through the setter `GRB.exe+51A340(observer +0x138, value)` (rounds, clamps with a minimum, hash `0x210DD8EB`), more fog values `+0x150`, `+0x160`..`+0x168`. **Screen-space shadows:** byte `+0x1A6` (hash `0xB7FE1E0E`, apply `GRB.exe+61FBD0`); live they come out wrong in the right eye. **Supersampling** (GRB.ini, menu "resolution scale" 50-100%): display settings float `+0xB0` (ini loader store `GRB.exe+6157F3` into block `+0xA8`); the loader's other `+0xB0` store (`GRB.exe+61558B`, block-relative) is an earlier Display Settings float, probably FOV. GRB.ini quality values are indices (Anisotropy=4 = 16x). **GI flicker happens with no motion (bivouac)**: two eyes feeding one GI state |
 | Graphics settings | loader `GRB.exe+5FD910`, getter `GRB.exe+610DC0` | Named settings include `AmbientOcclusion`, `ScreenSpaceReflections`, `ScreenSpaceShadows`, `MotionBlur`, `Bloom`, `VolumetricFog`, **`LensFlare`**, `LongRangeShadows`, … The getter also supplies the main output's resolution (`+0x8C`/`+0x90`) |
@@ -12536,3 +12536,224 @@ outputs: `analysis\optic-glass_*.txt` / `.tsv`.
   for those optics; phase 2 = learn the lens's G-buffer PS per optic.
 - Does the held gun's optic draw with a character VS (Player gear) or a world one (All glass needed)?
 - Blend states of the glass draws (the first-change lines), the bucket-8 target / GRB.exe+6C7A20 composite if a tint lingers.
+
+## Scope render (2026-12-24; branch feature/scope-render; built with build.ps1 (0 warnings), not deployed, untested in game)
+
+User: "We need a better solution for long range magnified optics. What are some options, and would adding a render call at a low
+resolution keep the performance hit down while giving us enough resolution to magnify long distances?" Settings `ScopeRender`
+(off), `ScopeRenderSize` (512), `ScopeRenderRate` (every frame). Research decompiles: analysis\scope-render_a.txt .. _e.txt (and
+twoout_spec.txt, rtt_recipe_parts.txt, main_vol.txt, scene_enable_parts.txt, scene_setup.txt, glass_writers.txt, es_render_frame3.txt).
+Ghidra = 0x7ff6174c0000 + RVA.
+
+### Resolution and cost (the answer)
+
+- **Resolution:** the optic window is ~445 headset pixels across (lens radius 1.6 cm at ~9 cm eye relief = tangent radius 0.178;
+  the frame-sequential eye is 3292 px over ~2.64 tangent units = ~1250 px per tangent unit; 0.356 × 1250). A 512 px render of
+  the optic's field (with the 1.15 margin) is ~1:1 with the display at ANY magnification. Screen-space zoom samples 445 / mag
+  source pixels (111 at 4x, 37 at 12x), so 512 is ~4x the linear detail at 4x and ~12x at 12x. Above ~768 px the only gain is
+  the TAA's supersampling.
+- **Cost is per-view fixed work, not pixels:** sun-shadow cascades (fitted per view, GRB.exe+606B50 from GRB.exe+4D7070),
+  culling and command recording (a ~35-node task block per view, view+0xA28), sky / fog cubemap, GI, fog, exposure, TAA. 512² is
+  ~2% of one eye's pixels (0.26 MP against 11.6 MP). Estimate (low confidence; this build measures it): ~1.5-4 ms GPU and 1-3 ms
+  render-thread CPU per scope frame -- GRB.exe+784400's graph is serialised (output N+1 waits for output N's PostRenderer), so the
+  CPU part is on the critical path.
+
+### Options
+
+| Option | Cost | Clarity / limits |
+|---|---|---|
+| 1. Screen-space zoom (today, scopeview.cpp) | ~0.1 ms (a region copy + one triangle) | 445 / mag source px; the TAA softness magnified too |
+| 2. A second narrow-FOV view in an off-screen output (this build) | per-view fixed work (est. 1.5-4 ms GPU + 1-3 ms CPU a rendered frame); memory ~43 MB at 512², ~170 MB at 1024² (scaled from 2.3 GB for 3840×3625) | N px across the window at any power; LOD FOV-scaled by the engine (GRB.exe+5D2B10). Limits: streaming follows the first primary view (GRB.exe+786210; LOD clamped to what is resident, mesh+0x1A0) so far textures / meshes may be soft; its own exposure / TAA history; no HUD; water fed by the camera block a non-primary view doesn't get |
+| 3. Every Nth frame (this build: every 2nd) | ~half the average; uneven frame times | rotation reprojected at Present to the current sight line (scopeview.cpp RenderMap); moving things update at half rate. In AER it is once per eye pair |
+| 4. Reduced detail for the scope view | data writes into our own O3 objects | small output = harder size culling (sr+0x1528 / +0x1560 / +0x1568 from GRB.exe+4CBCC0); X+0x9A8 < 1 internal resolution; scene +0x32C > 1 coarser LOD (keep 1.0: FOV scaling is already right); scene +0xA8 shadow scale (unverified) and the far override +0x349 / +0x350. No per-view "shadows off" found. Not in this build |
+| 5. "Inverse VRS" supersampling of the optic region | the whole eye at a higher scale: geometry, bandwidth, every full-screen pass | D3D11 / NVAPI VRS can only coarsen, never above 1×1; at most 2x linear for 4x the pixels; the frame-sequential buffer is latched at launch. Not recommended |
+| 6. DLSS / DLAA on the scope view | saves only the pixel cost (already tiny) | needs the mod's motion pass per view, under hand shake. Maybe later as DLAA for AA quality. Not in this build |
+
+### Engine facts used (static; the research's, re-checked where noted)
+
+- **CreateOutput GRB.exe+60C200 can make two off-screen outputs** (high confidence): mgr vtable +0x10 makes it, GRB.exe+5F22C0(scene,
+  0) for an off-screen one, then GRB.exe+2097B0(mgr+0x6D, out) -- the engine's generic growable array push (2074 callers; grows by
+  max(4, n/3) to 0x3FFF; no singleton, no cap). In game there are normally 0 off-screen outputs (bpvr.log: "engine outputs: 1
+  window, 0 off-screen"); the window output comes from GRB.exe+371CC60 (stereo.cpp's comment said +351CC60: corrected), the other
+  caller of the recipe is the Loadout preview GRB.exe+513790.
+- **O2 has never run live** (the user's ini has StereoMethod=2): O3 may be the first live CreateOutput / AddView on an off-screen
+  output / image find / capture at the switch.
+- **Order and Present:** off-screen outputs render before the window output (GRB.exe+612350), in list order (method 3: O2, O3,
+  main; after a reload O3, O2, main). The deferred-present byte GRB.exe+59B8312 is 1 live: Present N runs in frame N+1's main
+  PreRenderer, after O3's frame N+1 lists -- so frame N's switch (O3's lists -> the main output's first list) lies between Present
+  N-1 and Present N; the capture there is Present N's image.
+- **Slot 9 GRB.exe+2B7F10** clears +0x958 at size 0 (park = count +0x22 = 0, then SetOutputSize(0, 0)). **Per output:** scene +0x30,
+  post-FX X +0x40 (AA mode +0x990, fixed scale +0x9A8), TAA [+0x48]+0x20. **Skip byte +0x92** skips the whole view incl. its TAA
+  (AER live evidence on the main output; NOT yet seen on an off-screen output).
+- **Projection:** +0x44 vFOV, +0x38 aspect scale, +0x48 / +0x4C off-centre, +0xACC = 0 (min aspect: else a square view's vFOV is
+  widened), +0x30 near, both pose blocks (+0xE0 / +0x130), then UpdateMatrices GRB.exe+623F00. Use a CENTRED projection: the shadow
+  cascade fit GRB.exe+606B50 (tan(view+0x44·k)·view+0xAD0) and SSBC rebuild a symmetric frustum.
+- **Scene overrides in the per-view set-up GRB.exe+4D7070** (analysis\scene_setup.txt 162-186; the scene is [view+0xA30]+0x30):
+  scene+0x348 set -> near = scene+0x34C (setter GRB.exe+61E660), else the world's [camEntity+0x90]+0x175C unless world+0x17B7;
+  +0x349 -> far = +0x350 (GRB.exe+61D7D0); +0x34A -> vFOV = +0x354 (keep 0); then it calls UpdateMatrices itself. Called through
+  GRB.exe+4CB1F0, which the per-view prepare task GRB.exe+785620 runs EVERY FRAME (line 156 of this map) -- so the view's own near
+  write is overridden each frame unless the scene override is set: O3 sets it.
+- **Scene object defaults** (0x8B0; ctor GRB.exe+5C6690, reset / link GRB.exe+5E9AA0, reflected clone GRB.exe+5D58F0): +0x2E0 / +0x2E4
+  1 / 5.0; +0x328 0; +0x32C 1.0; +0x334 0; +0x339 0; +0x33C 1.0; +0x344 4; +0x348 / 349 / 34A 0; +0x354 0.8; +0xA8 1.0; +0x1B4
+  viewport mode. Holds refcounted handles at +0x1E0 / +0x1E8 and string / array objects -- never copy it whole.
+- **Mesh LOD** (the corrected GRB.exe+4AD1C0 row near the top): FOV-scaled, so a 4x view (~6° against ~100°) picks LODs ~20x finer
+  by itself. Risk: node+0x78 (fade timer) is written by any view -- the scope view may disturb the eye view's LOD fades.
+
+### The build
+
+**stereo.cpp "SCOPE RENDER"** (after O2Log10s; all under g_stateMutex, the frame callback only for engine calls):
+- State: `O3State` None / Parked / Live / Failed, `g_o3`, `g_o3Size`, `g_o3Creations` (4 a level, 64 a session), `g_view3`
+  (CreateView, 4 a level, 64 a session), `g_srLevelMain` (the main view the level counts and view3 belong to), `g_view3InitDoneFor`, image path `g_o3Img*`, episodes `g_srEpisode / g_srIndex / g_srParity`, `g_srAiming`,
+  `g_srAimUntil` (0.5 s hold), `g_srNoOpticSince` (1 s park hold). `kScopeNear` = 0.3 m (constant, not a setting).
+- `CreateO3(n, mainOutput)`: CreateO2's checks (CreateOutput's 16 bytes, the format object = DXGI 28, the manager) and steps with O3's
+  own state: CreateOutput(mgr, 0, n, n, format); a fault leaving a listed output keeps it as ours, parked; flags +0x6C |= 8 & ~4;
+  `O3SceneWrites` (scene +0x1B4 = 4, +0x348 = 1, +0x34C = 0.3, +0x339 = 1 own LOD at once, +0x34A = 0); SetOutputSize(n, n); AA mode
+  mirrored (`MirrorAaO3`: X+0x990 only -- +0x9A8 left at O3's own, the DLSS lever writes only the main X).
+- `EnsureO3Live(n, main, output)`: parked O3 validated (`O3Valid` = vtable GRB.exe+45806B8 + in the off-screen list; `NotOurIdleO3` =
+  0 views, size 0, scene mode 4) else forgotten / made again; view3 made once; size; view3 = the main view's near/far/FOV + pose,
+  follow 0, mode 4, rect {0,0,1,1}, primary 0, skip 1, min aspect 0; `GuardedAddView(O3, view3, main+0x18)` (AddView + SetCamera +
+  UpdateMatrices); `ReapplyMainCamera(main)` = `GuardedSetCamera(main, main+0x18)` (spec 0.3: AddView's SetCamera handed the camera
+  component O3's X), then the frame's near / far (+0x30 / +0x34, read before) written back and `GuardedUpdateMatrices1(main)` run
+  again when SetCamera changed them; FirstInit once per view. An AddView fault: O3 emptied / size 0, the main camera re-applied, scope render Failed (stereo stays on).
+- `ScopeRenderFrameLocked(stamp)` -- UpdateEyesLocked right after `game::ScopeForStamp`:
+  - Setting off -> park; Failed -> nothing; third person or no type-2 optic -> skip, park after 1 s; Present fallback (no frame
+    callback) -> skip, no engine call.
+  - The eye nearest the window (`stamp.camPos`); sight camera: pos = lens + lensFwd × tube (the objective); forward = normalize(zero -
+    pos); right = normalize(forward × eye up) (fallback the gun's right); up = right × forward.
+  - Aiming = `game::AdsWanted()` (ADS from alignment) || `game::GameAdsOn()` (new: g_adsWant[0] == 1, data) || the eye on the axis
+    (-35..+3 cm along lensFwd from the window, < max(3.5 cm, 2.5 × radius) off it); held 0.5 s.
+  - O3 made / un-parked when aiming starts with a magnified optic in the hands; parked after 3 s without aiming (2026-12-24 review:
+    the first version kept it live while the optic was only held -- +0x92 isn't verified to skip a view on an off-screen output, and
+    O3's output-level work / the serialised graph wait isn't free; now AddView + SetCamera once per aim after a 3 s pause). Per frame:
+    still ours with view3 first (else view3 forgotten WITHOUT a touch, O3 parked, a new view at the next aim; 5 of these -> Failed).
+    **Size fixed at creation (2026-12-24, live):** SetOutputSize to another size does NOT remake an output's targets -- after 384 ->
+    256 / 512 / 1024 O3's target set still held the 384 px texture (FindO3Image: "no NxN colour texture yet") while the view went on
+    rendering into it. O3 now keeps `g_o3BuiltSize` (the CreateOutput size, valid while `g_o3BuiltFor == g_o3`); the setting applies
+    to the next O3 (a level load or a restart); `settings::gScopeRenderBuiltPx` puts "Scope render size -> N px" in the restart banner.
+    **Live cost (1024 px, frame-sequential AER, GPU-bound):** 4.22 ms GPU a rendered scope frame; every 2nd frame 2.2-2.8 ms a frame
+    average, so the +0x92 skip DOES work on an off-screen output but a skipped frame still costs ~0.6 ms (O3's output-level work).
+    256 vs 384 px (the view rect inside the 384 targets) cost the same: per-view fixed work dominates.
+  - Half field T = clamp(radius / max(eye distance, 4 cm) × margin / mag, tan 0.25°, tan 25°), margin 1.15 (every 2nd frame 1.3).
+  - New aiming episode -> g_srEpisode++, index / parity 0. render = aiming && (rate 0 || parity even). view3 +0x92 = !render.
+  - Rendered: WriteViewPose(view3, pos, right, forward, up), follow 0, +0x30 near 0.3, +0x34 = the main view's far, +0x44 = 2
+    atan(T), +0x38 = 1, off-centre 0, +0xACC = 0, +0x97 = the main view's jitter flag, O3SceneWrites, `GuardedUpdateMatrices1(view3)`
+    (a fault: park + Failed).
+  - Every frame live: MirrorAaO3, `FindO3Image` (FindSecondImage's look at [O3+0x8B8] / [E+0x08] / [E+0x38], at O3's size ->
+    `scoperender::SetImage`), `scoperender::NoteLive(n, O3, view3, view3+0xA40)`; the stamp: srLive = aiming, srRendered, srEpisode,
+    srIndex, srPos, srAxes, srTan; the note; the 10 s line.
+- `ParkO3(why)`: count 0, SetOutputSize(0, 0), Parked (a gone O3 forgotten with view3); image let go, NoteLive(0). Called from
+  TeardownLocked (every stereo teardown), FrameUpdate's "main view / output changed" re-setup (2026-12-24 review: it goes around
+  TeardownLocked; view3 forgotten if O3 went with the level), the setting off, no optic for 1 s, 3 s without aiming, the view-list
+  check, faults. The scope capture copies (`CaptureAtSwitch`, the Present fallback) run under `dlss::Guard` (not game copies).
+- `O3FrameLocked()` (FrameUpdate after O2Frame): O2Frame's re-check for O3 (gone / another output at its address -> forgotten, view3
+  forgotten when it was live; a kept Failed O3 forgotten once unlisted).
+- `OtherOutputsRendering`: O3 counted as ours ("engine outputs: ... (%u of them ours)").
+- O2 is untouched (its own globals and functions).
+
+**scoperender.h / .cpp (new):** the image side. `SetImage` (game thread; AddRef; two capture textures on its device -- typeless twin
+of the RGBA8 / BGRA8 / RGB10A2 families viewed UNORM, else the same format), `NoteLive / LiveSize / Output / View / SceneRenderer /
+ImageIdentity` (atomics for prof / vrs), `CaptureAtSwitch(imm)` (CopyResource into the not-shown texture, `captured`),
+`OnPresent(ctx, stamp)` once a Present (hooks.cpp, before the passes): a capture is ADOPTED (shown = it, its camera = the stamp's
+srPos / srAxes / srTan, episode / index) only when the stamp says srRendered, dropped otherwise (every 2nd frame's off frames, not
+aiming); FALLBACK: with no capture at all this session after 60 rendered frames in a row, O3's image is copied at Present (may be a
+frame early) -- logged. `ForStamp(stamp, &shown)`: the shown image when live, the same episode and index >= 2 (the first rendered
+frame of an aim carries the last aim's TAA history). `NoteDrawn`. 10 s line "scope render (10 s, Present)".
+
+**prof.cpp:** tag 3 = our scope view (sr = view3+0xA40; TAA run view = view3) / our scope output (R+0xB50 = O3+0x898); flag
+kFScopeImage (render target 0 = O3's image); `Active()` also while the scope output is live. `MaybeCaptureScope(imm)` at the first
+MAIN-output list or back-buffer composite after a scope list (never O2's: method 3's O2 lists of the next frame can precede this
+Present); `g_sawScope` kept across a Present while live. Bucket kBScope (never shared / left / right); `Acc::scopeFrames`. Log
+"scope render gpu (10 s ...): scope view %.2f ms per frame it ran in (%d of %d timed frames), %.2f ms a frame on average; lists ...;
+captures at the switch ...; frame ..., gaps ...; capture copies ..." and the size row's note `gScopeRenderGpuNote`.
+
+**scopeview.cpp + shaders/scope_view.hlsl:** new entry `PSScopeRender` -> `shaders/scope_view_render_ps.h` (fxc 10.0.22621 ps_4_0,
+`g_scopeViewRenderPs`; PSMain recompiled and compared: identical to the committed header). Same window / tube / reticle; the picture
+= Source.Sample((dot(Map.xy, p), dot(Map.zw, p)) + Extra.zw), p = uv - Reticle.xy. `RenderMap(st, e, z, shown, m, s0)`: J = this
+frame's sight frame (srPos, srAxes; tangent steps 0.002 at the zero's distance) projected with eye e's camera; K = the same
+directions into the SHOWN image's camera (its axes, its half field); M = K J⁻¹ / mag; s0 = this frame's sight line in the shown image
+(the rotation-only reprojection for every 2nd frame and a late capture). An eye drawn from the image needs no back-buffer copy; an
+eye whose map fails keeps the eye-pixel path. Log once "scope render: first optic window from the scope image (...)".
+
+**vrs.cpp:** while the scope output is live, a G-buffer bind whose target is square and <= 1024 px (no eye's is) stays full rate.
+
+**Others:** vr_runtime.h ScopeStamp sr* fields; game.h / .cpp `GameAdsOn()`; settings.h / .cpp rows (Weapons column, group "Scope
+render" after the Optic profile rows; global -- PerOptic is "Optic profile" only); default_settings.h three hand-added lines after
+OpticAltTubeCm; hooks.cpp `scoperender::OnPresent`; build.ps1 scoperender.cpp.
+
+**Engine calls:** only existing ones, each for its own purpose -- CreateView (view3), CreateOutput GRB.exe+60C200 (O3), SetOutputSize,
+AddView (+SetCamera +UpdateMatrices), SetCamera + UpdateMatrices on the main view after it, SceneRendererFirstInit GRB.exe+4CB1F0
+(once per view), UpdateMatrices(view3) per rendered frame. No new game function, no image writes, no inline hooks.
+
+### Log lines
+
+- `scope render: our scope output O3 %p made (CreateOutput GRB.exe+60C200: ...); off-screen outputs %u -> %u (O2 %p); its scene ...`
+- `scope render: our scope view %p live on O3 %p (%dx%d, primary 0, ...); AddView ok, main camera re-applied ..., first-time setup ...`
+- `scope render: O3 %p parked (%s) ...` / `... is gone (...)` / `... resized ...` / `O3's post-FX AA mode ...`
+- `scope render: O3's image is [O3+0x8B8]+0x.. = %p (%ux%u DXGI %u, bind 0x%X)` / `... has no %dx%d colour texture yet ...`
+- `scope render: capture textures made, 2 x %ux%u DXGI %u (viewed as %u)`
+- `scope render: aiming (...): episode %u, ...` (200 a session)
+- `scope render: first optic window from the scope image (eye, magnification, half field, map, centre)` (once)
+- 10 s: `scope render (10 s, game): O3 ... listed (+0x958), views, size, scope view pixel rect, skip; post-process owner / TAA;
+  off-screen outputs (O2); frames: aiming, rendered; field, eye distance, magnification; episode; image`
+- 10 s: `scope render (10 s, Present): Presents aiming; captures at the switch, adopted, dropped (frame skipped / not aiming); rendered
+  frames without a capture; fallback copies; windows from the scope image / the eye's pixels`
+- 10 s: `scope render gpu (...)` (prof.cpp, with Log GPU time on)
+- `scope render off for this session: %s -- the optic window keeps the eye's pixels`
+
+### Approval
+
+None needed: no new game function is called. CreateOutput / CreateView / AddView / SetCamera / UpdateMatrices / SetOutputSize /
+SceneRendererFirstInit are the calls the Stereo method's O2 already makes, here for the same purpose (our own view in our own
+off-screen output). The one new mod-side read is `GameAdsOn` (a data read of the mod's own atomic).
+
+### Open (live)
+
+- Everything: untested. First live use of CreateOutput / AddView on an off-screen output / the capture at the switch (O2 never ran).
+- Does +0x92 skip a view of an off-screen output (the 10 s lines: "rendered" vs prof's "frames it ran in")? With every 2nd frame
+  ~50% expected.
+- The render-thread CPU cost (fps with the setting off / on; prof's "gaps").
+- The capture point: "captures at the switch" ≈ rendered frames and "fallback copies" 0. If the capture is a frame off, the
+  reprojection hides it for rotation only.
+- The eye's LOD fades (node+0x78) disturbed; streaming soft far away; water; exposure adapting to the scope's field.
+- The mod's own passes on the scope view: AO (SSBC copies by pass view), sun tiles (only exact centred eye values replaced -- the
+  scope's differ), aerconst / DLSS (keyed by the eye views: not touched), NVG lens circles (if NVG is on while scoped), TAA per eye
+  (O3's TAA object is never hooked: the game's own runs). With DLSS proper the global dynamic-resolution c also shrinks O3's render.
+- Things in front of the objective within 0.3 m are culled in the scope picture; the barrel / a suppressor may show at the
+  bottom edge at low power (physically right).
+- Option 4 (reduced detail: far / shadow overrides on O3's scene) not built: next if the GPU cost is too high.
+- Thermal / NV through the optic (2026-12-24 review fix): the game flags its own view only (+0x98 / +0x9C), so view3 gets the main
+  view's two dwords copied on every rendered frame while THERMAL IN BOTH EYES is on (zeros with it off; THERMAL COLOUR FILL clears
+  view3's with the main view's, and runs earlier in the frame update). Untested: the heat image in the scope picture, that O3's
+  post-process chain applies the thermal palette from the view's flags (not the main output's), and NV (the game's NV is a
+  post-process / exposure on the main output -- the scope picture may stay normal under NV; logged nowhere yet).
+  Line: `scope render: thermal: our scope view +0x98 / +0x9C ... -> the main view's ...` (20 a session).
+- Early returns (2026-12-24 review fix): UpdateEyesLocked's returns before the scope step (no head pose, ReadViewPose failing, the
+  O2 resize-fault teardown, the UpdateMatrices fault) skip a live view3 through a scope guard (`ScopeSkipUnlessRan` ->
+  `SkipScopeViewLocked`), so it never renders at a stale pose. Line: `scope render: the frame update returned before the scope step`
+  (20 a session).
+- Steady field in AER (2026-12-24 review fix): only the rendered eye is valid per AER frame, so the field (window radius / eye
+  distance) swung ~20% frame to frame. stereo.cpp keeps each eye's last distance (`g_srEyeDist`, 250 ms fresh) and sizes the field
+  from the nearer eye: steady for O3's TAA / LOD, and with every 2nd frame locked to one AER eye the field still covers the near eye.
+- SSBC AO on the scope view in AER (2026-12-24 review fix): the AER branch of `nvg::SsbcShader` gave the eye's off-centre copy to
+  every SSBC dispatch, the scope view's too. While our scope output is live, aerconst.cpp's pass upload names the buffer's pass in
+  AER (0 = matched the AER eye's position, 2 = any other; buffer table only -- `NotePassView(..., bufferOnly = true)` leaves the
+  context table and the census count to the column trim), and SsbcShader decides
+  at the Dispatch as the column trim does: the eye's copy for 0, the game's for the scope's (centred) or an unnamed pass. Untested:
+  the counters' "frusta differ" rises while scoped (those are the scope's / unnamed passes).
+- **Review fixes (2026-12-24, build only -- untested in game):**
+  - view3 forgotten (no touch) wherever O3 is found gone, whatever its state: `O3FrameLocked` (was only when Live), `EnsureO3Live`'s
+    parked-but-gone branch (was never), the main-view-change path in FrameUpdate (was only when Live), and in `EnsureO3Live` when the
+    main view isn't `g_srLevelMain` (a level load while stereo was torn down). Before, after a load with O3 parked, the old view3 was
+    written and passed to AddView / SetCamera / UpdateMatrices on the new O3 with FirstInit skipped -- a possible write after free.
+    Accepted cost (2026-12-24): a main-view / output change drops view3 even if O3 survived it parked, so that view and its
+    FirstInit scene renderer stay allocated unreferenced (no destroy call is allowed) and a new pair is made at the next scoped
+    aim -- bounded by kSrSessionCap (64 a session). Only when O3 outlives the change, which it normally does not. Possible later
+    refinement: keep view3 when O3 is still valid and its view slot 0 still holds view3 with view3+0xA30 == O3.
+  - The O3 / view3 creation caps count per level (reset with the main view), 64 a session as a loop guard: the 4th scoped level load
+    no longer switches scope render off for the session.
+  - Un-park mid-frame: `ReapplyMainCamera` puts the frame's NearClip back after the main view's SetCamera (which takes the camera
+    entity's near / far) and runs the main view's UpdateMatrices again -- no one-frame near-clip flicker (eyepiece, hat brim,
+    glasses) at each aim after a 3 s pause, and the matrices the TAA / AER records were taken from are the rendered ones again.
+  - aerconst: the AER scope-render labelling writes the buffer table only (it also wrote view 0 into the context table and counted
+    in the census's "views").
+- Merged into master (2026-12-24; live: works at 1024 px, ~4.2 ms GPU a rendered scope frame, ~2.4 ms average every 2nd frame).

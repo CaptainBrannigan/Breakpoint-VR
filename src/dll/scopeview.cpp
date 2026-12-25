@@ -1,11 +1,13 @@
 #include "scopeview.h"
 
 #include "log.h"
+#include "scoperender.h" // (SCOPE RENDER, 2026-12-24: the scope view's image for the magnified window)
 #include "settings.h"
 
 #include <d3d11.h>
 
 #include "shaders/scope_view_ps.h" // g_scopeViewPs (fxc /Fh, see shaders/build_scope_view.cmd; after the Windows types)
+#include "shaders/scope_view_render_ps.h" // g_scopeViewRenderPs (SCOPE RENDER, 2026-12-24)
 #include "shaders/scope_view_vs.h" // g_scopeViewVs
 
 #include <cmath>
@@ -20,6 +22,7 @@ struct Resources
     ID3D11Device* device = nullptr;
     ID3D11VertexShader* vs = nullptr;
     ID3D11PixelShader* ps = nullptr;
+    ID3D11PixelShader* psRender = nullptr; // SCOPE RENDER (2026-12-24): PSScopeRender -- the window from the scope view's image (null: never)
     ID3D11Buffer* constants = nullptr;
     ID3D11SamplerState* sampler = nullptr;
     ID3D11BlendState* blend = nullptr; // alpha blending: the red dot's soft edge (the picture writes alpha 1)
@@ -46,6 +49,7 @@ bool EnsureDevice(ID3D11Device* device)
         return !g_res.failed;
     SafeRelease(g_res.vs);
     SafeRelease(g_res.ps);
+    SafeRelease(g_res.psRender);
     SafeRelease(g_res.constants);
     SafeRelease(g_res.sampler);
     SafeRelease(g_res.blend);
@@ -75,6 +79,12 @@ bool EnsureDevice(ID3D11Device* device)
                     SUCCEEDED(device->CreateBlendState(&bd, &g_res.blend));
     g_res.failed = !ok;
     BPVR_LOG("scope view: shaders and states %s", ok ? "made" : "FAILED -- no optic window");
+    // SCOPE RENDER (2026-12-24): its pixel shader, apart -- failing, the window keeps the eye's pixels (never the window itself lost)
+    if (ok && FAILED(device->CreatePixelShader(g_scopeViewRenderPs, sizeof(g_scopeViewRenderPs), nullptr, &g_res.psRender)))
+    {
+        g_res.psRender = nullptr;
+        BPVR_ERROR("scope view: the scope render's pixel shader could not be made -- the eye's pixels are used");
+    }
     return ok;
 }
 
@@ -206,13 +216,87 @@ bool Project(const vr::FrameStamp& st, int e, const double p[3], float uv[2])
     return true;
 }
 
+// SCOPE RENDER (2026-12-24; user: "would adding a render call at a low resolution keep the performance hit down while giving us enough
+// resolution to magnify long distances?"; scoperender.h). Eye e's window uv -> the scope image's uv, linearised at the zero point z
+// (shaders/scope_view.hlsl PSScopeRender): src = s0 + M (uv - z).
+//  - J: this frame's sight frame (stamp.scope.srAxes, from srPos toward the zero point) -> eye e's uv: tangent offsets (a, b) along its
+//    right / up at the zero's distance, projected with the eye's camera (Project) -- the eye's perspective and roll at that point.
+//  - An eye ray at (a, b) sees the world at (a, b) / mag through the scope (the same angular magnification as the eye-pixel path).
+//  - K: a direction in this frame's sight frame -> the uv of the image last adopted, rendered with ITS camera (sh.axes, sh.tan): the
+//    reprojection for every 2nd frame and a capture that is a frame older or newer (rotation only; the camera moved by millimetres).
+// M = K J^-1 / mag. False when the zero point / the image's camera can't be projected (the eye's pixels then).
+bool RenderMap(const vr::FrameStamp& st, int e, const float z[2], const scoperender::Shown& sh, float m[4], float s0[2])
+{
+    const vr::ScopeStamp& s = st.scope;
+    const float* rn = s.srAxes;
+    const float* fn = s.srAxes + 3;
+    const float* un = s.srAxes + 6;
+    double dist = 0.0;
+    for (int k = 0; k < 3; ++k)
+        dist += (s.zero[k] - s.srPos[k]) * (s.zero[k] - s.srPos[k]);
+    dist = std::sqrt(dist);
+    if (!(dist > 1.0) || !(sh.tan > 1e-4f))
+        return false;
+    const double step = 0.002; // (tangent; ~0.11 deg)
+    double pa[3], pb[3];
+    for (int k = 0; k < 3; ++k)
+    {
+        pa[k] = s.srPos[k] + dist * (fn[k] + step * rn[k]);
+        pb[k] = s.srPos[k] + dist * (fn[k] + step * un[k]);
+    }
+    float ua[2], ub[2];
+    if (!Project(st, e, pa, ua) || !Project(st, e, pb, ub))
+        return false;
+    const double j00 = (ua[0] - z[0]) / step, j01 = (ub[0] - z[0]) / step;
+    const double j10 = (ua[1] - z[1]) / step, j11 = (ub[1] - z[1]) / step;
+    const double det = j00 * j11 - j01 * j10;
+    if (!(std::fabs(det) > 1e-12))
+        return false;
+    const double i00 = j11 / det, i01 = -j01 / det, i10 = -j10 / det, i11 = j00 / det;
+    const float* rs = sh.axes;
+    const float* fs = sh.axes + 3;
+    const float* us = sh.axes + 6;
+    auto toImage = [&](const double dir[3], double out[2]) -> bool {
+        const double x = dir[0] * rs[0] + dir[1] * rs[1] + dir[2] * rs[2];
+        const double f = dir[0] * fs[0] + dir[1] * fs[1] + dir[2] * fs[2];
+        const double y = dir[0] * us[0] + dir[1] * us[1] + dir[2] * us[2];
+        if (f < 1e-4)
+            return false;
+        out[0] = 0.5 + (x / f) / (2.0 * sh.tan);
+        out[1] = 0.5 - (y / f) / (2.0 * sh.tan);
+        return true;
+    };
+    double d0[3], da[3], db[3], c0[2], ca[2], cb[2];
+    for (int k = 0; k < 3; ++k)
+    {
+        d0[k] = fn[k];
+        da[k] = fn[k] + step * rn[k];
+        db[k] = fn[k] + step * un[k];
+    }
+    if (!toImage(d0, c0) || !toImage(da, ca) || !toImage(db, cb))
+        return false;
+    const double k00 = (ca[0] - c0[0]) / step, k01 = (cb[0] - c0[0]) / step;
+    const double k10 = (ca[1] - c0[1]) / step, k11 = (cb[1] - c0[1]) / step;
+    const double mag = s.mag > 1.0f ? s.mag : 1.0;
+    m[0] = static_cast<float>((k00 * i00 + k01 * i10) / mag);
+    m[1] = static_cast<float>((k00 * i01 + k01 * i11) / mag);
+    m[2] = static_cast<float>((k10 * i00 + k11 * i10) / mag);
+    m[3] = static_cast<float>((k10 * i01 + k11 * i11) / mag);
+    s0[0] = static_cast<float>(c0[0]);
+    s0[1] = static_cast<float>(c0[1]);
+    return std::isfinite(m[0]) && std::isfinite(m[1]) && std::isfinite(m[2]) && std::isfinite(m[3]) && std::isfinite(s0[0]) && std::isfinite(s0[1]);
+}
+
 // One eye's constants (shaders/scope_view.hlsl): false when the window isn't in front of that eye.
 // box (magnified only): the copy's uv the picture can sample -- see SOURCE REGION COPY in Draw.
 // (FRAME-SEQUENTIAL, 2026-12-19: the eye's region of the back buffer is x0..x0 + w in u -- a half, or the whole frame for a
 // full-frame eye, whose round marks are then round in angle: its ~square field fills a 16:9 frame)
+// (SCOPE RENDER, 2026-12-24: render = the scope view's image to show, or null; *fromRender = this eye's window maps onto it -- Map / Extra.zw
+// are then PSScopeRender's, and box isn't used: no back-buffer copy for that eye)
 bool EyeConstants(const vr::FrameStamp& st, int e, float x0, float w, bool full, float halfPxW, float halfPxH, float out[32], bool* magnified,
-                  float box[4])
+                  float box[4], const scoperender::Shown* render, bool* fromRender)
 {
+    *fromRender = false;
     const vr::ScopeStamp& s = st.scope;
     double right[3], up[3];
     for (int k = 0; k < 3; ++k)
@@ -303,6 +387,19 @@ bool EyeConstants(const vr::FrameStamp& st, int e, float x0, float w, bool full,
     box[2] = (c[0] + ex) * out[0] + out[2];
     box[1] = (c[1] - ey) * out[1] + out[3];
     box[3] = (c[1] + ey) * out[1] + out[3];
+    // SCOPE RENDER (2026-12-24): the magnified window from the scope view's image -- Map = M's rows, Extra.y = 1, Extra.zw = s0 (RenderMap)
+    float m[4], s0[2];
+    if (s.type == 2 && render && render->srv && RenderMap(st, e, z, *render, m, s0))
+    {
+        out[0] = m[0];
+        out[1] = m[1];
+        out[2] = m[2];
+        out[3] = m[3];
+        out[29] = 1.0f;
+        out[30] = s0[0];
+        out[31] = s0[1];
+        *fromRender = true;
+    }
     return true;
 }
 
@@ -339,18 +436,37 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     float constants[2][32];
     float boxes[2][4] = {};
     bool any = false, anyMagnified = false, draw[2] = {}, mag[2] = {};
+    // SCOPE RENDER (2026-12-24; scoperender.h): the scope view's image for this stamp (AddRef'd; released below), only with its shader made
+    scoperender::Shown shown;
+    const bool haveRender = stamp.scope.type == 2 && stamp.scope.srLive && EnsureDevice(device) && g_res.psRender &&
+                            scoperender::ForStamp(stamp, &shown);
+    bool fromRender[2] = {};
     for (int i = 0; i < n; ++i)
     {
         bool magnified = false;
-        if (stamp.camValid[eyes[i]] &&
-            EyeConstants(stamp, eyes[i], x0s[i], ws[i], full, full ? static_cast<float>(bb.Width) : halfW, halfH, constants[i], &magnified, boxes[i]))
+        if (stamp.camValid[eyes[i]] && EyeConstants(stamp, eyes[i], x0s[i], ws[i], full, full ? static_cast<float>(bb.Width) : halfW, halfH, constants[i],
+                                                    &magnified, boxes[i], haveRender ? &shown : nullptr, &fromRender[i]))
         {
             draw[i] = true;
             mag[i] = magnified;
             any = true;
-            anyMagnified |= magnified;
+            anyMagnified |= magnified && !fromRender[i]; // (an eye drawn from the scope image needs no back-buffer copy)
         }
     }
+    if (stamp.scope.type == 2 && stamp.scope.srLive)
+        for (int i = 0; i < n; ++i)
+            if (draw[i])
+                scoperender::NoteDrawn(fromRender[i]);
+    struct ReleaseShown
+    {
+        scoperender::Shown& s;
+        ~ReleaseShown()
+        {
+            if (s.srv)
+                s.srv->Release();
+            s.srv = nullptr;
+        }
+    } releaseShown{shown};
     if (!any || !EnsureDevice(device))
         return;
     if (anyMagnified && !EnsureCopy(device, bb))
@@ -363,7 +479,7 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     // pixels for the bilinear filter and the 2x2 quads at the window's edge; the rest of the copy is never sampled.
     for (int i = 0; i < n; ++i)
     {
-        if (!draw[i] || !mag[i])
+        if (!draw[i] || !mag[i] || fromRender[i]) // (SCOPE RENDER: that eye samples the scope image, not the copy)
             continue;
         float b[4];
         for (int k = 0; k < 4; ++k) // (kept in range before the conversion: a window near the eye projects huge)
@@ -400,6 +516,14 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
     {
         if (!draw[i])
             continue;
+        // SCOPE RENDER (2026-12-24): this eye's window from the scope view's image -- its shader and t0; the other eye (if it fell back)
+        // gets the eye-pixel shader and the copy back
+        if (haveRender)
+        {
+            ID3D11ShaderResourceView* t0 = fromRender[i] ? shown.srv : source;
+            context->PSSetShader(fromRender[i] ? g_res.psRender : g_res.ps, nullptr, 0);
+            context->PSSetShaderResources(0, 1, &t0);
+        }
         // (FRAME-SEQUENTIAL: the region x0..x0 + w of the back buffer)
         const D3D11_VIEWPORT viewport{full ? 0.0f : halfW * halves[i], 0.0f, full ? static_cast<float>(bb.Width) : halfW, halfH, 0.0f, 1.0f};
         context->UpdateSubresource(g_res.constants, 0, nullptr, constants[i], 0, 0);
@@ -416,6 +540,17 @@ void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* b
         logged = true;
         BPVR_LOG("scope view: first draw (%s, %d eye half / halves, back buffer %ux%u)", stamp.scope.type == 2 ? "magnified" : "holographic", n, bb.Width,
                  bb.Height);
+    }
+    // SCOPE RENDER (2026-12-24): the first window drawn from the scope view's image, with its map (one line a session)
+    static bool loggedRender = false;
+    if (!loggedRender && (fromRender[0] || fromRender[1]))
+    {
+        loggedRender = true;
+        const int i = fromRender[0] ? 0 : 1;
+        BPVR_LOG("scope render: first optic window from the scope image (eye %d, magnification %.1f, image half field %.4f tan = %.2f deg; map "
+                 "%.3f %.3f / %.3f %.3f, centre %.3f %.3f)",
+                 eyes[i], stamp.scope.mag, shown.tan, 2.0f * std::atan(shown.tan) * 57.2958f, constants[i][0], constants[i][1], constants[i][2],
+                 constants[i][3], constants[i][30], constants[i][31]);
     }
 }
 

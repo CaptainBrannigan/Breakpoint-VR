@@ -1,16 +1,16 @@
-# Breakpoint VR (Beta 2, 2026-12-23)
+# Breakpoint VR (Beta 2, 2026-12-24)
 
 A VR mod for Ghost Recon Breakpoint (`GRB.exe`, DX11) on SteamVR. The game renders in stereo, and in first person you
 get a body that follows the headset and controllers, shots that follow the gun, manual reloads, working optics,
 night-vision goggles you look through, and vehicle controls. Every setting is in the SteamVR dashboard tab
 "Breakpoint VR".
 
-**Status:** beta 1 (2026-12-17, tag `beta-1`). It builds on the beta (2026-12-14) with the work summarised under
-[beta 1](#beta-1-2026-12-17). Tested in game for beta 1: the gun no longer jumps near straight ahead, the magazine
-pull and snap, real crouch, the terrain tiles, grip-slot game actions, the stowed primary, static secondary grip,
-full animation when looting, the focus turn, scope and NVG grabs, seat entry without the spin, the VR HUD's prompts,
-magazine count and compass with Priority. The head height fix, the AER changes and the newest conversation work are
-built but not yet tested in game.
+**Status:** beta 2 (2026-12-24, tag `beta-2`), summarised under [Beta 2](#beta-2-2026-12-24). Tested in game for beta 2:
+weapon feel, the M4's reload mechanism and the grip boxes, the Armaros drone's aim, the launcher in the hand, analog
+vehicle throttle, glass near the eye (All glass, Faded) with and without night vision, and the scope render. Built but not
+yet tested in game: pistol aim, the one-control analog trigger on foot, the belt-fed reload with its new boxes, and the
+whole-view binoculars (the first, eyepiece version was tested). See [Performance](#performance) for what costs
+frame rate.
 
 ## Visual quality: resolution first
 
@@ -75,6 +75,51 @@ old "Render scale" row is hidden; see below).
     motion blur and fog blur (all off).
 - **Coarse terrain at render scale 2.0:** when the GPU is the limit, the ground can stay blurry until a menu opens.
   See "Low-detail terrain" under Known issues and "Max frames queued ahead".
+
+## Performance
+
+What costs frame rate, what buys clarity, and what is free. Measured on an RTX 4090 with a Quest 3 over Steam Link unless
+noted; your numbers will differ, the order won't.
+
+**The biggest costs: anything that renders the scene again.**
+- **Stereo method.** The game draws the world once per *view*, and a view costs far more than its pixels (culling, shadows,
+  sky, fog, TAA). **AER** (one eye per frame, the default) is the lightest. **Splitscreen Stereo** (both eyes every frame in one
+  image) and **Stereo** (both eyes every frame, the second eye through a separate render) both draw every eye every frame:
+  Stereo runs at about half AER's frame rate, Splitscreen a little better than Stereo. Both eyes every frame can still feel
+  smoother at a lower frame rate than AER, so judge by feel, not only the counter.
+- **Magnified optics with "Scope render".** The sharp scope picture is a second, narrow render of the world: about 4 ms of GPU
+  per rendered scope frame (roughly 20 fps at 1024 px, rendered every frame). "Scope render rate: Every 2nd frame" halves that
+  (about 2.4 ms on average, ~10 fps). Its size barely matters (256 to 1024 px cost about the same -- the cost is the extra view,
+  not its pixels), so use 1024. It only runs while you aim through a magnified optic. With it off, magnified optics enlarge the
+  eye's own picture instead: nearly free, but softer at high power.
+- **Resolution (SteamVR's slider).** The cost is the pixel count. This is also the single biggest thing for clarity, so give it
+  priority over every other setting below.
+
+**Next: the game's own graphics settings at high resolution.**
+- **Ambient occlusion** is the heaviest per-pixel effect: turn it down or off first.
+- **Volumetric fog** costs a lot and mostly washes the image out in VR; off is better on both counts.
+- Textures, level of detail, vegetation and shadows can stay fairly high for much less.
+
+**Anti-aliasing and upscaling.**
+- **DLAA** (RTX) gives the sharpest, steadiest image of the AA options; it costs a few fps more than the game's TAA (about 74
+  vs 80-90 in one test).
+- **DLSS** renders each eye smaller and rebuilds it: frame rate back, but distant detail gets visibly blockier. Prefer a little
+  less SteamVR resolution with DLAA over DLSS when you can.
+- TAA history ("4x") noticeably steadies head-turn shimmer.
+
+**Small wins worth keeping on.**
+- **Column trim, both eyes** (Rendering): skips what the headset can't show; about 8-9% faster. Trimming only the right eye
+  is slower; use both.
+- **Row trim:** the same for rows; no visible artefacts in testing.
+- **Wait for GPU readbacks:** keep it off.
+
+**Free or nearly free (no measurable cost).** Weapon feel (lag, recoil, haptics), reload mechanics, pistol aim, glass near the
+eye (a shader swap on glass draws only), binoculars (one copy of the image while they're up), analog triggers, the AI Tuner, the
+grip-slot boxes (drawn only while "Show grip slots" is on).
+
+**For clarity, in order:** resolution > AER or Splitscreen at a good frame rate > DLAA (or TAA with history) > glass near the eye
+(All glass, Faded: clearer optics, windscreens and glasses) > VR sharpening (about 0.3-0.5, never together with the game's own
+sharpening) > vignette and bloom off.
 
 ## Installation
 
@@ -1064,8 +1109,16 @@ Right column, "Optic profile"; kept per optic, found automatically from its mesh
 
 - **The window:** a disc on the gun (placed from the gun's scope bone; right / forward / up and radius adjustable)
   drawn into each eye at Present. "Sight" is Off, Holographic (the reticle on the zero point, no parallax) or
-  Magnified (the eye's own picture magnified about the zero point, with the scope tube's shadow off axis). There is
-  no second render, so magnified optics lose sharpness with the power (`scopeview.cpp`, `shaders/scope_view.hlsl`).
+  Magnified (the eye's own picture magnified about the zero point, with the scope tube's shadow off axis). By default
+  there is no second render, so magnified optics lose sharpness with the power (`scopeview.cpp`, `shaders/scope_view.hlsl`).
+- **Scope render: second view** (2026-12-24, off by default, untested; group "Scope render" under Optic profile, global):
+  while you aim through a Magnified optic, the game renders the scope's own narrow field in a small second view and the
+  window shows that picture, sharp at any power. "Scope render size" (256 / 384 / 512 / 768 / 1024 px square, default 512;
+  the game makes the scope's picture once, at your first scoped aim, so a size change applies after a restart -- the yellow
+  banner says so) and "Scope render rate" (every frame / every 2nd frame). First live test (2026-12-24, 1024 px): about
+  4.2 ms GPU a rendered scope frame (mostly per-view work, not pixels; 256-1024 cost about the same), about 2.4 ms a frame
+  on average at every 2nd frame (a skipped frame still costs ~0.6 ms). See the Versions entry "Magnified optics: low-resolution scope
+  render" for what it costs and how to test it.
 - **New optics start Holographic.** Iron sights are found as an optic too: set their "Sight" to Off.
 - **Keep the full optic (never LOD 0)** (2026-12-16, per optic): some optics' LOD 0 model, the one with the clear glass,
   hides too much of the optic. On, the optic stays on its full model even while aiming (the mod holds its LOD 0 distance
@@ -2057,7 +2110,7 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
 
 ## Versions
 
-### Glass shader: Faded fixed, night vision fixed (2026-12-24, untested)
+### Glass shader: Faded fixed, night vision fixed (2026-12-24; live: works)
 Live test: "All glass" + Hidden worked ("All glass did hide any visible glass"); Faded changed nothing; after night vision the glass
 was never changed again.
 - **Faded now covers the glass it skipped.** The lens glass blends as a *tint*: the game draws its colour and multiplies the scene
@@ -2110,9 +2163,107 @@ Built on branch `feature/optic-glass` (built with build.ps1, not deployed, not t
   5. **"lit glass only" off:** is the game's own holo / red-dot reticle affected? Any TAA ghosting where glass was removed?
   6. If a tint still lingers with Hidden, copy the "glass:" lines of that moment (blend states) for the second-target follow-up.
   - Then copy bpvr.log.
+### Magnified optics: low-resolution scope render (2026-12-24; live: works, ~4.2 ms GPU a rendered frame at 1024 px)
+User: "We need a better solution for long range magnified optics. What are some options, and would adding a render call at a low
+resolution keep the performance hit down while giving us enough resolution to magnify long distances?" Branch
+`feature/scope-render`. Built with build.ps1 (0 warnings), not deployed, untested in game. Off by default.
 
-### Beta 2 (2026-12-23)
-Everything since Beta 1 (2026-12-17); the dated entries below have the details and tests.
+**The short answer.** Yes, a low resolution is enough: the optic window covers only about 450 headset pixels across, so a
+512 px square render of the scope's own field is about 1:1 with your display at ANY magnification. Today's window shows the
+eye's own pixels magnified: about 450 / power source pixels across (111 at 4x, 37 at 12x). But a low resolution does not make
+the scope cheap. A second view costs mostly fixed per-view work that doesn't shrink with pixels: sun shadow cascades, culling
+and command recording, sky / fog, GI, exposure, TAA. A 512 px view is about 2% of one eye's pixels. The estimate (to be
+measured by this build) is about 1.5-4 ms GPU and 1-3 ms render-thread CPU per scope frame. The options, in short (details in
+FUNCTION_MAP "Scope render"):
+1. **Screen-space zoom (today):** ~0.1 ms, blurry at 4x and above (the TAA softness is magnified too).
+2. **A second narrow view into an off-screen output (this build):** sharp at any power, the right LOD for the distance by the
+   engine's own rules; costs the per-view fixed work above. Limits: texture / mesh streaming follows the eye's view (far
+   textures may stay soft), its own exposure and TAA history, no HUD, water may lag.
+3. **The same every 2nd frame (this build's "Scope render rate"):** about half the average cost; the picture is reprojected to
+   the current sight line in between, so turning stays smooth (moving things update at half rate inside the scope).
+4. **The scope view at reduced detail:** the small size already culls small far objects harder; a shorter draw / shadow range
+   could be added later as data writes into our own output's settings (not in this build).
+5. **Supersampling only the optic region ("inverse VRS"):** not possible -- variable-rate shading can only coarsen. Rendering
+   the whole eye larger to get more pixels inside the window costs far more than a second view. Not recommended.
+6. **DLSS / DLAA on the scope view:** saves only the pixel cost, which is already tiny. Maybe later as DLAA for nicer edges.
+
+**What changed**
+- **New rows** (right column, group "Scope render", right after the Optic profile rows; global, not per optic):
+  - "Scope render: second view" (`ScopeRender`, off). Its note says what it is doing (off / waits for a magnified optic /
+    held (skipped) / aiming, with the size, rate and the field of view rendered).
+  - "Scope render size (px square)" (`ScopeRenderSize`: 256, 384, **512**, 768, 1024). Its note shows the measured GPU time
+    per scope frame (needs "Log GPU time per view" on, the default).
+  - "Scope render rate" (`ScopeRenderRate`: **Every frame**, Every 2nd frame).
+- **How it runs:** the first time a Magnified optic is in your hands (first person, any stereo method), the mod makes its own
+  off-screen output ("O3") and a view in it, with the same engine calls the Stereo method already uses for its second
+  output. While you aim -- ADS from alignment, the game's own ADS, or your eye on the scope's axis behind the eyepiece -- the
+  view renders the optic's true field (the window's size as you see it divided by the magnification, plus a margin) from the
+  objective toward the zero point, with your head's "up" (the world stays upright when you cant the rifle; the reticle turns
+  with it). After you stop aiming it is skipped for 3 s (a quick re-aim costs nothing extra), then parked (out of the
+  engine's frame entirely: a scoped rifle at the hip costs nothing); likewise 1 s after no magnified optic is in your hands,
+  in menus / third person, on a level load and with the setting off. Each aim after a park adds the view back (one engine
+  AddView), so the first frame or two of that aim show the eye's pixels.
+- **The picture:** captured at the moment the scope's render finishes (the same capture point the Stereo method uses), and
+  drawn in the optic's window with the same window, scope tube shadow and reticle as before. Between renders (every 2nd frame)
+  and when a capture is a frame off, the picture is turned to the current sight line. The first rendered frame of each aim
+  isn't shown (its TAA history is from the last aim): the eye's pixels show for ~2 frames.
+- **Fallbacks:** if the output can't be made (4 tries a session), the view faults, or no picture is found, the window keeps the
+  eye's pixels exactly as before and the note says why. Holographic sights are unchanged.
+- **Not touched:** O2 (the Stereo method's second output) keeps its own code and state; both can exist at once. VRS leaves the
+  scope view at full rate. No new game function is called and nothing is written into GRB.exe.
+
+**Test** (one session; "Log GPU time per view" on):
+1. Turn "Scope render: second view" on. Equip a rifle with a magnified optic whose profile is "Magnified". The note should read
+   "parked: waits for aiming" at the hip ("held (skipped)" for 3 s after an aim) and "aiming: 512x512, Every frame, field N
+   deg" when you aim.
+2. Aim at something far (a sign, a vehicle 200-400 m out) at 4x and higher; compare with the setting off. The picture should be
+   sharp, upright, and the reticle on the same spot as before (zero unchanged). Cant the rifle: the world stays level, the
+   reticle turns.
+3. Note the fps with it off / on (aiming), at 512 and at 1024, and with "Every 2nd frame". Report the "scope render gpu" lines.
+4. Turn quickly while aiming with "Every 2nd frame": the picture should stay steady (not judder).
+5. Swap weapons, open a menu, die and respawn, fast travel / load a level while it's on: nothing should break; the log should
+   show O3 parked / made again (at most 4 creations).
+6. With the Stereo method (both eyes per frame) too, if you use it: both outputs at once.
+
+**What to look for in bpvr.log** (lines start `scope render`):
+- `our scope output O3 ... made (CreateOutput GRB.exe+60C200 ...)` and `our scope view ... live on O3` once per level.
+- `O3's image is [O3+0x8B8]+0x.. = ... (512x512 DXGI 28 ...)` -- the picture was found; `capture textures made`.
+- `aiming (...): episode N, 512x512, ...` per aim; `first optic window from the scope image (...)` once.
+- Every 10 s while live: `scope render (10 s, game)` (what the engine has of O3, frames aimed / rendered),
+  `scope render (10 s, Present)` (captures at the switch, adopted, windows drawn from the scope image vs the eye's pixels; a
+  growing "rendered frames without a capture" or "fallback copies" means the capture isn't working) and
+  `scope render gpu (...)` (**the GPU cost per scope frame**, and the frame time / gaps to compare with the setting off).
+- `engine outputs: 1 window, 1 off-screen (1 of them ours)` -- O3 must be counted as ours, else stereo would step down.
+
+**Unverified / open (live):** whether the skip byte really stops the scope view in an off-screen output (the "rendered" vs
+"frames it ran in" counts tell); the CPU cost on the render thread (the fps comparison tells); whether the scope view disturbs the
+eye's LOD fades (pop-in at the edges while scoped); far textures soft through the scope (streaming follows the eye); water; the
+mod's AO / sun-tile / NVG passes meeting the scope view; with DLSS proper the scope view also renders at the engine's reduced
+internal resolution.
+
+### Beta 2 (2026-12-24)
+Everything since Beta 1 (2026-12-17); the dated entries below have the details and tests. Added 2026-12-24 (tag `beta-2` moved
+here):
+- **Weapon feel:** guns lag slightly behind your hand by their weight, kick on every shot, steady with two hands, sag one-handed
+  when heavy, and vibrate the controllers on shots and reload steps. Every effect is its own row.
+- **Weapon mechanics on reload:** empty guns lock their bolt back; an empty reload needs the charging handle racked or the bolt
+  catch pressed; belt-fed guns need the feed cover opened, the belt placed and the cover closed. Hard magazine slams and the
+  bolt slamming home jolt the gun.
+- **Grip boxes for everything:** the reload mechanisms (handle, bolt catch, feed cover, belt, feed tray) and every attachment
+  have their own box in Grip Slots, placeable and sizable per gun; body and gun boxes show separately; the box view no longer
+  runs out of SteamVR overlays.
+- **Pistols** keep the weapon hand's aim when the other hand cups the grip; the hands only switch when the gun hand lets go.
+- **Drones:** the Armaros (and the d-pad drone) aim where you look; a centre dot shows the true aim.
+- **Usable items:** the launcher goes into your hand after the draw, with its own position and rotation per item;
+  bandages and syringes play out fully.
+- **Binoculars** (d-pad down): the view zooms, following the game's zoom steps; optionally raise both hands to your eyes.
+- **Analog triggers everywhere:** one analog control per trigger (reset custom SteamVR bindings); partial throttle and brake in
+  vehicles, with per-vehicle dead zone, curve and caps.
+- **Glass near the eye:** glass close to your eyes -- optics, windscreens (damaged ones too), glasses and visors -- hidden or
+  faded. Optics now always keep their full model (the old LOD 0 trick and its two rows are gone).
+- **Scope render** (off by default): magnified optics from a sharp second render; the costliest option -- see Performance.
+- **New defaults:** the author's settings of 2026-12-24 (configs/defaults-2026-12-24).
+Before that (2026-12-23):
 - **Stereo methods:** Splitscreen Stereo (two views), **AER** (one eye a frame, now the default) and **Stereo** (both eyes a
   frame through a second off-screen output). The old two-view AER and "Two images" are gone. The method is fixed at launch;
   a change on the dashboard shows the restart banner.

@@ -240,6 +240,7 @@ void SetEyeWorld(const double eyes[2][3]);
 // SCOPE VIEW (game.cpp OPTICS): the optic's window and zero for the frame being stamped (stereo.cpp, game thread).
 void ScopeForStamp(vr::ScopeStamp* out);
 bool AdsWanted();
+bool GameAdsOn(); // SCOPE RENDER (2026-12-24): the game's own ADS request is on (g_adsWant[0] == 1; data, any thread)
 void RbPressed(); // SHOULDER SIDE: an RB press on the pad (hooks.cpp)
 // CUSTOM MOVE SPEEDS (game.cpp): the left stick the game gets this poll (-1..1, relative to the view).
 void SetMoveStick(float x, float y);

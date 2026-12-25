@@ -1531,7 +1531,7 @@ inline float kOpticMag = 4.0f;
 // KEEP THE FULL OPTIC (2026-12-16; per optic; game.cpp ScopeGlassFrame; user: "on some optics lod0 hides far too much ... a
 // toggle to prevent LOD0 from appearing even when ADS occurs"): the optic's LOD 0 distance held at the game's hip value (0,
 // never reached) every frame, the game's ADS write included, so its LOD 0 model never shows; our own sight still draws.
-inline bool kOpticNoLod0 = false;
+// (2026-12-24: now always -- the row is gone; game.cpp ScopeGlassFrame.)
 inline float kOpticLensCm[3] = {0.0f, 0.0f, 4.0f};
 inline float kOpticLensRadiusCm = 1.6f;
 inline float kOpticZeroM = 100.0f;
@@ -1591,6 +1591,22 @@ inline bool kBinoGesture = false;    // both controllers raised to the eyes open
 inline char gBinoNote[96] = "off";
 // The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.
 void SetActiveOptic(unsigned long long key);
+// SCOPE RENDER (2026-12-24; user: "We need a better solution for long range magnified optics. What are some options, and would
+// adding a render call at a low resolution keep the performance hit down while giving us enough resolution to magnify long
+// distances?"; stereo.cpp SCOPE RENDER, scoperender.cpp, scopeview.cpp). On: while a magnified optic is up (ADS, or the eye on the
+// scope's axis) a second view of the game renders the optic's narrow field along the sight line into an off-screen output of
+// ours (O3, CreateOutput GRB.exe+60C200 -- the same call frame-sequential both eyes uses for O2), at kScopeRenderSize square, and
+// the optic's window shows that image instead of the eye's own pixels magnified. Global (not per optic). Off by default
+// (untested). Choice names append-only. (2026-12-24, review: O3 is parked -- 0 views, size 0, out of the graph -- after 3 s
+// without aiming, not only when the optic leaves the hands: a scoped rifle at the hip costs nothing.)
+inline bool kScopeRender = false;
+inline const char* const kScopeRenderSizeNames[5] = {"256", "384", "512", "768", "1024"};
+inline int kScopeRenderSize = 2; // 512 px square: ~1:1 with the headset's pixels inside the optic window (FUNCTION_MAP SCOPE RENDER)
+inline const char* const kScopeRenderRateNames[2] = {"Every frame", "Every 2nd frame"};
+inline int kScopeRenderRate = 0;
+inline char gScopeRenderNote[96] = "off";
+inline char gScopeRenderGpuNote[96] = "-";
+inline int ScopeRenderPixels() { return kScopeRenderSize <= 0 ? 256 : kScopeRenderSize == 1 ? 384 : kScopeRenderSize == 2 ? 512 : kScopeRenderSize == 3 ? 768 : 1024; }
 // VEHICLE PROFILES (vehicle.h; 2026-12-10): the "Vehicle profile" settings per vehicle (settings.cpp: "V<key>.<setting>",
 // key = the vehicle body's first mesh piece id), the plain keys = the default. Type 0 = Auto (from the game's input action
 // set; car, bike and boat share one set -- since 2026-12-23 (untested) Auto tells them apart by the game's own vehicle class,
@@ -1906,7 +1922,7 @@ inline bool kHoldShoulderCamera = false; // (REMOVED from the dashboard 2026-12-
 // (never reached) -- the game's ADS writes 0.10 there (live 09:30). This value goes there instead while it is larger
 // (always, the game's ADS 0.10 too; negative allowed -- the picker adds a margin to the threshold, user: 0.01 still
 // cleared far out); 0 = the game's. Metric ~0.1 = the eye ~80 cm behind the muzzle.
-inline float kScopeGlassDist = 0.15f;
+// (2026-12-24: REMOVED with "Keep the full optic" -- the optic is always on its full model now; GLASS NEAR THE EYE clears the glass.)
 // GLASS NEAR THE EYE (2026-12-24; glass.cpp; untested in game. User: "Also try to see if you can narrow down the glass shader for
 // things like the optics, sunglasses, etc. If we can either hide that pass or make it more transparent we don't have to worry
 // about hiding the optic mesh to see through its"). The game's glass pixel shaders (stripped forward materials: one or two
@@ -2260,6 +2276,7 @@ bool GroupIsSub(const char* group);
 // restart are switched"): what this session can't apply without a restart -- empty when nothing. dashboard.cpp draws it.
 inline volatile bool gResolutionRestart = false; // (vr_runtime.cpp: SteamVR's requested size differs from the session's)
 inline volatile bool gGfxBaselineRestart = false; // (the graphics baseline was applied to GRB.ini this session)
+inline volatile int gScopeRenderBuiltPx = 0; // (stereo.cpp: the scope output's own size, fixed when it was made; 0 = none made)
 void RestartReasons(char* out, size_t size);
 // settings::Adjust step codes for the inline controls (dashboard.cpp)
 constexpr int kStepLock = 1 << 29, kStepReset = (1 << 29) + 1;
