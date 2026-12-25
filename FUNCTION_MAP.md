@@ -11791,6 +11791,17 @@ forearm (twist only)" in InGame Hud Screens with the note `gPhoneForearmNote`.
   fallback edges (arm IK flickering off), and that the panel doesn't stutter (its transform now changes most loops).
 
 ## Glass near the eye (2026-12-24; branch feature/optic-glass; built with build.ps1, not deployed, untested)
+
+**Live test 1 (2026-12-24) and fixes.** All glass + Hidden hid every visible glass. Faded changed nothing visible: the first-change
+lines showed the lens-type shader 6594623B305CA8E1 (lit, 2 targets, o1 colour) at "RT0 on src 2 dst 16" = ONE + dest x SRC1_COLOR
+(dual source: o1 = the transmittance), counted as "multiplicative" (~650 / 5 s) and left. TargetClass now returns 5 for src ONE / ZERO
++ dst SRC1_COLOR (fade copy kind 1: o0 x f, colour o1 lerped toward 1 -- exactly clear at f = 0) and 6 for dst INV_SRC1_COLOR (kind
+3: o0 and o1 x f); both need a colour o1. Target 0 multiplicative (DEST_COLOR / ZERO, ZERO / SRC_COLOR; class 4, was mapped to 2) gets
+the new copy kind 5 (dxbc MakeGlassCopy: `mad rF.y, rF.x, -1, 1; mad o0, rT0, rF.x, rF.y` -- o0 toward 1), unless a colour o1 is
+blended some other way. Copy slots 5 -> 6. NIGHT VISION: after the goggles were used every glass draw was "NVG cut path" (nvgcut
+stays Active while an NVG model is worn, up or down, and its cut buffer is the gear draws' args buffer), where glass was only counted.
+nvgcut::Draw takes an optional AroundFn now, called right before / after the game's own draw (after the slot / circle passes, not
+around our goggles' draw); hudeye.cpp passes GlassAroundCut<K> (GlassBefore / GlassAfter).
 User: "Also try to see if you can narrow down the glass shader for things like the optics, sunglasses, etc. If we can either hide
 that pass or make it more transparent we don't have to worry about hiding the optic mesh to see through its". Static research
 outputs: `analysis\optic-glass_*.txt` / `.tsv`.

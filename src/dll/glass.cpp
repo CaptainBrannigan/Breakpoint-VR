@@ -125,10 +125,11 @@ struct Shader
     std::vector<uint8_t> code; // (filled before the entry is published, never changed after)
     dxbc::GlassInfo info;
     // [0] hide, [1] fade, [2] fade o0.w only, [3] / [4] = [1] / [2] with o1 scaled like o0 (the latest made, maybe for an older key)
-    std::atomic<ID3D11PixelShader*> copy[5] = {};
-    std::atomic<uint32_t> copyKey[5] = {};         // the key each copy was made for
-    std::atomic<uint32_t> queuedKey[5] = {};       // the key last queued (not queued again)
-    std::atomic<uint32_t> failedKey[5] = {};       // the key a copy failed for (not tried again)
+    // (2026-12-24: [5] o0 lerped toward clear -- multiplicative target 0; kKindCount below)
+    std::atomic<ID3D11PixelShader*> copy[6] = {};
+    std::atomic<uint32_t> copyKey[6] = {};         // the key each copy was made for
+    std::atomic<uint32_t> queuedKey[6] = {};       // the key last queued (not queued again)
+    std::atomic<uint32_t> failedKey[6] = {};       // the key a copy failed for (not tried again)
     std::atomic<bool> told{false};                 // its first swap logged
     std::atomic<unsigned> seenWin{0};              // the 5 s window it was last drawn in (distinct count)
 };
@@ -157,7 +158,10 @@ void Bump(std::atomic<long long>& n) { n.fetch_add(1, std::memory_order_relaxed)
 
 // The copy kinds (dxbc MakeGlassCopy): 0 hide, 1 fade (o0 whole: premultiplied / additive), 2 fade o0.w only (straight alpha);
 // 3 / 4 = 1 / 2 with a colour o1 scaled like o0 instead of lerped toward clear (2026-12-24, review: target 1 blended as target 0).
-const char* const kKindNames[5] = {"hidden", "faded", "faded (alpha)", "faded, o1 too", "faded (alpha), o1.w too"};
+// 5 (2026-12-24, live: Faded changed nothing on the lens -- multiplicative glass) o0 lerped toward clear (1): a transmittance in
+// target 0 (dest x o0).
+constexpr int kKindCount = 6;
+const char* const kKindNames[kKindCount] = {"hidden", "faded", "faded (alpha)", "faded, o1 too", "faded (alpha), o1.w too", "faded toward clear (multiplicative)"};
 
 // The copy key for kind from the settings now: distance in cm, the fade's strength in percent.
 uint32_t KeyNow(int kind)
@@ -308,6 +312,13 @@ int TargetClass(const D3D11_RENDER_TARGET_BLEND_DESC& r)
         return 2;
     if ((r.SrcBlend == D3D11_BLEND_DEST_COLOR && r.DestBlend == D3D11_BLEND_ZERO) || (r.SrcBlend == D3D11_BLEND_ZERO && r.DestBlend == D3D11_BLEND_SRC_COLOR))
         return 4;
+    // (2026-12-24, live: the lens Faded left alone was dual-source -- "RT0 on src 2 dst 16": o0 + dest x o1, o1 the transmittance.
+    // 5: dst SRC1_COLOR -- clear = o0 -> 0, o1 -> 1 (the fade copy: o0 scaled, the colour o1 lerped toward 1); 6: dst INV_SRC1_COLOR
+    // -- clear = o0 -> 0, o1 -> 0 (o1 scaled like o0). Only with src ONE / ZERO.)
+    if ((r.SrcBlend == D3D11_BLEND_ONE || r.SrcBlend == D3D11_BLEND_ZERO) && r.DestBlend == D3D11_BLEND_SRC1_COLOR)
+        return 5;
+    if ((r.SrcBlend == D3D11_BLEND_ONE || r.SrcBlend == D3D11_BLEND_ZERO) && r.DestBlend == D3D11_BLEND_INV_SRC1_COLOR)
+        return 6;
     const bool dstAlphaOk = r.DestBlend == D3D11_BLEND_ONE || r.DestBlend == D3D11_BLEND_INV_SRC_ALPHA;
     if (r.SrcBlend == D3D11_BLEND_SRC_ALPHA)
         return dstAlphaOk ? 3 : 2;
@@ -344,8 +355,8 @@ int BlendClass(ID3D11DeviceContext* c, int* rt1, char* text, size_t cap)
     }
     const D3D11_RENDER_TARGET_BLEND_DESC& r1 = d.RenderTarget[d.IndependentBlendEnable ? 1 : 0];
     *rt1 = r1.RenderTargetWriteMask ? TargetClass(r1) : 0;
-    const int c0 = TargetClass(r);
-    return c0 == 4 ? 2 : c0;
+    // (2026-12-24: 4 is kept for target 0 now -- faded toward clear, copy kind 5)
+    return TargetClass(r);
 }
 
 } // namespace
@@ -503,7 +514,14 @@ ID3D11PixelShader* ForDraw(ID3D11DeviceContext* c, void* vs, void* ps, char kind
                          blendText);
         }
     };
-    if (mode == 2 && blend != 1 && blend != 3)
+    // (2026-12-24, live: dual-source (5 / 6) and multiplicative (4) glass fade too -- they need a colour o1 (dual source) / no colour
+    // o1 the copy can't account for (multiplicative))
+    const bool o1ColourShader = s.info.targets == 2 && !s.info.o1Depth;
+    if (mode == 2 && (blend == 5 || blend == 6) && !o1ColourShader)
+        blend = 2;
+    if (mode == 2 && blend == 4 && o1ColourShader && blend1 != 0 && blend1 != 4)
+        blend = 2;
+    if (mode == 2 && blend != 1 && blend != 3 && blend != 4 && blend != 5 && blend != 6)
     {
         Bump(blend == 0 ? g_win.fadeOpaque : g_win.fadeOther);
         if (tell)
@@ -515,7 +533,7 @@ ID3D11PixelShader* ForDraw(ID3D11DeviceContext* c, void* vs, void* ps, char kind
     // linear class, e.g. IndependentBlendEnable off with a premultiplied target 0): o1 scaled like o0 (kinds 3 / 4). Anything
     // else -- e.g. coverage / opacity in target 1, where o1 -> 1 would black the lens out -- left as the game's, counted.)
     bool o1Scaled = false;
-    if (mode == 2 && s.info.targets == 2 && !s.info.o1Depth && blend1 != 0 && blend1 != 4)
+    if (mode == 2 && blend <= 3 && s.info.targets == 2 && !s.info.o1Depth && blend1 != 0 && blend1 != 4)
     {
         if (blend1 != blend)
         {
@@ -526,7 +544,13 @@ ID3D11PixelShader* ForDraw(ID3D11DeviceContext* c, void* vs, void* ps, char kind
         }
         o1Scaled = true;
     }
-    const int k = mode == 1 ? 0 : (blend == 3 ? 2 : 1) + (o1Scaled ? 2 : 0); // (straight alpha: the o0.w-only copy)
+    // (straight alpha: the o0.w-only copy; dual source SRC1_COLOR = the fade copy (o1 toward 1), INV_SRC1_COLOR = o1 scaled like o0;
+    // multiplicative target 0 = o0 toward clear)
+    const int k = mode == 1     ? 0
+                  : blend == 5 ? 1
+                  : blend == 6 ? 3
+                  : blend == 4 ? 5
+                               : (blend == 3 ? 2 : 1) + (o1Scaled ? 2 : 0);
     const uint32_t want = KeyNow(k);
     if (s.copyKey[k].load(std::memory_order_relaxed) != want)
         Request(i, k, want);
@@ -537,11 +561,14 @@ ID3D11PixelShader* ForDraw(ID3D11DeviceContext* c, void* vs, void* ps, char kind
         return nullptr;
     }
     if (tell)
-        tellOnce(mode == 1 ? "HIDDEN near the eye"
-                 : k == 2  ? "FADED near the eye (alpha only: straight-alpha blend)"
-                 : k == 3  ? "FADED near the eye (o1 scaled like o0: target 1 blended as target 0)"
-                 : k == 4  ? "FADED near the eye (alpha only, o1.w too: both targets straight alpha)"
-                           : "FADED near the eye");
+        tellOnce(mode == 1      ? "HIDDEN near the eye"
+                 : blend == 5   ? "FADED near the eye (dual source: o0 scaled, the transmittance o1 toward clear)"
+                 : blend == 6   ? "FADED near the eye (dual source, inverted: o0 and o1 scaled)"
+                 : k == 2       ? "FADED near the eye (alpha only: straight-alpha blend)"
+                 : k == 3       ? "FADED near the eye (o1 scaled like o0: target 1 blended as target 0)"
+                 : k == 4       ? "FADED near the eye (alpha only, o1.w too: both targets straight alpha)"
+                 : k == 5       ? "FADED near the eye (toward clear: a multiplicative target 0)"
+                                : "FADED near the eye");
     Bump(kind == 'I' ? g_win.swapI : kind == 'i' ? g_win.swapi : g_win.swapX);
     return copy;
 }

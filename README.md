@@ -2038,6 +2038,19 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
 
 ## Versions
 
+### Glass shader: Faded fixed, night vision fixed (2026-12-24, untested)
+Live test: "All glass" + Hidden worked ("All glass did hide any visible glass"); Faded changed nothing; after night vision the glass
+was never changed again.
+- **Faded now covers the glass it skipped.** The lens glass blends as a *tint*: the game draws its colour and multiplies the scene
+  behind it by a second colour (dual-source blending). Faded had left every tint-type glass alone. Now it fades those toward clear
+  -- the colour scaled down and the tint pulled toward "no tint" -- and the same for glass that only darkens what's behind it
+  (multiplicative). "strength" 0% = gone, 100% = the game's.
+- **Night vision:** while goggles are on your head (up or down), the mod's lens-cut code handles the character and gear draws, and
+  glass was never applied on that path. It is now -- the glass swap runs around the game's draw inside it.
+- Test: "All glass", Faded, strength 0 / 50 / 100% on the optic lens, damaged car glass from inside and glasses. Then lower and
+  raise the goggles (and switch vision on / off) and check that Hidden / Faded keep working. Log: the first-change lines now say
+  "FADED near the eye (dual source ...)" / "(toward clear ...)"; the 5 s line's "multiplicative" count should drop to near 0.
+
 ### Glass shader: hide or thin the lens glass (2026-12-24, untested)
 User: "Also try to see if you can narrow down the glass shader for things like the optics, sunglasses, etc. If we can either
 hide that pass or make it more transparent we don't have to worry about hiding the optic mesh to see through its".

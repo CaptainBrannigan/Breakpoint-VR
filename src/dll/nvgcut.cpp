@@ -803,14 +803,18 @@ void OnDispatch(ID3D11DeviceContext* c)
     MarkDirty(c);
 }
 
-void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn original, int aerEye)
+void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn original, int aerEye, AroundFn around, void* state)
 {
     std::unique_lock<std::mutex> lock(g_m);
     ArgsRes* r = ResFor(args);
     if (!r)
     {
         lock.unlock();
+        if (around)
+            around(c, 0, state);
         original(c, args, offset);
+        if (around)
+            around(c, 1, state);
         return;
     }
     const unsigned frame = g_frame.load();
@@ -905,7 +909,11 @@ void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn or
     ID3D11DepthStencilState* protect = circle && game ? ProtectFor(game, bit) : nullptr;
     if (protect)
         c->OMSetDepthStencilState(protect, gameRef & ~(1u << bit));
+    if (around)
+        around(c, 0, state); // (GLASS NEAR THE EYE: its copy bound for the game's draw only)
     original(c, args, offset);
+    if (around)
+        around(c, 1, state);
     if (protect)
         c->OMSetDepthStencilState(game, gameRef);
     // Ours: only the goggles' slots have instances; the stencil test keeps them out of the circle.

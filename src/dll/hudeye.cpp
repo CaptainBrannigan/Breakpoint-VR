@@ -2274,6 +2274,19 @@ void GlassAfter(ID3D11DeviceContext* c, ID3D11PixelShader* copy)
         if (const PSSetShaderFn bind = PsOrigOf(c)) // (the same one GlassBefore bound the copy with)
             bind(c, static_cast<ID3D11PixelShader*>(Get(c).ps), nullptr, 0);
 }
+// (2026-12-24: GLASS NEAR THE EYE on the NVG LENS CUT path -- nvgcut::Draw calls this around the game's own draw; state = the copy)
+template <int K>
+void GlassAroundCut(ID3D11DeviceContext* c, int phase, void* state)
+{
+    ID3D11PixelShader** copy = static_cast<ID3D11PixelShader**>(state);
+    if (phase == 0)
+        *copy = GlassBefore<K>(c, 'X');
+    else
+    {
+        GlassAfter<K>(c, *copy);
+        *copy = nullptr;
+    }
+}
 template <int K>
 void STDMETHODCALLTYPE DrawIndexedDetour(ID3D11DeviceContext* c, UINT count, UINT start, INT base)
 {
@@ -2422,11 +2435,12 @@ void STDMETHODCALLTYPE DrawIndexedInstancedIndirectDetour(ID3D11DeviceContext* c
     if (nvgcut::Active() && nvgcut::IsCutBuffer(args))
     {
         // NVG LENS CUT: the slot pass, the lens circle, the game's draw and ours
-        // (GLASS NEAR THE EYE, 2026-12-24: not on this path -- nvgcut binds and puts back its own shaders around the game's draw;
-        // a glass shader here is only counted)
-        if (settings::kGlassNearMode)
-            glass::NoteSkippedNvgDraw(Get(c).ps);
-        nvgcut::Draw(c, args, off, g_origIndirect[K].dii, g_nvAerEye.load(std::memory_order_relaxed)); // (AER NVG EYE, 2026-12-23)
+        // (GLASS NEAR THE EYE, 2026-12-24, live: "using night vision broke the connection" -- with goggles worn every gear draw came
+        // here and none was changed. Now the glass copy is bound around the game's draw inside nvgcut::Draw, after its own slot /
+        // circle passes, and the game's shader put back right after it.)
+        ID3D11PixelShader* glassPs = nullptr;
+        nvgcut::Draw(c, args, off, g_origIndirect[K].dii, g_nvAerEye.load(std::memory_order_relaxed), // (AER NVG EYE, 2026-12-23)
+                     &GlassAroundCut<K>, &glassPs);
         return;
     }
     const auto nvgTok = nvgcut::BeforeOtherDraw(c);

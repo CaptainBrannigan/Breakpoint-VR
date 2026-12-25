@@ -1052,7 +1052,7 @@ bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float ke
     if (!why)
         why = &dummy;
     *why = "";
-    if (!out || !code || kind < 0 || kind > 4 || !(dist > 0.0f && dist < 1000.0f) || !(keep >= 0.0f && keep <= 1.0f))
+    if (!out || !code || kind < 0 || kind > 5 || !(dist > 0.0f && dist < 1000.0f) || !(keep >= 0.0f && keep <= 1.0f))
     {
         *why = "bad arguments";
         return false;
@@ -1067,7 +1067,9 @@ bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float ke
     }
     // (2: straight alpha -- only o0.w scaled, 2026-12-24; 3 / 4 = 1 / 2 with a colour o1 scaled like o0, not lerped toward 1 --
     // 2026-12-24 review: target 1 blended as target 0)
-    const bool fade = kind >= 1, alphaOnly = kind == 2 || kind == 4, o1Scale = kind >= 3;
+    // (5, 2026-12-24 live: "faded did not [work]": a multiplicative target 0 -- dest x o0, a transmittance -- is faded toward clear:
+    // o0 lerped toward 1 by f, as the colour o1 below)
+    const bool fade = kind >= 1, alphaOnly = kind == 2 || kind == 4, o1Scale = kind == 3 || kind == 4, o0TowardClear = kind == 5;
     if (alphaOnly && !(w.info.o0Mask & 8u))
     {
         *why = "o0.w isn't written (a straight-alpha fade needs it)";
@@ -1115,7 +1117,14 @@ bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float ke
                                FloatBits(-dist / ramp)}); // mad_sat rF.x, vP.w, l(10), l(-10 dist)
         epi.insert(epi.end(), {0x09000032u, 0x00100012u, tf, 0x00100006u, tf, 0x00004001u, FloatBits(1.0f - keep), 0x00004001u,
                                FloatBits(keep)}); // mad rF.x, rF.x, l(1 - keep), l(keep)
-        if (!alphaOnly)
+        if (o0TowardClear)
+        {
+            epi.insert(epi.end(), {0x09000032u, 0x00100022u, tf, 0x00100006u, tf, 0x00004001u, FloatBits(-1.0f), 0x00004001u,
+                                   FloatBits(1.0f)}); // mad rF.y, rF.x, l(-1), l(1)
+            epi.insert(epi.end(), {0x09000032u, 0x00102002u | (w.info.o0Mask << 4), 0u, 0x00100E46u, t0, 0x00100006u, tf, 0x00100556u,
+                                   tf}); // mad o0, rT0, rF.x, rF.y
+        }
+        else if (!alphaOnly)
             epi.insert(epi.end(), {0x07000038u, 0x00102002u | (w.info.o0Mask << 4), 0u, 0x00100E46u, t0, 0x00100006u, tf}); // mul o0, rT0, rF.x
         else
         {
