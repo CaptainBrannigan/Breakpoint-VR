@@ -1082,6 +1082,9 @@ Right column, "Optic profile"; kept per optic, found automatically from its mesh
   `bpvr_reticles.txt`, and from then on the reticle is on hand as soon as the game loads it. An optic whose gun
   carries only one reticle needs no learning. Until a reticle is known, ours is drawn.
 - "Scope glass clears within" makes the optic's glass see-through at the hip.
+- **Glass near the eye** (2026-12-24, untested; Weapons column, "Gun", under "Scope glass clears within"): instead of
+  swapping the optic's model, the game's glass itself (optic lenses, sunglasses, visors) is hidden or thinned where it is
+  close to your eye. See Versions, "Glass shader: hide or thin the lens glass".
 
 ### Night vision and thermal
 
@@ -2053,6 +2056,60 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
    immediate context around the command list that carries it (NVIDIA's NGX takes no other).
 
 ## Versions
+
+### Glass shader: Faded fixed, night vision fixed (2026-12-24, untested)
+Live test: "All glass" + Hidden worked ("All glass did hide any visible glass"); Faded changed nothing; after night vision the glass
+was never changed again.
+- **Faded now covers the glass it skipped.** The lens glass blends as a *tint*: the game draws its colour and multiplies the scene
+  behind it by a second colour (dual-source blending). Faded had left every tint-type glass alone. Now it fades those toward clear
+  -- the colour scaled down and the tint pulled toward "no tint" -- and the same for glass that only darkens what's behind it
+  (multiplicative). "strength" 0% = gone, 100% = the game's.
+- **Night vision:** while goggles are on your head (up or down), the mod's lens-cut code handles the character and gear draws, and
+  glass was never applied on that path. It is now -- the glass swap runs around the game's draw inside it.
+- Test: "All glass", Faded, strength 0 / 50 / 100% on the optic lens, damaged car glass from inside and glasses. Then lower and
+  raise the goggles (and switch vision on / off) and check that Hidden / Faded keep working. Log: the first-change lines now say
+  "FADED near the eye (dual source ...)" / "(toward clear ...)"; the 5 s line's "multiplicative" count should drop to near 0.
+
+### Glass shader: hide or thin the lens glass (2026-12-24, untested)
+User: "Also try to see if you can narrow down the glass shader for things like the optics, sunglasses, etc. If we can either
+hide that pass or make it more transparent we don't have to worry about hiding the optic mesh to see through its".
+Built on branch `feature/optic-glass` (built with build.ps1, not deployed, not tested in game).
+- **What was found:** the game has no shader named "glass" or "lens"; every material shader is stripped of its name. Glass is
+  recognised by its shape instead: a material pixel shader that writes only one colour target (or two: a colour plus a tint /
+  transmittance target) and reads the pixel position, whose 4th component is the pixel's distance from the eye. The forge files
+  hold 654 such shaders (468 of them lit by the scene's lights). Each one the game makes is noted when it is created.
+- **What it does:** while it is on, a glass draw is made with a patched copy of its shader: within "within" metres of the eye
+  being drawn (per pixel, so it works in Splitscreen Stereo, AER and Stereo alike) the glass is either **Hidden** (those pixels
+  dropped) or **Faded** (its colour and opacity scaled to "strength", a tint target pulled toward clear; a 10 cm soft edge
+  beyond the distance). Faded only touches glass whose blending fades evenly toward the scene behind it (premultiplied,
+  additive, or ordinary see-through alpha -- for the last only the opacity is scaled, so 50% really is half); glass blended
+  any other way (multiplying the scene, dual-source tint) is left as the game's rather than risk a dark lens -- the log's
+  first-change line says which. The game's own shader is put back right after the draw. Copies are made in the background the first time
+  a glass shader is drawn (a draw or two show the game's glass meanwhile). No game calls and no game memory written: D3D only.
+- **New dashboard rows** (Weapons column, "Gun", right under "Scope glass clears within"; new keys, all off by default):
+  - "Glass near the eye": The game's (default) / Hidden / Faded. Its note shows how many glass draws it changed in the last 5 s.
+  - "Glass near the eye: within" (default 0.50 m): how close to your eye. An eyepiece is 5-25 cm away, a car windscreen ~70 cm.
+  - "Glass near the eye: strength" (Faded only; default 0%): 0 = gone, 100 = the game's.
+  - "Glass near the eye: which": **Player gear** (default: glass drawn with a character's vertex shader -- your optic and
+    eyewear, other people's visors) / **All glass** (windows, canopies, windscreens too).
+  - "Glass near the eye: lit glass only" (default on): only glass lit by the scene's lights, so the game's own glowing reticles
+    and other unlit translucents are spared.
+  - First person only. "Scope glass clears within" and "Keep the full optic" are unchanged: the LOD 0 way stays as the fallback.
+- **Tests** (bpvr.log lines start with "glass"; every 5 s while on: draws seen / changed / left and why; once per shader the
+  first change, with the draw's blend state):
+  1. **Hip fire, opaque lens:** "Keep the full optic" on, "Glass near the eye" Hidden. Does the lens that looks solid at the hip
+     vanish? If yes, the glass rows can replace the LOD trick. If not, that lens is an ordinary solid material (likely) and the
+     LOD 0 way stays for it -- tell me which optic.
+  2. **Aiming with the LOD 0 glass:** "Keep the full optic" off. Hidden: is the remaining tint / reflection gone? Faded at 50%:
+     half as strong?
+  3. **Sunglasses / goggles worn:** do the lenses vanish (Hidden) or thin (Faded)? (The characters' near clip may already cut
+     them.)
+  4. **"which" = Player gear:** windows, helicopter canopy and car windscreens unchanged? If test 1 / 2 show no change at all
+     with Player gear, try **All glass** -- the held gun may not use a character shader; the 5 s line's "character VS / world"
+     counts say which kind the glass draws were.
+  5. **"lit glass only" off:** is the game's own holo / red-dot reticle affected? Any TAA ghosting where glass was removed?
+  6. If a tint still lingers with Hidden, copy the "glass:" lines of that moment (blend states) for the second-target follow-up.
+  - Then copy bpvr.log.
 
 ### Beta 2 (2026-12-23)
 Everything since Beta 1 (2026-12-17); the dated entries below have the details and tests.

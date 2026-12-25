@@ -3,6 +3,7 @@
 #include "culltrace.h"
 #include "dxbc.h"
 #include "game.h"
+#include "glass.h" // (GLASS NEAR THE EYE, 2026-12-24: the glass shaders and the character vertex shaders noted at their creation)
 #include "gradelog.h"
 #include "stereo.h"
 #include "vrs.h"
@@ -1461,7 +1462,10 @@ HRESULT STDMETHODCALLTYPE HookedCreateVertexShader(ID3D11Device* d, const void* 
         return g_createVs(d, code, n, link, out);
     const HRESULT hr = g_createVs(d, code, n, link, out);
     if (SUCCEEDED(hr) && out && *out)
+    {
         ScanPrevCamera(0, code, n); // (PREVIOUS-CAMERA SHADER SCAN)
+        glass::NoteVertexShader(code, n, *out); // (GLASS NEAR THE EYE, 2026-12-24: the character vertex shaders, by address)
+    }
     return hr;
 }
 
@@ -1518,6 +1522,7 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
         aerconst::OnShaderMade(code, n, *out); // (AER CONSTANTS: temporal pass census)
         vrs::NoteShader(code, n, *out); // (VRS: ALPHA-TESTED AT FULL RATE: discard / depth / coverage flagged, 2026-12-18)
         NoteTaaHistory(d, code, n, *out); // (TAA HISTORY IN MOTION: the patched copies of a TAA shader, 2026-12-18)
+        glass::NotePixelShader(d, code, n, *out, g_createPs); // (GLASS NEAR THE EYE, 2026-12-24: a glass shader's bytecode kept)
         NoteThermalV(d, MatchThermalV(code, n), code, n, *out); // (THERMAL MODES: white hot / black hot copies)
         SaveThermalShader(code, n); // (THERMAL SHADERS: the ones with a thermal branch, for offline reading)
         if (const int bi = MatchBlur(code, n); bi >= 0)
@@ -1906,6 +1911,13 @@ ID3D11PixelShader* ThermalModeShader(ID3D11PixelShader* ps)
             return copy;
         }
     return nullptr;
+}
+
+// (GLASS NEAR THE EYE, 2026-12-24: glass.cpp's copies) The DXBC container checksum, the one the thermal / TAA / SSBC copies use.
+void ContainerChecksum(const unsigned char* data, size_t n, unsigned char out[16])
+{
+    if (data && out && n >= 20)
+        DxbcChecksum(data, n, out);
 }
 
 // TAA HISTORY IN MOTION (2026-12-18): the patched copy to bind in place of the game's TAA shader (null = the game's own) while

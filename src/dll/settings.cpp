@@ -946,6 +946,20 @@ const Entry kEntries[] = {
      "first person; RB still swaps"},
     {"ScopeGlassDist", "Gun", "Scope glass clears within", Column::Weapons, Kind::Float, &kScopeGlassDist, -0.5f, 1.0f, 0.005f, 3, "",
      "lower = closer; 0 = game"},
+    // GLASS NEAR THE EYE (settings.h kGlassNearMode, glass.cpp; 2026-12-24, user: "Also try to see if you can narrow down the glass
+    // shader for things like the optics, sunglasses, etc. If we can either hide that pass or make it more transparent we don't
+    // have to worry about hiding the optic mesh to see through its"). New keys, off by default; the rows under the first only
+    // while it is on (EntryVisible); choice names append-only.
+    {"GlassNearMode", "Gun", "Glass near the eye", Column::Weapons, Kind::Choice, &kGlassNearMode, 0, 2, 1, 0, "", gGlassNote, 0, 10,
+     kGlassNearModeNames},
+    {"GlassNearDist", "Gun", "Glass near the eye: within", Column::Weapons, Kind::Float, &kGlassNearDist, 0.05f, 2.0f, 0.05f, 2, "m",
+     "from the eye; windscreens ~0.7"},
+    {"GlassNearFade", "Gun", "Glass near the eye: strength", Column::Weapons, Kind::Float, &kGlassNearFadePct, 0.0f, 100.0f, 5.0f, 0, "%",
+     "Faded: 0 = gone, 100 = the game's"},
+    {"GlassScope", "Gun", "Glass near the eye: which", Column::Weapons, Kind::Choice, &kGlassScope, 0, 1, 1, 0, "",
+     "gear: character shaders", 0, 10, kGlassScopeNames},
+    {"GlassLitOnly", "Gun", "Glass near the eye: lit glass only", Column::Weapons, Kind::Toggle, &kGlassLitOnly, 0, 1, 1, 0, "",
+     "off: holo / emissive too"},
     // WEAPON PROFILE (2026-12-23, user: "Place Weapon Profile below Gun"). Its "Static secondary grip (gunstock)" row moved to
     // "Gunstock Calibration" (still per weapon: PerWeapon, by its key).
     {"WeaponReset", "Weapon profile", "Reset this weapon to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gWeaponProfileNote},
@@ -1944,6 +1958,11 @@ bool EntryVisible(int i)
         return kVehicleAnalogTriggers && kVehicleThrottlePulse;
     if (strncmp(e.key, "VehicleTrigger", 14) == 0 || strncmp(e.key, "VehicleThrottle", 15) == 0 || strcmp(e.key, "VehicleBrakeMax") == 0)
         return kVehicleAnalogTriggers;
+    // GLASS NEAR THE EYE (2026-12-24): its rows under "Glass near the eye" only while it is on; the strength only in Faded.
+    if (strncmp(e.key, "GlassNear", 9) == 0 && strcmp(e.key, "GlassNearMode") != 0)
+        return kGlassNearMode != 0 && (strcmp(e.key, "GlassNearFade") != 0 || kGlassNearMode == 2);
+    if (strcmp(e.key, "GlassScope") == 0 || strcmp(e.key, "GlassLitOnly") == 0)
+        return kGlassNearMode != 0;
     if (strcmp(e.group, "Frame synthesis") == 0 && strcmp(e.key, "FrameSynthesis") != 0)
         return kFrameSynthesis != 0 && (strcmp(e.key, "FsAerAlignEyes") != 0 || AerChosen()); // (FRAME SYNTHESIS: its rows while it is
                                                                                                  // on; its AER row with AER too)

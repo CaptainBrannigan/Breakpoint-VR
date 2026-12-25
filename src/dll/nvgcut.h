@@ -28,7 +28,12 @@ void OnDispatch(ID3D11DeviceContext* c);
 // In place of a game DrawIndexedInstancedIndirect from a cut buffer (hudeye.cpp): the slot pass if needed, the lens
 // circle (once per scope), the game's draw, our draw of the goggles with the stencil test. aerEye: the
 // alternating-eye frame's eye, -1 with two views.
-void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn original, int aerEye);
+// around (optional; GLASS NEAR THE EYE, 2026-12-24, live: "using night vision broke the connection" -- with goggles worn every gear
+// draw came through here and glass was never applied): called with phase 0 right before the game's own draw and phase 1 right after
+// it (not around our goggles' slots draw), on this context, with `state`.
+using AroundFn = void (*)(ID3D11DeviceContext* c, int phase, void* state);
+void Draw(ID3D11DeviceContext* c, ID3D11Buffer* args, UINT offset, IndirectFn original, int aerEye, AroundFn around = nullptr,
+          void* state = nullptr);
 // Before a ClearDepthStencilView (culltrace.cpp): the scope's circle ends; an eye target's clear ticks the GPU's view count.
 void OnClearDsv(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv, UINT flags);
 // Before OMSetRenderTargets(AndUnorderedAccessViews) (rendersize.cpp, hudeye.cpp): a new depth target ends the scope.

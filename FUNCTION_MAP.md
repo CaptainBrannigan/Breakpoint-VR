@@ -12432,3 +12432,107 @@ the whole feature is at the XInput layer.
   whether cars / bikes / boats / heli / plane physics scale with it (feel); that SteamVR takes the merged click + pull source on every
   controller profile (Index, Touch, WMR, wand). Not changed: the collective (its own Deadzone / CollectiveCm; the pulse does apply).
 - Merged into master (2026-12-24; analog throttle tested working; one analog trigger action per hand).
+
+## Glass near the eye (2026-12-24; branch feature/optic-glass; live: All glass + Faded works on optics, windscreens, eyewear; merged)
+
+**Live test 1 (2026-12-24) and fixes.** All glass + Hidden hid every visible glass. Faded changed nothing visible: the first-change
+lines showed the lens-type shader 6594623B305CA8E1 (lit, 2 targets, o1 colour) at "RT0 on src 2 dst 16" = ONE + dest x SRC1_COLOR
+(dual source: o1 = the transmittance), counted as "multiplicative" (~650 / 5 s) and left. TargetClass now returns 5 for src ONE / ZERO
++ dst SRC1_COLOR (fade copy kind 1: o0 x f, colour o1 lerped toward 1 -- exactly clear at f = 0) and 6 for dst INV_SRC1_COLOR (kind
+3: o0 and o1 x f); both need a colour o1. Target 0 multiplicative (DEST_COLOR / ZERO, ZERO / SRC_COLOR; class 4, was mapped to 2) gets
+the new copy kind 5 (dxbc MakeGlassCopy: `mad rF.y, rF.x, -1, 1; mad o0, rT0, rF.x, rF.y` -- o0 toward 1), unless a colour o1 is
+blended some other way. Copy slots 5 -> 6. NIGHT VISION: after the goggles were used every glass draw was "NVG cut path" (nvgcut
+stays Active while an NVG model is worn, up or down, and its cut buffer is the gear draws' args buffer), where glass was only counted.
+nvgcut::Draw takes an optional AroundFn now, called right before / after the game's own draw (after the slot / circle passes, not
+around our goggles' draw); hudeye.cpp passes GlassAroundCut<K> (GlassBefore / GlassAfter).
+User: "Also try to see if you can narrow down the glass shader for things like the optics, sunglasses, etc. If we can either hide
+that pass or make it more transparent we don't have to worry about hiding the optic mesh to see through its". Static research
+outputs: `analysis\optic-glass_*.txt` / `.tsv`.
+
+### Engine facts (static; GRB.exe+offset, image base 0x7ff6174c0000)
+- **Render stage table** GRB.exe+52672F8 (entries 0x20: {node vtable, name, flags, flags}): ... DeferredLighting, Emissive, Fog,
+  PostShadowMapCascades, BeforeTransparent (vtable GRB.exe+45EC220), **Transparent** (vtable GRB.exe+45EC2A0, entry GRB.exe+52675C8),
+  DeferredDecalsAfterTransparent, PostEffects ... (`optic-glass_passnames.txt`). High confidence.
+- **Transparent job:** vtable +0x30 = GRB.exe+6F5760 -> **GRB.exe+6572B0** (the stage's draws); +0x10 = GRB.exe+6F5750 -> GRB.exe+641BA0
+  (resource declarations). BeforeTransparent: GRB.exe+6F56F0 -> GRB.exe+655BD0 (`optic-glass_transparent_node.txt`, `_jobs.txt`).
+- **Draw buckets:** lists at `[[R+0xB58]+0x41E8]`, list k at +0x48 + k*0x58 = {ptr, count @+8}; the pass id = k. GRB.exe+6572B0 draws
+  k=4 (+0x1A8); then, only with the count at +0x310 non-zero, k=8 (+0x308) with RT1 = a second target of the render set (vtable
+  +0x40, field +0x28) followed by **GRB.exe+6C7A20**: one full-screen pass, that target as PS t0 into target +0x20 (engine shader
+  indices 0x137 / 0x301, custom blend) -- likely the tinted-glass transmittance applied to the scene (medium); then k=2 (+0xF8);
+  two extras gated on renderer +0x5B3 (GRB.exe+681E30, GRB.exe+681FD0); k=5 (+0x200); the R+0x5F0 entries (GRB.exe+4CFD80,
+  GRB.exe+4B2F80); the list at +0x518 (GRB.exe+6B53C0). Submit GRB.exe+6B58F0 -> GRB.exe+6CF550: GPU-driven (GRB.exe+6D2D20) when
+  `[[ctx[4]+0x30]+0x158]`, else direct (GRB.exe+6CF1A0) -- transparent draws can be INDIRECT (no CPU object identity at the draw).
+- **Refraction:** GRB.exe+698BC0 (render-target constructor) registers "Refraction" / "BlurredRefractionTemp" / "BlurredRefraction"
+  (string refs GRB.exe+699520 / +699541 / +699562); engine PS `RefractionCopy` (index 0x399, GRB.exe+79CE70). No sampled forward
+  material reads a screen copy with offset UVs (t26 = SSR colour, t51 = fog): optic / eyewear glass doesn't refract (medium).
+- **No glass shader by name:** `analysis\shaders_all` (2,423 engine shaders) has no glass / lens / visor material; every material
+  shader is stripped (no RDEF). Forge extraction (7,011 unique PS, scratch `forgevs\ups`): 3,698 + 2,080 write 5 / 6 targets
+  (G-buffer); **558 write SV_Target0 only, 96 SV_Target0 + SV_Target1** (72 a colour second target -- `mov o1` / `mad o1, r.x, r,
+  (1,1,1,0)` / `mul o1, r, cb3[]`, 64 of the 96 with o0.w = 0: a tint / transmittance type; 24 a depth one, `and o1, rX.xxxx,
+  v0.zzzz`); 483 no colour output. Lit (t100-t105, CB10 / CB12, BRDF LUT t80, shadows t86, cubemaps t95 / t96, SSR t26, fog t51):
+  392 + 76. Typical end: `movc o0.xyz, cb1[82].zzzz, heat, colour` (thermal), `mov o0.w, rX`.
+- **v0.w = linear view depth** in these shaders: the fog does `log r, v0.w; mad r, r, cb1[57].x, cb1[57].y; min r, r, cb1[57].z`
+  then samples the 3D fog t51 (the froxel slice). 586 of the 654 declare v0.w, 24 v0.xy only, 44 no position dcl.
+- **Character vertex shaders:** `lt r, clip.w, cb2[81].x` + `movc o0.z, r, -1, z` = cb_g_Pass @1296
+  m_CharacterExtendedNearClipDistance (`forgevs\vsall\00DC7642F20419EE_vs.asm` 491-492). 172 lit one-target + 28 lit two-target PS
+  pair with character VS by signature, nearly all of them also with world VS: the bound VS at the draw tells gear from world glass.
+  The held gun using character VS is INFERRED, not proven (test 4 below).
+- **Side finding (parked optic culling):** the character VS clip any vertex nearer than cb2[81].x (z = -1); the cb_g_Pass builder
+  GRB.exe+6EA580 writes `block+0xD20 = [block+0x38]+0x40` (`analysis\mv_passconsts.txt` 169). Fits "the optic body vanishes at the
+  eyepiece: render-side, LOD-independent, CPU flags unchanged" (medium-high). A data value; not touched by this feature.
+
+### The mod
+- **dxbc.cpp `ReadGlass(code, size)`** (fault-guarded): stripped (no RDEF); OSGN exactly {SV_Target0} or {SV_Target0, SV_Target1}
+  (the binary signature stores SV_Target with system value 0: matched by name); ISGN SV_Position's register and rw-mask byte;
+  dcl_temps, SV_Position's dcl_input_ps_siv (.w present?), dcl_output masks, lit = dcl of t100 or cb12; every output destination
+  1-D immediate (else not patchable: an output as a source / in an index, retc, label / call / interface, no ret, no dcl for the
+  position); `and` into o1 = depth type.
+- **dxbc.cpp `MakeGlassCopy(code, size, kind, dist, keep, out, why)`**: kind 0 HIDE = `lt rA.x, vP.wwww, l(dist)` + `discard_nz
+  rA.x` before the first instruction; kind 1 FADE = o0 / colour-o1 destinations retyped to temps, before every ret `mad_sat rF.x,
+  vP.w, 10, -10 dist` / `mad rF.x, rF.x, 1 - keep, keep` / `mul o0, rT0, rF.x` (/ `mad rF.y, rF.x, -1, 1`, `mad o1.xyz, rT1, rF.x,
+  rF.y`, `mov o1.w, rT1.w`); dcl_temps + 1 / + 3 (or inserted), the position dcl widened to .w, the SHEX length / chunk size /
+  total / later chunk offsets / ISGN rw mask fixed; checksum left to the caller (`nvg::ContainerChecksum`, a public wrapper of
+  nvg.cpp's DxbcChecksum). Token encodings in the dxbc.cpp comment.
+- **Verified offline** (scratch `optic-glass\test\test.cpp`, this dxbc.cpp + the MD5 + a hardware D3D11 device): of the 7,011 forge
+  PS, 558 one-target (lit 392) + 96 two-target (lit 76, o1 depth 24) -- the research's counts exactly; **610 patchable** (the 44
+  others have SV_Position in the signature but no dcl: all unlit); our checksum = the game's on all 610; **both copies of all 610
+  made and accepted by CreatePixelShader** (0 failures); fxc /dumpbin of copies reads as intended (`test\dump\*.asm`).
+- **glass.cpp** (new, build.ps1): `NotePixelShader(d, code, n, ps, g_createPs)` from nvg.cpp HookedCreatePixelShader (after
+  NoteTaaHistory): a patchable candidate's bytecode kept once per (checksum id, size) in `g_shaders[2048]`, its object's address ->
+  index in a 32768-slot lock-free table (no reference held; every creation re-judges its address; non-candidates forget it);
+  `NoteVertexShader` from HookedCreateVertexShader: `dxbc::ReadsCbRows(code, n, 2, {81})` -> character VS table. The game's device
+  AddRef'd once (a second device turns the feature off, logged).
+- **`ForDraw(c, vs, ps, kind)`** from hudeye.cpp `GlassBefore<K>` in DrawIndexedDetour ('I'), DrawIndexedInstancedDetour ('i') and
+  DrawIndexedInstancedIndirectDetour ('X'; NOT on nvgcut's cut-buffer path -- counted by `NoteSkippedNvgDraw`), right before the
+  game's draw (inside nvgcut's Before / AfterOtherDraw): setting on, `FirstPersonFeatures()`, ps a candidate, lit (with "lit only"),
+  vs a character VS (scope Player gear); Faded also needs RT0 blend on, op ADD and a blend the fade keeps linear toward the
+  scene (`BlendClass`, an allowlist after review): src ONE / ZERO / BLEND_FACTOR / INV_BLEND_FACTOR with dst ONE / INV_SRC_ALPHA /
+  INV_SRC_COLOR -> copy kind 1 (o0 scaled whole); src SRC_ALPHA with dst ONE / INV_SRC_ALPHA -> copy kind 2 (`MakeGlassCopy`
+  kind 2: o0.xyz kept, only o0.w scaled -- else straight alpha fades by f squared; no o0.w written = no copy); anything else
+  (dst SRC_ALPHA / SRC_COLOR / SRC1_* / INV_SRC1_* / ZERO / DEST_*, src DEST_* / SRC1_* ...) left -- `OMGetBlendState`.
+  (2026-12-24, review) a colour o1 also checks RT1's blend (`TargetClass`; RT0's state without IndependentBlendEnable; write mask 0
+  = off): multiplicative (DEST_COLOR / ZERO, ZERO / SRC_COLOR) or off -> o1 lerped toward 1 (kinds 1 / 2); the same class as RT0
+  -> o1 scaled like o0 (kinds 3 / 4: `mul o1, rT1, rF.x`, or o1.xyz kept + `mul o1.w`); anything else left (counted "target 1's
+  blend"). The copy for the key (kind, dist cm, fade %) is bound with the ORIGINAL PSSetShader OF THE CONTEXT'S OWN CODE
+  (`PsOrigOf`: vtable slot 9 matched to `g_psCode[K]`, saved by `HookAll<K>` -- MinHook leaves the vtables as D3D's, and a draw
+  slot both vtables share runs Detour<0> for deferred contexts too; neither = left, logged); `GlassAfter<K>` binds `Get(c).ps` back after
+  the draw (a context past hudeye's 96 slots -- the shared overflow Ctx -- is never swapped: its .ps may be another context's). A missing / stale copy is queued (`Request`) to one detached worker thread
+  (`MakeCopy`: MakeGlassCopy + checksum + the original CreatePixelShader on the kept device, `vrs::NoteShader` on it); the older
+  copy serves meanwhile and is released 10 s after replacement; a failed key isn't retried; a job whose key is no longer the
+  shader's `queuedKey` (the setting moved on) is dropped unbuilt (2026-12-24, review).
+- **Settings** (Weapons column, "Gun", after ScopeGlassDist; new keys, default_settings.h hand-added): `GlassNearMode`
+  (kGlassNearMode, Choice The game's / Hidden / Faded, 0, note gGlassNote), `GlassNearDist` (0.50 m, 0.05-2.0), `GlassNearFade`
+  (kGlassNearFadePct, 0 %, Faded only), `GlassScope` (Player gear / All glass, 0), `GlassLitOnly` (on). EntryVisible: the four
+  under the mode only while it is on.
+- **Log:** `glass: pixel shader <id> (... lit|unlit, n targets, o1 colour|depth) at a 'I|i|X' draw with a character|world vertex
+  shader: HIDDEN|FADED near the eye | left (...) -- blend RT0 ... RT1 ...` (each shader's first, 80); `glass: copy (...) of pixel
+  shader <id> made / FAILED` (12 / 20); every 5 s while on `glass (5 s, ...): N draws with a glass shader (distinct, character VS /
+  world) -> changed (I / i / X); left: unlit, not gear, third person, no copy yet, fade blend off / multiplicative, NVG cut path.
+  Session: ...` (300); while off the totals once a minute when they change (20).
+- **No game calls, no game memory written** (D3D objects only). The LOD 0 way (SCOPE GLASS, KEEP THE FULL OPTIC) unchanged.
+
+### Open (live)
+- Test A (README): is the hip-fire (LOD 1) opaque lens a glass candidate at all? Likely not (a G-buffer material): then LOD 0 stays
+  for those optics; phase 2 = learn the lens's G-buffer PS per optic.
+- Does the held gun's optic draw with a character VS (Player gear) or a world one (All glass needed)?
+- Blend states of the glass draws (the first-change lines), the bucket-8 target / GRB.exe+6C7A20 composite if a tint lingers.

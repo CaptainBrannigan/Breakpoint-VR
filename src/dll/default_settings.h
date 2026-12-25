@@ -467,6 +467,13 @@ AdsAlignCm=11.0000
 CancelAdsCamera=1
 BlockAutoShoulder=1
 ScopeGlassDist=0.0550
+; (2026-12-24, hand-added: GLASS NEAR THE EYE, glass.cpp -- user: "If we can either hide that pass or make it more transparent we
+; don't have to worry about hiding the optic mesh to see through its". New keys, off = the game's until tested.)
+GlassNearMode=0
+GlassNearDist=0.5000
+GlassNearFade=0.0000
+GlassScope=0
+GlassLitOnly=1
 GunOffsetY=0.5000
 GunOffsetZ=0.0000
 GunRotX=-10.0000
