@@ -12,10 +12,14 @@
 #include <d3d11.h>
 #include <dxgi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <string>
+#include <vector>
 
 // GPU TIME PER VIEW (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; earlier: "a
 // generic addition of a second render call stereo, so that we can see if the game will perform better at 4k with 2 render calls
@@ -107,6 +111,13 @@ struct Rec
     uint16_t gbBinds = 0;
     uint16_t secondDraws = 0;
     ID3D11Resource* rt0 = nullptr; // render target 0's resource (identity only; kept across lists)
+    // SCOPE PASSES (2026-12-24): this scope list's timestamp set (-1 none) and the binding now open in it
+    int16_t passSet = -1;
+    bool passOpen = false, passDepthOnly = false;
+    uint8_t passRt = 0;
+    uint16_t passFmt = 0, passDraws = 0;
+    uint32_t passW = 0, passH = 0;
+    ID3D11DepthStencilView* pendingDsv = nullptr; // (NoteDepth: the bind about to be reported; identity only)
 };
 uint8_t FinalView(const Rec& r) { return r.taaView ? r.taaView : r.pathView; }
 void ResetList(Rec& r)
@@ -114,6 +125,9 @@ void ResetList(Rec& r)
     r.pathView = r.out = r.taaView = 0;
     r.tagged = false;
     r.flags = r.gbBinds = r.secondDraws = 0;
+    r.passSet = -1; // (SCOPE PASSES: handed on with the list at Finish)
+    r.passOpen = false;
+    r.passDraws = 0;
 }
 
 struct Meta
@@ -292,12 +306,45 @@ bool ListTake(ID3D11CommandList* l, Rec* out)
     return false;
 }
 
+// ---- SCOPE PASSES (2026-12-24; user: "Cheaper scope render: time each pass inside the scope view and skip the ones that don't
+// matter at that size. Also find the 0.6 ms that skipped frames still cost" -> "go ahead") ----
+// While the scope view renders (and Log GPU time is on), each target bind inside a scope list (its output / view tag 3) ends the
+// previous binding with a TIMESTAMP query issued on the RECORDING (deferred) context, and the list's Finish ends the last one. The
+// set goes with the list to its Execute, is attached to the frame between that list's Lead and List stamps, and is read back with
+// the frame: segment i = mark i - the previous mark (the first from the Lead stamp: the list's start), labelled by the binding it
+// ended (render target 0's size / format and the target count, or the depth target for a depth-only bind), with its draw count;
+// the tail = the List stamp - the last mark. Every 10 s the 16 costliest (bpvr.log "scope passes"). Skipped-frame work shows up as
+// the scope lists of frames whose view was skipped (their passes are the output-level ones).
+constexpr int kPassMax = 64, kPassSets = 128, kPassPerFrame = 16;
+struct PassMark
+{
+    ID3D11Query* q = nullptr;
+    uint32_t w = 0, h = 0;
+    uint16_t fmt = 0, draws = 0;
+    uint8_t rt = 0;
+    bool depthOnly = false;
+};
+struct PassSet
+{
+    std::atomic<bool> used{false};
+    bool attached = false;          // (g_ringMutex) on a frame, waiting for its read-back
+    unsigned long long allocSeq = 0;
+    int n = 0;
+    PassMark m[kPassMax];
+};
+PassSet g_pass[kPassSets];
+std::mutex g_passMutex; // the free queries
+std::vector<ID3D11Query*> g_passFree;
+std::atomic<long long> g_passNoSet{0}, g_passReclaimed{0};
+
 // ---- the frame ring (Execute thread and Present thread: the immediate context's, serialised by the game; one lock anyway) ----
 struct Frame
 {
     ID3D11Query* disjoint = nullptr;
     ID3D11Query* ts[kMaxStamps] = {};
     Meta meta[kMaxStamps];
+    int nPass = 0; // SCOPE PASSES: the scope lists' timestamp sets and their Lead / List stamps
+    int passSet[kPassPerFrame] = {}, passLead[kPassPerFrame] = {}, passEnd[kPassPerFrame] = {};
     int n = 0;
     int method = 0;
     unsigned long long seq = 0; // the Present it closed at
@@ -345,6 +392,168 @@ Window g_win;
 unsigned long long g_winStart = 0;
 UINT64 g_t[kMaxStamps]; // (read-back scratch, under the lock)
 
+// ---- SCOPE PASSES: the set pool, the queries, the accumulation ----
+struct PassAcc
+{
+    double ms = 0.0;
+    long long draws = 0, n = 0;
+};
+std::map<std::string, PassAcc> g_passAcc; // (g_ringMutex) this window's segments by label
+int g_passFrames = 0;                     // (g_ringMutex) frames with scope passes read
+long long g_passUnread = 0;               // (g_ringMutex) sets whose queries weren't ready with their frame
+
+bool PassWanted() { return settings::kLogGpuTime && scoperender::LiveSize() > 0; }
+
+int PassAlloc()
+{
+    const unsigned long long seq = g_presentSeq; // (a plain read: an age only)
+    for (int i = 0; i < kPassSets; ++i)
+    {
+        bool expected = false;
+        if (g_pass[i].used.compare_exchange_strong(expected, true))
+        {
+            g_pass[i].n = 0;
+            g_pass[i].attached = false;
+            g_pass[i].allocSeq = seq;
+            return i;
+        }
+    }
+    g_passNoSet.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+}
+ID3D11Query* PassQuery()
+{
+    std::lock_guard<std::mutex> lock(g_passMutex);
+    if (!g_passFree.empty())
+    {
+        ID3D11Query* q = g_passFree.back();
+        g_passFree.pop_back();
+        return q;
+    }
+    ID3D11Query* q = nullptr;
+    D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP, 0};
+    if (!g_dev || FAILED(g_dev->CreateQuery(&d, &q)))
+        return nullptr;
+    return q;
+}
+void PassRelease(int s)
+{
+    if (s < 0 || s >= kPassSets)
+        return;
+    PassSet& p = g_pass[s];
+    {
+        std::lock_guard<std::mutex> lock(g_passMutex);
+        for (int i = 0; i < p.n; ++i)
+            if (p.m[i].q)
+                g_passFree.push_back(p.m[i].q);
+    }
+    p.n = 0;
+    p.attached = false;
+    p.used.store(false, std::memory_order_release);
+}
+// A list recorded and never executed (released, or its record overwritten) keeps its set: those not attached after 120 Presents are
+// taken back (Present thread, under g_ringMutex).
+void PassReclaimLocked()
+{
+    for (int i = 0; i < kPassSets; ++i)
+        if (g_pass[i].used.load(std::memory_order_acquire) && !g_pass[i].attached && g_presentSeq > g_pass[i].allocSeq + 120)
+        {
+            PassRelease(i);
+            g_passReclaimed.fetch_add(1, std::memory_order_relaxed);
+        }
+}
+void FramePassesReleaseLocked(Frame& f)
+{
+    for (int k = 0; k < f.nPass; ++k)
+        PassRelease(f.passSet[k]);
+    f.nPass = 0;
+}
+// The frame's scope passes, its timestamps t read (g_ringMutex held).
+void PassAccumulateLocked(Frame& f, const UINT64* t, UINT64 frequency, ID3D11DeviceContext* imm)
+{
+    if (!f.nPass)
+        return;
+    const double toMs = 1000.0 / static_cast<double>(frequency);
+    bool any = false;
+    for (int k = 0; k < f.nPass; ++k)
+    {
+        PassSet& p = g_pass[f.passSet[k]];
+        UINT64 mt[kPassMax];
+        bool ready = true;
+        for (int i = 0; i < p.n && ready; ++i)
+            ready = p.m[i].q && imm->GetData(p.m[i].q, &mt[i], sizeof(UINT64), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK;
+        if (!ready)
+        {
+            ++g_passUnread;
+            continue;
+        }
+        any = true;
+        UINT64 prev = t[f.passLead[k]];
+        char key[96];
+        for (int i = 0; i < p.n; ++i)
+        {
+            const PassMark& m = p.m[i];
+            const double ms = mt[i] >= prev ? (mt[i] - prev) * toMs : 0.0;
+            prev = mt[i] >= prev ? mt[i] : prev;
+            if (m.depthOnly)
+                snprintf(key, sizeof(key), "list %d pass %d: depth only %ux%u (format %u)", k, i, m.w, m.h, m.fmt);
+            else
+                snprintf(key, sizeof(key), "list %d pass %d: %u target%s %ux%u (format %u)", k, i, m.rt, m.rt == 1 ? "" : "s", m.w, m.h, m.fmt);
+            PassAcc& a = g_passAcc[key];
+            a.ms += ms;
+            a.draws += m.draws;
+            ++a.n;
+        }
+        snprintf(key, sizeof(key), "list %d: after its last bind / the list's own end", k);
+        PassAcc& a = g_passAcc[key];
+        a.ms += t[f.passEnd[k]] >= prev ? (t[f.passEnd[k]] - prev) * toMs : 0.0;
+        ++a.n;
+    }
+    if (any)
+        ++g_passFrames;
+}
+
+// A render target / depth target's size and format (texture 2D only).
+void DescOfResource(ID3D11Resource* r, uint32_t* w, uint32_t* h, uint16_t* fmt)
+{
+    *w = *h = 0;
+    *fmt = 0;
+    if (!r)
+        return;
+    ID3D11Texture2D* t = nullptr;
+    if (SUCCEEDED(r->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&t))) && t)
+    {
+        D3D11_TEXTURE2D_DESC d{};
+        t->GetDesc(&d);
+        *w = d.Width;
+        *h = d.Height;
+        *fmt = static_cast<uint16_t>(d.Format);
+        t->Release();
+    }
+}
+
+// The binding open in this scope list ends here: a timestamp on the recording context (SCOPE PASSES).
+void PassMarkNow(ID3D11DeviceContext* c, Rec& r)
+{
+    if (r.passSet < 0 || !r.passOpen)
+        return;
+    PassSet& p = g_pass[r.passSet];
+    if (p.n >= kPassMax)
+        return;
+    ID3D11Query* q = PassQuery();
+    if (!q)
+        return;
+    c->End(q);
+    PassMark& m = p.m[p.n++];
+    m.q = q;
+    m.w = r.passW;
+    m.h = r.passH;
+    m.fmt = r.passFmt;
+    m.rt = r.passRt;
+    m.depthOnly = r.passDepthOnly;
+    m.draws = r.passDraws;
+}
+
 // The immediate context's order within a Present interval (its thread only; atomics for the Execute / Present thread pair).
 std::atomic<bool> g_inPresentSide{false};
 std::atomic<bool> g_sawMain{false}, g_secondAfterMain{false}; // this Present interval
@@ -372,9 +581,17 @@ void ReleaseRingLocked()
                 q->Release();
                 q = nullptr;
             }
+        FramePassesReleaseLocked(f); // (SCOPE PASSES)
         f.n = 0;
         f.state = 0;
         f.overflow = false;
+    }
+    {
+        // (SCOPE PASSES: the old device's free queries go with it; a set still in flight keeps its own until it comes back)
+        std::lock_guard<std::mutex> lock(g_passMutex);
+        for (ID3D11Query* q : g_passFree)
+            q->Release();
+        g_passFree.clear();
     }
     g_cur = -1;
     g_next = 0;
@@ -449,6 +666,8 @@ void OpenLocked(ID3D11DeviceContext* imm)
     Frame& f = g_ring[g_next];
     if (f.state == 2)
         ++g_win.dropped; // (still unread when its slot came round)
+    FramePassesReleaseLocked(f); // (SCOPE PASSES: an unread frame's sets back to the pool)
+    PassReclaimLocked();
     f.state = 0;
     f.n = 0;
     f.overflow = false;
@@ -561,6 +780,7 @@ void ReadBackLocked(ID3D11DeviceContext* imm)
         if (hr != S_OK || dj.Disjoint || !dj.Frequency || f.n < 2)
         {
             ++g_win.dropped;
+            FramePassesReleaseLocked(f); // (SCOPE PASSES)
             f.state = 0;
             continue;
         }
@@ -577,6 +797,7 @@ void ReadBackLocked(ID3D11DeviceContext* imm)
         if (bad)
         {
             ++g_win.dropped;
+            FramePassesReleaseLocked(f); // (SCOPE PASSES)
             f.state = 0;
             continue;
         }
@@ -586,6 +807,8 @@ void ReadBackLocked(ID3D11DeviceContext* imm)
             continue;
         }
         AccumulateLocked(f, g_t, dj.Frequency);
+        PassAccumulateLocked(f, g_t, dj.Frequency, imm); // (SCOPE PASSES: the scope lists' own timestamps)
+        FramePassesReleaseLocked(f);
         f.state = 0;
     }
 }
@@ -726,6 +949,44 @@ void LogWindow(const Window& w, double secs)
                     "gaps %.2f (CPU-bound when high); capture copies %.3f ms a frame",
                     secs, kMethodNames[m], perScope, a.scopeFrames, a.frames, v[kBScope], w.scopeLists / pf, w.scopeDraws / pf, w.scopeCaptures,
                     w.scopeLivePresents, v[kBFrame], v[kBGaps], v[kBCapture]);
+        // SCOPE PASSES (2026-12-24): the costliest segments of the scope lists, per frame that had them (taken under the ring lock)
+        std::map<std::string, PassAcc> passAcc;
+        int passFrames = 0;
+        long long passUnread = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_ringMutex);
+            passAcc.swap(g_passAcc);
+            passFrames = g_passFrames;
+            passUnread = g_passUnread;
+            g_passFrames = 0;
+            g_passUnread = 0;
+        }
+        if (passFrames > 0)
+        {
+            std::vector<std::pair<double, std::string>> top;
+            double total = 0.0;
+            for (const auto& kv : passAcc)
+            {
+                top.push_back({kv.second.ms, kv.first});
+                total += kv.second.ms;
+            }
+            std::sort(top.begin(), top.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+            std::string text;
+            char item[200];
+            for (size_t i = 0; i < top.size() && i < 16; ++i)
+            {
+                const PassAcc& pa = passAcc[top[i].second];
+                snprintf(item, sizeof(item), "%s%zu) %s, %.0f draws: %.3f ms", i ? "; " : "", i + 1, top[i].second.c_str(),
+                         pa.n ? static_cast<double>(pa.draws) / pa.n : 0.0, top[i].first / passFrames);
+                text += item;
+            }
+            static int passLines = 0;
+            BPVR_LOG_AT(passLines++ < 360 ? LogLevel::Event : LogLevel::Detail,
+                        "scope passes (%.1f s, %d frames read, %lld sets not ready with their frame, %lld lists without a set, %lld sets "
+                        "reclaimed): %.2f ms of scope-list work a frame in %zu segments; the costliest per frame: %s",
+                        secs, passFrames, passUnread, g_passNoSet.exchange(0), g_passReclaimed.exchange(0), total / passFrames, passAcc.size(),
+                        text.c_str());
+        }
         if (a.scopeFrames > 0)
             snprintf(settings::gScopeRenderGpuNote, sizeof(settings::gScopeRenderGpuNote), "GPU %.2f ms a scope frame (%d%% of frames)", perScope,
                      a.frames ? 100 * a.scopeFrames / a.frames : 0);
@@ -750,11 +1011,25 @@ void NoteFrame(const FrameInfo& f)
 
 void NoteSecondImage(ID3D11Resource* image) { g_secondImage.store(image, std::memory_order_relaxed); }
 
+// (2026-12-25: the depth target is handed over in thread-locals for THIS bind only -- noted right before the OnSetTargets of the same
+// call on the same thread; a note OnSetTargets didn't take, e.g. while the log toggled, is never used for a later bind.)
+thread_local ID3D11DeviceContext* t_dsvCtx = nullptr;
+thread_local ID3D11DepthStencilView* t_dsv = nullptr;
+void NoteDepth(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv)
+{
+    t_dsvCtx = c;
+    t_dsv = dsv;
+}
+
 void OnSetTargets(ID3D11DeviceContext* c, unsigned count, ID3D11RenderTargetView* const* views)
 {
+    ID3D11DepthStencilView* const dsv = t_dsvCtx == c ? t_dsv : nullptr; // (this bind's depth target, if noted)
+    t_dsvCtx = nullptr;
+    t_dsv = nullptr;
     if (!c || !Active())
         return;
     Rec& r = RecFor(c);
+    r.pendingDsv = dsv;
     r.rt0 = count && views && views[0] ? ResOf(views[0]) : nullptr;
     if (count >= 3 && views && vrs::IsGBufferTargets(count, views))
     {
@@ -764,6 +1039,32 @@ void OnSetTargets(ID3D11DeviceContext* c, unsigned count, ID3D11RenderTargetView
     }
     if (!r.tagged)
         Tag(r);
+    // SCOPE PASSES (2026-12-24): in a scope list on a recording (deferred) context, this bind ends the binding open before it
+    if (c != g_imm.load(std::memory_order_relaxed) && (r.out == 3 || r.pathView == 3) && PassWanted())
+    {
+        if (r.passSet < 0)
+            r.passSet = static_cast<int16_t>(PassAlloc());
+        if (r.passSet >= 0)
+        {
+            PassMarkNow(c, r);
+            r.passOpen = true;
+            r.passDraws = 0;
+            r.passRt = static_cast<uint8_t>(count > 8 ? 8 : count);
+            r.passDepthOnly = !(count && views && views[0]);
+            // (2026-12-25, live crash: r.rt0 comes from ResOf's per-thread cache -- an IDENTITY only: a view freed and another made at
+            // its address returns the old, possibly freed resource, and QueryInterface on it faulted (dxgi.dll+0x20BE5E). The size is
+            // asked of the live view / depth view being bound, which hold their resources for this call.)
+            ID3D11Resource* res = nullptr;
+            if (!r.passDepthOnly)
+                views[0]->GetResource(&res);
+            else if (r.pendingDsv)
+                r.pendingDsv->GetResource(&res);
+            DescOfResource(res, &r.passW, &r.passH, &r.passFmt);
+            if (res)
+                res->Release();
+        }
+    }
+    r.pendingDsv = nullptr;
 }
 
 void OnDraw(ID3D11DeviceContext* c, unsigned /*count*/)
@@ -771,6 +1072,8 @@ void OnDraw(ID3D11DeviceContext* c, unsigned /*count*/)
     if (!c || !Active())
         return;
     Rec& r = RecFor(c);
+    if (r.passOpen && r.passDraws < 0xFFFF)
+        ++r.passDraws; // (SCOPE PASSES)
     const bool intoBack = r.rt0 && r.rt0 == g_backBuffer.load(std::memory_order_relaxed);
     // TWO IMAGES: a back-buffer composite on the immediate context itself is a switch to the main output too -- the capture
     // before it (its Gap stamp takes the immediate context's work so far, so this draw's own tags come after it).
@@ -819,6 +1122,7 @@ void OnFinish(ID3D11DeviceContext* c, ID3D11CommandList* list)
     // whose first bind found no view keeps that: R is one object, and at Finish it holds whatever view another job thread draws.
     if (!r.tagged)
         Tag(r);
+    PassMarkNow(c, r); // (SCOPE PASSES: the last binding ends with the list; the set goes with it to its Execute)
     ListPut(list, r);
     ResetList(r); // (rt0 kept: a list finished with its state restored goes on with the same target)
 }
@@ -859,6 +1163,28 @@ void AfterExecute(ID3D11DeviceContext* immediate, ID3D11CommandList* list)
     t_execList = nullptr;
     t_execHave = false;
     Stamp(immediate, kList, &rec); // (nothing when no frame is open, or on another device's immediate context)
+    // SCOPE PASSES: the list's timestamp set onto the open frame, between this list's Lead and List stamps -- else back to the pool
+    if (rec.passSet >= 0)
+    {
+        std::lock_guard<std::mutex> lock(g_ringMutex);
+        bool attached = false;
+        if (g_cur >= 0 && immediate == g_ringImm)
+        {
+            Frame& f = g_ring[g_cur];
+            if (f.state == 1 && f.n >= 2 && f.meta[f.n - 1].kind == kList && f.meta[f.n - 2].kind == kLead && f.nPass < kPassPerFrame &&
+                g_pass[rec.passSet].n > 0)
+            {
+                f.passSet[f.nPass] = rec.passSet;
+                f.passLead[f.nPass] = f.n - 2;
+                f.passEnd[f.nPass] = f.n - 1;
+                ++f.nPass;
+                g_pass[rec.passSet].attached = true;
+                attached = true;
+            }
+        }
+        if (!attached)
+            PassRelease(rec.passSet);
+    }
     if (!Active() || immediate != g_imm.load(std::memory_order_relaxed))
         return;
     const bool isSecond = rec.out == 2 || (rec.flags & kFSecondImage);

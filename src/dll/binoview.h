@@ -22,6 +22,11 @@ void NoteGameFov(float vfovRad);
 void Frame(int inputSet);
 // True while the binocular view is up (any thread).
 bool Active();
+// (2026-12-25) The divisor for the views' field: the magnification while the binoculars are up with "Zoom method: In the render",
+// else 1. stereo.cpp divides the field it writes by it; the stamp and the submit crop keep the eye's whole frame.
+float RenderZoom();
+// The field stereo.cpp wrote to the main view last frame update, so NoteGameFov never takes ours back as the game's.
+void NoteOurFov(float vfovRad);
 // Present thread, after scopeview::Draw: the eye region(s) the stamp says this frame holds, magnified.
 void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const vr::FrameStamp& stamp);
 

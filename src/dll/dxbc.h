@@ -89,4 +89,34 @@ GlassInfo ReadGlass(const void* code, size_t size);
 // recomputed -- the caller does. Read from a buffer the caller owns (no fault guard). false + why = no copy.
 bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float keep, std::vector<uint8_t>* out, const char** why);
 
+// THERMAL: COOL YOUR OWN BODY (2026-12-24, thermalown.cpp; user: "Thermal: the player's own heat glow ... go ahead"). Offline
+// (analysis\thermal_*): every material pixel shader writes thermal heat through ONE instruction,
+//   movc o0.xyz, cb1[82].zzzz, rH.xyzx, rAlbedo.xyzx      (cb1[82].z = cb_g_Frame m_ThermalVision)
+// -- heat is per material (cb3), so the only per-player handle is the pixel's depth. A candidate: a pixel shader writing 5 or 6
+// render targets (the G-buffer; disjoint from glass's 1-2) with such a movc -- opcode 0x37 without extended opcode tokens, its
+// destination o0 with x in its mask, its first source cb1[82] selecting z (operand token 0x00208AA6 .zzzz or 0x0020802A .z), its
+// second source not an immediate (the forward shaders' l(0): nothing to scale).
+struct ThermalOwnInfo
+{
+    bool parsed = false;      // the container and every instruction's length were walked
+    int targets = 0;          // distinct o# registers declared by dcl_output
+    int sites = 0;            // heat movc instructions (with a non-immediate heat operand)
+    int posReg = -1;          // SV_Position's input register (-1: none)
+    bool posDeclared = false; // a dcl_input_ps_siv for it (else the copy inserts one, .w)
+    bool candidate = false;   // 5-6 targets and at least one site
+    bool patchable = false;   // the copy can be made (why says why not)
+    const char* why = "";
+};
+ThermalOwnInfo ReadThermalOwn(const void* code, size_t size);
+// The patched copy: before each heat movc
+//   mad_sat rF.x, vP.wwww, l(1 / ramp), l(-dist / ramp)
+//   mad     rF.x, rF.x, l(1 - keep), l(keep)
+//   mov     rT.<the movc's mask>, <its heat operand, as is>
+//   mul     rT.x, rT.x, rF.x
+// and the movc's heat operand rewritten to rT.xyzw -- heat red scaled by keep + (1 - keep) * saturate((depth - dist) / ramp);
+// dcl_temps + 2 (or one inserted), SV_Position's dcl widened to .w (or inserted: linear noperspective), its ISGN rw mask .w set,
+// the program length / chunk size / total size / later chunk offsets fixed. The checksum (bytes 4..19) NOT recomputed -- the
+// caller does. dist / ramp in metres, keep 0..1. false + why = no copy.
+bool MakeThermalOwnCopy(const void* code, size_t size, float dist, float ramp, float keep, std::vector<uint8_t>* out, const char** why);
+
 } // namespace bpvr::dxbc

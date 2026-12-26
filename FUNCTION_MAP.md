@@ -10020,6 +10020,114 @@ autoreload_dis.txt, autoreload_isactive.txt); Ghidra base 0x7FF6174C0000.
   `reload allowed -- X pressed on the empty gun (asked for)`, `the gun has rounds again (magazine M, chamber C)`.
 - Settings: `BlockAutoReload` (Reload group, "Block automatic reload on empty", default 1; default_settings.h).
 
+## Learn this gun's reload + the game's own reload sounds (2026-12-24, v0.1; built with build.ps1, 0 warnings; not deployed / tested)
+
+User: "I would like to do this [the game's own sound events] ... Can you view the data of reload animations, to see if they have
+some sort of system for playing sounds themselves, or even seeing what gun bones are modified and how so we can create a default
+profile for each without making them generic? We could even use the magazine transforms as our 'automatic slide into magwell'".
+Research (static, Ghidra_wt2, base 0x7FF6174C0000): analysis\reloadanim_findings.txt and reloadanim_*.txt. Code: game.cpp
+"RELOAD LEARN" (state, cache, LearntMagPath above ReloadMechFrame; LearnDerive / ReloadLearnFrame after ManualReloadFrame; SigHit;
+HookedPoint), reloadlearn.h / .cpp (profiles file, queue reader, the sound call), stereo.cpp HookSlot10, settings
+kReloadMechSoundSource / gReloadLearnNote / ReloadMechLearn.
+
+### What touches the game
+- **Reads (data only):**
+  - The animation component's clip event queue (class vtable GRB.exe+4646620): comp+0x130 = event pointer array, u16 count at
+    comp+0x13A (+0x0A in the queue); pushed by GRB.exe+A303A0 from the Kino evaluation GRB.exe+AA93C0 / A646D0, dispatched and
+    cleared by the component's slot +0x278 = GRB.exe+ACF050 -> GRB.exe+A64020. Each event: vtable GRB.exe+46CAE48 = Audio (class
+    A), +0x08 data, +0x10 condition, +0x18 f32 delay (s); **Wwise event id = u32 [data+0x30]** (the embedded sound descriptor at
+    data+0x20, its +0x10; medium-high confidence). GRB.exe+46CAF10 (class B, its id field not pinned down: data +0x20..+0x30 logged
+    for the first 8) and GRB.exe+46CAFD8 (C) are recorded by class with id 0; other vtables (contact events) are counted / logged.
+  - Read sites (each counted, logged at the recording's end, as the timing against our hooks is unverified): HookedPoint after the
+    player's component stages (edit points 2 / 3 / 6: vt +0x270 / +0x280 / +0x168), HookedPoint on the gun's own component (the
+    player's vtable copy, g_gunAnimComp), and IkFrame (the frame callback) for the player's component (g_compHookObject) and the gun
+    entity's (g_gunAnimComp, else the engine getter GRB.exe+1192620's data path: [[ent+0xA8]+0x10] into [ent+0x90], only when its
+    vtable is GRB.exe+4646620). Dedupe: the same event object once per 0.25 s. Only while recording (one atomic load otherwise).
+  - The reload action: SigFindAction (registers / stack at the request), ReloadActionListed (its manager GRB.exe+48CE330's lists)
+    for the end; the gun's bones via GunBoneInGunFrame (the gun owner's local pose [owner+0x1F8] walked); the rounds
+    (hudsrc::HeldGunRounds); the 32 first bytes of GRB.exe+10E3B00 (the build check).
+- **The one new game call (user-approved 2026-12-24): GRB.exe+10E3B00(desc)** -- a 2D play on the sound manager's global emitter
+  [SoundManager GRB.exe+5A67D90 +0x268]; it builds its 0x130-byte zeroed callback block itself and calls GRB.exe+132B4B0(desc, cb,
+  ctx) -> GRB.exe+132B550 (gates: bytes [GRB.exe+539D7C8] / [GRB.exe+539DC89] != 0, a valid emitter, desc+0x10 != 0) ->
+  GRB.exe+130AEE0 -> GRB.exe+14098B0 -> AK::SoundEngine::PostEvent GRB.exe+3780EB0. desc = a zeroed block in mod memory (0x40
+  bytes, the play reads +0x00..+0x1F) with only the u32 at +0x10 = the Wwise event id. Return: RAX as GRB.exe+132B4B0 leaves it
+  (__security_check_cookie keeps RAX) -- logged for the first 40 calls, meaning unverified (most likely the playing id, 0 = not
+  played). Made ONLY from stereo.cpp HookSlot10 after FrameUpdate and the phone's calls (the game thread, no lock of ours held, never
+  the Present fallback: game::InPresent checked), inside __try (CallPlay2D). Before the first call its 32 bytes are compared with
+  Scylla\GRB_dump.exe (file offset 0x10E3100): `40 55 48 8D 6C 24 B0 48 81 EC 50 01 00 00 48 8B 05 9B 2A 7B 04 48 33 C4 48 89 45 40
+  33 D2 33 C0`. A mismatch or a fault turns the game's sounds off for the session (logged); the mechanism sounds then play the WAVs.
+  Other threads only queue ids (reloadlearn::QueueGameSound, at most 8, dropped when older than 0.5 s).
+- **No writes into the game** by this feature: it only skips the reload animation drop once (below) and holds off our own mechanism
+  bone writes while recording.
+
+### The flow
+1. Button "Learn this gun's reload" (Weapons column, Reload; key ReloadMechLearn; shown with "Weapon mechanics" on) -> IkFrame's
+   ReloadLearnFrame (after ReloadMechFrame, g_ikMutex held) arms it for the gun in the hands (first person only; a second press
+   disarms; 2 min timeout). g_learnState 1.
+2. SigHit (the animation input stubs): the player's reload request (signal 0x760BE06 from the reload action's start
+   GRB.exe+22F2CC0) while armed is NOT dropped (the "No game reload animation" drop is skipped -- the user's own X never had it; a
+   magazine pull asks through our X tap, which the drop catches) and its time + action (SigFindAction) are handed over; while
+   recording any further request goes on too. (2026-12-24 review) Only while the state is live: armed with no request yet within 2
+   min of arming (g_learnArmedAt), else within 7 s of the request -- a state left on by a ReloadLearnFrame that stopped running
+   (third person, a menu / cutscene, the IK off) never lets every later reload's animation through.
+3. Recording (g_learnState 2), every IkFrame: t from the request (QPC, reloadlearn::Seconds); wb-ChargingHandle, wb-BoltCarrier,
+   wb-CoverBoard, wb-Chain0..4, wb-Magazine, wb-Magwell in the gun's frame (x right, y forward, z up; the frame the mechanism uses);
+   g_mrMagMoved (the manual reload had the magazine). ReloadMechFrame's drives are cleared meanwhile (MechApply puts ours back) --
+   (2026-12-24 review) from the request on (ReloadLearnRecording: state 2, or state 1 with g_learnReqAt set), so they go off in the
+   IkFrame that starts the recording. THE SETTLE: frames are kept only once g_mechWants and g_mechWritesLeft (MechApply's anyWrite,
+   published on every way out with a call count g_mechApplyCalls) are both off, one more MechApply call (an animation stage) has run
+   since, and at least 2 frames / 50 ms are in; 0.3 s at most (logged "recording kept from"). The first kept frame is the start
+   (cStart: the carrier's locked-back place is the game's, not our held-back carrier).
+   End: the action out of its manager's lists + 0.4 s (an action never seen listed: the rounds' rise + 1 s), or 6 s; abort on
+   another gun / the gun out of the hands 1.5 s. (2026-12-24 review) Abort, nothing saved, as "interrupted": the frame not run for
+   0.5 s, a 0.5 s hole in the kept frames, or a request over 1 s old at the start (t0 would be backdated by the gap). The queue's
+   reads at the animation stages stop 8 s after BeginEvents on their own (reloadlearn g_recStart) if the frame never ends them.
+4. LearnDerive: handle / carrier "back" = home.y - y (home = the more forward of the first / last frame). Handle travel = its max;
+   racked part = the handle if >= 5 mm, else the carrier if it went 5 mm past its start (pullIsCarrier: a pistol slide); handle
+   back = the peak, forward = first < 15% after it. Carrier locked back = its back at the first frame (>= 1 cm); bolt release = it
+   home (< 15%) with nothing racked. Feed cover = its turn from the first frame: max, open = 50% up, shut = < 10% after the max.
+   Belt = the links 1 cm off their final places (first / after the last). Magazine = its distance from the last frame's seat: out
+   = > 3 cm, seat = after the last > 5 mm; PATH = the run of frames before the seat within 15 cm (D = its largest distance, >= 2 cm,
+   no frame with the manual reload's magazine), 16 samples at insertion fraction f = i / 15 (distance (1 - f) D, interpolated
+   between the latest frame still that far out and the next), each = position (gun axes) - the seat's, and rotation q_t *
+   conj(q_seat) (the gun-frame turn on the seated one; the AK rock-in), the last = identity. Sounds: each Audio event at its play
+   time (first read - t0 + its delay) mapped to the nearest moment (mag_out, mag_in = the seat, handle_back / forward, bolt_release,
+   cover_open / close, belt_grab / place) within 200 ms, each moment keeping its nearest; the rest kept by time ("-").
+5. Saved: reloadlearn::Put -> bpvr_reload_profiles.txt next to the DLL (rewritten whole by a worker thread; read once at the first
+   use, EnsureLoaded), a summary + one line per sound in bpvr.log ("reload learn: ..."), the raw frames + events in
+   bpvr_reload_learn_last.txt (overwritten each time).
+
+### bpvr_reload_profiles.txt
+One block per weapon key (GunSkeletonKey, the weapon profiles' W<key>): `weapon W24829267`, then `learnt`, `kind`, `length_s`,
+`handle_travel_cm`, `handle_back_s`, `handle_forward_s`, `pull_is_carrier`, `carrier_travel_cm`, `carrier_lock_cm`,
+`bolt_release_s`, `cover_max_deg`, `cover_open_s`, `cover_close_s`, `mag_out_s`, `mag_seat_s`, `belt_grab_s`, `belt_place_s`,
+`path_from_cm`, up to 16 `path <fraction> <x y z cm> <qx qy qz qw>`, up to 24 `sound <moment|-> 0x<id> <s>`, `end`. `#` lines are
+comments. Times -1 = not seen.
+
+### Where it is used (LearntFor(key), cached by key + reloadlearn::Generation; IkFrame's thread)
+- ReloadMechFrame's `sound`: "Mechanism sound source" (kReloadMechSoundSource; append-only choice 0 Game's (learnt), 1 WAV files, 2
+  Off; "Mechanism sounds" kReloadMechSounds stays the on / off, its key unchanged): 0 = the learnt id for that step via
+  QueueGameSound, else (none learnt for the step, e.g. bolt_lock, or the call off) the WAV. The Wwise volume is the game's: "Mechanism
+  sound volume" applies to the WAVs only.
+- ReloadMechFrame: travel = the learnt handle travel (pistol / pullIsCarrier: the carrier's) when >= 1 cm (<= 20), x "Handle / bolt
+  travel"; the carrier's locked-back place = carrier_lock_cm when >= 1 cm (<= 1.5 x travel); the feed cover's open angle =
+  cover_max_deg when >= 20 (replaces "Feed cover opens to"). gMechNote says "(learnt)".
+- ManualReloadFrame's slideIn: with a path, f = 1 - d / path_from (d = the held magazine's distance from the seat); the drawn
+  magazine = seatML * path(f) (mag-local: the gun's axes at the seat). (2026-12-24 review; was: eased on from path_from, up to 15
+  cm, turned by max(alpha, that) -- a capture well past the user's ranges in every direction) The capture is the straight line's:
+  outside "Magazine range" (alpha 0) the hand's own; position eased on from min(path_from, lock range + 3 cm) to the lock range
+  (or 70% of the start, if shorter), rotation blended by alpha; both x a cone weight -- the hand within ~70 deg of the path's
+  start direction from the seat, fading to 0 at 90 deg, forced 1 within 2-3 cm of the seat. The AK rock is skipped (akTilt 0, so
+  rockedHome). Without one: the straight magwell line.
+
+### Unverified / open
+- Whether the queue still holds the events at any of our read sites (the log's per-site counts answer it); whether data+0x30 is
+  the id the game posts (the clone GRB.exe+11D6A30 / message to the sound manager wasn't traced to its PostEvent); class B's id.
+- The 2D call's behaviour live (a 2D play is not positioned at the gun; the return value's meaning).
+- Whether the game's reload animates wb-Magazine on the gun's skeleton (a hand prop instead would give no path: logged "didn't
+  leave its seat"), and the end detection against the action's lists.
+- A learn through a magazine pull (not X) plays the animation over the manual reload's flow; its magazine path is refused.
+
 ## Weapon-specific reload mechanics (2026-12-24, v0.1; branch feature/reload-mechanics; `cl /Zs` only, not built / deployed / tested)
 
 User: "I would also like to add a more nuanced weapon reload system. These should be based on the animations of the guns
@@ -11243,6 +11351,36 @@ Phoenix_* disassemblies) live before per-element wrist panels are built. Reads o
   (InnerColorAndSize, OuterColorAndSize, InnerOffset / OuterOffset, Thickness, Gradient, Inner / OuterGradient); cb8 SoftMaskCount;
   cb9 SoftMaskParams0..3[8]; t0 shaderTexture, t3..t10 softMaskTexture0..7, s12 TrilinearClamp.
 
+- **Buffer path search (2026-12-25, diagnostic, hudcap.cpp FindBufferPath):** the run -> element match comes a frame or more
+  after a re-made buffer first draws (the ~120 "draw run ... = HUD element" lines of 11:46-12:22 are each a pop into the view). At
+  every match, the buffer's address is searched for in core (0x600), [core+0x1C8] / [core+0x1D0] (0x200) and 1-2 pointer levels
+  below; log `game hud: buffer path search: ... found at <path> (xN)` / `NOT reachable`. A stable path -> publish element -> buffer
+  from the game thread each frame and hide from the first draw.
+  **Result (live 19:17-19:20): 30 of 30 NOT reachable** -- the buffers are the renderer's POOL: `...297D0120` was #H/20 at 18:45
+  and again at 19:28, #H/18 went through six buffers in 0.4 s; [core+0x1C8] / [core+0x1D0] point INTO the core (core+0x138 /
+  core+0xA8, the embedded lists) and swap every frame. No element -> buffer link exists in the element's data.
+- **First-draw matching (2026-12-25, kVrHudGameHudFirstDraw, on):** the game thread reads both lists' draw steps (count, start,
+  base of each drawn command) of every live movie each frame -- HUD-manager elements with HideElem, live Phoenix-list-only movies
+  as shown -- into a `MatchSet` (<= 64 lists, hidden first; shared_ptr swapped under g_matchMutex). BeginRun of an unknown buffer
+  takes it (probe, a 64-bit candidate mask); OnHudDraw drops each list whose step k differs and returns kHudSkip while every list
+  left is hidden. Log: `game hud (10 s): first-draw matching: N runs ... followed, N draws hidden before their buffer was known, N
+  runs where a shown movie matched after a hidden draw`. Limits: a movie on its first live frame isn't published yet (liveness
+  needs its play time to move twice); a first-draw-hidden run isn't replayed to the wrist until its buffer is known (one frame).
+  Live 19:37-19:45: 1,500-2,100 unknown runs followed per 10 s; 8-219 draws hidden in the windows where elements changed, 929
+  while the RB menu was open, never a shown movie after a hidden draw. **RB menu, first open of a session** (19:44:42): learnt
+  0.7 s after the push (the learning window), drawn in the eyes until then. Since 2026-12-25 (`wheelLearning`): while a mode's
+  wheel isn't learnt, a Phoenix-list movie whose play time started from 0.2 s before the push (within 1.5 s of it) is published
+  as hidden.
+- **Marker distance -- RESOLVED 2026-12-25 (live 20:28-20:31):** camera snapshot == player entity +0x20 to 0.1, and the mod's flat
+  distance == the game's own M+0x1DC (80.0 / 80.0); the binoculars read 120 / 120 / 150 for 80 / 80 / 100: **the game shows 1.5x
+  its world units** (the 403 m kill at a compass 260 agrees). hudsrc.cpp `kShownDistanceScale` = 1.5 on what the watch, its note
+  and the wrist markers page show; sorting and logs stay in world units. (Where the game applies its 1.5 isn't traced.)
+- **Marker distance (2026-12-25, first report):** the user measured the mod's distances ~1.3-1.6x short of the game's (binoculars 118 m vs
+  the compass's 89 / ping logged at 82 m; a 403 m kill at a compass 260 m; 255 m by binoculars at ~160 m). The mod's distance is
+  the flat distance from the camera snapshot GRB.exe+5B5D8A0 to M+0x10, equal to the game's M+0x1DC in the 12-16 dump. Diagnostic
+  `compass distance check:` (hudsrc.cpp, every 3 s + each new target): camera, player entity +0x20 (doubles), M+0x10, owner +0x20,
+  flat / 3D from each, the game's +0x1DC / +0x1D8 now.
+
 ### Code
 - Button "PhoenixCensus" (settings.cpp, Diagnostics; note `settings::gPhoenixCensusNote`), consumed by `phoenixcensus::OnPresent`
   (hooks.cpp OnPresent): Present 0 starts (uploads tracked only), Presents 1..3 record draws, Present 4 ends the D3D side. Game side
@@ -11977,6 +12115,31 @@ a good place to start. If you know of other ways to give a sense of weight to a 
 alternatives." Static research: `analysis\weapon-weight_*.txt` (q1-q11, statdescs, statcallers, kickfields, consts, xor, xorkeys;
 scripts WwMulti / WwXorStrings / WwXorKeys / WwGlobalRange in the session scratchpad). Image base 0x7ff6174c0000 = GRB.exe+0.
 
+### Stats read from the table (2026-12-24; user: "This was my original intention, I would prefer to use the game's stats"; built, untested)
+With ADS from alignment the game almost never read the ADS-time descriptor through the hooked slot, so OnStat never saw it and every
+gun's weight fell back to its length. Static research `analysis\weaponstat_*.txt` (q1-q12, cachefields). weaponfeel.cpp now reads the
+stats itself (reads only; no game call, no write):
+- **The stat table (the game's getter):** stat object vt+0xE0 = `GRB.exe+26DA450` -> `GRB.exe+263AA60`(obj+0x150, desc): lock u32
+  obj+0x150 (a writer holds it while `(lock & 0x7FF00000) != 0`; readers add 1), entry pointers `[obj+0x160]`, count u16 `[obj+0x16A]`;
+  each entry +0 the descriptor, +8 the float; the first non-null entry whose +0 == desc; not found returns 0.0 (the mod: missing).
+  `ScanStat` checks the lock before and after, n < 1024, all reads guarded.
+- **Paths, per stat, the first present and sane:** (A) the player's stat object (`[statComp+0x48]`, game.cpp g_statObject, now exposed
+  read-only as `game::PlayerStatObject()`): what the getter returns for the CURRENT weapon (base + attachments). (B) the held item's
+  own: S = Resolve(item+0xD8) (vtable `GRB.exe+4877FD0`), X = `[S+0xC8]` (vtable `GRB.exe+4880608`; `X+0xD0` an int state, logged),
+  SO = `[X+0xA0]` (vtable `GRB.exe+4886730`, or `GRB.exe+48869C0` / `GRB.exe+488D230`, same layout; any other is not scanned).
+  (C) the raw firearm data (base only): F = Resolve(S+0x80), RP = Resolve(F+0x290); ADS time `F+0x3E4`; multiplier = byte `RP+0x10D`
+  ? `RP+0x108` : `F+0x3AC`; vertical `RP+0x7C`, right `RP+0x80`, left `RP+0x84` (floats, deg). For the first second after a weapon
+  change B goes before A (the player's table may still be the previous gun's for a few frames).
+- **Descriptors** (heap pointers in the globals): ADS time `[GRB.exe+5B145C0]` (s), vertical `[+5B14558]`, right `[+5B14548]`,
+  left `[+5B14550]`, multiplier `[+5B14540]`. Sane: ADS 0.03..3 s, V 0..20 deg, |R|, |L| < 20, mult 0.01..10.
+- **Use:** GunFrame (game thread), every 250 ms per weapon and at once on a key / item change: the chosen values go into the same
+  per-weapon stats OnStat fills (g_curStat / g_curHave and g_stats[key]); a value the game itself read in the last 250 ms is kept
+  (OnStat's is authoritative). The weight's ADS mapping is unchanged (0.15 s -> 0, 0.45 s -> 1); length only when no ADS time is found.
+- **Logs:** "weapon feel stat read: item ... SO ... | char ... | F ... RP ... -> used: ADS ... (path A/B/C) weight ..." once per weapon
+  key and again on a change over 1%; "weapon feel: scan X vs the game's read Y (desc GRB.exe+5B145C0 / +5B14558, path P)" (40 max).
+- **Corrections to the table below:** RP+0x7C / +0x80 / +0x84 are the recoil values themselves; `GRB.exe+5B145C8` is the optic zoom
+  record's split, not a "base value".
+
 ### Engine facts (static; high confidence unless marked)
 - **No "Handling" / "Recoil" / "Stability" names** in the exe's plain strings or its 133 decoded XOR-hidden debug strings: weapon stats
   are descriptor-based.
@@ -11992,7 +12155,7 @@ scripts WwMulti / WwXorStrings / WwXorKeys / WwGlobalRange in the session scratc
   | `GRB.exe+5B14548` / `+5B14550` | horizontal recoil right / left, degrees (yaw = rand x R - rand x L) | kick +0x80 / +0x84 |
   | `GRB.exe+5B14540` | overall recoil multiplier (kick +0x8C) | `GRB.exe+26D7A90` |
   | `GRB.exe+5B145C0` | **aim-down-sights time, s** (the core of "handling") | x 30000 ticks/s for the aim-state timer `GRB.exe+3659AC0`; ADS zoom blend `GRB.exe+3613CB0` via `GRB.exe+26CE100`; capped by `GRB.exe+36C3F50` |
-  | `GRB.exe+5B145C8` | the weapon's base value for that stat (UI stat enum 1) | `GRB.exe+214F440` |
+  | `GRB.exe+5B145C8` | ~~the weapon's base value for that stat~~ (corrected 2026-12-24: the optic zoom record's split, not a base value of the ADS time) | `GRB.exe+214F440` |
   | `GRB.exe+5B145B0` | ADS zoom rate | `GRB.exe+3613CB0` |
   | `GRB.exe+5B14740`, `+5B14720` / `+5B14728` | recoil rate (aim state 1), recoil pattern | `GRB.exe+26D06A0`, `GRB.exe+26D7C10` / `+26D7C50` |
   Units: `GRB.exe+45ADB8C` = pi/180 (the kicks are degrees); `GRB.exe+4569920` = 30000 game ticks / s.
@@ -12002,7 +12165,8 @@ scripts WwMulti / WwXorStrings / WwXorKeys / WwGlobalRange in the session scratc
   `GRB.exe+1369F20` = Resolve(this+0x80)) -> F = Resolve(S+0x80) (what hudsrc's `GRB.exe+2147170` path gives) -> RP =
   Resolve(F+0x290): +0xC4 kick duration s (high), +0xD8 least vertical share, +0xDC layer blend, +0xC8 / +0xCC max angles (x pi/180;
   medium), +0xB4 push back (medium), +0x9C, +0xA4, +0xB8 / +0xBC rate per state, +0x10C / +0x10D pattern flags, +0x7C / +0x80 / +0x84
-  = UI enums 0x13-0x15 (low-medium). In aim state 0 the per-shot block comes from the scope attachment: [S+0xB0]+0x10+4*8 -> Resolve(+0xC8).
+  = UI enums 0x13-0x15 (low-medium; corrected 2026-12-24: they ARE the base recoil values -- vertical / horizontal right / left, deg --
+  see "Stats read from the table" below). In aim state 0 the per-shot block comes from the scope attachment: [S+0xB0]+0x10+4*8 -> Resolve(+0xC8).
 - **Recoil internals:** AddKick `GRB.exe+36A5B90`(recoilModule, item), once per shot from the shot event handler `GRB.exe+36EAD60`
   (DATA refs `GRB.exe+4A4F220`, `+4A52DF8`): a 0xB8-byte kick appended to recoil +0x20 (count u16 +0x2A), reading 5B14540/48/50/58
   through the hooked slot. Recoil module vtable `GRB.exe+4A510D0`, update `GRB.exe+36E0620` (slot +0xB8), debug `GRB.exe+36B6C50`,
@@ -12255,6 +12419,12 @@ from a copy of only the sampled box; outside darkened (alpha = kBinoDarkPct). No
 frame later: 4x opened as 5.1x) -- now it follows the field for 0.3 s after the rise. User: "Get rid of the eye piece portion" ->
 "Magnify the whole view": the shader is now only the magnification (no mask, no rim, no dark surround; Map only, the eye region's
 0..1 through Map copied); kBinoRadiusDeg / kBinoShape / kBinoDarkPct and their rows removed.
+**Zoom in the render (2026-12-25; kBinoMethod 0, the default):** stereo.cpp's per-view job divides the vertical field it writes
+(+kViewVFov) by `binoview::RenderZoom()` (= Magnification() while up on method 0, else 1); kViewOffCenter / kViewAspectScale are
+frustum ratios, unchanged by a uniform zoom; the stamp's camTan, the submit crop and g_viewFrustum (HUD shift, VRS, sun tiles) keep
+the eye's whole frame, so the narrower render fills the same pixels = magnified, and the game's screen-space HUD after it is unscaled.
+binoview::Draw returns on method 0. NoteOurFov(main view's written field) makes NoteGameFov drop a value equal to ours (with the
+zoom ours is ~30 deg, inside the game's own range: without it a stale frame would feed back into the zoom reference).
 
 ## Usable items: held in the hand with an offset (2026-12-24; branch feature/usable-items; `cl /Zs` only, not built, untested)
 
@@ -12536,6 +12706,87 @@ outputs: `analysis\optic-glass_*.txt` / `.tsv`.
   for those optics; phase 2 = learn the lens's G-buffer PS per optic.
 - Does the held gun's optic draw with a character VS (Player gear) or a world one (All glass needed)?
 - Blend states of the glass draws (the first-change lines), the bucket-8 target / GRB.exe+6C7A20 composite if a tint lingers.
+
+## Thermal: cool your own body (2026-12-24; on master, uncommitted; built with build.ps1 (0 warnings), not deployed, untested in game)
+
+User: "Thermal: the player's own heat glow ... go ahead". Research outputs: `analysis\thermal_movc.csv`, `thermal_families.csv`,
+`thermal_patch\ThermalOwnHeat.cs` (the C# prototype, run through D3D11 CreatePixelShader + fxc /dumpbin), `thermal_patch\patched\`,
+`patched_asm\`; the input = the 600 material pixel shaders the "Save thermal shaders" collector wrote to `<game>\bpvr_thermal\`.
+
+### Findings (offline)
+- **Heat = G-buffer albedo red** (2026-12-13, THERMAL PIPELINE above), written by the forge material shaders. Each one writes it
+  through **exactly one** `movc o0.<xyz>, cb1[82].zzzz, rHeat.xyzx, rAlbedo.xyzx` (cb_g_Frame m_ThermalVision @1320; 532 rows in
+  thermal_movc.csv). The heat operand's chains (thermal_families.csv) come from the material's own constants (cb3, e.g. `cb3[10].x`
+  ratios), emissive textures, or l(0): **heat is per material**, so the player's body shader is everyone's body shader -- no
+  per-object handle at the draw (the earlier memory hunts found none either; don't repeat). The per-player handle is **depth**:
+  SV_Position.w = linear view depth (as GLASS NEAR THE EYE).
+- **Detection:** a pixel shader with 5 or 6 distinct `dcl_output o#` (the G-buffer -- disjoint from glass's 1-2 targets) containing
+  a movc (opcode & 0x7FF == 0x37, no extended opcode bit) whose destination is o0 (type 2, 1-D immediate index 0, mask mode) with x
+  in its mask, first source operand token **0x00208AA6** (cb .zzzz) or **0x0020802A** (cb .z) with indices 1 and 0x52, and a second
+  source that isn't an immediate (the forward shaders' `l(0)` -- nothing to scale).
+- **Counts over the 600 collected:** 468 G-buffer heat shaders (254 with 5 targets, 214 with 6), all patchable; 53 forward shaders
+  (1-2 targets) also have a non-immediate heat movc into o0 -- LEFT OUT (by design: glass / translucent, not the G-buffer;
+  a possible residual glow source on see-through gear); 79 only an immediate heat. The collector was capped at 600: a session makes
+  more (the forge extraction has 3,698 + 2,080 five / six-target PS), hence `kShaders` 8192.
+
+### The patch (dxbc.cpp `MakeThermalOwnCopy`; = the prototype token for token)
+Per heat movc, inserted before it (rT = the first new temp, rF = the second, vP = SV_Position's register):
+```
+mad_sat rF.x, vP.wwww, l(1/ramp), l(-dist/ramp)   09002032 00100012 F 00101FF6 P 00004001 <1/ramp> 00004001 <-dist/ramp>
+mad     rF.x, rF.x, l(1-keep), l(keep)            09000032 00100012 F 0010000A F 00004001 <1-keep> 00004001 <keep>
+mov     rT.<movc mask>, <heat operand as is>      (00000036 | (3+len) << 24) (00100002 | mask << 4) T <operand tokens>
+mul     rT.x, rT.x, rF.x                          07000038 00100012 T 0010000A T 0010000A F
+movc    o0.<mask>, cb1[82].z, rT.xyzw, <albedo>   (opcode token, length = 8 + the albedo operand's) ... 00100E46 T ...
+```
+f = keep + (1 - keep) * saturate((depth - dist) / ramp); only heat red (rT.x) is scaled, the albedo path (thermal off) is the game's.
+dcl_temps + 2 (or `02000068 00000002` before the first instruction); SV_Position's `dcl_input_ps_siv` operand |= 0x80 (.w), or
+`04002064 00101082 P 00000001` (linear noperspective v#.w, position) inserted before the first input dcl (else the first output
+dcl, else the first instruction) when there is none (146 of the prototype's 521); ISGN SV_Position rw-mask byte (+21) |= 0x08;
+the SHEX length, chunk size, total size (@24) and later chunk offsets fixed; checksum = `nvg::ContainerChecksum` (the caller).
+`ReadThermalOwn` (fault-guarded) = the detection; operands of the movc walked with glass's `GlassOperandAt` (extended / relative
+operands copied whole).
+- **Verified offline (2026-12-24):** a scratch harness (dxbc.cpp + test.cpp) over `bpvr_thermal\*.dxbc` with dist 1.0, ramp 0.25,
+  keep 0.2 (the prototype's values): 468 candidates, 468 copies, **all 468 byte-identical (from byte 20) to the prototype's
+  `patched\*.dxbc`**, which D3D11 accepted and fxc disassembled; the 53 the prototype also patched are the forward ones above.
+
+### The mod (thermalown.cpp / .h, new in build.ps1)
+- `NotePixelShader(d, code, n, ps, g_createPs)` from nvg.cpp HookedCreatePixelShader (after glass's): a patchable candidate's
+  bytecode kept once per (checksum id, size) in `g_shaders[8192]`, its object's address -> index in a 32768-slot lock-free table
+  (no reference; every creation re-judges its address; non-candidates forget it) -- glass.cpp's machinery. The game's device
+  AddRef'd once; a second device turns it off (logged).
+- `Frame()` at Present (hooks.cpp, after glass::Frame): **active = kThermalOwnCool && nvg::ThermalOn() && !gThermalWanted &&
+  FirstPersonFeatures()** -- ThermalOn = the game's HDRLighting_THERMAL pass drew in the last 0.25 s (the real thermal render:
+  the view flag +0x98 / +0x9C set, cb1[82].z on); gThermalWanted = the faked lens-only thermal (flag cleared: no material writes
+  heat). Dashboard note gThermalOwnNote; the 5 s log.
+- `ForDraw(c, vs, ps, kind)` via hudeye.cpp **`GlassBefore<K>` / `GlassAfter<K>`, chained after glass** (glass first; the heat copy
+  only when glass returned none -- a shader is never both): DrawIndexed 'I', DrawIndexedInstanced 'i', DrawIndexedInstancedIndirect
+  'X' and the NVG lens cut's game draw (nvgcut::Draw's AroundFn = GlassAroundCut<K>). ps a candidate; scope "Characters only" =
+  `glass::IsCharacterVs(vs)` (the cb_g_Pass row 81 VS table, noted whatever the glass setting). The copy for the key (dist cm,
+  keep %) is bound with the context's own original PSSetShader (`PsOrigOf`), the game's (`Get(c).ps`) bound back after the
+  draw. Copies made lazily by one worker thread (MakeThermalOwnCopy + checksum + the ORIGINAL CreatePixelShader, vrs::NoteShader on
+  the copy), stale jobs dropped, replaced copies released 10 s later, a failed key not retried.
+- **Settings** (Technical, "Night vision", after "Thermal look"; new keys, default_settings.h first chunk): `ThermalOwnCool`
+  (kThermalOwnCool, on), `ThermalOwnDist` (1.0 m, 0.2-3.0), `ThermalOwnKeep` (kThermalOwnKeepPct, 25 %), `ThermalOwnScope`
+  (Characters only / Everything near, 0). Ramp fixed 0.25 m. EntryVisible: the three under the toggle only while it is on.
+- **Log:** `thermal own: ON -- real thermal, first person (...)` / `off`; `thermal own: pixel shader <id> (... targets, heat
+  site(s)) at a 'I|i|X' draw with a character|world vertex shader: COOLED near the eye` (each shader's first, 80); `thermal own:
+  copy (...) of pixel shader <id> made / FAILED` (12 / 20); `G-buffer pixel shader <id> ... can't be patched` (8); every 5 s while
+  active `thermal own (5 s, ...): N draws with a heat shader (distinct; character VS, world) -> cooled (I / i / X); left: not a
+  character, no copy yet. Session: ...` (300); while not active the totals once a minute when they change (20).
+- **Touches the game:** reads only -- the bytecode the game hands to CreatePixelShader, the context's bound shaders (hudeye's own
+  record), nvg's lighting-pass tick and stereo.cpp's gThermalWanted (its existing +0x98 read). **No game calls, no game memory
+  written** (D3D objects only; the copies are made with the original ID3D11Device::CreatePixelShader).
+
+### White hot / black hot (THERMAL MODES) reviewed (2026-12-24, offline)
+The `if_nz` -> `if_z` / `ne` -> `eq` patches of the 8 DepthRangeBlur_ThermalVertical_* variants were reviewed offline and are
+correct (still untested live). Expect a mostly grey image with warm things brighter (black hot: inverted), and a vignette that stays
+fixed inside that pass (it is the pass's own, not the mod's).
+
+### Open (live)
+- Is the player's held gun drawn with a character VS ("Characters only") or does it need "Everything near"?
+- SV_Position.w = metres in the game's views (two-view, AER, the scope render view)? The cool zone's edge says.
+- Residual glow from the 53 forward (1-2 target) heat shaders on see-through gear; the copies' first-draw delay (a frame or two of
+  the game's heat when a shader is first drawn in thermal).
 
 ## Scope render (2026-12-24; branch feature/scope-render; built with build.ps1 (0 warnings), not deployed, untested in game)
 

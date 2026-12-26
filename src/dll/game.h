@@ -241,6 +241,9 @@ void SetEyeWorld(const double eyes[2][3]);
 void ScopeForStamp(vr::ScopeStamp* out);
 bool AdsWanted();
 bool GameAdsOn(); // SCOPE RENDER (2026-12-24): the game's own ADS request is on (g_adsWant[0] == 1; data, any thread)
+// WEAPON FEEL (2026-12-24, the game's own stats): the player's stat object ([statComp+0x48], the one StatHook wraps; 0 until
+// MoveSpeedFrame has found it). An accessor only: the caller reads its stat table, nothing is called or written.
+uintptr_t PlayerStatObject();
 void RbPressed(); // SHOULDER SIDE: an RB press on the pad (hooks.cpp)
 // CUSTOM MOVE SPEEDS (game.cpp): the left stick the game gets this poll (-1..1, relative to the view).
 void SetMoveStick(float x, float y);

@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -194,6 +195,32 @@ struct Elem
 };
 std::mutex g_pubMutex;
 std::vector<Elem> g_pub; // the LIVE elements
+
+// ---------------------------------------------------------------- FIRST-DRAW MATCHING (2026-12-25)
+// User: "try the render thread first draw hud matching". The buffer search showed the game hands its HUD vertex buffers out of a
+// shared pool (the same buffer later for another element; one element through six buffers in 0.4 s), so a run's buffer is known
+// only after the game thread's answer -- the frames before it draw in the view (the ~120 pops of 11:46-12:22). Here the game
+// thread publishes every live element's draw steps (both of its render lists: the one being built and the one drawn), and a run
+// whose buffer is unknown is followed draw by draw against them: a draw is left out of the eyes while every list it still matches
+// is an element hidden there (and at least one does). A run of a movie not in the lists (none match) is drawn as before.
+struct Step
+{
+    uint32_t count = 0, start = 0;
+    int32_t base = 0;
+};
+struct MatchList
+{
+    uintptr_t core = 0;
+    bool hide = false;
+    std::vector<Step> steps;
+};
+struct MatchSet
+{
+    std::vector<MatchList> lists; // at most 64 (a run's candidates are one 64-bit mask)
+};
+std::mutex g_matchMutex;
+std::shared_ptr<const MatchSet> g_match; // (swapped by the game thread each frame; a run holds its own reference)
+std::atomic<long long> g_firstHidden{0}, g_firstRuns{0}, g_firstMixed{0};
 float g_pageRect[kPages][4] = {};
 bool g_pageRectOk[kPages] = {};
 
@@ -292,6 +319,11 @@ struct Run
     unsigned n = 0;
     uintptr_t core = 0;
     bool submit = false, replay = false, hide = false;
+    // (2026-12-25, FIRST-DRAW MATCHING) a run whose buffer is unknown: the published lists it still matches, draw by draw (bit i =
+    // match->lists[i]); probe = being followed
+    std::shared_ptr<const MatchSet> match;
+    uint64_t cand = 0;
+    bool probe = false, firstHid = false;
     Mapping map;
     // (2026-12-23, review hud-render[4]) the panel generation the run replays into. The run holds no reference any more: it held
     // the panel's views, both constant buffers and the context's ID3D11DeviceContext1 until its thread's next HUD draw -- with the
@@ -418,8 +450,10 @@ struct ListRead
     bool boxOk = false;
     float box[4] = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
 };
-bool ReadList(uintptr_t list, bool wantBox, bool wantHash, float fullArea, ListRead* out)
+bool ReadList(uintptr_t list, bool wantBox, bool wantHash, float fullArea, ListRead* out, std::vector<Step>* steps = nullptr)
 {
+    if (steps)
+        steps->clear(); // (FIRST-DRAW MATCHING: the drawn commands' steps, in order -- the hash's inputs)
     if (!list)
         return false;
     uintptr_t cmdPtr = 0, idxPtr = 0, vtxPtr = 0;
@@ -459,6 +493,8 @@ bool ReadList(uintptr_t list, bool wantBox, bool wantHash, float fullArea, ListR
             continue;
         if (wantHash)
             out->hash = HashStep(out->hash, count, start, base);
+        if (steps)
+            steps->push_back(Step{count, start, base});
         ++out->n;
         if (!wantBox || static_cast<unsigned long long>(start) + count > nI)
             continue;
@@ -530,6 +566,9 @@ struct GState
     // liveFrom: when its play time last started moving after being still (> 0.5 s)
     bool phx = false;
     unsigned long long liveFrom = 0;
+    // (2026-12-25, FIRST-DRAW MATCHING) both render lists' draw steps, read every frame while live
+    std::vector<Step> steps[2];
+    bool stepsOk[2] = {};
 };
 struct PageRect
 {
@@ -972,6 +1011,97 @@ void WheelLearnStep(std::unordered_map<uintptr_t, GState>& st, const std::vector
             e.nextSubmit = 0;
         }
 }
+// BUFFER PATH SEARCH (2026-12-25, diagnostic; user: "Can we not find the hud elements more statically, in code rather than buffer?").
+// A run's vertex buffer is learnt a frame or more after it first draws (the game thread's answer), so an element whose text changes --
+// the game re-makes its buffer -- shows in the view for those frames. If the element's own data points at its D3D buffer, the game
+// thread can publish element -> buffer before the render thread draws it. Each time a run is matched, the qwords reachable from the
+// core (0x600 bytes), its render list [core+0x1C8] and partner [core+0x1D0] (0x200 each) and one / two pointer levels below them are
+// searched for the buffer's address; each distinct path is logged. Reads only, the game thread, at match events (~2 a minute).
+bool HeapPtr(uint64_t p) { return p >= 0x10000 && p < 0x00007FF000000000ull && (p & 7) == 0; }
+void FindBufferPath(uintptr_t core, const void* vb, const char* label)
+{
+    static std::vector<std::string> paths; // (the game thread only)
+    static std::vector<int> hits;
+    static int searches = 0, misses = 0;
+    const uint64_t want = reinterpret_cast<uint64_t>(vb);
+    if (!core || !want || searches >= 400)
+        return;
+    ++searches;
+    struct Root
+    {
+        const char* name;
+        uintptr_t at;
+        size_t bytes;
+        int depth;
+    };
+    uintptr_t list = 0, partner = 0;
+    Read(core + 0x1C8, &list);
+    Read(core + 0x1D0, &partner);
+    const Root roots[3] = {{"core", core, 0x600, 1}, {"list [core+0x1C8]", list, 0x200, 2}, {"partner [core+0x1D0]", partner, 0x200, 2}};
+    std::vector<std::string> found;
+    uint64_t a[0xC0], b[0x40], c[0x20];
+    for (const Root& r : roots)
+    {
+        if (!HeapPtr(r.at) || !ReadBytes(r.at, a, r.bytes))
+            continue;
+        const size_t na = r.bytes / 8;
+        for (size_t i = 0; i < na; ++i)
+        {
+            char path[160];
+            if (a[i] == want)
+            {
+                snprintf(path, sizeof(path), "%s+0x%zX", r.name, i * 8);
+                found.emplace_back(path);
+                continue;
+            }
+            if (!HeapPtr(a[i]) || !ReadBytes(a[i], b, sizeof(b)))
+                continue;
+            for (size_t j = 0; j < 0x40; ++j)
+            {
+                if (b[j] == want)
+                {
+                    snprintf(path, sizeof(path), "[%s+0x%zX]+0x%zX", r.name, i * 8, j * 8);
+                    found.emplace_back(path);
+                    continue;
+                }
+                if (r.depth < 2 || !HeapPtr(b[j]) || !ReadBytes(b[j], c, sizeof(c)))
+                    continue;
+                for (size_t k = 0; k < 0x20; ++k)
+                    if (c[k] == want)
+                    {
+                        snprintf(path, sizeof(path), "[[%s+0x%zX]+0x%zX]+0x%zX", r.name, i * 8, j * 8, k * 8);
+                        found.emplace_back(path);
+                    }
+            }
+        }
+    }
+    if (found.empty())
+    {
+        if (misses++ < 30)
+            BPVR_LOG("game hud: buffer path search: %s's buffer %p NOT reachable from its core %p (list %p, partner %p; depth 2) [%d searches]", label, vb,
+                     reinterpret_cast<void*>(core), reinterpret_cast<void*>(list), reinterpret_cast<void*>(partner), searches);
+        return;
+    }
+    std::string all;
+    for (const std::string& f : found)
+    {
+        size_t idx = 0;
+        while (idx < paths.size() && paths[idx] != f)
+            ++idx;
+        if (idx == paths.size())
+        {
+            paths.push_back(f);
+            hits.push_back(0);
+        }
+        ++hits[idx];
+        all += all.empty() ? "" : ", ";
+        all += f + " (x" + std::to_string(hits[idx]) + ")";
+    }
+    static int logs = 0;
+    if (logs++ < 80)
+        BPVR_LOG("game hud: buffer path search: %s's buffer %p found at %s [%d searches, %d not found]", label, vb, all.c_str(), searches, misses);
+}
+
 void Answer(const std::vector<LearnReq>& reqs, const std::unordered_map<uintptr_t, GState>& st)
 {
     static int logs = 0, ambiguous = 0; // (the game thread only)
@@ -1006,6 +1136,7 @@ void Answer(const std::vector<LearnReq>& reqs, const std::unordered_map<uintptr_
                              PageName(RolePage(m[0]->wheel, m[0]->loot, m[0]->page)), e.core ? " -- REMAPPED (it was another element)" : "");
                 e.core = m[0]->core;
                 e.misses = 0;
+                FindBufferPath(e.core, q.vb, label);
             }
             else if (e.core && m.empty())
             {
@@ -1278,7 +1409,22 @@ void BeginRun(Run& r, ID3D11DeviceContext* c, ID3D11Resource* vb, unsigned uiW, 
         }
     }
     if (!core)
+    {
+        // FIRST-DRAW MATCHING (2026-12-25): followed against the published lists from its first draw (OnHudDraw)
+        if (settings::kVrHudGameHudHide && settings::kVrHudGameHudFirstDraw)
+        {
+            {
+                std::lock_guard<std::mutex> lock(g_matchMutex);
+                r.match = g_match;
+            }
+            const size_t n = r.match ? std::min<size_t>(r.match->lists.size(), 64) : 0;
+            r.cand = n >= 64 ? ~0ull : (1ull << n) - 1ull;
+            r.probe = n > 0;
+            if (r.probe)
+                g_firstRuns.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
+    }
     g_runsKnown.fetch_add(1, std::memory_order_relaxed);
     r.core = core;
     int page = -1;
@@ -1765,13 +1911,43 @@ unsigned OnHudDraw(ID3D11DeviceContext* c, unsigned uiW, unsigned uiH, unsigned 
     if (r.core && (!g_cb6.load(std::memory_order_relaxed) || !g_cb9.load(std::memory_order_relaxed) ||
                    (g_cbTick.fetch_add(1, std::memory_order_relaxed) & 255u) == 0))
         LearnCbs(c);
+    // FIRST-DRAW MATCHING (2026-12-25): this draw (index r.n) against each list the run still matches; left out of the eyes while
+    // every one left is a hidden element's. (One that diverges is dropped; none left = not a published movie: drawn.)
+    bool firstHide = false;
+    if (r.probe && r.cand && r.match)
+    {
+        const size_t k = r.n;
+        bool allHide = true;
+        uint64_t keep = 0;
+        const size_t n = std::min<size_t>(r.match->lists.size(), 64);
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (!(r.cand >> i & 1ull))
+                continue;
+            const MatchList& m = r.match->lists[i];
+            if (k >= m.steps.size())
+                continue;
+            const Step& s = m.steps[k];
+            if (s.count != count || s.start != start || s.base != base)
+                continue;
+            keep |= 1ull << i;
+            allHide &= m.hide;
+        }
+        r.cand = keep;
+        firstHide = keep && allHide;
+        if (keep && !allHide && r.firstHid)
+            g_firstMixed.fetch_add(1, std::memory_order_relaxed); // (hidden earlier in the run, then a shown list still matched)
+        r.firstHid |= firstHide;
+    }
     r.hash = HashStep(r.hash, count, start, base);
     ++r.n;
     unsigned flags = 0;
-    if (r.hide)
+    if (r.hide || firstHide)
     {
         flags |= kHudSkip;
         g_hidden.fetch_add(1, std::memory_order_relaxed);
+        if (firstHide)
+            g_firstHidden.fetch_add(1, std::memory_order_relaxed);
     }
     if (r.replay)
         flags |= kHudReplay;
@@ -2057,6 +2233,19 @@ void GameFrame()
             s.boxOk = s.hashOk = s.drawing = false;
             s.page = -1;
             s.cmds = 0;
+            // (2026-12-25, FIRST-DRAW MATCHING: a live one's steps too, published as never hidden -- a run that could be it is drawn)
+            s.stepsOk[0] = s.stepsOk[1] = false;
+            if (s.live && settings::kVrHudGameHudHide && settings::kVrHudGameHudFirstDraw)
+            {
+                uintptr_t pl[2] = {};
+                Read(core + 0x88 + 0x140, &pl[0]);
+                Read(core + 0x88 + 0x148, &pl[1]);
+                for (int k = 0; k < 2; ++k)
+                {
+                    ListRead lr;
+                    s.stepsOk[k] = ReadList(pl[k], false, false, fullArea, &lr, &s.steps[k]);
+                }
+            }
             continue;
         }
         if (!s.live)
@@ -2079,7 +2268,10 @@ void GameFrame()
         // its box every frame while its page is shown (or it is the RB menu / the loot popup), else each 0.1 s; the hashes when asked
         const bool shown = MemberOf(want, s.wheel, s.loot, s.page);
         const bool wantBox = full || shown || s.wheel || s.loot || s.page < 0;
-        if (!wantBox && !hashNow)
+        // (FIRST-DRAW MATCHING, 2026-12-25: the steps every frame -- a list re-made this frame is the one drawn next)
+        const bool stepsNow = settings::kVrHudGameHudHide && settings::kVrHudGameHudFirstDraw;
+        s.stepsOk[0] = s.stepsOk[1] = false;
+        if (!wantBox && !hashNow && !stepsNow)
             continue;
         uintptr_t l[2] = {};
         Read(core + 0x88 + 0x140, &l[0]);
@@ -2090,11 +2282,12 @@ void GameFrame()
         for (int k = 0; k < 2; ++k)
         {
             ListRead lr;
-            if (!ReadList(l[k], wantBox, hashNow, fullArea, &lr))
+            if (!ReadList(l[k], wantBox, hashNow, fullArea, &lr, stepsNow ? &s.steps[k] : nullptr))
             {
                 hashOk = false;
                 continue;
             }
+            s.stepsOk[k] = stepsNow;
             if (hashNow)
             {
                 s.hash[k] = lr.hash;
@@ -2156,6 +2349,45 @@ void GameFrame()
         any[p] = true;
     };
     std::vector<Elem> pub;
+    // FIRST-DRAW MATCHING (2026-12-25): every live movie's lists with whether it is hidden in the eyes -- the hidden ones first, so
+    // a set over 64 lists drops shown ones (logged), never a hidden one's.
+    auto match = std::make_shared<MatchSet>();
+    std::vector<MatchList> shownLists;
+    // (2026-12-25; user: "The rb menu appears in my eyes before being pulled to the screen" -- live 19:44:42, its first open of the
+    // session: learnt 0.7 s after the push, drawn in the eyes until then; later opens were hidden at once, 929 draws.) WHILE A MODE'S
+    // WHEEL IS STILL BEING LEARNT: a Phoenix-list movie whose play time started from 0.2 s before the push on, within 1.5 s of it,
+    // is hidden as the wheel would be (the learning then names one; the others go back to the game's drawing).
+    const int ctxMode = CtxModeNow();
+    const bool wheelLearning = (ctxMode == 1 || ctxMode == 2) && !g_ctxWheelEntry[ctxMode] && g_ctxPush[ctxMode].at &&
+                               now <= g_ctxPush[ctxMode].at + 1500 && settings::kVrHudGameHudHide &&
+                               (settings::kVrHudGameHudWheel || settings::kVrHudGameHudPageOn[kPageWheel]);
+    for (const auto& kv : st)
+    {
+        const GState& s = kv.second;
+        if (!s.live)
+            continue;
+        const bool asWheel = s.wheel && wheelUp;
+        bool hide = !(s.phx && !asWheel) && HideElem(s.wheel, s.loot, s.page);
+        if (!hide && wheelLearning && s.phx && s.liveFrom + 200 >= g_ctxPush[ctxMode].at)
+            hide = true;
+        for (int k = 0; k < 2; ++k)
+            if (s.stepsOk[k] && !s.steps[k].empty())
+                (hide ? match->lists : shownLists).push_back(MatchList{s.core, hide, s.steps[k]});
+    }
+    {
+        static int capLogs = 0;
+        const size_t total = match->lists.size() + shownLists.size();
+        for (MatchList& m : shownLists)
+            if (match->lists.size() < 64)
+                match->lists.push_back(std::move(m));
+        if (total > 64 && capLogs++ < 10)
+            BPVR_LOG("game hud: first-draw matching: %zu live lists, only 64 kept (the hidden ones first) -- a run of a left-out one may be "
+                     "hidden for its first draws", total);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_matchMutex);
+        g_match = std::move(match);
+    }
     for (const auto& kv : st)
     {
         const GState& s = kv.second;
@@ -2386,6 +2618,10 @@ void OnPresent(ID3D11Resource* backBuffer, bool hudInGame, unsigned epoch)
                      g_passes.exchange(0), g_skipViews.exchange(0), g_hidden.exchange(0), g_patched6.exchange(0), g_patched9.exchange(0),
                      g_noShadow.exchange(0), PageName(g_wantPage.load()), PageName(passPage), m.rect[0], m.rect[1], m.rect[2] - m.rect[0],
                      m.rect[3] - m.rect[1], m.s, samples, g_publishes.exchange(0), g_busy.exchange(0));
+            // (2026-12-25, FIRST-DRAW MATCHING)
+            BPVR_LOG("game hud (10 s): first-draw matching: %lld runs of unknown buffers followed, %lld draws hidden before their buffer was "
+                     "known, %lld runs where a shown movie matched after a hidden draw",
+                     g_firstRuns.exchange(0), g_firstHidden.exchange(0), g_firstMixed.exchange(0));
             lastUi = 0;
         }
     }

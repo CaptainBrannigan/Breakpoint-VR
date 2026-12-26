@@ -9,6 +9,7 @@
 struct ID3D11DeviceContext;
 struct ID3D11CommandList;
 struct ID3D11RenderTargetView;
+struct ID3D11DepthStencilView;
 struct ID3D11Resource;
 struct IDXGISwapChain;
 namespace bpvr::prof {
@@ -24,6 +25,9 @@ void NoteFrame(const FrameInfo& f);          // game thread, every frame update 
 void NoteSecondImage(ID3D11Resource* image); // any thread: our second output's image (identity only; nullptr = none)
 // hudeye.cpp detours (after the DLSS own-work guard)
 void OnSetTargets(ID3D11DeviceContext* c, unsigned count, ID3D11RenderTargetView* const* views);
+// SCOPE PASSES (2026-12-24): the depth target of the bind about to be reported (rendersize.cpp / hudeye.cpp, before OnSetTargets) --
+// a depth-only pass (a shadow cascade) is labelled by it.
+void NoteDepth(ID3D11DeviceContext* c, ID3D11DepthStencilView* dsv);
 void OnDraw(ID3D11DeviceContext* c, unsigned count);
 void OnFinish(ID3D11DeviceContext* c, ID3D11CommandList* list);
 void BeforeExecute(ID3D11DeviceContext* immediate, ID3D11CommandList* list);

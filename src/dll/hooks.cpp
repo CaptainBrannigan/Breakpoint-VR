@@ -23,6 +23,7 @@
 #include "nvgcut.h"
 #include "vrs.h"
 #include "glass.h" // (GLASS NEAR THE EYE, 2026-12-24)
+#include "thermalown.h" // (THERMAL: COOL YOUR OWN BODY, 2026-12-24)
 #include "perf.h"
 #include "prof.h" // (GPU TIME PER VIEW, 2026-12-19: the Present-side timestamps; TWO IMAGES: the right eye's compose)
 
@@ -607,6 +608,7 @@ void OnPresent(IDXGISwapChain* swapChain)
     nvgcut::Frame();    // NVG LENS CUT: the frame counter, the 5 s log
     vrs::Frame();       // VARIABLE-RATE SHADING: the note and the 10 s log
     glass::Frame();     // GLASS NEAR THE EYE (2026-12-24): the note and the 5 s log
+    thermalown::Frame(); // THERMAL: COOL YOUR OWN BODY (2026-12-24): on / off, the note and the 5 s log
     game::SetInPresent(true); // (SLOT GAME ACTIONS, game.cpp: a FrameUpdate the fallback drives from here queues no game action)
     stereo::OnPresent();
     game::SetInPresent(false);

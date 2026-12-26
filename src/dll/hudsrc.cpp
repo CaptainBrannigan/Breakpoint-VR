@@ -76,6 +76,11 @@ constexpr size_t kHudRowPresetExtra = 0x2C; // u32[5] per preset 'extra'
 constexpr uintptr_t kHudMgrPreset = 0x38;   // u32 the current preset L: 0 = Full, 4 = Custom (the per-element options' slot); 1-3 unnamed
 constexpr uintptr_t kHudMgrPreset2 = 0x40;  // u32 the second (enum B) preset
 constexpr uintptr_t kCamSnapshot = 0x5B5D8A0;     // the gameplay camera snapshot: position float4, right, forward (+0x20), up
+// THE GAME'S SHOWN DISTANCE (2026-12-25, measured live): the game's own numbers are 1.5x its world units. The user's binoculars read
+// 120 m / 120 m / 150 m where the camera / player positions and the game's own stored marker distance M+0x1DC all gave 80.0 / 80 /
+// 100 (`compass distance check`, camera == player to 0.1); a kill stat of 403 m at a compass 260. What the watch and the wrist pages
+// show is scaled to match; the mod's sorting and logs keep the world units.
+constexpr float kShownDistanceScale = 1.5f;
 constexpr uintptr_t kHudHeading = 0x55BAD98;      // the HUD compass heading, radians
 constexpr uintptr_t kNorthAxis = 0x454DFF0;       // the direction -> heading function's constant axis (static data; logged)
 constexpr uintptr_t kCapacityFn = 0x214A890;      // (item, slot): [ResolveHandle(item+0xD8)+0xC8] vt+0x38(slot), a u16
@@ -4553,6 +4558,42 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
             if (k.target.area)
                 dist = std::max(0.0f, dist - k.target.radius);
         }
+        // DISTANCE CHECK (2026-12-25, diagnostic; user: the binoculars said 118 m where the wrist compass said 89 m; a 403 m kill at a
+        // compass 260 m; 255 m by the binoculars at a compass ~160 m -- the mod's distances run ~1.3-1.6x short). Every 3 s and at
+        // each new target: the camera snapshot, the player entity (+0x20, doubles), the marker (M+0x10), its owner (+0x20), the
+        // distances from the camera and from the player, and the game's own M+0x1D8 / +0x1DC read now.
+        {
+            static unsigned long long nextCheck = 0;
+            static uintptr_t lastM = 0;
+            static int checks = 0;
+            const unsigned long long nowMs = GetTickCount64();
+            if ((nowMs >= nextCheck || k.target.M != lastM) && checks < 400)
+            {
+                ++checks;
+                nextCheck = nowMs + 3000;
+                lastM = k.target.M;
+                double pl[3] = {}, ow[3] = {};
+                const uintptr_t player = game::ReadGate().localPlayer;
+                const bool plOk = player && ReadBytes(player + 0x20, pl, sizeof(pl));
+                const bool owOk = k.target.owner >= 0x10000 && ReadBytes(k.target.owner + 0x20, ow, sizeof(ow));
+                float g3 = -1.0f, gH = -1.0f, mp[4] = {};
+                Read(k.target.M + 0x1D8, &g3);
+                Read(k.target.M + 0x1DC, &gH);
+                ReadBytes(k.target.M + 0x10, mp, sizeof(mp));
+                auto dh = [&](double ax, double ay, double bx, double by) { return std::sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)); };
+                auto d3 = [&](const double a[3], const float b[3]) {
+                    return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+                };
+                const double camD[3] = {cam[0], cam[1], cam[2]};
+                BPVR_LOG("compass distance check: target #%d %s%s | camera %.1f %.1f %.1f%s | player %s%.1f %.1f %.1f | marker M+0x10 %.1f %.1f %.1f (w %.3f) | "
+                         "owner %s%.1f %.1f %.1f | from the camera: flat %.1f, 3D %.1f m | from the player: flat %.1f, 3D %.1f m | the game's "
+                         "M+0x1DC %.1f / +0x1D8 %.1f | shown %.0f m%s",
+                         k.target.i, CatName(k.target.cat), k.target.area ? " (area)" : "", cam[0], cam[1], cam[2], haveCam ? "" : " (NOT READ)",
+                         plOk ? "" : "(not read) ", pl[0], pl[1], pl[2], mp[0], mp[1], mp[2], mp[3], owOk ? "" : "(none) ", ow[0], ow[1], ow[2],
+                         dh(cam[0], cam[1], pos[0], pos[1]), d3(camD, pos), plOk ? dh(pl[0], pl[1], pos[0], pos[1]) : -1.0,
+                         plOk ? d3(pl, pos) : -1.0, gH, g3, dist, k.target.area ? " (less the area's radius)" : "");
+            }
+        }
         const double w[3] = {pos[0], pos[1], pos[2]};
         float tp[3], tq[4];
         // (no camera snapshot: north from the target's point instead, as before -- a target always comes with north)
@@ -4560,7 +4601,7 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
         {
             s.compass.valid = true;
             vrhud::RigToOpenVrVec(tp, s.compass.target);
-            s.compass.distM = dist;
+            s.compass.distM = dist * kShownDistanceScale; // (the game's shown units)
             // LABELS (2026-12-16 evening; user: "We need a way to limit it to categories"): the category's name; the game's raw
             // kind number only for Other, still unnamed ("Other 0x2C"). (2026-12-17, THE SWIPE CYCLE) a pick adds its place in
             // the swipe order ("Ping 2/5"); Auto has no number (the mode line above it on the watch names the mode).
@@ -4576,7 +4617,8 @@ void CompassFrame(vrhud::Snapshot& s, unsigned long long now, bool wanted, int s
                 snprintf(place, sizeof(place), " %d/%d", j >= 0 ? j + 1 : 0, static_cast<int>(k.cycle.size()));
             }
             snprintf(s.compass.label, sizeof(s.compass.label), "%s%s%s", what, place, k.target.area ? " (area)" : "");
-            snprintf(note, sizeof(note), "%s: %s%s%s, %.0f m", k.picked ? "Picked" : autoName, what, place, k.target.area ? " (area)" : "", dist);
+            snprintf(note, sizeof(note), "%s: %s%s%s, %.0f m", k.picked ? "Picked" : autoName, what, place, k.target.area ? " (area)" : "",
+                     dist * kShownDistanceScale);
         }
         else
             snprintf(note, sizeof(note), "%s: %s at %.0f m (no tracking placement: stereo not running)", k.picked ? "Picked" : ModeName(mode),
@@ -5112,6 +5154,7 @@ void WristFrame(vrhud::Snapshot& s, unsigned long long now, bool weapon, bool st
                     m.dist = std::max(0.0f, m.dist - c.radius);
                 m.bearingDeg = std::atan2(dx, dy) * 57.29578f; // (clockwise from world +Y, north)
             }
+            m.dist *= kShownDistanceScale; // (2026-12-25: the game's shown units -- the markers page only displays it)
         }
     }
     if (report)

@@ -210,10 +210,25 @@ float Magnification()
 
 } // namespace
 
+std::atomic<float> g_ourFov{0.0f}; // (the field stereo.cpp wrote last: never taken back as the game's)
+
+void NoteOurFov(float vfovRad) { g_ourFov.store(vfovRad, std::memory_order_relaxed); }
+
 void NoteGameFov(float vfovRad)
 {
+    // (2026-12-25: with the render zoom our own field is in the game's range -- 4x of the eyes' ~100 deg is ~30 -- so a frame where
+    // the view still held ours from the last update must not become the zoom's reference: a feedback loop.)
+    if (std::fabs(vfovRad - g_ourFov.load(std::memory_order_relaxed)) < 0.001f)
+        return;
     if (std::isfinite(vfovRad) && vfovRad > 0.005f && vfovRad < 3.0f)
         g_fov.store(vfovRad, std::memory_order_relaxed);
+}
+
+float RenderZoom()
+{
+    if (settings::kBinoMethod != 0 || !g_active.load(std::memory_order_relaxed))
+        return 1.0f;
+    return Magnification();
 }
 
 void Frame(int inputSet)
@@ -268,8 +283,8 @@ bool Active() { return g_active.load(std::memory_order_relaxed); }
 
 void Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const vr::FrameStamp& stamp)
 {
-    if (!device || !context || !backBuffer || !stamp.valid || !stamp.stereo || !Active())
-        return;
+    if (!device || !context || !backBuffer || !stamp.valid || !stamp.stereo || !Active() || settings::kBinoMethod == 0)
+        return; // (Zoom method "In the render": the views' field narrowed instead -- RenderZoom)
     // Which eye is in which region (scopeview.cpp's): alternating eye = this frame's eye in sourceHalf; frame-sequential = the whole
     // frame; else both halves.
     int eyes[2], halves[2], n = 0;

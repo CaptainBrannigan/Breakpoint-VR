@@ -16,7 +16,10 @@
 //      walking, recentres and the capsule's turn never lag, only the hand's real movement does -- handed over as its offset in the
 //      controller's own frame, so it is the same in any frame; no overshoot, so no sway; clamped).
 // No game call, no game write: the stats are what the game itself reads through the player's stat object (game.cpp StatHook, the
-// copy of its vtable the mod already installs for the move speeds) -- observed, never changed.
+// copy of its vtable the mod already installs for the move speeds) -- observed, never changed. (2026-12-24, user: "This was my
+// original intention, I would prefer to use the game's stats") GunFrame also reads them itself from the stat table the game's getter
+// scans -- the player's stat object (game::PlayerStatObject), else the held item's own, else the raw firearm data -- so every gun has
+// its ADS time and recoil at once; reads only (weaponfeel.cpp's top comment).
 #include <cstdint>
 
 namespace bpvr::weaponfeel {
@@ -36,7 +39,7 @@ void NoteGameKick(float pitchDeg, float yawDeg);
 struct GunInfo
 {
     bool inHands = false;     // the game holds the gun on its in-hand weapon bone, first person, gun drive on
-    uintptr_t item = 0;       // the weapon item (FindGun), for the firearm data chain (read only)
+    uintptr_t item = 0;       // the weapon item (FindGun), for the firearm data chain and its stat table (read only)
     unsigned key = 0;         // WEAPON PROFILES' weapon key (0 = none)
     int hand = 1;             // the gun hand (0 left, 1 right)
     bool twoHanded = false;

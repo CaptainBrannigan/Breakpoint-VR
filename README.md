@@ -1158,6 +1158,13 @@ Left column, Night vision and NVG profile. In the game, d-pad right lowers the g
     game's own thermal pass; new, untested).
   - "Lens Only Thermal(Faked)" keeps normal vision and draws the thermal palette inside the lenses only. It follows
     brightness, not heat.
+  - "Thermal look" white / black hot was reviewed offline (2026-12-24) and the patch is correct. Expect a mostly grey image with
+    warm things brighter (black hot: darker), and a vignette that stays fixed inside that pass.
+  - **"Thermal: cool your own body"** (default on; new 2026-12-24, untested): in real thermal (not the faked one), your own
+    arms, gun and gear stop glowing right in front of your eyes. Heat within "Thermal cool: within" (default 1.0 m) of the eye
+    is turned down to "Thermal cool: keep" (default 25%; 0 = cold, 100 = the game's), fading back to full heat over the next
+    25 cm. "Thermal cool: which": **Characters only** (default: your body and gear, and anyone else that close) or
+    **Everything near** (walls and cover that close too). First person only.
 - "Swap the lens eyes" and "Lens stencil bit" are for when a hole shows in the wrong eye or lighting breaks inside
   the holes.
 
@@ -1193,7 +1200,10 @@ Right column, Reload.
 - Bring it to the magwell: it turns in from "Magazine turns in from", locks on at "Locks onto the magwell at" and
   seats within "Seats within".
 - "No game reload animation": the game's reload animation is dropped at its source; the reload itself (ammo,
-  replication) still runs and ends when the magazine seats.
+  replication) still runs and ends when the magazine seats. (2026-12-24: skipped for the one reload "Learn this gun's reload" is
+  armed for, so that reload plays the game's animation. X never had the drop.)
+- A gun with a learnt reload (below) slides its new magazine in along the game's own path in the last cm before the seat,
+  instead of the straight magwell line (within the same magazine ranges, from the side the game's magazine came in from).
 - "Block automatic reload on empty" (default on; works in every profile, not in a vehicle or a menu): the game no longer
   reloads by itself when the gun runs dry. It reloads when you ask: X (or a pad / grip slot reload action) or the manual
   reload. While the gun in your hands is empty the trigger is held back from the game (the game reads a trigger pull on an
@@ -1204,6 +1214,25 @@ Right column, Reload.
   empty reload must be racked (or the AR's bolt catch pressed) before the gun fires. The AK's magazine rocks in. A belt-fed's
   cover opens and its belt goes on the tray. The gun reacts to pulls, pushes and slams. Optional WAV sounds go in
   `bpvr_sounds\`.
+- **Learn this gun's reload** (2026-12-24, untested; see Versions): press it with the gun in your hands, then X. That one reload plays
+  the game's own animation, and the mod saves what the gun's parts did and which sounds played (`bpvr_reload_profiles.txt`). After
+  that, the gun's mechanism uses its own handle travel, bolt and feed cover angle, its magazine slides in along the game's path,
+  and "Mechanism sound source: Game's (learnt)" plays the game's own reload sounds for its steps.
+- **Learn reloads automatically** (on, 2026-12-25): a gun with no learnt reload learns its next one by itself (that reload plays the
+  game's animation once, and its sounds are assigned to steps). A reload on an EMPTY gun is the one that counts: a partial reload's
+  profile is used only until the gun's first empty reload, which replaces it and is never replaced by a partial one. Once a gun is
+  learnt from empty, its reload animation never plays again, whatever starts the reload (the manual reload or X). Profiles learnt
+  before this have no empty / partial mark, so each gun learns once more on its next empty reload.
+- **Grip boxes turn with their part** (2026-12-25): the feed cover's box turns with the cover as it opens (its offset too).
+- **Night vision in the rendered scope** (2026-12-25): with "Night vision only through the lenses" on, the rendered scope (Scope
+  render) gets the whole night vision effect, not the lens circles (those are the eyes'). Thermal in the scope is unchanged.
+- **Hip slots ride the thighs** (2026-12-25): each hip slot pivots about its thigh's root as the thigh swings forward or back
+  (crouching, stepping), turning with it; standing it sits where it was tuned.
+- **The gun's sounds** (2026-12-25): at the bottom of the Reload section, for the gun in your hands. **Sound** picks one of its
+  learnt sounds (the note: how many there are, its id, when it played in the learnt reload, and which other number is the same
+  sound). **Play this sound** plays it (the game's own sound, even with "Mechanism sounds" off). **Its reload step** sets what it
+  is for (Not mapped, Magazine out / in, Handle back / forward, Bolt release / lock, Cover open / close, Belt grab / place), saved
+  to the gun's profile at once. A step with no sound of its own borrows another learnt gun's (the same kind first).
 
 ### Grip Slots
 
@@ -2110,6 +2139,88 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
 
 ## Versions
 
+### Learn this gun's reload, and the game's own reload sounds (2026-12-24, untested)
+User: "Can you view the data of reload animations, to see if they have some sort of system for playing sounds themselves, or even
+seeing what gun bones are modified and how so we can create a default profile for each without making them generic? We could even
+use the magazine transforms as our 'automatic slide into magwell'". Built with build.ps1, 0 warnings; not deployed, not tested.
+- **What was found** (offline; FUNCTION_MAP "Learn this gun's reload"): the game's reload animations play their sounds themselves.
+  Each clip carries timed events; an audio event holds a Wwise sound id. The gun's moving parts are its own bones (charging handle,
+  bolt carrier / slide, feed cover, belt links, magazine), so a gun's real handle travel, cover angle and magazine path can be
+  measured from its own reload.
+- **Learning a gun** (Weapons column, Reload, with "Weapon mechanics" on): hold the gun, press **"Learn this gun's reload"** (its
+  note: "armed: press X to reload once with the game's animation"), then press **X**. That one reload plays the game's own
+  animation, even with "No game reload animation" on. The mod watches it: every frame of the gun's handle, bolt carrier, feed cover,
+  belt and magazine, and every sound the animation plays. When the reload ends (at most 6 s) the result is saved for that gun in
+  `bpvr_reload_profiles.txt` next to the DLL. That file is plain text, one block per gun, and is loaded when the game starts. Press
+  the button again to disarm; it also disarms after 2 minutes. Learning a gun again replaces its block; delete a block to forget it.
+  (Pulling the magazine instead of pressing X also works, but the animation then plays over your hand's reload and the magazine
+  path is not learnt.)
+- **What a learnt gun does differently:**
+  - **Sounds:** new row **"Mechanism sound source"**: **Game's (learnt)** (default) / WAV files / Off. With Game's, each mechanism
+    step (magazine out, magazine in, handle back / forward, bolt release, cover open / shut, belt) plays the game's own sound that
+    the learnt reload played at that moment. A step with no learnt sound still plays its WAV. "Mechanism sounds" is still the on /
+    off for both; its saved setting is kept. The game's sounds are not positioned at the gun and "Mechanism sound volume" does not
+    change them (that row is for the WAVs).
+  - **Handle / slide travel, the bolt's locked-back place and the feed cover's open angle** are the gun's own instead of the
+    built-in AR 7 / AK 9 / belt 8 / pistol 3.5 cm and the "Feed cover opens to" angle. "Handle / bolt travel" still scales the
+    travel. The "Weapon mechanics" note says "(learnt)".
+  - **The magazine slides in along the game's own path.** Inside your "Magazine range" / "Magazine lock range" (the same pull-in
+    as the straight line: no wider), and only when your hand comes from the side the game's magazine came in from, the magazine in
+    your hand is drawn on the path the game's animation used, with its turn. An AK's rock-in comes from its own animation then,
+    instead of the "AK magazine rock-in" estimate. A gun with no learnt path keeps the straight magwell line.
+  - (2026-12-24 review fixes) The recording starts once the mod's own handle / bolt positions are off the gun (the first few
+    hundredths of a second are skipped; the log says "recording kept from"), so an empty AR's locked bolt is the game's. A reload
+    cut off by third person, a menu or a cutscene is not saved ("interrupted"); press the button again.
+- **The one new game call** (you allowed it): the game's own 2D sound play, made only from the game's frame callback. Before the
+  first call the mod checks that function matches the analysed game build. If it doesn't match, or a call ever fails, the game's
+  sounds are turned off for the session (logged) and the WAVs play instead.
+- **Test** (bpvr.log lines start with "reload learn"):
+  1. Weapon mechanics on, first person, an M4. Press "Learn this gun's reload", then X. Does the game's own reload animation play?
+     The log says "ARMED", "LET THROUGH to be learnt", "RECORDING", then "LEARNT -> bpvr_reload_profiles.txt" with a summary, then
+     one line per sound. Copy the "the animation event queue (comp+0x130)" line too: it says where the sounds were seen.
+  2. Open `bpvr_reload_profiles.txt`: is there a block for the gun with a handle travel near 7 cm, a magazine path and some
+     sounds? `bpvr_reload_learn_last.txt` has every frame of the recording.
+  3. Pull the magazine and seat a new one (manual reload): do you hear the game's magazine sounds? The log says "game sound 0x...
+     posted through GRB.exe+10E3B00 ... returned ...". Rack the handle: the game's handle sound?
+  4. Slide the new magazine in slowly from below: does it follow a smooth path into the magwell?
+  5. Learn an AK. Does the magazine rock in by itself on the way in? Learn a pistol, then a belt-fed. Are their slide travel and
+     feed cover angle right?
+  6. Set "Mechanism sound source" to WAV files, then Off: the WAVs, then nothing.
+  - Then copy bpvr.log, bpvr_reload_profiles.txt and bpvr_reload_learn_last.txt.
+
+### Thermal: cool your own body (2026-12-24, untested)
+User: "Thermal: the player's own heat glow ... go ahead".
+- **What was found** (offline, all the material shaders the game made in a thermal session): the game's thermal heat is not a
+  per-object value anywhere in memory. Every material shader that draws the scene's surfaces writes its heat with one instruction
+  ("thermal on? heat : colour"), and the heat comes from the material itself, so your body and anyone else's are the same
+  shader with the same heat. What is different is the distance: your arms, gun and gear are the only things within about a metre
+  of your eye.
+- **What it does:** while the game's real thermal is on (not "Lens Only Thermal(Faked)"), in first person, each such draw is
+  made with a patched copy of its shader that turns the heat down per pixel near the eye: to "keep" within "within", back to the
+  game's heat over the next 25 cm. The colour path (thermal off) is untouched. Copies are made in the background the first time
+  a shader is drawn in thermal (a frame or two show the game's heat meanwhile); the game's shader is put back right after each
+  draw. It also works with the goggles' lens holes on. No game calls and no game memory written: D3D only.
+- Checked offline: the mod's patch code was run over the 600 collected thermal shaders: 468 surface (G-buffer) shaders patched, every
+  one byte-identical to the prototype patch that D3D11 accepted and fxc disassembled.
+- **New dashboard rows** (left column, "Night vision", under "Thermal look"; new keys; the last three only while it is on):
+  - "Thermal: cool your own body" (default **on**). Its note: draws cooled in the last 5 s, or what it waits for.
+  - "Thermal cool: within" (default 1.0 m, 0.2 to 3.0).
+  - "Thermal cool: keep" (default 25%: the share of heat kept; 0 = cold, 100 = the game's).
+  - "Thermal cool: which": **Characters only** (default; drawn with a character's vertex shader) / **Everything near**.
+- Also: the white hot / black hot "Thermal look" patch was reviewed offline and is correct -- expect a mostly grey image with warm
+  things brighter, and a fixed vignette inside that pass.
+- **Test** (bpvr.log lines start with "thermal own"):
+  1. Thermal on, first person, defaults. Look at your hands and gun: are they dark / dim now, and other soldiers still bright?
+     The log says "thermal own: ON", then once per shader "COOLED near the eye", then a 5 s line with draws cooled.
+  2. "keep" 0% and 100%: cold vs the game's glow (100% should look exactly like the setting off).
+  3. "within" 0.5 m and 2.0 m: does the cool zone end where expected? Walk up to another soldier: within "within" they cool too.
+  4. If the gun still glows with "Characters only", try **Everything near**: the 5 s line's "character VS / world" counts say how
+     the gun is drawn. Press your face to a warm wall with Everything near: it should cool.
+  5. Goggles lowered, lens holes on: still cooled? Third person: unchanged (the game's heat)?
+  6. Any glow left on your own gear (a visor, see-through parts)? Those may be forward-drawn shaders, which this leaves alone --
+     copy the log.
+  - Then copy bpvr.log.
+
 ### Glass shader: Faded fixed, night vision fixed (2026-12-24; live: works)
 Live test: "All glass" + Hidden worked ("All glass did hide any visible glass"); Faded changed nothing; after night vision the glass
 was never changed again.
@@ -2298,9 +2409,19 @@ build.ps1 (0 warnings) and copied beside the game as dxgi.dll.feature-weapon-wei
   calibration and the grab tests still read your real controllers. With "ADS when the sights line up", ADS is held for 0.4 s after
   each kick, so recoil doesn't drop you out of it.
 - **Weight per gun (0 light .. 1 heavy):** from the game's own aim-down-sights time stat, which is the core of "Handling" (0.15 s
-  gives 0, 0.45 s gives 1). The mod sees that stat only when the game reads it, which happens at the game's ADS. Until then, or with
+  gives 0, 0.45 s gives 1). The mod saw that stat only when the game read it, at the game's ADS (until 2026-12-24: see the next
+  bullet). Until then, or with
   "Weight from" = Gun length, the weight comes from the gun's length (0.45 m gives 0, 1.20 m gives 1). A pistol is at most 0.1.
   "Weight (this gun)" in Weapon profile multiplies it.
+- **(2026-12-24) The game's own stats, read at once** (user: "This was my original intention, I would prefer to use the game's
+  stats"). With "ADS when the sights line up" the game almost never read the ADS time itself, so every gun used its length. The
+  mod now reads each gun's ADS time and recoil (vertical, right, left, multiplier) from the game's stat table, the same table the
+  game's own stat getter reads, every 0.25 s and on a weapon change. It reads the player's stat table first (the current gun,
+  attachments included), then the gun's own stat table, then the gun's base firearm data. Nothing is called or written. So the
+  weight comes from the ADS time for every gun, and "Recoil from: Game's recoil stats" has the values before the first shot.
+  The length is used only when no ADS time is found. The note says where the weight came from, e.g. "ADS time 0.32 s (stat
+  table)". When the game reads a stat itself, its value is used, and the log compares it with the read ("weapon feel: scan ...
+  vs the game's read ..."). Each gun's reads are logged once ("weapon feel stat read: ...").
 - **The testing alternatives (each its own row; defaults are moderate):**
   1. **Lag behind the hand** (1.0 x): the gun follows your weapon controller through a critically damped spring. It runs at
      12 Hz for a light gun and 4 Hz for a heavy one, and the setting scales that time. It never overshoots, so there is no sway.
@@ -2588,6 +2709,12 @@ kept its normal view, so nothing looked zoomed.
     own binoculars action, as the d-pad sends); lowering a hand closes binoculars opened this way. D-pad-opened ones are left alone.
 - The picture is your eyes' own pixels magnified (the magnified optic's way, no second render), so it softens at high zoom; the HUD
   is magnified with it.
+- **(2026-12-25) "Zoom method"**, user: "The hud of the binoculars is cut off on the sides" -> "try keeping the hud unzoomed first":
+  - "In the render (HUD stays whole)" (the default): the game renders the narrower field itself, so the zoom is sharp, the markers
+    sit on their targets, and the HUD is drawn afterwards at its normal size. No extra cost.
+  - "Magnify the picture": the first version above.
+  - Test: binoculars up on the default. The HUD should be whole and normal-sized while the scene zooms; the game's zoom steps still
+    work. If anything shifts (the HUD's per-eye placement, VRS, shadows at the edges), switch to "Magnify the picture" and compare.
 - Test: press d-pad down. Expect `binoculars: UP` and `binoculars: first draw`; the view zooms to the Magnification row's value.
   Look around and mark a target; use the game's zoom steps (`binoculars: zoom -> ...`); turn on the gesture and raise both
   controllers to your eyes (`binoculars: gesture -- ...`), then lower one.
@@ -3001,6 +3128,10 @@ rows as before in **InGame Hud Screens** (wrist screen and "Screens: the game's 
   RB button -- looked at or not.
 - **Hide those parts in the view:** the elements of the pages that are on (and the RB menu) are simply not drawn in your eyes
   any more (no copying the scene back, so nothing can freeze or flicker). "Whole HUD" only shows, it never hides.
+- **Hide them from their first frame** (on, 2026-12-25): when a hidden part changes (the ammo count, a new status line), the game
+  draws it from a fresh buffer; it used to appear in your eyes for a few frames before the mod recognised it. Now each new draw is
+  checked against the game's own draw lists as it happens and left out at once. Turn it off to compare; the log's
+  `first-draw matching` line counts what it caught.
 - The picture goes from the game's graphics card side to the VR HUD's without a CPU read-back (a shared texture), up to every
   frame while the screen shows.
 

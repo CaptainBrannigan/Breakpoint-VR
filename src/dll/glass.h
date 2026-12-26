@@ -36,6 +36,9 @@ void NoteVertexShader(const void* code, size_t size, ID3D11VertexShader* vs);
 ID3D11PixelShader* ForDraw(ID3D11DeviceContext* c, void* vs, void* ps, char kind);
 // hudeye.cpp: a draw on the NVG lens cut's own path with a candidate (left as the game's; counted).
 void NoteSkippedNvgDraw(void* ps);
+// (2026-12-24, THERMAL: COOL YOUR OWN BODY -- thermalown.cpp's "Characters only") vs is a character vertex shader (reads
+// cb_g_Pass row 81, noted at its creation whatever the glass setting). Any thread, lock-free.
+bool IsCharacterVs(void* vs);
 void Frame(); // at Present: the 5 s log, the dashboard note
 
 } // namespace bpvr::glass

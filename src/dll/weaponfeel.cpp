@@ -11,9 +11,17 @@
 //   +5B14548 / +5B14550 horizontal recoil right / left (deg; yaw = rand x R - rand x L)
 //   +5B14540 the overall recoil multiplier
 //   +5B145C0 the aim-down-sights time (s; x 30000 game ticks for the aim-state timer GRB.exe+3659AC0) -- the core of "handling"
-//   +5B145C8 the weapon's base value fed into it; +5B145B0 the ADS zoom rate
+//   +5B145C8 (corrected 2026-12-24: the optic zoom record's split, not a "base value" of the aim time); +5B145B0 the ADS zoom rate
 // Which UI bar the game calls "Handling" is set in data (enum 1/2 inferred, medium confidence): the census below logs what the
 // stat object is asked, so one session settles it.
+// (2026-12-24, the game's own stats read from the table; user: "This was my original intention, I would prefer to use the game's
+// stats".) With ADS from alignment the game itself almost never reads the ADS time, so every gun fell back to its length. Now GunFrame
+// reads the stats the way the game's own getter does (GRB.exe+26DA450 -> GRB.exe+263AA60: the stat object's float table at +0x160,
+// count u16 +0x16A, guarded by the lock word +0x150; analysis\weaponstat_*.txt), every 250 ms per weapon and on a weapon change,
+// from (A) the player's stat object (game.cpp's, the one StatHook wraps: the current weapon's values, base + attachments), else (B)
+// the held item's own stat object (item+0xD8 -> S, S+0xC8 -> X, X+0xA0 -> SO), else (C) the raw firearm data (base only: F+0x3E4 the
+// ADS time, RP+0x7C / +0x80 / +0x84 the vertical / right / left recoil, the multiplier RP+0x108 when RP+0x10D is set, else F+0x3AC).
+// Reads only: no game call, no write. The game's own read (OnStat) still wins while it is fresh, and is compared with the scan in the log.
 
 #include "weaponfeel.h"
 
@@ -33,6 +41,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 
@@ -79,6 +88,13 @@ std::atomic<unsigned> g_curKey{0};
 std::atomic<float> g_curStat[kStatCount];
 std::atomic<bool> g_curHave[kStatCount];
 std::atomic<long long> g_kickReads{0}; // the vertical recoil read: AddKick ran (a shot), the secondary shot signal
+// (2026-12-24, the stats from the table) Where g_curStat[k] came from: 'A' / 'B' / 'C' the scan's path, 'G' the game's own read,
+// 0 seen before (this weapon key's entry) or none. The scan's last value per stat, for OnStat's comparison; when the game last read it.
+std::atomic<char> g_curSrc[kStatCount];
+std::atomic<float> g_scanVal[kStatCount];
+std::atomic<bool> g_scanHave[kStatCount];
+std::atomic<char> g_scanPath[kStatCount];
+std::atomic<unsigned long long> g_gameReadMs[kStatCount];
 
 // ---- the census: every distinct descriptor the player's stat object is asked while the feel is on ----
 constexpr int kCensusSlots = 128;
@@ -306,6 +322,296 @@ void FirearmChain(uintptr_t item, unsigned key)
 
 float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
+// ---- (2026-12-24) THE GAME'S OWN STATS, READ FROM THE STAT TABLE (reads only; see the top comment) ----
+constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
+constexpr int kScanN = 5;
+constexpr StatId kScanId[kScanN] = {kAimTime, kRecoilVert, kRecoilRight, kRecoilLeft, kRecoilMult}; // (the log's order: ADS V R L mult)
+
+// One descriptor's value in a stat object's float table, as the game's getter GRB.exe+263AA60 finds it: the lock word obj+0x150 (a
+// writer holds it while (lock & 0x7FF00000) != 0: skipped, tried again next time), the entry pointers arr = [obj+0x160], n = u16
+// [obj+0x16A]; each entry: +0 the descriptor, +8 the float; the first non-null entry with desc. Missing = not found (the game returns
+// 0.0 then: missing here, never 0) or not finite. The lock word is read again after the scan (a writer in between: discarded).
+// (2026-12-24, review) Three answers, not two: Locked (a writer holds the table, or it could not be read -- a table being rebuilt on a
+// weapon or attachment change) is kept apart from Missing, so ReadGunStats holds that stat for this read instead of taking it from
+// the next path (B, or C's base value without attachments) for 250 ms.
+enum class Scan
+{
+    Found,
+    Missing,
+    Locked
+};
+Scan ScanStat(uintptr_t obj, uintptr_t desc, float* value, unsigned* count = nullptr)
+{
+    if (count)
+        *count = 0;
+    if (!obj || !desc)
+        return Scan::Missing;
+    uint32_t lock = 0;
+    uintptr_t arr = 0;
+    uint16_t n = 0;
+    if (!Read(obj + 0x150, &lock) || (lock & 0x7FF00000u) || !Read(obj + 0x160, &arr) || !Read(obj + 0x16A, &n))
+        return Scan::Locked;
+    if (count)
+        *count = n;
+    if (n == 0)
+        return Scan::Missing;
+    if (n >= 1024 || arr < 0x10000)
+        return Scan::Locked;
+    uintptr_t ptrs[1024];
+    if (!ReadBytes(arr, ptrs, n * sizeof(uintptr_t)))
+        return Scan::Locked;
+    bool found = false, unreadable = false;
+    float v = 0.0f;
+    for (unsigned i = 0; i < n && !found; ++i)
+    {
+        if (!ptrs[i])
+            continue;
+        uintptr_t d = 0;
+        if (!Read(ptrs[i], &d))
+        {
+            unreadable = true;
+            continue;
+        }
+        if (d != desc)
+            continue;
+        found = Read(ptrs[i] + 8, &v);
+        if (!found)
+            unreadable = true;
+    }
+    if (!Read(obj + 0x150, &lock) || (lock & 0x7FF00000u))
+        return Scan::Locked;
+    if (!found)
+        return unreadable ? Scan::Locked : Scan::Missing;
+    if (!std::isfinite(v))
+        return Scan::Missing;
+    *value = v;
+    return Scan::Found;
+}
+
+// The sane range per scanned stat (kScanId's order): the ADS time in seconds, recoil in degrees, the multiplier.
+bool ScanSane(int i, float v)
+{
+    if (!std::isfinite(v))
+        return false;
+    switch (i)
+    {
+    case 0:
+        return v >= 0.03f && v <= 3.0f;
+    case 1:
+        return v >= 0.0f && v < 20.0f;
+    case 2:
+    case 3:
+        return std::fabs(v) < 20.0f;
+    default:
+        return v >= 0.01f && v <= 10.0f;
+    }
+}
+
+const char* SrcName(char c)
+{
+    switch (c)
+    {
+    case 'A':
+        return "stat table";
+    case 'B':
+        return "the gun's stat table";
+    case 'C':
+        return "firearm data";
+    case 'G':
+        return "the game's read";
+    default:
+        return "seen before";
+    }
+}
+
+// One read of every path (for the choice and the log).
+struct StatRead
+{
+    uintptr_t item = 0, S = 0, X = 0, SO = 0, chr = 0, F = 0, RP = 0;
+    unsigned vtX = 0, vtSO = 0, nSO = 0, nChr = 0, flag10D = 0;
+    int stateX = -1; // (-1: not read)
+    float so[kScanN], ch[kScanN], c[kScanN];
+    float f3E4 = kNaN, f3AC = kNaN, rp7C = kNaN, rp80 = kNaN, rp84 = kNaN, rp108 = kNaN;
+    float used[kScanN];
+    char path[kScanN] = {};
+    bool chLock[kScanN] = {}, soLock[kScanN] = {}; // (2026-12-24, review) that object's table was locked or unreadable for the stat
+    bool held[kScanN] = {};                        // the path to use was locked: the stat is left as it was for this read
+};
+
+unsigned RelVt(uintptr_t vt) { return vt >= Base() && vt < Base() + 0x8000000 ? static_cast<unsigned>(vt - Base()) : 0u; }
+
+// The game thread (GunFrame). preferItem: just after a weapon change the player's stat object may still hold the previous weapon's
+// table for a few frames, so the held item's own (B) goes first then.
+void ReadGunStats(uintptr_t item, bool preferItem, StatRead* r)
+{
+    for (int i = 0; i < kScanN; ++i)
+        r->so[i] = r->ch[i] = r->c[i] = r->used[i] = kNaN;
+    r->item = item;
+    uintptr_t desc[kScanN];
+    for (int i = 0; i < kScanN; ++i)
+        desc[i] = g_desc[kScanId[i]].load(std::memory_order_relaxed);
+    // (A) the player's stat object
+    r->chr = game::PlayerStatObject();
+    if (r->chr)
+        for (int i = 0; i < kScanN; ++i)
+        {
+            float v = 0.0f;
+            unsigned n = 0;
+            const Scan s = ScanStat(r->chr, desc[i], &v, &n);
+            if (s == Scan::Found)
+                r->ch[i] = v;
+            r->chLock[i] = s == Scan::Locked;
+            if (n)
+                r->nChr = n;
+        }
+    // (B) the item's own: S = Resolve(item+0xD8) (vtable GRB.exe+4877FD0), X = [S+0xC8] (vtable GRB.exe+4880608), SO = [X+0xA0]
+    // (vtable GRB.exe+4886730, or GRB.exe+48869C0 / GRB.exe+488D230 with the same table; any other: not scanned)
+    r->S = item ? Resolve(item + 0xD8) : 0;
+    uintptr_t vt = 0;
+    if (r->S && Read(r->S + 0xC8, &r->X) && r->X >= 0x10000)
+    {
+        if (Read(r->X, &vt))
+            r->vtX = RelVt(vt);
+        Read(r->X + 0xD0, &r->stateX);
+        if (Read(r->X + 0xA0, &r->SO) && r->SO >= 0x10000 && Read(r->SO, &vt))
+        {
+            r->vtSO = RelVt(vt);
+            if (r->vtSO == 0x4886730 || r->vtSO == 0x48869C0 || r->vtSO == 0x488D230)
+                for (int i = 0; i < kScanN; ++i)
+                {
+                    float v = 0.0f;
+                    unsigned n = 0;
+                    const Scan s = ScanStat(r->SO, desc[i], &v, &n);
+                    if (s == Scan::Found)
+                        r->so[i] = v;
+                    r->soLock[i] = s == Scan::Locked;
+                    if (n)
+                        r->nSO = n;
+                }
+        }
+        else if (r->SO < 0x10000)
+            r->SO = 0;
+    }
+    else
+        r->X = 0;
+    // (C) the raw firearm data (base only): F = Resolve(S+0x80), RP = Resolve(F+0x290)
+    r->F = r->S ? Resolve(r->S + 0x80) : 0;
+    r->RP = r->F ? Resolve(r->F + 0x290) : 0;
+    if (r->F)
+    {
+        Read(r->F + 0x3E4, &r->f3E4);
+        Read(r->F + 0x3AC, &r->f3AC);
+    }
+    unsigned char flag = 0;
+    if (r->RP)
+    {
+        Read(r->RP + 0x7C, &r->rp7C);
+        Read(r->RP + 0x80, &r->rp80);
+        Read(r->RP + 0x84, &r->rp84);
+        Read(r->RP + 0x108, &r->rp108);
+        if (Read(r->RP + 0x10D, &flag))
+            r->flag10D = flag;
+    }
+    r->c[0] = r->f3E4;
+    r->c[1] = r->rp7C;
+    r->c[2] = r->rp80;
+    r->c[3] = r->rp84;
+    r->c[4] = r->RP ? (flag ? r->rp108 : r->f3AC) : kNaN;
+    // the choice per stat: A, else B, else C (B first just after a weapon change); each only when present and sane. (2026-12-24,
+    // review) A path whose table is locked (being rebuilt) stops the choice there: the stat is held as it was for this read (FileGunStats
+    // leaves it, the next 250 ms read tries again) instead of falling through to the next path's value for 250 ms.
+    for (int i = 0; i < kScanN; ++i)
+    {
+        const float* src[3] = {r->ch, r->so, r->c};
+        const bool* locked[3] = {r->chLock, r->soLock, nullptr};
+        const char names[3] = {'A', 'B', 'C'};
+        const int order[3] = {preferItem ? 1 : 0, preferItem ? 0 : 1, 2};
+        for (const int o : order)
+        {
+            if (ScanSane(i, src[o][i]))
+            {
+                r->used[i] = src[o][i];
+                r->path[i] = names[o];
+                break;
+            }
+            if (locked[o] && locked[o][i])
+            {
+                r->held[i] = true;
+                break;
+            }
+        }
+    }
+}
+
+// Files the read for this weapon key: the current stats (unless the game read that stat itself within the last 250 ms -- its value
+// is the authoritative one and stays) and the key's entry. A stat found nowhere is left as it was; a held one (its table locked)
+// is not touched at all.
+void FileGunStats(unsigned key, const StatRead& r)
+{
+    const unsigned long long now = NowMs();
+    std::lock_guard<std::mutex> lock(g_statsMutex);
+    WeaponStats* w = key ? &g_stats[key] : nullptr;
+    for (int i = 0; i < kScanN; ++i)
+    {
+        const int k = kScanId[i];
+        if (r.held[i])
+            continue;
+        if (!r.path[i])
+        {
+            g_scanHave[k].store(false, std::memory_order_relaxed);
+            continue;
+        }
+        g_scanVal[k].store(r.used[i], std::memory_order_relaxed);
+        g_scanPath[k].store(r.path[i], std::memory_order_relaxed);
+        g_scanHave[k].store(true, std::memory_order_relaxed);
+        const unsigned long long game = g_gameReadMs[k].load(std::memory_order_relaxed);
+        if (game && now - game < 250 && g_curSrc[k].load(std::memory_order_relaxed) == 'G')
+            continue;
+        g_curStat[k].store(r.used[i], std::memory_order_relaxed);
+        g_curHave[k].store(true, std::memory_order_relaxed);
+        g_curSrc[k].store(r.path[i], std::memory_order_relaxed);
+        if (w)
+        {
+            w->v[k] = r.used[i];
+            w->have[k] = true;
+        }
+    }
+}
+
+// Once per weapon key, and again when a used value moves by more than 1% (or one appears / goes); capped.
+void LogGunStats(unsigned key, const StatRead& r, float weight)
+{
+    static int logs = 0;
+    static std::map<unsigned, StatRead> logged;
+    if (logs >= 200)
+        return;
+    for (int i = 0; i < kScanN; ++i)
+        if (r.held[i])
+            return; // (2026-12-24, review) a read with a locked table is not compared or logged; the next one is
+
+    const auto it = logged.find(key);
+    bool changed = it == logged.end();
+    for (int i = 0; i < kScanN && !changed; ++i)
+    {
+        const float a = it->second.used[i], b = r.used[i];
+        if (std::isfinite(a) != std::isfinite(b))
+            changed = true;
+        else if (std::isfinite(a) && std::fabs(a - b) > 0.01f * std::max(std::fabs(a), std::fabs(b)))
+            changed = true;
+    }
+    if (!changed)
+        return;
+    logged[key] = r;
+    ++logs;
+    auto p = [](uintptr_t v) { return reinterpret_cast<void*>(v); };
+    BPVR_LOG("weapon feel stat read: item %p S %p X %p (vt GRB.exe+%X, expect 4880608) SO %p (vt GRB.exe+%X) n=%u state(X+0xD0)=%d | SO: ADS %.3f V %.3f "
+             "R %.3f L %.3f mult %.3f | char %p n=%u: ADS %.3f V %.3f R %.3f L %.3f mult %.3f | F %p +3E4 %.3f +3AC %.3f RP %p +7C %.3f +80 %.3f +84 "
+             "%.3f +108 %.3f flag10D %u -> used: ADS %.3f (path %c) weight %.2f",
+             p(r.item), p(r.S), p(r.X), r.vtX, p(r.SO), r.vtSO, r.nSO, r.stateX, r.so[0], r.so[1], r.so[2], r.so[3], r.so[4], p(r.chr), r.nChr,
+             r.ch[0], r.ch[1], r.ch[2], r.ch[3], r.ch[4], p(r.F), r.f3E4, r.f3AC, p(r.RP), r.rp7C, r.rp80, r.rp84, r.rp108, r.flag10D, r.used[0],
+             r.path[0] ? r.path[0] : '-', weight);
+}
+
 // ---- the solve's own state (one thread: ApplyPoseEdits under g_ikMutex) ----
 // The exact critically damped step toward 0 (x the error, v its rate; the target held for dt): no overshoot from rest or a ramp.
 void Cd(float& x, float& v, float omega, float dt)
@@ -424,6 +730,30 @@ void OnStat(uintptr_t desc, float value, uintptr_t ret)
         const unsigned key = g_curKey.load(std::memory_order_relaxed);
         g_curStat[k].store(value, std::memory_order_relaxed);
         g_curHave[k].store(true, std::memory_order_relaxed);
+        // (2026-12-24, the stats from the table) The game's own read wins over the scan while fresh (FileGunStats leaves it for
+        // 250 ms); the ADS time and the vertical recoil are compared with the scan's last value: once per weapon and stat, and on a
+        // mismatch over 1% (at most once a second); capped.
+        g_curSrc[k].store('G', std::memory_order_relaxed);
+        const unsigned long long nowMs = NowMs();
+        g_gameReadMs[k].store(nowMs, std::memory_order_relaxed);
+        if ((k == kAimTime || k == kRecoilVert) && g_scanHave[k].load(std::memory_order_relaxed))
+        {
+            static std::atomic<int> cmpLogs{0};
+            static std::atomic<unsigned> cmpKey[2];
+            static std::atomic<unsigned long long> nextMismatch{0};
+            const int slot = k == kAimTime ? 0 : 1;
+            const float scan = g_scanVal[k].load(std::memory_order_relaxed);
+            const bool mismatch = std::fabs(scan - value) > 0.01f * std::max(std::fabs(scan), std::fabs(value));
+            const bool first = cmpKey[slot].exchange(key, std::memory_order_relaxed) != key;
+            if (cmpLogs.load(std::memory_order_relaxed) < 40 && (first || (mismatch && nowMs >= nextMismatch.load(std::memory_order_relaxed))))
+            {
+                if (mismatch)
+                    nextMismatch.store(nowMs + 1000, std::memory_order_relaxed);
+                const int n = cmpLogs.fetch_add(1, std::memory_order_relaxed) + 1;
+                BPVR_LOG("weapon feel: scan %.4f vs the game's read %.4f (desc GRB.exe+%X, path %c)%s", scan, value, static_cast<unsigned>(kStatGlobal[k]),
+                         g_scanPath[k].load(std::memory_order_relaxed), n == 40 ? " -- the last of these lines this session" : "");
+            }
+        }
         if (key)
         {
             std::lock_guard<std::mutex> lock(g_statsMutex);
@@ -536,12 +866,39 @@ void GunFrame(const GunInfo& g)
         {
             g_curStat[k].store(seen.v[k], std::memory_order_relaxed);
             g_curHave[k].store(seen.have[k], std::memory_order_relaxed);
+            g_curSrc[k].store(0, std::memory_order_relaxed);
+            g_scanHave[k].store(false, std::memory_order_relaxed);
         }
     }
     if (!on)
     {
         snprintf(settings::gWeaponFeelNote, sizeof(settings::gWeaponFeelNote), "%s", settings::kWeaponFeel ? "Third Person: off" : "off");
         return;
+    }
+    // (2026-12-24) THE GAME'S OWN STATS, READ FROM THE STAT TABLE (ReadGunStats): every 250 ms per weapon, and at once on a weapon
+    // (key or item) change; B before A for the first second after a change. The weight and the recoil below then have the gun's ADS
+    // time and recoil before the game's first ADS or shot.
+    static unsigned long long nextScan = 0, keyChangeMs = 0;
+    static uintptr_t scanItem = 0;
+    static unsigned scanKey = 0;
+    StatRead rd;
+    bool haveRd = false;
+    if (g.key && g.item)
+    {
+        const bool change = g.key != scanKey || g.item != scanItem;
+        if (change)
+        {
+            scanKey = g.key;
+            scanItem = g.item;
+            keyChangeMs = now;
+        }
+        if (change || now >= nextScan)
+        {
+            nextScan = now + 250;
+            ReadGunStats(g.item, now - keyChangeMs < 1000, &rd);
+            FileGunStats(g.key, rd);
+            haveRd = true;
+        }
     }
     // The firearm chain logged once per weapon while the feel is on.
     static unsigned chainKey = 0;
@@ -567,7 +924,9 @@ void GunFrame(const GunInfo& g)
     CensusLog(g.key);
     // THE WEIGHT (0 light .. 1 heavy, x the gun's scale): from the game's aim-down-sights time (0.15 s -> 0, 0.45 s -> 1; the
     // range is a guess until the census shows real values), else the gun's length (its root -- the back -- to wb-Muzzle: 0.45 m -> 0,
-    // 1.20 m -> 1; also a guess, logged per weapon); a pistol at most 0.1.
+    // 1.20 m -> 1; also a guess, logged per weapon); a pistol at most 0.1. (2026-12-24: the ADS time now comes from the stat table
+    // at once for every gun -- ReadGunStats -- so the length is only used when no ADS time is found anywhere, or "Weight from" =
+    // Gun length.)
     const char* from = "default";
     float w = 0.5f;
     float aimT = g_curStat[kAimTime].load(std::memory_order_relaxed);
@@ -621,9 +980,21 @@ void GunFrame(const GunInfo& g)
         if (!g.inHands)
             snprintf(settings::gWeaponFeelNote, sizeof(settings::gWeaponFeelNote), "no gun driven in the hands");
         else
-            snprintf(settings::gWeaponFeelNote, sizeof(settings::gWeaponFeelNote), "weight %.2f (%s%s); kick %.1f deg (%s)%s", w, from,
-                     aimOk ? "" : ", no aim time yet", V, haveV ? "stats" : "class", g.twoHanded ? "; two hands" : "");
+        {
+            // (2026-12-24) where the weight came from, e.g. "ADS time 0.32 s (stat table)" or "length 0.85 m, no ADS time found"
+            char src[64];
+            if (from[0] == 'a')
+                snprintf(src, sizeof(src), "ADS time %.2f s (%s)", aimT, SrcName(g_curSrc[kAimTime].load(std::memory_order_relaxed)));
+            else if (from[0] == 'l')
+                snprintf(src, sizeof(src), "length %.2f m%s", g.lengthM, aimOk ? "" : ", no ADS time found");
+            else
+                snprintf(src, sizeof(src), "default%s", aimOk ? "" : ", no ADS time found");
+            snprintf(settings::gWeaponFeelNote, sizeof(settings::gWeaponFeelNote), "weight %.2f (%s); kick %.1f deg (%s)%s", w, src, V,
+                     haveV ? "stats" : "class", g.twoHanded ? "; two hands" : "");
+        }
     }
+    if (haveRd)
+        LogGunStats(g.key, rd, w);
     if (now >= nextLog)
     {
         static int logs = 0;

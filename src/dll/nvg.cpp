@@ -4,6 +4,7 @@
 #include "dxbc.h"
 #include "game.h"
 #include "glass.h" // (GLASS NEAR THE EYE, 2026-12-24: the glass shaders and the character vertex shaders noted at their creation)
+#include "thermalown.h" // (THERMAL: COOL YOUR OWN BODY, 2026-12-24: the G-buffer heat shaders noted at their creation)
 #include "gradelog.h"
 #include "scoperender.h" // (2026-12-24, SCOPE RENDER: the SSBC AO copy per pass while our scope output is live in AER)
 #include "stereo.h"
@@ -1524,6 +1525,7 @@ HRESULT STDMETHODCALLTYPE HookedCreatePixelShader(ID3D11Device* d, const void* c
         vrs::NoteShader(code, n, *out); // (VRS: ALPHA-TESTED AT FULL RATE: discard / depth / coverage flagged, 2026-12-18)
         NoteTaaHistory(d, code, n, *out); // (TAA HISTORY IN MOTION: the patched copies of a TAA shader, 2026-12-18)
         glass::NotePixelShader(d, code, n, *out, g_createPs); // (GLASS NEAR THE EYE, 2026-12-24: a glass shader's bytecode kept)
+        thermalown::NotePixelShader(d, code, n, *out, g_createPs); // (THERMAL: COOL YOUR OWN BODY, 2026-12-24: a G-buffer heat shader's bytecode kept)
         NoteThermalV(d, MatchThermalV(code, n), code, n, *out); // (THERMAL MODES: white hot / black hot copies)
         SaveThermalShader(code, n); // (THERMAL SHADERS: the ones with a thermal branch, for offline reading)
         if (const int bi = MatchBlur(code, n); bi >= 0)

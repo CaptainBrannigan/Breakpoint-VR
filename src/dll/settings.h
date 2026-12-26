@@ -414,6 +414,19 @@ inline volatile bool gThermalWanted = false; // (the game has thermal on: its fl
 // lens-only thermal (that one never runs the game's thermal pass).
 inline int kThermalMode = 0;
 inline const char* const kThermalModeNames[3] = {"Game's palette", "White hot", "Black hot"};
+// THERMAL: COOL YOUR OWN BODY (thermalown.cpp, 2026-12-24; untested in game. User: "Thermal: the player's own heat glow ... go
+// ahead"). Every G-buffer material shader writes its heat through one instruction (dxbc.h ReadThermalOwn); while real thermal is
+// on (nvg::ThermalOn, not the faked lens-only one), in first person, a draw with one is made with a patched copy whose heat is
+// scaled, per pixel, to kThermalOwnKeepPct within kThermalOwnDist of the eye (a fixed 0.25 m soft edge beyond). Scope 0
+// "Characters only" = draws with a character vertex shader (the player's body, arms, gear -- and other characters that close),
+// 1 "Everything near" = any material that close (walls, cover, the gun if it isn't drawn with a character shader). Choice names
+// append-only.
+inline bool kThermalOwnCool = true;
+inline float kThermalOwnDist = 1.0f;
+inline float kThermalOwnKeepPct = 25.0f;
+inline int kThermalOwnScope = 0;
+inline const char* const kThermalOwnScopeNames[2] = {"Characters only", "Everything near"};
+inline char gThermalOwnNote[96] = "-";
 // THERMAL SHADERS (nvg.cpp, diagnostic toward cooling the player's own body in thermal): the game's pixel shaders that have a
 // thermal branch are saved to bpvr_thermal\\ as the game makes them (once each, at most 600), to be read offline.
 // (2026-12-15, review NVG-1: it blocked the game's shader-loading threads ~76 ms per file, rewriting the same 600 files
@@ -1114,6 +1127,44 @@ inline float kReloadMechKick = 1.0f;        // the gun's reaction to the hands' 
 inline bool kReloadMechSounds = true;       // the mod's own WAVs from bpvr_sounds\ (a missing file plays nothing)
 inline float kReloadMechVolume = 80.0f;     // %
 inline bool kReloadMechBoneLog = true;      // MECH BONE WATCH: which mechanism bones the game's own clips move (log, capped)
+// RELOAD LEARN (2026-12-24, v0.1; game.cpp RELOAD LEARN, reloadlearn.cpp; user: "Can you view the data of reload animations, to see
+// if they have some sort of system for playing sounds themselves, or even seeing what gun bones are modified and how so we can create
+// a default profile for each"). "Learn this gun's reload" (a button, ReloadMechLearn): armed, the next reload of the gun in the hands
+// keeps the game's animation (X; the "No game reload animation" drop is skipped for it) and records the gun's mechanism bones, the
+// magazine's path and the clips' audio events; the result is that gun's block in bpvr_reload_profiles.txt. A learnt gun's handle
+// travel / feed cover angle replace the kind's built-in ones, its magazine slides in along the learnt path, and its mechanism sounds
+// can be the game's own (kReloadMechSoundSource 0: the learnt Wwise event through GRB.exe+10E3B00; a step with none learnt, or the
+// call off, plays the WAV). "Mechanism sounds" (kReloadMechSounds) stays the on / off for both (its old key kept).
+// Choice values append-only: 0 Game's (learnt), 1 WAV files, 2 Off.
+inline int kReloadMechSoundSource = 0;
+inline const char* const kReloadMechSoundSourceNames[3] = {"Game's (learnt)", "WAV files", "Off"};
+inline char gReloadLearnNote[128] = "this gun: not learnt";
+// AUTOMATIC LEARNING (2026-12-25; user: "We should make learning automated: If we haven't observed a reload on empty and one not on
+// empty, learn the animation and auto assign the sounds, reload on empty is the authoritative version, reload on non empty only until
+// a reload on empty. After that we shouldn't have to learn anymore and the animation should never be allowed to play"). On: a gun in
+// the hands with no learnt reload, or only a partial one and empty now, is armed by itself (its next reload plays the game's
+// animation and is learnt); a gun learnt from an empty reload never plays the game's reload animation again (any reload's request
+// dropped, not only the manual reload's).
+inline bool kReloadMechAutoLearn = true;
+bool ConsumeReloadLearnButton();
+// RELOAD SOUNDS (2026-12-25; user: "Can I play these sounds at will to attempt to ID them?" -> "Maybe just give each gun a sounds
+// profile, with an inline play button to hear it then a reload step assignment. It should be a number of profiles within the
+// reload profile of that gun" -> "Instead of a list it needs to be a profile selection, with 2 settings per, play and what part of
+// the reload the sound should do; I can't see the inline play button due to our columns"). Three rows at the bottom of the Reload
+// section (while Weapon mechanics is on and the gun in the hands has learnt sounds): "Sound" picks one of the gun's learnt sounds
+// (its note: the Wwise id, when it played in the learnt reload, the same sound's other number); "Play this sound" (the game's own
+// sound call, whatever "Mechanism sounds" says); "Its reload step" (a choice). Live selectors, never saved: game.cpp
+// ReloadSoundsFrame fills them from the gun's learnt profile each frame and writes a changed step to bpvr_reload_profiles.txt.
+constexpr int kReloadSoundMax = 24;  // (= reloadlearn::kMaxSounds)
+inline int kReloadSoundPick = 1;     // 1-based, the picked sound (stepped by the dashboard, wrapping over gReloadSoundCount)
+inline int kReloadSoundStep = 0;     // the picked sound's step: 0 = not mapped, 1.. = reloadlearn::kMomentNames index + 1
+inline char gReloadSoundPickNote[96] = "";
+inline volatile int gReloadSoundCount = 0; // the gun's learnt sounds (0: the rows hidden)
+inline const char* const kReloadSoundMomentNames[11] = {"Not mapped",  "Magazine out", "Magazine in", "Handle back",
+                                                        "Handle forward", "Bolt release", "Bolt lock",   "Cover open",
+                                                        "Cover close", "Belt grab",    "Belt place"};
+bool ConsumeReloadSoundPlay();  // "Play this sound" pressed
+int ConsumeReloadSoundEdit();   // the picked sound's new step + 1 (0 = no edit)
 // VR HUD (2026-12-16, vrhud.h / vrhud.cpp / hudsrc.cpp; user: "X to Loot" popping up on the secondary hand where X is, "right
 // stick to carry" above the primary hand, a compass that can point to world markers / objectives with a pick of which one,
 // the ammo on the top of a magazine readable by pulling the magazine out). The mod's own panels as SteamVR overlays on the
@@ -1279,6 +1330,10 @@ inline const char* const kGameHudPageNames[kGameHudPages] = {"Weapon + items (bo
                                                              "Markers (the mod's page)", "RB menu (items / team orders)"};
 inline bool kVrHudGameHudPageOn[kGameHudPages] = {true, true, true, true, false, false, true, true, true};
 inline bool kVrHudGameHudHide = true;
+// (2026-12-25, FIRST-DRAW MATCHING, hudcap.cpp; user: "try the render thread first draw hud matching") a hidden element whose
+// buffer the game just re-made (its pool) is left out from its first draw, matched by its draw steps, not after the game thread
+// names the buffer a frame or more later (the pops into the view).
+inline bool kVrHudGameHudFirstDraw = true;
 inline bool kVrHudGameHudWheel = true;
 inline bool kVrHudGameHudLoot = true; // (2026-12-23, LOOT POPUP RELABELLED)
 inline bool kVrHudGameHudMsaa = true;
@@ -1481,7 +1536,8 @@ inline bool StaticGripCalibrated()
 // gun as drawn), so what you see is where it shoots. Per weapon: "Weight (this gun)" / "Recoil (this gun)" in "Weapon profile".
 // New keys (default_settings.h, last chunk, by hand); Choice names append-only.
 inline bool kWeaponFeel = true;
-inline int kWeaponFeelWeightFrom = 0; // 0 the game's aim-down-sights time stat (handling), else the gun's length; 1 the gun's length
+inline int kWeaponFeelWeightFrom = 0; // 0 the game's aim-down-sights time stat (handling; read from the stat table since 2026-12-24),
+                                      // else the gun's length; 1 the gun's length
 inline const char* const kWeaponFeelWeightFromNames[2] = {"Game's aim time (handling)", "Gun length"};
 inline float kWeaponFeelLag = 1.0f;          // x the lag's time constant (0 = no lag); 12 Hz (light) .. 4 Hz (heavy) at 1
 inline float kWeaponFeelLagTurn = 1.0f;      // x that time constant for the rotation (0 = position only)
@@ -1587,6 +1643,11 @@ inline char gOpticProfileNote[96] = "no optic yet";
 // the whole view": the round eyepieces, their shape / size and the dark surround removed.)
 inline bool kBino = true;            // the binocular view
 inline float kBinoMag = 4.0f;        // x, at the binoculars' first zoom step
+// (2026-12-25, user: "The hud of the binoculars is cut off on the sides" -> "try keeping the hud unzoomed first") HOW it zooms:
+// 0 = the game renders the narrower field itself (sharp; the HUD is drawn afterwards at its normal size), 1 = the finished picture
+// magnified at Present (the first version: the HUD is magnified with it).
+inline int kBinoMethod = 0;
+inline const char* const kBinoMethodNames[2] = {"In the render (HUD stays whole)", "Magnify the picture"};
 inline bool kBinoGesture = false;    // both controllers raised to the eyes opens them (game action 0x37), lowered closes them
 inline char gBinoNote[96] = "off";
 // The optic on the gun now (game thread): its profile's values into the settings (the last one's kept). 0 = none found.

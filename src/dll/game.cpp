@@ -5,6 +5,7 @@
 
 #include "log.h"
 #include "mechsound.h"
+#include "reloadlearn.h" // RELOAD LEARN (2026-12-24)
 #include "settings.h"
 #include "slotview.h"
 #include "binoview.h" // BINOCULARS (2026-12-24)
@@ -2194,7 +2195,9 @@ struct IkShared
     float mechCenter[settings::kMechBoxCount][3] = {};
     float mechSize[settings::kMechBoxCount][3] = {}; // (cm, as drawn: the per-weapon size x the kind's scale)
     bool mechValid[settings::kMechBoxCount] = {}, mechLive[settings::kMechBoxCount] = {};
-    float mechQ[4] = {0, 0, 0, 1};
+    // (2026-12-25; user: "grip boxes need to rotate with the bone they're assigned to. The feed cover tray only moves its position")
+    // each box's own rotation: the gun's, times its part's turn in the gun's frame (the feed cover's about its hinge)
+    float mechQ[settings::kMechBoxCount][4] = {};
     int mechHeld = -1, mechHover = -1;
     unsigned long long mechTick = 0;
     // ATTACHMENT ACTIONS (2026-12-15 batch 3): this frame's attachment boxes are action boxes (Move attachments off: a grip runs the
@@ -8137,7 +8140,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             continue;
         float r[3], q[4];
         QuatRotate(frameRot, s.mechCenter[i], r);
-        QuatMul(frameRot, s.mechQ, q);
+        QuatMul(frameRot, s.mechQ[i], q);
         NormalizeQuat(q);
         const double world[3] = {r[0], r[1], r[2]};
         b.valid = stereo::WorldToTrackingRel(world, q, b.pos, b.rot);
@@ -8247,6 +8250,11 @@ struct MechApplyState
 };
 MechApplyState g_mechApply;
 std::atomic<bool> g_mechWants{false};
+// (2026-12-24 review, RELOAD LEARN's settle) MechApply's own state for ReloadLearnFrame: whether a write of ours is still on the
+// current owner's bones (its anyWrite) and how many times it ran (each gun / player animation stage) -- the recording starts once
+// our writes are off and one more animation stage has run.
+std::atomic<bool> g_mechWritesLeft{false};
+std::atomic<unsigned> g_mechApplyCalls{0};
 // THE GUN'S REACTION (MechKickRoot, in the GUN DRIVE; under g_ikMutex): a turn (rotation vector, rad) and a move (m) in the gun's
 // frame, about the grip point -- a spring-damper on our side only (the weapon-weight branch adds a full feel system; this one is
 // kept minimal and self-contained).
@@ -8389,6 +8397,14 @@ void MechApply()
     // never in the hands again (a rebuilt / dropped gun: GUN ALIVE could never pass for it, nothing can be written there).
     static std::vector<MechOwnerWrites> parked;
     static int logs = 0;
+    struct WritesNote // (every way out: g_mechWritesLeft / g_mechApplyCalls for RELOAD LEARN's settle)
+    {
+        ~WritesNote()
+        {
+            g_mechWritesLeft.store(anyWrite, std::memory_order_relaxed);
+            g_mechApplyCalls.fetch_add(1, std::memory_order_relaxed);
+        }
+    } writesNote;
     if (!g_mechWants.load(std::memory_order_relaxed) && !anyWrite && parked.empty())
         return; // (nothing driven, nothing to put back: two loads)
     const unsigned long long nowTick = GetTickCount64();
@@ -8621,6 +8637,95 @@ int MechDetect(uintptr_t gunEnt, char* why, size_t whyLen)
     return kMechNone;
 }
 
+// ==== RELOAD LEARN (2026-12-24, v0.1; reloadlearn.h / .cpp; settings.h kReloadMechSoundSource; FUNCTION_MAP "Learn this gun's
+// reload") ====
+// User (2026-12-24): "I would like to do this [the game's own sound events] ... Can you view the data of reload animations, to see if
+// they have some sort of system for playing sounds themselves, or even seeing what gun bones are modified and how so we can create a
+// default profile for each without making them generic? We could even use the magazine transforms as our 'automatic slide into
+// magwell'". The research (analysis\reloadanim_findings.txt): the clips' sounds are Kino clip event track events queued on the
+// animation component (comp+0x130, reloadlearn::SampleQueue); the bones are the gun's own (RELOAD MECHANICS' list).
+// THE FLOW: "Learn this gun's reload" arms it (ReloadLearnFrame, IkFrame's thread; a second press disarms; 2 min at most). Armed,
+// the player's next reload animation request (SigHit: signal 0x760BE06 from the reload action's start GRB.exe+22F2CC0) is let
+// through -- the "No game reload animation" drop skipped for that one reload (the user's own X never had it; a magazine pull asks
+// through our X tap, which the drop catches) -- and starts the recording: every IkFrame until the reload action leaves its manager's
+// lists (ReloadActionListed) + 0.4 s, or 6 s: the time, each mechanism bone in the gun's frame (GunBoneInGunFrame: the frame the
+// mechanism uses), the magazine and the magwell, whether the manual reload had the magazine; and every queued Audio event of the
+// player's and the gun's animation components (each animation stage of ours and the frame callback, deduped by the event object).
+// The mechanism's own bone writes are held off meanwhile (ReloadMechFrame's finish), so the recording is the game's animation.
+// Then LearnDerive: the moments and amounts (below), each sound mapped to the nearest moment within 200 ms, the result saved
+// (reloadlearn::Put -> bpvr_reload_profiles.txt), a summary logged, the raw frames written to bpvr_reload_learn_last.txt.
+// USED (the gun in the hands' learnt profile, LearntFor by its weapon key): the mechanism sounds (ReloadMechFrame's `sound`: the
+// learnt Wwise id through reloadlearn::QueueGameSound -> the frame callback's GRB.exe+10E3B00, else the WAV); the handle / slide
+// travel, the carrier's locked-back distance and the feed cover's open angle (ReloadMechFrame); the magazine's path into the seat
+// (ManualReloadFrame's slideIn, LearntMagPath).
+std::atomic<int> g_learnState{0};                // 0 off, 1 armed, 2 recording (SigHit reads it)
+std::atomic<unsigned long long> g_learnReqAt{0}; // armed: the reload request's tick (SigHit), 0 none yet
+std::atomic<uintptr_t> g_learnReqAction{0};      // ... its reload action (SigFindAction; 0 not found)
+std::atomic<unsigned long long> g_learnArmedAt{0}; // (2026-12-24 review) armed when (SigHit: an armed state older than 2 min is stale)
+// AUTOMATIC LEARNING (2026-12-25, settings.h kReloadMechAutoLearn): armed by ReloadLearnFrame itself (g_learnArmedAt refreshed every
+// call while so -- SigHit treats an auto arm older than 2 s as stale: the frame stopped running); and "the gun in the hands was
+// learnt from an empty reload" (SigHit then drops every reload request of it), stamped each call (stale after 2 s).
+std::atomic<bool> g_learnAuto{false};
+std::atomic<bool> g_gunReloadFinal{false};
+std::atomic<unsigned long long> g_gunReloadFinalAt{0};
+extern unsigned g_heldWeaponKey;                 // (WEAPON PROFILES, below: the weapon key of the gun in the hands)
+// The game's animation alone on the gun's bones (ReloadMechFrame's finish clears the drives): recording, and (2026-12-24 review)
+// already from the request let through (armed, g_learnReqAt set) -- the drives go off in the same IkFrame that starts the recording,
+// not one later.
+bool ReloadLearnRecording()
+{
+    const int ls = g_learnState.load(std::memory_order_relaxed);
+    return ls == 2 || (ls == 1 && g_learnReqAt.load(std::memory_order_relaxed) != 0);
+}
+// The learnt profile of a weapon key, cached (IkFrame's thread: ReloadMechFrame, ManualReloadFrame, ReloadLearnFrame).
+struct LearntGun
+{
+    unsigned key = 0, gen = 0;
+    bool have = false;
+    reloadlearn::Profile p;
+};
+LearntGun g_learntGun;
+const LearntGun& LearntFor(unsigned key)
+{
+    static bool loaded = false;
+    if (!loaded)
+    {
+        loaded = true;
+        reloadlearn::EnsureLoaded(); // (bpvr_reload_profiles.txt, once)
+    }
+    const unsigned gen = reloadlearn::Generation();
+    if (key != g_learntGun.key || gen != g_learntGun.gen)
+    {
+        g_learntGun.key = key;
+        g_learntGun.gen = gen;
+        g_learntGun.have = key && reloadlearn::Get(key, &g_learntGun.p);
+    }
+    return g_learntGun;
+}
+// The learnt magazine path of the gun in the hands at insertion fraction f (0 = path_from_cm out, 1 = seated): the magazine's
+// mag-local pose (MANUAL RELOAD's frame: the gun's axes at the seat) -- position (m) from the seat, rotation on the seated one.
+// False = none learnt (the straight magwell line). *fromM: the path's start distance from the seat.
+bool LearntMagPath(float f, Xf* out, float* fromM)
+{
+    const LearntGun& lg = LearntFor(g_heldWeaponKey);
+    if (!lg.have || lg.p.pathN < 2 || lg.p.pathFromCm < 1.0f)
+        return false;
+    const int n = std::min(lg.p.pathN, reloadlearn::kPathSamples);
+    const float x = std::clamp(f, 0.0f, 1.0f) * static_cast<float>(n - 1);
+    const int i = std::min(static_cast<int>(x), n - 2);
+    const float a = x - static_cast<float>(i);
+    const float* p0 = lg.p.path[i];
+    const float* p1 = lg.p.path[i + 1];
+    const float sgn = p0[3] * p1[3] + p0[4] * p1[4] + p0[5] * p1[5] + p0[6] * p1[6] < 0.0f ? -1.0f : 1.0f;
+    for (int k = 0; k < 3; ++k)
+        out->p[k] = p0[k] + (p1[k] - p0[k]) * a;
+    for (int k = 0; k < 4; ++k)
+        out->q[k] = p0[3 + k] + (sgn * p1[3 + k] - p0[3 + k]) * a;
+    NormalizeQuat(out->q);
+    *fromM = lg.p.pathFromCm * 0.01f;
+    return true;
+}
+
 // RELOAD MECHANICS' frame. Called from IkFrame's gun grip block (g_ikMutex held), right BEFORE ManualReloadFrame (a press in a
 // mechanism box is the mechanism's: the magazine / two-handed grip don't get it). True while it has the off hand (or took its
 // press now). gunEnt: the gun in the hands (0 none).
@@ -8695,7 +8800,30 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     };
     int kind = kindNow();
     auto sound = [&](const char* ev) {
-        if (settings::kReloadMechSounds)
+        // RELOAD LEARN (2026-12-24): "Mechanism sound source" Game's (learnt) -- this gun's learnt Wwise event for the step, posted by
+        // the frame callback (GRB.exe+10E3B00); a step with none learnt, or the game's sounds off, plays the WAV. "Mechanism sounds"
+        // off = none either way.
+        const int src = settings::kReloadMechSounds ? std::clamp(settings::kReloadMechSoundSource, 0, 2) : 2;
+        const LearntGun& lg = LearntFor(m.key);
+        uint32_t gameId = src == 0 && lg.have ? reloadlearn::SoundFor(lg.p, ev) : 0u;
+        // (2026-12-25; user: "neither the charging handle of either rifle nor the lmg ammo nor feed cover make noises" -- the AK's
+        // learnt reload had rounds left, so it never racked: no handle sound learnt, and no WAVs in bpvr_sounds\. A step this gun
+        // didn't learn borrows another learnt gun's: one of the same kind first.)
+        if (src == 0 && !gameId)
+        {
+            unsigned from = 0;
+            gameId = reloadlearn::SoundForAny(ev, lg.have ? lg.p.kind : "", m.key, &from);
+            static int borrowLogs = 0;
+            if (gameId && borrowLogs++ < 40)
+                log("reload mechanics: %s -- this gun (%08X) has no learnt sound for it: weapon %08X's 0x%08X borrowed", ev, m.key, from, gameId);
+        }
+        const bool gamePlays = gameId && reloadlearn::QueueGameSound(gameId, ev);
+        {
+            static int srcLogs = 0;
+            if (srcLogs++ < 120)
+                log("reload mechanics: sound %s: %s", ev, gamePlays ? "the game's own (queued)" : src == 2 ? "off" : "no learnt sound -- the WAV (none if bpvr_sounds\\ is missing)");
+        }
+        if (!gamePlays && src != 2)
             mechsound::Play(kMechSoundKind[kind], ev, std::clamp(settings::kReloadMechVolume, 0.0f, 100.0f) * 0.01f);
         // (WEAPON FEEL, merged 2026-12-24) each mechanical step buzzes too ("Vibration on reloads"); the magazine's own steps
         // (mag_out / mag_in) already buzz from MANUAL RELOAD (weaponfeel::ReloadHaptic).
@@ -8712,6 +8840,8 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     auto finish = [&](bool result) {
         if (!drives.empty() && (!gunEnt || g_gunCachedGun != gunEnt || !g_gunCachedOwner))
             drives.clear(); // (the skeleton cache isn't this gun's: the bone indices can't be trusted)
+        if (ReloadLearnRecording())
+            drives.clear(); // (RELOAD LEARN, 2026-12-24: the game's animation alone on the bones while it is recorded; ours put back)
         {
             std::lock_guard<std::mutex> lock(g_mechApply.m);
             if (!drives.empty()) // (with none, the owner is kept: MechApply puts our last writes back on it)
@@ -9028,9 +9158,15 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         snprintf(settings::gMechNote, sizeof(settings::gMechNote), "%s", !settings::kReloadMech ? "off" : !on ? "needs manual reload + first person" : "no mechanism on this gun");
         return finish(false);
     }
-    const float travel = kMechTravelCm[kind] * 0.01f * std::clamp(settings::kReloadMechTravel, 0.5f, 2.0f);
+    // RELOAD LEARN (2026-12-24): a learnt gun's own handle travel (the slide's on a pistol, or the carrier's when the handle didn't
+    // move), carrier lock-back and feed cover angle replace the kind's built-in ones ("Handle / bolt travel" still scales the travel;
+    // the learnt cover angle replaces "Feed cover opens to"). Each only when the recording saw a real move (1 cm / 1 cm / 20 deg).
+    const LearntGun& learnt = LearntFor(m.key);
+    const float learntTravelCm = !learnt.have ? 0.0f : kind == kMechPistol || learnt.p.pullIsCarrier ? learnt.p.carrierTravelCm : learnt.p.handleTravelCm;
+    const float travel = (learntTravelCm >= 1.0f ? std::min(learntTravelCm, 20.0f) : kMechTravelCm[kind]) * 0.01f * std::clamp(settings::kReloadMechTravel, 0.5f, 2.0f);
     const float rackAt = travel * std::clamp(settings::kReloadMechChamberPct, 50.0f, 100.0f) * 0.01f;
-    const float coverMax = std::clamp(settings::kReloadMechCoverDeg, 30.0f, 110.0f);
+    const float coverMax = learnt.have && learnt.p.coverMaxDeg >= 20.0f ? std::clamp(learnt.p.coverMaxDeg, 20.0f, 120.0f)
+                                                                        : std::clamp(settings::kReloadMechCoverDeg, 30.0f, 110.0f);
     // (2026-12-24 review) Something on this skeleton can rack it: the handle (the pistol's slide), or a bolt catch box that can come
     // live (AR with its magwell, pistol; the bolt locks only with a carrier and "bolt locks back" on). An override naming a part the
     // gun lacks (or a belt-fed with no handle) would otherwise hold the trigger / the bolt back with no box to clear it.
@@ -9210,11 +9346,39 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         beltBox[k] = chainTarget[4][k];
     // MECHANISM BOXES (2026-12-24, user: "These mechanics all need grip boxes"): each box moved by its per-weapon offset (cm, the gun's
     // frame) -- the place the mechanism computes is the start; the offset puts the box where this gun's part really is.
+    // (2026-12-25, user: "grip boxes need to rotate with the bone they're assigned to") Each box's turn in the gun's frame: the feed
+    // cover's box turns with the cover about its hinge (+X, by -coverDeg: the rear up), its offset turned with it; the others slide
+    // without turning. boxQ = the gun's rotation x that turn (the drawn box and the press test).
+    float boxLocalQ[settings::kMechBoxCount][4] = {};
+    for (int i = 0; i < settings::kMechBoxCount; ++i)
+        boxLocalQ[i][3] = 1.0f;
+    {
+        const float a = -m.coverDeg * 0.0174533f;
+        boxLocalQ[2][0] = std::sin(0.5f * a);
+        boxLocalQ[2][3] = std::cos(0.5f * a);
+    }
+    float boxQ[settings::kMechBoxCount][4];
+    for (int i = 0; i < settings::kMechBoxCount; ++i)
+    {
+        QuatMul(root.q, boxLocalQ[i], boxQ[i]);
+        NormalizeQuat(boxQ[i]);
+    }
     {
         float* const boxesG[settings::kMechBoxCount] = {handleBox, catchBox, coverBox, beltBox, trayBox};
         for (int i = 0; i < settings::kMechBoxCount; ++i)
+        {
+            float off[3] = {settings::kMechBoxOffCm[i][0] * 0.01f, settings::kMechBoxOffCm[i][1] * 0.01f, settings::kMechBoxOffCm[i][2] * 0.01f};
+            if (i == 2)
+            {
+                // (the cover's offset turns with it: about X by the same angle as its rear above)
+                const float a = -m.coverDeg * 0.0174533f;
+                const float y = off[1] * std::cos(a) - off[2] * std::sin(a), z = off[1] * std::sin(a) + off[2] * std::cos(a);
+                off[1] = y;
+                off[2] = z;
+            }
             for (int k = 0; k < 3; ++k)
-                boxesG[i][k] += settings::kMechBoxOffCm[i][k] * 0.01f;
+                boxesG[i][k] += off[k];
+        }
     }
     // (2026-12-24 review 2: the AR's catch only with a wb-Magwell, as `rackable` -- without one its box sat at the gun frame's
     // origin, the stock's rear by the shoulder, and took chest-slot / pouch presses with the AR kind forced on such a gun.)
@@ -9231,7 +9395,7 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         const bool has[settings::kMechBoxCount] = {pullBone >= 0, (kind == kMechAr && m.haveMagwell) || kind == kMechPistol,
                                                    kind == kMechBelt && m.cover >= 0, beltGun, beltGun};
         const bool live[settings::kMechBoxCount] = {pullBone >= 0 && seated, catchLive, coverLive, beltLive, m.held == kHeldBelt};
-        memcpy(s.mechQ, root.q, sizeof(s.mechQ));
+        memcpy(s.mechQ, boxQ, sizeof(s.mechQ));
         s.mechHover = -1;
         s.mechHeld = m.held == kHeldHandle ? 0 : m.held == kHeldCover ? 2 : m.held == kHeldBelt ? 3 : -1;
         for (int i = 0; i < settings::kMechBoxCount; ++i)
@@ -9242,7 +9406,7 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
                 continue;
             toChar(boxesG[i], s.mechCenter[i]);
             boxSizeCm(i, i == 0 && kind == kMechPistol ? 1.3f : 1.0f, s.mechSize[i]);
-            if (s.mechHover < 0 && s.target[off].valid && InGunBox(s.mechCenter[i], root.q, s.mechSize[i], s.target[off].grab))
+            if (s.mechHover < 0 && s.target[off].valid && InGunBox(s.mechCenter[i], boxQ[i], s.mechSize[i], s.target[off].grab))
                 s.mechHover = i;
         }
         s.mechTick = now;
@@ -9258,7 +9422,7 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
             toChar(g, c);
             float size[3];
             boxSizeCm(which, scale, size);
-            if (!InGunBox(c, root.q, size, s.target[off].grab))
+            if (!InGunBox(c, boxQ[which], size, s.target[off].grab))
                 return;
             const float d = Dist3(c, s.target[off].grab);
             if (d < bestD)
@@ -9517,7 +9681,9 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
     }
     // THE DRIVES.
     {
-        const float lockTravel = m.boltLocked && settings::kReloadMechBoltLock ? travel : 0.0f;
+        // (RELOAD LEARN, 2026-12-24: the learnt locked-back place of this gun's carrier, when its reload started with it back)
+        const float lockAt = learnt.have && learnt.p.carrierLockCm >= 1.0f ? std::min(learnt.p.carrierLockCm * 0.01f, travel * 1.5f) : travel;
+        const float lockTravel = m.boltLocked && settings::kReloadMechBoltLock ? lockAt : 0.0f;
         if (handleKind && m.handle >= 0 && m.pull > 1e-4f)
         {
             MechDrive d;
@@ -9568,7 +9734,8 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
                            : m.needChamber && seated && feed ? (catchLive ? "rack the handle or press the bolt catch" : kind == kMechPistol ? "rack the slide" : "rack the handle")
                            : m.boltLocked ? "bolt locked back"
                                           : "ready";
-        snprintf(settings::gMechNote, sizeof(settings::gMechNote), "%s: %s%s", kMechKindNames[kind], what, mechsound::FilesFound() ? "" : " (no sounds)");
+        snprintf(settings::gMechNote, sizeof(settings::gMechNote), "%s%s: %s%s", kMechKindNames[kind], learnt.have ? " (learnt)" : "", what,
+                 mechsound::FilesFound() || (learnt.have && learnt.p.soundN > 0 && settings::kReloadMechSoundSource == 0) ? "" : " (no sounds)");
     }
     return finish(busy || m.held != kHeldNone);
 }
@@ -10269,6 +10436,55 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                 for (float& x : rel)
                     x = -x;
             akTilt = 2.0f * std::atan2(rel[0], rel[3]) * 57.29578f;
+        }
+        // RELOAD LEARN (2026-12-24, user: "We could even use the magazine transforms as our 'automatic slide into magwell'"): a gun
+        // with a learnt magazine path slides in along the game's own path instead of the magwell line -- the hand's distance from
+        // the seat picks the insertion fraction (the path's points are that far out), the drawn magazine eases onto the path and turns
+        // with it (the AK's rock-in is in the path: the rock below is skipped, rockedHome true).
+        // (2026-12-24 review; was: eased on from pathFrom (up to 15 cm) and turned by max(alpha, on) -- the capture went well past the
+        // user's ranges in every direction, a magazine 12 cm off the seat anywhere was pulled onto the path) The capture is the
+        // straight line's: the position eases on from the lock range + 3 cm (or the path's start, if shorter) to the lock range, the
+        // turn is alpha ("Magazine range" .. "Magazine lock range"), and only on the path's side of the seat -- within ~70 deg of the
+        // path's start direction (fading out to 90; anywhere within 3 cm of the seat, where the direction means little).
+        Xf lp;
+        float pathFrom = 0.0f;
+        if (LearntMagPath(0.0f, &lp, &pathFrom)) // (first: is there one, its start and its length)
+        {
+            akTilt = 0.0f;
+            if (alpha <= 0.0f)
+                return held;
+            const Xf start = XfMul(seatML, lp); // (the path's start, mag-local: the gun's axes at the seat, as seatML)
+            float cone = 1.0f;
+            {
+                float dir[3];
+                for (int k = 0; k < 3; ++k)
+                    dir[k] = start.p[k] - seatML.p[k];
+                const float dl = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+                if (dl > 1e-4f && d > 1e-4f)
+                {
+                    const float c = (fromSeat[0] * dir[0] + fromSeat[1] * dir[1] + fromSeat[2] * dir[2]) / (dl * d);
+                    cone = std::clamp(c / 0.35f, 0.0f, 1.0f); // (cos 90 deg .. ~70 deg)
+                }
+                cone = std::max(cone, std::clamp((0.03f - d) / 0.01f, 0.0f, 1.0f)); // (the last 2-3 cm: on regardless)
+            }
+            LearntMagPath(1.0f - d / pathFrom, &lp, &pathFrom);
+            const float easeFrom = std::min(pathFrom, lockR + 0.03f);
+            const float easeTo = std::min(lockR, 0.7f * easeFrom);
+            float on = std::clamp((easeFrom - d) / std::max(0.005f, easeFrom - easeTo), 0.0f, 1.0f);
+            on = on * on * (3.0f - 2.0f * on) * cone;
+            const Xf target = XfMul(seatML, lp); // (mag-local: the gun's axes at the seat, as seatML)
+            Xf out = held;
+            for (int k = 0; k < 3; ++k)
+                out.p[k] = held.p[k] + (target.p[k] - held.p[k]) * on;
+            const float turn = alpha * cone;
+            float bq[4] = {target.q[0], target.q[1], target.q[2], target.q[3]};
+            if (held.q[0] * bq[0] + held.q[1] * bq[1] + held.q[2] * bq[2] + held.q[3] * bq[3] < 0.0f)
+                for (float& x : bq)
+                    x = -x;
+            for (int k = 0; k < 4; ++k)
+                out.q[k] = held.q[k] + (bq[k] - held.q[k]) * turn;
+            NormalizeQuat(out.q);
+            return out;
         }
         if (alpha <= 0.0f)
             return held;
@@ -11025,6 +11241,755 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
     }
     setNote(extra);
     return consumed;
+}
+
+// RELOAD LEARN (2026-12-24; see "==== RELOAD LEARN" above ReloadMechFrame): the recording and what is learnt from it.
+// One recorded frame: each bone in the gun's frame (GunBoneInGunFrame), its bit in `have` when it read.
+constexpr int kLearnBones = 10; // 0 handle, 1 bolt carrier, 2 feed cover, 3..7 belt links 0..4, 8 magazine, 9 magwell
+const uint32_t kLearnBoneHash[kLearnBones] = {kHashChargingHandle, kHashBoltCarrier, kHashCoverBoard, kHashChain[0], kHashChain[1],
+                                              kHashChain[2],       kHashChain[3],    kHashChain[4],   kHashMagazine, kHashMagwell};
+struct LearnFrame
+{
+    float t = 0.0f;       // s from the reload's start
+    unsigned have = 0;    // bit per bone
+    bool magOurs = false; // the manual reload had the magazine (g_mrMagMoved: off its seat or written by us)
+    float p[kLearnBones][3] = {};
+    float q[kLearnBones][4] = {};
+};
+uintptr_t g_compHookObject(); // (POSE EDITS, below: the player's animation component)
+
+// The gun entity's animation component for the frame callback's queue read: the hooked one (InstallGunMagHook), else the engine
+// getter GRB.exe+1192620's own data path as InstallGunMagHook reads it (index [[ent+0xA8]+0x10] into the components [ent+0x90]) --
+// only when it is the player's component class (vtable GRB.exe+4646620, whose queue is at +0x130). Reads only.
+uintptr_t GunAnimComponentOf(uintptr_t gunEnt)
+{
+    if (const uintptr_t hooked = g_gunAnimComp.load(std::memory_order_relaxed))
+        return hooked;
+    uintptr_t table = 0, comps = 0, comp = 0, vt = 0;
+    unsigned short index = 0xFFFF, count = 0;
+    if (!gunEnt || !Read(gunEnt + 0xA8, &table) || !table || !Read(table + 0x10, &index) || index == 0xFFFF || !Read(gunEnt + 0x90, &comps) || !comps ||
+        !Read(gunEnt + 0x9A, &count) || index >= count || !Read(comps + 8 * static_cast<uintptr_t>(index), &comp) || !comp || !ReadVt(comp, &vt))
+        return 0;
+    return vt == Base() + 0x4646620 ? comp : 0;
+}
+
+float LearnQuatDeg(const float* a, const float* b)
+{
+    const float d = std::fabs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+    return 2.0f * std::acos(std::clamp(d, 0.0f, 1.0f)) * 57.29578f;
+}
+
+// What the recording says (frames in order; events from reloadlearn, t0 = the recording's start on their clock). Fills *p (key, when
+// and kind are the caller's) and a one-line summary.
+void LearnDerive(const std::vector<LearnFrame>& fr, const std::vector<reloadlearn::EventRec>& ev, double t0, reloadlearn::Profile* p, std::string* sum)
+{
+    const int n = static_cast<int>(fr.size());
+    auto has = [&](int i, int b) { return ((fr[static_cast<size_t>(i)].have >> b) & 1u) != 0; };
+    auto firstWith = [&](int b) {
+        for (int i = 0; i < n; ++i)
+            if (has(i, b))
+                return i;
+        return -1;
+    };
+    auto lastWith = [&](int b) {
+        for (int i = n - 1; i >= 0; --i)
+            if (has(i, b))
+                return i;
+        return -1;
+    };
+    auto T = [&](int i) { return fr[static_cast<size_t>(i)].t; };
+    p->lengthS = n ? T(n - 1) : 0.0f;
+    // HANDLE / CARRIER: how far back along the barrel (-y) from home -- the more forward of the first and last frames (a reload
+    // ends ready; an AR's empty reload starts with the carrier locked back). -1 = no read that frame.
+    auto backSeries = [&](int b, std::vector<float>* back) {
+        const int i0 = firstWith(b), i1 = lastWith(b);
+        back->assign(static_cast<size_t>(n), -1.0f);
+        if (i0 < 0)
+            return -1;
+        const float homeY = std::max(fr[static_cast<size_t>(i0)].p[b][1], fr[static_cast<size_t>(i1)].p[b][1]);
+        for (int i = 0; i < n; ++i)
+            if (has(i, b))
+                (*back)[static_cast<size_t>(i)] = std::max(0.0f, homeY - fr[static_cast<size_t>(i)].p[b][1]);
+        return i0;
+    };
+    auto peakOf = [&](const std::vector<float>& s, int* at) {
+        float mx = 0.0f;
+        *at = -1;
+        for (int i = 0; i < n; ++i)
+            if (s[static_cast<size_t>(i)] > mx)
+            {
+                mx = s[static_cast<size_t>(i)];
+                *at = i;
+            }
+        return mx;
+    };
+    std::vector<float> hb, cb;
+    const int h0 = backSeries(0, &hb), c0 = backSeries(1, &cb);
+    int hPeak = -1, cPeak = -1;
+    const float hMax = h0 >= 0 ? peakOf(hb, &hPeak) : 0.0f, cMax = c0 >= 0 ? peakOf(cb, &cPeak) : 0.0f;
+    const float cStart = c0 >= 0 ? cb[static_cast<size_t>(c0)] : 0.0f; // (the carrier back at the reload's start: locked)
+    p->handleTravelCm = hMax * 100.0f;
+    p->carrierTravelCm = cMax * 100.0f;
+    p->carrierLockCm = cStart >= 0.01f ? cStart * 100.0f : 0.0f;
+    // THE RACKED PART: the handle when it moved 5 mm; else the carrier when it went 5 mm further back than its lock (a pistol's slide).
+    const bool handleRacked = hMax >= 0.005f;
+    const bool carrierRacked = !handleRacked && cMax >= 0.005f && cMax > cStart + 0.005f;
+    p->pullIsCarrier = carrierRacked;
+    if (handleRacked || carrierRacked)
+    {
+        const std::vector<float>& s = handleRacked ? hb : cb;
+        const int pk = handleRacked ? hPeak : cPeak;
+        const float mx = handleRacked ? hMax : cMax;
+        p->handleBackS = T(pk);
+        for (int i = pk + 1; i < n; ++i)
+            if (s[static_cast<size_t>(i)] >= 0.0f && s[static_cast<size_t>(i)] < 0.15f * mx)
+            {
+                p->handleForwardS = T(i);
+                break;
+            }
+    }
+    // BOLT RELEASE: a carrier locked back at the start going home (within 15% of its lock) with nothing racked.
+    if (c0 >= 0 && cStart >= 0.01f && !handleRacked && !carrierRacked)
+        for (int i = c0; i < n; ++i)
+            if (cb[static_cast<size_t>(i)] >= 0.0f && cb[static_cast<size_t>(i)] < 0.15f * cStart)
+            {
+                p->boltReleaseS = T(i);
+                break;
+            }
+    // FEED COVER: its turn from the first frame (shut at the start).
+    if (const int v0 = firstWith(2); v0 >= 0)
+    {
+        std::vector<float> ang(static_cast<size_t>(n), -1.0f);
+        float vmax = 0.0f;
+        int vp = -1;
+        for (int i = 0; i < n; ++i)
+            if (has(i, 2))
+            {
+                ang[static_cast<size_t>(i)] = LearnQuatDeg(fr[static_cast<size_t>(i)].q[2], fr[static_cast<size_t>(v0)].q[2]);
+                if (ang[static_cast<size_t>(i)] > vmax)
+                {
+                    vmax = ang[static_cast<size_t>(i)];
+                    vp = i;
+                }
+            }
+        if (vmax >= 5.0f)
+        {
+            p->coverMaxDeg = vmax;
+            for (int i = 0; i < n; ++i)
+                if (ang[static_cast<size_t>(i)] >= 0.5f * vmax)
+                {
+                    p->coverOpenS = T(i);
+                    break;
+                }
+            for (int i = vp + 1; i < n; ++i)
+                if (ang[static_cast<size_t>(i)] >= 0.0f && ang[static_cast<size_t>(i)] < 0.1f * vmax)
+                {
+                    p->coverCloseS = T(i);
+                    break;
+                }
+        }
+    }
+    // BELT: the links 1 cm off their final places -- the first frame (grabbed / pulled) and the frame after the last (placed).
+    {
+        int first = -1, last = -1;
+        for (int b = 3; b <= 7; ++b)
+        {
+            const int i1 = lastWith(b);
+            if (i1 < 0)
+                continue;
+            const float* f = fr[static_cast<size_t>(i1)].p[b];
+            for (int i = 0; i < n; ++i)
+                if (has(i, b))
+                {
+                    const float* x = fr[static_cast<size_t>(i)].p[b];
+                    const float d = std::sqrt((x[0] - f[0]) * (x[0] - f[0]) + (x[1] - f[1]) * (x[1] - f[1]) + (x[2] - f[2]) * (x[2] - f[2]));
+                    if (d > 0.01f)
+                    {
+                        first = first < 0 ? i : std::min(first, i);
+                        last = std::max(last, i);
+                    }
+                }
+        }
+        if (first >= 0)
+        {
+            p->beltGrabS = T(first);
+            p->beltPlaceS = T(std::min(last + 1, n - 1));
+        }
+    }
+    // THE MAGAZINE: its distance from the seated place at the end (the last frame that read it).
+    char magWhy[96] = "";
+    if (const int m1 = lastWith(8); m1 >= 0)
+    {
+        const float* seatP = fr[static_cast<size_t>(m1)].p[8];
+        const float* seatQ = fr[static_cast<size_t>(m1)].q[8];
+        std::vector<float> md(static_cast<size_t>(n), -1.0f);
+        for (int i = 0; i < n; ++i)
+            if (has(i, 8))
+            {
+                const float* x = fr[static_cast<size_t>(i)].p[8];
+                md[static_cast<size_t>(i)] = std::sqrt((x[0] - seatP[0]) * (x[0] - seatP[0]) + (x[1] - seatP[1]) * (x[1] - seatP[1]) + (x[2] - seatP[2]) * (x[2] - seatP[2]));
+            }
+        int out = -1, lastOff = -1;
+        for (int i = 0; i < n; ++i)
+        {
+            if (out < 0 && md[static_cast<size_t>(i)] > 0.03f)
+                out = i;
+            if (md[static_cast<size_t>(i)] > 0.005f)
+                lastOff = i;
+        }
+        int seat = -1;
+        for (int i = lastOff + 1; out >= 0 && i < n; ++i)
+            if (md[static_cast<size_t>(i)] >= 0.0f)
+            {
+                seat = i;
+                break;
+            }
+        if (out >= 0)
+            p->magOutS = T(out);
+        if (seat >= 0)
+            p->magSeatS = T(seat);
+        // THE PATH: the run of frames before the seat within 15 cm of it.
+        if (out < 0 || seat < 0)
+            snprintf(magWhy, sizeof(magWhy), "the magazine bone didn't leave its seat (no path)");
+        else
+        {
+            std::vector<int> L; // (the run's frames that read it, in time order)
+            for (int i = seat; i >= 0; --i)
+            {
+                if (md[static_cast<size_t>(i)] < 0.0f)
+                    continue;
+                if (md[static_cast<size_t>(i)] > 0.15f)
+                    break;
+                L.insert(L.begin(), i);
+            }
+            float D = 0.0f;
+            bool ours = false;
+            for (int i : L)
+            {
+                D = std::max(D, md[static_cast<size_t>(i)]);
+                ours = ours || fr[static_cast<size_t>(i)].magOurs;
+            }
+            if (ours)
+                snprintf(magWhy, sizeof(magWhy), "the manual reload had the magazine (no path: learn it with X)");
+            else if (D < 0.02f || L.size() < 3)
+                snprintf(magWhy, sizeof(magWhy), "the magazine's last approach was %.1f cm, %zu frames (no path)", D * 100.0f, L.size());
+            else
+            {
+                float sqc[4];
+                QConj(seatQ, sqc);
+                auto relAt = [&](int i, float* o7) {
+                    const LearnFrame& f = fr[static_cast<size_t>(i)];
+                    for (int k = 0; k < 3; ++k)
+                        o7[k] = f.p[8][k] - seatP[k];
+                    QuatMul(f.q[8], sqc, o7 + 3);
+                    NormalizeQuat(o7 + 3);
+                };
+                p->pathN = reloadlearn::kPathSamples;
+                p->pathFromCm = D * 100.0f;
+                for (int k = 0; k < reloadlearn::kPathSamples; ++k)
+                {
+                    float* o = p->path[k];
+                    const float f = static_cast<float>(k) / static_cast<float>(reloadlearn::kPathSamples - 1);
+                    const float r = (1.0f - f) * D;
+                    if (k == reloadlearn::kPathSamples - 1)
+                    {
+                        const float id7[7] = {0, 0, 0, 0, 0, 0, 1};
+                        memcpy(o, id7, sizeof(id7));
+                        continue;
+                    }
+                    // (the latest frame still at least r out, and the next one in: interpolated between them)
+                    int u = -1;
+                    for (int j = static_cast<int>(L.size()) - 2; j >= 0 && u < 0; --j)
+                        if (md[static_cast<size_t>(L[static_cast<size_t>(j)])] >= r)
+                            u = j;
+                    if (u < 0)
+                        u = 0;
+                    const int ia = L[static_cast<size_t>(u)], ib = L[static_cast<size_t>(u + 1)];
+                    const float da = md[static_cast<size_t>(ia)], db = md[static_cast<size_t>(ib)];
+                    const float a = std::clamp(da - db > 1e-6f ? (da - r) / (da - db) : 0.0f, 0.0f, 1.0f);
+                    float A[7], B[7];
+                    relAt(ia, A);
+                    relAt(ib, B);
+                    const float sgn = A[3] * B[3] + A[4] * B[4] + A[5] * B[5] + A[6] * B[6] < 0.0f ? -1.0f : 1.0f;
+                    for (int c = 0; c < 3; ++c)
+                        o[c] = A[c] + (B[c] - A[c]) * a;
+                    for (int c = 0; c < 4; ++c)
+                        o[3 + c] = A[3 + c] + (sgn * B[3 + c] - A[3 + c]) * a;
+                    NormalizeQuat(o + 3);
+                }
+                snprintf(magWhy, sizeof(magWhy), "path %.1f cm in %zu frames, turned %.0f deg at its start", D * 100.0f, L.size(),
+                         2.0f * std::acos(std::clamp(std::fabs(p->path[0][6]), 0.0f, 1.0f)) * 57.29578f);
+            }
+        }
+    }
+    else
+        snprintf(magWhy, sizeof(magWhy), "no wb-Magazine read");
+    // THE SOUNDS: each Audio event at its play time (crossed + its delay), mapped to the nearest mechanical moment within 200 ms (each
+    // moment keeps its nearest); the rest kept by time.
+    const float momentT[reloadlearn::kMoments] = {p->magOutS,     p->magSeatS,   p->handleBackS, p->handleForwardS, p->boltReleaseS,
+                                                  -1.0f,          p->coverOpenS, p->coverCloseS, p->beltGrabS,      p->beltPlaceS};
+    struct Cand
+    {
+        uint32_t id;
+        float t;
+        int moment;
+        float dt;
+    };
+    std::vector<Cand> c;
+    for (const reloadlearn::EventRec& e : ev)
+    {
+        if (e.cls != 1 || !e.id)
+            continue;
+        Cand x{e.id, static_cast<float>(e.t - t0) + e.delay, -1, 1e9f};
+        for (int m = 0; m < reloadlearn::kMoments; ++m)
+            if (momentT[m] >= 0.0f && std::fabs(momentT[m] - x.t) <= 0.2f && std::fabs(momentT[m] - x.t) < x.dt)
+            {
+                x.moment = m;
+                x.dt = std::fabs(momentT[m] - x.t);
+            }
+        c.push_back(x);
+    }
+    for (int m = 0; m < reloadlearn::kMoments; ++m)
+    {
+        int best = -1;
+        for (size_t i = 0; i < c.size(); ++i)
+            if (c[i].moment == m && (best < 0 || c[i].dt < c[static_cast<size_t>(best)].dt))
+                best = static_cast<int>(i);
+        for (size_t i = 0; i < c.size(); ++i)
+            if (c[i].moment == m && static_cast<int>(i) != best)
+                c[i].moment = -1;
+    }
+    std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.t < b.t; });
+    p->soundN = 0;
+    for (const Cand& x : c)
+        if (p->soundN < reloadlearn::kMaxSounds)
+        {
+            reloadlearn::Sound& d = p->sounds[p->soundN++];
+            d.moment = x.moment;
+            d.id = x.id;
+            d.t = x.t;
+        }
+    // THE SUMMARY.
+    char s[700];
+    int mapped = 0;
+    for (int i = 0; i < p->soundN; ++i)
+        mapped += p->sounds[i].moment >= 0;
+    snprintf(s, sizeof(s),
+             "%.2f s, %d frames; %s %.1f cm (back %.2f s, forward %.2f s); carrier %.1f cm, locked back %.1f cm (release %.2f s); feed cover %.0f deg "
+             "(open %.2f, shut %.2f s); magazine out %.2f s, seated %.2f s -- %s; belt %.2f -> %.2f s; %d audio event(s), %d mapped",
+             p->lengthS, n, p->pullIsCarrier ? "slide / carrier racked" : "handle", p->pullIsCarrier ? p->carrierTravelCm : p->handleTravelCm, p->handleBackS,
+             p->handleForwardS, p->carrierTravelCm, p->carrierLockCm, p->boltReleaseS, p->coverMaxDeg, p->coverOpenS, p->coverCloseS, p->magOutS, p->magSeatS,
+             magWhy, p->beltGrabS, p->beltPlaceS, p->soundN, mapped);
+    *sum = s;
+}
+
+// RELOAD LEARN's frame: the button, the arming, the recording, the result. Called from IkFrame's gun grip block right after
+// ReloadMechFrame (g_ikMutex held; the game thread's FrameUpdate). gunEnt: the gun in the hands (0 none).
+// RELOAD SOUNDS (2026-12-25, settings.h kReloadSoundMoment; user: "Can I play these sounds at will to attempt to ID them?" ->
+// "Maybe just give each gun a sounds profile, with an inline play button to hear it then a reload step assignment" -> "just add a
+// list at the bottom of the section"). The game thread (ReloadLearnFrame's start): the Reload section's sound rows filled from the
+// gun-in-hand's learnt profile (label, step, a note); a row's PLAY queued through the game's own 2D sound call
+// (reloadlearn::QueueGameSound -> GRB.exe+10E3B00, the approved call, played at the frame callback); a row's new step written into
+// the profile and bpvr_reload_profiles.txt at once (reloadlearn::Put).
+void ReloadSoundsFrame(unsigned key)
+{
+    static int logs = 0;
+    static unsigned lastKey = 0;
+    const bool play = settings::ConsumeReloadSoundPlay();
+    const int edit = settings::ConsumeReloadSoundEdit();
+    reloadlearn::Profile p;
+    if (!key || !reloadlearn::Get(key, &p) || p.soundN <= 0)
+    {
+        settings::gReloadSoundCount = 0;
+        return;
+    }
+    const int n = std::min({p.soundN, reloadlearn::kMaxSounds, settings::kReloadSoundMax});
+    if (key != lastKey)
+    {
+        lastKey = key;
+        settings::kReloadSoundPick = 1; // (another gun: its first sound)
+    }
+    const int pick = std::clamp(settings::kReloadSoundPick, 1, n);
+    settings::kReloadSoundPick = pick;
+    reloadlearn::Sound& s = p.sounds[pick - 1];
+    if (edit)
+    {
+        // (the step choice: 0 not mapped, 1.. kMomentNames index + 1)
+        s.moment = std::clamp(edit - 1, 0, reloadlearn::kMoments) - 1;
+        reloadlearn::Put(p);
+        if (logs++ < 100)
+            BPVR_LOG("reload sounds: weapon %08X sound %d 0x%08X (%.2f s) -> %s (the profile rewritten)", key, pick, s.id, s.t,
+                     s.moment >= 0 ? reloadlearn::kMomentNames[s.moment] : "not mapped");
+    }
+    if (play)
+    {
+        char why[48];
+        snprintf(why, sizeof(why), "audition sound %d", pick);
+        const bool ok = reloadlearn::QueueGameSound(s.id, why);
+        if (logs++ < 100)
+            BPVR_LOG("reload sounds: weapon %08X sound %d 0x%08X (at %.2f s of the reload, %s) %s", key, pick, s.id, s.t,
+                     s.moment >= 0 ? reloadlearn::kMomentNames[s.moment] : "not mapped", ok ? "played" : "NOT played: the game's sound call is off");
+    }
+    // The picked sound's rows: its note (of how many, its id, when it was heard, the same sound's other number) and its step.
+    int same = -1;
+    for (int j = 0; j < n && same < 0; ++j)
+        if (j != pick - 1 && p.sounds[j].id == s.id)
+            same = j;
+    char also[24] = "";
+    if (same >= 0)
+        snprintf(also, sizeof(also), ", same as %d", same + 1);
+    snprintf(settings::gReloadSoundPickNote, sizeof(settings::gReloadSoundPickNote), "of %d: %08X at %.2f s%s", n, s.id, s.t, also);
+    settings::kReloadSoundStep = std::clamp(s.moment + 1, 0, reloadlearn::kMoments);
+    settings::gReloadSoundCount = n;
+}
+
+void ReloadLearnFrame(uintptr_t gunEnt)
+{
+    static int state = 0;
+    static unsigned long long armedAt = 0, gunLostAt = 0;
+    static uintptr_t gun = 0, action = 0;
+    static unsigned key = 0;
+    static double t0 = 0.0, leftAt = -1.0, roseAt = -1.0;
+    static bool listedSeen = false;
+    static int startTotal = -1;
+    // (2026-12-24 review) THE SETTLE: frames are kept only once the mechanism's writes are off the bones (below); and the last
+    // call's tick, for a stalled recording.
+    static bool settled = false, quietSeen = false;
+    static int settleSkipped = 0;
+    static unsigned quietCalls = 0;
+    static unsigned long long lastCallAt = 0;
+    static char kindName[24] = "";
+    static std::vector<LearnFrame> frames;
+    static int logs = 0;
+    const unsigned long long now = GetTickCount64();
+    auto log = [&](const char* fmt, auto... args) {
+        if (logs < 200)
+        {
+            ++logs;
+            BPVR_LOG(fmt, args...);
+        }
+    };
+    auto setState = [&](int st) {
+        state = st;
+        g_learnState.store(st);
+        if (st == 0)
+            g_learnAuto.store(false);
+    };
+    const bool gunOk = gunEnt && g_gunCachedGun == gunEnt && g_heldWeaponKey;
+    // AUTOMATIC LEARNING (2026-12-25, settings.h kReloadMechAutoLearn): does the gun in the hands still need a reload learnt -- none
+    // learnt, or only a partial one while it is empty now (the empty reload is the authoritative one)? why: for the log.
+    auto autoNeed = [&](const char** why) {
+        *why = "";
+        if (!gunOk || !settings::kReloadMechAutoLearn || !settings::kManualReload || !settings::FirstPersonFeatures())
+            return false;
+        const LearntGun& have = LearntFor(g_heldWeaponKey);
+        if (!have.have)
+        {
+            *why = "no reload learnt for it yet";
+            return true;
+        }
+        if (have.p.emptyReload)
+            return false;
+        int mg = -1, cg = -1, ld = -1;
+        if (hudsrc::HeldGunRounds(&mg, &cg, &ld) && GunRoundsTotal(mg, cg, ld) == 0)
+        {
+            *why = "it is empty and only a partial reload is learnt";
+            return true;
+        }
+        return false;
+    };
+    {
+        // (the gun's reload learnt from empty: SigHit drops every reload request of it -- published each call, stale after 2 s)
+        const LearntGun& have = LearntFor(gunOk ? g_heldWeaponKey : 0);
+        g_gunReloadFinal.store(gunOk && have.have && have.p.emptyReload, std::memory_order_relaxed);
+        g_gunReloadFinalAt.store(now, std::memory_order_relaxed);
+    }
+    ReloadSoundsFrame(gunOk ? g_heldWeaponKey : 0);
+    if (settings::ConsumeReloadLearnButton())
+    {
+        if (state == 1)
+        {
+            setState(0);
+            log("reload learn: disarmed (the button again)");
+        }
+        else if (state == 2)
+            log("reload learn: the button while recording -- ignored");
+        else if (!gunOk)
+            log("reload learn: not armed -- no gun in the hands");
+        else if (!settings::FirstPersonFeatures())
+            log("reload learn: not armed -- needs a first person profile (the reload's request is watched there)");
+        else
+        {
+            g_learnReqAt.store(0);
+            g_learnReqAction.store(0);
+            armedAt = now;
+            g_learnArmedAt.store(now);
+            setState(1);
+            log("reload learn: ARMED for weapon %08X -- the next reload keeps the game's animation and is learnt (press X)", g_heldWeaponKey);
+        }
+    }
+    if (state == 0)
+    {
+        const LearntGun& lg = LearntFor(gunOk ? g_heldWeaponKey : 0);
+        if (!gunOk)
+            snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "no gun in the hands");
+        else if (!lg.have)
+            snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "this gun: not learnt -- press, then X");
+        else
+            snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "learnt %s (%s): handle %.1f cm, %s, %d sound(s)", lg.p.when,
+                     lg.p.emptyReload ? "empty reload" : "partial reload", lg.p.pullIsCarrier ? lg.p.carrierTravelCm : lg.p.handleTravelCm,
+                     lg.p.pathN > 1 ? "magazine path" : "no magazine path", lg.p.soundN);
+        const char* why = "";
+        if (autoNeed(&why))
+        {
+            g_learnReqAt.store(0);
+            g_learnReqAction.store(0);
+            armedAt = now;
+            g_learnArmedAt.store(now);
+            g_learnAuto.store(true);
+            setState(1);
+            static int autoLogs = 0;
+            if (autoLogs++ < 100)
+                log("reload learn: AUTO-ARMED for weapon %08X (%s) -- its next reload plays the game's animation and is learnt", g_heldWeaponKey, why);
+        }
+        return;
+    }
+    if (state == 1)
+    {
+        snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "%s", g_learnAuto.load() ? "learning: the next reload plays the game's animation"
+                                                                                                          : "armed: press X to reload once with the game's animation");
+        // (AUTOMATIC LEARNING: kept armed while the gun still needs it -- refreshed for SigHit's 2 s staleness; disarmed when it no
+        // longer does: another gun, rounds back in a gun with a partial reload learnt, the setting off)
+        if (g_learnAuto.load() && !g_learnReqAt.load())
+        {
+            const char* why = "";
+            if (!autoNeed(&why))
+            {
+                setState(0);
+                return;
+            }
+            armedAt = now;
+            g_learnArmedAt.store(now);
+        }
+        if (now - armedAt > 120000)
+        {
+            setState(0);
+            log("reload learn: disarmed -- no reload within 2 minutes");
+            return;
+        }
+        const unsigned long long reqAt = g_learnReqAt.load();
+        if (!reqAt)
+            return;
+        // THE START (SigHit let the request through).
+        if (!gunOk)
+        {
+            setState(0);
+            log("reload learn: the reload started with no gun in the hands -- not learnt (disarmed)");
+            return;
+        }
+        // (2026-12-24 review) A request more than 1 s old: this frame didn't run meanwhile (third person, a menu, the IK off) -- the
+        // reload is already well along, its start can't be recorded (t0 would be backdated by the whole gap).
+        if (now > reqAt && now - reqAt > 1000)
+        {
+            setState(0);
+            log("reload learn: interrupted -- the reload's request is %.1f s old (this frame wasn't running) -- not learnt (disarmed)",
+                static_cast<double>(now - reqAt) * 0.001);
+            snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "not learnt: interrupted -- press again");
+            return;
+        }
+        gun = gunEnt;
+        key = g_heldWeaponKey;
+        action = g_learnReqAction.load();
+        t0 = reloadlearn::Seconds() - std::max(0.0, static_cast<double>(now - std::min(now, reqAt)) * 0.001);
+        leftAt = roseAt = -1.0;
+        listedSeen = false;
+        gunLostAt = 0;
+        settled = quietSeen = false;
+        settleSkipped = 0;
+        quietCalls = 0;
+        lastCallAt = now;
+        int mg = -1, cg = -1, lg = -1;
+        startTotal = hudsrc::HeldGunRounds(&mg, &cg, &lg) ? GunRoundsTotal(mg, cg, lg) : -1;
+        char why[200];
+        snprintf(kindName, sizeof(kindName), "%s", kMechKindNames[MechDetect(gunEnt, why, sizeof(why))]);
+        frames.clear();
+        frames.reserve(900);
+        reloadlearn::BeginEvents();
+        setState(2);
+        log("reload learn: RECORDING weapon %08X (%s; %s), its reload action %p, rounds %d", key, kindName, why, reinterpret_cast<void*>(action), startTotal);
+    }
+    // RECORDING.
+    const double t = reloadlearn::Seconds() - t0;
+    snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "recording the game's reload: %.1f s", t);
+    reloadlearn::SampleQueue(g_compHookObject(), reloadlearn::kSitePlayerFrame, -1);
+    if (gunEnt == gun)
+        reloadlearn::SampleQueue(GunAnimComponentOf(gunEnt), reloadlearn::kSiteGunFrame, -1);
+    const char* stopWhy = nullptr;
+    // (2026-12-24 review) INTERRUPTED: this frame stopped running for 0.5 s (third person, a menu / cutscene, the IK off), or the
+    // kept frames have a 0.5 s hole -- the late frame would read as the seat / the handle's home; nothing is saved.
+    const unsigned long long callGap = now - std::min(now, lastCallAt);
+    lastCallAt = now;
+    if (callGap > 500)
+        stopWhy = "interrupted (the recording's frame stopped running for 0.5 s)";
+    else if (!frames.empty() && t - static_cast<double>(frames.back().t) > 0.5)
+        stopWhy = "interrupted (0.5 s without a frame of the gun)";
+    else if (gunEnt && gunEnt != gun)
+        stopWhy = "another gun in the hands";
+    else if (!gunEnt)
+    {
+        if (!gunLostAt)
+            gunLostAt = now;
+        else if (now - gunLostAt > 1500)
+            stopWhy = "the gun left the hands for 1.5 s";
+    }
+    else
+        gunLostAt = 0;
+    // (2026-12-24 review) THE SETTLE: the mechanism's drives went off with the request (ReloadLearnRecording), but MechApply only
+    // puts its writes back at the next animation stage -- frames read before that would record our own bolt / handle (an empty AR's
+    // held-back carrier as the game's lock, a bolt release at ~0 s). Kept from: no drive, no write of ours left, one more
+    // animation stage run since, and at least 2 frames / 50 ms in; 0.3 s at most (logged).
+    if (!settled)
+    {
+        const bool quiet = !g_mechWants.load(std::memory_order_relaxed) && !g_mechWritesLeft.load(std::memory_order_relaxed);
+        const unsigned calls = g_mechApplyCalls.load(std::memory_order_relaxed);
+        if (!quiet)
+            quietSeen = false;
+        else if (!quietSeen)
+        {
+            quietSeen = true;
+            quietCalls = calls;
+        }
+        const bool ready = quietSeen && calls - quietCalls >= 1 && settleSkipped >= 2 && t >= 0.05;
+        if (ready || t >= 0.3)
+        {
+            settled = true;
+            log("reload learn: recording kept from %.2f s (%d frame(s) skipped%s)", t, settleSkipped,
+                ready ? "" : "; the mechanism's writes still read as on -- 0.3 s cap");
+        }
+        else
+            ++settleSkipped;
+    }
+    if (settled && gunEnt == gun && g_gunCachedGun == gunEnt && frames.size() < 1500)
+    {
+        LearnFrame f;
+        f.t = static_cast<float>(t);
+        f.magOurs = g_mrMagMoved;
+        for (int b = 0; b < kLearnBones; ++b)
+        {
+            Xf x;
+            if (GunBoneInGunFrame(gunEnt, kLearnBoneHash[b], &x, nullptr))
+            {
+                f.have |= 1u << b;
+                memcpy(f.p[b], x.p, sizeof(x.p));
+                memcpy(f.q[b], x.q, sizeof(x.q));
+            }
+        }
+        frames.push_back(f);
+    }
+    // THE END: the reload action out of its manager's lists (+0.4 s for the clip's tail), else the rounds' rise (+1 s), else 6 s.
+    const int listed = action ? ReloadActionListed(action) : 0;
+    if (listed == 1)
+        listedSeen = true;
+    else if (listedSeen && leftAt < 0.0)
+        leftAt = t; // (an action never seen listed -- a misread layout -- ends by the rounds instead)
+    {
+        int mg = -1, cg = -1, lg = -1;
+        if (roseAt < 0.0 && startTotal >= 0 && hudsrc::HeldGunRounds(&mg, &cg, &lg) && GunRoundsTotal(mg, cg, lg) > startTotal)
+            roseAt = t;
+    }
+    const bool done = (leftAt >= 0.0 && t >= leftAt + 0.4) || (!listedSeen && roseAt >= 0.0 && t >= roseAt + 1.0) || t >= 6.0;
+    if (!stopWhy && !done)
+        return;
+    reloadlearn::EndEvents();
+    setState(0);
+    if (stopWhy)
+    {
+        log("reload learn: weapon %08X NOT learnt -- %s after %.2f s", key, stopWhy, t);
+        snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "not learnt: %s", stopWhy);
+        return;
+    }
+    std::vector<reloadlearn::EventRec> ev(512);
+    ev.resize(static_cast<size_t>(reloadlearn::TakeEvents(ev.data(), static_cast<int>(ev.size()))));
+    reloadlearn::Profile p;
+    p.key = key;
+    {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        snprintf(p.when, sizeof(p.when), "%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    }
+    snprintf(p.kind, sizeof(p.kind), "%s", kindName);
+    p.emptyReload = startTotal == 0; // (AUTOMATIC LEARNING: no rounds at its start -- the authoritative one)
+    std::string sum;
+    LearnDerive(frames, ev, t0, &p, &sum);
+    const char* endWhy = leftAt >= 0.0 && t >= leftAt + 0.4 ? "the reload action ended" : roseAt >= 0.0 && !listedSeen ? "the rounds rose" : "6 s";
+    const bool any = frames.size() >= 5 && (p.handleTravelCm >= 0.5f || p.carrierTravelCm >= 0.5f || p.coverMaxDeg >= 5.0f || p.pathN > 1 || p.soundN > 0 ||
+                                            p.magOutS >= 0.0f);
+    // (AUTOMATIC LEARNING: an empty reload's profile is never replaced by a partial one)
+    reloadlearn::Profile old;
+    const bool keepOld = any && !p.emptyReload && reloadlearn::Get(key, &old) && old.emptyReload;
+    if (any && !keepOld)
+        reloadlearn::Put(p);
+    BPVR_LOG("reload learn: weapon %08X %s (%s, %s reload): %s", key,
+             keepOld ? "NOT stored (an empty reload is learnt already)" : any ? "LEARNT -> bpvr_reload_profiles.txt" : "NOT learnt (nothing moved, no sound)", endWhy,
+             p.emptyReload ? "an empty" : "a partial", sum.c_str());
+    for (int i = 0; i < p.soundN; ++i)
+        BPVR_LOG("reload learn:   sound 0x%08X at %.2f s -> %s", p.sounds[i].id, p.sounds[i].t,
+                 p.sounds[i].moment >= 0 ? reloadlearn::kMomentNames[p.sounds[i].moment] : "(not mapped: kept by its time)");
+    snprintf(settings::gReloadLearnNote, sizeof(settings::gReloadLearnNote), "%s: %.1f s, %d sound(s)%s", any ? "learnt" : "nothing learnt", t, p.soundN,
+             p.pathN > 1 ? ", magazine path" : "");
+    // THE RAW RECORDING (bpvr_reload_learn_last.txt, written by a worker): every frame's bones and every event, for checking.
+    std::string raw;
+    {
+        char line[1400];
+        snprintf(line, sizeof(line),
+                 "# Breakpoint VR -- the last \"Learn this gun's reload\" recording: weapon W%08X (%s), %s, ended by %s.\n# %s\n"
+                 "# Per frame: t (s); handle / carrier back from home (cm, -1 = no read); feed cover turn (deg from the first frame); magazine distance "
+                 "from its final seat (cm); the magazine relative to the magwell (or the gun) x y z (cm) and its turn (deg); 1 = the manual reload had it.\n",
+                 key, kindName, p.when, endWhy, sum.c_str());
+        raw += line;
+        const int n = static_cast<int>(frames.size());
+        float homeH = -1e9f, homeC = -1e9f;
+        if (n)
+            for (int idx : {0, n - 1})
+            {
+                if (frames[static_cast<size_t>(idx)].have & 1u)
+                    homeH = std::max(homeH, frames[static_cast<size_t>(idx)].p[0][1]);
+                if (frames[static_cast<size_t>(idx)].have & 2u)
+                    homeC = std::max(homeC, frames[static_cast<size_t>(idx)].p[1][1]);
+            }
+        const LearnFrame* last = n ? &frames.back() : nullptr;
+        const LearnFrame* first = n ? &frames.front() : nullptr;
+        for (const LearnFrame& f : frames)
+        {
+            const float hbk = (f.have & 1u) ? (homeH - f.p[0][1]) * 100.0f : -1.0f;
+            const float cbk = (f.have & 2u) ? (homeC - f.p[1][1]) * 100.0f : -1.0f;
+            const float cov = (f.have & 4u) && (first->have & 4u) ? LearnQuatDeg(f.q[2], first->q[2]) : -1.0f;
+            float md = -1.0f, rel[3] = {}, relDeg = 0.0f;
+            if ((f.have & 256u) && (last->have & 256u))
+            {
+                const float d[3] = {f.p[8][0] - last->p[8][0], f.p[8][1] - last->p[8][1], f.p[8][2] - last->p[8][2]};
+                md = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) * 100.0f;
+                Xf mg = XfOf(f.p[8], f.q[8]);
+                if (f.have & 512u)
+                    mg = XfMul(XfInv(XfOf(f.p[9], f.q[9])), mg);
+                for (int k = 0; k < 3; ++k)
+                    rel[k] = mg.p[k] * 100.0f;
+                relDeg = 2.0f * std::acos(std::clamp(std::fabs(mg.q[3]), 0.0f, 1.0f)) * 57.29578f;
+            }
+            snprintf(line, sizeof(line), "%.3f  %.2f %.2f  %.1f  %.2f  %+.2f %+.2f %+.2f %.1f  %d\n", f.t, hbk, cbk, cov, md, rel[0], rel[1], rel[2], relDeg,
+                     f.magOurs ? 1 : 0);
+            raw += line;
+        }
+        raw += "# Events (t s from the start when first read, the event's delay, class 1 Audio / 2 B / 3 C, Wwise id, the site 0 player stage / 1 gun "
+               "stage / 2 player at the frame callback / 3 gun at the frame callback, the edit point, a condition set):\n";
+        for (const reloadlearn::EventRec& e : ev)
+        {
+            snprintf(line, sizeof(line), "event %.3f +%.3f class %d id 0x%08X site %d point %d%s\n", e.t - t0, e.delay, e.cls, e.id, e.site, e.stage,
+                     e.condition ? " condition" : "");
+            raw += line;
+        }
+    }
+    reloadlearn::WriteTextAsync("bpvr_reload_learn_last.txt", raw.c_str());
 }
 
 // ==== VR AIM (2026-11-29) ====
@@ -16573,8 +17538,40 @@ int SigHit(uintptr_t obj, uint32_t id, const uint8_t* frame, int kind)
             }
     if (kind != 1 || id != kReloadAnimSignal)
         return 0;
+    // RELOAD LEARN (2026-12-24): armed ("Learn this gun's reload"), the player's next reload request goes on -- its animation plays
+    // (not dropped below) and its start and action are handed to ReloadLearnFrame, which records it. While recording, any further
+    // request goes on too. (Reads only: SigFindAction looks in the registers / on the stack.)
+    // (2026-12-24 review) Only while that state is live: armed with no request yet within its 2 minutes, else within 7 s of the
+    // request (the recording's 6 s) -- a state left on by a ReloadLearnFrame that stopped running (third person, a menu, the IK
+    // off) never lets every later reload's animation through.
+    const int ls = g_learnState.load(std::memory_order_relaxed);
+    const unsigned long long learnReq = g_learnReqAt.load(std::memory_order_relaxed);
+    const unsigned long long learnArmed = g_learnArmedAt.load(std::memory_order_relaxed);
+    // (2026-12-25, AUTOMATIC LEARNING: an automatic arm is refreshed every frame -- stale after 2 s, not 2 minutes)
+    const unsigned long long armedLife = g_learnAuto.load(std::memory_order_relaxed) ? 2000ull : 120000ull;
+    const bool learnLive = (ls == 1 && !learnReq && now >= learnArmed && now - learnArmed < armedLife) ||
+                           ((ls == 1 || ls == 2) && learnReq && now >= learnReq && now - learnReq < 7000);
+    if (learnLive)
+    {
+        if (ls == 1 && !g_learnReqAt.load(std::memory_order_relaxed))
+        {
+            const uintptr_t act = SigFindAction(reinterpret_cast<const uintptr_t*>(frame + 0x90), reinterpret_cast<uintptr_t>(frame) + 0xE0);
+            g_learnReqAction.store(act);
+            g_learnReqAt.store(now ? now : 1);
+            BPVR_LOG("reload learn: the reload's animation request 0x%08X (from GRB.exe+%llX) LET THROUGH to be learnt; its action %p%s", id,
+                     ret >= Base() ? static_cast<unsigned long long>(ret - Base()) : 0ull, reinterpret_cast<void*>(act),
+                     act ? "" : " (not found: the recording ends on the rounds' rise or at 6 s)");
+        }
+        return 0;
+    }
     const unsigned long long pull = g_raPullAt.load(std::memory_order_relaxed);
-    if (!(settings::kManualReload && settings::kReloadAnimBlock && settings::FirstPersonFeatures() && pull && now >= pull && now - pull < 1000))
+    // (2026-12-25, AUTOMATIC LEARNING; user: "the reload animation still plays when the magazine is pulled ... After that [an empty
+    // reload learnt] ... the animation should never be allowed to play") Dropped within 1 s of the manual reload's own X as before,
+    // and -- with automatic learning on -- ANY reload request of a gun learnt from an empty reload (the pad's X, a late request).
+    const bool inPull = pull && now >= pull && now - pull < 1000;
+    const unsigned long long finalAt = g_gunReloadFinalAt.load(std::memory_order_relaxed);
+    const bool finalGun = settings::kReloadMechAutoLearn && g_gunReloadFinal.load(std::memory_order_relaxed) && now >= finalAt && now - finalAt < 2000;
+    if (!(settings::kManualReload && settings::kReloadAnimBlock && settings::FirstPersonFeatures() && (inPull || finalGun)))
         return 0;
     const uintptr_t* regs = reinterpret_cast<const uintptr_t*>(frame + 0x90);
     const uintptr_t act = SigFindAction(regs, reinterpret_cast<uintptr_t>(frame) + 0xE0);
@@ -16582,7 +17579,7 @@ int SigHit(uintptr_t obj, uint32_t id, const uint8_t* frame, int kind)
     {
         BPVR_LOG("reload animation: +%llu ms the reload's request 0x%08X (from GRB.exe+%llX) NOT dropped: no player reload action in its registers "
                  "(rbx %p rbp %p rsi %p rdi %p r12 %p r13 %p r14 %p r15 %p) or on the stack",
-                 now - pull, id, ret >= Base() ? static_cast<unsigned long long>(ret - Base()) : 0ull, reinterpret_cast<void*>(regs[0]),
+                 inPull ? now - pull : 0ull, id, ret >= Base() ? static_cast<unsigned long long>(ret - Base()) : 0ull, reinterpret_cast<void*>(regs[0]),
                  reinterpret_cast<void*>(regs[1]), reinterpret_cast<void*>(regs[2]), reinterpret_cast<void*>(regs[3]), reinterpret_cast<void*>(regs[4]),
                  reinterpret_cast<void*>(regs[5]), reinterpret_cast<void*>(regs[6]), reinterpret_cast<void*>(regs[7]));
         return 0;
@@ -16591,10 +17588,11 @@ int SigHit(uintptr_t obj, uint32_t id, const uint8_t* frame, int kind)
     Read(act + 0x140, &animComp);
     g_sigBlockedAction.store(act);
     g_mdAction.store(act); // (MAGAZINE DROP HOLD / FINISH AT THE SEAT use it)
-    BPVR_LOG("reload animation: +%llu ms DROPPED the reload's animation request 0x%08X (from GRB.exe+%llX); its action %p (animation component %p, "
+    BPVR_LOG("reload animation: %s DROPPED the reload's animation request 0x%08X (from GRB.exe+%llX); its action %p (animation component %p, "
              "ours %p)",
-             now - pull, id, ret >= Base() ? static_cast<unsigned long long>(ret - Base()) : 0ull, reinterpret_cast<void*>(act),
-             reinterpret_cast<void*>(animComp), reinterpret_cast<void*>(g_compHookObject()));
+             inPull ? "(the manual reload's X)" : "(the gun's reload is learnt from empty: never played)", id,
+             ret >= Base() ? static_cast<unsigned long long>(ret - Base()) : 0ull, reinterpret_cast<void*>(act), reinterpret_cast<void*>(animComp),
+             reinterpret_cast<void*>(g_compHookObject()));
     return 1;
 }
 
@@ -22954,6 +23952,36 @@ void ApplyPoseEdits(int point)
                 memcpy(hipsQ, q, sizeof(hipsQ));
         }
         const int hipBone = s.legs > 0 ? s.legs : s.hips;
+        // THIGH SWING (2026-12-25; user: "the hip slots should be following the legs. When legs turn or crouch the slots need to follow
+        // that since the pistol is on the thigh"): per side, the thigh's pitch about the hips' right axis -- the thigh root -> knee
+        // line against straight down in the hips' frame (forward positive). The hip slots pivot about their thigh's root by it:
+        // standing (the thigh near straight down) they sit as tuned; crouched (the thigh forward) they ride the thigh.
+        float swingQ[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+        bool swingOk[2] = {};
+        {
+            const float ex[3] = {1.0f, 0.0f, 0.0f}, ey[3] = {0.0f, 1.0f, 0.0f}, ez[3] = {0.0f, 0.0f, 1.0f};
+            float hr[3], hf[3], hu[3];
+            QuatRotate(hipsQ, ex, hr);
+            QuatRotate(hipsQ, ey, hf);
+            QuatRotate(hipsQ, ez, hu);
+            for (int side = 0; side < 2; ++side)
+            {
+                const int up = s.upLeg[side], kn = s.leg[side];
+                if (up <= 0 || kn <= 0 || up >= h.count || kn >= h.count)
+                    continue;
+                const float d[3] = {at(kn)[0] - at(up)[0], at(kn)[1] - at(up)[1], at(kn)[2] - at(up)[2]};
+                const float df = d[0] * hf[0] + d[1] * hf[1] + d[2] * hf[2], du = d[0] * hu[0] + d[1] * hu[1] + d[2] * hu[2];
+                if (std::fabs(df) + std::fabs(du) < 1e-4f)
+                    continue;
+                const float a = std::atan2(df, -du); // (rotating -up about right by +a turns it toward forward: right x -up = forward)
+                const float sh = std::sin(0.5f * a), ch = std::cos(0.5f * a);
+                swingQ[side][0] = hr[0] * sh;
+                swingQ[side][1] = hr[1] * sh;
+                swingQ[side][2] = hr[2] * sh;
+                swingQ[side][3] = ch;
+                swingOk[side] = true;
+            }
+        }
         // (2026-12-15 batch 2: each slot's bone and frame from settings::kSlotBone -- the per-slot table replaced the 9-entry
         // anchor list, whose missing entries would have read 0 and made every slot invalid, and the hips' "(i == 4 || i == 5)".)
         auto anchorOf = [&](int i) {
@@ -22984,6 +24012,20 @@ void ApplyPoseEdits(int point)
             memcpy(s.slotQ[i], sq, sizeof(s.slotQ[i]));
             for (int k = 0; k < 3; ++k)
                 s.slotCenter[i][k] = model[8 * static_cast<size_t>(b) + k] + r[k];
+            // (THIGH SWING: the left / right hip slot pivots about its thigh's root by the thigh's swing, its box turned with it)
+            const int side = i == 4 ? 0 : i == 5 ? 1 : -1;
+            if (settings::kSlotBone[i] == settings::kOnHips && side >= 0 && swingOk[side])
+            {
+                const float* root = at(s.upLeg[side]);
+                const float rel[3] = {s.slotCenter[i][0] - root[0], s.slotCenter[i][1] - root[1], s.slotCenter[i][2] - root[2]};
+                float turned[3], q2[4];
+                QuatRotate(swingQ[side], rel, turned);
+                for (int k = 0; k < 3; ++k)
+                    s.slotCenter[i][k] = root[k] + turned[k];
+                QuatMul(swingQ[side], hipsQ, q2);
+                NormalizeQuat(q2);
+                memcpy(s.slotQ[i], q2, sizeof(s.slotQ[i]));
+            }
         }
         if (ok != s.slotValid)
         {
@@ -25497,6 +26539,8 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
     const uintptr_t r = g_origPoint[P](o, a, b, c);
     if (kPointObject[P] == 1 && reinterpret_cast<uintptr_t>(o) == g_gunAnimComp.load(std::memory_order_relaxed))
     {
+        if (reloadlearn::Recording()) // RELOAD LEARN (2026-12-24): the gun's queued clip events (reads; off: one atomic load)
+            reloadlearn::SampleQueue(reinterpret_cast<uintptr_t>(o), reloadlearn::kSiteGunStage, P);
         GunMagApply(P, false); // GUN MAGAZINE IN THE HAND: the gun's own animation component (the player's vtable copy)
         AttachApply();         // MOVABLE ATTACHMENTS
         MechApply();           // RELOAD MECHANICS (2026-12-24): the handle / bolt / feed cover / belt (off: two loads)
@@ -25505,6 +26549,9 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
     const VtableHook& hook = kPointObject[P] == 0 ? g_graphHook : kPointObject[P] == 1 ? g_compHook : g_clipHook;
     if (reinterpret_cast<uintptr_t>(o) == hook.object.load(std::memory_order_relaxed))
     {
+        // RELOAD LEARN (2026-12-24): the player's queued clip events after this component stage (reads; off: one atomic load)
+        if (kPointObject[P] == 1 && reloadlearn::Recording())
+            reloadlearn::SampleQueue(reinterpret_cast<uintptr_t>(o), reloadlearn::kSitePlayerStage, P);
         {
             std::lock_guard<std::mutex> lock(g_ikMutex);
             if (P == 0)
@@ -27927,6 +28974,8 @@ bool IkFrame(uintptr_t comp, uintptr_t entity, uintptr_t owner, const ExactPose&
             const bool mechBusy = ReloadMechFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, off, grip, pressEdge[off] && !attachBusy);
             if (pressEdge[off] && mechBusy)
                 TakePress(s, off, kByMechanism);
+            // RELOAD LEARN (2026-12-24): the learn button, the arming, a recording of the game's reload (reads only; idle: a note)
+            ReloadLearnFrame(haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0);
             const bool magBusy = ManualReloadFrame(s, haveGun && GunInHand(s, gunLinkBone) ? gun.ent : 0, off, grip, pressEdge[off] && !attachBusy && !mechBusy) ||
                                  mechBusy;
             if (pressEdge[off] && magBusy)
@@ -31130,6 +32179,7 @@ void SetEyeWorld(const double eyes[2][3])
 bool AdsWanted() { return settings::AdsFromAlignmentOn() && g_adsWanted.load(std::memory_order_relaxed); }
 // SCOPE RENDER (2026-12-24; stereo.cpp ScopeRenderFrameLocked): the game's own ADS request (the stance input's last value), read only.
 bool GameAdsOn() { return g_adsWant[0].load(std::memory_order_relaxed) == 1; }
+uintptr_t PlayerStatObject() { return g_statObject.load(std::memory_order_relaxed); } // WEAPON FEEL (2026-12-24, stats from the table): read only
 void SetMoveStick(float x, float y) { StoreMoveStick(x, y); } // CUSTOM MOVE SPEEDS (hooks.cpp AddVrPad: the stick the game gets)
 // BODY SLOTS (hooks.cpp AddVrPad): the held slots' pad buttons; (2026-12-15 batch 3) an attachment's grip-slot passthrough held
 // while its grip stays down (only while IkFrame stamps the slots: a stale one is dropped), and the NVG grab's pad d-pad right tap.

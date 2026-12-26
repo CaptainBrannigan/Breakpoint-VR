@@ -33,6 +33,9 @@ std::atomic<bool> g_terrainRefreshButton{false}; // (REFRESH TERRAIN TILES, read
 std::atomic<bool> g_forgetBackdropButton{false}; // (FORGET THE CONVERSATION BACKDROP, hudeye.cpp; 2026-12-15 review HE-4)
 std::atomic<bool> g_inputBindingsButton{false};  // (WRITE INPUT BINDINGS, game.cpp; 2026-12-15 batch 2)
 std::atomic<bool> g_staticGripCalButton{false};  // (STATIC SECONDARY GRIP's calibration, game.cpp; 2026-12-15 batch 2)
+std::atomic<bool> g_reloadLearnButton{false};    // (RELOAD LEARN, game.cpp ReloadLearnFrame; 2026-12-24)
+std::atomic<bool> g_reloadSoundPlay{false};                      // (RELOAD SOUNDS, game.cpp ReloadSoundsFrame; 2026-12-25)
+std::atomic<int> g_reloadSoundEdit{0};                           // (the picked sound's new step + 1; 0 = none)
 std::atomic<bool> g_vrHudReportButton{false};    // (VR HUD report, vrhud.cpp; 2026-12-16)
 std::atomic<bool> g_markerListButton{false};     // (VR HUD: write marker list, hudsrc.cpp)
 std::atomic<bool> g_hudOptionsButton{false};     // (VR HUD: write HUD option rows, hudsrc.cpp)
@@ -352,6 +355,8 @@ const Entry kEntries[] = {
     {"VrHudGameHudPageRbMenu", "InGame Hud Screens", "RB menu", Column::Technical, Kind::Toggle, &kVrHudGameHudPageOn[8], 0, 1, 1, 0, "", nullptr, 2},
     {"VrHudGameHudHide", "InGame Hud Screens", "Hide those parts in the view", Column::Technical, Kind::Toggle, &kVrHudGameHudHide, 0, 1, 1, 0, "",
      "the pages turned on; markers stay"},
+    {"VrHudGameHudFirstDraw", "InGame Hud Screens", "Hide them from their first frame", Column::Technical, Kind::Toggle, &kVrHudGameHudFirstDraw, 0, 1,
+     1, 0, "", "no pop into the view when they change"},
     // (2026-12-23, LOOT POPUP RELABELLED; user: "I do like [the loot popup] appearing as the current page until it's done so we should
     // keep that, and the rb wheel can do the same": a pop-up toggle each; "VrHudGameHudLoot" a new key, added by hand to
     // default_settings.h. The RB menu's row keeps its key, renamed.)
@@ -397,6 +402,16 @@ const Entry kEntries[] = {
      "normal scene; thermal palette in the lenses"},
     {"ThermalMode", "Night vision", "Thermal look", Column::Technical, Kind::Choice, &kThermalMode, 0, 2, 1, 0, "", "real thermal only (not the faked one)", 0, 1,
      kThermalModeNames},
+    // THERMAL: COOL YOUR OWN BODY (settings.h kThermalOwnCool, thermalown.cpp; 2026-12-24, user: "Thermal: the player's own heat glow
+    // ... go ahead"). New keys; the rows under the first only while it is on (EntryVisible); choice names append-only.
+    {"ThermalOwnCool", "Night vision", "Thermal: cool your own body", Column::Technical, Kind::Toggle, &kThermalOwnCool, 0, 1, 1, 0, "",
+     gThermalOwnNote},
+    {"ThermalOwnDist", "Night vision", "Thermal cool: within", Column::Technical, Kind::Float, &kThermalOwnDist, 0.2f, 3.0f, 0.05f, 2, "m",
+     "from the eye; 0.25 m soft edge beyond"},
+    {"ThermalOwnKeep", "Night vision", "Thermal cool: keep", Column::Technical, Kind::Float, &kThermalOwnKeepPct, 0.0f, 100.0f, 5.0f, 0, "%",
+     "of the heat; 0 = cold, 100 = the game's"},
+    {"ThermalOwnScope", "Night vision", "Thermal cool: which", Column::Technical, Kind::Choice, &kThermalOwnScope, 0, 1, 1, 0, "",
+     "characters: character shaders", 0, 1, kThermalOwnScopeNames},
     {"NvgLensSwapEyes", "Night vision", "Swap the lens eyes", Column::Technical, Kind::Toggle, &kNvgLensSwapEyes, 0, 1, 1, 0, "", "if each hole shows in the wrong eye"},
     {"NvgStencilBit", "Night vision", "Lens stencil bit", Column::Technical, Kind::Int, &kNvgStencilBit, 0, 7, 1, 0, "", "change if lighting breaks in the holes", 0, 1},
     {"NvgLearn", "Night vision", "Learn the NVG's parts on the d-pad", Column::Technical, Kind::Toggle, &kNvgLearn, 0, 1, 1, 0, "", gNvgLearnNote},
@@ -1018,7 +1033,7 @@ const Entry kEntries[] = {
     // (EntryVisible). New keys; Choice names append-only.
     {"WeaponFeel", "Weapon feel", "Weapon feel (weight and recoil)", Column::Weapons, Kind::Toggle, &kWeaponFeel, 0, 1, 1, 0, "", gWeaponFeelNote},
     {"WeaponFeelWeightFrom", "Weapon feel", "Weight from", Column::Weapons, Kind::Choice, &kWeaponFeelWeightFrom, 0, 1, 1, 0, "",
-     "until the stat is seen: the gun's length", 0, 10, kWeaponFeelWeightFromNames},
+     "from the stat table; no ADS time found: length", 0, 10, kWeaponFeelWeightFromNames},
     {"WeaponFeelLag", "Weapon feel", "Lag behind the hand", Column::Weapons, Kind::Float, &kWeaponFeelLag, 0.0f, 3.0f, 0.05f, 2, "x",
      "0 off; heavier guns lag more", 0, 4},
     {"WeaponFeelLagTurn", "Weapon feel", "Lag: turning", Column::Weapons, Kind::Float, &kWeaponFeelLagTurn, 0.0f, 2.0f, 0.05f, 2, "x",
@@ -1083,6 +1098,7 @@ const Entry kEntries[] = {
     // BINOCULARS (settings.h, 2026-12-24): global; the other rows only while it is on.
     {"Binoculars", "Binoculars", "Binocular view (d-pad down)", Column::Weapons, Kind::Toggle, &kBino, 0, 1, 1, 0, "", gBinoNote},
     {"BinoMag", "Binoculars", "Magnification", Column::Weapons, Kind::Float, &kBinoMag, 1.0f, 12.0f, 0.5f, 1, "x", "x the game's zoom steps"},
+    {"BinoMethod", "Binoculars", "Zoom method", Column::Weapons, Kind::Choice, &kBinoMethod, 0, 1, 1, 0, "", "", 0, 10, kBinoMethodNames},
     {"BinoGesture", "Binoculars", "Raise both hands to the eyes", Column::Weapons, Kind::Toggle, &kBinoGesture, 0, 1, 1, 0, "",
      "opens them; lowering closes"},
     {"OpticReset", "Optic profile", "Reset this optic to the default", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gOpticProfileNote},
@@ -1185,11 +1201,24 @@ const Entry kEntries[] = {
      "0 = straight in"},
     {"ReloadMechKick", "Reload", "Gun reacts to the hands", Column::Weapons, Kind::Float, &kReloadMechKick, 0.0f, 3.0f, 0.1f, 1, "x",
      "pulls, pushes, slams; 0 = off"},
+    // RELOAD LEARN (2026-12-24, settings.h kReloadMechSoundSource): the learn button and where the mechanism sounds come from.
+    {"ReloadMechLearn", "Reload", "Learn this gun's reload", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", gReloadLearnNote},
+    {"ReloadMechAutoLearn", "Reload", "Learn reloads automatically", Column::Weapons, Kind::Toggle, &kReloadMechAutoLearn, 0, 1, 1, 0, "",
+     "until an empty reload is seen"},
     {"ReloadMechSounds", "Reload", "Mechanism sounds", Column::Weapons, Kind::Toggle, &kReloadMechSounds, 0, 1, 1, 0, "",
-     "WAVs in bpvr_sounds"},
+     "on / off (the source below)"},
+    {"ReloadMechSoundSource", "Reload", "Mechanism sound source", Column::Weapons, Kind::Choice, &kReloadMechSoundSource, 0, 2, 1, 0, "",
+     "learnt: the game's own; else the WAVs", 0, 1, kReloadMechSoundSourceNames},
     {"ReloadMechVolume", "Reload", "Mechanism sound volume", Column::Weapons, Kind::Float, &kReloadMechVolume, 0.0f, 100.0f, 5.0f, 0, "%", nullptr},
     {"ReloadMechBoneLog", "Reload", "Gun bone motion log (test)", Column::Weapons, Kind::Toggle, &kReloadMechBoneLog, 0, 1, 1, 0, "",
      "which bones the game moves"},
+    // RELOAD SOUNDS (2026-12-25, settings.h kReloadSoundPick; user: "it needs to be a profile selection, with 2 settings per, play
+    // and what part of the reload the sound should do"): the gun's learnt sound picked, played, its step chosen. Live selectors:
+    // shown while the gun has learnt sounds, never saved.
+    {"ReloadSoundPick", "Reload", "Sound", Column::Weapons, Kind::Int, &kReloadSoundPick, 1, kReloadSoundMax, 1, 0, "", gReloadSoundPickNote, 0, 1},
+    {"ReloadSoundPlay", "Reload", "Play this sound", Column::Weapons, Kind::Button, nullptr, 0, 0, 0, 0, "", "the game's own"},
+    {"ReloadSoundStep", "Reload", "Its reload step", Column::Weapons, Kind::Choice, &kReloadSoundStep, 0, 10, 1, 0, "", "saved to this gun", 0, 1,
+     kReloadSoundMomentNames},
     // (2026-12-23, DASHBOARD REORGANISED: "VR HUD" moved to the Technical column under "HUD", as "InGame Hud Screens".)
     {"ThumbrestBumpers", "Controls", "Thumbrest double tap = LB / RB", Column::Weapons, Kind::Toggle, &kThumbrestBumpers, 0, 1, 1, 0,
      "", "spare buttons"},
@@ -1777,6 +1806,8 @@ void Save()
         const Entry& e = kEntries[i];
         if (e.kind == Kind::Button || PerProfile(e) || strncmp(e.key, "MeshHeadPiece", 13) == 0) // (HEAD MESH HIDE: live selectors, not settings)
             continue;
+        if (strncmp(e.key, "ReloadSound", 11) == 0) // (RELOAD SOUNDS, 2026-12-25: live rows of the gun's learnt profile)
+            continue;
         if (strncmp(e.key, "HandItem", 8) == 0) // (HAND ITEM BROWSER, 2026-12-19: live selectors -- a bone drive never comes back at a launch)
             continue;
         // (a weapon / optic setting's plain key = the default weapon / optic profile)
@@ -1942,6 +1973,9 @@ bool EntryVisible(int i)
     // of "Scenes: First Person View Within").
     if (strcmp(e.key, "ConversationThirdPerson") == 0 || strcmp(e.key, "ConversationSceneDouble") == 0 || strcmp(e.key, "SceneHeadView") == 0)
         return false;
+    // RELOAD SOUNDS (2026-12-25): while Weapon mechanics is on and the gun in the hands has learnt sounds.
+    if (strncmp(e.key, "ReloadSound", 11) == 0)
+        return kReloadMech && gReloadSoundCount > 0;
     // WEAPON MECHANICS (2026-12-24): its rows only while "Weapon mechanics" is on.
     if (strncmp(e.key, "ReloadMech", 10) == 0 && e.key[10] != '\0')
         return kReloadMech;
@@ -1965,6 +1999,9 @@ bool EntryVisible(int i)
         return kGlassNearMode != 0 && (strcmp(e.key, "GlassNearFade") != 0 || kGlassNearMode == 2);
     if (strcmp(e.key, "GlassScope") == 0 || strcmp(e.key, "GlassLitOnly") == 0)
         return kGlassNearMode != 0;
+    // THERMAL: COOL YOUR OWN BODY (2026-12-24): its tuning rows only while it is on.
+    if (strncmp(e.key, "ThermalOwn", 10) == 0 && strcmp(e.key, "ThermalOwnCool") != 0)
+        return kThermalOwnCool;
     if (strcmp(e.group, "Frame synthesis") == 0 && strcmp(e.key, "FrameSynthesis") != 0)
         return kFrameSynthesis != 0 && (strcmp(e.key, "FsAerAlignEyes") != 0 || AerChosen()); // (FRAME SYNTHESIS: its rows while it is
                                                                                                  // on; its AER row with AER too)
@@ -2162,6 +2199,24 @@ void Adjust(int i, int steps)
     if (i < 0 || i >= kEntryCount)
         return;
     const Entry& e = kEntries[i];
+    // RELOAD SOUNDS (2026-12-25): PLAY and a new step go to the game thread (game.cpp ReloadSoundsFrame), which owns the rows' values
+    // (the gun's learnt profile) -- nothing set or saved here.
+    if (strncmp(e.key, "ReloadSound", 11) == 0)
+    {
+        if (strcmp(e.key, "ReloadSoundPlay") == 0)
+            g_reloadSoundPlay.store(true);
+        else if (strcmp(e.key, "ReloadSoundPick") == 0 && gReloadSoundCount > 0)
+        {
+            const int n = gReloadSoundCount;
+            kReloadSoundPick = ((kReloadSoundPick - 1 + steps) % n + n) % n + 1; // (wrapping over the gun's sounds)
+        }
+        else if (strcmp(e.key, "ReloadSoundStep") == 0)
+        {
+            const int n = 11;
+            g_reloadSoundEdit.store(((kReloadSoundStep + steps) % n + n) % n + 1);
+        }
+        return;
+    }
     if (e.kind == Kind::Button)
     {
         if (strcmp(e.key, "WriteMeshList") == 0)
@@ -2184,6 +2239,8 @@ void Adjust(int i, int steps)
             g_inputBindingsButton.store(true); // (WRITE INPUT BINDINGS, game.cpp: the game thread collects, a worker writes)
         if (strcmp(e.key, "StaticGripCalibrate") == 0)
             g_staticGripCalButton.store(true); // (STATIC SECONDARY GRIP: IkFrame arms a 30 s window and writes the rows)
+        if (strcmp(e.key, "ReloadMechLearn") == 0)
+            g_reloadLearnButton.store(true); // (RELOAD LEARN, 2026-12-24: IkFrame arms it -- a second press disarms)
         // VR HUD (2026-12-16): the report (vrhud.cpp's thread), the dumps and the compass steps (hudsrc.cpp, game thread).
         if (strcmp(e.key, "WriteVrHudReport") == 0)
             g_vrHudReportButton.store(true);
@@ -2887,6 +2944,9 @@ bool ConsumeTerrainRefreshButton() { return g_terrainRefreshButton.exchange(fals
 bool ConsumeForgetBackdropButton() { return g_forgetBackdropButton.exchange(false); } // (2026-12-15, review HE-4)
 bool ConsumeInputBindingsButton() { return g_inputBindingsButton.exchange(false); }   // (2026-12-15 batch 2)
 bool ConsumeStaticGripCalibrateButton() { return g_staticGripCalButton.exchange(false); } // (STATIC SECONDARY GRIP, 2026-12-15 batch 2)
+bool ConsumeReloadLearnButton() { return g_reloadLearnButton.exchange(false); }             // (RELOAD LEARN, 2026-12-24)
+bool ConsumeReloadSoundPlay() { return g_reloadSoundPlay.exchange(false); } // (RELOAD SOUNDS, 2026-12-25)
+int ConsumeReloadSoundEdit() { return g_reloadSoundEdit.exchange(0); }
 bool ConsumeVrHudReportButton() { return g_vrHudReportButton.exchange(false); } // (VR HUD, 2026-12-16)
 bool ConsumeMarkerListButton() { return g_markerListButton.exchange(false); }
 bool ConsumeHudOptionsButton() { return g_hudOptionsButton.exchange(false); }

@@ -1044,6 +1044,179 @@ uint32_t FloatBits(float f)
     return u;
 }
 
+// THERMAL: COOL YOUR OWN BODY (2026-12-24; dxbc.h ReadThermalOwn / MakeThermalOwnCopy; thermalown.cpp). User: "Thermal: the
+// player's own heat glow ... go ahead". Why: in thermal the player's own arms, gun and gear glow white right in front of the
+// eyes. Research (offline, analysis\thermal_*: thermal_movc.csv / thermal_families.csv over the 600 collected material shaders,
+// thermal_patch\ThermalOwnHeat.cs = this patch as a C# prototype, run through D3D11 CreatePixelShader and fxc /dumpbin on all
+// 521 it applies to -- all created): the G-buffer material shaders write heat into albedo red through ONE
+// `movc o0.<xyz>, cb1[82].zzzz, rH, rAlbedo` (cb_g_Frame m_ThermalVision @1320); the heat value comes from the material's own
+// cb3, so nothing tells the player's body from anyone else's -- except the pixel's linear view depth, SV_Position.w (as GLASS
+// NEAR THE EYE). What (the read): ISGN's SV_Position (system value 1: register, rw mask byte @21); dcl_temps (104), the first
+// input dcl (95..100), the first dcl_output (101) and its distinct o# registers (5 / 6 = the G-buffer), SV_Position's
+// dcl_input_ps_siv (100: a mask operand -- .w is bit 7); every instruction's length; the heat movc's operands walked (the heat
+// operand's and the albedo operand's lengths -- extended / relative-indexed operands copied whole). Tokens (as glass's):
+// mad_sat 0x09002032, mad 0x09000032, mov 0x00000036 | len << 24, mul 0x07000038; temp dest .x 0x00100012, temp mask m 0x00100002 |
+// m << 4, temp select .x 0x0010000A, temp xyzw 0x00100E46, input .wwww 0x00101FF6, scalar immediate 0x00004001 + value; the
+// inserted SV_Position dcl: 0x04002064 (dcl_input_ps_siv linear noperspective) 0x00101082 (v#.w) P 1 (position); dcl_temps
+// 0x02000068 n.
+constexpr uint32_t kOpMovc = 0x37, kHeatFlagSwizzle = 0x00208AA6u /* cb#[#].zzzz */, kHeatFlagSelect = 0x0020802Au /* cb#[#].z */;
+
+struct ThermalWalk
+{
+    Program p;
+    size_t progOff = 0, chunkHdr = 0;
+    size_t firstInstr = 0, dclTemps = 0, posOperand = 0, firstInputDcl = 0, firstOutputDcl = 0;
+    size_t posRwAt = 0; // byte offset of SV_Position's ISGN rw mask byte (0 = none)
+    uint32_t temps = 0;
+    std::vector<size_t> sites; // token index of each heat movc
+    ThermalOwnInfo info;
+};
+
+// A heat movc's operands: the heat operand at i + 6 .. *s1End, the albedo operand *s1End .. i + len. false = doesn't fill it.
+bool HeatMovcOperands(const Program& p, size_t i, size_t len, size_t* s1End)
+{
+    const size_t end = i + len;
+    size_t j = i + 6;
+    GlassOperand o;
+    bool nested = false;
+    if (!GlassOperandAt(p, end, &j, &o, &nested, 0))
+        return false;
+    *s1End = j;
+    if (j >= end || !GlassOperandAt(p, end, &j, &o, &nested, 0))
+        return false;
+    return j == end;
+}
+
+void ThermalWalkRaw(const uint8_t* b, size_t size, ThermalWalk* w)
+{
+    ThermalOwnInfo& t = w->info;
+    if (!b || size < 32 || memcmp(b, "DXBC", 4) != 0)
+    {
+        t.why = "not a DXBC container";
+        return;
+    }
+    const uint8_t* d = nullptr;
+    uint32_t sz = 0;
+    if (Chunk(b, size, "ISGN", &d, &sz) && sz >= 8)
+    {
+        const uint32_t n = U32(d);
+        for (uint32_t e = 0; e < n && 8ull + (e + 1ull) * 24 <= sz; ++e)
+        {
+            const uint8_t* el = d + 8 + e * 24;
+            if (U32(el + 8) == 1)
+            {
+                t.posReg = static_cast<int>(U32(el + 16));
+                w->posRwAt = static_cast<size_t>(el + 21 - b);
+                break;
+            }
+        }
+    }
+    if (!ProgramOf(b, size, &w->p))
+    {
+        t.why = "no program chunk";
+        return;
+    }
+    w->progOff = static_cast<size_t>(w->p.d - b);
+    w->chunkHdr = w->progOff - 8;
+    if ((w->p.At(0) >> 16) != 0)
+    {
+        t.why = "not a pixel shader";
+        return;
+    }
+    unsigned long long outRegs = 0;
+    const char* bad = nullptr;
+    for (size_t i = 2; i < w->p.count;)
+    {
+        uint32_t op = 0;
+        size_t len = 0;
+        if (!Instruction(w->p, i, &op, &len))
+        {
+            t.why = "an instruction couldn't be walked";
+            return;
+        }
+        if (IsDeclaration(op))
+        {
+            if (op >= 95 && op <= 100 && !w->firstInputDcl)
+                w->firstInputDcl = i;
+            if (op == kDclOutput && !w->firstOutputDcl)
+                w->firstOutputDcl = i;
+            uint32_t tok = 0, index = 0;
+            size_t at = 0;
+            if (op == kOpDclTemps && len >= 2)
+            {
+                w->dclTemps = i;
+                w->temps = w->p.At(i + 1);
+            }
+            else if (op != kCustomData && DclOperand(w->p, i, len, &tok, &at, &index))
+            {
+                const uint32_t type = (tok >> 12) & 0xFF;
+                if (op == kOpDclInputPsSiv && type == kTypeInput && t.posReg >= 0 && index == static_cast<uint32_t>(t.posReg))
+                {
+                    if ((tok & 3) == 2 && ((tok >> 2) & 3) == 0) // (4 components, a mask)
+                    {
+                        w->posOperand = at;
+                        t.posDeclared = true;
+                    }
+                    else
+                        bad = "SV_Position's declaration isn't a mask";
+                }
+                else if (op == kDclOutput && type == kTypeOutput && index < 64)
+                    outRegs |= 1ull << index;
+            }
+        }
+        else
+        {
+            if (!w->firstInstr)
+                w->firstInstr = i;
+            if (op == kOpMovc && (w->p.At(i) >> 31) == 0 && len >= 7)
+            {
+                const uint32_t d0 = w->p.At(i + 1);
+                const bool o0 = ((d0 >> 12) & 0xFF) == kTypeOutput && ((d0 >> 20) & 3) == 1 && ((d0 >> 22) & 7) == 0 && (d0 >> 31) == 0 &&
+                                (d0 & 3) == 2 && ((d0 >> 2) & 3) == 0 && ((d0 >> 4) & 1) != 0 && w->p.At(i + 2) == 0;
+                const uint32_t s0 = w->p.At(i + 3);
+                const bool flag = (s0 == kHeatFlagSwizzle || s0 == kHeatFlagSelect) && w->p.At(i + 4) == 1 && w->p.At(i + 5) == 82;
+                if (o0 && flag)
+                {
+                    const uint32_t s1Type = (w->p.At(i + 6) >> 12) & 0xFF;
+                    if (s1Type != kTypeImm32 && s1Type != kTypeImm64) // (an immediate heat -- the forward shaders' l(0): nothing to scale)
+                    {
+                        size_t s1End = 0;
+                        if (HeatMovcOperands(w->p, i, len, &s1End))
+                            w->sites.push_back(i);
+                        else
+                            bad = "a heat movc's operands couldn't be walked";
+                    }
+                }
+            }
+        }
+        i += len;
+    }
+    t.parsed = true;
+    for (unsigned long long m = outRegs; m; m &= m - 1)
+        ++t.targets;
+    t.sites = static_cast<int>(w->sites.size());
+    t.candidate = (t.targets == 5 || t.targets == 6) && t.sites > 0;
+    if (!t.candidate)
+        t.why = t.sites ? "not a G-buffer shader (5-6 targets)" : "no heat movc";
+    else if (bad)
+        t.why = bad;
+    else if (t.posReg < 0)
+        t.why = "no SV_Position input";
+    else if (!w->firstInstr)
+        t.why = "no instructions";
+    else if (w->temps + 2 > 4096)
+        t.why = "no temps left";
+    else
+        t.patchable = true;
+}
+
+ThermalOwnInfo ReadThermalOwnRaw(const uint8_t* b, size_t size)
+{
+    ThermalWalk w;
+    ThermalWalkRaw(b, size, &w);
+    return w.info;
+}
+
 } // namespace
 
 bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float keep, std::vector<uint8_t>* out, const char** why)
@@ -1192,6 +1365,134 @@ bool MakeGlassCopy(const void* code, size_t size, int kind, float dist, float ke
     if (w.posRwAt)
         (*out)[w.posRwAt < w.chunkHdr ? w.posRwAt : w.posRwAt + add] |= 0x08; // (SV_Position's .w read)
     return true;
+}
+
+// THERMAL: COOL YOUR OWN BODY (2026-12-24): the copy -- the C# prototype's patch (analysis\thermal_patch\ThermalOwnHeat.cs), token
+// for token.
+bool MakeThermalOwnCopy(const void* code, size_t size, float dist, float ramp, float keep, std::vector<uint8_t>* out, const char** why)
+{
+    const char* dummy = nullptr;
+    if (!why)
+        why = &dummy;
+    *why = "";
+    if (!out || !code || !(dist > 0.0f && dist < 1000.0f) || !(ramp > 0.001f && ramp < 100.0f) || !(keep >= 0.0f && keep <= 1.0f))
+    {
+        *why = "bad arguments";
+        return false;
+    }
+    const uint8_t* b = static_cast<const uint8_t*>(code);
+    ThermalWalk w;
+    ThermalWalkRaw(b, size, &w);
+    if (!w.info.patchable)
+    {
+        *why = w.info.why;
+        return false;
+    }
+    const uint32_t T = w.temps, F = w.temps + 1, P = static_cast<uint32_t>(w.info.posReg);
+    std::vector<uint32_t> src(w.p.count);
+    for (size_t i = 0; i < w.p.count; ++i)
+        src[i] = w.p.At(i);
+    if (w.posOperand)
+        src[w.posOperand] |= 0x80u; // (SV_Position's dcl: .w)
+    if (w.dclTemps)
+        src[w.dclTemps + 1] = w.temps + 2;
+    // (no SV_Position dcl: one inserted before the first input dcl, else the first output dcl, else the first instruction)
+    const size_t posAt = w.posOperand ? 0 : w.firstInputDcl ? w.firstInputDcl : w.firstOutputDcl ? w.firstOutputDcl : w.firstInstr;
+    std::vector<uint32_t> dst;
+    dst.reserve(src.size() + 8 + 32 * w.sites.size());
+    dst.push_back(src[0]);
+    dst.push_back(src[1]);
+    size_t si = 0;
+    for (size_t i = 2; i < src.size();)
+    {
+        uint32_t op = 0;
+        size_t len = 0;
+        if (!Instruction(w.p, i, &op, &len))
+        {
+            *why = "an instruction couldn't be walked";
+            return false;
+        }
+        if (i == w.firstInstr && !w.dclTemps)
+            dst.insert(dst.end(), {0x02000068u, 2u}); // dcl_temps 2
+        if (posAt && i == posAt)
+            dst.insert(dst.end(), {0x04002064u, 0x00101082u, P, 1u}); // dcl_input_ps_siv linear noperspective vP.w, position
+        if (si < w.sites.size() && w.sites[si] == i)
+        {
+            ++si;
+            size_t s1End = 0;
+            if (!HeatMovcOperands(w.p, i, len, &s1End))
+            {
+                *why = "a heat movc's operands couldn't be walked";
+                return false;
+            }
+            const size_t s1Len = s1End - (i + 6), s2Len = i + len - s1End;
+            const uint32_t mask = (src[i + 1] >> 4) & 0xF;
+            dst.insert(dst.end(), {0x09002032u, 0x00100012u, F, 0x00101FF6u, P, 0x00004001u, FloatBits(1.0f / ramp), 0x00004001u,
+                                   FloatBits(-dist / ramp)}); // mad_sat rF.x, vP.wwww, l(1 / ramp), l(-dist / ramp)
+            dst.insert(dst.end(), {0x09000032u, 0x00100012u, F, 0x0010000Au, F, 0x00004001u, FloatBits(1.0f - keep), 0x00004001u,
+                                   FloatBits(keep)}); // mad rF.x, rF.x, l(1 - keep), l(keep)
+            dst.push_back(0x00000036u | (static_cast<uint32_t>(3 + s1Len) << 24)); // mov rT.<mask>, <the heat operand as is>
+            dst.push_back(0x00100002u | (mask << 4));
+            dst.push_back(T);
+            dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(i + 6), src.begin() + static_cast<std::ptrdiff_t>(s1End));
+            dst.insert(dst.end(), {0x07000038u, 0x00100012u, T, 0x0010000Au, T, 0x0010000Au, F}); // mul rT.x, rT.x, rF.x
+            const uint32_t newLen = static_cast<uint32_t>(6 + 2 + s2Len);  // movc o0.<mask>, cb1[82].z, rT.xyzw, <the albedo operand>
+            dst.push_back((src[i] & ~(0x7Fu << 24)) | (newLen << 24));
+            dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(i + 1), src.begin() + static_cast<std::ptrdiff_t>(i + 6));
+            dst.insert(dst.end(), {0x00100E46u, T});
+            dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(s1End), src.begin() + static_cast<std::ptrdiff_t>(i + len));
+        }
+        else
+            dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(i), src.begin() + static_cast<std::ptrdiff_t>(i + len));
+        i += len;
+    }
+    if (si != w.sites.size())
+    {
+        *why = "a heat movc wasn't reached";
+        return false;
+    }
+    dst[1] = static_cast<uint32_t>(dst.size());
+    const size_t add = 4 * (dst.size() - src.size());
+    const uint32_t total = U32(b + 24), chunkSize = U32(b + w.chunkHdr + 4);
+    const size_t progEnd = w.progOff + 4 * w.p.count, chunkEnd = w.progOff + chunkSize;
+    if (chunkEnd > total || progEnd > chunkEnd || total + add > 0x7FFFFFFFull)
+    {
+        *why = "the program chunk's size doesn't add up";
+        return false;
+    }
+    out->assign(b, b + w.progOff);
+    const size_t at = out->size();
+    out->resize(at + 4 * dst.size());
+    memcpy(out->data() + at, dst.data(), 4 * dst.size());
+    out->insert(out->end(), b + progEnd, b + total); // (the chunk's tail, then the later chunks)
+    auto put = [&](size_t off, uint32_t v) { memcpy(out->data() + off, &v, 4); };
+    put(24, static_cast<uint32_t>(total + add));
+    put(w.chunkHdr + 4, static_cast<uint32_t>(chunkSize + add));
+    const uint32_t chunks = U32(b + 28);
+    for (uint32_t c = 0; c < chunks; ++c)
+    {
+        const uint32_t off = U32(b + 32 + 4 * c);
+        if (off > w.chunkHdr)
+            put(32 + 4 * c, static_cast<uint32_t>(off + add));
+    }
+    if (w.posRwAt)
+        (*out)[w.posRwAt < w.chunkHdr ? w.posRwAt : w.posRwAt + add] |= 0x08; // (SV_Position's .w read)
+    return true;
+}
+
+ThermalOwnInfo ReadThermalOwn(const void* code, size_t size)
+{
+    ThermalOwnInfo t;
+    __try
+    {
+        t = ReadThermalOwnRaw(static_cast<const uint8_t*>(code), size);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        t = ThermalOwnInfo{};
+        t.why = "unreadable";
+    }
+    return t;
 }
 
 GlassInfo ReadGlass(const void* code, size_t size)

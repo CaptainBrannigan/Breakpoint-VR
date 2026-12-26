@@ -1,4 +1,5 @@
 #include "rendersize.h"
+#include "prof.h" // (SCOPE PASSES, 2026-12-24: the depth target of each bind)
 
 #include "aerconst.h"
 #include "game.h"
@@ -180,6 +181,7 @@ void STDMETHODCALLTYPE ImmediateDetour(ID3D11DeviceContext* c, UINT count, ID3D1
     if (dlss::Wanted())
         dlss::NoteTargets(c, count, views, 0, nullptr); // (DLSS / DLAA)
     Note(count, views);
+    prof::NoteDepth(c, depth); // (SCOPE PASSES: a depth-only bind labelled by its depth target)
     hudeye::OnSetTargets(c, 0, count, views);
     nvgcut::OnSetTargets(c, depth); // (NVG LENS CUT: a new depth target ends the circle's scope)
     vrs::OnSetTargets(c, count, views); // (VARIABLE-RATE SHADING: on for the G-buffer, off after it)
@@ -208,6 +210,7 @@ void STDMETHODCALLTYPE DeferredDetour(ID3D11DeviceContext* c, UINT count, ID3D11
     if (dlss::Wanted())
         dlss::NoteTargets(c, count, views, 0, nullptr); // (DLSS / DLAA)
     Note(count, views);
+    prof::NoteDepth(c, depth); // (SCOPE PASSES)
     hudeye::OnSetTargets(c, 1, count, views);
     nvgcut::OnSetTargets(c, depth); // (NVG LENS CUT)
     vrs::OnSetTargets(c, count, views); // (VARIABLE-RATE SHADING)

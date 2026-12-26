@@ -3,7 +3,9 @@
 #include "culltrace.h"
 #include "game.h"
 #include "glass.h" // (GLASS NEAR THE EYE, 2026-12-24: the glass copy bound around a draw)
+#include "thermalown.h" // (THERMAL: COOL YOUR OWN BODY, 2026-12-24: the heat copy bound around a draw, through GlassBefore)
 #include "nvgcut.h"
+#include "scoperender.h" // (2026-12-25: our scope view's lighting pass drawn whole -- full night vision in the optic)
 #include "vrs.h"
 #include "nvg.h"
 #include "rendersize.h"
@@ -2245,15 +2247,21 @@ PSSetShaderFn PsOrigOf(ID3D11DeviceContext* c)
             return g_orig[k].ps;
     return nullptr;
 }
+// (2026-12-24, THERMAL: COOL YOUR OWN BODY -- thermalown.h: chained here, so its copy rides every path the glass copy does, the
+// NVG lens cut's draw included. Glass first, then the heat copy when glass had none: a shader is never both -- glass = 1-2
+// targets, heat = the 5-6 target G-buffer -- so one copy per draw. One int test + one atomic load while both are off.)
 template <int K>
 ID3D11PixelShader* GlassBefore(ID3D11DeviceContext* c, char kind)
 {
-    if (!settings::kGlassNearMode || !g_orig[K].ps)
+    const bool glassOn = settings::kGlassNearMode != 0, ownOn = thermalown::Active();
+    if ((!glassOn && !ownOn) || !g_orig[K].ps)
         return nullptr;
     Ctx& s = Get(c);
     if (SlotOf(s) < 0)
         return nullptr; // (2026-12-24: the shared overflow Ctx -- its .ps may be another context's, so GlassAfter couldn't bind the game's back)
-    ID3D11PixelShader* copy = glass::ForDraw(c, s.vs, s.ps, kind);
+    ID3D11PixelShader* copy = glassOn ? glass::ForDraw(c, s.vs, s.ps, kind) : nullptr;
+    if (!copy && ownOn)
+        copy = thermalown::ForDraw(c, s.vs, s.ps, kind);
     if (!copy)
         return nullptr;
     const PSSetShaderFn bind = PsOrigOf(c);
@@ -2262,7 +2270,7 @@ ID3D11PixelShader* GlassBefore(ID3D11DeviceContext* c, char kind)
         static std::atomic<long long> unmatched{0};
         const long long n = unmatched.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1 || n == 1000 || n == 100000)
-            BPVR_LOG("glass: a context's PSSetShader (%p) is neither kind's hooked code (%p / %p) -- its glass draws left as the game's (%lld so far)",
+            BPVR_LOG("glass / thermal own: a context's PSSetShader (%p) is neither kind's hooked code (%p / %p) -- its swapped draws left as the game's (%lld so far)",
                      (*reinterpret_cast<void* const* const*>(c))[9], g_psCode[0], g_psCode[1], n);
         return nullptr;
     }
@@ -2360,8 +2368,13 @@ void STDMETHODCALLTYPE DrawDetour(ID3D11DeviceContext* c, UINT count, UINT start
     if (const int lv = nvg::LightingVariant(static_cast<ID3D11PixelShader*>(Get(c).ps)); lv >= 0)
     {
         nvg::OnLightingDraw(c, lv, count, 'D'); // (LIGHTING PASS LOG)
+        // (2026-12-25; user: "for the scopes, if nvg's are on can we use the whole nvg affect on them or do we have to have the cut outs
+        // of lenses?") OUR SCOPE VIEW's lighting pass -- its target the scope output's size, a square no eye has -- is drawn whole as
+        // the game draws it: the full night vision / thermal in the optic, no lens circles (they are the eyes').
+        const int scopePx = scoperender::LiveSize();
+        const bool scopePass = scopePx > 0 && Get(c).rtW == static_cast<unsigned>(scopePx) && Get(c).rtH == static_cast<unsigned>(scopePx);
         // NV ONLY THROUGH THE LENSES: the NV / thermal lighting inside the lens circles, the normal lighting around them
-        if (settings::kNvgLensView && nvg::IsLensVariant(lv) &&
+        if (!scopePass && settings::kNvgLensView && nvg::IsLensVariant(lv) &&
             nvgcut::LensSplitDraw(c, nvg::NormalFor(lv), nullptr, count, start, g_orig[K].draw, g_nvAerEye.load(std::memory_order_relaxed)))
             return;
         // THERMAL COLOUR FILL: the scene rendered normally (thermal flag cleared), the thermal palette inside the lenses
@@ -2589,7 +2602,10 @@ void STDMETHODCALLTYPE RtsUavsDetour(ID3D11DeviceContext* c, UINT n, ID3D11Rende
         dlss::NoteTargets(c, keepRt ? 0 : n, keepRt ? nullptr : v, keepUav ? 0 : un, keepUav ? nullptr : u);
     }
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+    {
+        prof::NoteDepth(c, d); // (SCOPE PASSES: a depth-only bind labelled by its depth target)
         prof::OnSetTargets(c, n, v); // (GPU TIME PER VIEW, prof.h 2026-12-19: render target 0, G-buffer binds, the list's tags)
+    }
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
         nvgcut::OnSetTargets(c, d); // (NVG LENS CUT: a new depth target ends the circle's scope)
     if (n != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)

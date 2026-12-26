@@ -573,6 +573,11 @@ ID3D11PixelShader* ForDraw(ID3D11DeviceContext* c, void* vs, void* ps, char kind
     return copy;
 }
 
+bool IsCharacterVs(void* vs)
+{
+    return vs && g_vs.Find(vs) > 0;
+}
+
 void NoteSkippedNvgDraw(void* ps)
 {
     if (settings::kGlassNearMode && g_ps.Find(ps) >= 0)

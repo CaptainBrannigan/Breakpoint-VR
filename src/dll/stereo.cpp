@@ -8,6 +8,7 @@
 #include "phonewatch.h"    // (2026-12-23 later, review PHONE 5: the phone's SetHidden calls, from the frame callback after FrameUpdate)
 #include "phoenixcensus.h" // (PHOENIX HUD CENSUS, 2026-12-23: its game-side frames, from the frame callback)
 #include "hudcap.h"        // (GAME HUD SCREENS, 2026-12-23: the HUD elements' game-side reads, from the frame callback)
+#include "reloadlearn.h"   // (RELOAD LEARN, 2026-12-24: the game's own reload sounds, posted from the frame callback)
 #include "hooks.h"         // (2026-12-23, review stereo-input[3]: RbMenuHasStick's RB-held stand-in reads the pad the game got)
 #include "log.h"
 #include "settings.h"
@@ -6218,7 +6219,11 @@ void UpdateEyesLocked()
         const float hl = colView ? -halfH + 2.0f * halfH * static_cast<float>(cl) / halfWpx : hlFull;
         const float hr = colView ? halfH - 2.0f * halfH * static_cast<float>(cr) / halfWpx : hrFull;
         const float vb = exactV ? b : -halfV, vt = exactV ? t : trimView ? vtTrim : halfV;
-        const float vfov = 2.0f * std::atan((vt - vb) * 0.5f);
+        // BINOCULARS, ZOOM IN THE RENDER (2026-12-25; user: "The hud of the binoculars is cut off on the sides" -> "try keeping the hud
+        // unzoomed first"): the field divided by the magnification, so the game renders the zoomed scene itself and draws its HUD
+        // after it at the normal size. The off-centre and the aspect below are ratios of the frustum, unchanged by a uniform zoom; the
+        // stamp (camTan), the submit crop, g_viewFrustum (the HUD shift, VRS, sun tiles) keep the eye's whole frame.
+        const float vfov = 2.0f * std::atan((vt - vb) * 0.5f / binoview::RenderZoom());
         // (COLUMN TRIM: the rectangle's own pixel aspect, its kept columns over its rows; untrimmed exactly as before)
         const float viewAspect = colView ? (halfWpx - static_cast<float>(cl + cr)) / (outH - static_cast<float>(trimView ? trimK : 0))
                                  : trimView ? trimAspect : eyeAspect;
@@ -6285,6 +6290,8 @@ void UpdateEyesLocked()
             }
         }
         Write(target + kViewVFov, vfov);
+        if (target == g_main)
+            binoview::NoteOurFov(vfov);
         Write(target + kViewAspectScale, aspectScale);
         WriteBytes(target + kViewOffCenter, offCenter, sizeof(offCenter));
         Write(target + kViewMinAspect, 0.0f);
@@ -7486,6 +7493,10 @@ bool HookSlot10(void* self)
     // phonewatch::Step (HudScaleFrame, under g_stateMutex) only asked for -- made HERE, the same house rule as hudsrc::GameCalls just
     // above: the game thread, no lock of ours held, never the Present path. Idle: one atomic exchange.
     phonewatch::GameCalls();
+    // RELOAD LEARN (reloadlearn.cpp, 2026-12-24): the game's own reload sounds RELOAD MECHANICS queued (IkFrame, under our locks) --
+    // posted HERE through GRB.exe+10E3B00, the one new game call the user allowed: the game thread, no lock of ours held, never the
+    // Present path (GameCalls also checks game::InPresent). Idle: one atomic load.
+    reloadlearn::GameCalls();
     // PHOENIX HUD CENSUS (phoenixcensus.cpp, 2026-12-23): its 3 game frames of reads (the HUD manager's cores) -- here, the game
     // thread with no lock of ours held, after the frame's update. Idle: three atomic tests.
     phoenixcensus::GameFrame();
