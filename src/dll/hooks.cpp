@@ -975,6 +975,10 @@ void LatchBufferSize(UINT cw, UINT ch)
     std::lock_guard<std::mutex> lock(g_sizeMutex);
     if (g_sizeLatched)
         return;
+    // (VULKAN HOST, re-review 2026-12-30: a withdrawal that came first -- another thread, between VulkanBufferSize's check and here -- stays
+    // in force: no latch, no note, no sized eye size for the worker's 2 s check. Never set in GRB.exe.)
+    if (g_sizeWithdrawn.load())
+        return;
     g_sizeLatched = true;
     const bool fseq = settings::FrameSeqWanted();
     uint32_t ew = 0, eh = 0;
@@ -1359,10 +1363,16 @@ bool VulkanFrameBegin(uint32_t width, uint32_t height, vr::FrameStamp* stamp, lo
             lastW = width;
             lastH = height;
             // (verify round, 2026-12-30: and the withdrawn answer, VulkanBufferSizeWithdrawn -- vkhost.cpp's latch may still read true)
-            BPVR_LOG("Present (Vulkan): swapchain %ux%u, window %ux%u (%s)", width, height, g_scaleWinW.load(), g_scaleWinH.load(),
-                     g_sizeWithdrawn.load()  ? "the eye-sized buffer withdrawn: the window's own"
-                     : vkhost::SizeLatched() ? "the latched buffer, reported as the surface's extent: scaled into the window"
-                                             : "no buffer size latched: the window's own");
+            // (re-review 2026-12-30: the window's size is only known here with a latched buffer -- without one, no window size is printed,
+            // rather than 0x0 or a guess)
+            const UINT ww = g_scaleWinW.load(), wh = g_scaleWinH.load();
+            const char* const why = g_sizeWithdrawn.load()  ? "the eye-sized buffer withdrawn: the window's own"
+                                    : vkhost::SizeLatched() ? "the latched buffer, reported as the surface's extent: scaled into the window"
+                                                            : "no buffer size latched: the window's own";
+            if (ww && wh)
+                BPVR_LOG("Present (Vulkan): swapchain %ux%u, window %ux%u (%s)", width, height, ww, wh, why);
+            else
+                BPVR_LOG("Present (Vulkan): swapchain %ux%u (%s)", width, height, why);
         }
     }
     stereo::NoteBackBuffer(width, height);
@@ -1510,6 +1520,7 @@ void VulkanBufferSizeWithdrawn()
         g_scaleWinW.store(0);
         g_scaleWinH.store(0);
     }
+    vr::ClearSizedEyeSize(); // (re-review 2026-12-30: the worker's 2 s resolution check stops -- it would overwrite the note below)
     // (an event line: vkhost.cpp's RevokeEyeSize writes the ERROR line with the reason, right after this call)
     static std::atomic<bool> logged{false};
     if (logged.exchange(true))
@@ -1526,7 +1537,7 @@ bool EngineWindowFilterOn() { return g_engineRectOn.load(); }
 
 // (verify round, 2026-12-30, D2) dllmain.cpp StartVulkanHost, the game's thread at its first vkCreateInstance (before the real one), before
 // the init thread starts: the filter in a pass of its own (g_engineRectBatch), in force before the device and the window exist. Once.
-void InstallEngineWindowFilterEarly()
+void InstallEngineWindowFilterEarly(bool fromInstance)
 {
     if (!settings::VulkanHost())
         return; // (GRB.exe: with the swap chain's hooks, as before)
@@ -1540,7 +1551,8 @@ void InstallEngineWindowFilterEarly()
     std::lock_guard<std::mutex> lock(g_engineRectMutex);
     if (g_engineRectOn.load() || g_engineRectQueued)
         return;
-    TryEngineWindowFilterLocked("at the game's first vkCreateInstance, on its thread");
+    TryEngineWindowFilterLocked(fromInstance ? "at the game's first vkCreateInstance, on its thread"
+                                             : "at the game's first DirectInput8Create (late start), on its thread");
 }
 
 } // namespace bpvr::hooks

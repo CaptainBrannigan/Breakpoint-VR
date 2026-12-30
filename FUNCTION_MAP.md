@@ -13064,7 +13064,22 @@ probes on this machine (RTX 4090, NVIDIA 621.01, Vulkan loader 1.4.357). Full re
     (the game's GPU by LUID) and imported into the game's VkDevice (KMT handles, dedicated allocations), with keys 0 -> 1. It signals
     a per-image semaphore that the real present waits on; the per-image command buffer, semaphore and fence are guarded by the hook's
     own fence.
-  - The SteamVR worker is unchanged.
+  - The SteamVR worker reads the slots as in GRB.exe. One change applies to BOTH hosts: TakeNewest and RunSession's hand-back at
+    disconnect only write a slot's state when no remake happened while the worker was outside the slot lock (g_slots.generation
+    unchanged) -- before, a remake in that window could lose a slot or let a stale index be claimed. Without a remake in between,
+    the behaviour is the same as before (checked by a model of both versions, analysis\vulkan\retest\fix-reviewer\takenewest_equiv).
+  - Slots that fail: a texture that answers neither key from the slot device (held by the Vulkan side after a failed submit) is
+    taken out of the rotation (left Writing), and the next claim once due remakes the slots (g_slots.forceRemake, set only by the
+    Vulkan host): at once for the first retirement, else 1 s after the previous forced remake, so a failure that repeats can't remake
+    every frame (a remake costs 4-9 ms on the present thread). Before each pair, both textures are brought to key 0 from the slot
+    device, right eye first (a refused multi-memory submit on NVIDIA leaves the memories before the unavailable one held by Vulkan;
+    this order alone already avoids it on 621.01).
+  - The eye-sized answer is withdrawn for the session (vkhost.cpp RevokeEyeSize -> hooks::VulkanBufferSizeWithdrawn, which also
+    stops the worker's 2 s resolution check, vr::ClearSizedEyeSize) when: the scaled swapchain is refused but the as-asked create
+    works; every try at the eye-sized extent fails (any error but a lost surface / device or a window in use); scaling can't cover
+    the requested present mode or extent; the window-size filter isn't in force; exclusive fullscreen (GRB.ini WindowMode 2 at
+    launch, or an eye-sized create asking for it); or the circuit breaker: 3 scaled swapchains in a row out of date on their FIRST
+    present at one unchanged extent and window, before any present came back SUCCESS / SUBOPTIMAL.
   - AER: left eye into an eye image; right-eye frame = tex2 straight from the swapchain image, tex from the eye image, the left eye
     copied back into the window.
 - **Verified without the game** (`analysis\vulkan\verify\e2e\report.md`): the real DLL in a stand-in GRB_vulkan.exe, with test seams

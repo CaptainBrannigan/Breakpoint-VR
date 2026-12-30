@@ -7042,7 +7042,9 @@ void FrameUpdate()
     if (const int bad = vr::TakeFrameSeqUnusable())
         if (settings::FrameSeqWanted() && !g_fseqOff)
         {
-            g_fseqOff = bad == 3   ? "the Vulkan hand-off is unavailable this session (see the error line before)"
+            // (re-review 2026-12-30, fix_review.md nit: code 3 also covers a failed right-eye import or AER eye image, after which flat
+            // frames still go to SteamVR -- so the text doesn't claim the whole hand-off is gone)
+            g_fseqOff = bad == 3   ? "not possible in the Vulkan host this session (see the error line before)"
                         : bad == 2 ? "the right-eye textures could not be opened on the SteamVR worker's device (restart the game to retry)"
                                    : "the right-eye textures could not be made (restart the game to retry)";
             BPVR_ERROR("frame-sequential off: %s -- stereo flat", g_fseqOff);

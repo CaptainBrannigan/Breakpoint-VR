@@ -27,6 +27,10 @@ if ($Uninstall) {
     }
     if (Test-Path -LiteralPath $d8Kept) {
         if (Test-BpvrDll $d8Kept) { Remove-Item -LiteralPath $d8Kept; Write-Host "removed dinput8.dll.bpvr_original (a copy of Breakpoint VR)" }
+        elseif ((Test-Path -LiteralPath $d8) -and (Get-FileHash -LiteralPath $d8).Hash -eq (Get-FileHash -LiteralPath $d8Kept).Hash) {
+            # (re-review 2026-12-30, S9: the other mod's file was copied back over ours -- the kept one is a duplicate of it)
+            Remove-Item -LiteralPath $d8Kept; Write-Host "removed dinput8.dll.bpvr_original (the same file as the dinput8.dll in place)"
+        }
         elseif (Test-Path -LiteralPath $d8) { Write-Warning "dinput8.dll.bpvr_original (another mod's dinput8.dll) NOT put back: a dinput8.dll is in the way -- rename it by hand" }
         else { Move-Item -LiteralPath $d8Kept $d8; Write-Host "put back the other mod's dinput8.dll (it was kept as dinput8.dll.bpvr_original)" }
     }
@@ -43,6 +47,12 @@ if ((Test-Path -LiteralPath $d8) -and -not (Test-BpvrDll $d8)) {
             "game folder); install.ps1 -Uninstall puts it back as dinput8.dll")
     } elseif ((Get-FileHash -LiteralPath $d8).Hash -eq (Get-FileHash -LiteralPath $d8Kept).Hash) {
         Remove-Item -LiteralPath $d8 # (the very file already kept)
+    } elseif (Test-BpvrDll $d8Kept) {
+        # (re-review 2026-12-30, S11: the kept file is only a copy of Breakpoint VR -- the other mod's dinput8.dll takes its place)
+        Remove-Item -LiteralPath $d8Kept
+        Move-Item -LiteralPath $d8 $d8Kept
+        Write-Warning ("an existing dinput8.dll (another mod's plugin loader?) was kept as dinput8.dll.bpvr_original, in place of an old copy " +
+            "of Breakpoint VR: Breakpoint VR loads it in turn; install.ps1 -Uninstall puts it back as dinput8.dll")
     } else {
         throw "dinput8.dll in $Game is not Breakpoint VR's and dinput8.dll.bpvr_original already holds another one: move one of them away, then run install.ps1 again"
     }

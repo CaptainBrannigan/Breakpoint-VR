@@ -45,6 +45,6 @@ void VulkanBufferSizeWithdrawn();
 // slot didn't hold GetClientRect / GetWindowRect then, VulkanBufferSize retries once at the game's first caps call. The Vulkan host's
 // state only (GRB.exe: false -- its filter goes in with the swap chain's hooks and nothing there asks).
 bool EngineWindowFilterOn();
-void InstallEngineWindowFilterEarly(); // (Vulkan host only, once; a no-op in GRB.exe)
+void InstallEngineWindowFilterEarly(bool fromInstance); // (Vulkan host only, once; a no-op in GRB.exe. fromInstance: only the log's wording)
 
 } // namespace bpvr::hooks

@@ -32,6 +32,10 @@ bool IsConnected();
 void WantForResolution();
 bool RecommendedEyeSize(uint32_t* w, uint32_t* h);
 void SetSizedEyeSize(uint32_t w, uint32_t h);
+// (VULKAN HOST, re-review 2026-12-30) The latched size no longer in use -- the eye-sized buffer withdrawn (hooks.cpp
+// VulkanBufferSizeWithdrawn): the 2 s check stops, so it can't replace the withdrawal's note with a "restart to apply" for a size
+// this session doesn't use.
+void ClearSizedEyeSize();
 
 // Newest head pose from WaitGetPoses, SteamVR tracking space (column-major 3x4).
 struct HeadSample

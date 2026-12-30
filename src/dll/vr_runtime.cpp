@@ -194,6 +194,10 @@ struct Slots
     IDXGIKeyedMutex* km2[kSlots] = {};
     HANDLE shared2[kSlots] = {};
     bool pairFailed = false; // making them failed for these slots (not tried again until the slots are remade)
+    // (VULKAN HOST, re-review 2026-12-30, fix_review.md minor) The next ClaimSlotLocked remakes the slots: a slot taken out of the rotation
+    // (a texture held by the Vulkan side after a failed submit, left Writing) comes back only with new textures -- two of them retired and
+    // the hand-off froze for the session. Set only by the Vulkan host (ImportsGoVk, once due), present thread only; never in GRB.exe.
+    bool forceRemake = false;
 } g_slots;
 // TWO IMAGES (2026-12-19; user: "Get started on the stereo branch, I'll worry about the performance comparisons"; spec
 // twoout/spec.md 3.2): the vtable of an ID3D11Texture2D on the game's device, for stereo.cpp's search of our second output's final
@@ -1301,6 +1305,11 @@ void SetSizedEyeSize(uint32_t w, uint32_t h)
     g_sizedSet.store(true);
 }
 
+void ClearSizedEyeSize()
+{
+    g_sizedSet.store(false);
+}
+
 bool LatestHead(HeadSample* out)
 {
     std::lock_guard<std::mutex> lock(g_headMutex);
@@ -1369,7 +1378,7 @@ int ClaimSlotLocked(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool
 {
     int slot = -1;
     {
-        bool remake = !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width ||
+        bool remake = g_slots.forceRemake || !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width ||
                       g_slots.desc.Height != desc.Height || g_slots.desc.Format != desc.Format ||
                       (wantAux && !g_slots.auxFailed &&
                        (!g_slots.aux[0] || g_slots.auxDesc.Width != auxWant.Width || g_slots.auxDesc.Height != auxWant.Height ||
@@ -1394,6 +1403,7 @@ int ClaimSlotLocked(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool
             }
             g_slots.auxFailed = false;
             g_slots.pairFailed = false;
+            g_slots.forceRemake = false; // (VULKAN HOST: a retired slot's remake done)
             if (g_slots.device != device)
             {
                 SafeRelease(g_slots.adapter);
@@ -2526,10 +2536,35 @@ void WaitHookIdleVk()
 // no frame synthesis). Then the old imports go FIRST (handoff.md 4.7): the hook's copies into them waited for here, BEFORE g_slots.mutex
 // is taken (the worker takes it every loop: never behind a GPU wait), and the Vulkan memory freed under it before ClaimSlotLocked releases
 // the D3D11 textures. (Only this thread remakes the slots or the imports, so what is read here without the lock is current.)
+// (re-review 2026-12-30, fix_review.md minor) Slots taken out of the rotation since the last remake (RetireSlotVk), and when the forced
+// remake that brings them back is due: at once, or 1 s after the previous forced remake -- a failure that repeats can't remake the slots
+// every frame. Present thread only.
+int g_retiredVk = 0;
+unsigned long long g_remakeDueVk = 0, g_lastForcedRemakeVk = 0;
+
+// A slot left Writing (a texture held by the Vulkan side): the next claim once due remakes the slots (ImportsGoVk -> g_slots.forceRemake).
+void RetireSlotVk()
+{
+    if (!g_retiredVk++)
+        g_remakeDueVk = (std::max)(GetTickCount64(), g_lastForcedRemakeVk + 1000);
+}
+
 bool ImportsGoVk(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool wantPair)
 {
-    const bool remake = !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width || g_slots.desc.Height != desc.Height ||
-                        g_slots.desc.Format != desc.Format || (wantPair && !g_slots.tex2[0] && !g_slots.pairFailed);
+    if (g_retiredVk && GetTickCount64() >= g_remakeDueVk)
+        g_slots.forceRemake = true; // (read by ClaimSlotLocked on this thread, under g_slots.mutex; it clears it in the remake)
+    const bool remake = g_slots.forceRemake || !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width ||
+                        g_slots.desc.Height != desc.Height || g_slots.desc.Format != desc.Format ||
+                        (wantPair && !g_slots.tex2[0] && !g_slots.pairFailed);
+    if (remake && g_retiredVk)
+    {
+        // (any remake brings them back -- a resize as well as the forced one)
+        static int lines = 0;
+        if (lines++ < 10)
+            BPVR_LOG("hand-off (Vulkan): remaking the slots -- brings back %d slot(s) taken out of the rotation", g_retiredVk);
+        g_retiredVk = 0;
+        g_lastForcedRemakeVk = GetTickCount64();
+    }
     if (!remake || g_slotsVk.generation < 0)
         return false;
     WaitHookIdleVk();
@@ -2886,6 +2921,8 @@ bool PublishFramePairVk(vkhost::PublishContext& ctx, ID3D11Device* device, VkIma
                 // else: left Writing -- neither ClaimSlotLocked nor the worker takes it; the next remake makes new textures, all Free
                 ++g_slots.dropped; // (as PublishFramePair counts a pair that couldn't be written)
             }
+            if (km)
+                RetireSlotVk(); // (re-review: the remake that brings it back, at the next claim once due)
             g_fsqSlotDrops.fetch_add(1, std::memory_order_relaxed);
             static int lines = 0;
             if (km && lines++ < 10)
@@ -3086,6 +3123,8 @@ void CommitPublishVk(bool submitted)
             BPVR_ERROR("hand-off (Vulkan): after a failed submit, a texture of slot %d answers neither key from the slot device -- held by the Vulkan "
                        "side: the slot is out of the rotation until the slots are remade",
                        slot);
+        if (stuck)
+            RetireSlotVk(); // (re-review: the remake that brings it back, at the next claim once due)
     }
     p = PendingVk{};
 }

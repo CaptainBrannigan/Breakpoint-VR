@@ -172,6 +172,9 @@ std::atomic<bool> g_eyeSizeRevoked{false};
 constexpr int kScaledOutOfDateLimit = 3;
 int g_scaledOutOfDate = 0;
 bool g_scaledProven = false;
+// (re-review 2026-12-30, diff_review.md nit: the storm repeats ONE extent on ONE window -- a first present out of date at another size is
+// a real resize during start-up, which starts the count again instead of adding to it)
+VkExtent2D g_oodExtent{}, g_oodWindow{};
 
 // The eye-sized answer withdrawn for the session, once: the caps detour answers the real caps from here on (the engine's next caps read
 // sizes its output and swapchain to the window: one recreation, then its per-frame check matches again), vkhost::SizeLatched() false
@@ -988,6 +991,20 @@ VkResult VKAPI_CALL HookedCreateSwapchain(VkDevice device, const VkSwapchainCrea
         if (wasScaled && r == VK_SUCCESS)
             RevokeEyeSize("the game's swapchain with present scaling was refused (made as the game asked, at the eye-sized extent without "
                           "scaling: VK_ERROR_OUT_OF_DATE_KHR on every present)");
+        else if (wasScaled && r != VK_ERROR_SURFACE_LOST_KHR && r != VK_ERROR_DEVICE_LOST && r != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)
+        {
+            // (re-review 2026-12-30, fix_review.md nit + retest2 R-a: every try at the eye-sized extent failed -- the scaled ones (their
+            // results in the error lines above) and the one as the game asked (its result here). The game would ask for that extent again
+            // at every recreate and never get a swapchain: withdrawn, it asks for the window's size. Not for a lost surface / device or a
+            // window in use, which no other size fixes.)
+            char why[200];
+            snprintf(why, sizeof(why), "%s (the last try, made as the game asked without present scaling: %d)",
+                     r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY
+                         ? "the swapchain at the eye-sized extent doesn't fit in memory"
+                         : "every try at the eye-sized extent failed",
+                     static_cast<int>(r));
+            RevokeEyeSize(why);
+        }
     }
     GameSwapchain* sc = nullptr;
     GameSwapchain* stale = nullptr;
@@ -1512,9 +1529,21 @@ VkResult VKAPI_CALL HookedQueuePresent(VkQueue queue, const VkPresentInfoKHR* in
     {
         // (verify round, 2026-12-30, vkhost review 1: the circuit breaker, above -- this swapchain's own result, before the mapping)
         const VkResult own = info->pResults ? info->pResults[k] : info->swapchainCount == 1 ? r : VK_RESULT_MAX_ENUM;
+        // (re-review 2026-12-30, fix_review.md nit: only a swapchain's FIRST present counts -- the storm's signature, each new scaled
+        // swapchain out of date at once. A swapchain that answers OUT_OF_DATE later, or several times, is a real resize or mode change.)
+        bool storm = false;
         if (own == VK_SUCCESS || own == VK_SUBOPTIMAL_KHR)
             g_scaledProven = true;
-        else if (own == VK_ERROR_OUT_OF_DATE_KHR && ++g_scaledOutOfDate >= kScaledOutOfDateLimit)
+        else if (own == VK_ERROR_OUT_OF_DATE_KHR && sc->presents == 1)
+        {
+            const bool same = g_scaledOutOfDate > 0 && sc->extent.width == g_oodExtent.width && sc->extent.height == g_oodExtent.height &&
+                              sc->window.width == g_oodWindow.width && sc->window.height == g_oodWindow.height;
+            g_scaledOutOfDate = same ? g_scaledOutOfDate + 1 : 1;
+            g_oodExtent = sc->extent;
+            g_oodWindow = sc->window;
+            storm = g_scaledOutOfDate >= kScaledOutOfDateLimit;
+        }
+        if (storm)
         {
             g_scaledProven = true; // (the breaker has done its work)
             RevokeEyeSize("the scaled swapchain's first presents were all VK_ERROR_OUT_OF_DATE_KHR -- the scaling struct doesn't reach the "

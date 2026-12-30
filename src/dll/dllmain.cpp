@@ -286,7 +286,7 @@ void StartVulkanHost(bool fromInstance)
         // initialised (vkhost::InstallEarly), the game's import slots are filled (it is calling through them) -- in force before its
         // device and window exist and before the init thread starts (whose InstallAll no longer installs it here): the caps detour
         // reports no eye-sized surface without it (hooks.cpp VulkanBufferSize).
-        bpvr::hooks::InstallEngineWindowFilterEarly();
+        bpvr::hooks::InstallEngineWindowFilterEarly(fromInstance);
         EnsureInitialized(); // the rest -- hooks, build check, frame callback -- on the init thread, as in GRB.exe
     });
 }
