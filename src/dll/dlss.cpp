@@ -1681,18 +1681,18 @@ void FindLeverObjects(LeverObjects* o)
 {
     const uintptr_t b = game::Base();
     uintptr_t output = 0, x = 0, s = 0, vt = 0, sub = 0;
-    if (!game::Read(b + game::kMainOutput, &output) || !output)
+    if (!game::Read(game::HostAddr(game::kMainOutput), &output) || !output)
         o->why = 1;
-    else if (!game::Read(output + kOutputPostFx, &x) || !OutsideImage(x) || !game::Read(x, &vt) || vt != b + kPostFxVtable ||
-             !game::Read(x + 0x980, &sub) || sub != b + kAaBlockVtable)
+    else if (!game::Read(output + kOutputPostFx, &x) || !OutsideImage(x) || !game::Read(x, &vt) || vt != game::HostAddr(kPostFxVtable) ||
+             !game::Read(x + 0x980, &sub) || sub != game::HostAddr(kAaBlockVtable))
         o->why = 2;
     else
     {
         o->x = x;
         game::Read(x + kXAaMode, &o->aaMode);
     }
-    if (game::Read(b + kDynResObject, &s) && OutsideImage(s) && game::Read(s, &vt) && vt == b + kDynResVtable && game::Read(s + 0x138, &sub) &&
-        sub == b + kDynResSubVtable)
+    if (game::Read(game::HostAddr(kDynResObject), &s) && OutsideImage(s) && game::Read(s, &vt) && vt == game::HostAddr(kDynResVtable) && game::Read(s + 0x138, &sub) &&
+        sub == game::HostAddr(kDynResSubVtable))
         o->s = s;
     else if (!o->why)
         o->why = 3;
@@ -1703,7 +1703,7 @@ bool RestoreDynRes(uintptr_t s, int* index, float* mn, float* mx, uint8_t* enabl
 {
     const uintptr_t b = game::Base();
     uintptr_t table = 0;
-    if (!game::Read(b + kDynResTable, &table) || !OutsideImage(table) || !game::Read(table + kTIndex, index) || *index < 0 || *index >= kRecordCount)
+    if (!game::Read(game::HostAddr(kDynResTable), &table) || !OutsideImage(table) || !game::Read(table + kTIndex, index) || *index < 0 || *index >= kRecordCount)
         return false;
     const uintptr_t rec = table + kTRecords + static_cast<uintptr_t>(*index) * kRecordSize;
     return game::Read(rec + kSMin, mn) && game::Read(rec + kSMax, mx) && game::Read(rec + kSEnable, enable) && game::Write(s + kSMin, *mn) &&
@@ -1939,7 +1939,7 @@ void LeverFrame(int mode, int stereoKind, unsigned present)
             game::Read(o.s + kSMin, &mn);
             game::Read(o.s + kSMax, &mx);
             game::Read(o.s + kSEnable, &enable);
-            game::Read(game::Base() + kDynResScale, &c);
+            game::Read(game::HostAddr(kDynResScale), &c);
             BPVR_LOG("DLSS render scale: writing v %.4f for %s (S %p: min %g max %g dynamic %u; X %p: AA mode %d, scale %g%s; c now %g)", v, ModeName(mode),
                      reinterpret_cast<void*>(o.s), mn, mx, enable, reinterpret_cast<void*>(o.x), o.aaMode, saved, owedHere ? " (saved before)" : "", c);
             L.x = o.x;
@@ -2455,7 +2455,7 @@ void OnPresent(IDXGISwapChain* sc)
     // DLSS proper's render scale (two-view or AER stereo gameplay), and c as the game rendered with.
     LeverFrame(mode, twoView ? 0 : aerLive ? 1 : -1, present);
     float c = 1.0f;
-    if (game::Read(game::Base() + kDynResScale, &c) && c > 0.0f && c <= 2.0f)
+    if (game::Read(game::HostAddr(kDynResScale), &c) && c > 0.0f && c <= 2.0f)
     {
         g_lever.cMin = std::fmin(g_lever.cMin, c);
         g_lever.cMax = std::fmax(g_lever.cMax, c);
@@ -2596,7 +2596,7 @@ void OnPresent(IDXGISwapChain* sc)
 float RenderScale()
 {
     float c = 1.0f;
-    if (!game::Read(game::Base() + kDynResScale, &c) || !(c > 0.05f && c <= 1.0f))
+    if (!game::Read(game::HostAddr(kDynResScale), &c) || !(c > 0.05f && c <= 1.0f))
         return 1.0f;
     return c;
 }

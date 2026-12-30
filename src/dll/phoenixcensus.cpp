@@ -63,6 +63,7 @@ namespace bpvr::phoenixcensus {
 namespace {
 
 using game::Base;
+using game::HostAddr;
 using game::Read;
 using game::ReadBytes;
 
@@ -446,7 +447,7 @@ std::vector<GEnt> HudEntries(uintptr_t* mgrOut, std::string* why)
 {
     std::vector<GEnt> out;
     uintptr_t hm = 0;
-    if (!Read(Base() + kHudMgrGlobal, &hm) || !hm)
+    if (!Read(HostAddr(kHudMgrGlobal), &hm) || !hm)
     {
         if (why)
             *why = "no HUD manager [GRB.exe+5B5D628]";

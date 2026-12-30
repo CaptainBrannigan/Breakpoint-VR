@@ -73,6 +73,7 @@ namespace bpvr::phonewatch {
 namespace {
 
 using game::Base;
+using game::HostAddr;
 using game::Read;
 using game::ReadBytes;
 using game::WriteBytes;
@@ -453,7 +454,7 @@ bool EntityHolds(uintptr_t e, uintptr_t comp)
 // The link still names the entity and the entity still lists every component we know.
 bool PropIntact(const Prop& p)
 {
-    if (p.gone || !LinkValid(p) || GameVt(p.ent) != Base() + kEntityVt)
+    if (p.gone || !LinkValid(p) || GameVt(p.ent) != HostAddr(kEntityVt))
         return false;
     for (int k = 0; k < p.nComps; ++k)
         if (!EntityHolds(p.ent, p.c[k].at))
@@ -493,7 +494,7 @@ void FillProp(Prop& p)
         for (int j = 0; j < oldN; ++j)
             if (old[j].at == c)
                 k.mine = old[j].mine;
-        if (k.vt == Base() + kMeshVt)
+        if (k.vt == HostAddr(kMeshVt))
         {
             Read(c + 0x38, &k.rec);
             if (k.rec)
@@ -507,7 +508,7 @@ void FillProp(Prop& p)
             if (!HeapPtr(k.node))
                 k.node = 0;
         }
-        else if (k.vt == Base() + kPairVt)
+        else if (k.vt == HostAddr(kPairVt))
             Read(c + 0x38, &k.next);
         p.c[p.nComps++] = k;
     }
@@ -515,7 +516,7 @@ void FillProp(Prop& p)
 int FirstMesh(const Prop& p)
 {
     for (int k = 0; k < p.nComps; ++k)
-        if (p.c[k].vt == Base() + kMeshVt)
+        if (p.c[k].vt == HostAddr(kMeshVt))
             return k;
     return -1;
 }
@@ -545,7 +546,7 @@ bool HandProp(const Prop& p) { return p.type == 2 && p.onOwner && g_sk.PropBone(
 const char* CompKind(const Comp& c)
 {
     const uintptr_t b = Base();
-    return c.vt == b + kMeshVt ? "mesh" : c.vt == b + kPairVt ? "468AF20" : c.vt == b + kOwnerVt ? "owner" : c.vt == b + kClipVt ? "clip" : "comp";
+    return c.vt == HostAddr(kMeshVt) ? "mesh" : c.vt == HostAddr(kPairVt) ? "468AF20" : c.vt == HostAddr(kOwnerVt) ? "owner" : c.vt == HostAddr(kClipVt) ? "clip" : "comp";
 }
 std::string CompList(const Prop& p)
 {
@@ -553,7 +554,7 @@ std::string CompList(const Prop& p)
     for (int k = 0; k < p.nComps; ++k)
     {
         char t[48];
-        if (p.c[k].vt == Base() + kMeshVt)
+        if (p.c[k].vt == HostAddr(kMeshVt))
             snprintf(t, sizeof(t), "%smesh %llX", k ? ", " : "", static_cast<unsigned long long>(p.c[k].id));
         else
             snprintf(t, sizeof(t), "%sGRB.exe+%llX", k ? ", " : "", Rva(p.c[k].vt));
@@ -952,7 +953,7 @@ void WatchProp(int i)
     {
         const Comp& c = p.c[k];
         g_ptrToProp[c.at] = i;
-        if (c.vt == Base() + kMeshVt)
+        if (c.vt == HostAddr(kMeshVt))
         {
             snprintf(l, sizeof(l), "mesh[%d] %llX", k, static_cast<unsigned long long>(c.id));
             AddObj(c.at, 0x60, i, 'm', k, l);
@@ -1148,7 +1149,7 @@ Reach ReachOf(const WriteSet& s)
     Reach r;
     uintptr_t l = 0, back = 0;
     int type = 0;
-    r.ent = s.ent && GameVt(s.ent) == Base() + kEntityVt && Read(s.ent + 0x10, &l) && HeapPtr(l) && Read(l, &back) && back == s.ent && Read(l + 0x08, &type) &&
+    r.ent = s.ent && GameVt(s.ent) == HostAddr(kEntityVt) && Read(s.ent + 0x10, &l) && HeapPtr(l) && Read(l, &back) && back == s.ent && Read(l + 0x08, &type) &&
             (type == 1 || type == 2);
     r.link = r.ent && s.link && l == s.link;
     return r;
@@ -1252,7 +1253,7 @@ void LearntRecs(const Prop& p, WriteSet& s, const WriteSet* other)
         for (int k = 0; k < p.nComps; ++k)
         {
             const Comp& c = p.c[k];
-            const bool mesh = c.vt == Base() + kMeshVt;
+            const bool mesh = c.vt == HostAddr(kMeshVt);
             if (g_learnt.kind == 'm' && mesh)
                 add(c.at, 0x60, AtComp(c));
             else if (g_learnt.kind == 'n' && mesh && c.node)
@@ -1301,7 +1302,7 @@ uint32_t V2RealSize(char kind, uintptr_t compVt, char parent, uint32_t ptrOff)
     case 'm': return 0x60u;
     case 'n': return 0xD0u;
     case 'r': return 0x18u;
-    case 'c': return compVt == b + kPairVt ? 0x28u : compVt == b + kOwnerVt ? 0x300u : compVt == b + kClipVt ? 0x150u : 0x40u;
+    case 'c': return compVt == HostAddr(kPairVt) ? 0x28u : compVt == HostAddr(kOwnerVt) ? 0x300u : compVt == HostAddr(kClipVt) ? 0x150u : 0x40u;
     case 'x': return parent == 'e' && ptrOff == 0x128 ? 0x1B0u : 0x40u;
     default: return 0xFFFFFFFFu;
     }
@@ -1446,7 +1447,7 @@ int TraceComps(int i, int* already, int* refused)
     for (int k = 0; k < p.nComps; ++k)
     {
         Comp& c = p.c[k];
-        if (c.vt == Base() + kOwnerVt || c.vt == Base() + kClipVt)
+        if (c.vt == HostAddr(kOwnerVt) || c.vt == HostAddr(kClipVt))
             continue;
         char label[64];
         snprintf(label, sizeof(label), "phone watch #%d %s[%d]", i, CompKind(c), k);
@@ -1468,7 +1469,7 @@ int TraceComps(int i, int* already, int* refused)
             o.link = p.link;
             o.ent = p.ent;
             o.hash0 = p.hash;
-            if (c.vt == Base() + kMeshVt)
+            if (c.vt == HostAddr(kMeshVt))
                 snprintf(o.label, sizeof(o.label), "mesh[%d] %llX", k, static_cast<unsigned long long>(c.id));
             else
                 snprintf(o.label, sizeof(o.label), "comp[%d] GRB.exe+%llX", k, Rva(c.vt));
@@ -1496,7 +1497,7 @@ void AddFound(const Hit& h, unsigned long long now)
         {
             // (2026-12-19 review: only onto an entity of the prop class -- the scan checks the link's shape, not the vtable. A set
             // of ours built on the old entity keeps checking its own entity / link: BrowserStep / TestStep put it back and stop.)
-            if (GameVt(h.ent) != Base() + kEntityVt)
+            if (GameVt(h.ent) != HostAddr(kEntityVt))
                 return;
             p.gone = false;
             p.ent = h.ent;
@@ -1583,14 +1584,14 @@ void PropSummary(int i)
     Read(p.ent + 0x148, &e148);
     Read(p.ent + 0x18, &e18);
     for (int k = 0; k < p.nComps; ++k)
-        if (p.c[k].vt == Base() + kPairVt)
+        if (p.c[k].vt == HostAddr(kPairVt))
         {
             next = p.c[k].next;
             break;
         }
     int meshes = 0;
     for (int k = 0; k < p.nComps; ++k)
-        meshes += p.c[k].vt == Base() + kMeshVt;
+        meshes += p.c[k].vt == HostAddr(kMeshVt);
     Line("phone watch: prop #%d link %p bone %d %s hash %08X entity %p comps %d | mesh id %llX flags %04X/%04X/%04X node +0x74 %08X +0x84 %08X loaded %u refs %u%s | "
          "e+0xB0 %08X +0xB4 %08X +0x128 %p +0x148 %08X +0x18 %p | 468AF20 next %p%s",
          i, reinterpret_cast<void*>(p.link), p.bone, BoneLabel(p), p.hash, reinterpret_cast<void*>(p.ent), p.nComps, static_cast<unsigned long long>(MeshId(p)),
@@ -1815,7 +1816,7 @@ std::string InputIds()
 {
     uintptr_t mgr = 0;
     uint32_t on[21] = {};
-    if (!Read(Base() + kInputMgrGlobal, &mgr) || !mgr || !ReadBytes(mgr + 0x634, on, sizeof(on)))
+    if (!Read(HostAddr(kInputMgrGlobal), &mgr) || !mgr || !ReadBytes(mgr + 0x634, on, sizeof(on)))
         return "(not read)";
     std::string s;
     int n = 0;
@@ -1874,7 +1875,7 @@ void ResolveAction(uintptr_t a, uint32_t cls, long long ms)
                  static_cast<uintptr_t>(v) == p.ent ? "the entity" : static_cast<uintptr_t>(v) == p.link ? "the link" : byHandle ? "handle" : "a component");
             ++lines;
         }
-        else if (obj && GameVt(obj) == Base() + kEntityVt)
+        else if (obj && GameVt(obj) == HostAddr(kEntityVt))
         {
             Line("phone watch: +%lld ms action %p +0x%X -> entity %p by its handle (%s)", ms, reinterpret_cast<void*>(a), k * 8, reinterpret_cast<void*>(obj),
                  obj == g_entity ? "the player" : "not one of the links");
@@ -1938,10 +1939,10 @@ void NewPieces(unsigned long long now)
         const uintptr_t vt = GameVt(c);
         uint64_t id = 0;
         uintptr_t rec = 0;
-        if (vt == Base() + kMeshVt && Read(c + 0x38, &rec) && rec)
+        if (vt == HostAddr(kMeshVt) && Read(c + 0x38, &rec) && rec)
             Read(rec + 0x10, &id);
         Line("phone watch: +%lld ms NEW player piece %p vt GRB.exe+%llX mesh id %llX bones%s", static_cast<long long>(now - (g_w.winOpen ? g_w.winOpen : g_w.armAt)),
-             reinterpret_cast<void*>(c), Rva(vt), static_cast<unsigned long long>(id), vt == Base() + kMeshVt ? PieceBones(c).c_str() : " (not a mesh)");
+             reinterpret_cast<void*>(c), Rva(vt), static_cast<unsigned long long>(id), vt == HostAddr(kMeshVt) ? PieceBones(c).c_str() : " (not a mesh)");
     }
 }
 
@@ -2289,7 +2290,7 @@ void CloseWindow(unsigned long long now)
     {
         const int i = order[r];
         const Prop& p = g_props[i];
-        const bool linked = LinkValid(p) && GameVt(p.ent) == Base() + kEntityVt;
+        const bool linked = LinkValid(p) && GameVt(p.ent) == HostAddr(kEntityVt);
         const Field* best = nullptr;
         for (const Field& f : g_fields)
             if (g_objs[f.obj].prop == i && !f.common && (!best || (best->backMs < 0 && f.backMs >= 0)))
@@ -2631,7 +2632,7 @@ void IdentityLine(int num, int pi)
     int inRange = 0, meshes = 0;
     for (int k = 0; k < p.nComps; ++k)
     {
-        if (p.c[k].vt != Base() + kMeshVt)
+        if (p.c[k].vt != HostAddr(kMeshVt))
             continue;
         ++meshes;
         uint32_t v = 0;
@@ -2662,7 +2663,7 @@ bool BuildShow(int method, const Prop& p, WriteSet& ws, char* what, size_t n, co
     {
     case 1: // render node +0x84 bit 31 ("in range") set
         for (int k = 0; k < p.nComps; ++k)
-            if (p.c[k].vt == Base() + kMeshVt && p.c[k].node)
+            if (p.c[k].vt == HostAddr(kMeshVt) && p.c[k].node)
             {
                 uint32_t v = 0;
                 Read(p.c[k].node + 0x84, &v);
@@ -2674,7 +2675,7 @@ bool BuildShow(int method, const Prop& p, WriteSet& ws, char* what, size_t n, co
         break;
     case 2: // mesh flags +0x58 bits 0x02 / 0x04 cleared (u16)
         for (int k = 0; k < p.nComps; ++k)
-            if (p.c[k].vt == Base() + kMeshVt)
+            if (p.c[k].vt == HostAddr(kMeshVt))
             {
                 uint16_t v = 0;
                 Read(p.c[k].at + 0x58, &v);
@@ -2795,7 +2796,7 @@ void BrowserStep(unsigned long long now)
     {
         // (2026-12-19 review: an entity that no longer reads as the prop class -- freed, the allocator's free-list pointer in its
         // vptr -- is gone too, not only one whose link no longer holds; only a changed component list is read again)
-        const bool entOk = LinkValid(p) && GameVt(p.ent) == Base() + kEntityVt;
+        const bool entOk = LinkValid(p) && GameVt(p.ent) == HostAddr(kEntityVt);
         if (!g_b.show.Empty())
             RestoreBrowser(entOk ? "its components changed" : "its link or entity no longer holds"); // (only what is still reachable)
         if (!entOk)
@@ -3354,12 +3355,12 @@ bool PcStillThePhone(const PcId& id, uintptr_t gunEnt)
     uint64_t mesh = 0;
     if (!Read(id.link, &node) || node != id.ent || !Read(id.ent + 0x10, &back) || back != id.link || !Read(id.link + 0x08, &type) || type != id.type)
         return false;
-    if (GameVt(id.ent) != Base() + kEntityVt)
+    if (GameVt(id.ent) != HostAddr(kEntityVt))
         return false;
     for (int k = 0; k < id.nComps; ++k)
         if (!EntityHolds(id.ent, id.comps[k]))
             return false;
-    return GameVt(id.meshComp) == Base() + kMeshVt && Read(id.meshComp + 0x38, &rec) && rec && Read(rec + 0x10, &mesh) && mesh == id.meshId;
+    return GameVt(id.meshComp) == HostAddr(kMeshVt) && Read(id.meshComp + 0x38, &rec) && rec && Read(rec + 0x10, &mesh) && mesh == id.meshId;
 }
 bool PcSame(const PcId& a, const PcId& b) { return a.ent == b.ent && a.link == b.link; }
 // One game call (game.cpp PwCallHidden; which 0 = SetHidden GRB.exe+11BB510, 1 = GRB.exe+11BB590), logged with +0xB0 before / after.
@@ -4005,7 +4006,7 @@ void V2Compare(const char* tag, const Prop& p)
     Read(p.ent + 0x128, &e128);
     std::string meshes;
     for (int k = 0; k < p.nComps; ++k)
-        if (p.c[k].vt == Base() + kMeshVt)
+        if (p.c[k].vt == HostAddr(kMeshVt))
         {
             uint16_t fl = 0;
             uint32_t n74 = 0, n84 = 0;
@@ -4075,7 +4076,7 @@ void V2Arm(int pi, unsigned long long now)
     {
         const Comp& c = p.c[k];
         char l[72];
-        if (c.vt == Base() + kMeshVt)
+        if (c.vt == HostAddr(kMeshVt))
         {
             snprintf(l, sizeof(l), "mesh[%d] %llX", k, static_cast<unsigned long long>(c.id));
             V2Add(c.at, 0x60, 'm', 0, k, c.vt, 0, false, false, l);
@@ -4089,7 +4090,7 @@ void V2Arm(int pi, unsigned long long now)
         else
         {
             snprintf(l, sizeof(l), "comp[%d] GRB.exe+%llX", k, Rva(c.vt));
-            V2Add(c.at, c.vt == Base() + kPairVt ? 0x28 : 0x300, 'c', 0, k, c.vt, 0, false, false, l);
+            V2Add(c.at, c.vt == HostAddr(kPairVt) ? 0x28 : 0x300, 'c', 0, k, c.vt, 0, false, false, l);
         }
     }
     V2Subs(now);
@@ -4739,7 +4740,7 @@ void PhoneScreenStepInner(unsigned long long now)
                 for (int k = 0; k < q.nComps; ++k)
                 {
                     uint32_t v = 0;
-                    if (q.c[k].vt == Base() + kMeshVt && q.c[k].node && Read(q.c[k].node + 0x84, &v) && (v & 0x80000000u))
+                    if (q.c[k].vt == HostAddr(kMeshVt) && q.c[k].node && Read(q.c[k].node + 0x84, &v) && (v & 0x80000000u))
                     {
                         PS_LOG("phone screen: note -- prop #%d (mesh id %llX) on the same bone has its in-range bit set: it moves with the phone while shown", i,
                                static_cast<unsigned long long>(MeshId(q)));
@@ -4810,7 +4811,7 @@ void WriteItemList()
         for (int k = 0; k < p.nComps; ++k)
         {
             const Comp& c = p.c[k];
-            if (c.vt == Base() + kMeshVt)
+            if (c.vt == HostAddr(kMeshVt))
             {
                 uint16_t f58 = 0, f5a = 0;
                 int32_t f5c = 0;
@@ -4829,7 +4830,7 @@ void WriteItemList()
                     k, reinterpret_cast<void*>(c.at), static_cast<unsigned long long>(c.id), f58, f5a, f5c, reinterpret_cast<void*>(c.node), n74, n74 & 7u, n84,
                     (n84 & 0x80000000u) ? "in range" : "not in range", reinterpret_cast<void*>(c.rec), (rc >> 31) & 1u, rc & 0xFFFFFFu, reinterpret_cast<void*>(c.res));
             }
-            else if (c.vt == Base() + kPairVt)
+            else if (c.vt == HostAddr(kPairVt))
                 add("  [%d] %p GRB.exe+%llX, its +0x38 (another prop entity?) %p", k, reinterpret_cast<void*>(c.at), Rva(c.vt), reinterpret_cast<void*>(c.next));
             else
                 add("  [%d] %p GRB.exe+%llX", k, reinterpret_cast<void*>(c.at), Rva(c.vt));
@@ -5339,7 +5340,7 @@ void SlotCall(uintptr_t self, uint32_t slot, uintptr_t orig, uintptr_t ret, uint
             if (frames[i] < Base() || frames[i] >= ImageEnd())
                 continue; // (our own frames and the stub)
             const unsigned long long r = Rva(frames[i]);
-            propEvent |= r >= kPropEventCbLo && r <= kPropEventCbHi;
+            propEvent |= r >= game::HostRva(kPropEventCbLo) && r <= game::HostRva(kPropEventCbHi);
             if (shown >= 10 || u + 40 >= sizeof(st))
                 continue; // (shown: 10; the callback looked for in all)
             const int w = snprintf(st + u, sizeof(st) - u, "%sGRB.exe+%llX", shown ? " <- " : "; stack ", r);

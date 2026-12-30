@@ -44,6 +44,7 @@ namespace bpvr::hudcap {
 namespace {
 
 using game::Base;
+using game::HostAddr;
 using game::Read;
 using game::ReadBytes;
 
@@ -369,7 +370,7 @@ std::vector<GEnt> HudEntries()
 {
     std::vector<GEnt> out;
     uintptr_t hm = 0;
-    if (!Read(Base() + kHudMgrGlobal, &hm) || !hm)
+    if (!Read(HostAddr(kHudMgrGlobal), &hm) || !hm)
         return out;
     std::vector<std::pair<int, uintptr_t>> groups;
     uintptr_t gl = 0, g = 0;
@@ -418,7 +419,7 @@ void AddPhoenixEntries(std::vector<GEnt>& ents)
 {
     uintptr_t mgr = 0, list = 0;
     unsigned short count = 0;
-    if (!Read(Base() + kPhxMgrGlobal, &mgr) || mgr < 0x10000 || !Read(mgr + 0x5C, &list) || !list || !Read(mgr + 0x66, &count) || count > 512)
+    if (!Read(HostAddr(kPhxMgrGlobal), &mgr) || mgr < 0x10000 || !Read(mgr + 0x5C, &list) || !list || !Read(mgr + 0x66, &count) || count > 512)
         return;
     const size_t hud = ents.size();
     for (unsigned i = 0; i < count; ++i)

@@ -221,7 +221,7 @@ void Tag(Rec& r)
 {
     r.tagged = true;
     uintptr_t renderer = 0, path = 0, sr = 0, set = 0;
-    if (!game::Read(game::Base() + kRendererGlobal, &renderer) || !renderer || !game::Read(renderer + kRenderPath, &path) || !path)
+    if (!game::Read(game::HostAddr(kRendererGlobal), &renderer) || !renderer || !game::Read(renderer + kRenderPath, &path) || !path)
         return;
     game::Read(path + kPathSceneRenderer, &sr);
     game::Read(path + kPathTargetSet, &set);
@@ -230,8 +230,8 @@ void Tag(Rec& r)
     // (SCOPE RENDER, 2026-12-24: 3 = our scope view / our scope output O3)
     const uintptr_t scopeSr = scoperender::SceneRenderer(), scopeOut = scoperender::Output();
     r.pathView = sr && sr == mainSr ? 1 : sr && sr == secondSr ? 2 : sr && sr == scopeSr ? 3 : 0;
-    r.out = set && mainOut && set == mainOut + kWindowTargetSet ? 1 : set && secondOut && set == secondOut + kOffscreenTargetSet ? 2
-          : set && scopeOut && set == scopeOut + kOffscreenTargetSet ? 3 : 0;
+    r.out = set && mainOut && set == mainOut + game::HostLayout().windowSet ? 1 : set && secondOut && set == secondOut + game::HostLayout().offscreenSet ? 2
+          : set && scopeOut && set == scopeOut + game::HostLayout().offscreenSet ? 3 : 0;
 }
 
 void TaaCheck(Rec& r)
@@ -912,7 +912,7 @@ void LogWindow(const Window& w, double secs)
                 v[kBPasses], v[kBPublish], v[kBOther], v[kBPresent], eightK, copies);
     const double pf = w.presents ? static_cast<double>(w.presents) : 1.0;
     unsigned char deferredPresent = 0;
-    game::Read(game::Base() + kDeferredPresentByte, &deferredPresent);
+    game::Read(game::HostAddr(kDeferredPresentByte), &deferredPresent);
     long long overwritten = 0;
     {
         std::lock_guard<std::mutex> lock(g_listMutex);

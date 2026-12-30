@@ -94,7 +94,7 @@ void Restore(const char* why)
 void Frame(bool active, const double eye[3], const float right[3], const float forward[3], const float up[3])
 {
     uintptr_t comp = 0;
-    if (!game::Read(game::Base() + kListenerComp, &comp) || comp < 0x10000)
+    if (!game::Read(game::HostAddr(kListenerComp), &comp) || comp < 0x10000)
         comp = 0;
     if (comp != g_comp)
     {

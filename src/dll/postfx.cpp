@@ -64,7 +64,7 @@ bool ShadowReady()
     if (g_shadow[1])
         return true;
     uintptr_t copy[kDofSlots + 1];
-    if (!ReadBytes(Base() + kDofVtable - sizeof(uintptr_t), copy, sizeof(copy)) || !copy[1 + 2])
+    if (!ReadBytes(HostAddr(kDofVtable) - sizeof(uintptr_t), copy, sizeof(copy)) || !copy[1 + 2])
         return false;
     g_origEnabled = reinterpret_cast<EnabledFn>(copy[1 + 2]);
     copy[1 + 2] = reinterpret_cast<uintptr_t>(&DofEnabled);
@@ -75,8 +75,8 @@ bool ShadowReady()
 bool LooksLikeDof(uintptr_t p, uintptr_t vt, uintptr_t shadow)
 {
     uintptr_t v = 0, h1 = 0, h2 = 0;
-    return Read(p, &v) && (v == vt || v == shadow) && Read(p + 0x1B0, &h1) && h1 == Base() + kDofHelperVt1 && Read(p + 0x210, &h2) &&
-           h2 == Base() + kDofHelperVt2;
+    return Read(p, &v) && (v == vt || v == shadow) && Read(p + 0x1B0, &h1) && h1 == HostAddr(kDofHelperVt1) && Read(p + 0x210, &h2) &&
+           h2 == HostAddr(kDofHelperVt2);
 }
 
 // Committed read-write private memory, for DoF objects by their vtable (no C++ objects here: __try).
@@ -147,8 +147,8 @@ bool DrbShadowReady()
     if (g_drbShadow[1])
         return true;
     uintptr_t copy[kDofSlots + 1];
-    if (!ReadBytes(Base() + kDrbVtable - sizeof(uintptr_t), copy, sizeof(copy)) || !copy[1 + 2] || copy[1 + 2] < Base() ||
-        copy[1 + 8] != Base() + 0x3716C80) // (slot 8 must be the pass adder found statically)
+    if (!ReadBytes(HostAddr(kDrbVtable) - sizeof(uintptr_t), copy, sizeof(copy)) || !copy[1 + 2] || copy[1 + 2] < Base() ||
+        copy[1 + 8] != HostAddr(0x3716C80)) // (slot 8 must be the pass adder found statically)
         return false;
     g_origDrbEnabled = reinterpret_cast<EnabledFn>(copy[1 + 2]);
     copy[1 + 2] = reinterpret_cast<uintptr_t>(&DrbEnabled);
@@ -228,13 +228,13 @@ bool DrbLinked(uintptr_t hit, const uintptr_t* owners, int nOwners)
 void DrbScan()
 {
     const unsigned long long t0 = GetTickCount64();
-    const uintptr_t vt = Base() + kDrbVtable, shadow = reinterpret_cast<uintptr_t>(&g_drbShadow[1]);
+    const uintptr_t vt = HostAddr(kDrbVtable), shadow = reinterpret_cast<uintptr_t>(&g_drbShadow[1]);
     ULONG_PTR stackLo = 0, stackHi = 0;
     GetCurrentThreadStackLimits(&stackLo, &stackHi);
     uintptr_t hits[kMaxHits] = {}, owners[kMaxOwners] = {};
     int nOwners = 0, stackSkipped = 0;
     unsigned long long scanned = 0;
-    const int nHits = DrbScanRegions(vt, shadow, Base() + kPostOwnerVtable, stackLo, stackHi, hits, owners, &nOwners, &scanned, &stackSkipped);
+    const int nHits = DrbScanRegions(vt, shadow, HostAddr(kPostOwnerVtable), stackLo, stackHi, hits, owners, &nOwners, &scanned, &stackSkipped);
     // The effect objects: the linked hits; none linked -> every hit (the behaviour before), said in the log.
     bool linked[kMaxHits] = {};
     int nLinked = 0;
@@ -321,7 +321,7 @@ void DrbFrame()
 void Scan()
 {
     const unsigned long long t0 = GetTickCount64();
-    const uintptr_t vt = Base() + kDofVtable, shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
+    const uintptr_t vt = HostAddr(kDofVtable), shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
     uintptr_t found[kMaxObjects] = {};
     unsigned long long scanned = 0;
     const int count = ScanRegions(vt, shadow, found, &scanned);

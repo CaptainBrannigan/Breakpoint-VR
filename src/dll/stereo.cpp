@@ -715,7 +715,7 @@ void FlatViewRect(bool flat)
     const float fv = settings::gBufScaleY > 1.001f ? 1.0f / settings::gBufScaleY : 1.0f;
     const bool want = flat && settings::kFlatAtWindowSize && !settings::FrameSeqWanted() && (fu < 1.0f || fv < 1.0f);
     uintptr_t camSys = 0, main = 0, output = 0, scene = 0;
-    if (!Read(Base() + kCamSys, &camSys) || !camSys || !Read(camSys + 0x68, &main) || !main || !Read(Base() + kMainOutput, &output) ||
+    if (!Read(HostAddr(kCamSys), &camSys) || !camSys || !Read(camSys + 0x68, &main) || !main || !Read(HostAddr(kMainOutput), &output) ||
         !output || !Read(output + kOutputScene, &scene) || !scene)
         return;
     if (want)
@@ -850,7 +850,7 @@ bool InOffscreenList(uintptr_t o)
 {
     uintptr_t mgr = 0, arr = 0;
     unsigned short n = 0;
-    if (!o || !Read(Base() + kOutputMgr, &mgr) || !mgr || !Read(mgr + 0x77, &n) || !Read(mgr + 0x6D, &arr) || !arr)
+    if (!o || !Read(HostAddr(kOutputMgr), &mgr) || !mgr || !Read(mgr + 0x77, &n) || !Read(mgr + 0x6D, &arr) || !arr)
         return false;
     for (unsigned i = 0; i < n && i < 16; ++i)
     {
@@ -865,7 +865,7 @@ bool InOffscreenList(uintptr_t o)
 bool O2Valid()
 {
     uintptr_t vt = 0;
-    return g_o2 && Read(g_o2, &vt) && vt == Base() + kOutputVtable && InOffscreenList(g_o2);
+    return g_o2 && Read(g_o2, &vt) && vt == HostAddr(kOutputVtable) && InOffscreenList(g_o2);
 }
 
 // (2026-12-19 review, engine #1 / #2) What we leave in an O2 that isn't live: 0 views (+0x22) -- every park writes it, every Failed
@@ -896,7 +896,7 @@ int GuardedCreateOutput(uintptr_t mgr, int w, int h, uintptr_t format, uintptr_t
 {
     __try
     {
-        *out = reinterpret_cast<CreateOutputFn>(Base() + kCreateOutput)(mgr, 0, w, h, format);
+        *out = reinterpret_cast<CreateOutputFn>(HostAddr(kCreateOutput))(mgr, 0, w, h, format);
         return *out ? 0 : 1;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -971,8 +971,8 @@ void ForgetSecondImage()
 bool PostFxBlock(uintptr_t output, uintptr_t* x)
 {
     uintptr_t p = 0, vt = 0, sub = 0;
-    if (!output || !Read(output + 0x40, &p) || !p || !Read(p, &vt) || vt != Base() + 0x45D9E40 || !Read(p + 0x980, &sub) ||
-        sub != Base() + 0x45D3568)
+    if (!output || !Read(output + 0x40, &p) || !p || !Read(p, &vt) || vt != HostAddr(0x45D9E40) || !Read(p + 0x980, &sub) ||
+        sub != HostAddr(0x45D3568))
         return false;
     *x = p;
     return true;
@@ -1009,15 +1009,15 @@ bool CreateO2(int w, int h, uintptr_t mainOutput)
     if (!t_inFrameCallback)
         return FailTwoImages("the views are driven from Present (no frame callback): no engine output is made there");
     unsigned char bytes[16] = {};
-    if (!ReadBytes(Base() + kCreateOutput, bytes, sizeof(bytes)) || memcmp(bytes, kCreateOutputBytes, sizeof(bytes)) != 0)
+    if (!ReadBytes(HostAddr(kCreateOutput), bytes, sizeof(bytes)) || memcmp(bytes, kCreateOutputBytes, sizeof(bytes)) != 0)
         return FailTwoImages("CreateOutput GRB.exe+60C200's first bytes differ from this build's");
     uintptr_t format = 0;
     uint32_t dxgi = 0;
-    if (!Read(Base() + kOutputFormatRgba8, &format) || !InImage(format) || !Read(format, &dxgi) || dxgi != 28)
+    if (!Read(HostAddr(kOutputFormatRgba8), &format) || !InImage(format) || !Read(format, &dxgi) || dxgi != HostLayout().rgba8Format)
         return FailTwoImages("the format object at GRB.exe+50AF4A0 isn't DXGI 28");
     uintptr_t mgr = 0;
     unsigned short offBefore = 0;
-    if (!Read(Base() + kOutputMgr, &mgr) || !mgr || !Read(mgr + 0x77, &offBefore))
+    if (!Read(HostAddr(kOutputMgr), &mgr) || !mgr || !Read(mgr + 0x77, &offBefore))
     {
         static unsigned long long nextLog = 0;
         if (GetTickCount64() >= nextLog)
@@ -1052,7 +1052,7 @@ bool CreateO2(int w, int h, uintptr_t mainOutput)
                 uintptr_t e = 0, evt = 0;
                 if (!Read(arr + 8 * i, &e) || !e || std::find(listedBefore, listedBefore + nListedBefore, e) != listedBefore + nListedBefore)
                     continue;
-                if (!Read(e, &evt) || evt != Base() + kOutputVtable)
+                if (!Read(e, &evt) || evt != HostAddr(kOutputVtable))
                     continue;
                 g_o2 = e;
                 g_o2W = g_o2H = 0;
@@ -1069,7 +1069,7 @@ bool CreateO2(int w, int h, uintptr_t mainOutput)
     unsigned short offAfter = 0;
     Read(o, &vt);
     Read(mgr + 0x77, &offAfter);
-    if (vt != Base() + kOutputVtable || !InOffscreenList(o))
+    if (vt != HostAddr(kOutputVtable) || !InOffscreenList(o))
     {
         char why[96];
         snprintf(why, sizeof(why), "the new output %p isn't recognised (vtable %p, %s the off-screen list)", reinterpret_cast<void*>(o),
@@ -1229,9 +1229,9 @@ void FindSecondImage()
     uintptr_t e = 0;
     unsigned char made = 0;
     uint32_t count = 0;
-    Read(g_o2 + 0x8B8, &e);
-    Read(g_o2 + 0x918, &made);
-    Read(g_o2 + 0x91C, &count);
+    Read(g_o2 + HostLayout().offscreenSet + 0x20, &e);
+    Read(g_o2 + HostLayout().offscreenSet + 0x80, &made);
+    Read(g_o2 + HostLayout().offscreenSet + 0x84, &count);
     const uintptr_t vt = vr::Texture2DVtable();
     auto baseOf = [&](int which) -> uintptr_t {
         if (which == 0)
@@ -1348,7 +1348,7 @@ void O2Log10s()
     uintptr_t list = 0, firstView = 0, owner = 0, taa = 0, mgr = 0;
     float size[2] = {}, px[2] = {};
     int idx2 = -1, idxMain = -1;
-    Read(g_o2 + 0x958, &listed);
+    Read(g_o2 + HostLayout().outListed, &listed);
     Read(g_o2 + kOutputCount, &nViews);
     if (Read(g_o2 + kOutputViews, &list) && list)
         Read(list, &firstView);
@@ -1359,7 +1359,7 @@ void O2Log10s()
     if (Read(g_o2 + 0x48, &owner) && owner)
         Read(owner + 0x20, &taa);
     Read(g_output + kOutputCount, &mainViews);
-    if (Read(Base() + kOutputMgr, &mgr) && mgr)
+    if (Read(HostAddr(kOutputMgr), &mgr) && mgr)
         Read(mgr + 0x77, &offscreen);
     static int lines = 0;
     BPVR_LOG_AT(lines++ < 60 ? LogLevel::Event : LogLevel::Detail,
@@ -1448,7 +1448,7 @@ SrStats g_srStats;
 bool O3Valid()
 {
     uintptr_t vt = 0;
-    return g_o3 && Read(g_o3, &vt) && vt == Base() + kOutputVtable && InOffscreenList(g_o3);
+    return g_o3 && Read(g_o3, &vt) && vt == HostAddr(kOutputVtable) && InOffscreenList(g_o3);
 }
 
 // What we leave in an O3 that isn't live (NotOurIdleO2's rules): 0 views, and parked, size 0x0 with its scene's viewport mode 4. Else
@@ -1543,15 +1543,15 @@ bool CreateO3(int n, uintptr_t mainOutput)
     if (g_o3CreationsSession >= kSrSessionCap)
         return FailScopeRender("our scope output was made 64 times this session");
     unsigned char bytes[16] = {};
-    if (!ReadBytes(Base() + kCreateOutput, bytes, sizeof(bytes)) || memcmp(bytes, kCreateOutputBytes, sizeof(bytes)) != 0)
+    if (!ReadBytes(HostAddr(kCreateOutput), bytes, sizeof(bytes)) || memcmp(bytes, kCreateOutputBytes, sizeof(bytes)) != 0)
         return FailScopeRender("CreateOutput GRB.exe+60C200's first bytes differ from this build's");
     uintptr_t format = 0;
     uint32_t dxgi = 0;
-    if (!Read(Base() + kOutputFormatRgba8, &format) || !InImage(format) || !Read(format, &dxgi) || dxgi != 28)
+    if (!Read(HostAddr(kOutputFormatRgba8), &format) || !InImage(format) || !Read(format, &dxgi) || dxgi != HostLayout().rgba8Format)
         return FailScopeRender("the format object at GRB.exe+50AF4A0 isn't DXGI 28");
     uintptr_t mgr = 0;
     unsigned short offBefore = 0;
-    if (!Read(Base() + kOutputMgr, &mgr) || !mgr || !Read(mgr + 0x77, &offBefore))
+    if (!Read(HostAddr(kOutputMgr), &mgr) || !mgr || !Read(mgr + 0x77, &offBefore))
         return false; // (no output manager yet: tried again next frame)
     uintptr_t listedBefore[16] = {};
     unsigned nListedBefore = 0;
@@ -1576,7 +1576,7 @@ bool CreateO3(int n, uintptr_t mainOutput)
                 uintptr_t e = 0, evt = 0;
                 if (!Read(arr + 8 * i, &e) || !e || e == g_o2 || std::find(listedBefore, listedBefore + nListedBefore, e) != listedBefore + nListedBefore)
                     continue;
-                if (!Read(e, &evt) || evt != Base() + kOutputVtable)
+                if (!Read(e, &evt) || evt != HostAddr(kOutputVtable))
                     continue;
                 g_o3 = e;
                 g_o3Size = 0;
@@ -1593,7 +1593,7 @@ bool CreateO3(int n, uintptr_t mainOutput)
     unsigned short offAfter = 0;
     Read(o, &vt);
     Read(mgr + 0x77, &offAfter);
-    if (vt != Base() + kOutputVtable || !InOffscreenList(o))
+    if (vt != HostAddr(kOutputVtable) || !InOffscreenList(o))
     {
         char why[96];
         snprintf(why, sizeof(why), "the new output %p isn't recognised (vtable %p, %s the off-screen list)", reinterpret_cast<void*>(o),
@@ -1789,7 +1789,7 @@ void FindO3Image()
 {
     const uintptr_t vt = vr::Texture2DVtable();
     uintptr_t e = 0;
-    Read(g_o3 + 0x8B8, &e);
+    Read(g_o3 + HostLayout().offscreenSet + 0x20, &e);
     auto baseOf = [&](int which) -> uintptr_t {
         if (which == 0)
             return e;
@@ -2215,14 +2215,14 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
             unsigned short views = 0, offscreen = 0;
             float size[2] = {}, px[2] = {};
             uintptr_t mgr = 0, owner = 0, taa = 0;
-            Read(g_o3 + 0x958, &listed);
+            Read(g_o3 + HostLayout().outListed, &listed);
             Read(g_o3 + kOutputCount, &views);
             ReadBytes(g_o3 + kOutputSize, size, sizeof(size));
             ReadBytes(g_view3 + 0xCC, px, sizeof(px));
             Read(g_view3 + kViewSkip, &skip);
             if (Read(g_o3 + 0x48, &owner) && owner)
                 Read(owner + 0x20, &taa);
-            if (Read(Base() + kOutputMgr, &mgr) && mgr)
+            if (Read(HostAddr(kOutputMgr), &mgr) && mgr)
                 Read(mgr + 0x77, &offscreen);
             const int a = g_srStats.aiming;
             static int lines = 0;
@@ -2744,8 +2744,8 @@ void TeardownLocked(const char* why, bool resetup = false)
     if (g_o3State == O3State::Live)
         ParkO3(why ? why : "stereo torn down");
     uintptr_t output = 0, camSys = 0, main = 0;
-    Read(Base() + kMainOutput, &output);
-    if (Read(Base() + kCamSys, &camSys) && camSys)
+    Read(HostAddr(kMainOutput), &output);
+    if (Read(HostAddr(kCamSys), &camSys) && camSys)
         Read(camSys + 0x68, &main);
     // (2026-12-14, review: these writes ran before the check below -- after a level load the views can be gone.) Only while
     // the main view is still the camera system's on the same output -- the condition under which the second view is kept
@@ -6749,7 +6749,7 @@ bool OtherOutputsRendering()
 {
     uintptr_t mgr = 0, arr = 0;
     unsigned short windows = 0, offscreen = 0;
-    if (!Read(Base() + 0x59B8318, &mgr) || !mgr || !Read(mgr + 0x6B, &windows) || !Read(mgr + 0x77, &offscreen))
+    if (!Read(HostAddr(0x59B8318), &mgr) || !mgr || !Read(mgr + 0x6B, &windows) || !Read(mgr + 0x77, &offscreen))
         return false;
     unsigned ours = 0;
     // (SCOPE RENDER, 2026-12-24: our scope output O3 is ours too -- else making it would read as "another output" and step stereo down)
@@ -6781,7 +6781,7 @@ bool GuardedSceneRendererFirstInit(uintptr_t view)
     {
         // GRB.exe+4CB1F0(sceneRenderer, 1): what the main output's creation does once for its view (GRB.exe+371CC60; 2026-12-24 correction,
         // the scope-render research's decompile: the comment said +351CC60).
-        reinterpret_cast<void (*)(uintptr_t, unsigned char)>(Base() + 0x4CB1F0)(sceneRenderer, 1);
+        reinterpret_cast<void (*)(uintptr_t, unsigned char)>(HostAddr(0x4CB1F0))(sceneRenderer, 1);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -6802,7 +6802,7 @@ void SyncOutputSize()
         return;
     uintptr_t output = 0;
     float size[2] = {};
-    if (!Read(Base() + kMainOutput, &output) || !output || !ReadBytes(output + kOutputSize, size, sizeof(size)))
+    if (!Read(HostAddr(kMainOutput), &output) || !output || !ReadBytes(output + kOutputSize, size, sizeof(size)))
         return;
     if (std::fabs(size[0] - w) < 0.5f && std::fabs(size[1] - h) < 0.5f)
         return;
@@ -6831,14 +6831,14 @@ LONG CALLBACK ProjectorFaultHandler(EXCEPTION_POINTERS* info)
     if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !settings::kProjectorCrashFix)
         return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* c = info->ContextRecord;
-    if (c->Rip != Base() + 0x2597C2 || c->Rcx >= 0x10000 || info->ExceptionRecord->NumberParameters < 2 ||
+    if (c->Rip != HostAddr(0x2597C2) || c->Rcx >= 0x10000 || info->ExceptionRecord->NumberParameters < 2 ||
         info->ExceptionRecord->ExceptionInformation[0] != 0)
         return EXCEPTION_CONTINUE_SEARCH;
     uintptr_t ret = 0;
-    if (!ReadBytes(c->Rsp, &ret, sizeof(ret)) || ret != Base() + 0x6E84CB)
+    if (!ReadBytes(c->Rsp, &ret, sizeof(ret)) || ret != HostAddr(0x6E84CB))
         return EXCEPTION_CONTINUE_SEARCH;
     c->Rcx = reinterpret_cast<uintptr_t>(&g_projPlaceholder);
-    g_projPath.store(c->R14);
+    g_projPath.store(IsVulkanHost() ? c->Rbp : c->R14);
     g_projFaults.fetch_add(1);
     return EXCEPTION_CONTINUE_EXECUTION;
 }
@@ -6870,8 +6870,8 @@ void FinishResetup()
     if (--g_resetupPending > 0)
         return;
     uintptr_t output = 0, camSys = 0, main = 0;
-    Read(Base() + kMainOutput, &output);
-    if (Read(Base() + kCamSys, &camSys) && camSys)
+    Read(HostAddr(kMainOutput), &output);
+    if (Read(HostAddr(kCamSys), &camSys) && camSys)
         Read(camSys + 0x68, &main);
     const bool fromFseq = g_resetupFromFseq;
     g_resetupFromFseq = false;
@@ -6907,11 +6907,11 @@ void NoteProfFrame()
     else
     {
         uintptr_t camSys = 0;
-        if (Read(Base() + kCamSys, &camSys) && camSys)
+        if (Read(HostAddr(kCamSys), &camSys) && camSys)
             Read(camSys + 0x68, &f.mainView);
     }
     f.secondView = f.method == 1 || f.method == 2 || f.method == 5 ? g_view2 : 0;
-    Read(Base() + kMainOutput, &f.mainOutput);
+    Read(HostAddr(kMainOutput), &f.mainOutput);
     f.secondOutput = f.method == 2 || f.method == 5 ? g_o2 : 0;
     if (f.mainView)
         Read(f.mainView + 0xA40, &f.mainSr);
@@ -6948,7 +6948,7 @@ bool O2Frame()
         return false;
     const bool live = g_setup && g_setupTwoImages;
     uintptr_t vt = 0;
-    const bool vtOk = Read(g_o2, &vt) && vt == Base() + kOutputVtable;
+    const bool vtOk = Read(g_o2, &vt) && vt == HostAddr(kOutputVtable);
     char why[96] = "";
     if (notOurs)
         snprintf(why, sizeof(why), "another output at its address: %s", notOurs);
@@ -7124,8 +7124,8 @@ void FrameUpdate()
     if (g_setup && g_main)
     {
         uintptr_t output = 0, camSys = 0, main = 0;
-        Read(Base() + kMainOutput, &output);
-        if (Read(Base() + kCamSys, &camSys) && camSys)
+        Read(HostAddr(kMainOutput), &output);
+        if (Read(HostAddr(kCamSys), &camSys) && camSys)
             Read(camSys + 0x68, &main);
         mainOk = output == g_output && main == g_main;
         unsigned short n2 = 0;
@@ -7514,7 +7514,7 @@ bool HookSlot10(void* self)
 // (re)installed from Present whenever it isn't ours.
 void EnsureFrameCallback()
 {
-    const uintptr_t object = Base() + kFrameCallbackObject;
+    const uintptr_t object = HostAddr(kFrameCallbackObject);
     uintptr_t vptr = 0;
     if (!Read(object, &vptr) || !vptr)
         return;
@@ -7527,7 +7527,7 @@ void EnsureFrameCallback()
     if (!ReadBytes(vptr - sizeof(uintptr_t), table, sizeof(table)))
         return;
     g_originalSlot10 = reinterpret_cast<Slot10Fn>(table[1 + 2]);
-    if (table[1 + 2] != Base() + kReturnFalseStub)
+    if (table[1 + 2] != HostAddr(kReturnFalseStub))
         BPVR_LOG("frame callback: slot +0x10 is GRB.exe+%IX, not the expected return-false stub (hooked anyway)",
                  table[1 + 2] - Base());
     table[1 + 2] = reinterpret_cast<uintptr_t>(&HookSlot10);

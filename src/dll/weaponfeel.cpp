@@ -49,6 +49,8 @@ namespace bpvr::weaponfeel {
 namespace {
 
 using game::Base;
+using game::CanonRva;
+using game::HostAddr;
 using game::Read;
 using game::ReadBytes;
 
@@ -438,7 +440,7 @@ struct StatRead
     bool held[kScanN] = {};                        // the path to use was locked: the stat is left as it was for this read
 };
 
-unsigned RelVt(uintptr_t vt) { return vt >= Base() && vt < Base() + 0x8000000 ? static_cast<unsigned>(vt - Base()) : 0u; }
+unsigned RelVt(uintptr_t vt) { return vt >= Base() && vt < Base() + 0x8000000 ? static_cast<unsigned>(CanonRva(vt - Base())) : 0u; }
 
 // The game thread (GunFrame). preferItem: just after a weapon change the player's stat object may still hold the previous weapon's
 // table for a few frames, so the held item's own (B) goes first then.
@@ -771,13 +773,13 @@ void RefreshDescriptors()
     for (int k = 0; k < kStatCount; ++k)
     {
         uintptr_t d = 0;
-        Read(Base() + kStatGlobal[k], &d);
+        Read(HostAddr(kStatGlobal[k]), &d);
         g_desc[k].store(d, std::memory_order_relaxed);
     }
     for (int i = 0; i < kBlockN; ++i)
     {
         uintptr_t d = 0;
-        Read(Base() + kBlockFirst + 8 * static_cast<uintptr_t>(i), &d);
+        Read(HostAddr(kBlockFirst) + 8 * static_cast<uintptr_t>(i), &d);
         g_blockDesc[i].store(d, std::memory_order_relaxed);
     }
     if (!g_haveDesc.exchange(true))

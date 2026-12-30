@@ -769,7 +769,7 @@ bool InArchSection(uintptr_t rva)
         if (!game::Read(sections + i * sizeof(IMAGE_SECTION_HEADER), &s))
             return false;
         if (rva >= s.VirtualAddress && rva < static_cast<uintptr_t>(s.VirtualAddress) + s.Misc.VirtualSize)
-            return memcmp(s.Name, ".arch", 6) == 0 && (s.Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
+            return strncmp(reinterpret_cast<const char*>(s.Name), game::HostLayout().rwName, 8) == 0 && (s.Characteristics & IMAGE_SCN_MEM_WRITE) != 0;
     }
     return false;
 }
@@ -780,13 +780,13 @@ void RefreshTerrainTiles()
     if (buildOk < 0)
         buildOk = game::VerifyBuild() ? 1 : 0;
     const char* why = nullptr;
-    const uintptr_t at = game::Base() + kVtTableReset;
+    const uintptr_t at = game::HostAddr(kVtTableReset);
     unsigned char was = 0xFF;
     MEMORY_BASIC_INFORMATION mbi{};
     const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     if (!buildOk)
         why = "not the analysed GRB.exe build";
-    else if (!InArchSection(kVtTableReset))
+    else if (!InArchSection(game::HostRva(kVtTableReset)))
         why = "the address isn't in GRB.exe's .arch globals";
     else if (!VirtualQuery(reinterpret_cast<const void*>(at), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || !(mbi.Protect & writable) ||
              (mbi.Protect & PAGE_GUARD))
@@ -818,7 +818,7 @@ void RefreshWatch()
         return;
     const unsigned long long ms = GetTickCount64() - g_refreshAt;
     unsigned char now = 1;
-    if (game::Read(game::Base() + kVtTableReset, &now) && now == 0)
+    if (game::Read(game::HostAddr(kVtTableReset), &now) && now == 0)
     {
         g_refreshAt = 0;
         BPVR_LOG("terrain tiles: the game took the refresh after %llu ms (every visible tile re-requested)", ms);
@@ -1128,8 +1128,8 @@ void TerrainFrame(bool stereo)
     uintptr_t stats = 0;
     unsigned char full = 0;
     float c = 0.0f;
-    if (game::Read(b + kVtRequests, &req) && game::Read(b + kVtEntries, &entries) && game::Read(b + kVtQueued, &queued) &&
-        game::Read(b + kVtQueuedMost, &most) && game::Read(b + kDynResScale, &c))
+    if (game::Read(game::HostAddr(kVtRequests), &req) && game::Read(game::HostAddr(kVtEntries), &entries) && game::Read(game::HostAddr(kVtQueued), &queued) &&
+        game::Read(game::HostAddr(kVtQueuedMost), &most) && game::Read(game::HostAddr(kDynResScale), &c))
     {
         if (!g_tw.readFrames)
             g_tw.cMin = g_tw.cMax = c;
@@ -1144,7 +1144,7 @@ void TerrainFrame(bool stereo)
         g_tw.reqMax = req > g_tw.reqMax ? req : g_tw.reqMax;
         g_tw.queuedSum += queued;
         g_tw.queuedMax = queued > g_tw.queuedMax ? queued : g_tw.queuedMax;
-        g_tw.budgetFull += game::Read(b + kVtStatsObject, &stats) && stats && game::Read(stats + 0xC1, &full) && full != 0;
+        g_tw.budgetFull += game::Read(game::HostAddr(kVtStatsObject), &stats) && stats && game::Read(stats + 0xC1, &full) && full != 0;
         g_tw.c = c;
         g_tw.cMin = std::fmin(g_tw.cMin, c);
         g_tw.cMax = std::fmax(g_tw.cMax, c);

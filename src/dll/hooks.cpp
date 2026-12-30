@@ -1095,7 +1095,7 @@ BOOL WINAPI HookedEngineWindowRect(HWND hwnd, LPRECT rect)
     // (RESOLUTION FROM STEAMVR'S REQUEST, 2026-12-23: only once the size is latched -- before the swap chain is made the engine is
     // told the window's own size, and its per-frame check follows the buffer from the next frame. The window the scales are against
     // gets the latched size exactly (no float round trip); another size, scaled per axis as before.)
-    if (ok && rect && settings::BufResized() && g_swapChainWindowed.load() && reinterpret_cast<uintptr_t>(_ReturnAddress()) == base + kWindowRectReturn)
+    if (ok && rect && settings::BufResized() && g_swapChainWindowed.load() && reinterpret_cast<uintptr_t>(_ReturnAddress()) == game::HostAddr(kWindowRectReturn))
     {
         const LONG w = rect->right - rect->left, h = rect->bottom - rect->top;
         if (w > 0 && h > 0)
@@ -1114,7 +1114,7 @@ void InstallEngineWindowRectHook()
     void* target = nullptr;
     __try
     {
-        target = *reinterpret_cast<void* const*>(base + kWindowRectImport);
+        target = *reinterpret_cast<void* const*>(game::HostAddr(kWindowRectImport));
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {

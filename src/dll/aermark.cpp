@@ -142,19 +142,19 @@ uintptr_t ActiveCamera()
 {
     uintptr_t mgr = 0, v = 0;
     int mode = 0;
-    if (!Read(Base() + kCamMgrGlobal, &mgr) || mgr < 0x10000 || !Read(mgr + 0x5C, &mode))
+    if (!Read(HostAddr(kCamMgrGlobal), &mgr) || mgr < 0x10000 || !Read(mgr + 0x5C, &mode))
         return 0;
     if (mode == 1)
     {
         uintptr_t sys = 0;
-        if (Read(Base() + kCamSysGlobal, &sys) && sys)
+        if (Read(HostAddr(kCamSysGlobal), &sys) && sys)
             return Read(sys + 0x68, &v) ? v : 0;
     }
     else if (mode == 2)
         return Read(mgr + 0xE8, &v) ? v : 0;
     else if (mode >= 3 && mode <= 5)
         return Read(mgr + 0x178, &v) ? v : 0;
-    return Read(Base() + kDefaultViewGlobal, &v) ? v : 0;
+    return Read(HostAddr(kDefaultViewGlobal), &v) ? v : 0;
 }
 
 // The camera view's pages checked once per view pointer (a VirtualQuery only when it changes).
@@ -258,9 +258,9 @@ bool Ready()
     uintptr_t slot53[2] = {};
     for (int k = 0; k < 2 && ok; ++k)
     {
-        ok = ReadBytes(Base() + kWidgetVt[k] - sizeof(uintptr_t), g_table[k], sizeof(g_table[k]));
+        ok = ReadBytes(HostAddr(kWidgetVt[k]) - sizeof(uintptr_t), g_table[k], sizeof(g_table[k]));
         slot53[k] = g_table[k][1 + kSlotMarker];
-        ok = ok && slot53[k] == Base() + kMarkerUpdate;
+        ok = ok && slot53[k] == HostAddr(kMarkerUpdate);
         for (int i = 1; ok && i <= kSlots; ++i)
             ok = InImage(g_table[k][i]);
     }
@@ -294,7 +294,7 @@ void HookLog(const char* fmt, uintptr_t obj, int type, int cls, const char* why)
 int Scan(const char** why)
 {
     uintptr_t mgr = 0;
-    if (!Read(Base() + kMarkerMgrGlobal, &mgr) || mgr < 0x10000)
+    if (!Read(HostAddr(kMarkerMgrGlobal), &mgr) || mgr < 0x10000)
     {
         *why = "no marker manager";
         return 0;
@@ -320,7 +320,7 @@ int Scan(const char** why)
         {
             if (vt == Ours(k))
                 ours = k;
-            if (vt == Base() + kWidgetVt[k])
+            if (vt == HostAddr(kWidgetVt[k]))
                 game = k;
         }
         if (ours >= 0)
@@ -363,14 +363,14 @@ int Scan(const char** why)
 void UnhookAll(const char* why)
 {
     uintptr_t mgr = 0;
-    const bool haveMgr = Read(Base() + kMarkerMgrGlobal, &mgr) && mgr >= 0x10000;
+    const bool haveMgr = Read(HostAddr(kMarkerMgrGlobal), &mgr) && mgr >= 0x10000;
     for (Hooked& h : g_hooked)
     {
         if (!h.obj)
             continue;
         uintptr_t vt = 0;
         if (haveMgr && Resolve(mgr + kMgrWidgetHandles + static_cast<uintptr_t>(h.type) * 8) == h.obj && Read(h.obj, &vt) && vt == Ours(h.cls) &&
-            Write<uintptr_t>(h.obj, Base() + kWidgetVt[h.cls]))
+            Write<uintptr_t>(h.obj, HostAddr(kWidgetVt[h.cls])))
             HookLog("AER markers: widget %p (type %d, class GRB.exe+%llX) has the game's own table back (%s)", h.obj, h.type, h.cls, why);
         h = Hooked{};
     }

@@ -45,6 +45,15 @@
 
 namespace bpvr::game {
 
+void NoteUnmappedRva(uintptr_t rva)
+{
+    static std::mutex m;
+    static std::set<uintptr_t> seen;
+    std::lock_guard<std::mutex> lock(m);
+    if (seen.insert(rva).second && seen.size() <= 64)
+        BPVR_LOG("address table: GRB.exe+%IX has no Vulkan counterpart -- the code using it gets 0", rva);
+}
+
 uintptr_t Base()
 {
     static const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
@@ -84,12 +93,7 @@ bool WriteBytes(uintptr_t address, const void* data, size_t size)
 bool VerifyBuild()
 {
     // First bytes of each function in the analysed dump (Scylla, SizeOfImage 0x2038E000).
-    struct Signature
-    {
-        const char* name;
-        uintptr_t rva;
-        unsigned char bytes[8];
-    };
+    using Signature = BuildSignature; // (vk_rva_table.h: name, rva, bytes[8] -- the same members)
     static const Signature kSignatures[] = {
         {"view type info", kViewTypeInfo, {0x48, 0x8B, 0x05, 0xB1, 0x00, 0xB4, 0x04, 0xC3}},
         {"create object", kCreateObject, {0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x50}},
@@ -111,7 +115,14 @@ bool VerifyBuild()
     BPVR_LOG("GRB.exe base %p, SizeOfImage 0x%X (analysed build: 0x2038E000)", reinterpret_cast<void*>(Base()),
              nt->OptionalHeader.SizeOfImage);
     bool ok = true;
-    for (const Signature& s : kSignatures)
+    struct Range
+    {
+        const Signature *b, *e;
+        const Signature* begin() const { return b; }
+        const Signature* end() const { return e; }
+    };
+    const Range table = IsVulkanHost() ? Range{std::begin(kVerifyBuildVk), std::end(kVerifyBuildVk)} : Range{std::begin(kSignatures), std::end(kSignatures)};
+    for (const Signature& s : table)
     {
         unsigned char live[8] = {};
         bool read = ReadBytes(Base() + s.rva, live, sizeof(live));
@@ -132,8 +143,8 @@ GateInputs ReadGate()
     GateInputs g;
     const uintptr_t b = Base();
     uintptr_t camSys = 0, camMan = 0, playerMgr = 0, handle = 0;
-    if (!Read(b + kCamSys, &camSys) || !Read(b + kCamMan, &camMan) || !Read(b + kPlayerMgr, &playerMgr) ||
-        !Read(b + kMainOutput, &g.mainOutput))
+    if (!Read(HostAddr(kCamSys), &camSys) || !Read(HostAddr(kCamMan), &camMan) || !Read(HostAddr(kPlayerMgr), &playerMgr) ||
+        !Read(HostAddr(kMainOutput), &g.mainOutput))
         return g;
     g.valid = true;
     if (camMan)
@@ -190,9 +201,9 @@ void PlayerIdentityFrame(const GateInputs& g)
     if (g.localPlayer)
         Read(g.localPlayer, &vt);
     uint64_t list[4] = {};
-    if (Read(Base() + kPlayerMgr, &mgr) && mgr)
+    if (Read(HostAddr(kPlayerMgr), &mgr) && mgr)
         ReadBytes(mgr + 0x288, list, sizeof(list));
-    const bool body = vt == Base() + 0x46A1368;
+    const bool body = vt == HostAddr(0x46A1368);
     static int logs = 0;
     if (logs++ < 100)
         BPVR_LOG("player identity #%u: local player %p -> %p (%s; vtable GRB.exe+%llX%s); manager +0x288: %llX %llX %llX %llX", gen,
@@ -207,25 +218,25 @@ uintptr_t CreateView()
 {
     using TypeInfoFn = void* (*)();
     using CreateFn = void* (*)(void* owner, void* placement, void* typeInfo);
-    void* typeInfo = reinterpret_cast<TypeInfoFn>(Base() + kViewTypeInfo)();
+    void* typeInfo = reinterpret_cast<TypeInfoFn>(HostAddr(kViewTypeInfo))();
     if (!typeInfo)
         return 0;
-    return reinterpret_cast<uintptr_t>(reinterpret_cast<CreateFn>(Base() + kCreateObject)(nullptr, nullptr, typeInfo));
+    return reinterpret_cast<uintptr_t>(reinterpret_cast<CreateFn>(HostAddr(kCreateObject))(nullptr, nullptr, typeInfo));
 }
 
 void AddView(uintptr_t output, uintptr_t view)
 {
-    reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(Base() + kAddView)(output, view);
+    reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(HostAddr(kAddView))(output, view);
 }
 
 void SetCamera(uintptr_t view, uintptr_t handleAddress)
 {
-    reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(Base() + kSetCamera)(view, handleAddress);
+    reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(HostAddr(kSetCamera))(view, handleAddress);
 }
 
 void UpdateMatrices(uintptr_t view)
 {
-    reinterpret_cast<void (*)(uintptr_t)>(Base() + kUpdateMatrices)(view);
+    reinterpret_cast<void (*)(uintptr_t)>(HostAddr(kUpdateMatrices))(view);
 }
 
 namespace {
@@ -1044,7 +1055,7 @@ uintptr_t EngineGlobalPose(uintptr_t instance)
 {
     __try
     {
-        return reinterpret_cast<uintptr_t (*)(uintptr_t)>(Base() + kAnimGetGlobalPose)(instance);
+        return reinterpret_cast<uintptr_t (*)(uintptr_t)>(HostAddr(kAnimGetGlobalPose))(instance);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -1370,7 +1381,7 @@ void DumpBones(uintptr_t comp, uintptr_t owner, uintptr_t local, const PoseHeade
 // GRB.exe+458EF20 -- and the graph's bone-ID list.
 void DumpRigGraph(uintptr_t comp, uintptr_t owner)
 {
-    const uintptr_t ikVtable = Base() + 0x458EF20;
+    const uintptr_t ikVtable = HostAddr(0x458EF20);
     const uintptr_t roots[2] = {comp, owner};
     const unsigned spans[2] = {0x520, 0x300};
     bool found = false;
@@ -2573,7 +2584,7 @@ void DumpEntityComponents(FILE* f, uintptr_t e, const double player[3])
                 vt >= Base() ? static_cast<unsigned long long>(vt - Base()) : 0ull, raw != vt ? " (on our copy)" : "", static_cast<unsigned long long>(q[1]),
                 static_cast<unsigned long long>(q[2]), static_cast<unsigned long long>(q[3]), static_cast<unsigned long long>(q[4]),
                 static_cast<unsigned long long>(q[5]), static_cast<unsigned long long>(q[6]), static_cast<unsigned long long>(q[7]));
-        if (vt == Base() + 0x45E2BD0 && q[7])
+        if (vt == HostAddr(0x45E2BD0) && q[7])
         {
             // A body mesh piece (MESH HIDE): its resource (+0x38) -- the address changes per launch; something in it
             // should not (2026-11-29, user: the pieces' order changes per launch). Two launches compared find it.
@@ -3505,7 +3516,7 @@ void SampleInputs(unsigned long long now)
             g_padAt[k] = now;
     uintptr_t inMgr = 0;
     uint32_t on[21];
-    if (!Read(Base() + 0x5A67238, &inMgr) || !inMgr || !ReadBytes(inMgr + 0x634, on, sizeof(on)))
+    if (!Read(HostAddr(0x5A67238), &inMgr) || !inMgr || !ReadBytes(inMgr + 0x634, on, sizeof(on)))
         return;
     for (int w = 0; w < 21; ++w)
         for (uint32_t b = on[w]; b; b &= b - 1)
@@ -3558,7 +3569,7 @@ int g_pickLines = 0;
 bool InteractionFamily(uintptr_t action)
 {
     uintptr_t vt = 0, slot = 0;
-    return ReadVt(action, &vt) && Read(vt + 0x130, &slot) && slot == Base() + kInteractFork;
+    return ReadVt(action, &vt) && Read(vt + 0x130, &slot) && slot == HostAddr(kInteractFork);
 }
 bool ManualInteractInput(unsigned long long now)
 {
@@ -3747,7 +3758,7 @@ void ReadItem(uintptr_t a, ItemRead* o)
         for (unsigned i = 0; i < n && i < 64; ++i)
         {
             uintptr_t c = 0, vt = 0, rec = 0;
-            if (Read(list + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == Base() + kItemMeshVt && Read(c + 0x38, &rec) && rec &&
+            if (Read(list + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == HostAddr(kItemMeshVt) && Read(c + 0x38, &rec) && rec &&
                 Read(rec + 0x10, &o->meshId) && o->meshId)
                 break;
         }
@@ -3926,7 +3937,7 @@ int ScanManager(uintptr_t mgr, Cur* out, int cap)
             for (int k = 0; k < n && !dup; ++k)
                 dup = out[k].action == a;
             if (!dup && n < cap)
-                out[n++] = {a, avt >= Base() && avt - Base() < 0xFFFFFFFFull ? static_cast<uint32_t>(avt - Base()) : 0xFFFFFFFFu};
+                out[n++] = {a, avt >= Base() && avt - Base() < 0xFFFFFFFFull ? CanonRva(avt - Base()) : 0xFFFFFFFFu};
         }
     };
     uintptr_t list = 0;
@@ -3944,7 +3955,7 @@ int ScanManager(uintptr_t mgr, Cur* out, int cap)
 // listing the most running actions picked (ties: the first found). Logs the candidates when asked.
 uintptr_t FindManager(uintptr_t comps, unsigned count, bool log)
 {
-    const uintptr_t want = Base() + kManagerVt;
+    const uintptr_t want = HostAddr(kManagerVt);
     uintptr_t cand[8];
     int n = 0;
     auto add = [&](uintptr_t m) {
@@ -4222,7 +4233,7 @@ void Frame(uintptr_t entity, uintptr_t comps, unsigned count)
         g_emptySince = 0;
     }
     uintptr_t vt = 0;
-    if (!ReadVt(g_mgr, &vt) || vt != Base() + kManagerVt)
+    if (!ReadVt(g_mgr, &vt) || vt != HostAddr(kManagerVt))
     {
         g_mgr = 0;
         EndAll(now);
@@ -5297,7 +5308,7 @@ void MeshHideStep(bool stereo)
     const GateInputs gate = ReadGate();
     const uintptr_t entity = gate.localPlayer;
     uintptr_t evt = 0;
-    if (!entity || !ReadVt(entity, &evt) || evt != Base() + 0x46A1368)
+    if (!entity || !ReadVt(entity, &evt) || evt != HostAddr(0x46A1368))
         return; // (no player body now -- loading, dead: what we hid stays remembered for when it is back)
     if (entity != g_entity)
     {
@@ -5330,7 +5341,7 @@ void MeshHideStep(bool stereo)
     uintptr_t ptrs[256];
     if (n && !ReadBytes(comps, ptrs, n * sizeof(uintptr_t)))
         return;
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     g_cur.clear();
     uint64_t setSig = Mix(Mix(Mix(1469598103934665603ull, entity), comps), count);
     for (unsigned i = 0; i < n; ++i)
@@ -5627,7 +5638,7 @@ void Addf(std::string& out, const char* fmt, ...)
 uintptr_t PlayerHandleRecord()
 {
     uintptr_t mgr = 0, handle = 0;
-    return Read(Base() + kPlayerMgr, &mgr) && mgr && Read(mgr + 0x298, &handle) ? handle : 0;
+    return Read(HostAddr(kPlayerMgr), &mgr) && mgr && Read(mgr + 0x298, &handle) ? handle : 0;
 }
 
 // MESH LIST (bpvr_meshes.txt; 2026-12-15 review): the mesh hide's view of the player's pieces -- per piece the component's
@@ -5823,7 +5834,7 @@ bool GunOwnerLive(uintptr_t owner, uintptr_t gun, size_t bones)
         return false;
     uintptr_t vt = 0, pose = 0, skel = 0;
     unsigned short n = 0;
-    return ReadVt(owner, &vt) && vt == Base() + 0x4645E28 && Read(owner + 0x1F8, &pose) && pose && Read(pose + 0x240, &skel) && skel &&
+    return ReadVt(owner, &vt) && vt == HostAddr(0x4645E28) && Read(owner + 0x1F8, &pose) && pose && Read(pose + 0x240, &skel) && skel &&
            Read(skel + 0x62, &n) && n == bones;
 }
 bool GunBoneInGunFrame(uintptr_t gunEnt, uint32_t hash, Xf* out, int* index)
@@ -5846,7 +5857,7 @@ bool GunBoneInGunFrame(uintptr_t gunEnt, uint32_t hash, Xf* out, int* index)
             for (unsigned i = 0; i < count && i < 128 && !cachedOwner; ++i)
             {
                 uintptr_t c = 0, vt = 0;
-                if (Read(comps + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == Base() + 0x4645E28)
+                if (Read(comps + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == HostAddr(0x4645E28))
                 {
                     cachedOwner = c;
                     g_gunCachedOwnerSlot = i; // (GUN ALIVE)
@@ -5969,7 +5980,7 @@ int ReloadActionListed(uintptr_t act)
     if (!act || !IsReloadAction(act))
         return -1;
     uintptr_t mgr = 0, vt = 0;
-    if (!Read(act + 0x38, &mgr) || mgr < 0x10000 || (mgr & 7) || !ReadVt(mgr, &vt) || vt != Base() + 0x48CE330)
+    if (!Read(act + 0x38, &mgr) || mgr < 0x10000 || (mgr & 7) || !ReadVt(mgr, &vt) || vt != HostAddr(0x48CE330))
         return 0;
     auto in = [act](uintptr_t list, unsigned short n) {
         for (unsigned i = 0; list && i < n && i < 256; ++i)
@@ -6149,7 +6160,7 @@ int GunMeshPieces(uintptr_t gunEnt, uintptr_t* comps, uint32_t* flags, int max)
     unsigned short count = 0;
     if (!gunEnt || !Read(gunEnt + 0x90, &list) || !list || !Read(gunEnt + 0x9A, &count))
         return 0;
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     int k = 0;
     for (unsigned i = 0; i < count && i < 128 && k < max; ++i)
     {
@@ -6239,7 +6250,7 @@ void VehicleThrottleProbe(uintptr_t seat, int actionSet);
 // A pointer's offset in GRB.exe's image (0 = not in it).
 unsigned long long ImageRva(uintptr_t p)
 {
-    return p >= Base() && p < Base() + 0x30000000 ? static_cast<unsigned long long>(p - Base()) : 0ull;
+    return p >= Base() && p < Base() + 0x30000000 ? static_cast<unsigned long long>(CanonRva(p - Base())) : 0ull;
 }
 
 const char* VehicleDataTypeName(int t)
@@ -7045,7 +7056,7 @@ bool DropSignature(uintptr_t e, uintptr_t* mesh, unsigned* count)
     unsigned short n = 0;
     if (!e || !Read(e + 0x90, &list) || !list || !Read(e + 0x9A, &n) || !n || n > 6)
         return false;
-    const uintptr_t meshVt = Base() + 0x45E2BD0, ownerVt = Base() + 0x4645E28, otherVt = Base() + 0x4654960;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0), ownerVt = HostAddr(0x4645E28), otherVt = HostAddr(0x4654960);
     bool haveOwner = false, haveOther = false;
     *mesh = 0;
     for (unsigned i = 0; i < n; ++i)
@@ -7066,7 +7077,7 @@ void DropBaselineThread(uintptr_t res)
 {
     const unsigned long long t0 = GetTickCount64();
     std::vector<uintptr_t> hits;
-    ScanSorted({Base() + kEntityVt}, nullptr, hits, 2000000);
+    ScanSorted({HostAddr(kEntityVt)}, nullptr, hits, 2000000);
     std::sort(hits.begin(), hits.end());
     {
         std::lock_guard<std::mutex> lock(g_dropMutex);
@@ -7090,7 +7101,7 @@ void DropSearchThread(unsigned long long id, uintptr_t gunEnt, std::vector<Regio
         base = g_dropEntBase;
         known = g_dropKnownEnts;
     }
-    const uintptr_t entVt = Base() + kEntityVt;
+    const uintptr_t entVt = HostAddr(kEntityVt);
     int passes = 0;
     auto take = [&](uintptr_t e, uintptr_t mesh, bool full, const char* how) {
         double rel[3] = {};
@@ -11195,7 +11206,7 @@ bool ManualReloadFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool p
                 uint8_t armed = 0;
                 uintptr_t finish = 0;
                 if (act && IsReloadAction(act) && Read(act + 0x148, &timer) && Read(act + 0x15E, &armed) && !armed &&
-                    Read(Base() + 0x484E0F8 + 0x80, &finish) && finish)
+                    Read(HostAddr(0x484E0F8) + 0x80, &finish) && finish)
                 {
                     // NO GAME RELOAD ANIMATION: no drop phase to time out, so the action's own finish (vtable
                     // GRB.exe+484E0F8 slot +0x80 = GRB.exe+2A13FE0, marks it done); the action manager then runs its
@@ -11270,7 +11281,7 @@ uintptr_t GunAnimComponentOf(uintptr_t gunEnt)
     if (!gunEnt || !Read(gunEnt + 0xA8, &table) || !table || !Read(table + 0x10, &index) || index == 0xFFFF || !Read(gunEnt + 0x90, &comps) || !comps ||
         !Read(gunEnt + 0x9A, &count) || index >= count || !Read(comps + 8 * static_cast<uintptr_t>(index), &comp) || !comp || !ReadVt(comp, &vt))
         return 0;
-    return vt == Base() + 0x4646620 ? comp : 0;
+    return vt == HostAddr(0x4646620) ? comp : 0;
 }
 
 float LearnQuatDeg(const float* a, const float* b)
@@ -12269,7 +12280,7 @@ void InstallShotHook(uintptr_t item)
         BPVR_LOG("vr aim: weapon item %p's shot provider (delegate %p, object %p vtable GRB.exe+%llX, method GRB.exe+%llX%s) wrapped",
                  reinterpret_cast<void*>(item), reinterpret_cast<void*>(delegate), reinterpret_cast<void*>(object),
                  vt >= Base() ? static_cast<unsigned long long>(vt - Base()) : 0ull, static_cast<unsigned long long>(method - Base()),
-                 method == Base() + 0x35472C0 ? " = the player shot provider" : "");
+                 method == HostAddr(0x35472C0) ? " = the player shot provider" : "");
     }
 }
 
@@ -12407,7 +12418,7 @@ std::atomic<float> g_spreadSeen{-1.0f};
 void NoSpreadFrame()
 {
     uintptr_t mgr = 0, table = 0, array = 0, slot = 0, rec = 0;
-    if (!Read(Base() + 0x5B5D628, &mgr) || !mgr || !Read(mgr + 0x88, &table) || !table || !Read(table, &array) || !array ||
+    if (!Read(HostAddr(0x5B5D628), &mgr) || !mgr || !Read(mgr + 0x88, &table) || !table || !Read(table, &array) || !array ||
         !Read(array + 0x3b * 8, &slot) || !slot || !Read(slot, &rec) || !rec)
         return;
     float v = 0.0f;
@@ -12448,7 +12459,7 @@ std::atomic<long long> g_spreadTakenNs{0}; // (steady clock)
 float SpreadTakeForShot()
 {
     uintptr_t mgr = 0, table = 0, array = 0, slot = 0, rec = 0;
-    if (!Read(Base() + 0x5B5D628, &mgr) || !mgr || !Read(mgr + 0x88, &table) || !table || !Read(table, &array) || !array ||
+    if (!Read(HostAddr(0x5B5D628), &mgr) || !mgr || !Read(mgr + 0x88, &table) || !table || !Read(table, &array) || !array ||
         !Read(array + 0x3b * 8, &slot) || !slot || !Read(slot, &rec) || !rec)
         return 0.0f;
     float v = 0.0f;
@@ -12540,7 +12551,7 @@ void InstallAimTargetHook(uintptr_t item)
 {
     uintptr_t handle = 0, delegate = 0, handler = 0, vt = 0;
     if (!item || !Read(item + 0x238, &handle) || !handle || !Read(handle, &delegate) || !delegate || !Read(delegate, &handler) || !handler ||
-        !Read(handler, &vt) || vt != Base() + 0x4A2D570)
+        !Read(handler, &vt) || vt != HostAddr(0x4A2D570))
         return; // only the player handler's aim
     const uintptr_t comp = ResolveHandle(handler + 0x18);
     if (!comp)
@@ -12556,7 +12567,7 @@ void InstallAimTargetHook(uintptr_t item)
         g_aimIface.store(iface);
         return;
     }
-    if (ivt != Base() + 0x4A52AC8 && ivt != Base() + 0x4A4EEF0)
+    if (ivt != HostAddr(0x4A52AC8) && ivt != HostAddr(0x4A4EEF0))
     {
         static int warned = 0;
         if (warned++ < 3)
@@ -12805,7 +12816,7 @@ void InstallFiringTrace(uintptr_t item)
     }
     if (!Read(iface, &vt) || vt == mine)
         return;
-    if (vt != Base() + 0x4A3D968)
+    if (vt != HostAddr(0x4A3D968))
     {
         static uintptr_t warned = 0;
         if (warned != vt)
@@ -12852,7 +12863,7 @@ void FireActionScanThread(uintptr_t comp, uintptr_t entity)
 {
     std::vector<uint64_t> vts;
     for (uintptr_t v : kFireActionVts)
-        vts.push_back(Base() + v);
+        vts.push_back(HostAddr(v));
     std::vector<uintptr_t> mine;
     int hits = 0;
     const unsigned long long start = GetTickCount64();
@@ -12939,7 +12950,7 @@ void FireActionFrame(uintptr_t item, uintptr_t entity, uintptr_t comp)
             bool known = false;
             if (Read(a, &vt))
                 for (uintptr_t v : kFireActionVts)
-                    known = known || vt == Base() + v;
+                    known = known || vt == HostAddr(v);
             const uintptr_t owner = known ? ResolveHandle(a + 0xD8) : 0;
             if (!owner || (owner != lastComp && owner != scanEntity))
             {
@@ -13003,7 +13014,7 @@ void ToggleWatchFrame(uintptr_t entity, uintptr_t gunEnt, uintptr_t gunItem, uin
     static unsigned long long builtAt = 0;
     static int logged = 0;
     const unsigned long long now = GetTickCount64();
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     if (entity != lastEntity || gunEnt != lastGun || graph != lastGraph || animComp != lastAnimComp)
     {
         lastEntity = entity;
@@ -13584,7 +13595,7 @@ void Build(uintptr_t entity)
         return true;
     };
     // Globals: every committed writable run in .arch and .sbss.
-    const uintptr_t ranges[2][2] = {{Base() + 0x5083000, Base() + 0x5D09000}, {Base() + 0x6151000, Base() + 0x6192000}};
+    const uintptr_t ranges[2][2] = {{Base() + HostLayout().rw[0][0], Base() + HostLayout().rw[0][1]}, {Base() + HostLayout().rw[1][0], Base() + HostLayout().rw[1][1]}};
     for (const auto& rg : ranges)
         for (uintptr_t p = rg[0]; p < rg[1];)
         {
@@ -13851,10 +13862,10 @@ LONG CALLBACK Veh(EXCEPTION_POINTERS* info)
     // RSP,0x20) resumes at its own epilogue GRB.exe+35FBD4C (ADD RSP,0x20 / POP RDI / RET) -- the path B takes when the
     // side is already the one asked for, same stack: no write, no notifications. Live 10:03: cover's four swaps were all
     // B from GRB.exe+34E9CE8; RB's were the toggle C (GRB.exe+3603F07, from GRB.exe+353B560).
-    if (info->ExceptionRecord->ExceptionInformation[0] == 1 && at == addr && c->Rip == Base() + 0x35FBD11 && settings::kBlockAutoShoulder &&
+    if (info->ExceptionRecord->ExceptionInformation[0] == 1 && at == addr && c->Rip == HostAddr(0x35FBD11) && settings::kBlockAutoShoulder &&
         (settings::kFirstPerson || settings::kHeadBoneView) && settings::FirstPersonFeatures())
     {
-        c->Rip = Base() + 0x35FBD4C;
+        c->Rip = HostAddr(0x35FBD4C);
         ++settings::gAutoShoulderBlocked;
         t_rearm = true;
         c->EFlags |= 0x100u;
@@ -13870,7 +13881,7 @@ LONG CALLBACK Veh(EXCEPTION_POINTERS* info)
         ReadBytes(c->Rsp + 0x28, &ret, sizeof(ret));
         // C's write GRB.exe+3603F07 (after MOV [RSP+8],RBX / PUSH RDI / SUB RSP,0x20; RBX unchanged, RDI = this): return
         // to the caller as C's own exit would -- RDI popped, the frame dropped.
-        if (c->Rip == Base() + 0x3603F07 && ret == Base() + 0x34E9E90)
+        if (c->Rip == HostAddr(0x3603F07) && ret == HostAddr(0x34E9E90))
         {
             uintptr_t rdi = 0;
             ReadBytes(c->Rsp + 0x20, &rdi, sizeof(rdi));
@@ -13884,9 +13895,9 @@ LONG CALLBACK Veh(EXCEPTION_POINTERS* info)
         }
         // A's write GRB.exe+35F34A6 (after PUSH RDI / SUB RSP,0x20, RBX saved): its own epilogue GRB.exe+35F34D2 (ADD
         // RSP,0x20 / POP RDI / RET), the "already that side" path.
-        if (c->Rip == Base() + 0x35F34A6 && ret == Base() + 0x34E9E97)
+        if (c->Rip == HostAddr(0x35F34A6) && ret == HostAddr(0x34E9E97))
         {
-            c->Rip = Base() + 0x35F34D2;
+            c->Rip = HostAddr(0x35F34D2);
             ++settings::gAutoShoulderBlocked;
             t_rearm = true;
             c->EFlags |= 0x100u;
@@ -14131,7 +14142,7 @@ std::vector<uintptr_t> UiEntries()
     std::vector<uintptr_t> out;
     uintptr_t mgr = 0, list = 0;
     unsigned short count = 0;
-    if (!Read(Base() + 0x5A52388, &mgr) || !mgr || !Read(mgr + 0x5C, &list) || !list || !Read(mgr + 0x66, &count) || count > 512)
+    if (!Read(HostAddr(0x5A52388), &mgr) || !mgr || !Read(mgr + 0x5C, &list) || !list || !Read(mgr + 0x66, &count) || count > 512)
         return out;
     for (unsigned short i = 0; i < count; ++i)
     {
@@ -14215,7 +14226,7 @@ void Frame(uintptr_t entity)
         {
             uintptr_t mgr = 0;
             unsigned short movies = 0;
-            if (Read(Base() + 0x5A52388, &mgr) && mgr >= 0x10000 && Read(mgr + 0x66, &movies))
+            if (Read(HostAddr(0x5A52388), &mgr) && mgr >= 0x10000 && Read(mgr + 0x66, &movies))
             {
                 BPVR_LOG("weapon select watch: LT pressed -- UI manager %p (%u movies): watching its writes for 2 s", reinterpret_cast<void*>(mgr), movies);
                 g_label = "UI manager";
@@ -14296,12 +14307,12 @@ void __fastcall Noop(void*) { g_skipped.fetch_add(1, std::memory_order_relaxed);
 void Frame()
 {
     uintptr_t obj = 0, vt = 0;
-    if (!Read(Base() + kService, &obj) || obj < 0x10000 || !Read(obj, &vt))
+    if (!Read(HostAddr(kService), &obj) || obj < 0x10000 || !Read(obj, &vt))
         return;
-    const uintptr_t game = Base() + kVtable, mine = reinterpret_cast<uintptr_t>(&g_copy[1]);
+    const uintptr_t game = HostAddr(kVtable), mine = reinterpret_cast<uintptr_t>(&g_copy[1]);
     if (!g_copy[1])
     {
-        if (vt != game || !ReadBytes(game - sizeof(uintptr_t), g_copy, sizeof(g_copy)) || g_copy[1 + kSlot] != Base() + 0x20E4FC0)
+        if (vt != game || !ReadBytes(game - sizeof(uintptr_t), g_copy, sizeof(g_copy)) || g_copy[1 + kSlot] != HostAddr(0x20E4FC0))
         {
             static bool logged = false;
             if (!logged)
@@ -14403,13 +14414,13 @@ bool IsCoverOf(PageCache& pages, uintptr_t v, uintptr_t ctrl)
 {
     uintptr_t head[2] = {};
     return v > 0x10000 && !(v & 7) && PagesOk(pages, v, sizeof(head)) && ReadBytes(v, head, sizeof(head)) &&
-           (head[0] == Base() + 0x4A1FAE0 || head[0] == reinterpret_cast<uintptr_t>(&g_copy[1])) && head[1] == ctrl;
+           (head[0] == HostAddr(0x4A1FAE0) || head[0] == reinterpret_cast<uintptr_t>(&g_copy[1])) && head[1] == ctrl;
 }
 
 // THE ARENA: cover in the pages around one of its group.
 uintptr_t NearSibling(PageCache& pages, uintptr_t sib, uintptr_t ctrl)
 {
-    const uintptr_t vt = Base() + 0x4A1FAE0, mine = reinterpret_cast<uintptr_t>(&g_copy[1]);
+    const uintptr_t vt = HostAddr(0x4A1FAE0), mine = reinterpret_cast<uintptr_t>(&g_copy[1]);
     const uintptr_t page = sib & ~static_cast<uintptr_t>(0xFFF);
     uint64_t q[0x200];
     for (uintptr_t p = page - 0x1000; p <= page + 0x1000; p += 0x1000)
@@ -14451,7 +14462,7 @@ uintptr_t FindState(uintptr_t ctrl, int* foreign, size_t budget, const char** ho
             return a;
         }
     }
-    const uintptr_t vt = Base() + 0x4A1FAE0, mine = reinterpret_cast<uintptr_t>(&g_copy[1]);
+    const uintptr_t vt = HostAddr(0x4A1FAE0), mine = reinterpret_cast<uintptr_t>(&g_copy[1]);
     const uintptr_t imageEnd =
         Base() + reinterpret_cast<const IMAGE_NT_HEADERS*>(Base() + reinterpret_cast<const IMAGE_DOS_HEADER*>(Base())->e_lfanew)->OptionalHeader.SizeOfImage;
     std::vector<uint64_t> recent(1u << 18, 0); // (heads already looked at: a bounded cache, 2 MB)
@@ -14515,7 +14526,7 @@ uintptr_t FindState(uintptr_t ctrl, int* foreign, size_t budget, const char** ho
                 }
                 if (head[1] == ctrl)
                     for (uintptr_t g : kCoverGroupVts)
-                        if (head[0] == Base() + g)
+                        if (head[0] == HostAddr(g))
                         {
                             if (const uintptr_t c = NearSibling(pages, v, ctrl))
                             {
@@ -14589,7 +14600,7 @@ TableResult TableNode(uintptr_t ctrl, uintptr_t vt, uintptr_t vtAlt, size_t size
     if (PagesOk(pages, t, 0x10))
         Read(t + 0xA, &count);
     out->count = count;
-    if (t != Base() + kNodeTable)
+    if (t != HostAddr(kNodeTable))
         return TableResult::Foreign;
     uint8_t built = 0;
     if (!Read(t + 0xC, &built) || !built)
@@ -14742,7 +14753,7 @@ void NearWatchFrame(uintptr_t ctrl, uintptr_t entity, bool blockOn)
     float point[4] = {};    // +0x60..+0x6C
     if (!ReadBytes(nearState, head, sizeof(head)) || !ReadBytes(nearState + 0x60, point, sizeof(point)))
         return;
-    if (head[0] != Base() + kNearCoverVt || head[1] != ctrl)
+    if (head[0] != HostAddr(kNearCoverVt) || head[1] != ctrl)
     {
         g_near.store(0);
         g_nearFor.store(0); // (Frame looks it up again)
@@ -14893,7 +14904,7 @@ void Frame(uintptr_t ctrl)
     if (!state)
     {
         TableRead tr;
-        const TableResult res = TableNode(ctrl, Base() + kCoverVt, mine, 0x70, g_coverIndex, &tr);
+        const TableResult res = TableNode(ctrl, HostAddr(kCoverVt), mine, 0x70, g_coverIndex, &tr);
         g_table.store(static_cast<int>(res));
         if (res == TableResult::Found)
         {
@@ -14947,7 +14958,7 @@ void Frame(uintptr_t ctrl)
     if (g_nearFor.load() != ctrl && nearMisses < 10)
     {
         TableRead nr;
-        const TableResult res = TableNode(ctrl, Base() + kNearCoverVt, 0, 0x80, g_nearIndex, &nr);
+        const TableResult res = TableNode(ctrl, HostAddr(kNearCoverVt), 0, 0x80, g_nearIndex, &nr);
         if (res == TableResult::Found)
         {
             g_near.store(nr.node);
@@ -14988,10 +14999,10 @@ void Frame(uintptr_t ctrl)
     if (state)
     {
         // the copy (once), then the object's vtable pointer -- put back if the game's own returned (a rebuilt state)
-        const uintptr_t vt = Base() + 0x4A1FAE0;
+        const uintptr_t vt = HostAddr(0x4A1FAE0);
         if (!g_orig)
         {
-            if (!ReadBytes(vt - 8, g_copy, sizeof(g_copy)) || g_copy[1 + 5] != Base() + 0x34905A0)
+            if (!ReadBytes(vt - 8, g_copy, sizeof(g_copy)) || g_copy[1 + 5] != HostAddr(0x34905A0))
             {
                 static bool said = false;
                 if (!said)
@@ -15085,7 +15096,7 @@ void SetGunHand(int hand, const char* why)
         return;
     g_ourSwapMs.store(GetTickCount64(), std::memory_order_relaxed);
     using ToggleFn = void (*)(uintptr_t);
-    reinterpret_cast<ToggleFn>(Base() + 0x3603EE0)(st);
+    reinterpret_cast<ToggleFn>(HostAddr(0x3603EE0))(st);
     uint32_t after = 0;
     Read(st + 0x18DC, &after);
     g_sideNow.store(static_cast<int>(after), std::memory_order_relaxed);
@@ -15115,7 +15126,7 @@ void SideFlagFrame(uintptr_t entity, uintptr_t gunItem)
         next = now + 1000;
         uintptr_t handle = 0, delegate = 0, handler = 0, vt = 0, ctrl = 0, st = 0;
         if (gunItem && Read(gunItem + 0x238, &handle) && handle && Read(handle, &delegate) && delegate && Read(delegate, &handler) && handler &&
-            Read(handler, &vt) && vt == Base() + 0x4A2D570 && Read(handler + 0x8, &ctrl) && ctrl && Read(ctrl + 0xC0, &st) && st)
+            Read(handler, &vt) && vt == HostAddr(0x4A2D570) && Read(handler + 0x8, &ctrl) && ctrl && Read(ctrl + 0xC0, &st) && st)
         {
             coverblock::Frame(ctrl); // NO AUTO COVER: the player's cover state, its entry test refused
             if (st != state)
@@ -15315,7 +15326,7 @@ std::atomic<uintptr_t> g_mdVtCopy{0}; // MAGAZINE DROP HOLD: the action's vtable
 
 bool IsReloadActionVt(uintptr_t vt)
 {
-    return vt == Base() + kReloadActionVts[0] || vt == Base() + kReloadActionVts[1] || (vt && vt == g_mdVtCopy.load(std::memory_order_relaxed));
+    return vt == HostAddr(kReloadActionVts[0]) || vt == HostAddr(kReloadActionVts[1]) || (vt && vt == g_mdVtCopy.load(std::memory_order_relaxed));
 }
 
 bool IsReloadAction(uintptr_t o)
@@ -15361,7 +15372,7 @@ void LogReloadBoneRef(uintptr_t obj, unsigned long long ms, uintptr_t gunEnt)
             for (unsigned i = 0; i < count && i < 128 && !gunOwner; ++i)
             {
                 uintptr_t c = 0, vt = 0;
-                if (Read(list + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == Base() + 0x4645E28)
+                if (Read(list + 8 * static_cast<uintptr_t>(i), &c) && c && ReadVt(c, &vt) && vt == HostAddr(0x4645E28))
                     gunOwner = c;
             }
     }
@@ -15417,7 +15428,7 @@ bool MdReadBone(uintptr_t fn, uintptr_t ref, float out[4])
 {
     __try
     {
-        reinterpret_cast<void* (*)(void*, float*)>(Base() + fn)(reinterpret_cast<void*>(ref), out);
+        reinterpret_cast<void* (*)(void*, float*)>(HostAddr(fn))(reinterpret_cast<void*>(ref), out);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -15430,7 +15441,7 @@ bool MdBoneValid(uintptr_t ref, bool* valid)
 {
     __try
     {
-        *valid = reinterpret_cast<bool (*)(void*)>(Base() + 0xAE8800)(reinterpret_cast<void*>(ref));
+        *valid = reinterpret_cast<bool (*)(void*)>(HostAddr(0xAE8800))(reinterpret_cast<void*>(ref));
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -15461,7 +15472,7 @@ bool MdHandleOk(uintptr_t h, uintptr_t owner)
 {
     uintptr_t obj = 0;
     int32_t count = 0, flags = 0;
-    return owner && h >= 0x10000 && !(h & 7) && h != Base() + kNullHandle && Read(h, &obj) && obj == owner && Read(h + 8, &count) &&
+    return owner && h >= 0x10000 && !(h & 7) && h != HostAddr(kNullHandle) && Read(h, &obj) && obj == owner && Read(h + 8, &count) &&
            Read(h + 0xC, &flags) && flags < 0 && count > 0 && count < 1000000;
 }
 
@@ -15504,7 +15515,7 @@ bool MdRetarget(uintptr_t a, uintptr_t owner, uintptr_t h, int bone, uint32_t ha
     Write(a + 0x138, hash);
     Write(a + 0x13C, static_cast<uint16_t>(bone));
     Write(a + 0x13E, gen);
-    if (old && old != Base() + kNullHandle && old != h)
+    if (old && old != HostAddr(kNullHandle) && old != h)
         MdAddRef(old, -1);
     const float d = std::sqrt((gunPos[0] - handPos[0]) * (gunPos[0] - handPos[0]) + (gunPos[1] - handPos[1]) * (gunPos[1] - handPos[1]) +
                               (gunPos[2] - handPos[2]) * (gunPos[2] - handPos[2]));
@@ -15543,7 +15554,7 @@ bool MdInstallVt(uintptr_t a)
     const uintptr_t copy = g_mdVtCopy.load();
     if (copy && vt == copy)
         return true;
-    if (vt != Base() + kReloadActionVts[0])
+    if (vt != HostAddr(kReloadActionVts[0]))
     {
         BPVR_LOG("magazine drop hold: the action's vtable is GRB.exe+%llX, not the one copied: its finish isn't held", static_cast<unsigned long long>(vt - Base()));
         return false;
@@ -15821,7 +15832,7 @@ void RtStackCatch(uintptr_t ret, unsigned long long w, unsigned long long now)
     GetCurrentThreadStackLimits(&lo, &hi);
     const uintptr_t from = reinterpret_cast<uintptr_t>(&lo) & ~static_cast<uintptr_t>(7);
     const uintptr_t to = std::min<uintptr_t>(static_cast<uintptr_t>(hi), from + 0x8000);
-    const uintptr_t vA = Base() + kReloadActionVts[0], vB = Base() + kReloadActionVts[1];
+    const uintptr_t vA = HostAddr(kReloadActionVts[0]), vB = HostAddr(kReloadActionVts[1]);
     uintptr_t ids[4];
     for (int k = 0; k < 4; ++k)
         ids[k] = g_raIds[k].load(std::memory_order_relaxed);
@@ -16453,13 +16464,13 @@ void MoveSpeedWatch(uintptr_t hookObj, const uint8_t* frame)
     using ModeFn = int (*)(uintptr_t);
     using VarFn = void (*)(uintptr_t, uint32_t, void*);
     int v6c = 0, gait = 5;
-    reinterpret_cast<VarFn>(Base() + 0xAE00D0)(in, 0x6C7B0D3C, &v6c);
-    reinterpret_cast<VarFn>(Base() + 0xAE00D0)(in, 0x8ACFFE95, &gait);
-    const float dir = reinterpret_cast<DirFn>(Base() + 0x29D2040)(ctrl, ctrl + 0xC0);
-    const float want = reinterpret_cast<DesiredFn>(Base() + 0x29E1EC0)(ctrl, v6c, dir);
-    const float own = reinterpret_cast<AnimFn>(Base() + 0x29D4C10)(ctrl);
-    const int stance = reinterpret_cast<StanceFn>(Base() + 0x29D4B60)(drv);
-    const int mode = reinterpret_cast<ModeFn>(Base() + 0x29D5C30)(ctrl);
+    reinterpret_cast<VarFn>(HostAddr(0xAE00D0))(in, 0x6C7B0D3C, &v6c);
+    reinterpret_cast<VarFn>(HostAddr(0xAE00D0))(in, 0x8ACFFE95, &gait);
+    const float dir = reinterpret_cast<DirFn>(HostAddr(0x29D2040))(ctrl, ctrl + 0xC0);
+    const float want = reinterpret_cast<DesiredFn>(HostAddr(0x29E1EC0))(ctrl, v6c, dir);
+    const float own = reinterpret_cast<AnimFn>(HostAddr(0x29D4C10))(ctrl);
+    const int stance = reinterpret_cast<StanceFn>(HostAddr(0x29D4B60))(drv);
+    const int mode = reinterpret_cast<ModeFn>(HostAddr(0x29D5C30))(ctrl);
     float ratio = 0.0f;
     int32_t state = 0;
     float move[4] = {};
@@ -16690,8 +16701,8 @@ bool GhSitesChecked()
     {
         uint8_t op = 0;
         int32_t rel = 0;
-        const uintptr_t at = Base() + kGhSites[k].call;
-        if (!Read(at, &op) || !Read(at + 1, &rel) || op != 0xE8 || at + 5 + static_cast<intptr_t>(rel) != Base() + kGetStance)
+        const uintptr_t at = HostAddr(kGhSites[k].call);
+        if (!Read(at, &op) || !Read(at + 1, &rel) || op != 0xE8 || at + 5 + static_cast<intptr_t>(rel) != HostAddr(kGetStance))
         {
             ++bad;
             BPVR_LOG("getstance per caller: GRB.exe+%X is not a call to GetStance (byte %02X)", kGhSites[k].call, op);
@@ -16711,11 +16722,11 @@ __declspec(noinline) int GhFindSite()
     const int n = RtWalk(frames, 10);
     const uintptr_t base = Base();
     for (int k = 0; k + 1 < n; ++k)
-        if (frames[k] >= base + kGetStance && frames[k] < base + kGetStanceEnd)
+        if (frames[k] >= HostAddr(kGetStance) && frames[k] < HostAddr(kGetStance) + (kGetStanceEnd - kGetStance))
         {
             const uintptr_t ret = frames[k + 1];
             for (int s = 0; s < kGhSiteCount; ++s)
-                if (ret == base + kGhSites[s].call + 5)
+                if (ret == HostAddr(kGhSites[s].call) + 5)
                     return s;
             return -1;
         }
@@ -16819,8 +16830,8 @@ uintptr_t MsStatComponent(uintptr_t drv, uintptr_t* entity)
     *entity = 0;
     __try
     {
-        *entity = reinterpret_cast<OneFn>(Base() + 0x295B480)(drv);
-        return *entity ? reinterpret_cast<OneFn>(Base() + 0x20AA220)(*entity) : 0;
+        *entity = reinterpret_cast<OneFn>(HostAddr(0x295B480))(drv);
+        return *entity ? reinterpret_cast<OneFn>(HostAddr(0x20AA220))(*entity) : 0;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
@@ -16880,7 +16891,7 @@ void MoveSpeedFrame(uintptr_t obj)
     for (int i = 0; i < kStatCount; ++i)
     {
         uintptr_t d = 0;
-        Read(Base() + kStatDescAt[i], &d);
+        Read(HostAddr(kStatDescAt[i]), &d);
         g_statDesc[i].store(d, std::memory_order_relaxed);
     }
     weaponfeel::RefreshDescriptors(); // (WEAPON FEEL, 2026-12-24: the weapon stats' descriptors, read from their globals)
@@ -17409,7 +17420,7 @@ bool SigWindowOpen()
 // The reload action that is the player's, in the registers or on the stack at the request, 0 if none.
 uintptr_t SigFindAction(const uintptr_t* regs, uintptr_t stackFrom)
 {
-    const uintptr_t vA = Base() + kReloadActionVts[0], vB = Base() + kReloadActionVts[1];
+    const uintptr_t vA = HostAddr(kReloadActionVts[0]), vB = HostAddr(kReloadActionVts[1]);
     const uintptr_t comp = g_raIds[0].load(std::memory_order_relaxed);
     auto check = [&](uintptr_t q) -> uintptr_t {
         uintptr_t vt = 0;
@@ -17914,7 +17925,7 @@ void RtTraceEntity(uintptr_t ent, const char* who)
     unsigned short count = 0;
     if (!Read(ent + 0x90, &list) || !list || !Read(ent + 0x9A, &count))
         return;
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     for (unsigned i = 0; i < count && i < 128; ++i)
     {
         uintptr_t c = 0, vt = 0;
@@ -18288,7 +18299,7 @@ void TakeSnap(uintptr_t entity, Snap* s)
     AddBehind(s->ent, Ref{}, s);
     uintptr_t list = 0;
     unsigned short count = 0;
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     if (Read(entity + 0x90, &list) && list && Read(entity + 0x9A, &count))
     {
         const unsigned n = std::min<unsigned>(count, kMaxComps);
@@ -18316,7 +18327,7 @@ void TakeSnap(uintptr_t entity, Snap* s)
             }
     }
     uintptr_t mgr = 0;
-    if (Read(Base() + kPlayerMgr, &mgr) && mgr && ReadBytes(mgr + 0x288, s->mgrWords, sizeof(s->mgrWords)))
+    if (Read(HostAddr(kPlayerMgr), &mgr) && mgr && ReadBytes(mgr + 0x288, s->mgrWords, sizeof(s->mgrWords)))
         for (uint64_t q : s->mgrWords)
             if (LikelyHeap(q))
             {
@@ -18341,7 +18352,7 @@ uint64_t ListSig(uintptr_t entity)
     uintptr_t ptrs[256];
     if (!list || !n || !ReadBytes(list, ptrs, n * sizeof(uintptr_t)))
         return h;
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     for (unsigned i = 0; i < n; ++i)
     {
         h = mix(h, ptrs[i]);
@@ -18625,7 +18636,7 @@ void Pass(uintptr_t entity, uintptr_t entityVt, unsigned long long now)
     unsigned short animIdx = 0xFFFF;
     if (!Read(entity + 0xA8, &table) || !table || !Read(table + 0x10, &animIdx))
         animIdx = 0xFFFF;
-    const uintptr_t meshVt = Base() + 0x45E2BD0, clipVt = Base() + 0x4646950;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0), clipVt = HostAddr(0x4646950);
     const uintptr_t hookA = g_compHookObject(), hookB = g_graphHookObject();
     // (components no longer listed are forgotten: a new one at a reused address waits again)
     g_seen.erase(std::remove_if(g_seen.begin(), g_seen.end(), [&](const std::pair<uintptr_t, unsigned long long>& s) { return std::find(ptrs, ptrs + n, s.first) == ptrs + n; }),
@@ -18761,7 +18772,7 @@ void Step()
     const unsigned long long now = GetTickCount64();
     // The player: the local player's entity, checked by its class (our copies seen through).
     uintptr_t entity = ReadGate().localPlayer, evt = 0;
-    if (entity && (!ReadVt(entity, &evt) || evt != Base() + 0x46A1368))
+    if (entity && (!ReadVt(entity, &evt) || evt != HostAddr(0x46A1368)))
         entity = 0;
     if (!on)
     {
@@ -18980,7 +18991,7 @@ void ScopeGlassFrame(uintptr_t gunEnt)
                 uintptr_t c = 0, vt = 0, node = 0, mesh = 0;
                 uint16_t lod = 0;
                 float d[2] = {};
-                if (!Read(comps + 8 * static_cast<uintptr_t>(i), &c) || !c || !ReadVt(c, &vt) || vt != Base() + 0x45E2BD0)
+                if (!Read(comps + 8 * static_cast<uintptr_t>(i), &c) || !c || !ReadVt(c, &vt) || vt != HostAddr(0x45E2BD0))
                     continue;
                 if (!Read(c + 0x40, &node) || !node || !Read(node + 0x74, &lod) || !Read(node + 0x28, &mesh) || !mesh || !ReadBytes(mesh + 0x180, d, sizeof(d)))
                     continue;
@@ -19493,7 +19504,7 @@ void DumpGunSkeleton(uintptr_t gunEnt, uintptr_t item)
     unsigned short count = 0;
     if (!gunEnt || !Read(gunEnt + 0x90, &comps) || !comps || !Read(gunEnt + 0x9A, &count))
         return;
-    const uintptr_t ownerVt = Base() + 0x4645E28;
+    const uintptr_t ownerVt = HostAddr(0x4645E28);
     for (unsigned i = 0; i < count && i < 128 && !owner; ++i)
     {
         uintptr_t c = 0, vt = 0;
@@ -25220,7 +25231,7 @@ void AimBehaviorDump(uintptr_t comp)
     }
     uintptr_t flagsBase = 0;
     uint8_t flags[4] = {};
-    if (Read(Base() + 0x5B59838, &flagsBase) && flagsBase)
+    if (Read(HostAddr(0x5B59838), &flagsBase) && flagsBase)
         ReadBytes(flagsBase + 0x149, flags, sizeof(flags));
     fprintf(f, "global [GRB.exe+5B59838] +0x149..0x14C (behavior evaluate flags): %d %d %d %d\n\n", flags[0], flags[1], flags[2], flags[3]);
     std::vector<std::vector<uint8_t>> descs, datas, behs;
@@ -25341,7 +25352,7 @@ void AdsAimTrace(bool start, int window, unsigned long long ms)
         have = false;
         return;
     }
-    ReadBytes(Base() + 0x5B5D8C0, camF, sizeof(camF));
+    ReadBytes(HostAddr(0x5B5D8C0), camF, sizeof(camF));
     const float yaw[4] = {qYaw(aimQ), qYaw(bodyQ), dYaw(look), dYaw(camF)};
     if (start || !have)
     {
@@ -26661,7 +26672,7 @@ uintptr_t FindClipComponent(uintptr_t entity, uintptr_t owner)
     unsigned short count = 0;
     if (!entity || !Read(entity + 0x90, &comps) || !comps || !Read(entity + 0x9A, &count) || count > 256)
         return 0;
-    const uintptr_t want = Base() + 0x4646950, mine = reinterpret_cast<uintptr_t>(&g_clipHook.copy[1]);
+    const uintptr_t want = HostAddr(0x4646950), mine = reinterpret_cast<uintptr_t>(&g_clipHook.copy[1]);
     for (unsigned i = 0; i < count; ++i)
     {
         uintptr_t c = 0, vt = 0, o = 0;
@@ -27506,7 +27517,7 @@ void WorldFrame(uintptr_t entity, uintptr_t owner, bool haveGun)
         {
             uintptr_t input = 0, mgr = 0;
             int v = -1;
-            if (Read(Base() + 0x59651C8, &input) && input > 0x10000 && Read(input + 0x2E0, &mgr) && mgr > 0x10000 && Read(mgr + 0x9F0, &v) && v >= 0 &&
+            if (Read(HostAddr(0x59651C8), &input) && input > 0x10000 && Read(input + 0x2E0, &mgr) && mgr > 0x10000 && Read(mgr + 0x9F0, &v) && v >= 0 &&
                 v < 16)
                 actionSet = v;
         }
@@ -27657,9 +27668,9 @@ void AutoReloadOptionFrame()
     static bool haveSaved = false, vtLogged = false;
     static int logs = 0;
     uintptr_t p = 0, vt = 0;
-    if (!Read(Base() + kOptsGlobal, &p) || !p)
+    if (!Read(HostAddr(kOptsGlobal), &p) || !p)
         return;
-    if (!LikelyHeap(p) || !Read(p, &vt) || vt != Base() + kOptsVt)
+    if (!LikelyHeap(p) || !Read(p, &vt) || vt != HostAddr(kOptsVt))
     {
         if (!vtLogged)
         {
@@ -29503,7 +29514,7 @@ bool CallQueueGameAction(uintptr_t mgr, uint32_t id)
 {
     __try
     {
-        reinterpret_cast<void (*)(uintptr_t, uint32_t, uint32_t)>(Base() + kQueueGameAction)(mgr, id, 0xFFFFFFFEu);
+        reinterpret_cast<void (*)(uintptr_t, uint32_t, uint32_t)>(HostAddr(kQueueGameAction))(mgr, id, 0xFFFFFFFEu);
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -29517,9 +29528,9 @@ uintptr_t InputActionManager(const char** why)
 {
     uintptr_t mgr = 0, vt = 0;
     uint8_t on = 0;
-    if (!Read(Base() + kInputMgrGlobal, &mgr) || mgr < 0x10000)
+    if (!Read(HostAddr(kInputMgrGlobal), &mgr) || mgr < 0x10000)
         *why = "no input manager";
-    else if (!Read(mgr, &vt) || vt != Base() + kInputMgrVtable)
+    else if (!Read(mgr, &vt) || vt != HostAddr(kInputMgrVtable))
         *why = "the manager's vtable isn't GRB.exe+46BAA80";
     else if (!Read(mgr + 8, &on) || !on)
         *why = "the manager isn't updating (byte mgr+8 = 0)";
@@ -29618,7 +29629,7 @@ int PushedInputContexts(int* ids, int* layers, int max)
     uintptr_t mgr = 0, vt = 0, recs = 0;
     uint32_t lock0 = 0, lock1 = 0;
     unsigned short nLayers = 0;
-    if (!Read(Base() + kInputMgrGlobal, &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != Base() + kInputMgrVtable)
+    if (!Read(HostAddr(kInputMgrGlobal), &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != HostAddr(kInputMgrVtable))
         return -1;
     if (!Read(mgr + 0x730, &lock0) || (lock0 & 0x7FF00000u) != 0)
         return -2;
@@ -29803,7 +29814,7 @@ void VehicleThrottleProbe(uintptr_t seat, int actionSet)
     uintptr_t mgr = 0, vt = 0, recs = 0;
     uint32_t lock0 = 0, lock1 = 0;
     unsigned short nLayers = 0;
-    if (!Read(Base() + kInputMgrGlobal, &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != Base() + kInputMgrVtable)
+    if (!Read(HostAddr(kInputMgrGlobal), &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != HostAddr(kInputMgrVtable))
         return;
     if (!Read(mgr + 0x730, &lock0) || (lock0 & 0x7FF00000u) != 0 || !Read(mgr + 0x718, &recs) || !recs || !Read(mgr + 0x722, &nLayers))
         return;
@@ -29855,7 +29866,7 @@ void WriteInputBindings()
 {
     const char* why = "";
     uintptr_t mgr = 0, vt = 0;
-    if (!Read(Base() + kInputMgrGlobal, &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != Base() + kInputMgrVtable)
+    if (!Read(HostAddr(kInputMgrGlobal), &mgr) || mgr < 0x10000 || !Read(mgr, &vt) || vt != HostAddr(kInputMgrVtable))
     {
         why = mgr ? "the manager's vtable isn't GRB.exe+46BAA80" : "no input manager";
         snprintf(settings::gInputBindingsNote, sizeof(settings::gInputBindingsNote), "not written: %s", why);
@@ -30219,7 +30230,7 @@ int GameInputActionSet()
 {
     uintptr_t input = 0, mgr = 0;
     int v = -1;
-    if (Read(Base() + 0x59651C8, &input) && input > 0x10000 && Read(input + 0x2E0, &mgr) && mgr > 0x10000 && Read(mgr + 0x9F0, &v) && v >= 0 && v < 16)
+    if (Read(HostAddr(0x59651C8), &input) && input > 0x10000 && Read(input + 0x2E0, &mgr) && mgr > 0x10000 && Read(mgr + 0x9F0, &v) && v >= 0 && v < 16)
         return v;
     return -1;
 }
@@ -30864,7 +30875,7 @@ const char* TableText(coverblock::TableResult r)
 bool HandleSet(uintptr_t h, uintptr_t* target)
 {
     *target = 0;
-    if (h < 0x10000 || h == Base() + kNullHandleRva)
+    if (h < 0x10000 || h == HostAddr(kNullHandleRva))
         return false;
     uintptr_t obj = 0;
     int32_t flags = 0;
@@ -30886,7 +30897,7 @@ uintptr_t ArenaScan(uintptr_t ctrl, int* pagesRead)
     uintptr_t at[256];
     if (!pages.Ok(pageArray, pageCount * 8u) || !ReadBytes(pageArray, at, pageCount * 8u))
         return 0;
-    const uintptr_t vt = Base() + kFocusVt;
+    const uintptr_t vt = HostAddr(kFocusVt);
     uint64_t q[0x80];
     for (unsigned p = 0; p < pageCount; ++p)
     {
@@ -30903,7 +30914,7 @@ uintptr_t ArenaScan(uintptr_t ctrl, int* pagesRead)
 void Lookup(uintptr_t ctrl, unsigned long long now)
 {
     coverblock::TableRead tr;
-    const coverblock::TableResult res = coverblock::TableNode(ctrl, Base() + kFocusVt, 0, 0x70, g_index, &tr);
+    const coverblock::TableResult res = coverblock::TableNode(ctrl, HostAddr(kFocusVt), 0, 0x70, g_index, &tr);
     uintptr_t found = 0;
     char how[128] = "";
     if (res == coverblock::TableResult::Found)
@@ -30988,7 +30999,7 @@ void Frame()
     if (g_module)
     {
         uintptr_t head[2] = {};
-        if (!ReadBytes(g_module, head, sizeof(head)) || head[0] != Base() + kFocusVt || head[1] != ctrl)
+        if (!ReadBytes(g_module, head, sizeof(head)) || head[0] != HostAddr(kFocusVt) || head[1] != ctrl)
         {
             if (Line())
                 BPVR_LOG("focus watch: the focus module %p isn't controller %p's any more (vtable %p, +8 %p): looked up again", reinterpret_cast<void*>(g_module),
@@ -32660,7 +32671,7 @@ int PwCallHidden(int which, uintptr_t entity, bool hidden, const char** why)
         static const unsigned char kParentBytes[32] = {0x4C, 0x8B, 0x89, 0xB0, 0x00, 0x00, 0x00, 0x49, 0x8B, 0xC1, 0x44, 0x0F, 0xB6, 0xC2, 0x48, 0xC1,
                                                        0xE8, 0x10, 0x83, 0xE0, 0x01, 0x49, 0x3B, 0xC0, 0x74, 0x1D, 0x48, 0x8B, 0x01, 0x49, 0x0F, 0xBA};
         unsigned char a[32] = {}, b[32] = {};
-        const bool ok = ReadBytes(Base() + kSetHidden, a, sizeof(a)) && ReadBytes(Base() + kSetParentHidden, b, sizeof(b)) &&
+        const bool ok = ReadBytes(HostAddr(kSetHidden), a, sizeof(a)) && ReadBytes(HostAddr(kSetParentHidden), b, sizeof(b)) &&
                         !memcmp(a, kSetHiddenBytes, sizeof(a)) && !memcmp(b, kParentBytes, sizeof(b));
         state = ok ? 1 : -1;
         g_pwHiddenState.store(state, std::memory_order_relaxed);
@@ -32673,12 +32684,12 @@ int PwCallHidden(int which, uintptr_t entity, bool hidden, const char** why)
         return -1;
     }
     uintptr_t vt = 0;
-    if (!entity || !ReadVt(entity, &vt) || vt != Base() + 0x46A1368)
+    if (!entity || !ReadVt(entity, &vt) || vt != HostAddr(0x46A1368))
     {
         *why = "not an entity (vtable isn't GRB.exe+46A1368)";
         return -1;
     }
-    if (!CallEntityHiddenSetter(Base() + (which ? kSetParentHidden : kSetHidden), entity, hidden ? 1 : 0))
+    if (!CallEntityHiddenSetter(HostAddr(which ? kSetParentHidden : kSetHidden), entity, hidden ? 1 : 0))
     {
         g_pwHiddenState.store(-1, std::memory_order_relaxed);
         BPVR_LOG("phone screen: the game's %s(%p, %d) FAULTED -- the phone's game calls are off for this session", which ? "11BB590" : "SetHidden",
@@ -32702,7 +32713,7 @@ void PhoneWatchStep()
     phonewatch::GameCtx c;
     const GateInputs gate = ReadGate();
     uintptr_t evt = 0;
-    if (gate.localPlayer && ReadVt(gate.localPlayer, &evt) && evt == Base() + 0x46A1368)
+    if (gate.localPlayer && ReadVt(gate.localPlayer, &evt) && evt == HostAddr(0x46A1368))
         c.entity = gate.localPlayer;
     if (c.entity)
     {
@@ -32805,7 +32816,7 @@ void RemoteCameraFrame()
     unsigned short depth = 0, regs = 0;
     float trans = 0.0f;
     bool stackOk = false;
-    if (Read(Base() + 0x5B59838, &D) && D > 0x10000)
+    if (Read(HostAddr(0x5B59838), &D) && D > 0x10000)
     {
         Read(D + 0x14, &stack);
         Read(D + 0x1E, &depth);
@@ -32836,7 +32847,7 @@ void RemoteCameraFrame()
     double camPos[3] = {}, pp[3] = {};
     float vfov = 0.0f;
     bool camOk = false, playerOk = false;
-    if (Read(Base() + kCamMan, &cm) && cm > 0x10000)
+    if (Read(HostAddr(kCamMan), &cm) && cm > 0x10000)
     {
         Read(cm + 0x5C, &mode);
         Read(cm + 0x60, &mode2);
@@ -32926,7 +32937,7 @@ void RemoteCameraFrame()
         float li[4] = {}, lg[4] = {};
         const uintptr_t iface = LiveAimIface();
         const bool okI = iface && ReadBytes(iface + 0x210, li, sizeof(li)) && std::isfinite(li[0]) && std::isfinite(li[1]) && std::isfinite(li[2]);
-        const bool okG = ReadBytes(Base() + 0x5B5FB00, lg, sizeof(lg)) && std::isfinite(lg[0]) && std::isfinite(lg[1]) && std::isfinite(lg[2]);
+        const bool okG = ReadBytes(HostAddr(0x5B5FB00), lg, sizeof(lg)) && std::isfinite(lg[0]) && std::isfinite(lg[1]) && std::isfinite(lg[2]);
         std::lock_guard<std::mutex> lock(remotecam::g_lookMutex);
         if (okI)
         {
@@ -32955,7 +32966,7 @@ void RemoteCameraFrame()
                  "input set %d, cm mode %d / %d, camera %.1f m from the head, vFOV %.1f deg%s",
                  depth, reinterpret_cast<void*>(h), reinterpret_cast<void*>(ent), rel(entVt),
                  topIsPlayer ? "the player" : ent && ent == home ? "the player's camera owner" : ent ? "NOT the player" : "no entity",
-                 firstEnt && firstEnt != ent ? " (the first entry's entity differs)" : "", rel(activeVt), activeVt == Base() + 0x4867588 ? " = a BLEND" : "", regs,
+                 firstEnt && firstEnt != ent ? " (the first entry's entity differs)" : "", rel(activeVt), activeVt == HostAddr(0x4867588) ? " = a BLEND" : "", regs,
                  trans, set, mode, mode2, dist, vfov * 57.2958f, excluded ? " [seat / cutscene / conversation / menu]" : "");
     }
     lastH = h;
@@ -33049,7 +33060,7 @@ void HudScaleFrame(bool stereo)
     const unsigned long long now = GetTickCount64();
     uintptr_t mgr = 0, list = 0;
     unsigned short count = 0;
-    if (!Read(Base() + 0x5A52388, &mgr) || !mgr || !Read(mgr + 0x5C, &list) || !list || !Read(mgr + 0x66, &count) || count > 512)
+    if (!Read(HostAddr(0x5A52388), &mgr) || !mgr || !Read(mgr + 0x5C, &list) || !list || !Read(mgr + 0x66, &count) || count > 512)
     {
         snprintf(settings::gHudNote, sizeof(settings::gHudNote), "no UI manager");
         hudeye::SetHudInGame(false);
@@ -33108,7 +33119,7 @@ void HudScaleFrame(bool stereo)
         uintptr_t hm = 0;
         uint32_t ctx = 0;
         uint8_t b58 = 0;
-        if (Read(Base() + 0x5B5D628, &hm) && hm && Read(hm + 0x78, &ctx) && Read(hm + 0x58, &b58))
+        if (Read(HostAddr(0x5B5D628), &hm) && hm && Read(hm + 0x78, &ctx) && Read(hm + 0x58, &b58))
         {
             const bool hide = (ctx == 0x2C || ctx == 0xB || b58 == 0) && (ctx > 0xC || ((0x1301u >> (ctx & 0x1F)) & 1u) == 0);
             hudShown = !hide;
@@ -33298,7 +33309,7 @@ void HudScaleFrame(bool stereo)
         static std::vector<uintptr_t> lastHud;
         std::vector<uintptr_t> hudEnts, groups;
         uintptr_t hudMgr = 0;
-        if (Read(Base() + 0x5B5D628, &hudMgr) && hudMgr)
+        if (Read(HostAddr(0x5B5D628), &hudMgr) && hudMgr)
         {
             uintptr_t h = 0, p = 0, g = 0;
             int tag = 0;
@@ -33804,7 +33815,7 @@ void HudScaleFrame(bool stereo)
         static int actionLogs = 0;
         const unsigned short buttons = hooks::LastPadButtons();
         uintptr_t inMgr = 0;
-        Read(Base() + 0x5A67238, &inMgr);
+        Read(HostAddr(0x5A67238), &inMgr);
         auto flush = [&]() {
             if (!windowEnd)
                 return;
@@ -34006,7 +34017,7 @@ void HudScaleFrame(bool stereo)
                 else if (now >= watchAt)
                 {
                     const uintptr_t dw = inMgr + 0x688 + 4 * (0x17C >> 5);
-                    const bool ok = asker::Start(dw, Base() + 0x124CA45);
+                    const bool ok = asker::Start(dw, HostAddr(0x124CA45));
                     BPVR_LOG("hud toggle asker: guard on manager page %p (0x17C's asked dword %p): %s", reinterpret_cast<void*>(dw & ~0xFFFull),
                              reinterpret_cast<void*>(dw), ok ? "on for 3 s" : "FAILED");
                     watchState = ok ? 1 : 2;
@@ -35319,14 +35330,14 @@ std::atomic<uintptr_t> g_stateManager{0};
 bool ManagerValid(uintptr_t mgr)
 {
     uintptr_t vt = 0, back = 0, vt2 = 0;
-    return mgr && Read(mgr + kBackMenuState, &vt) && vt == Base() + kBackMenuVtable && Read(mgr + kBackMenuState + 8, &back) &&
-           back == mgr && Read(mgr + kMercBackMenuState, &vt2) && vt2 == Base() + kMercBackMenuVtable;
+    return mgr && Read(mgr + kBackMenuState, &vt) && vt == HostAddr(kBackMenuVtable) && Read(mgr + kBackMenuState + 8, &back) &&
+           back == mgr && Read(mgr + kMercBackMenuState, &vt2) && vt2 == HostAddr(kMercBackMenuVtable);
 }
 
 // Finds the back-menu state object by its vtable in the game's private read-write memory.
 uintptr_t ScanForManager()
 {
-    const uintptr_t needle = Base() + kBackMenuVtable;
+    const uintptr_t needle = HostAddr(kBackMenuVtable);
     MEMORY_BASIC_INFORMATION mbi{};
     uintptr_t address = 0x10000;
     std::vector<uintptr_t> buffer(0x100000 / sizeof(uintptr_t));
@@ -35360,7 +35371,7 @@ uintptr_t ScanForManager()
 uintptr_t ManagerFromGlobal()
 {
     uintptr_t p = 0;
-    if (!Read(Base() + kStateManagerGlobal, &p) || p < 0x10000 + 0x30)
+    if (!Read(HostAddr(kStateManagerGlobal), &p) || p < 0x10000 + 0x30)
         return 0;
     return ManagerValid(p - 0x30) ? p - 0x30 : 0;
 }
@@ -35472,7 +35483,7 @@ int ActionSet()
 {
     uintptr_t input = 0, mgr = 0;
     int v = -1;
-    if (Read(Base() + 0x59651C8, &input) && input > 0x10000 && Read(input + 0x2E0, &mgr) && mgr > 0x10000 && Read(mgr + 0x9F0, &v) && v >= 0 && v < 16)
+    if (Read(HostAddr(0x59651C8), &input) && input > 0x10000 && Read(input + 0x2E0, &mgr) && mgr > 0x10000 && Read(mgr + 0x9F0, &v) && v >= 0 && v < 16)
         return v;
     return -1;
 }
@@ -35498,7 +35509,7 @@ Theater ReadTheater()
     Theater t;
     unsigned char ready = 0;
     uintptr_t up = 0, eng = 0;
-    if (!Read(Base() + 0x5A59138, &ready) || !ready || !Read(Base() + 0x5A59130, &up) || !up || !Read(Base() + 0x5A59170, &eng) || eng < 0x10000)
+    if (!Read(HostAddr(0x5A59138), &ready) || !ready || !Read(HostAddr(0x5A59130), &up) || !up || !Read(HostAddr(0x5A59170), &eng) || eng < 0x10000)
         return t;
     uint64_t meta = 0;
     int64_t field = 0;
@@ -35540,7 +35551,7 @@ bool Update()
     uintptr_t mgr = 0;
     int running = -1;
     unsigned short listed = 0;
-    if (Read(Base() + kManager, &mgr) && mgr > 0x10000)
+    if (Read(HostAddr(kManager), &mgr) && mgr > 0x10000)
     {
         if (!Read(mgr + 0x5C, &running) || running < 0 || running > 4096)
             running = -1;
@@ -35599,14 +35610,14 @@ bool Update()
     uintptr_t camMgr = 0, cutObj = 0, big = 0;
     int mode = -1, mode2 = -1;
     unsigned char cutByte = 0, overrideFlag = 0;
-    if (Read(Base() + 0x5A65B68, &camMgr) && camMgr > 0x10000)
+    if (Read(HostAddr(0x5A65B68), &camMgr) && camMgr > 0x10000)
     {
         Read(camMgr + 0x5C, &mode);
         Read(camMgr + 0x60, &mode2);
     }
-    if (Read(Base() + 0x5A68000, &cutObj) && cutObj > 0x10000)
+    if (Read(HostAddr(0x5A68000), &cutObj) && cutObj > 0x10000)
         Read(cutObj + 0x28, &cutByte);
-    if (Read(Base() + 0x5B5F5F0, &big) && big > 0x10000)
+    if (Read(HostAddr(0x5B5F5F0), &big) && big > 0x10000)
         Read(big + 0x36A, &overrideFlag);
     static int lastRunning = -2, lastSet = -2, lastMode = -2, lastMode2 = -2, lastOverride = -1, lastPlaying = -1, lastPlayers = -2, logs = 0;
     static uintptr_t lastFirst = 0;
@@ -35821,7 +35832,7 @@ bool Pieces(uintptr_t e, const std::vector<uint64_t>& ids, Info* in, PageCache* 
     uintptr_t ptrs[256];
     if (!ReadBytes(list, ptrs, count * sizeof(uintptr_t)))
         return false;
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     in->pieces = in->shared = in->sharedNonBase = 0;
     in->fOr = 0;
     in->fAnd = 0xFFFF;
@@ -35873,7 +35884,7 @@ void Worker(Snap s)
     }
     PageCache pages;
     // ONE PASS for both vtables (census v2): the character entities and the pose owners, told apart by the qword at the hit.
-    const uintptr_t entVt = Base() + kEntityVt, ownerVt = Base() + 0x4645E28;
+    const uintptr_t entVt = HostAddr(kEntityVt), ownerVt = HostAddr(0x4645E28);
     std::vector<uintptr_t> hits, ents, owners;
     ScanSorted({std::min<uint64_t>(entVt, ownerVt), std::max<uint64_t>(entVt, ownerVt)}, nullptr, hits, 4000000);
     for (uintptr_t h : hits)
@@ -36434,7 +36445,7 @@ void Worker(Job j)
 {
     const unsigned long long t0 = GetTickCount64();
     PageCache pages;
-    const uintptr_t entVt = Base() + kEntityVt;
+    const uintptr_t entVt = HostAddr(kEntityVt);
     const uint32_t headHash = Crc32("Head");
     Found best;
     double bestHead[3] = {};
@@ -36637,7 +36648,7 @@ bool ReadHead(double pos[3], float rot[4])
         return false;
     PageCache pages;
     uintptr_t vt = 0, owner = 0, comp = 0;
-    if (!pages.Ok(ent, 0xB0) || !ReadVt(ent, &vt) || vt != Base() + kEntityVt)
+    if (!pages.Ok(ent, 0xB0) || !ReadVt(ent, &vt) || vt != HostAddr(kEntityVt))
         return false;
     const uintptr_t local = ExactLocalPose(ent, &owner, &comp, &pages);
     if (!local)
@@ -36831,7 +36842,7 @@ void HideStep(bool want, const char* why)
     uintptr_t vt = 0, list = 0;
     unsigned short count = 0;
     uintptr_t ptrs[256];
-    if (!pages.Ok(e, 0xB0) || !ReadVt(e, &vt) || vt != Base() + kEntityVt || !Read(e + 0x90, &list) || !list || (list & 7) || !Read(e + 0x9A, &count) ||
+    if (!pages.Ok(e, 0xB0) || !ReadVt(e, &vt) || vt != HostAddr(kEntityVt) || !Read(e + 0x90, &list) || !list || (list & 7) || !Read(e + 0x9A, &count) ||
         !count || count > 256 || !pages.Ok(list, count * sizeof(uintptr_t)) || !ReadBytes(list, ptrs, count * sizeof(uintptr_t)))
     {
         if (!g_hidden.empty() && Line())
@@ -36855,7 +36866,7 @@ void HideStep(bool want, const char* why)
         std::sort(ids.begin(), ids.end());
         ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     }
-    const uintptr_t meshVt = Base() + 0x45E2BD0;
+    const uintptr_t meshVt = HostAddr(0x45E2BD0);
     std::vector<uintptr_t> seen;
     for (unsigned i = 0; i < count; ++i)
     {
@@ -37067,7 +37078,7 @@ void Step(bool stereo)
         uintptr_t vt = 0;
         const char* why = nullptr;
         bool readable = true;
-        if (!pages.Ok(g_cur.ent, 0xB0) || !ReadVt(g_cur.ent, &vt) || vt != Base() + kEntityVt)
+        if (!pages.Ok(g_cur.ent, 0xB0) || !ReadVt(g_cur.ent, &vt) || vt != HostAddr(kEntityVt))
         {
             why = "no longer a character entity";
             readable = false;
@@ -37180,7 +37191,7 @@ void Step(bool stereo)
         const uintptr_t player = meshhide::g_entity;
         uintptr_t pvt = 0;
         j.ids = PlayerIds();
-        if (!player || !ReadVt(player, &pvt) || pvt != Base() + kEntityVt || !EntPos(player, pages, j.pos) || j.ids.empty())
+        if (!player || !ReadVt(player, &pvt) || pvt != HostAddr(kEntityVt) || !EntPos(player, pages, j.pos) || j.ids.empty())
             nextSearchAt = now + 1000; // (no player body now)
         else
         {
@@ -37314,7 +37325,7 @@ void SceneBodyCensusStep()
     Snap s;
     const uintptr_t e = meshhide::g_entity;
     uintptr_t vt = 0;
-    if (!e || !ReadVt(e, &vt) || vt != Base() + kEntityVt)
+    if (!e || !ReadVt(e, &vt) || vt != HostAddr(kEntityVt))
     {
         due = now + 1000; // (no player body now)
         return;
@@ -37451,7 +37462,7 @@ bool BoneWorldTransform(uintptr_t pose, int bone, double pos[3], float rot[4])
     alignas(16) float p[4] = {}, r[4] = {};
     __try
     {
-        reinterpret_cast<void (*)(uintptr_t, unsigned short, float*, float*)>(Base() + kGlobalBoneTransform)(
+        reinterpret_cast<void (*)(uintptr_t, unsigned short, float*, float*)>(HostAddr(kGlobalBoneTransform))(
             pose, static_cast<unsigned short>(bone), p, r);
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -37469,7 +37480,7 @@ bool BoneWorldTransform(uintptr_t pose, int bone, double pos[3], float rot[4])
 void SetOutputSize(uintptr_t output, float width, float height)
 {
     float rect[4] = {0.0f, 0.0f, width, height};
-    reinterpret_cast<void (*)(uintptr_t, float*)>(Base() + kOutputSetRect)(output, rect);
+    reinterpret_cast<void (*)(uintptr_t, float*)>(HostAddr(kOutputSetRect))(output, rect);
 }
 
 namespace {
@@ -37566,8 +37577,8 @@ void ApplyGameEffects(bool antiAliasing, bool reflections, bool lensFlare, bool 
         gi{"global illumination"};
     static bool loggedOnce = false;
     uintptr_t records = 0;
-    const uintptr_t live = Read(Base() + kRenderSettingsGlobal, &records) && records ? records + 0xFD8 : 0;
-    const uintptr_t display = Base() + kDisplaySettings;
+    const uintptr_t live = Read(HostAddr(kRenderSettingsGlobal), &records) && records ? records + 0xFD8 : 0;
+    const uintptr_t display = HostAddr(kDisplaySettings);
     if (!loggedOnce && live)
     {
         loggedOnce = true;
@@ -37610,7 +37621,7 @@ namespace bpvr::game {
 float CurrentSupersampling()
 {
     float current = 0.0f;
-    Read(Base() + kDisplaySettings + 0xB0, &current);
+    Read(HostAddr(kDisplaySettings) + 0xB0, &current);
     return current;
 }
 

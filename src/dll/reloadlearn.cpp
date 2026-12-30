@@ -427,7 +427,7 @@ void SampleQueue(uintptr_t comp, int site, int stage)
         uintptr_t vt = 0;
         if (!ev || (ev & 7) || !game::Read(ev, &vt))
             continue;
-        const int cls = vt == base + kAudioEventVt ? 1 : vt == base + kSoundBVt ? 2 : vt == base + kSoundCVt ? 3 : 0;
+        const int cls = vt == game::HostAddr(kAudioEventVt) ? 1 : vt == game::HostAddr(kSoundBVt) ? 2 : vt == game::HostAddr(kSoundCVt) ? 3 : 0;
         // DEDUPE (the same event object -- the clip's own -- read at several stages / frames before the dispatch clears it): once
         // per 0.25 s.
         bool again = false;
@@ -498,7 +498,7 @@ bool GameSoundsUsable()
     if (s)
         return s > 0;
     unsigned char b[32] = {};
-    const bool ok = game::ReadBytes(game::Base() + kPlay2D, b, sizeof(b)) && !memcmp(b, kPlay2DBytes, sizeof(b));
+    const bool ok = game::ReadBytes(game::HostAddr(kPlay2D), b, sizeof(b)) && !memcmp(b, game::IsVulkanHost() ? game::kPlay2DBytesVk : kPlay2DBytes, sizeof(b));
     int expect = 0;
     if (g_soundState.compare_exchange_strong(expect, ok ? 1 : -1))
         BPVR_LOG("reload learn: the game's 2D sound play GRB.exe+10E3B00 %s", ok ? "matches the analysed build: the game's own reload sounds can be played"
@@ -551,7 +551,7 @@ void GameCalls()
         memset(g_desc, 0, sizeof(g_desc));
         memcpy(g_desc + 0x10, &q.id, sizeof(q.id));
         uint64_t ret = 0;
-        if (!CallPlay2D(game::Base() + kPlay2D, g_desc, &ret))
+        if (!CallPlay2D(game::HostAddr(kPlay2D), g_desc, &ret))
         {
             g_soundState.store(-1);
             BPVR_LOG("reload learn: the game's 2D sound play GRB.exe+10E3B00 FAULTED on event 0x%08X (%s) -- the game's sounds are OFF for this session "

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "vk_rva_table.h" // (needs Base(), declared below: the header declares it again)
+
 namespace bpvr::vr {
 struct ScopeStamp;
 }

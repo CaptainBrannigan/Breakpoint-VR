@@ -644,8 +644,8 @@ uintptr_t Hook9(uintptr_t self, uintptr_t a2, uintptr_t context)
 bool LooksLikeTaa(uintptr_t p, uintptr_t vt, uintptr_t shadow)
 {
     uintptr_t v = 0, h1 = 0, h2 = 0;
-    return Read(p, &v) && (v == vt || v == shadow) && Read(p + 0x2E0, &h1) && h1 == Base() + kTaaCbHelperVt &&
-           Read(p + 0x470, &h2) && h2 == Base() + kTaaCbHelperVt2;
+    return Read(p, &v) && (v == vt || v == shadow) && Read(p + 0x2E0, &h1) && h1 == HostAddr(kTaaCbHelperVt) &&
+           Read(p + 0x470, &h2) && h2 == HostAddr(kTaaCbHelperVt2);
 }
 
 // Committed read-write private memory, for TAA objects by their vtable (no C++ objects here: __try).
@@ -731,7 +731,7 @@ bool AdoptObject(uintptr_t p, uintptr_t vt, uintptr_t shadow, bool direct)
 void Scan()
 {
     const unsigned long long t0 = GetTickCount64();
-    const uintptr_t vt = Base() + kTaaVtable;
+    const uintptr_t vt = HostAddr(kTaaVtable);
     const uintptr_t shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
     uintptr_t found[kMaxObjects] = {};
     unsigned long long scanned = 0;
@@ -777,7 +777,7 @@ bool AnyHooked()
 bool ReadJitterCounter(uint32_t* out)
 {
     uintptr_t mgr = 0, p = 0;
-    return Read(Base() + 0x59B8318, &mgr) && mgr && Read(mgr + 0xF0, &p) && p && Read(p + 0x2C, out);
+    return Read(HostAddr(0x59B8318), &mgr) && mgr && Read(mgr + 0xF0, &p) && p && Read(p + 0x2C, out);
 }
 
 const char* PatternName(int p)
@@ -789,7 +789,7 @@ bool ShadowReady()
 {
     if (g_shadow[1])
         return true;
-    if (!ReadBytes(Base() + kTaaVtable - sizeof(uintptr_t), g_shadow, sizeof(g_shadow)))
+    if (!ReadBytes(HostAddr(kTaaVtable) - sizeof(uintptr_t), g_shadow, sizeof(g_shadow)))
         return false;
     g_orig2 = reinterpret_cast<Slot2Fn>(g_shadow[1 + 2]);
     g_orig3 = reinterpret_cast<Slot3Fn>(g_shadow[1 + 3]);
@@ -909,7 +909,7 @@ bool HookOutputTaa(uintptr_t output)
 {
     if (!output || !settings::kTaaPerEyeHistory || !ShadowReady())
         return false;
-    const uintptr_t vt = Base() + kTaaVtable;
+    const uintptr_t vt = HostAddr(kTaaVtable);
     const uintptr_t shadow = reinterpret_cast<uintptr_t>(&g_shadow[1]);
     uintptr_t owner = 0, taa = 0, v = 0;
     if (!Read(output + 0x48, &owner) || !owner || !Read(owner + 0x20, &taa) || !taa || !Read(taa, &v))

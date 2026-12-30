@@ -460,7 +460,7 @@ void JitterCheck(const float* f, bool aer)
     if (g_jcScaleLogged.fetch_add(1, std::memory_order_relaxed) == 0)
     {
         float c = 0.0f;
-        game::Read(game::Base() + 0x52668E8, &c);
+        game::Read(game::HostAddr(0x52668E8), &c);
         BPVR_LOG("TAA jitter check: rendered jitter px = NDC x LowResSize / 2 (LowResSize %gx%g, FullResSize %gx%g; c at GRB.exe+52668E8 now %g)", w, h,
                  f[20], f[21], c);
     }

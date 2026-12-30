@@ -50,6 +50,7 @@ namespace bpvr::hudsrc {
 namespace {
 
 using game::Base;
+using game::HostAddr;
 using game::Read;
 using game::ReadBytes;
 
@@ -354,9 +355,9 @@ uintptr_t InputManager(const char** why)
 {
     uintptr_t mgr = 0, vt = 0;
     uint8_t on = 0;
-    if (!Read(Base() + kInputMgrGlobal, &mgr) || mgr < 0x10000)
+    if (!Read(HostAddr(kInputMgrGlobal), &mgr) || mgr < 0x10000)
         *why = "no input manager";
-    else if (!Read(mgr, &vt) || vt != Base() + kInputMgrVtable)
+    else if (!Read(mgr, &vt) || vt != HostAddr(kInputMgrVtable))
         *why = "the input manager's vtable isn't GRB.exe+46BAA80";
     else if (!Read(mgr + 8, &on) || !on)
         *why = "the input manager isn't updating (byte +8 = 0)";
@@ -970,7 +971,7 @@ int LocLookup(uint32_t id, std::string* text, bool* excluded, bool* bank, const 
     uintptr_t mgr = 0, tables = 0;
     uint16_t nt = 0;
     int busy = 0;
-    if (!Read(Base() + kLocMgr, &mgr) || mgr < 0x10000 || !Read(mgr + 0xD0, &busy) || !Read(mgr + 0x28, &tables) || !Read(mgr + 0x32, &nt) || nt > 64 ||
+    if (!Read(HostAddr(kLocMgr), &mgr) || mgr < 0x10000 || !Read(mgr + 0xD0, &busy) || !Read(mgr + 0x28, &tables) || !Read(mgr + 0x32, &nt) || nt > 64 ||
         (nt && tables < 0x10000))
     {
         *why = "no loc manager [GRB.exe+5A673A0]";
@@ -1107,7 +1108,7 @@ void DescribeLoc(std::string& t)
     uintptr_t mgr = 0, tables = 0;
     uint16_t nt = 0;
     int busy = 0;
-    if (!Read(Base() + kLocMgr, &mgr) || mgr < 0x10000 || !Read(mgr + 0x28, &tables) || !Read(mgr + 0x32, &nt))
+    if (!Read(HostAddr(kLocMgr), &mgr) || mgr < 0x10000 || !Read(mgr + 0x28, &tables) || !Read(mgr + 0x32, &nt))
     {
         t += "  loc manager [GRB.exe+5A673A0]: not readable\n";
         return;
@@ -1166,7 +1167,7 @@ int ReadHintRecs(HintRec* out, uintptr_t* table, const char** why)
 {
     uintptr_t T = 0, recs = 0;
     uint16_t n = 0;
-    if (!Read(Base() + kHintTable, &T) || T < 0x10000 || !Read(T + 0x18, &recs) || !Read(T + 0x22, &n) || (n && recs < 0x10000))
+    if (!Read(HostAddr(kHintTable), &T) || T < 0x10000 || !Read(T + 0x18, &recs) || !Read(T + 0x22, &n) || (n && recs < 0x10000))
     {
         *why = "no hint table [GRB.exe+5B615D0]";
         return -1;
@@ -1547,7 +1548,7 @@ const std::string& TagName(uint32_t id)
 {
     static const std::string none;
     uintptr_t db = 0;
-    if (id >= kTagIds || !Read(Base() + kActionTagDb, &db) || db < 0x10000)
+    if (id >= kTagIds || !Read(HostAddr(kActionTagDb), &db) || db < 0x10000)
         return none;
     if (db != g_tags.db)
     {
@@ -1930,9 +1931,9 @@ StoreList g_listA, g_listL; // properties 0x41 and 0x40
 uintptr_t HudStore(const char** why)
 {
     uintptr_t hm = 0, vt = 0, store = 0;
-    if (!Read(Base() + kHudMgrGlobal, &hm) || hm < 0x10000)
+    if (!Read(HostAddr(kHudMgrGlobal), &hm) || hm < 0x10000)
         *why = "no HUD manager [GRB.exe+5B5D628]";
-    else if (!Read(hm, &vt) || vt != Base() + kHudMgrVtable)
+    else if (!Read(hm, &vt) || vt != HostAddr(kHudMgrVtable))
         *why = "the HUD manager's vtable isn't GRB.exe+4876A80";
     else if (!Read(hm + kHudStoreOff, &store) || store < 0x10000)
         *why = "no HUD data store (+0x88)";
@@ -1966,7 +1967,7 @@ int ReadList(uintptr_t store, int prop, StoreList& L, const char** why)
         *why = "the property has no value";
         return -1;
     }
-    if (!Read(V, &vt) || vt != Base() + kListValueVt)
+    if (!Read(V, &vt) || vt != HostAddr(kListValueVt))
     {
         *why = "the value's vtable isn't GRB.exe+48DC478";
         return -1;
@@ -2668,7 +2669,7 @@ void WritePromptSources(bool haveAsked, bool haveCtx, const PromptMerge& m, bool
     uintptr_t ui = 0;
     if (g_inMgr)
         Read(g_inMgr + 0x630, &dev);
-    if (Read(Base() + kUiDevice, &ui) && ui >= 0x10000)
+    if (Read(HostAddr(kUiDevice), &ui) && ui >= 0x10000)
         Read(ui + 0x320, &uiDev);
     Addf(t, "\n=== prompt sources, dump %d (%02d:%02d:%02d) ===\n", dump, st.wHour, st.wMinute, st.wSecond);
     Addf(t, "input manager [GRB.exe+5A67238] %p (%s): device +0x630 = %d; the UI's device [GRB.exe+59651C8]+0x320 = %d (1 = keyboard); the prompts take "
@@ -2758,7 +2759,7 @@ void WritePromptSources(bool haveAsked, bool haveCtx, const PromptMerge& m, bool
                 Desc d;
                 if (!ReadDesc(p, &d))
                 {
-                    Addf(t, "  (handle %p: not live%s)\n", reinterpret_cast<void*>(p), p == Base() + kNullHandle ? ", the null handle" : "");
+                    Addf(t, "  (handle %p: not live%s)\n", reinterpret_cast<void*>(p), p == HostAddr(kNullHandle) ? ", the null handle" : "");
                     continue;
                 }
                 ++descs;
@@ -2772,7 +2773,7 @@ void WritePromptSources(bool haveAsked, bool haveCtx, const PromptMerge& m, bool
     // THE INPUT TAGS per action.
     uintptr_t db = 0;
     int named = 0;
-    if (Read(Base() + kActionTagDb, &db) && db >= 0x10000)
+    if (Read(HostAddr(kActionTagDb), &db) && db >= 0x10000)
     {
         t += "input tags per action ([GRB.exe+5B5D6F8]+0x58 + id * 0xC: {handle list, u16 count +0xA}; each variant's name T+0x28):\n";
         for (uint32_t id = 0; id < kTagIds; ++id)
@@ -2991,7 +2992,7 @@ void CapacityAndData(uintptr_t item, uintptr_t comp, int what)
         if (S && Read(S + 0xC8, &obj) && obj >= 0x10000 && Read(obj, &vt) && InImage(vt) && Read(vt + 0x38, &slot) && InImage(slot))
         {
             unsigned long long raw = 0;
-            if (!CallCapacity(Base() + kCapacityFn, item, &raw))
+            if (!CallCapacity(HostAddr(kCapacityFn), item, &raw))
             {
                 g_callsOff.store(true);
                 BPVR_ERROR("ammo: capacity call GRB.exe+214A890 FAULTED (item %p): the VR HUD's game calls are off for this session", reinterpret_cast<void*>(item));
@@ -3025,7 +3026,7 @@ void CapacityAndData(uintptr_t item, uintptr_t comp, int what)
     if ((what & kWantData) && S && Read(S, &svt) && InImage(svt) && Read(svt + 0xB8, &sslot) && InImage(sslot))
     {
         uintptr_t data = 0;
-        if (!CallWeaponData(Base() + kWeaponDataFn, item, &data))
+        if (!CallWeaponData(HostAddr(kWeaponDataFn), item, &data))
         {
             g_callsOff.store(true);
             BPVR_ERROR("ammo: weapon data call GRB.exe+2147170 FAULTED (item %p): the VR HUD's game calls are off for this session", reinterpret_cast<void*>(item));
@@ -3056,7 +3057,7 @@ int FireSlot(uintptr_t item)
 {
     const uintptr_t fc = Resolve(item + 0x190);
     uintptr_t vt = 0;
-    if (!fc || !Read(fc + 0xA8, &vt) || vt != Base() + kFiringIfaceVtable)
+    if (!fc || !Read(fc + 0xA8, &vt) || vt != HostAddr(kFiringIfaceVtable))
         return -1;
     const uintptr_t A = Resolve(fc + 0xA8 + 0x38);
     const uintptr_t B = A ? Resolve(A + 0x1F8) : 0;
@@ -3602,7 +3603,7 @@ constexpr int kMaxCands = 256; // (review F2: was 64 -- distant objectives fell 
 
 bool ReadCamera(float cam[4])
 {
-    return ReadBytes(Base() + kCamSnapshot, cam, sizeof(float) * 4) && std::isfinite(cam[0]) && std::isfinite(cam[1]) && std::isfinite(cam[2]);
+    return ReadBytes(HostAddr(kCamSnapshot), cam, sizeof(float) * 4) && std::isfinite(cam[0]) && std::isfinite(cam[1]) && std::isfinite(cam[2]);
 }
 
 // A world position the compass can use: finite, inside the research's bounds (|x|, |y| < 30000, |z| < 10000), not all 0.
@@ -3880,7 +3881,7 @@ int MarkerScanStep(unsigned long long now, bool full)
         g_pingSeen.clear();
         k.pingMgr = 0; // (the next finished pass is "the first": there at load)
     };
-    if (!Read(Base() + kMarkerMgrGlobal, &mgr) || mgr < 0x10000)
+    if (!Read(HostAddr(kMarkerMgrGlobal), &mgr) || mgr < 0x10000)
     {
         dropManager("no marker manager");
         k.mgr = 0;
@@ -4164,7 +4165,7 @@ bool Revalidate(Cand& t, float pos[3])
     uint32_t cw = 0;
     int tag = 0, id = -1;
     uint8_t f = 0;
-    if (!Read(Base() + kMarkerMgrGlobal, &mgr) || mgr != g_mk.mgr || t.h < 0x10000 || !Read(t.h, &M) || M != t.M || !Read(t.h + 0xC, &tag) || tag >= 0 ||
+    if (!Read(HostAddr(kMarkerMgrGlobal), &mgr) || mgr != g_mk.mgr || t.h < 0x10000 || !Read(t.h, &M) || M != t.M || !Read(t.h + 0xC, &tag) || tag >= 0 ||
         !Read(M + 0x1EC, &id) || !Read(mgr + 0xA8, &cw) || id < 0 || id >= static_cast<int>(cw >> 16) || !Read(mgr + 0xA0, &list) || list < 0x10000 ||
         !Read(list + 8 * static_cast<uintptr_t>(id), &entry) || entry < 0x10000 || !Read(entry, &eh) || eh != t.h || !Read(M + 0x78, &desc) ||
         desc != t.desc || !Read(M + 0x25F, &f) || (f & 3u) != 3u || !ReadBytes(M + 0x10, pos, sizeof(float) * 3))
@@ -4687,9 +4688,9 @@ void WriteMarkerList(unsigned long long now)
     float cam[4] = {}, fwd[4] = {}, north[4] = {};
     float heading = 0.0f;
     ReadCamera(cam);
-    ReadBytes(Base() + kCamSnapshot + 0x20, fwd, sizeof(fwd));
-    Read(Base() + kHudHeading, &heading);
-    ReadBytes(Base() + kNorthAxis, north, sizeof(north));
+    ReadBytes(HostAddr(kCamSnapshot) + 0x20, fwd, sizeof(fwd));
+    Read(HostAddr(kHudHeading), &heading);
+    ReadBytes(HostAddr(kNorthAxis), north, sizeof(north));
     const uintptr_t player = game::ReadGate().localPlayer;
     const float camDeg = std::atan2(fwd[0], fwd[1]) * 57.29578f;
     // The pointers in chunks of 2048 (a chunk that can't be read stays 0: its entries count as unreadable records).
@@ -5103,7 +5104,7 @@ void WristFrame(vrhud::Snapshot& s, unsigned long long now, bool weapon, bool st
         if (haveCam)
             memcpy(st.pos, cam, sizeof(st.pos));
         float h = 0.0f;
-        st.hudHeadingValid = Read(Base() + kHudHeading, &h) && std::isfinite(h);
+        st.hudHeadingValid = Read(HostAddr(kHudHeading), &h) && std::isfinite(h);
         st.hudHeadingDeg = st.hudHeadingValid ? h * 57.29578f : 0.0f;
     }
     // NORTH for the pages' facing (vrhud: the headset against it) when the compass didn't set it.
@@ -5693,8 +5694,8 @@ bool ReadGameHudRows(GameHudOptions* out, std::vector<uint8_t>* raw = nullptr)
     std::vector<uint8_t> local;
     std::vector<uint8_t>& b = raw ? *raw : local;
     b.resize(static_cast<size_t>(kHudOptionRowCount) * kHudOptionRowSize);
-    if (!Read(Base() + kHudMgrGlobal, &hm) || hm < 0x10000 || (hm & 7) || !PagesReadable(hm, kHudOptionRows + b.size()) || !Read(hm, &vt) ||
-        vt != Base() + kHudMgrVtable || !ReadBytes(hm + kHudOptionRows, b.data(), b.size()))
+    if (!Read(HostAddr(kHudMgrGlobal), &hm) || hm < 0x10000 || (hm & 7) || !PagesReadable(hm, kHudOptionRows + b.size()) || !Read(hm, &vt) ||
+        vt != HostAddr(kHudMgrVtable) || !ReadBytes(hm + kHudOptionRows, b.data(), b.size()))
         return false;
     out->mgr = hm;
     out->preset = out->mid = out->preset2 = 0xFFFFFFFFu;
@@ -5822,7 +5823,7 @@ void WriteHudOptions()
     if (!ReadGameHudRows(&cur, &rows))
     {
         uintptr_t hm = 0, vt = 0;
-        if (Read(Base() + kHudMgrGlobal, &hm) && hm >= 0x10000 && PagesReadable(hm, 8))
+        if (Read(HostAddr(kHudMgrGlobal), &hm) && hm >= 0x10000 && PagesReadable(hm, 8))
             Read(hm, &vt);
         BPVR_LOG("hud options: NOT written: the HUD manager [GRB.exe+5B5D628] %p isn't readable (vtable %p, expected GRB.exe+4876A80)", reinterpret_cast<void*>(hm),
                  reinterpret_cast<void*>(vt));
