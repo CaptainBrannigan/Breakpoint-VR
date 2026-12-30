@@ -404,14 +404,20 @@ void Frame(bool stereoUp)
     // (2026-12-20, COLUMN TRIM) or the column trim's: with "Both eyes" the main view's projection is off-centre across too (off[0]
     // = (hr + hl) / (hr - hl)), and hudeye puts the layout's centre back on the half's centre per view -- the same correction takes
     // the marker's horizontal off-centre out (Corrected: dx = off[0] - ...); "Right eye" leaves the main view centred (off[0] 0).
-    const bool want = aerOn ? settings::kAerMarkerFix : (settings::kTrimRows || settings::kTrimColumns > 0);
+    // VULKAN HOST (feature/vulkan 2026-12-30; module_gating.md 2.4, settings.h VulkanHost): never there -- the correction undoes the
+    // HUD per eye's shift for the world markers (moved only while hudeye::AerShifting), and GRB_vulkan.exe has no HUD per eye (a
+    // Direct3D 11 module): the hook would only pass straight through. Without the shift the markers are right in each eye as they are
+    // (their projection is the eye's own). The settings are kept (the row is hidden there).
+    const bool vulkanMasked = settings::VulkanHost();
+    const bool want = !vulkanMasked && (aerOn ? settings::kAerMarkerFix : (settings::kTrimRows || settings::kTrimColumns > 0));
     if (!want)
     {
         if (AnyHooked())
-            UnhookAll(aerOn ? "\"AER: correct world markers per eye\" off" : "two views without the row trim");
+            UnhookAll(vulkanMasked ? "the Vulkan build (no HUD per eye)" : aerOn ? "\"AER: correct world markers per eye\" off" : "two views without the row trim");
         hooked = 0;
         movedLast = -1;
-        snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s", aerOn ? "off" : "AER only (two views: with the row trim)");
+        snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s",
+                 vulkanMasked ? "off: the Vulkan build has no HUD per eye" : aerOn ? "off" : "AER only (two views: with the row trim)");
         return;
     }
     if (!Ready())

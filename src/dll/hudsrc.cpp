@@ -6122,7 +6122,7 @@ void Frame(bool stereo, bool inGame)
     // (kVrHudGameHudPageOn[7], as the marker category rows read it -- the mod's own page rows are hidden then) and its Weapon /
     // Status pages never show. Read from kVrHudWristPageOn[2], a mod "Page: Markers" left off kept the game HUD cycle's Markers
     // page at "Scanning the markers ..." for good; the Weapon / Status reads ran for pages that mode never shows.
-    const bool gameHud = settings::kVrHudGameHud;
+    const bool gameHud = settings::VrHudGameHudOn(); // (VULKAN HOST: the game HUD capture is Direct3D 11 -- the mod's own pages there)
     const bool wristWeapon = wrist && !gameHud && settings::kVrHudWristPageOn[0], wristStatus = wrist && !gameHud && settings::kVrHudWristPageOn[1],
                wristMarkers = wrist && (gameHud ? settings::kVrHudGameHudPageOn[7] : settings::kVrHudWristPageOn[2]);
     PromptFrame(s, now, live && settings::kVrHudPrompts, report);

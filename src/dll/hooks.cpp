@@ -1,9 +1,16 @@
 // System-DLL hooks only (no game code is patched): XInput (the game's own xinput1_3.dll) for the virtual pad, and
 // IDXGISwapChain::Present (found through a throwaway swap chain) for the gate and the frame hand-off.
+// VULKAN HOST (feature/vulkan, 2026-12-30; analysis/vulkan/module_gating.md, render_size.md; settings.h VulkanHost): in
+// GRB_vulkan.exe nothing DXGI / Direct3D 11 is hooked here (no dummy device, no Present, no swap-chain hooks, no d3d11 installer):
+// vkhost.cpp's vulkan-1.dll detours drive the frame and call back into this file -- VulkanFrameBegin / VulkanFrameEnd from the
+// vkQueuePresentKHR detour (the engine-level part of the Present hook below, and the frame timing), VulkanBufferSize from the
+// surface-caps detour (the same buffer-size latch as the DXGI swap chain's). XInput, the engine's window-size filter (its own return
+// address there, the same latched size) and the SteamVR worker are as in GRB.exe.
 
 #include "hooks.h"
 
 #include "game.h"
+#include "vkhost.h" // (VULKAN HOST: SizeLatched, for the engine's window-size filter)
 
 #include "readback.h"
 #include "rendersize.h"
@@ -727,12 +734,14 @@ void FrameTiming(long long tEnter)
         for (int b = 0; b < perf::kBucketCount && used < sizeof(parts); ++b)
             used += static_cast<size_t>(snprintf(parts + used, sizeof(parts) - used, "%s%s %.2f", b ? ", " : "", perf::kBucketNames[b], mod[b] / frames));
         static int lines = 0;
+        // (VULKAN HOST, 2026-12-30: the same line from VulkanFrameEnd, marked "Vulkan" -- "the real Present" is vkQueuePresentKHR there,
+        // and "present-side" is VulkanFrameBegin's engine-level part plus vkhost.cpp's hand-off; for the DX11 / Vulkan comparison)
         if (lines++ < 2000)
-            BPVR_LOG("frame timing (%.1f s, AER %s): %.1f fps, frame %.1f ms avg / %.1f max, spread %.1f ms, %d of %d over 1.5x the average; "
+            BPVR_LOG("frame timing (%.1f s, AER %s%s): %.1f fps, frame %.1f ms avg / %.1f max, spread %.1f ms, %d of %d over 1.5x the average; "
                      "the real Present blocked %.1f ms a frame; the mod %.2f ms a frame (%s); each new image stayed up 1/2/3/4/5+ headset "
                      "frames: %d/%d/%d/%d/%d",
-                     secs, settings::AerOn() ? "on" : "off", frames / secs, avg, maxMs, sd, slow, frames, perf::ToMs(blockTicks) / frames,
-                     modTotal / frames, parts, held[1], held[2], held[3], held[4], held[5]);
+                     secs, settings::AerOn() ? "on" : "off", settings::VulkanHost() ? ", Vulkan" : "", frames / secs, avg, maxMs, sd, slow, frames,
+                     perf::ToMs(blockTicks) / frames, modTotal / frames, parts, held[1], held[2], held[3], held[4], held[5]);
         snprintf(settings::gFrameTimingNote, sizeof(settings::gFrameTimingNote), "%.0f fps, %.1f ms spread, mod %.2f ms", frames / secs, sd,
                  modTotal / frames);
     }
@@ -1091,11 +1100,18 @@ constexpr uintptr_t kWindowRectReturn = 0x76C611;
 BOOL WINAPI HookedEngineWindowRect(HWND hwnd, LPRECT rect)
 {
     BOOL ok = g_getWindowRectFn(hwnd, rect);
-    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     // (RESOLUTION FROM STEAMVR'S REQUEST, 2026-12-23: only once the size is latched -- before the swap chain is made the engine is
     // told the window's own size, and its per-frame check follows the buffer from the next frame. The window the scales are against
     // gets the latched size exactly (no float round trip); another size, scaled per axis as before.)
-    if (ok && rect && settings::BufResized() && g_swapChainWindowed.load() && reinterpret_cast<uintptr_t>(_ReturnAddress()) == game::HostAddr(kWindowRectReturn))
+    // (VULKAN HOST, feature/vulkan 2026-12-30; render_size.md 1.2 / 1.6 / 3.2 step 1: in GRB_vulkan.exe the call is vk+2DD9BB, inline in
+    // the per-frame window-size check vk+2DD970, returning to vk+2DD9C1 (the table's twin of GRB.exe+76C611). There it sizes nothing:
+    // the engine takes its output and swapchain size from the surface caps, and this rect only decides whether it re-reads them -- an
+    // exact compare with its output's size; any difference flushes the render contexts, re-reads the caps and recreates the swapchain.
+    // So the condition there is the caps answer in force (vkhost::SizeLatched: vkhost.cpp's caps detour reports VulkanBufferSize's
+    // size, below) instead of DXGI's windowed state, and both answers are the same latched size: never a difference. Before the caps
+    // answer is in force the engine is told the real rect, as before the swap chain in GRB.exe.)
+    const bool sizeInForce = settings::VulkanHost() ? vkhost::SizeLatched() : g_swapChainWindowed.load();
+    if (ok && rect && settings::BufResized() && sizeInForce && reinterpret_cast<uintptr_t>(_ReturnAddress()) == game::HostAddr(kWindowRectReturn))
     {
         const LONG w = rect->right - rect->left, h = rect->bottom - rect->top;
         if (w > 0 && h > 0)
@@ -1110,7 +1126,8 @@ BOOL WINAPI HookedEngineWindowRect(HWND hwnd, LPRECT rect)
 
 void InstallEngineWindowRectHook()
 {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    // (VULKAN HOST, 2026-12-30: the import slot vk+4544E60 and the return address vk+2DD9C1 there -- HostAddr / HostRva; the logs name
+    // the running exe's RVAs, GRB.exe's as before)
     void* target = nullptr;
     __try
     {
@@ -1126,13 +1143,14 @@ void InstallEngineWindowRectHook()
                                                                                                     : nullptr;
     if (!name)
     {
-        BPVR_LOG("engine window-size import (GRB.exe+%IX) is %p: not GetClientRect / GetWindowRect, not hooked", kWindowRectImport,
-                 target);
+        BPVR_LOG("engine window-size import (%s+%IX) is %p: not GetClientRect / GetWindowRect, not hooked", settings::VulkanHost() ? "GRB_vulkan.exe" : "GRB.exe",
+                 game::HostRva(kWindowRectImport), target);
         return;
     }
     // (HOOK BATCHES: queued, enabled with the swap chain's hooks.)
     char label[112];
-    snprintf(label, sizeof(label), "engine window size: %s (scaled only for the call returning to GRB.exe+%IX)", name, kWindowRectReturn);
+    snprintf(label, sizeof(label), "engine window size: %s (scaled only for the call returning to %s+%IX)", name,
+             settings::VulkanHost() ? "GRB_vulkan.exe" : "GRB.exe", game::HostRva(kWindowRectReturn));
     g_batch.Add(target, reinterpret_cast<void*>(&HookedEngineWindowRect), reinterpret_cast<void**>(&g_getWindowRectFn), label);
 }
 
@@ -1248,6 +1266,7 @@ bool InstallPresent()
 
 void InstallAll()
 {
+    // (VULKAN HOST: vkhost::InstallEarly initialised MinHook in DllMain -- ALREADY_INITIALIZED is the expected answer there)
     MH_STATUS s = MH_Initialize();
     if (s != MH_OK && s != MH_ERROR_ALREADY_INITIALIZED)
     {
@@ -1255,10 +1274,125 @@ void InstallAll()
         return;
     }
     InstallXInput();
-    InstallPresent();
+    if (settings::VulkanHost())
+    {
+        // VULKAN HOST (feature/vulkan 2026-12-30; module_gating.md 2.1 / 2.2, render_size.md 3.2 step 1): never InstallPresent there --
+        // no throwaway D3D11 device and swap chain (they would load d3d11.dll at once, and with it the game folder's dxgi.dll as its
+        // import), no DXGI swap-chain / Present hook, no d3d11 installer (night vision, read-backs, render size, HUD per eye, sun tiles,
+        // culling trace): every per-draw module stays unreachable. vkhost.cpp's vulkan-1.dll detours (installed in DllMain) drive the
+        // frame. Only the engine's window-size filter, in a pass of its own: the import slot vk+4544E60 checked as GetClientRect, the
+        // answer only for the call returning to vk+2DD9C1. (MinHook's queued pass leaves vkhost's enabled hooks alone: their queued
+        // state is their enabled state.)
+        InstallEngineWindowRectHook();
+        g_batch.Apply("engine window size (Vulkan: the eye-sized surface)");
+        BPVR_LOG("hooks (Vulkan host): XInput and the engine's window-size filter; no DXGI / Direct3D 11 hooks -- the frames come from "
+                 "vkhost.cpp's vulkan-1.dll detours (the game's Vulkan device %s)",
+                 vkhost::Active() ? "already known" : "not made yet");
+    }
+    else
+        InstallPresent();
     vr::Start();
 }
 
 unsigned short LastPadButtons() { return g_lastButtons.load(std::memory_order_relaxed); }
+
+// ---- VULKAN HOST (feature/vulkan, 2026-12-30; hooks.h; module_gating.md 4.2, render_size.md 3.2) -- called by vkhost.cpp ----
+
+// The vkQueuePresentKHR detour, the game's present thread (inside the game's graphics-queue lock, vk+620B5E8), the game's own window
+// swapchain, before the real present: what HookedPresentBody / OnPresent do per frame in GRB.exe minus every Direct3D 11 / DXGI part
+// (the size-change log, NoteBackBuffer, the mod's present-side scope, the gate in stereo::OnPresent, the XInput log, the stamp).
+// Dropped with the Direct3D 11 layer (module_gating.md 1.1): FrameLatency (IDXGIDevice1 -- no Vulkan twin), hudeye / prof / readback /
+// suntiles / census / culling trace / NVG cut / VRS / glass / thermal own / night vision / colour log, SMAA / sharpening / scope view /
+// binoculars' Draw, both-eyes frames (Stereo runs as AER there), the TV clear, DLSS. The hand-off itself is vkhost.cpp's
+// (vr::PublishEyesVk with *stamp) when this returns true.
+bool VulkanFrameBegin(uint32_t width, uint32_t height, vr::FrameStamp* stamp, long long* tEnter)
+{
+    const long long t = perf::Now();
+    if (tEnter)
+        *tEnter = t;
+    {
+        // (as HookedPresentBody's buffer line; the window = the client size the buffer's scales are against: VulkanBufferSize)
+        static uint32_t lastW = 0, lastH = 0;
+        static int lines = 0;
+        if ((width != lastW || height != lastH) && lines < 50)
+        {
+            ++lines;
+            lastW = width;
+            lastH = height;
+            BPVR_LOG("Present (Vulkan): swapchain %ux%u, window %ux%u (%s)", width, height, g_scaleWinW.load(), g_scaleWinH.load(),
+                     vkhost::SizeLatched() ? "the latched buffer, reported as the surface's extent: scaled into the window"
+                                           : "no buffer size latched: the window's own");
+        }
+    }
+    stereo::NoteBackBuffer(width, height);
+    perf::Scope work(perf::kPresentWork); // (FRAME TIMING: vkhost.cpp counts its hand-off in the same bucket)
+    game::SetInPresent(true); // (SLOT GAME ACTIONS, game.cpp: a FrameUpdate the fallback drives from here queues no game action)
+    stereo::OnPresent();
+    game::SetInPresent(false);
+    LogXInputUse();
+    vr::FrameStamp local;
+    vr::FrameStamp& s = stamp ? *stamp : local;
+    s = vr::FrameStamp{}; // flat unless stereo is running
+    g_frameStereo = false;
+    if (!vr::IsConnected())
+        return false;
+    stereo::StampForPresent(&s);
+    g_frameStereo = s.stereo; // (FRAME TIMING: only while stereo runs)
+    return !s.skip; // (FRAME LAYOUT: a frame that isn't shown -- the headset keeps the last one)
+}
+
+// Right after the real vkQueuePresentKHR (same thread): its timing into the frame timing's "the real Present blocked", then the 5 s
+// line, as HookedPresent does after the real Present.
+void VulkanFrameEnd(long long tEnter, long long presentStart, long long presentEnd)
+{
+    g_presentCallStart = presentStart;
+    g_presentCallEnd = presentEnd;
+    FrameTiming(tEnter);
+}
+
+// The surface-caps detour at the engine's three caps calls (vk+2B5337 window-output ctor, vk+2DDAC0 per-frame check, vk+2D67FA
+// swapchain re-check): ScaleToWindow without the HWND -- "the window" is the surface's real currentExtent, which on Win32 always equals
+// the client size (render_size.md 2.2: current = min = max). The first call latches the session's size (LatchBufferSize: SteamVR's
+// per-eye size, waiting up to 6 s; else window x RenderScale), on the engine's render-init thread as the DXGI swap chain's creation
+// did; every call then answers that size (FitBuffer's limits: D3D11's 16384, even counts -- the hand-off slots are D3D11 textures)
+// and sets gBufScaleX / Y and the window the engine's window-size filter compares with, so that filter answers exactly this size
+// for this window (an exact float compare in vk+2DD970: one pixel off and the engine recreates its swapchain every frame).
+bool VulkanBufferSize(uint32_t realW, uint32_t realH, uint32_t* w, uint32_t* h)
+{
+    if (!w || !h || !realW || !realH)
+        return false; // (0 x 0: minimised -- the engine's own handling, the caps as they are)
+    const UINT cw = realW, ch = realH;
+    LatchBufferSize(cw, ch);
+    std::lock_guard<std::mutex> lock(g_sizeMutex); // (the latch's values, and one bookkeeping at a time)
+    UINT sw = 0, sh = 0;
+    if (g_sizeFallback)
+        FitBuffer(cw * static_cast<double>(g_fallbackSX), ch * static_cast<double>(g_fallbackSY), cw, ch, &sw, &sh);
+    else
+        FitBuffer(g_vrW, g_vrH, cw, ch, &sw, &sh);
+    if (sw < 2 || sh < 2)
+        return false;
+    g_latchW.store(sw);
+    g_latchH.store(sh);
+    // (the window-size filter reads these: scales first, then the window they are against -- as ScaleToWindow)
+    settings::gBufScaleX = static_cast<float>(sw) / static_cast<float>(cw);
+    settings::gBufScaleY = static_cast<float>(sh) / static_cast<float>(ch);
+    g_scaleWinW.store(cw);
+    g_scaleWinH.store(ch);
+    static UINT loggedCw = 0, loggedCh = 0, loggedSw = 0, loggedSh = 0;
+    static int lines = 0;
+    if ((cw != loggedCw || ch != loggedCh || sw != loggedSw || sh != loggedSh) && lines < 20)
+    {
+        ++lines;
+        loggedCw = cw;
+        loggedCh = ch;
+        loggedSw = sw;
+        loggedSh = sh;
+        BPVR_LOG("Vulkan surface: %ux%u window -> %ux%u buffer (x%.3f wide, x%.3f tall)%s", cw, ch, sw, sh, settings::gBufScaleX, settings::gBufScaleY,
+                 sw == cw && sh == ch ? ": the window's own size" : ": the surface's current / min / max extent, the swapchain scaled into the window");
+    }
+    *w = sw;
+    *h = sh;
+    return true;
+}
 
 } // namespace bpvr::hooks

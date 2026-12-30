@@ -112,8 +112,10 @@ bool VerifyBuild()
         {"SetParentHidden", 0x11BB590, {0x4C, 0x8B, 0x89, 0xB0, 0x00, 0x00, 0x00, 0x49}},
     };
     auto nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(Base() + reinterpret_cast<const IMAGE_DOS_HEADER*>(Base())->e_lfanew);
-    BPVR_LOG("GRB.exe base %p, SizeOfImage 0x%X (analysed build: 0x2038E000)", reinterpret_cast<void*>(Base()),
-             nt->OptionalHeader.SizeOfImage);
+    // (VULKAN HOST, feature/vulkan 2026-12-30: the running exe's name and its analysed size -- GRB.exe's line is as before, unknown
+    // builds included)
+    BPVR_LOG("%s base %p, SizeOfImage 0x%X (analysed build: 0x%X)", IsVulkanHost() ? "GRB_vulkan.exe" : "GRB.exe", reinterpret_cast<void*>(Base()),
+             nt->OptionalHeader.SizeOfImage, HostLayout().sizeOfImage);
     bool ok = true;
     struct Range
     {
@@ -27754,10 +27756,15 @@ void GunSystemsFrame(uintptr_t entity, bool haveGun, const GunPath& gun, bool gu
                     g_attachModes[k].store(static_cast<int>(modes[k]), std::memory_order_relaxed);
                 g_attachModesTick.store(GetTickCount64(), std::memory_order_relaxed);
             }
-            ReticleReaderFrame(gun.ent, g_gameSight.load(), static_cast<int>(modes[4]));
+            // (VULKAN HOST, feature/vulkan 2026-12-30; module_gating.md 2.3 / 2.4: not there -- the reticle registry is fed by the
+            // Direct3D 11 texture views hudeye.cpp sees (hudeye::SrvVtable / ReticleHash), so FindReticles finds nothing, and the
+            // reader would still start a search thread every 5 s for 60 s after each gun / sight change; its only user, the scope
+            // view's game reticle, is a Direct3D 11 Present pass)
+            if (!settings::VulkanHost())
+                ReticleReaderFrame(gun.ent, g_gameSight.load(), static_cast<int>(modes[4]));
         }
     }
-    else
+    else if (!settings::VulkanHost()) // (VULKAN HOST: as above)
         ReticleReaderFrame(0, -1, -1); // (2026-12-15 review game-3 MISSED 4: no gun = no reticle published; the last pick stayed)
     {
         int sight = 0; // (MAGNIFIER: the game's sight in use, gun item +0x9C)

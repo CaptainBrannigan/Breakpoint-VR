@@ -10,6 +10,8 @@
 #include "vrhud.h"
 #include "fs.h"   // (FRAME SYNTHESIS, 2026-12-19: the aux slots, the worker's pass)
 #include "dlss.h" // (FRAME SYNTHESIS: dlss::Guard around the aux slots' D3D calls -- the d3d11 detours pass them straight through)
+#include "game.h"     // (VULKAN HOST, 2026-12-30: game::IsVulkanHost)
+#include "vkshared.h" // (VULKAN HOST: the game side's Vulkan twins, at the end of this file)
 
 #include "../../third_party/openvr/headers/openvr.h"
 
@@ -1412,7 +1414,10 @@ int ClaimSlotLocked(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool
                 }
                 return -1;
             }
-            g_tex2dVtMade.store(*reinterpret_cast<const uintptr_t*>(g_slots.tex[0]), std::memory_order_relaxed); // (TWO IMAGES)
+            // (TWO IMAGES) (VULKAN HOST, 2026-12-30: not there -- these are the mod's slot device's textures, and the game has no D3D11
+            // texture for stereo.cpp's O2 / O3 searches to find: Texture2DVtable stays 0 there, so they never scan)
+            if (!game::IsVulkanHost())
+                g_tex2dVtMade.store(*reinterpret_cast<const uintptr_t*>(g_slots.tex[0]), std::memory_order_relaxed);
             // FRAME-SEQUENTIAL (2026-12-19): the right-eye textures, in this same remake (this generation), exactly like the colour
             // slots. A failure leaves them out until the slots are remade (pairs then aren't published); the colour slots stay.
             if (makePair)
@@ -1636,6 +1641,64 @@ void MergeLeft(FrameStamp& merged, const FrameStamp& l)
     merged.fsHaveScopeLeft = true;
 }
 
+// (VULKAN HOST, 2026-12-30: the frame-sequential pairing bookkeeping -- which eye each eye texture holds, from which pair, with which
+// stamp -- as a struct of its own, shared by PublishEyes and its Vulkan twin PublishEyesVk; PublishEyes' behaviour is unchanged.)
+struct EyePairState
+{
+    bool have[2] = {};
+    // (2026-12-19 review: a right eye without its left showed the right eye on the TV for that frame) the left eye's texture holds a left
+    // eye -- the latest, from this pair or an earlier one -- for the window's copy; only a remake clears it (have[0] is the pairing's).
+    bool tvLeft = false;
+    uint64_t pair[2] = {};
+    FrameStamp st[2];
+    // eye e of this stamp now sits whole in its eye texture
+    void Wrote(int e, const FrameStamp& stamp)
+    {
+        have[e] = true;
+        pair[e] = stamp.pairId;
+        st[e] = stamp;
+        if (e == 0)
+            tvLeft = true;
+    }
+    // A right eye's stamp: whether it completes a pair with the held left eye (the same pairId), and that pair's stamp -- the right
+    // frame's with the left frame's merged in (MergeLeft), two textures, each eye with its own render pose.
+    bool PairFor(const FrameStamp& right, FrameStamp* merged) const
+    {
+        if (!have[0] || pair[0] != right.pairId)
+            return false;
+        *merged = right;
+        MergeLeft(*merged, st[0]);
+        merged->twoTextures = true;
+        memcpy(merged->eyeHead[0], st[0].head, sizeof(merged->eyeHead[0]));
+        memcpy(merged->eyeHead[1], right.head, sizeof(merged->eyeHead[1]));
+        return true;
+    }
+    void Reset()
+    {
+        have[0] = have[1] = false;
+        tvLeft = false;
+    }
+};
+
+// (VULKAN HOST: shared) A frame-sequential eye presented -- the 10 s headset line's counts.
+void CountEyePresented(int e)
+{
+    g_fsqPresented[e].fetch_add(1, std::memory_order_relaxed);
+    g_fsqSeen.store(true, std::memory_order_relaxed);
+}
+
+// (VULKAN HOST: shared) (2026-12-20, merged to master: an eye-of-a-pair stamp in a half -- two-view AER's -- is no longer made,
+// stereo.cpp; one that still came would not be a whole frame: not shown, logged once)
+void NoteHalfEyeStamp()
+{
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        BPVR_LOG("hand-off: a one-eye stamp without a full frame (two-view AER, removed) -- not shown");
+    }
+}
+
 // FRAME-SEQUENTIAL (2026-12-19; user: "Build it so the split screen call path is completely disabled and we get two render targets,
 // one for each eye, at the game's native 4k resolution"): the two per-eye render targets -- each frame's back buffer (that eye,
 // whole) copied into its eye's texture at Present; the latest of each kept, a matched pair published as two textures.
@@ -1644,12 +1707,7 @@ struct EyeImages
     ID3D11Device* device = nullptr;
     ID3D11Texture2D* tex[2] = {};
     D3D11_TEXTURE2D_DESC desc{};
-    bool have[2] = {};
-    // (2026-12-19 review: a right eye without its left showed the right eye on the TV for that frame) tex[0] holds a left eye --
-    // the latest, from this pair or an earlier one -- for the window's copy; only a remake clears it (have[0] is the pairing's).
-    bool tvLeft = false;
-    uint64_t pair[2] = {};
-    FrameStamp st[2];
+    EyePairState pairs; // (have / tvLeft / pair / st -- VULKAN HOST, 2026-12-30: a struct of their own, shared with PublishEyesVk)
     // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20): BeginBothEyes put this Present's left eye into tex[0] (PublishEyes takes it)
     bool bothLeft = false;
 };
@@ -1677,8 +1735,7 @@ bool EnsureEyeImages(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc)
     const bool ok = SUCCEEDED(device->CreateTexture2D(&d, nullptr, &ei.tex[0])) && SUCCEEDED(device->CreateTexture2D(&d, nullptr, &ei.tex[1]));
     ei.device = device;
     ei.desc = desc;
-    ei.have[0] = ei.have[1] = false;
-    ei.tvLeft = false;
+    ei.pairs.Reset();
     ei.bothLeft = false;
     BPVR_LOG("frame-sequential: eye textures %s %ux%u (format %d)", ok ? "made" : "FAILED", desc.Width, desc.Height, desc.Format);
     if (!ok)
@@ -1719,7 +1776,7 @@ void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
         }
         context->CopyResource(ei.tex[1], backBuffer);
         context->CopyResource(backBuffer, ei.tex[0]);
-        ei.tvLeft = true;
+        ei.pairs.tvLeft = true;
         g_fsqPresented[0].fetch_add(1, std::memory_order_relaxed);
         g_fsqPresented[1].fetch_add(1, std::memory_order_relaxed);
         g_fsqSeen.store(true, std::memory_order_relaxed);
@@ -1742,29 +1799,18 @@ void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
             return;
         const int e = stamp.eye;
         context->CopyResource(ei.tex[e], backBuffer);
-        ei.have[e] = true;
-        ei.pair[e] = stamp.pairId;
-        ei.st[e] = stamp;
-        if (e == 0)
-            ei.tvLeft = true;
-        g_fsqPresented[e].fetch_add(1, std::memory_order_relaxed);
-        g_fsqSeen.store(true, std::memory_order_relaxed);
+        ei.pairs.Wrote(e, stamp); // (VULKAN HOST, 2026-12-30: the pairing bookkeeping shared with PublishEyesVk -- unchanged)
+        CountEyePresented(e);
         if (e == 1)
         {
-            if (ei.tvLeft)
+            if (ei.pairs.tvLeft)
                 context->CopyResource(backBuffer, ei.tex[0]); // (the window / TV keeps showing the left eye, the latest one)
-            if (ei.have[0] && ei.pair[0] == stamp.pairId)
-            {
-                FrameStamp m = stamp;
-                MergeLeft(m, ei.st[0]);
-                m.twoTextures = true;
-                memcpy(m.eyeHead[0], ei.st[0].head, sizeof(m.eyeHead[0]));
-                memcpy(m.eyeHead[1], stamp.head, sizeof(m.eyeHead[1]));
+            FrameStamp m;
+            if (ei.pairs.PairFor(stamp, &m))
                 PublishFramePair(device, context, ei.tex[0], ei.tex[1], m);
-            }
             else
                 g_fsqBroken.fetch_add(1, std::memory_order_relaxed);
-            ei.have[0] = false;
+            ei.pairs.have[0] = false;
         }
         return;
     }
@@ -1772,12 +1818,7 @@ void PublishEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Textu
     // still came would not be a whole frame: not shown, logged once)
     if (stamp.stereo && stamp.eye >= 0)
     {
-        static bool logged = false;
-        if (!logged)
-        {
-            logged = true;
-            BPVR_LOG("hand-off: a one-eye stamp without a full frame (two-view AER, removed) -- not shown");
-        }
+        NoteHalfEyeStamp();
         return;
     }
     PublishFrame(device, context, backBuffer, stamp);
@@ -2212,6 +2253,749 @@ bool BeginBothEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Tex
         g_second.bothTaken = g_second.bothFromHold = g_second.bothDirect = g_second.bothNoSource = g_second.bothSize = g_second.captures = 0;
     }
     return true;
+}
+
+// ======================================================================================================================================
+// VULKAN HOST (feature/vulkan, 2026-12-30; analysis\vulkan\handoff.md design (A), 4.1-4.8): the game side of the hand-off in
+// GRB_vulkan.exe. There is no game D3D11 device. The slots are made by ClaimSlotLocked -- unchanged -- on a mod-owned, persistent D3D11
+// "slot device" on the game's GPU (the DXGI adapter with the Vulkan device's LUID, so g_slots.adapter puts the worker's own device on the
+// same GPU); each slot texture is IMPORTED into the game's VkDevice once per generation (its legacy KMT handle,
+// VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT, a dedicated allocation) and written by vkCmdCopyImage in the one extra
+// vkQueueSubmit vkhost.cpp makes at the present, which acquires its keyed mutex at key 0 and releases it to key 1 -- the keys the D3D11
+// path's AcquireSync(0) / ReleaseSync(1) use. So the worker (SyncOwnSlotsLocked, TakeNewest, SubmitHeld) runs unchanged: it opens the
+// slot device's handles exactly as it opens the game device's in GRB.exe. Measured (handoff.md 2, probe_handoff.exe on this machine):
+// pixel-exact imports at every size / format tried, no CPU blocking in either direction, AER pairs 600/600 with the window copy-back
+// 599/599, ~0.03 ms CPU a frame. Not run inside the game yet.
+namespace {
+
+// The swapchain's VkFormat -> the slots' DXGI format (the same texels: vkCmdCopyImage needs the same format on both sides). The game's
+// SDR swapchain is B8G8R8A8_UNORM (44, vk+2D9F80's default); its HDR choices 64 / 97 would reach SteamVR with wrong tones (handoff.md 4.9:
+// keep the game's HDR off); the two SRGB forms only in case the driver offers the game one first.
+DXGI_FORMAT DxgiFormatOfVk(VkFormat f)
+{
+    switch (f)
+    {
+    case VK_FORMAT_B8G8R8A8_UNORM:
+        return DXGI_FORMAT_B8G8R8A8_UNORM; // 44 -> 87
+    case VK_FORMAT_R8G8B8A8_UNORM:
+        return DXGI_FORMAT_R8G8B8A8_UNORM; // 37 -> 28
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        return DXGI_FORMAT_R10G10B10A2_UNORM; // 64 -> 24
+    case VK_FORMAT_R16G16B16A16_SFLOAT:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT; // 97 -> 10
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB; // 50 -> 91
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; // 43 -> 29
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// THE SLOT DEVICE: what "the game's device" is to ClaimSlotLocked in GRB.exe (g_slots.device, and through it g_slots.adapter for the
+// worker), made like the worker's (D3D11CreateDevice(adapter, UNKNOWN, BGRA_SUPPORT, 11_0)) on the adapter whose LUID is the game's
+// VkDevice's (VkPhysicalDeviceIDProperties::deviceLUID). Made at the first hand-off, kept for the session; one try -- no such adapter or
+// no device on it, and there is no hand-off this session (frame-sequential goes flat with an error line: TakeFrameSeqUnusable).
+// Present thread only.
+struct SlotDeviceVkState
+{
+    ID3D11Device* device = nullptr;
+    bool tried = false;
+};
+SlotDeviceVkState g_slotDeviceVk;
+
+ID3D11Device* SlotDeviceVk(const vkhost::DeviceInfo& dev)
+{
+    SlotDeviceVkState& s = g_slotDeviceVk;
+    if (s.device || s.tried)
+        return s.device;
+    s.tried = true;
+    // DXGI from System32 by its full path: a base-name load could bind to the game folder's passive dxgi.dll copy, which the engine's
+    // adapter survey loads (entry_interception.md 1.3) -- it would only forward, but this way there is no such hop
+    wchar_t path[MAX_PATH] = {};
+    const UINT len = GetSystemDirectoryW(path, MAX_PATH);
+    HMODULE dxgi = len && len < MAX_PATH - 16 && wcscat_s(path, L"\\dxgi.dll") == 0 ? LoadLibraryW(path) : nullptr;
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = dxgi ? reinterpret_cast<CreateFactoryFn>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+    IDXGIFactory1* factory = nullptr;
+    HRESULT hr = create ? create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)) : E_NOINTERFACE;
+    IDXGIAdapter1* adapter = nullptr;
+    DXGI_ADAPTER_DESC1 desc{};
+    for (UINT i = 0; factory && !adapter; ++i)
+    {
+        IDXGIAdapter1* a = nullptr;
+        if (factory->EnumAdapters1(i, &a) != S_OK)
+            break;
+        DXGI_ADAPTER_DESC1 d{};
+        if (SUCCEEDED(a->GetDesc1(&d)) && memcmp(&d.AdapterLuid, dev.luid, sizeof(LUID)) == 0)
+        {
+            adapter = a;
+            desc = d;
+        }
+        else
+            a->Release();
+    }
+    SafeRelease(factory);
+    uint32_t luidLow = 0, luidHigh = 0; // (LUID = LowPart, HighPart: printed high:low, as DXGI's)
+    memcpy(&luidLow, dev.luid, 4);
+    memcpy(&luidHigh, dev.luid + 4, 4);
+    if (!adapter)
+    {
+        BPVR_ERROR("hand-off (Vulkan): no DXGI adapter has the game's VkDevice's LUID %08X:%08X (factory hr=0x%08lX) -- no hand-off this session",
+                   luidHigh, luidLow, static_cast<unsigned long>(hr));
+        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        return nullptr;
+    }
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1, D3D11_SDK_VERSION, &s.device,
+                           nullptr, nullptr);
+    adapter->Release();
+    char name[128] = {};
+    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, static_cast<int>(sizeof(name)), nullptr, nullptr);
+    BPVR_LOG("hand-off slot device (Vulkan host): D3D11 on \"%s\" (LUID %08X:%08X, the game's VkDevice's): hr=0x%08lX", name, luidHigh, luidLow,
+             static_cast<unsigned long>(hr));
+    if (FAILED(hr))
+    {
+        s.device = nullptr;
+        BPVR_ERROR("hand-off (Vulkan): the slot device could not be made -- no hand-off this session");
+        g_fsqUnusable.store(1, std::memory_order_relaxed);
+    }
+    return s.device;
+}
+
+// The slot textures imported into the game's VkDevice: each slot's (and each right-eye texture once they exist), once per
+// g_slots.generation. Under g_slots.mutex like the slots; recorded into on the present thread while their slot is Writing, outside the
+// lock, as the D3D11 path uses g_slots.tex (remakes happen on that thread only).
+struct SlotImportsVk
+{
+    int generation = -1;       // the generation imported (-1: none)
+    int failedGeneration = -1; // importing this generation failed: not tried again until the slots are remade
+    VkImage tex[kSlots] = {}, tex2[kSlots] = {};
+    VkDeviceMemory mem[kSlots] = {}, mem2[kSlots] = {};
+};
+SlotImportsVk g_slotsVk;
+
+// One D3D11 slot texture into the game's VkDevice (handoff.md 4.1): an image with VkExternalMemoryImageCreateInfo{D3D11_TEXTURE_KMT},
+// usage TRANSFER_SRC | DST; its memory imported from the KMT handle as a dedicated allocation (the import is dedicated-only here), the
+// type in both the image's requirements and vkGetMemoryWin32HandlePropertiesKHR's bits, device-local first (measured: bits 0x3 / 0x2,
+// type 1). A KMT handle is a global share handle: never closed. False = failed, *why says where.
+bool ImportSlotTextureVk(const vkhost::DeviceInfo& dev, HANDLE handle, VkFormat format, VkExtent2D extent, VkImage* image, VkDeviceMemory* memory,
+                         uint32_t* typeOut, VkDeviceSize* sizeOut, char* why, size_t whySize)
+{
+    const vkhost::DeviceFns& f = dev.fn;
+    *image = VK_NULL_HANDLE;
+    *memory = VK_NULL_HANDLE;
+    if (!handle)
+    {
+        snprintf(why, whySize, "no shared handle");
+        return false;
+    }
+    VkExternalMemoryImageCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
+    external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.pNext = &external;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = format;
+    ci.extent = {extent.width, extent.height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = f.vkCreateImage(dev.device, &ci, nullptr, image);
+    if (r != VK_SUCCESS)
+    {
+        *image = VK_NULL_HANDLE;
+        snprintf(why, whySize, "vkCreateImage(external D3D11 KMT) = %d", static_cast<int>(r));
+        return false;
+    }
+    VkMemoryRequirements req{};
+    f.vkGetImageMemoryRequirements(dev.device, *image, &req);
+    VkMemoryWin32HandlePropertiesKHR props{VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+    const VkResult pr = f.vkGetMemoryWin32HandlePropertiesKHR(dev.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT, handle, &props);
+    const uint32_t bits = req.memoryTypeBits & (pr == VK_SUCCESS && props.memoryTypeBits ? props.memoryTypeBits : 0xFFFFFFFFu);
+    uint32_t type = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < dev.memory.memoryTypeCount && type == 0xFFFFFFFFu; ++i)
+        if ((bits & (1u << i)) && (dev.memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            type = i;
+    for (uint32_t i = 0; i < dev.memory.memoryTypeCount && type == 0xFFFFFFFFu; ++i)
+        if (bits & (1u << i))
+            type = i;
+    if (type == 0xFFFFFFFFu)
+    {
+        snprintf(why, whySize, "no memory type (image bits 0x%X, handle bits 0x%X: %d)", req.memoryTypeBits, props.memoryTypeBits, static_cast<int>(pr));
+        f.vkDestroyImage(dev.device, *image, nullptr);
+        *image = VK_NULL_HANDLE;
+        return false;
+    }
+    VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    dedicated.image = *image;
+    VkImportMemoryWin32HandleInfoKHR imported{VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR};
+    imported.pNext = &dedicated;
+    imported.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+    imported.handle = handle;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &imported;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = type;
+    r = f.vkAllocateMemory(dev.device, &ai, nullptr, memory);
+    if (r == VK_SUCCESS)
+        r = f.vkBindImageMemory(dev.device, *image, *memory, 0);
+    else
+        *memory = VK_NULL_HANDLE;
+    if (r != VK_SUCCESS)
+    {
+        snprintf(why, whySize, "vkAllocateMemory / vkBindImageMemory (import, memory type %u, %llu bytes) = %d", type,
+                 static_cast<unsigned long long>(req.size), static_cast<int>(r));
+        f.vkDestroyImage(dev.device, *image, nullptr);
+        if (*memory)
+            f.vkFreeMemory(dev.device, *memory, nullptr);
+        *image = VK_NULL_HANDLE;
+        *memory = VK_NULL_HANDLE;
+        return false;
+    }
+    *typeOut = type;
+    *sizeOut = req.size;
+    return true;
+}
+
+// Under g_slots.mutex; the hook's submits that used them are finished (WaitHookIdleVk).
+void FreeSlotImportsVkLocked(const vkhost::DeviceInfo& dev)
+{
+    SlotImportsVk& v = g_slotsVk;
+    for (int i = 0; i < kSlots; ++i)
+    {
+        VkImage* images[2] = {&v.tex[i], &v.tex2[i]};
+        VkDeviceMemory* memories[2] = {&v.mem[i], &v.mem2[i]};
+        for (int k = 0; k < 2; ++k)
+        {
+            if (*images[k])
+                dev.fn.vkDestroyImage(dev.device, *images[k], nullptr);
+            if (*memories[k])
+                dev.fn.vkFreeMemory(dev.device, *memories[k], nullptr);
+            *images[k] = VK_NULL_HANDLE;
+            *memories[k] = VK_NULL_HANDLE;
+        }
+    }
+    v.generation = -1;
+}
+
+// Every hook fence of the presenting swapchain (each signalled, or pending on an earlier submit), before something those submits copy
+// into is freed: the slot imports at a remake, the eye image at a size / format change. Bounded (2 s; ~1 frame in practice).
+void WaitHookIdleVk(const vkhost::PublishContext& ctx)
+{
+    if (!ctx.dev || !ctx.hookFences || !ctx.hookFenceCount)
+        return;
+    std::vector<VkFence> fences;
+    for (uint32_t i = 0; i < ctx.hookFenceCount; ++i)
+        if (ctx.hookFences[i])
+            fences.push_back(ctx.hookFences[i]);
+    if (fences.empty())
+        return;
+    const VkResult r =
+        ctx.dev->fn.vkWaitForFences(ctx.dev->device, static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, 2000000000ull);
+    static int lines = 0;
+    if (r != VK_SUCCESS && lines++ < 10)
+        BPVR_ERROR("hand-off (Vulkan): the hook's earlier copies didn't finish within 2 s (%d) -- freeing their targets anyway", static_cast<int>(r));
+}
+
+// Before ClaimSlotLocked: whether it is about to remake the slots that are imported now (its own condition; no aux slots in this host --
+// no frame synthesis). Then the old imports go FIRST (handoff.md 4.7): the hook's copies into them waited for here, BEFORE g_slots.mutex
+// is taken (the worker takes it every loop: never behind a GPU wait), and the Vulkan memory freed under it before ClaimSlotLocked releases
+// the D3D11 textures. (Only this thread remakes the slots or the imports, so what is read here without the lock is current.)
+bool ImportsGoVk(const vkhost::PublishContext& ctx, ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool wantPair)
+{
+    const bool remake = !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width || g_slots.desc.Height != desc.Height ||
+                        g_slots.desc.Format != desc.Format || (wantPair && !g_slots.tex2[0] && !g_slots.pairFailed);
+    if (!remake || g_slotsVk.generation < 0)
+        return false;
+    WaitHookIdleVk(ctx);
+    return true;
+}
+
+// Right after ClaimSlotLocked, under g_slots.mutex: this generation's textures imported -- the colour slots and, once they exist, the
+// right-eye textures. A failure frees what was imported, says so, and sets the frame-sequential unusable flag (stereo.cpp goes flat with
+// an error line, as when the D3D11 path can't make the right-eye textures). False = no imports for this generation.
+bool SyncVkSlotsLocked(const vkhost::PublishContext& ctx)
+{
+    SlotImportsVk& v = g_slotsVk;
+    const vkhost::DeviceInfo& dev = *ctx.dev;
+    if (!g_slots.tex[0] || v.failedGeneration == g_slots.generation)
+        return false;
+    const bool wantPair = g_slots.shared2[0] != nullptr;
+    if (v.generation == g_slots.generation && (!wantPair || v.tex2[0]))
+        return true;
+    if (v.generation >= 0 && v.generation != g_slots.generation)
+    {
+        // (a remake ImportsGoVk didn't foresee: the imports go now, under the lock -- each memory object keeps its texture's allocation
+        // alive until it is freed)
+        WaitHookIdleVk(ctx);
+        FreeSlotImportsVkLocked(dev);
+    }
+    char why[200] = "";
+    uint32_t type = 0;
+    VkDeviceSize bytes = 0;
+    bool ok = true;
+    for (int i = 0; i < kSlots && ok; ++i)
+        if (!v.tex[i])
+            ok = ImportSlotTextureVk(dev, g_slots.shared[i], ctx.format, ctx.extent, &v.tex[i], &v.mem[i], &type, &bytes, why, sizeof(why));
+    for (int i = 0; i < kSlots && ok && wantPair; ++i)
+        if (!v.tex2[i])
+            ok = ImportSlotTextureVk(dev, g_slots.shared2[i], ctx.format, ctx.extent, &v.tex2[i], &v.mem2[i], &type, &bytes, why, sizeof(why));
+    if (!ok)
+    {
+        FreeSlotImportsVkLocked(dev);
+        v.failedGeneration = g_slots.generation;
+        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        BPVR_ERROR("hand-off (Vulkan): the slot textures (generation %d, %ux%u VkFormat %d, DXGI %d) could not be imported into the game's "
+                   "VkDevice: %s -- no hand-off with them",
+                   g_slots.generation, g_slots.desc.Width, g_slots.desc.Height, static_cast<int>(ctx.format), static_cast<int>(g_slots.desc.Format), why);
+        return false;
+    }
+    v.generation = g_slots.generation;
+    BPVR_LOG("hand-off slots imported into the game's VkDevice (generation %d): %d x %ux%u VkFormat %d = DXGI %d%s; KMT handles, dedicated "
+             "allocations, memory type %u, %llu bytes each",
+             g_slots.generation, kSlots, g_slots.desc.Width, g_slots.desc.Height, static_cast<int>(ctx.format), static_cast<int>(g_slots.desc.Format),
+             wantPair ? " + the right-eye textures" : "", type, static_cast<unsigned long long>(bytes));
+    return true;
+}
+
+// AER's LEFT EYE (handoff.md 4.8; EnsureEyeImages' twin): a plain device-local image on the game's device (no sharing), TRANSFER_SRC | DST,
+// the presented image's extent and format; between frames it rests in TRANSFER_SRC_OPTIMAL. The right eye needs no image of its own: it
+// goes straight from the swapchain into its slot texture (4 copies a pair against the D3D11 path's 5). Present thread only.
+struct EyeImageVk
+{
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent{};
+    bool written = false; // a submitted copy wrote it (TRANSFER_SRC_OPTIMAL; before, UNDEFINED) -- set at the commit
+    bool failed = false;  // making it failed for this extent / format
+    EyePairState pairs;   // the pairing bookkeeping, shared with PublishEyes
+};
+EyeImageVk g_eyeVk;
+
+void FreeEyeImageVk(const vkhost::DeviceInfo& dev)
+{
+    EyeImageVk& e = g_eyeVk;
+    if (e.image)
+        dev.fn.vkDestroyImage(dev.device, e.image, nullptr);
+    if (e.memory)
+        dev.fn.vkFreeMemory(dev.device, e.memory, nullptr);
+    e.image = VK_NULL_HANDLE;
+    e.memory = VK_NULL_HANDLE;
+    e.written = false;
+    e.pairs.Reset();
+}
+
+// Made / remade on an extent or format change (the pairing reset, as EnsureEyeImages does). A swapchain recreated at the same size and
+// format keeps it. False = none (a failure sets the frame-sequential unusable flag: stereo.cpp goes flat with an error line).
+bool EnsureEyeImageVk(const vkhost::PublishContext& ctx)
+{
+    EyeImageVk& e = g_eyeVk;
+    const vkhost::DeviceInfo& dev = *ctx.dev;
+    if (e.format == ctx.format && e.extent.width == ctx.extent.width && e.extent.height == ctx.extent.height && (e.image || e.failed))
+        return e.image != VK_NULL_HANDLE;
+    if (e.image)
+    {
+        WaitHookIdleVk(ctx); // (the hook's earlier submits may still read or write it)
+        FreeEyeImageVk(dev);
+    }
+    e.format = ctx.format;
+    e.extent = ctx.extent;
+    e.written = false;
+    e.failed = false;
+    e.pairs.Reset();
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = ctx.format;
+    ci.extent = {ctx.extent.width, ctx.extent.height, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = dev.fn.vkCreateImage(dev.device, &ci, nullptr, &e.image);
+    VkDeviceSize bytes = 0;
+    if (r == VK_SUCCESS)
+    {
+        VkMemoryRequirements req{};
+        dev.fn.vkGetImageMemoryRequirements(dev.device, e.image, &req);
+        bytes = req.size;
+        uint32_t type = 0xFFFFFFFFu;
+        for (uint32_t i = 0; i < dev.memory.memoryTypeCount && type == 0xFFFFFFFFu; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (dev.memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                type = i;
+        VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+        dedicated.image = e.image;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.pNext = &dedicated;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        r = type == 0xFFFFFFFFu ? VK_ERROR_OUT_OF_DEVICE_MEMORY : dev.fn.vkAllocateMemory(dev.device, &ai, nullptr, &e.memory);
+        if (r == VK_SUCCESS)
+            r = dev.fn.vkBindImageMemory(dev.device, e.image, e.memory, 0);
+    }
+    else
+        e.image = VK_NULL_HANDLE;
+    BPVR_LOG("frame-sequential (Vulkan): the left eye's image %s %ux%u (VkFormat %d, %llu bytes, device-local): %d", r == VK_SUCCESS ? "made" : "FAILED",
+             ctx.extent.width, ctx.extent.height, static_cast<int>(ctx.format), static_cast<unsigned long long>(bytes), static_cast<int>(r));
+    if (r != VK_SUCCESS)
+    {
+        FreeEyeImageVk(dev);
+        e.failed = true;
+        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+// ---- recording into the present detour's command buffer ----
+void BarrierVk(const vkhost::PublishContext& ctx, VkImage image, VkImageLayout from, VkImageLayout to, VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+               VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage, uint32_t srcFamily = VK_QUEUE_FAMILY_IGNORED,
+               uint32_t dstFamily = VK_QUEUE_FAMILY_IGNORED)
+{
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcAccessMask = srcAccess;
+    b.dstAccessMask = dstAccess;
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcQueueFamilyIndex = srcFamily;
+    b.dstQueueFamilyIndex = dstFamily;
+    b.image = image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    ctx.dev->fn.vkCmdPipelineBarrier(ctx.cb, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+
+// The whole image (the presented extent): TRANSFER_SRC_OPTIMAL -> TRANSFER_DST_OPTIMAL.
+void CopyWholeVk(const vkhost::PublishContext& ctx, VkImage src, VkImage dst)
+{
+    VkImageCopy c{};
+    c.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    c.extent = {ctx.extent.width, ctx.extent.height, 1};
+    ctx.dev->fn.vkCmdCopyImage(ctx.cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+}
+
+// A slot texture: acquired from VK_QUEUE_FAMILY_EXTERNAL in UNDEFINED (all of it is written) ...
+void AcquireSlotVk(const vkhost::PublishContext& ctx, VkImage slot)
+{
+    BarrierVk(ctx, slot, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+              VK_PIPELINE_STAGE_TRANSFER_BIT, VK_QUEUE_FAMILY_EXTERNAL, ctx.queueFamily);
+}
+
+// ... and released to it in GENERAL, the layout a D3D11-shared image is handed over in (handoff.md 5: the spec path; every release layout
+// and family-transfer variant measured right).
+void ReleaseSlotVk(const vkhost::PublishContext& ctx, VkImage slot)
+{
+    BarrierVk(ctx, slot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, ctx.queueFamily, VK_QUEUE_FAMILY_EXTERNAL);
+}
+
+void AddKeyedVk(vkhost::PublishContext& ctx, VkDeviceMemory memory)
+{
+    if (ctx.keyedCount < vkhost::kMaxKeyedMemories)
+        ctx.keyed[ctx.keyedCount++] = memory;
+}
+
+// What this frame's recording publishes once the submit went in (CommitPublishVk). Present thread only.
+struct PendingVk
+{
+    int slot = -1;     // the slot claimed this frame (Writing)
+    bool pair = false; // ... for a pair: both its textures written
+    FrameStamp stamp;  // the stamp it is published with
+    int eye = -1;      // the eye copied into the AER eye image (0: the left), counted as held there only once submitted
+    FrameStamp eyeStamp;
+};
+PendingVk g_pendingVk;
+
+// The slot's D3D11 descriptor from the presented image (ClaimSlotLocked's input; it sets usage, binds and the keyed mutex itself).
+bool SlotDescVk(const vkhost::PublishContext& ctx, D3D11_TEXTURE2D_DESC* desc)
+{
+    const DXGI_FORMAT format = DxgiFormatOfVk(ctx.format);
+    if (format == DXGI_FORMAT_UNKNOWN)
+    {
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            BPVR_ERROR("hand-off (Vulkan): the swapchain's VkFormat %d has no D3D11 slot format in this build -- no hand-off", static_cast<int>(ctx.format));
+        }
+        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        return false;
+    }
+    *desc = D3D11_TEXTURE2D_DESC{};
+    desc->Width = ctx.extent.width;
+    desc->Height = ctx.extent.height;
+    desc->MipLevels = 1;
+    desc->ArraySize = 1;
+    desc->Format = format;
+    desc->SampleDesc.Count = 1;
+    desc->Usage = D3D11_USAGE_DEFAULT;
+    return true;
+}
+
+// PublishFrame's twin: the presented image -- a flat frame, or two views side by side -- whole into a free slot (no aux in this host).
+// False = nothing recorded (no free slot -- counted dropped inside the claim, as in GRB.exe -- or no imports).
+bool PublishFrameVk(vkhost::PublishContext& ctx, ID3D11Device* device, const FrameStamp& stamp)
+{
+    if (!g_connected.load())
+        return false;
+    D3D11_TEXTURE2D_DESC desc;
+    if (!SlotDescVk(ctx, &desc))
+        return false;
+    const D3D11_TEXTURE2D_DESC noAux{};
+    const bool importsGo = ImportsGoVk(ctx, device, desc, false);
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_slots.mutex);
+        if (importsGo)
+            FreeSlotImportsVkLocked(*ctx.dev);
+        slot = ClaimSlotLocked(device, desc, false, noAux, false);
+        if (slot >= 0 && !SyncVkSlotsLocked(ctx))
+        {
+            g_slots.state[slot] = SlotState::Free;
+            slot = -1;
+        }
+    }
+    if (slot < 0)
+        return false;
+    const VkImage target = g_slotsVk.tex[slot];
+    AcquireSlotVk(ctx, target);
+    CopyWholeVk(ctx, ctx.image, target);
+    ReleaseSlotVk(ctx, target);
+    AddKeyedVk(ctx, g_slotsVk.mem[slot]);
+    g_pendingVk.slot = slot;
+    g_pendingVk.pair = false;
+    g_pendingVk.stamp = stamp;
+    g_pendingVk.stamp.fsAuxValid = false;
+    return true;
+}
+
+// PublishFramePair's twin (handoff.md 4.8, the right eye's frame): one slot's two textures in the same submit -- the right eye straight
+// from the presented image into the right-eye texture, the left eye from the eye image into the slot's texture; acquireCount 2 /
+// releaseCount 2 in the submit (probe 'aer': 600/600 pairs right). The right-eye texture is always back at key 0 by the worker's recycle
+// (TakeNewest); if one weren't, the submit is refused and CommitPublishVk hands its key back. False = nothing recorded.
+bool PublishFramePairVk(vkhost::PublishContext& ctx, ID3D11Device* device, VkImage left, const FrameStamp& stamp)
+{
+    if (!g_connected.load())
+        return false;
+    D3D11_TEXTURE2D_DESC desc;
+    if (!SlotDescVk(ctx, &desc))
+        return false;
+    const D3D11_TEXTURE2D_DESC noAux{};
+    const bool importsGo = ImportsGoVk(ctx, device, desc, true);
+    int slot = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_slots.mutex);
+        if (importsGo)
+            FreeSlotImportsVkLocked(*ctx.dev);
+        slot = ClaimSlotLocked(device, desc, false, noAux, true);
+        if (g_slots.pairFailed) // (not made for these slots -- stereo.cpp goes flat, TakeFrameSeqUnusable)
+            g_fsqUnusable.store(1, std::memory_order_relaxed);
+        if (slot >= 0 && (!SyncVkSlotsLocked(ctx) || !g_slotsVk.tex2[slot]))
+        {
+            g_slots.state[slot] = SlotState::Free;
+            slot = -1;
+        }
+    }
+    if (slot < 0)
+    {
+        g_fsqSlotDrops.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const VkImage leftSlot = g_slotsVk.tex[slot], rightSlot = g_slotsVk.tex2[slot];
+    AcquireSlotVk(ctx, rightSlot);
+    AcquireSlotVk(ctx, leftSlot);
+    CopyWholeVk(ctx, ctx.image, rightSlot);
+    CopyWholeVk(ctx, left, leftSlot);
+    ReleaseSlotVk(ctx, rightSlot);
+    ReleaseSlotVk(ctx, leftSlot);
+    AddKeyedVk(ctx, g_slotsVk.mem[slot]);
+    AddKeyedVk(ctx, g_slotsVk.mem2[slot]);
+    g_pendingVk.slot = slot;
+    g_pendingVk.pair = true;
+    g_pendingVk.stamp = stamp;
+    g_pendingVk.stamp.twoTextures = true;
+    g_pendingVk.stamp.fsAuxValid = false;
+    return true;
+}
+
+// Stereo method 3 (both eyes a frame) has no Vulkan twin yet: its right eye is our second output O2's final colour target, which here is
+// a VkImage needing image and layout tracking (handoff.md 4.3). Each such frame counts as one without a usable right eye, exactly as
+// BeginBothEyes counts it, so after 30 in a row TakeSecondImageUnusable makes stereo.cpp fall back to one eye a frame (AER) for the
+// session; until then the frames aren't handed over (as BeginBothEyes' failures aren't shown).
+void BothEyesUnavailableVk()
+{
+    std::lock_guard<std::mutex> lock(g_second.m);
+    ++g_second.bothNoSource;
+    if (g_second.bothConsecutive == 30)
+    {
+        BPVR_LOG("frame-sequential both eyes: no right-eye image in the Vulkan build yet (O2's image is a VkImage) for %d frames -- one eye a "
+                 "frame from here",
+                 g_second.bothConsecutive);
+        g_secondUnusable.store(1, std::memory_order_relaxed);
+    }
+    ++g_second.bothConsecutive;
+}
+} // namespace
+
+bool PublishEyesVk(vkhost::PublishContext& ctx, const FrameStamp& stamp)
+{
+    if (g_pendingVk.slot >= 0 || g_pendingVk.eye >= 0)
+        CommitPublishVk(false); // (a claim never committed: handed back first)
+    if (!ctx.dev || !ctx.cb || !ctx.image || !ctx.extent.width || !ctx.extent.height)
+        return false;
+    ID3D11Device* device = SlotDeviceVk(*ctx.dev);
+    // FRAME SYNTHESIS (fs.h): the Present's bookkeeping, the slot device standing in for the game's (its shared-format test texture is made
+    // on it once, so the worker's R32_FLOAT decision is made as in GRB.exe; synthesis itself is off in this host -- fs.cpp Wanted)
+    fs::OnPresent(device, stamp, ctx.extent.width, ctx.extent.height);
+    if (!device)
+        return false;
+    if (stamp.stereo && stamp.bothEyes)
+    {
+        BothEyesUnavailableVk();
+        return false;
+    }
+    // FRAME-SEQUENTIAL (PublishEyes' path): one eye, the whole presented image. The left eye -> the eye image; the right eye of a matched
+    // pair -> both into one slot; the window keeps the left eye. A full-frame stamp without an eye (no head pose yet) isn't shown.
+    if (stamp.stereo && stamp.fullFrame)
+    {
+        if (stamp.eye < 0 || stamp.eye > 1 || !EnsureEyeImageVk(ctx))
+            return false;
+        EyeImageVk& ei = g_eyeVk;
+        CountEyePresented(stamp.eye);
+        if (stamp.eye == 0)
+        {
+            // the left eye whole into the eye image: no slot, no keyed mutex (the window already shows the left eye)
+            BarrierVk(ctx, ei.image, ei.written ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                      ei.written ? VK_ACCESS_TRANSFER_READ_BIT : 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_PIPELINE_STAGE_TRANSFER_BIT);
+            CopyWholeVk(ctx, ctx.image, ei.image);
+            BarrierVk(ctx, ei.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            g_pendingVk.eye = 0;
+            g_pendingVk.eyeStamp = stamp;
+            return true;
+        }
+        bool recorded = false;
+        FrameStamp m;
+        if (ei.pairs.PairFor(stamp, &m)) // (only a written eye image is ever paired: have[0] is set at the commit)
+            recorded = PublishFramePairVk(ctx, device, ei.image, m);
+        else
+            g_fsqBroken.fetch_add(1, std::memory_order_relaxed);
+        ei.pairs.have[0] = false;
+        if (ei.pairs.tvLeft)
+        {
+            // the window / TV keeps showing the left eye, the latest one (PublishEyes' copy back over the back buffer): after the right
+            // eye was copied out of the presented image, the eye image over it
+            if (ctx.canWriteImage)
+            {
+                BarrierVk(ctx, ctx.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                CopyWholeVk(ctx, ei.image, ctx.image);
+                ctx.imageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                recorded = true;
+            }
+            else
+            {
+                static bool logged = false;
+                if (!logged)
+                {
+                    logged = true;
+                    BPVR_LOG("frame-sequential (Vulkan): the swapchain has no TRANSFER_DST -- the window shows both eyes in turn (the headset is "
+                             "unaffected)");
+                }
+            }
+        }
+        return recorded;
+    }
+    if (stamp.stereo && stamp.eye >= 0)
+    {
+        NoteHalfEyeStamp();
+        return false;
+    }
+    return PublishFrameVk(ctx, device, stamp);
+}
+
+void CommitPublishVk(bool submitted)
+{
+    PendingVk& p = g_pendingVk;
+    if (p.eye >= 0 && submitted)
+    {
+        g_eyeVk.written = true;
+        g_eyeVk.pairs.Wrote(p.eye, p.eyeStamp);
+    }
+    if (p.slot >= 0)
+    {
+        const int slot = p.slot;
+        int repaired = 0;
+        if (!submitted)
+        {
+            // A refused submit (VK_TIMEOUT: a key wasn't at 0) -- what the D3D11 path's "taken at key 1 too" covers: a texture left at
+            // key 1 is handed back to key 0 from the slot device (CPU side, no GPU work), so the slot can be written again. Nothing else
+            // holds a Writing slot's keys. (A submit never tried left them at 0: nothing to do.)
+            IDXGIKeyedMutex* mutexes[2] = {g_slots.km[slot], p.pair ? g_slots.km2[slot] : nullptr};
+            for (IDXGIKeyedMutex* km : mutexes)
+                if (km && km->AcquireSync(1, 0) == S_OK)
+                {
+                    km->ReleaseSync(0);
+                    ++repaired;
+                }
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_slots.mutex);
+            if (submitted)
+            {
+                g_slots.state[slot] = SlotState::Published;
+                g_slots.seq[slot] = g_slots.nextSeq++;
+                g_slots.stamp[slot] = p.stamp;
+                if (p.pair)
+                    g_fsqPairs.fetch_add(1, std::memory_order_relaxed);
+            }
+            else
+            {
+                g_slots.state[slot] = SlotState::Free;
+                if (p.pair) // (counted as PublishFramePair counts its failures; PublishFrame's aren't)
+                {
+                    ++g_slots.dropped;
+                    g_fsqSlotDrops.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        static bool first = true;
+        if (submitted && first)
+        {
+            first = false;
+            BPVR_LOG("hand-off (Vulkan): the first frame handed to SteamVR -- slot %d, %s, %ux%u", slot,
+                     p.pair ? "a frame-sequential pair (two textures)" : p.stamp.stereo ? "a stereo frame (one texture)" : "a flat frame (one texture)",
+                     g_slots.desc.Width, g_slots.desc.Height);
+        }
+        static int repairLines = 0;
+        if (repaired && repairLines++ < 20)
+            BPVR_LOG("hand-off (Vulkan): a refused submit left %d of slot %d's textures at key 1 -- handed back to key 0 from the slot device", repaired,
+                     slot);
+    }
+    p = PendingVk{};
+}
+
+void ReleaseVulkan(const vkhost::DeviceInfo& dev)
+{
+    if (g_pendingVk.slot >= 0 || g_pendingVk.eye >= 0)
+        CommitPublishVk(false);
+    {
+        std::lock_guard<std::mutex> lock(g_slots.mutex);
+        FreeSlotImportsVkLocked(dev);
+        g_slotsVk.failedGeneration = -1;
+    }
+    FreeEyeImageVk(dev);
+    g_eyeVk.format = VK_FORMAT_UNDEFINED;
+    g_eyeVk.extent = VkExtent2D{};
+    g_eyeVk.failed = false;
 }
 
 } // namespace bpvr::vr

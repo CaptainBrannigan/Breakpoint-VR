@@ -1949,12 +1949,17 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
     const int n = haveBuilt ? g_o3BuiltSize : settings::ScopeRenderPixels();
     settings::gScopeRenderBuiltPx = haveBuilt ? g_o3BuiltSize : 0;
     auto skipIfLive = [&]() { SkipScopeViewLocked(); };
-    if (!settings::kScopeRender)
+    // VULKAN HOST (feature/vulkan 2026-12-30; module_gating.md 2.4, settings.h VulkanHost): masked there, never written -- O3 and view3
+    // are engine-level and would render every second frame while a magnified optic is up, but only the Direct3D 11 Present passes ever
+    // show the image (scoperender.cpp adopts it, scopeview.cpp draws the window): pure GPU cost, and it would skew the DX11 / Vulkan
+    // frame-time comparison. Never made there.
+    const bool vulkanMasked = settings::VulkanHost();
+    if (!settings::kScopeRender || vulkanMasked)
     {
         if (g_o3State == O3State::Live)
-            ParkO3("the setting is off");
+            ParkO3(vulkanMasked ? "not in the Vulkan build" : "the setting is off");
         if (g_o3State != O3State::Failed)
-            snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "off");
+            snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "%s", vulkanMasked ? "off: not in the Vulkan build" : "off");
         return;
     }
     if (g_o3State == O3State::Failed)
@@ -3132,6 +3137,9 @@ bool SetupFrameSeqLocked(const GateInputs& gate, uintptr_t output, uintptr_t mai
     if (bothWanted) // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: fell back, above)
         snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Stereo off (%s): AER used, %ux%u", // (2026-12-23: method names)
                  bothOff ? bothOff : "-", bw, bh);
+    else if (settings::VulkanHost()) // (VULKAN HOST, feature/vulkan 2026-12-30: what this build runs, with the eye size)
+        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "AER: %ux%u an eye -- Vulkan build: AER only; the Direct3D 11 features are off",
+                 bw, bh);
     else
         snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "AER: %ux%u an eye", bw, bh); // (2026-12-23: method names)
     char res[128] = "", second[64] = "none created this session";
@@ -3248,7 +3256,12 @@ bool SetupLocked(const GateInputs& gate)
         // render each eye at half the window's width; said in the note so the comparison isn't misread)
         // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: no render-scale mismatch case any more -- the buffer was sized for this
         // method at launch; the resolution row says from what)
-        snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Splitscreen Stereo"); // (2026-12-23: method names)
+        // (VULKAN HOST, feature/vulkan 2026-12-30: the Vulkan build targets AER -- two views would run there untested, without the
+        // headlight null skip and every Direct3D 11 fix; the note says so)
+        if (settings::VulkanHost())
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Splitscreen Stereo -- untested in the Vulkan build (AER only)");
+        else
+            snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "Splitscreen Stereo"); // (2026-12-23: method names)
     }
     RecentreAtStereoStart(); // RECENTRE AT STEREO START (above): the reference kept, or taken again at the first head pose.
     ++g_setupCount; // (AER PAIR RESET)
@@ -6798,7 +6811,10 @@ void SyncOutputSize()
     // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST: whenever the buffer isn't the window's size, either way and per axis -- before,
     // only with a render scale over 1. Frame-sequential stays as it was: not here (its sessions latched 1.0; the engine follows the
     // window-size call there).)
-    if (!settings::BufResized() || settings::FrameSeqWanted() || !w || !h)
+    // (VULKAN HOST, feature/vulkan 2026-12-30; render_size.md 1.6 / 3.2 step 7: never there -- the Vulkan engine sizes its window output
+    // from the surface caps, which vkhost.cpp reports at the latched buffer size, with the engine's window-size check told the same size
+    // (hooks.cpp); a SetRect here could only fight that, and a mismatch makes the engine re-query the caps and recreate its swapchain.)
+    if (!settings::BufResized() || settings::FrameSeqWanted() || !w || !h || settings::VulkanHost())
         return;
     uintptr_t output = 0;
     float size[2] = {};
@@ -6849,6 +6865,15 @@ void ProjectorFixInstall()
     if (done)
         return;
     done = true;
+    // VULKAN HOST (feature/vulkan 2026-12-30; module_gating.md 2.4, settings.h VulkanHost): not installed there. The crash was a
+    // two-view one, seen only in the DX11 renderer; the Vulkan build's projected-light code is another body (an entry thunk + body,
+    // address_translation.md 7.6) whose null-atlas case was never seen, and this handler rewrites a register and re-runs an
+    // instruction -- not armed blind (the Vulkan build is run in AER). kProjectorCrashFix itself is kept (its row is hidden there).
+    if (settings::VulkanHost())
+    {
+        BPVR_LOG("headlight null skip: not installed in the Vulkan build (a two-view DX11 crash fix)");
+        return;
+    }
     AddVectoredExceptionHandler(1, ProjectorFaultHandler); // (first in line: before the crash logger)
     BPVR_LOG("headlight null skip: exception handler on (GRB.exe+0x2597C2 from GRB.exe+0x6E84CB with a null atlas)");
 }
@@ -7149,7 +7174,9 @@ void FrameUpdate()
         static bool clearedLast = false;
         ++frameNo;
         bool wanted = false;
-        if (g_setup && g_main && mainOk && settings::kThermalFill && settings::kNvgLensView && settings::kNvgLensCut)
+        // (VULKAN HOST, feature/vulkan 2026-12-30; module_gating.md 2.4: masked -- the palette in the lenses is hudeye.cpp's Direct3D 11
+        // draw, so clearing the game's flag there would only take thermal away)
+        if (g_setup && g_main && mainOk && settings::kThermalFill && settings::kNvgLensView && settings::kNvgLensCut && !settings::VulkanHost())
         {
             uint32_t f98 = 0;
             ReadBytes(g_main + 0x98, &f98, 4);
@@ -7383,7 +7410,9 @@ void FrameUpdate()
     // applies from the next launch; the row's note says so. The set-up only re-runs if it disagrees with the latched method.)
     {
         static int lastWanted = settings::kStereoMethod;
-        if (settings::kStereoMethod != settings::gActiveStereoMethod)
+        // (VULKAN HOST, feature/vulkan 2026-12-30: as the chosen method runs in this host -- "Stereo" runs as AER in GRB_vulkan.exe,
+        // settings.h StereoMethodForHost, so a kept "Stereo" asks for no restart there; GRB.exe: the value itself, as before)
+        if (settings::StereoMethodForHost(settings::kStereoMethod) != settings::gActiveStereoMethod)
         {
             snprintf(settings::gStereoMethodNote, sizeof(settings::gStereoMethodNote), "restart the game to switch (running: %s)",
                      settings::kStereoMethodNames[std::clamp(settings::gActiveStereoMethod, 0, settings::kStereoMethodFrameSeqBoth)]);

@@ -226,7 +226,10 @@ void NoteGameFov(float vfovRad)
 
 float RenderZoom()
 {
-    if (settings::kBinoMethod != 0 || !g_active.load(std::memory_order_relaxed))
+    // (VULKAN HOST, feature/vulkan: "Magnify the picture" is a Direct3D 11 Present pass -- Draw never runs there -- so the binoculars
+    // zoom in the render as with method 0; the setting itself is left as it is)
+    const bool magnifyPass = settings::kBinoMethod != 0 && !settings::VulkanHost();
+    if (magnifyPass || !g_active.load(std::memory_order_relaxed))
         return 1.0f;
     return Magnification();
 }

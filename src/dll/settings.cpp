@@ -1960,11 +1960,50 @@ float ValueOf(const Entry& e)
     }
 }
 
+namespace
+{
+// VULKAN HOST (settings.h VulkanHost, feature/vulkan 2026-12-30; module_gating.md 2.4 and its module table): the rows of the modules
+// that only work through the game's Direct3D 11 device -- reached only from the DXGI Present / swap-chain hooks or their draw / upload
+// hooks, none of which GRB_vulkan.exe ever gets (hooks.cpp InstallAll) -- and of the settings masked there. Their values are kept
+// and saved as they are (GRB.exe uses them). Owner module per row: the read-backs readback.cpp; motion vectors per eye / TAA ignores
+// motion / bent-normal history aerconst.cpp; the marker fix aermark.cpp (masked: needs the HUD per eye); DLSS dlss.cpp; VRS
+// vrs.cpp; TAA history in motion, vignette, thermal look nvg.cpp + hudeye.cpp's shader swaps; sun tiles suntiles.cpp; AO frustum
+// nvg.cpp + culltrace.cpp; frames queued ahead hooks.cpp FrameLatency (IDXGIDevice1); SMAA smaa.cpp; VR sharpening sharpen.cpp;
+// HUD per eye and its distance hudeye.cpp; the game HUD screens hudcap.cpp (masked: VrHudGameHudOn); the lens cut / view, the
+// faked lens thermal (masked), the NVG profile nvgcut.cpp; thermal own body thermalown.cpp; NVG learning, the culling trace
+// culltrace.cpp; GPU time prof.cpp; terrain refresh readback.cpp (handled at its Present); thermal shader files nvg.cpp; HUD draw
+// dumps hudeye.cpp; Phoenix census phoenixcensus.cpp; headlight null skip (masked: a two-view crash fix, not installed there); glass
+// glass.cpp; frame synthesis fs.cpp (its depth capture is D3D11); the optic profile (the window / dots are scopeview.cpp's Present
+// passes; game.cpp only fills the stamp for them) and the scope render (masked) scopeview.cpp / scoperender.cpp.
+bool Direct3D11OnlyRow(const Entry& e)
+{
+    static const char* const kGroups[] = {"Frame synthesis", "NVG profile", "Optic profile", "Scope render"};
+    static const char* const kKeys[] = {
+        "WaitForGpuReadbacks", "ReadbackWaitMaxMs", "AerTaaNoMotion", "AerMotionPerEye", "AerSsbnTemporal", "AerMarkerFix", "DlssAerStretch",
+        "Vrs", "VrsFullPct", "VrsHalfPct", "VrsFullRateDiscard", "TaaMotionHistory", "SunTileFix", "SsbcFix", "Dlss", "DlssPreset",
+        "DlssJitterSign", "MaxFramesQueuedAhead", "TerrainReadbackHold", "Smaa", "VrSharpen", "VrSharpenLimit", "Vignette", "HudPerEye",
+        "HudDistanceM", "NvgLensCut", "NvgLensView", "ThermalFill", "ThermalMode", "ThermalOwnCool", "ThermalOwnDist", "ThermalOwnKeep",
+        "ThermalOwnScope", "NvgLensSwapEyes", "NvgStencilBit", "NvgLearn", "NvgLearnNow", "LogGpuTime", "CullTrace", "RefreshTerrainTiles",
+        "SaveThermalShaderFiles", "HudDrawDumps", "PhoenixCensus", "PhoenixCensusDelayed", "ProjectorCrashFix", "GlassNearMode", "GlassNearDist",
+        "GlassNearFade", "GlassScope", "GlassLitOnly"};
+    for (const char* g : kGroups)
+        if (strcmp(e.group, g) == 0)
+            return true;
+    for (const char* k : kKeys)
+        if (strcmp(e.key, k) == 0)
+            return true;
+    return strncmp(e.key, "VrHudGameHud", 12) == 0; // (the game HUD screens' rows: masked, VrHudGameHudOn)
+}
+} // namespace
+
 bool EntryVisible(int i)
 {
     if (i < 0 || i >= kEntryCount)
         return false;
     const Entry& e = kEntries[i];
+    // VULKAN HOST (above): the Direct3D 11 rows hidden in GRB_vulkan.exe (the method row's note says "Vulkan build: AER only").
+    if (VulkanHost() && Direct3D11OnlyRow(e))
+        return false;
     // RESOLUTION FROM STEAMVR'S REQUEST (2026-12-23, settings.h): Render scale is the fallback only -- hidden, its ini key kept.
     if (strcmp(e.key, "RenderScale") == 0)
         return false;
@@ -2105,16 +2144,17 @@ bool EntryVisible(int i)
             return kVrHudCompass;
         // MARKER CATEGORIES (2026-12-16 evening): with the compass or the wrist screen's Markers page (both use them).
         // (2026-12-23, GAME HUD SCREENS: in that mode the Markers page is the game HUD cycle's last one)
+        // (VULKAN HOST, 2026-12-30: the mode in force, VrHudGameHudOn -- the game HUD screens are masked in GRB_vulkan.exe)
         if (strncmp(e.key, "VrHudMarkers", 12) == 0)
-            return kVrHudCompass || (kVrHudWrist && (kVrHudGameHud ? kVrHudGameHudPageOn[7] : kVrHudWristPageOn[2]));
+            return kVrHudCompass || (kVrHudWrist && (VrHudGameHudOn() ? kVrHudGameHudPageOn[7] : kVrHudWristPageOn[2]));
         // GAME HUD SCREENS + PHONE SCREEN (2026-12-23): with the wrist screen; the game HUD's rows with it on, the mod's own page rows
         // only with it off (they are its fallback); the phone's offsets with the phone on.
         if (strncmp(e.key, "VrHudGameHud", 12) == 0)
-            return kVrHudWrist && (strcmp(e.key, "VrHudGameHud") == 0 || kVrHudGameHud);
+            return kVrHudWrist && (strcmp(e.key, "VrHudGameHud") == 0 || VrHudGameHudOn()); // (VULKAN HOST: hidden above anyway)
         if (strncmp(e.key, "PhoneScreen", 11) == 0)
             return kVrHudWrist && (strcmp(e.key, "PhoneScreen") == 0 || kPhoneScreen);
         if (strncmp(e.key, "VrHudWristPage", 14) == 0)
-            return kVrHudWrist && !kVrHudGameHud;
+            return kVrHudWrist && !VrHudGameHudOn(); // (VULKAN HOST: the mod's own pages are the wrist screen there)
         // WRIST SCREEN (2026-12-16): its rows only while it is on; the page swap's tuning rows only with "Page swap" on.
         if (strncmp(e.key, "VrHudWrist", 10) == 0 && strcmp(e.key, "VrHudWrist") != 0)
             return kVrHudWrist && (strncmp(e.key, "VrHudWristGrab", 14) != 0 || strcmp(e.key, "VrHudWristGrab") == 0 || kVrHudWristGrab);
@@ -2739,6 +2779,21 @@ void Load()
     // window-rect hooks, hooks.cpp). Latched like the scale itself: the method's effect on the buffer applies from the launch it is
     // loaded at; a live switch keeps the session's buffer.
     gActiveStereoMethod = (kStereoMethod == 0 || kStereoMethod == kStereoMethodFrameSeq || kStereoMethod == kStereoMethodFrameSeqBoth) ? kStereoMethod : 0;
+    // VULKAN HOST (settings.h VulkanHost, feature/vulkan 2026-12-30; module_gating.md 2.4): "Stereo" (3) is latched as AER (2) there --
+    // its right eye is found among Direct3D 11 textures -- and every AER-keyed subsystem (AerOn, FrameSeqWanted, the eye-sized buffer)
+    // follows the latch. kStereoMethod keeps the user's value (saved as it is; back in GRB.exe it is "Stereo" again). The method row's
+    // note says what this build runs (stereo.cpp's set-up note adds the eye size).
+    if (VulkanHost())
+    {
+        const int asked = gActiveStereoMethod;
+        gActiveStereoMethod = StereoMethodForHost(gActiveStereoMethod);
+        snprintf(gStereoMethodNote, sizeof(gStereoMethodNote), "Vulkan build: AER only; the Direct3D 11 features are off");
+        if (asked != gActiveStereoMethod)
+            BPVR_LOG("settings: Stereo method %s runs as %s in the Vulkan build (its right eye is found among Direct3D 11 textures); the "
+                     "setting itself is kept",
+                     kStereoMethodNames[std::clamp(asked, 0, kStereoMethodFrameSeqBoth)],
+                     kStereoMethodNames[std::clamp(gActiveStereoMethod, 0, kStereoMethodFrameSeqBoth)]);
+    }
     // (2026-12-23, RESOLUTION FROM STEAMVR'S REQUEST, settings.h: the swap chain's size is no longer worked out here -- hooks.cpp
     // LatchBufferSize sizes it from SteamVR's per-eye request when the swap chain is made, latched for the session. Before:
     // gActiveRenderScale = the render scale, and frame-sequential's gFseqScaleX / Y = width x scale / 2, height x scale -- both are
@@ -3169,7 +3224,8 @@ void RestartReasons(char* out, size_t size)
             snprintf(out + len, size - len, "%s%s", len ? "; " : "", what);
     };
     char tmp[96];
-    if (kStereoMethod != gActiveStereoMethod)
+    // (VULKAN HOST: as the method runs in this host -- a kept "Stereo" runs as AER there, nothing to restart for; GRB.exe: the value)
+    if (StereoMethodForHost(kStereoMethod) != gActiveStereoMethod)
     {
         snprintf(tmp, sizeof(tmp), "Stereo method -> %s", kStereoMethodNames[std::clamp(kStereoMethod, 0, kStereoMethodFrameSeqBoth)]);
         add(tmp);

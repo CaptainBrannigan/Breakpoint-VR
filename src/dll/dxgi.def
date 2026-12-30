@@ -1,7 +1,17 @@
 LIBRARY dxgi
+; Breakpoint VR (feature/vulkan, 2026-12-30): ONE DLL with two names -- shipped as dxgi.dll (GRB.exe, DX11) and as dinput8.dll
+; (GRB_vulkan.exe; build.ps1 copies it); dllmain.cpp's role switch decides which copy is active, every other copy only forwards.
+; dxgi.dll's 5 exports, then dinput8.dll's 6 (System32 dinput8.dll 10.0.26100.1's list; the COM four PRIVATE: kept out of the
+; import library, as for every COM server).
 EXPORTS
 CreateDXGIFactory
 CreateDXGIFactory1
 CreateDXGIFactory2
 DXGIDeclareAdapterRemovalSupport
 DXGIGetDebugInterface1
+DirectInput8Create
+DllCanUnloadNow PRIVATE
+DllGetClassObject PRIVATE
+DllRegisterServer PRIVATE
+DllUnregisterServer PRIVATE
+GetdfDIJoystick

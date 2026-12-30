@@ -13,6 +13,11 @@ struct ID3D11Device;
 struct ID3D11DeviceContext;
 struct ID3D11Texture2D;
 
+namespace bpvr::vkhost {
+struct PublishContext; // vkshared.h (VULKAN HOST: the Vulkan types stay out of this header)
+struct DeviceInfo;
+}
+
 namespace bpvr::vr {
 
 void Start();                  // once, from the DLL's init thread
@@ -210,5 +215,25 @@ int TakeFrameSeqUnusable();
 // the left eye and the frame isn't shown; after 30 such frames in a row TakeSecondImageUnusable says so (stereo.cpp then sets up
 // frame-sequential one eye a frame for the session).
 bool BeginBothEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Texture2D* backBuffer, const FrameStamp& stamp);
+
+// ---- VULKAN HOST (GRB_vulkan.exe; feature/vulkan, 2026-12-30; analysis\vulkan\handoff.md design (A)) ----
+// The worker side above is unchanged; these are the game side's Vulkan twins. The hand-off slots are made by the same ClaimSlotLocked
+// on a mod-owned D3D11 "slot device" on the game's GPU (the DXGI adapter with the Vulkan device's LUID), imported into the game's
+// VkDevice (KMT handles, dedicated allocations) and written by copies recorded into the present detour's command buffer.
+// vkhost.cpp's vkQueuePresentKHR detour (the game's present thread, inside its graphics-queue lock), when hooks::VulkanFrameBegin hands
+// the frame over: PublishEyes' decision tree -- a frame-sequential eye into the AER eye image, a matched pair into one slot's two
+// textures (with the window copy-back of the left eye when the swapchain has TRANSFER_DST), a flat or two-view frame into one slot --
+// recorded into ctx.cb; ctx.keyed lists the slot memories written (the submit acquires them at key 0 and releases them to key 1). True =
+// something was recorded. Never waits, but for the hook's own fences before a remake of the slot imports or the eye image. Stereo
+// method 3 (both eyes a frame) has no Vulkan twin yet: its frames count as frames without a right eye (BeginBothEyes' 30-frame rule),
+// so stereo.cpp falls back to one eye a frame through TakeSecondImageUnusable.
+bool PublishEyesVk(vkhost::PublishContext& ctx, const FrameStamp& stamp);
+// Right after that submit (submitted = it went in), or instead of it (false): the slot claimed this frame goes Published (its keys
+// released to 1 by the submit) or back to Free, and the eye image's new content counts only now -- the end of PublishFrame /
+// PublishFramePair. A no-op when nothing was claimed.
+void CommitPublishVk(bool submitted);
+// The hand-off's Vulkan objects (the slot imports, the AER eye image) freed; the caller has waited for the hook's submits. (Nothing
+// calls it today: the game never destroys its device -- entry_interception.md 2.2.)
+void ReleaseVulkan(const vkhost::DeviceInfo& dev);
 
 } // namespace bpvr::vr

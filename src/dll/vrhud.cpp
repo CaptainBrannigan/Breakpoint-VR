@@ -1918,7 +1918,9 @@ void ThreadProc()
         bool wristLooked = false;
         float wristLookDeg = -1.0f;
         // GAME HUD SCREENS (2026-12-23): the game's own HUD on the wrist screen (panel kGameHud below); its page and place in the cycle.
-        const bool gameMode = settings::kVrHudGameHud;
+        // (VULKAN HOST, feature/vulkan 2026-12-30; settings.h VrHudGameHudOn: masked in GRB_vulkan.exe -- its pictures come from the
+        // game's Direct3D 11 device (hudcap.cpp), so there the wrist screen is the mod's own pages, as with the setting off)
+        const bool gameMode = settings::VrHudGameHudOn();
         int gamePage = -1, gamePageAt = 0, gamePageCount = 0;
         {
             const int i = kWrist;
@@ -2749,8 +2751,9 @@ void WristPanelOffset(int side, float pos[3], float rot[4], float* widthM, float
                     settings::kVrHudWristTiltDeg, settings::kVrHudWristRollDeg, side == 0 && settings::kVrHudMirrorLeft, pos, rot);
     // (2026-12-23, GAME HUD SCREENS: with the game's own HUD on, the screen is the game HUD panel -- its width and 16:9 aspect, so
     // game.cpp's page-swap box covers what is seen; the mod's Markers page in that cycle takes the same width)
-    const int spec = settings::kVrHudGameHud ? kGameHud : kWrist;
-    const float w = settings::kVrHudGameHud ? std::clamp(settings::kVrHudGameHudWidthCm * 0.01f, 0.04f, 0.30f) : std::max(0.01f, settings::kVrHudWristWidthCm * 0.01f);
+    // (VULKAN HOST, 2026-12-30: the mode in force -- VrHudGameHudOn, masked in GRB_vulkan.exe as the panel choice above)
+    const int spec = settings::VrHudGameHudOn() ? kGameHud : kWrist;
+    const float w = settings::VrHudGameHudOn() ? std::clamp(settings::kVrHudGameHudWidthCm * 0.01f, 0.04f, 0.30f) : std::max(0.01f, settings::kVrHudWristWidthCm * 0.01f);
     if (widthM)
         *widthM = w;
     if (heightM)

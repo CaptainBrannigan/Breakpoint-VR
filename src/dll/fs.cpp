@@ -1,6 +1,7 @@
 #include "fs.h"
 
 #include "dlss.h"
+#include "game.h" // (VULKAN HOST, 2026-12-30: game::IsVulkanHost -- synthesis off there, Wanted)
 #include "log.h"
 #include "perf.h"
 #include "settings.h"
@@ -127,6 +128,8 @@ void NoteOff()
 {
     if (g_failed.load())
         SetNote("OFF: %s", g_failWhy);
+    else if (settings::kFrameSynthesis != 0 && game::IsVulkanHost())
+        SetNote("not in the Vulkan build yet (needs the Vulkan depth capture)"); // (VULKAN HOST, 2026-12-30: Wanted)
     else
         SetNote("off");
 }
@@ -1535,7 +1538,10 @@ void MaybeLogStats(const vr::FrameStamp& st, int view)
 bool Wanted()
 {
     // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20: Stereo method 3 hands two textures over too -- FrameSeqWanted covers both)
-    return settings::kFrameSynthesis != 0 && !g_failed.load(std::memory_order_relaxed) && !settings::FrameSeqWanted();
+    // (VULKAN HOST, 2026-12-30; analysis\vulkan\handoff.md 4.4: off in GRB_vulkan.exe -- synthesis needs the Vulkan depth capture, which
+    // doesn't exist yet: the capture is recorded at the game's TAA draw through the d3d11 hooks. So no aux slots (AuxDesc), no capture,
+    // and the worker submits the held image as with synthesis off.)
+    return settings::kFrameSynthesis != 0 && !g_failed.load(std::memory_order_relaxed) && !settings::FrameSeqWanted() && !game::IsVulkanHost();
 }
 
 bool CaptureWanted() { return Wanted() && vr::IsConnected(); }

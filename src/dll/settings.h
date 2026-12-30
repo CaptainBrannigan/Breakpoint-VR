@@ -57,6 +57,24 @@ inline bool AerChosen();
 inline int gActiveStereoMethod = 0;
 inline bool FrameSeqWanted() { return gActiveStereoMethod == kStereoMethodFrameSeq || gActiveStereoMethod == kStereoMethodFrameSeqBoth; }
 inline bool FrameSeqBothWanted() { return gActiveStereoMethod == kStereoMethodFrameSeqBoth; }
+// VULKAN HOST (feature/vulkan, 2026-12-30; analysis/vulkan/module_gating.md, entry_interception.md): this process is GRB_vulkan.exe,
+// the game's own Vulkan renderer, with the mod entered as dinput8.dll (dllmain.cpp's role switch sets it once, in DllMain, before
+// anything reads a setting; never changed). Only the engine-level mod runs there -- the frame callback, AER, head tracking, the
+// camera steer, the IK / gun / shots, the virtual pad, the SteamVR worker, the VR HUD on its own device -- with vkhost.cpp's
+// vulkan-1.dll detours handing the frames over. The Direct3D 11 layer (the DXGI Present / swap-chain hooks and every module only they
+// feed: HUD per eye, sun tiles, motion vectors per eye, the AO frustum, the NVG lens cut, glass, thermal modes / own body, SMAA, VR
+// sharpening, DLSS, VRS, frame synthesis, the scope view / render, the GPU read-back fixes, the game HUD capture, the GPU time log) is
+// never installed. The settings engine-level code would still act on for nothing are MASKED where they are used, never written (the
+// THIRD PERSON rule below: back in GRB.exe every value is the user's own): Stereo method "Stereo" runs as AER (StereoMethodForHost),
+// the scope render, "Screens: the game's own HUD" (VrHudGameHudOn), the faked lens thermal, the AER world-marker fix, the headlight
+// null skip and the reticle reader are off; the dashboard hides the Direct3D 11 rows (settings.cpp EntryVisible).
+inline bool gVulkanHost = false;
+inline bool VulkanHost() { return gVulkanHost; }
+// The method a "Stereo method" value runs as in this host: in the Vulkan host "Stereo" (3) -> AER (2) -- its right eye is our second
+// output's image found among the game's Direct3D 11 textures (stereo.cpp FindSecondImage, vr::BeginBothEyes), which a Vulkan renderer
+// doesn't have (the session would make O2, then drop to one eye a frame after 30 frames without a right eye); GRB.exe: the value
+// itself. Load latches it; the "restart to switch" checks (stereo.cpp, RestartReasons) compare with it, so a kept 3 asks for no restart.
+inline int StereoMethodForHost(int m) { return gVulkanHost && m == kStereoMethodFrameSeqBoth ? kStereoMethodFrameSeq : m; }
 // (stereo.cpp SetupFrameSeqLocked) Stereo method 3 set up as 2 -- one eye a frame -- because our second output or its image isn't
 // usable this session: AerOn() follows it.
 inline bool gFseqBothFallback = false;
@@ -1324,6 +1342,11 @@ inline int kVrHudWristGrabPriority = 8;
 //    saved page kept). Markers and the RB menu page always count as content. hudcap.cpp logs once which elements feed each page.
 constexpr int kGameHudPages = 9;
 inline bool kVrHudGameHud = true;
+// (VULKAN HOST, feature/vulkan 2026-12-30; module_gating.md 2.4) The game HUD screens in force: the setting, masked in GRB_vulkan.exe
+// -- the pictures are captured and replayed on the game's Direct3D 11 device (hudcap.cpp, fed by hudeye.cpp's draw hooks), so there
+// the panel would wait for frames that never come and the wrist screen would show its empty plate instead of the mod's own pages.
+// Read this, not kVrHudGameHud, wherever the mode is chosen (vrhud.cpp, settings.cpp EntryVisible; hudsrc.cpp's wrist page reads).
+inline bool VrHudGameHudOn() { return kVrHudGameHud && !gVulkanHost; }
 inline int kVrHudGameHudPage = 0;
 inline const char* const kGameHudPageNames[kGameHudPages] = {"Weapon + items (bottom right)", "Status (bottom left)", "Objectives (top left)",
                                                              "Compass (top)", "Top right", "Prompts (bottom centre)", "Whole HUD",

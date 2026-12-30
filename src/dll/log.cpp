@@ -142,7 +142,12 @@ BOOL CALLBACK OpenLog(PINIT_ONCE, PVOID, PVOID*)
                          (ca.nFileSizeHigh != 0 || ca.nFileSizeLow != 0);
     const bool realSession = GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &fa) &&
                              (fa.nFileSizeHigh != 0 || fa.nFileSizeLow >= 256u * 1024u || crashed);
-    if (realSession && _stricmp(name ? name + 1 : exe, "GRB.exe") == 0)
+    // (VULKAN HOST, feature/vulkan 2026-12-30: GRB_vulkan.exe is the game itself too -- the mod entered as dinput8.dll there. One
+    // bpvr.log for both: whichever exe runs next keeps the last session as bpvr_prev.log. A copy that isn't the active one -- the
+    // dxgi.dll copy the Vulkan build's GPU survey loads, the dinput8.dll copy GRB.exe imports, a launcher's -- never logs at all
+    // (dllmain.cpp's role switch), so it never gets here.)
+    const char* exeName = name ? name + 1 : exe;
+    if (realSession && (_stricmp(exeName, "GRB.exe") == 0 || _stricmp(exeName, "GRB_vulkan.exe") == 0))
         MoveFileExA(path.c_str(), (ModuleFolder() + "bpvr_prev.log").c_str(), MOVEFILE_REPLACE_EXISTING);
     g_file = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     g_wake = CreateEventA(nullptr, FALSE, FALSE, nullptr);
