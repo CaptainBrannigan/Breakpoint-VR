@@ -7036,11 +7036,15 @@ void FrameUpdate()
     // FRAME-SEQUENTIAL (2026-12-19 review: no fallback when the right-eye textures are missing -- stereo stayed "on" with nothing
     // reaching SteamVR): the right-eye hand-off textures failed (vr_runtime.cpp) -- frame-sequential off until the method is changed
     // (SetupFrameSeqLocked refuses while g_fseqOff), stereo flat with an error line, never a frozen headset image.
+    // (verify round, 2026-12-30, vr_runtime_review.md: code 3 = the Vulkan host's hand-off failed -- no adapter or slot device, the slot
+    // imports, the AER eye image, no DXGI format; vr_runtime.cpp's Vulkan twins say which in the error line before. It used to read as 1,
+    // "could not be made (restart the game to retry)". GRB.exe never stores 3: its texts as before.)
     if (const int bad = vr::TakeFrameSeqUnusable())
         if (settings::FrameSeqWanted() && !g_fseqOff)
         {
-            g_fseqOff = bad == 2 ? "the right-eye textures could not be opened on the SteamVR worker's device (restart the game to retry)"
-                                 : "the right-eye textures could not be made (restart the game to retry)";
+            g_fseqOff = bad == 3   ? "the Vulkan hand-off is unavailable this session (see the error line before)"
+                        : bad == 2 ? "the right-eye textures could not be opened on the SteamVR worker's device (restart the game to retry)"
+                                   : "the right-eye textures could not be made (restart the game to retry)";
             BPVR_ERROR("frame-sequential off: %s -- stereo flat", g_fseqOff);
             if (g_setup && g_setupFseq)
             {

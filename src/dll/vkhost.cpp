@@ -107,6 +107,15 @@ HookSpec g_hooks[] = {
 };
 constexpr int kHookCount = static_cast<int>(sizeof(g_hooks) / sizeof(g_hooks[0]));
 
+// (verify round, 2026-12-30) The detour is created and enabled (InstallEarly's outcome).
+bool HookOn(const void* detour)
+{
+    for (const HookSpec& h : g_hooks)
+        if (h.detour == detour)
+            return h.created == MH_OK && h.enabled == MH_OK;
+    return false;
+}
+
 void (*g_onFirstInstance)() = nullptr;
 std::once_flag g_firstInstance;
 MH_STATUS g_mhInit = MH_UNKNOWN;
@@ -145,6 +154,40 @@ int g_queueCount = 0;
 // ---- the eye-sized buffer (render_size.md 3.2) ----
 std::atomic<VkSurfaceKHR> g_gameSurface{VK_NULL_HANDLE}; // the surface of the caps calls at the three game sites: the window's
 std::atomic<bool> g_sizeLatched{false};
+// (verify round, 2026-12-30; vkhost review 1-3, integration review D2 / D3) The eye-sized answer is a scheme of five detours and hooks.cpp's
+// engine window-size filter: the caps lie, the scaled swapchain (create / destroy), the SUBOPTIMAL mapping (acquire, present) and the
+// GetClientRect filter must ALL be in force, or the engine recreates its swapchain every frame (render_size.md 2.3 'lieonly' /
+// 'scalednomap': 150 recreations in 150 frames, nothing shown). g_eyeSizeAllowed: the five detours enabled (InstallEarly, final: a hook
+// that failed there is queued off, so no later MH_ApplyQueued enables it behind this flag). g_recordSwapchains: create AND destroy
+// enabled -- else the records aren't kept (a destroy unseen would leave a stale record whose handle a new swapchain can reuse).
+// g_eyeSizeRevoked: the eye-sized answer withdrawn for the session (RevokeEyeSize) -- the caps are real from then on.
+std::atomic<bool> g_eyeSizeAllowed{false};
+std::atomic<bool> g_recordSwapchains{false};
+std::atomic<bool> g_eyeSizeRevoked{false};
+// The circuit breaker (vkhost review 1: an implicit layer that rebuilds the create info and drops the scaling struct -- the create
+// succeeds, and every present of the unscaled, mismatched IMMEDIATE swapchain is VK_ERROR_OUT_OF_DATE_KHR; a scaled one returns SUBOPTIMAL
+// (IMMEDIATE) or SUCCESS (FIFO), measured). The engine recreates after each OUT_OF_DATE, so every swapchain of that storm is presented
+// ONCE: the count runs across the scaled swapchains, from the session's first scaled present until one comes back SUCCESS / SUBOPTIMAL
+// (then the scaling demonstrably reaches the driver and the breaker is off for good). Present thread only (inside the game's queue lock).
+constexpr int kScaledOutOfDateLimit = 3;
+int g_scaledOutOfDate = 0;
+bool g_scaledProven = false;
+
+// The eye-sized answer withdrawn for the session, once: the caps detour answers the real caps from here on (the engine's next caps read
+// sizes its output and swapchain to the window: one recreation, then its per-frame check matches again), vkhost::SizeLatched() false
+// (hooks.cpp's GetClientRect filter passes the real rect), and hooks::VulkanBufferSizeWithdrawn puts gBufScaleX / Y back to 1. Order:
+// the flag first, SizeLatched second -- a caps call racing it (HookedGetSurfaceCaps) stores SizeLatched before it re-reads the flag, so
+// whichever thread stores last, SizeLatched ends false. Never called with g_mutex held (hooks' size lock is taken inside).
+void RevokeEyeSize(const char* why)
+{
+    if (g_eyeSizeRevoked.exchange(true))
+        return;
+    g_sizeLatched.store(false);
+    hooks::VulkanBufferSizeWithdrawn();
+    BPVR_ERROR("Vulkan host: the eye-sized buffer is off for this session -- %s: the game renders at the window's own size (the swapchain "
+               "is made again once at the real size)",
+               why);
+}
 // PRESENT SCALING on the game's window surface, checked once per surface (render_size.md 2.2: every scaling and gravity supported on
 // this machine, scaled extent 1x1..0xFFFFFFFE, all present modes). Under g_mutex.
 struct ScalingCheck
@@ -300,7 +343,10 @@ bool QueueFamilyOf(VkQueue queue, uint32_t* family)
 }
 
 // ---- the first vkCreateInstance: the mod's init, then the report of what DllMain installed ----
-void ReportInstall()
+// (verify round, 2026-12-30, integration D6: written once -- vkhost::ReportInstall, below, lets dllmain.cpp's DirectInput8Create-first start
+// write it too, the session that needs it most)
+std::once_flag g_installReported;
+void WriteInstallReport()
 {
     int created = 0, enabled = 0;
     char failed[400] = "";
@@ -348,13 +394,18 @@ void ReportInstall()
     }
     BPVR_LOG("Vulkan host: the game's import slots: %d of %d hold the vulkan-1.dll export (its calls reach the detours)%s%s", match, kHookCount,
              missed[0] ? " -- NOT: " : "", missed);
+    // (verify round, 2026-12-30: the eye-sized buffer's gate -- g_eyeSizeAllowed / g_recordSwapchains, above -- said when it is closed)
+    if (!g_eyeSizeAllowed.load())
+        BPVR_ERROR("Vulkan host: the eye-sized buffer stays off this session -- it needs the detours on the surface caps, vkCreateSwapchainKHR, "
+                   "vkDestroySwapchainKHR, vkAcquireNextImageKHR and vkQueuePresentKHR all enabled (the NOT: list above)%s",
+                   g_recordSwapchains.load() ? "" : "; the game's swapchains aren't recorded either (no hand-off)");
 }
 
 void FirstInstance()
 {
     if (g_onFirstInstance)
         g_onFirstInstance(); // the mod's init (dllmain.cpp): log, settings, crash log, the build check, InitThread
-    ReportInstall();
+    std::call_once(g_installReported, WriteInstallReport);
 }
 
 std::vector<VkExtensionProperties> InstanceExtensions()
@@ -402,7 +453,9 @@ VkResult VKAPI_CALL HookedCreateInstance(const VkInstanceCreateInfo* ci, const V
         ext.Want(available, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
         ext.Want(available, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME);
     }
-    bool caps2 = ext.Want(available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    // (verify round, 2026-12-30, e2e N2: both depend on VK_KHR_surface -- added only when the game's list holds it, as the real game's
+    // always does, vk+459C908; an instance without it got both in the e2e role run R7, which a validation layer would refuse)
+    bool caps2 = ext.Has(VK_KHR_SURFACE_EXTENSION_NAME) && ext.Want(available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     int maint = 0;
     if (caps2)
         maint = ext.Want(available, VK_KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME) ? 1 : ext.Want(available, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME) ? 2 : 0;
@@ -633,6 +686,35 @@ void VKAPI_CALL HookedGetDeviceQueue(VkDevice device, uint32_t family, uint32_t 
 }
 
 // ---- vkGetPhysicalDeviceSurfaceCapabilitiesKHR: the eye-sized buffer (render_size.md 3.2 step 2) ----
+// One present mode's scaling on the surface (caps2 + VkSurfacePresentModeKHR), under g_mutex: STRETCH with MIN gravity on both axes; the
+// mode's scaled extent narrows *minScaled / *maxScaled. *got = what the driver answered (for the log). (verify round, 2026-12-30: a function
+// of its own, for HookedCreateSwapchain's check of the mode it is actually asked for too -- ScalingUsableLocked's loop unchanged through it)
+bool ScalingForModeLocked(VkPhysicalDevice phys, VkSurfaceKHR surface, VkPresentModeKHR mode, VkExtent2D* minScaled, VkExtent2D* maxScaled,
+                          VkSurfacePresentScalingCapabilitiesKHR* got)
+{
+    VkSurfacePresentModeKHR pm{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR};
+    pm.presentMode = mode;
+    VkPhysicalDeviceSurfaceInfo2KHR info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
+    info.pNext = &pm;
+    info.surface = surface;
+    VkSurfacePresentScalingCapabilitiesKHR sc{VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR};
+    VkSurfaceCapabilities2KHR caps2{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
+    caps2.pNext = &sc;
+    const VkResult r = g_ifn.surfaceCaps2 ? g_ifn.surfaceCaps2(phys, &info, &caps2) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (got)
+        *got = sc;
+    if (sc.minScaledImageExtent.width > minScaled->width)
+        minScaled->width = sc.minScaledImageExtent.width;
+    if (sc.minScaledImageExtent.height > minScaled->height)
+        minScaled->height = sc.minScaledImageExtent.height;
+    if (sc.maxScaledImageExtent.width < maxScaled->width)
+        maxScaled->width = sc.maxScaledImageExtent.width;
+    if (sc.maxScaledImageExtent.height < maxScaled->height)
+        maxScaled->height = sc.maxScaledImageExtent.height;
+    return r == VK_SUCCESS && (sc.supportedPresentScaling & VK_PRESENT_SCALING_STRETCH_BIT_KHR) &&
+           (sc.supportedPresentGravityX & VK_PRESENT_GRAVITY_MIN_BIT_KHR) && (sc.supportedPresentGravityY & VK_PRESENT_GRAVITY_MIN_BIT_KHR);
+}
+
 // PRESENT SCALING on the game's surface, under g_mutex: for the present mode the game will use (vk+2B4EA0: IMMEDIATE when offered, else
 // FIFO_RELAXED, else FIFO -- written once) and for FIFO, STRETCH with MIN gravity on both axes.
 bool ScalingUsableLocked(VkPhysicalDevice phys, VkSurfaceKHR surface, VkExtent2D* minScaled, VkExtent2D* maxScaled)
@@ -665,28 +747,11 @@ bool ScalingUsableLocked(VkPhysicalDevice phys, VkSurfaceKHR surface, VkExtent2D
         {
             if (k == 1 && check[1] == check[0])
                 break;
-            VkSurfacePresentModeKHR pm{VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_KHR};
-            pm.presentMode = check[k];
-            VkPhysicalDeviceSurfaceInfo2KHR info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR};
-            info.pNext = &pm;
-            info.surface = surface;
             VkSurfacePresentScalingCapabilitiesKHR sc{VK_STRUCTURE_TYPE_SURFACE_PRESENT_SCALING_CAPABILITIES_KHR};
-            VkSurfaceCapabilities2KHR caps2{VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR};
-            caps2.pNext = &sc;
-            const VkResult r = g_ifn.surfaceCaps2(phys, &info, &caps2);
+            s.ok = ScalingForModeLocked(phys, surface, check[k], &s.minScaled, &s.maxScaled, &sc);
             scalingBits = sc.supportedPresentScaling;
             gravityX = sc.supportedPresentGravityX;
             gravityY = sc.supportedPresentGravityY;
-            s.ok = r == VK_SUCCESS && (sc.supportedPresentScaling & VK_PRESENT_SCALING_STRETCH_BIT_KHR) &&
-                   (sc.supportedPresentGravityX & VK_PRESENT_GRAVITY_MIN_BIT_KHR) && (sc.supportedPresentGravityY & VK_PRESENT_GRAVITY_MIN_BIT_KHR);
-            if (sc.minScaledImageExtent.width > s.minScaled.width)
-                s.minScaled.width = sc.minScaledImageExtent.width;
-            if (sc.minScaledImageExtent.height > s.minScaled.height)
-                s.minScaled.height = sc.minScaledImageExtent.height;
-            if (sc.maxScaledImageExtent.width < s.maxScaled.width)
-                s.maxScaled.width = sc.maxScaledImageExtent.width;
-            if (sc.maxScaledImageExtent.height < s.maxScaled.height)
-                s.maxScaled.height = sc.maxScaledImageExtent.height;
         }
         BPVR_LOG("Vulkan host: present scaling on the game's window surface %p: present modes %s, the game presents %d; STRETCH + MIN gravity %s "
                  "(scaling 0x%X, gravity 0x%X / 0x%X, scaled extent %ux%u..%ux%u)",
@@ -696,6 +761,33 @@ bool ScalingUsableLocked(VkPhysicalDevice phys, VkSurfaceKHR surface, VkExtent2D
     *minScaled = s.minScaled;
     *maxScaled = s.maxScaled;
     return s.ok;
+}
+
+// (verify round, 2026-12-30, vkhost review 6) Present scaling for the swapchain the game actually asks for, under g_mutex: covered by the
+// check above when its present mode is the predicted one or FIFO on the checked surface; any other mode (or surface) is asked about
+// first -- the scaling behaviour must be supported for THAT mode (VUID-VkSwapchainPresentScalingCreateInfoKHR-scalingBehavior-07770), and
+// a refusal would lead into the refused-create path below. Plus the extent inside that mode's scaled extent.
+bool ScalingCoversLocked(VkPhysicalDevice phys, VkSurfaceKHR surface, VkPresentModeKHR mode, VkExtent2D extent)
+{
+    const ScalingCheck& s = g_scaling;
+    VkExtent2D minScaled = s.minScaled, maxScaled = s.maxScaled;
+    bool ok = false;
+    if (s.surface == surface && (mode == s.gameMode || mode == VK_PRESENT_MODE_FIFO_KHR))
+        ok = s.ok;
+    else
+    {
+        minScaled = VkExtent2D{1, 1};
+        maxScaled = VkExtent2D{0xFFFFFFFFu, 0xFFFFFFFFu};
+        ok = ScalingForModeLocked(phys, surface, mode, &minScaled, &maxScaled, nullptr);
+        static int lines = 0;
+        if (lines++ < 4)
+            BPVR_LOG("Vulkan host: the game's swapchain asks present mode %d on surface %p -- not what the scaling check covered (mode %d on %p): "
+                     "STRETCH + MIN gravity for it %s (scaled extent %ux%u..%ux%u)",
+                     static_cast<int>(mode), static_cast<void*>(surface), static_cast<int>(s.gameMode), static_cast<void*>(s.surface),
+                     ok ? "supported" : "NOT SUPPORTED", minScaled.width, minScaled.height, maxScaled.width, maxScaled.height);
+    }
+    return ok && extent.width >= minScaled.width && extent.height >= minScaled.height && extent.width <= maxScaled.width &&
+           extent.height <= maxScaled.height;
 }
 
 // The engine sizes its window output, views, UI and swapchain from currentExtent (no GetClientRect sizing in this build: render_size.md
@@ -717,9 +809,13 @@ VkResult VKAPI_CALL HookedGetSurfaceCaps(VkPhysicalDevice phys, VkSurfaceKHR sur
     const VkExtent2D real = caps->currentExtent;
     if (!real.width || !real.height || real.width == 0xFFFFFFFFu)
         return r;
+    // (verify round, 2026-12-30, vkhost review 1: withdrawn for the session -- the real caps, like "not usable")
+    if (g_eyeSizeRevoked.load())
+        return r;
     VkExtent2D minScaled{}, maxScaled{};
     bool usable = false;
-    if (g_active.load(std::memory_order_acquire) && g_dev.presentScaling)
+    // (verify round, 2026-12-30, vkhost review 2: only with every detour the scheme needs enabled -- g_eyeSizeAllowed, above)
+    if (g_eyeSizeAllowed.load() && g_active.load(std::memory_order_acquire) && g_dev.presentScaling)
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         usable = ScalingUsableLocked(phys, surface, &minScaled, &maxScaled);
@@ -730,31 +826,57 @@ VkResult VKAPI_CALL HookedGetSurfaceCaps(VkPhysicalDevice phys, VkSurfaceKHR sur
         if (!logged)
         {
             logged = true;
-            BPVR_ERROR("Vulkan host: present scaling isn't usable on the game's window surface (device %s): the game renders at the window's "
-                       "%ux%u, not SteamVR's eye size -- the proxy-image fallback (render_size.md 3.3) isn't built yet",
-                       g_active.load() ? (g_dev.presentScaling ? "has swapchain_maintenance1, the surface refuses STRETCH" : "without swapchain_maintenance1")
-                                       : "not recorded",
+            BPVR_ERROR("Vulkan host: present scaling isn't usable on the game's window surface (%s): the game renders at the window's %ux%u, not "
+                       "SteamVR's eye size -- the proxy-image fallback (render_size.md 3.3) isn't built yet",
+                       !g_eyeSizeAllowed.load() ? "the detours it needs aren't all enabled -- the install report's NOT: list"
+                       : !g_active.load()       ? "the game's device not recorded"
+                       : g_dev.presentScaling   ? "the device has swapchain_maintenance1, the surface refuses STRETCH"
+                                                : "the device without swapchain_maintenance1",
                        real.width, real.height);
         }
+        // (verify round, integration D3: after an accepted answer -- a new surface refusing it -- the window-size filter would keep
+        // answering the eye size against the real caps here: the engine's per-frame check differs every frame. Withdrawn instead.)
+        if (g_sizeLatched.load())
+            RevokeEyeSize("present scaling isn't usable on the game's window surface any more (a new surface)");
         return r;
     }
     uint32_t w = 0, h = 0;
     if (!hooks::VulkanBufferSize(real.width, real.height, &w, &h) || !w || !h)
+        return r; // (nothing stored: refused by hooks.cpp, which says why -- exclusive fullscreen at launch, no window-size filter, withdrawn
+                  // -- or a client area under 2 pixels, which is transient: no reason to withdraw for the session)
+    // (verify round, 2026-12-30; vkhost review 2, integration D2) hooks.cpp's engine window-size filter must answer the same size, or the
+    // engine's per-frame check vk+2DD970 differs every frame (flush, caps re-read, the swapchain recreated at every acquire). Read again
+    // after VulkanBufferSize's answer (it refuses without the filter itself, after one retry; its first call waits for SteamVR's size), so
+    // the filter's install -- on the game's thread at its first vkCreateInstance, InstallEngineWindowFilterEarly -- is final by then. Off:
+    // no lie, the answer withdrawn for the session (VulkanBufferSizeWithdrawn undoes its stores).
+    if (!hooks::EngineWindowFilterOn())
+    {
+        RevokeEyeSize("the engine's window-size filter isn't in force (GetClientRect through the game's import slot vk+4544E60 not hooked): "
+                      "the engine would recreate its swapchain every frame");
         return r;
+    }
     if ((w != real.width || h != real.height) &&
         (w < minScaled.width || h < minScaled.height || w > maxScaled.width || h > maxScaled.height))
     {
-        static bool logged = false;
-        if (!logged)
-        {
-            logged = true;
-            BPVR_ERROR("Vulkan host: the eye-sized buffer %ux%u is outside the surface's scaled extent %ux%u..%ux%u: the window's %ux%u is kept",
-                       w, h, minScaled.width, minScaled.height, maxScaled.width, maxScaled.height, real.width, real.height);
-        }
+        // (verify round, vkhost review 3 / integration D3: VulkanBufferSize has stored the buffer's scales already -- withdrawn, so
+        // gBufScaleX / Y don't claim an eye-sized buffer while the engine renders at the window's size)
+        char why[200];
+        snprintf(why, sizeof(why), "the eye-sized buffer %ux%u is outside the surface's scaled extent %ux%u..%ux%u (the window %ux%u)", w, h,
+                 minScaled.width, minScaled.height, maxScaled.width, maxScaled.height, real.width, real.height);
+        RevokeEyeSize(why);
+        return r;
+    }
+    g_sizeLatched.store(true);
+    // (verify round: withdrawn on another thread meanwhile -- the present's circuit breaker, a refused swapchain. SizeLatched is stored
+    // BEFORE this read, the revocation's flag before its own store of SizeLatched: whichever comes last, SizeLatched ends false, and the
+    // buffer's scales are withdrawn again here in case VulkanBufferSize stored them after the revocation did. The real caps, then.)
+    if (g_eyeSizeRevoked.load())
+    {
+        g_sizeLatched.store(false);
+        hooks::VulkanBufferSizeWithdrawn();
         return r;
     }
     caps->currentExtent = caps->minImageExtent = caps->maxImageExtent = VkExtent2D{w, h};
-    g_sizeLatched.store(true);
     static uint32_t lastReal[2] = {}, lastSize[2] = {};
     static int lines = 0;
     if ((real.width != lastReal[0] || real.height != lastReal[1] || w != lastSize[0] || h != lastSize[1]) && lines++ < 20)
@@ -775,11 +897,19 @@ VkResult VKAPI_CALL HookedGetSurfaceCaps(VkPhysicalDevice phys, VkSurfaceKHR sur
 // the extent isn't the surface's real currentExtent; usage + TRANSFER_SRC (the copy out; the game asks 0x11 already, vk+2BE4BB) and +
 // TRANSFER_DST (the AER window copy-back), when the surface allows them (0x9F here). Then the swapchain, its images (through the
 // mod's own unhooked vkGetSwapchainImagesKHR), format and extent are recorded. Refused: made again exactly as the game asked.
+// (verify round, 2026-12-30) Nothing of this without both the create and the destroy detour (g_recordSwapchains: an unseen destroy would
+// leave a stale record). The scaling only for a present mode the check covered (else that mode asked about first: ScalingCoversLocked) and
+// never once the eye-sized answer is withdrawn; an eye-sized request it can't cover withdraws the answer. A refused create is tried again
+// with the scaling but without the mod's usage bits, then as the game asked -- and when only that last one works after a scaled try, the
+// eye-sized answer is withdrawn (RevokeEyeSize): the game's swapchain at the lied extent without scaling is VK_ERROR_OUT_OF_DATE_KHR on
+// every IMMEDIATE present, and with the lie kept every recreate would ask for it again (render_size.md 2.3 'lieonly').
+void FreeHookObjects(GameSwapchain& sc); // (below)
+
 VkResult VKAPI_CALL HookedCreateSwapchain(VkDevice device, const VkSwapchainCreateInfoKHR* ci, const VkAllocationCallbacks* alloc,
                                           VkSwapchainKHR* out)
 {
     const bool gameCaller = InGameImage(_ReturnAddress());
-    if (!ci || !out || !g_active.load(std::memory_order_acquire) || device != g_dev.device)
+    if (!ci || !out || !g_recordSwapchains.load() || !g_active.load(std::memory_order_acquire) || device != g_dev.device)
         return g_realCreateSwapchain(device, ci, alloc, out);
     // the game's window surface: the one its caps calls named (analysed build); else (another build) whatever surface the game itself
     // makes a swapchain for
@@ -793,27 +923,74 @@ VkResult VKAPI_CALL HookedCreateSwapchain(VkDevice device, const VkSwapchainCrea
         c.imageUsage |= real.supportedUsageFlags & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     const bool mismatch = haveReal && real.currentExtent.width && real.currentExtent.width != 0xFFFFFFFFu &&
                           (ci->imageExtent.width != real.currentExtent.width || ci->imageExtent.height != real.currentExtent.height);
+    // (verify round, 2026-12-30, integration D4) Exclusive fullscreen keeps the window's size, as in DX11: hooks.cpp refuses the eye size for
+    // GRB.ini WindowMode 2 at launch, and a switch to it in the game's menu during the session shows here -- the game's
+    // VkSurfaceFullScreenExclusiveInfoEXT is APPLICATION_CONTROLLED then (DISALLOWED otherwise; render_size.md 1.3, vk+2BE400) -- on an
+    // eye-sized request. Our scaling in front of it is untested (render_size.md: the mod needs borderless or windowed): the answer is
+    // withdrawn and the swapchain made without scaling -- one OUT_OF_DATE, then the window's size.
+    const auto* fse = reinterpret_cast<const VkSurfaceFullScreenExclusiveInfoEXT*>(
+        FindInChain(ci->pNext, VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT));
+    if (mismatch && g_sizeLatched.load() && !g_eyeSizeRevoked.load() && fse && fse->fullScreenExclusive != VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT)
+    {
+        char why[160];
+        snprintf(why, sizeof(why), "the game's swapchain asks exclusive fullscreen (VkFullScreenExclusiveEXT %d) -- use borderless or windowed",
+                 static_cast<int>(fse->fullScreenExclusive));
+        RevokeEyeSize(why);
+    }
     VkSwapchainPresentScalingCreateInfoKHR scaling{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR};
     bool scaled = false;
-    if (mismatch && g_dev.presentScaling && !FindInChain(ci->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR))
+    if (mismatch && g_dev.presentScaling && !g_eyeSizeRevoked.load() &&
+        !FindInChain(ci->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_KHR))
     {
-        scaling.pNext = ci->pNext;
-        scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_KHR;
-        scaling.presentGravityX = VK_PRESENT_GRAVITY_MIN_BIT_KHR;
-        scaling.presentGravityY = VK_PRESENT_GRAVITY_MIN_BIT_KHR;
-        c.pNext = &scaling;
-        scaled = true;
+        bool covered = false;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            covered = ScalingCoversLocked(g_dev.physical, ci->surface, ci->presentMode, ci->imageExtent);
+        }
+        if (covered)
+        {
+            scaling.pNext = ci->pNext;
+            scaling.scalingBehavior = VK_PRESENT_SCALING_STRETCH_BIT_KHR;
+            scaling.presentGravityX = VK_PRESENT_GRAVITY_MIN_BIT_KHR;
+            scaling.presentGravityY = VK_PRESENT_GRAVITY_MIN_BIT_KHR;
+            c.pNext = &scaling;
+            scaled = true;
+        }
+        else if (g_sizeLatched.load())
+        {
+            char why[200];
+            snprintf(why, sizeof(why), "the game's swapchain asks %ux%u in present mode %d, which present scaling doesn't cover on this surface",
+                     ci->imageExtent.width, ci->imageExtent.height, static_cast<int>(ci->presentMode));
+            RevokeEyeSize(why);
+        }
     }
     VkResult r = g_realCreateSwapchain(device, &c, alloc, out);
+    static int retryLines = 0; // (verify round: capped, both retries)
+    if (r != VK_SUCCESS && scaled && c.imageUsage != ci->imageUsage)
+    {
+        // (verify round: the scaling kept, only the mod's usage bits dropped -- the hand-off needs no more than the game's TRANSFER_SRC)
+        if (retryLines++ < 20)
+            BPVR_ERROR("Vulkan host: the game's swapchain with present scaling and our usage bits failed (%d): made again with the scaling and "
+                       "the game's usage 0x%X",
+                       static_cast<int>(r), ci->imageUsage);
+        c.imageUsage = ci->imageUsage;
+        r = g_realCreateSwapchain(device, &c, alloc, out);
+    }
     if (r != VK_SUCCESS && (scaled || c.imageUsage != ci->imageUsage))
     {
-        BPVR_ERROR("Vulkan host: the game's swapchain with %s failed (%d): made again as the game asked", scaled ? "present scaling" : "our usage bits",
-                   static_cast<int>(r));
+        const bool wasScaled = scaled;
+        if (retryLines++ < 20)
+            BPVR_ERROR("Vulkan host: the game's swapchain with %s failed (%d): made again as the game asked",
+                       scaled ? "present scaling" : "our usage bits", static_cast<int>(r));
         c = *ci;
         scaled = false;
         r = g_realCreateSwapchain(device, ci, alloc, out);
+        if (wasScaled && r == VK_SUCCESS)
+            RevokeEyeSize("the game's swapchain with present scaling was refused (made as the game asked, at the eye-sized extent without "
+                          "scaling: VK_ERROR_OUT_OF_DATE_KHR on every present)");
     }
     GameSwapchain* sc = nullptr;
+    GameSwapchain* stale = nullptr;
     if (r == VK_SUCCESS)
     {
         sc = new GameSwapchain;
@@ -837,7 +1014,26 @@ VkResult VKAPI_CALL HookedCreateSwapchain(VkDevice device, const VkSwapchainCrea
                 sc->images.resize(n);
         }
         std::lock_guard<std::mutex> lock(g_mutex);
+        // (verify round, vkhost review 2: a live handle is never handed out twice, so a record with this handle is a swapchain whose
+        // destroy wasn't seen -- FindSwapchainLocked returns the first match, and the hand-off would copy from the destroyed one's images.
+        // Out before the new record goes in; its objects are freed below, outside the lock.)
+        for (size_t i = 0; i < g_swapchains.size(); ++i)
+            if (g_swapchains[i]->handle == sc->handle)
+            {
+                stale = g_swapchains[i];
+                g_swapchains.erase(g_swapchains.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
         g_swapchains.push_back(sc);
+    }
+    if (stale)
+    {
+        static int staleLines = 0;
+        if (staleLines++ < 10)
+            BPVR_ERROR("Vulkan host: a record of swapchain %p was still kept (its destroy wasn't seen): dropped, its hook objects freed",
+                       static_cast<void*>(stale->handle));
+        FreeHookObjects(*stale);
+        delete stale;
     }
     static int lines = 0;
     if (lines++ < 30)
@@ -846,7 +1042,12 @@ VkResult VKAPI_CALL HookedCreateSwapchain(VkDevice device, const VkSwapchainCrea
                  sc ? static_cast<void*>(sc->handle) : nullptr, ci->imageExtent.width, ci->imageExtent.height, haveReal ? real.currentExtent.width : 0u,
                  haveReal ? real.currentExtent.height : 0u, static_cast<int>(ci->imageFormat), static_cast<int>(ci->imageColorSpace),
                  sc ? static_cast<uint32_t>(sc->images.size()) : 0u, ci->imageUsage, c.imageUsage, static_cast<int>(ci->presentMode),
-                 scaled ? ", present scaling STRETCH (MIN gravity)" : mismatch ? ", NOT scaled (no swapchain_maintenance1)" : "", static_cast<int>(r));
+                 scaled                    ? ", present scaling STRETCH (MIN gravity)"
+                 : !mismatch               ? ""
+                 : !g_dev.presentScaling   ? ", NOT scaled (no swapchain_maintenance1)"
+                 : g_eyeSizeRevoked.load() ? ", NOT scaled (the eye-sized buffer is withdrawn)"
+                                           : ", NOT scaled",
+                 static_cast<int>(r));
     if (sc && sc->images.empty())
         BPVR_ERROR("Vulkan host: the game's swapchain %p images could not be read -- no hand-off for it", static_cast<void*>(sc->handle));
     if (sc && !(sc->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
@@ -922,20 +1123,10 @@ bool WaitHookFences(const GameSwapchain& sc)
     return g_dev.fn.vkWaitForFences(g_dev.device, static_cast<uint32_t>(live.size()), live.data(), VK_TRUE, kIdleWaitNs) == VK_SUCCESS;
 }
 
-void FreeHookObjects(GameSwapchain& sc)
+// (verify round, 2026-12-30: the wait and the destroy apart, so the destroy detour puts the real vkDestroySwapchainKHR between them)
+// The hook's objects destroyed: their submits finished (WaitHookFences), or none was made.
+void DestroyHookObjects(GameSwapchain& sc)
 {
-    if (sc.per.empty() && !sc.pool)
-        return;
-    if (!WaitHookFences(sc))
-    {
-        // (the GPU didn't finish the hook's copies in 2 s: its objects are left alive rather than destroyed while in use)
-        BPVR_ERROR("Vulkan host: the hook's submits for swapchain %p didn't finish within 2 s -- their objects are leaked, not destroyed",
-                   static_cast<void*>(sc.handle));
-        sc.per.clear();
-        sc.fences.clear();
-        sc.pool = VK_NULL_HANDLE;
-        return;
-    }
     const DeviceFns& f = g_dev.fn;
     for (VkFence fence : sc.fences)
         if (fence)
@@ -948,6 +1139,26 @@ void FreeHookObjects(GameSwapchain& sc)
     sc.per.clear();
     sc.fences.clear();
     sc.pool = VK_NULL_HANDLE;
+}
+
+// The GPU didn't finish the hook's copies in 2 s: its objects are left alive rather than destroyed while in use.
+void LeakHookObjects(GameSwapchain& sc)
+{
+    BPVR_ERROR("Vulkan host: the hook's submits for swapchain %p didn't finish within 2 s -- their objects are leaked, not destroyed",
+               static_cast<void*>(sc.handle));
+    sc.per.clear();
+    sc.fences.clear();
+    sc.pool = VK_NULL_HANDLE;
+}
+
+void FreeHookObjects(GameSwapchain& sc)
+{
+    if (sc.per.empty() && !sc.pool)
+        return;
+    if (WaitHookFences(sc))
+        DestroyHookObjects(sc);
+    else
+        LeakHookObjects(sc);
 }
 
 // Made at the swapchain's first present, on the presenting queue's family: one command buffer, semaphore and fence (signalled) per image.
@@ -1002,8 +1213,11 @@ bool EnsureHookObjects(GameSwapchain& sc, uint32_t family)
 }
 
 // ---- vkDestroySwapchainKHR (vk+2D6864 in the resize slot vk+2D67D0, after a wait idle; vk+2B6B5B) ----
-// The hook's copies may still read the swapchain's images: its fences are waited (bounded), its objects freed, its record dropped,
-// then the real destroy. The slots, their imports and the AER eye image aren't tied to the swapchain (handoff.md 4.7).
+// The hook's copies may still read the swapchain's images: its record is dropped, its hook fences waited (bounded), then the real destroy,
+// and only then the hook's semaphores / fences / pool (verify round, 2026-12-30, vkhost review 5 / e2e R4: the copied[] semaphores are
+// what the swapchain's presents waited on, and the hook fences cover the hook's own submits, not those waits -- the destructor path
+// vk+2B6B30 -> vk+2B6B5B has no wait idle of its own; so the usual order, semaphores after the swapchain). The slots, their imports and the
+// AER eye image aren't tied to the swapchain (handoff.md 4.7).
 void VKAPI_CALL HookedDestroySwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* alloc)
 {
     GameSwapchain* sc = nullptr;
@@ -1018,16 +1232,21 @@ void VKAPI_CALL HookedDestroySwapchain(VkDevice device, VkSwapchainKHR swapchain
                 break;
             }
     }
+    const bool objects = sc && (!sc->per.empty() || sc->pool);
+    const bool idle = !objects || WaitHookFences(*sc);
+    g_realDestroySwapchain(device, swapchain, alloc);
     if (sc)
     {
-        FreeHookObjects(*sc);
+        if (objects && idle)
+            DestroyHookObjects(*sc);
+        else if (objects)
+            LeakHookObjects(*sc);
         static int lines = 0;
         if (lines++ < 30)
-            BPVR_LOG("Vulkan host: the game destroys its swapchain %p (%lld presents, %lld handed to SteamVR): the hook's objects for it freed",
-                     static_cast<void*>(swapchain), sc->presents, sc->handedOver);
+            BPVR_LOG("Vulkan host: the game destroys its swapchain %p (%lld presents, %lld handed to SteamVR): the hook's objects for it %s",
+                     static_cast<void*>(swapchain), sc->presents, sc->handedOver, !objects ? "never made" : idle ? "freed after it" : "leaked");
         delete sc;
     }
-    g_realDestroySwapchain(device, swapchain, alloc);
 }
 
 // ---- vkQueuePresentKHR (the game's: vk+2CCA03 in vk+2CC730, on the graphics queue [vk+620B5E0], inside its spinlock vk+620B5E8) ----
@@ -1139,8 +1358,9 @@ HandOff HandOver(VkQueue queue, GameSwapchain& sc, const VkPresentInfoKHR* info,
     ctx.format = sc.format;
     ctx.colorSpace = sc.colorSpace;
     ctx.canWriteImage = (sc.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
-    ctx.hookFences = sc.fences.data();
-    ctx.hookFenceCount = static_cast<uint32_t>(sc.fences.size());
+    // (verify round, 2026-12-30, vr_runtime review F3: no fence list here any more -- a remake of the slot imports or the eye image waits
+    // every live swapchain's hook fences, WaitAllHookFences, since those are device-wide; this image's fence is signalled by now, step 2,
+    // and is reset only right before the submit below, so every hook fence is signalled-or-pending while vr_runtime may wait on them)
     const bool recorded = vr::PublishEyesVk(ctx, stamp);
     // 5. Back to PRESENT_SRC: from TRANSFER_SRC, or TRANSFER_DST after the AER window copy-back.
     const bool written = ctx.imageLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1198,6 +1418,11 @@ HandOff HandOver(VkQueue queue, GameSwapchain& sc, const VkPresentInfoKHR* info,
     // Refused (VK_TIMEOUT = a key wasn't available -- never expected with the slot state machine). Measured on NVIDIA 621.01 (handoff.md
     // 2 'contention'): the rejected batch consumed nothing -- its wait semaphores stay signalled, its signal semaphore and fence untouched
     // -- so the present goes ahead with the game's own info (*present untouched), and the fence we reset is signalled again.
+    // (verify round, 2026-12-30, e2e defect 1: that holds for ONE keyed memory. A refused acquire of SEVERAL leaves the memories listed
+    // before the unavailable one acquired by the Vulkan side -- D3D11 then gets neither key, and every later submit on them fails with -3
+    // (VK_ERROR_INITIALIZATION_FAILED; e2e test\probe_refuse.cpp). So vr_runtime never lets a key that isn't at 0 into a pair's submit --
+    // PublishFramePairVk hands each back from the slot device first and lists the right eye first -- and CommitPublishVk(false) takes a slot
+    // whose texture answers neither key out of the rotation.)
     *refusal = sr;
     ResignalFence(queue, sc, idx);
     static int lines = 0;
@@ -1283,6 +1508,19 @@ VkResult VKAPI_CALL HookedQueuePresent(VkQueue queue, const VkPresentInfoKHR* in
     // right), and the engine recreates its swapchain on ANY non-zero result (vk+2CCA2B..2CCA35) -- for the scaled swapchain it is
     // VK_SUCCESS (the return value and its pResults entry). VK_ERROR_OUT_OF_DATE_KHR passes: the engine recreates at the same size.
     bool mapped = false;
+    if (sc->scaled && !g_scaledProven)
+    {
+        // (verify round, 2026-12-30, vkhost review 1: the circuit breaker, above -- this swapchain's own result, before the mapping)
+        const VkResult own = info->pResults ? info->pResults[k] : info->swapchainCount == 1 ? r : VK_RESULT_MAX_ENUM;
+        if (own == VK_SUCCESS || own == VK_SUBOPTIMAL_KHR)
+            g_scaledProven = true;
+        else if (own == VK_ERROR_OUT_OF_DATE_KHR && ++g_scaledOutOfDate >= kScaledOutOfDateLimit)
+        {
+            g_scaledProven = true; // (the breaker has done its work)
+            RevokeEyeSize("the scaled swapchain's first presents were all VK_ERROR_OUT_OF_DATE_KHR -- the scaling struct doesn't reach the "
+                          "driver (an implicit layer rebuilding the create info?)");
+        }
+    }
     if (sc->scaled)
     {
         if (info->pResults && info->pResults[k] == VK_SUBOPTIMAL_KHR)
@@ -1412,22 +1650,61 @@ bool InstallEarly(void (*onFirstInstance)())
         }
     g_installTicks = perf::Now() - t0;
     // Without vkCreateInstance's detour the mod's init would never run: then nothing stays hooked (false = nothing hooked).
+    // (verify round, 2026-12-30, vkhost review 4) Queued off in ONE pass (one thread freeze under the loader lock, not one per hook), then
+    // removed -- removing a disabled hook needs no freeze. *original goes back to the export only for a hook that is really gone: one still
+    // patched in (its disable and its removal failed -- no freeze possible) keeps calling through its trampoline, since the export would be
+    // the detour itself again: an endless recursion at the game's first call of it.
     if (g_hooks[0].enabled != MH_OK)
     {
         for (HookSpec& h : g_hooks)
             if (h.created == MH_OK)
+                MH_QueueDisableHook(h.target);
+        MH_ApplyQueued();
+        for (HookSpec& h : g_hooks)
+            if (h.created == MH_OK && MH_RemoveHook(h.target) == MH_OK)
             {
-                MH_RemoveHook(h.target);
                 h.created = h.enabled = MH_ERROR_NOT_CREATED;
                 *h.original = h.target; // (its trampoline is gone with it)
             }
         return false;
     }
+    // (verify round, 2026-12-30, vkhost review 2) A hook that couldn't be enabled is queued OFF: its queued state = its real one, so hooks.cpp's
+    // later MH_ApplyQueued (InstallAll's batch) can't enable it mid-session behind the gates. The gates (above): the swapchain records need
+    // the create AND the destroy detour; the eye-sized buffer needs those and the caps, acquire and present detours.
+    for (HookSpec& h : g_hooks)
+        if (h.created == MH_OK && h.enabled != MH_OK)
+            MH_QueueDisableHook(h.target);
+    const bool record = HookOn(reinterpret_cast<const void*>(&HookedCreateSwapchain)) && HookOn(reinterpret_cast<const void*>(&HookedDestroySwapchain));
+    g_recordSwapchains.store(record);
+    g_eyeSizeAllowed.store(record && HookOn(reinterpret_cast<const void*>(&HookedGetSurfaceCaps)) &&
+                           HookOn(reinterpret_cast<const void*>(&HookedAcquireNextImage)) && HookOn(reinterpret_cast<const void*>(&HookedQueuePresent)));
     return true;
 }
 
 bool Active() { return g_active.load(std::memory_order_acquire); }
 
 bool SizeLatched() { return g_sizeLatched.load(); }
+
+void ReportInstall() { std::call_once(g_installReported, WriteInstallReport); }
+
+// (verify round, 2026-12-30, vr_runtime review F3) Every live game swapchain's hook fences, waited UNDER g_mutex: no record can go meanwhile
+// (the destroy detour erases under it before it frees the fences), and every fence is signalled or pending (the present resets one only
+// right before its submit, on this same present thread -- the caller's -- so never inside this wait). The hook submits wait only on the
+// game's present semaphores, whose signals are submitted before its present: they finish without the CPU, so the wait is bounded by the
+// GPU (2 s cap). Device-wide, because what vr_runtime frees after it is: the slot imports, the AER eye image (handoff.md 4.7).
+bool WaitAllHookFences()
+{
+    if (!g_active.load(std::memory_order_acquire) || !g_dev.fn.vkWaitForFences)
+        return true;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    std::vector<VkFence> live;
+    for (const GameSwapchain* sc : g_swapchains)
+        for (VkFence f : sc->fences)
+            if (f)
+                live.push_back(f);
+    if (live.empty())
+        return true;
+    return g_dev.fn.vkWaitForFences(g_dev.device, static_cast<uint32_t>(live.size()), live.data(), VK_TRUE, kIdleWaitNs) == VK_SUCCESS;
+}
 
 } // namespace bpvr::vkhost

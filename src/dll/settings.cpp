@@ -3111,6 +3111,11 @@ void PatchGameIni()
     const std::wstring path = std::wstring(profile) + L"/Documents/My Games/Ghost Recon Breakpoint/GRB.ini";
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
         return;
+    // (VULKAN HOST, verify round 2026-12-30, integration_review.md D4: the window mode the game is about to read -- after the pending
+    // baseline above, which writes 1; a missing key reads as the game's own default, 2. Exclusive fullscreen keeps the window's size
+    // there, as in DX11 (hooks.cpp VulkanBufferSize). GRB.exe: not read -- its swap chain's own windowed flag decides, as before.)
+    if (VulkanHost())
+        gGameWindowMode = static_cast<int>(GetPrivateProfileIntW(L"Display Settings", L"WindowMode", 2, path.c_str()));
     wchar_t current[64] = L"";
     GetPrivateProfileStringW(L"Quality And Performance", L"Supersampling", L"", current, 64, path.c_str());
     const float now = static_cast<float>(_wtof(current));

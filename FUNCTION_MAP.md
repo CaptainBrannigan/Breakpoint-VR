@@ -13008,3 +13008,71 @@ off-screen output). The one new mod-side read is `GameAdsOn` (a data read of the
   - aerconst: the AER scope-render labelling writes the buffer table only (it also wrote view 0 into the context table and counted
     in the census's "views").
 - Merged into master (2026-12-24; live: works at 1024 px, ~4.2 ms GPU a rendered scope frame, ~2.4 ms average every 2nd frame).
+
+### GRB_vulkan.exe: the Vulkan host (2026-12-30; branch feature/vulkan; tested in a stand-in, untested in game)
+User: "Go ahead and build a Vulkan branch with our VR mechanics so we can see if it performs better" ... "Do it all overnight". Static
+analysis of GRB_vulkan.exe from disk (plain code: the disk GRB.exe equals the dump apart from relocations and the import table) plus
+probes on this machine (RTX 4090, NVIDIA 621.01, Vulkan loader 1.4.357). Full reports: `analysis\vulkan\entry_interception.md`,
+`handoff.md`, `render_size.md`, `module_gating.md`, `address_translation.md`, `verify\*`; the port table `analysis\vulkan\addr\`
+(sites.tsv, edit_plan.tsv, vk_rva_table.h). `vk+X` = RVA in GRB_vulkan.exe (base 0x140000000; TimeDateStamp 0x64FF3734, SizeOfImage
+0x1FBFB000; linked 24.5 min after GRB.exe from the same source; 97.2% of GRB.exe's code bytes have a twin).
+- **Addresses:**
+  - 233 game addresses, every one the mod uses, are translated by `vk_rva_table.h` (HostAddr / HostRva; the identity in GRB.exe;
+    CanonRva for RVA-keyed tables).
+  - Notable: GetClientRect return GRB.exe+76C611 -> vk+2DD9C1 (inline in the per-frame window check vk+2DD970 = GRB.exe+2BAD80);
+    headlight null-skip return GRB.exe+6E84CB -> vk+71E056; DoF helper vtable GRB.exe+45EA6C8 -> vk+4605DF0.
+  - Window output class 0x960 -> 0x9D8 bytes: listed byte +0x958 -> +0x9A4, HWND +0x7E8 qword -> +0x9A0 dword, target sets
+    +0x7F8 / +0x898 -> +0x838 / +0x8E8.
+  - The RGBA8 format object holds DXGI 28 -> VkFormat 37. Writable sections .arch/.sbss -> .edata/.sdata.
+- **Start-up:**
+  - App init vk+373C3C0 (= GRB.exe+371F100) runs the G4 survey first (vk+D4390: LoadLibrary d3d10/d3d11/d3d12/dxgi at
+    vk+D4419..D4450, CreateDXGIFactory vk+D4534). So the folder's dxgi.dll can load into GRB_vulkan.exe, but only by load-order luck:
+    after the first Vulkan call System32's dxgi binds.
+  - Then vkCreateInstance at vk+2C3B04 (API 1.1; surface + win32_surface, optionally colorspace + get_surface_capabilities2),
+    DirectInput8Create vk+373C666, vkCreateDevice vk+2C34BC (swapchain, memory_budget, scalar_block_layout in pNext; up to 3 queues).
+  - Globals: device object [vk+620B080] (VkDevice +0, physical +8, queues +0x560/+0x578/+0x590), VkInstance [vk+61FB078]; queues
+    graphics vk+620B5E0, async compute vk+620B5F8, transfer vk+620B610.
+- **Vulkan calls:**
+  - All 108 Vulkan imports are called through `jmp [slot]` thunks vk+42C4E2A..vk+42C50AC (slots vk+45455E0..vk+4545938). The PE
+    import directory at vk+1E0E63F8 belongs to the protector.
+  - Fetched by name: vkAllocateDescriptorSets and VMA's vkGet*MemoryRequirements2KHR (vkGetDeviceProcAddr), and the HDR / FSE /
+    surface-2 functions (vkGetInstanceProcAddr). vkDestroyDevice / vkDestroyInstance are never called.
+- **Swapchain** (vk+2BE400 / vk+2BE630, create at vk+2BE686):
+  - B8G8R8A8_UNORM / SRGB_NONLINEAR in SDR (vk+2D9F80), usage 0x11 (COLOR_ATTACHMENT | TRANSFER_SRC; vk+2BE4BB), IMMEDIATE preferred
+    (vk+2B4EA0), oldSwapchain NULL (destroy vk+2D6864 in the resize slot vk+2D67D0).
+  - Acquire calls at vk+2D6915 / vk+2DE8F2 / vk+2DE950. Present at vk+2CCA03 (method vk+2CC730) on the graphics queue, inside the
+    game's queue spinlock vk+620B5E8.
+  - ANY non-zero present result sets the recreate flag (+0xD8, vk+2CCA2B).
+- **Render size:**
+  - The window output and its swapchain are sized from VkSurfaceCapabilitiesKHR.currentExtent at exactly three call sites (returns
+    vk+2B5337 output ctor, vk+2DDAC0 per-frame check, vk+2D67FA recreate). The per-frame check's GetClientRect only detects a
+    change (exact float compare with the output size).
+  - The engine renders straight into the acquired swapchain image (back-buffer target set +0x838, bound at acquire vk+2DE870 ->
+    vk+762260); there is no final blit.
+  - Window resizes are undone by the engine (WM_WINDOWPOSCHANGED -> vk+373ACB0 -> vk+373B530 -> vk+613D20 -> vk+77B300).
+  - So the eye-sized buffer = the caps lie at the three sites + the GetClientRect answer at vk+2DD9C1 (both exactly the latched size)
+    + a scaled swapchain (VK_KHR/EXT surface + swapchain maintenance1, STRETCH + MIN gravity). VK_SUBOPTIMAL_KHR becomes VK_SUCCESS
+    for that swapchain (IMMEDIATE + scaling returns SUBOPTIMAL on every present, measured).
+- **Implemented (vkhost.cpp, dllmain.cpp roles, vr_runtime.cpp Vulkan twins, hooks.cpp VulkanFrameBegin/End/BufferSize):**
+  - One DLL, active as dxgi.dll in GRB.exe or dinput8.dll in GRB_vulkan.exe (both import dinput8 statically; it is not a KnownDLL);
+    the other copies only forward. d3d11 is delay-loaded.
+  - MinHook on vulkan-1.dll's exports from DllMain, in one pass: vkCreateInstance (the mod's init at the first call + extensions),
+    vkCreateDevice (external memory + keyed mutex + dedicated allocation + maintenance1), vkGetDeviceQueue, the caps, create /
+    images / acquire / destroy swapchain, vkQueuePresentKHR, vkGet*ProcAddr.
+  - Present runs hooks::VulkanFrameBegin (the engine side of the DXGI Present hook), then one extra vkQueueSubmit that waits on the
+    game's present semaphores. It copies the presented image into D3D11 keyed-mutex slot textures made on a mod-owned D3D11 device
+    (the game's GPU by LUID) and imported into the game's VkDevice (KMT handles, dedicated allocations), with keys 0 -> 1. It signals
+    a per-image semaphore that the real present waits on; the per-image command buffer, semaphore and fence are guarded by the hook's
+    own fence.
+  - The SteamVR worker is unchanged.
+  - AER: left eye into an eye image; right-eye frame = tex2 straight from the swapchain image, tex from the eye image, the left eye
+    copied back into the window.
+- **Verified without the game** (`analysis\vulkan\verify\e2e\report.md`): the real DLL in a stand-in GRB_vulkan.exe, with test seams
+  in a copy only, passed 15 runs.
+  - The hooks installed in 19 ms; the extensions were added; the caps reported the eye size and the swapchain was scaled;
+    SUBOPTIMAL never reached the game.
+  - 4,300+ worker takes were pixel-exact; AER pairs were always left = tex, right = tex2; the window copy-back was right.
+  - Recreation and resizes worked; the hook cost about 0.03 ms a frame.
+  - The DX11 log of a GRB.exe stand-in matches master's line for line.
+  - One real defect was found: a refused pair submit left a keyed mutex held. It was fixed, along with the three reviews' findings,
+    in the verify round.

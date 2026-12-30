@@ -20,14 +20,29 @@ namespace bpvr::vkhost {
 // DllMain of the Vulkan-role copy (dinput8.dll in GRB_vulkan.exe; loader lock held): MH_Initialize + the detours above, enabled at
 // once. Nothing else (no LoadLibrary, no D3D, no OpenVR, no waits). onFirstInstance runs on the game's thread at the first
 // vkCreateInstance, before the instance is created and outside the loader lock: the mod's init (dllmain.cpp). False = nothing hooked
-// (also when vkCreateInstance's own detour can't be enabled: the others are removed then, since without it the init never runs). Each
-// hook is enabled on its own (MH_EnableHook per target, never MH_ALL_HOOKS); the result is logged at the first vkCreateInstance, with a
+// (also when vkCreateInstance's own detour can't be enabled: the others are queued off in one pass and removed then, since without it the
+// init never runs -- one whose removal fails stays patched in, passing straight through its trampoline). (verify round, 2026-12-30:)
+// The hooks are queued (MH_QueueEnableHook) and enabled in ONE MH_ApplyQueued -- one thread freeze, never
+// MH_ALL_HOOKS; only if that pass fails is each enabled on its own (MH_EnableHook per target, the fallback), and one that still fails is
+// queued off, so no later MH_ApplyQueued (hooks.cpp's batches) enables it. The result is logged at the first vkCreateInstance, with a
 // read-only check that the game's import slots hold the hooked exports. The shared Vulkan types are in vkshared.h.
 bool InstallEarly(void (*onFirstInstance)());
 // The game's VkDevice is known (its vkCreateDevice went through the detour).
 bool Active();
 // The eye-sized extent is in force for the game's window surface (hooks.cpp's engine window-size filter answers with the same size
-// only then -- the engine compares the two exactly).
+// only then -- the engine compares the two exactly). (verify round, 2026-12-30: false again for the rest of the session once the answer is
+// withdrawn -- a refused scaled swapchain, a storm of VK_ERROR_OUT_OF_DATE_KHR, the size outside the scaled extent, the window-size
+// filter not in force, a surface without present scaling, a switch to exclusive fullscreen; hooks::VulkanBufferSizeWithdrawn is called
+// with it.)
 bool SizeLatched();
+// (verify round, 2026-12-30, integration D6) The install report -- the hooks DllMain made, the game's import slots, the eye-sized
+// buffer's gate -- written once, whichever comes first: the first vkCreateInstance (the detour, after the mod's init), or dllmain.cpp's
+// start from DirectInput8Create when that detour never ran (the session that needs the import-slot report most). After InstallEarly.
+void ReportInstall();
+// (verify round, 2026-12-30; vr_runtime review F3) Every live game swapchain's hook fences waited, under vkhost's lock (no swapchain's
+// objects can go meanwhile), bounded (2 s): vr_runtime's Vulkan twins call it before they free what any hook submit may still copy into
+// -- the slot imports at a remake, the AER eye image at a size / format change, both device-wide. The present thread, inside the
+// hand-off. False = not all finished in time.
+bool WaitAllHookFences();
 
 } // namespace bpvr::vkhost

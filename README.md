@@ -133,6 +133,17 @@ Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([yo
   files there all start with `bpvr` (settings, log, bindings, and the `bpvr_ngx` folder NVIDIA's NGX writes once a DLSS
   mode was picked) and can be deleted too.
 - From source, `install.ps1` does the copy (see Building).
+- **Vulkan build (experimental, branch `feature/vulkan`):** also copy the same DLL as **dinput8.dll** next to dxgi.dll. Then
+  start the game's Vulkan version (Steam's launch dialog: "Ghost Recon Breakpoint - Vulkan", i.e. GRB_vulkan.exe). Each copy picks
+  its role from its own file name: dxgi.dll is the mod in GRB.exe (DX11), dinput8.dll is the mod in GRB_vulkan.exe, and every
+  other copy only passes the calls on.
+  - If another mod already uses dinput8.dll (a plugin loader), install.ps1 keeps it as `dinput8.dll.bpvr_original`, and the mod
+    passes the game's calls to it. That other mod then starts at the game's first DirectInput8Create rather than at process start,
+    so a loader that must start with the process may not work. Moving `dinput8.dll.bpvr_original` out of the folder turns it off
+    again.
+  - The Vulkan build needs the game in borderless or windowed mode. In exclusive fullscreen (GRB.ini WindowMode 2) it keeps the
+    window's own size, so there is no eye-sized buffer, and logs it.
+  - See Versions for what the Vulkan build can and can't do yet.
 
 ## Setup
 
@@ -2138,6 +2149,48 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
    immediate context around the command list that carries it (NVIDIA's NGX takes no other).
 
 ## Versions
+
+### Vulkan build: the mod in GRB_vulkan.exe -- branch feature/vulkan (2026-12-30, untested in game)
+User: "Go ahead and build a Vulkan branch with our VR mechanics so we can see if it performs better" ... "Do it all overnight".
+Built overnight on its own branch. It was tested in a stand-in Vulkan program on the RTX 4090, but **not yet in the game**.
+- **Why Vulkan:** Breakpoint's Vulkan build is the game's own low-overhead renderer (the engine records GPU commands itself on many
+  threads). DirectX 12 doesn't exist in this game, and translating its DX11 to DX12 was measured slower (branch `feature/dx12`).
+- **What runs in GRB_vulkan.exe:**
+  - **Stereo:** AER (one eye a frame), each eye at SteamVR's per-eye size. The Vulkan swapchain is made eye-sized and scaled into the
+    game window, the Vulkan form of the DX11 build's larger back buffer.
+  - **Head tracking:** the camera, First Person Head Bone, body IK, the gun on the controller, shots, the controllers as the game's
+    gamepad, the VR HUD's own pages, reload, vehicles, grip slots. All of these are engine-side, so they work the same in both
+    builds: every game address the mod uses (233) was translated to the Vulkan build and checked.
+  - **Hand-off:** each finished eye is copied into the same shared textures the SteamVR worker already uses, with one extra GPU copy
+    at present (about 0.03 ms of CPU a frame in testing).
+- **What is off in the Vulkan build for now:** everything that hooks DirectX 11 directly. Their dashboard rows are hidden there:
+  - HUD per eye (the game's 2D HUD doubles; hide or shrink it);
+  - NVG lens cut, thermal look / own body, glass near the eye;
+  - VRS, DLSS / DLAA, SMAA, VR sharpening;
+  - the scope view and scope render (magnified optics show no picture);
+  - the sun-tile, AO-frustum and per-eye motion-vector fixes (expect some light leaks, misplaced AO and shimmer on the hands and gun
+    in AER);
+  - the game-HUD wrist screens (the mod's own wrist pages work), frame synthesis, the GPU timer;
+  - Stereo method "Stereo" runs as AER; Splitscreen Stereo is untested there.
+- **Test (Steam: launch the Vulkan version), and read bpvr.log:**
+  1. Look for "host: GRB_vulkan.exe (Vulkan)", then "11 of 11 vulkan-1.dll export hooks installed", then "the game's import slots:
+     11 of 11 hold the vulkan-1.dll export".
+  2. Look for "Vulkan surface: 3840x2160 window -> WxH buffer", then "present scaling STRETCH", then the 5 s "Vulkan present" lines
+     with "SUBOPTIMAL -> SUCCESS". Repeated "the game destroys its swapchain" lines mean a recreation loop: send the log.
+  3. With SteamVR: "hand-off slots imported into the game's VkDevice", then "the first frame handed to SteamVR".
+  4. In the headset, check that the image fuses, that the eyes aren't swapped (close one eye), and that the horizon is level and
+     steady.
+  5. **Performance:** compare the 5 s "frame timing (5.0 s, AER on, Vulkan)" lines with a DX11 run using the same features. In
+     the DX11 build turn off HUD per eye, sun tiles, AER motion per eye, AO frustum, TAA motion history, scope render, glass, own-body
+     thermal, NVG lens cut, GPU time and the game-HUD screens. The DX11 build's Present-side work alone averaged about 2.1 ms a
+     frame.
+- **Known risks** (checked from the code, not live):
+  - the eye order in AER (`kRenderPoseLagFrames`);
+  - the Vulkan build's projection convention;
+  - whether the per-eye TAA history finds its object the same way;
+  - the game's HDR must stay off (the hand-off is SDR).
+- Design, probes and reviews: `analysis/vulkan/` (entry_interception, handoff, render_size, module_gating, address_translation,
+  verify/).
 
 ### Learn this gun's reload, and the game's own reload sounds (2026-12-24, untested)
 User: "Can you view the data of reload animations, to see if they have some sort of system for playing sounds themselves, or even

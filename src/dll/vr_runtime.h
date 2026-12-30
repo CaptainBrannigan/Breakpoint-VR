@@ -205,7 +205,9 @@ void SecondImageCheckStep(ID3D11DeviceContext* context);
 int TakeSecondImageUnusable();
 // FRAME-SEQUENTIAL (2026-12-19 review: no fallback when the right-eye textures are missing): game thread (stereo.cpp frame update);
 // non-zero once the right-eye hand-off textures failed -- 1 not made on the game's device, 2 not opened on the worker's -- and
-// cleared. stereo.cpp then goes flat with an error line (frame-sequential off until the method is changed).
+// cleared. stereo.cpp then goes flat with an error line (frame-sequential off until the method is changed). (VULKAN HOST, verify round
+// 2026-12-30, vr_runtime review F4: 3 = the Vulkan hand-off can't be used -- no slot device on the game's GPU, the slot or right-eye
+// imports, the AER eye image, no D3D11 slot format for the swapchain's VkFormat (the game's HDR) -- each named by the error line before.)
 int TakeFrameSeqUnusable();
 // FRAME-SEQUENTIAL, BOTH EYES PER FRAME (2026-12-20; FrameStamp::bothEyes): Present thread (hooks.cpp OnPresent, after the left
 // eye's SMAA / sharpening / optic window): the back buffer -- the left eye, finished -- kept in the left eye's own texture, then our
@@ -224,13 +226,16 @@ bool BeginBothEyes(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11Tex
 // the frame over: PublishEyes' decision tree -- a frame-sequential eye into the AER eye image, a matched pair into one slot's two
 // textures (with the window copy-back of the left eye when the swapchain has TRANSFER_DST), a flat or two-view frame into one slot --
 // recorded into ctx.cb; ctx.keyed lists the slot memories written (the submit acquires them at key 0 and releases them to key 1). True =
-// something was recorded. Never waits, but for the hook's own fences before a remake of the slot imports or the eye image. Stereo
+// something was recorded. Never waits, but for the hook's own fences before a remake of the slot imports or the eye image (verify round,
+// 2026-12-30: every live swapchain's -- vkhost::WaitAllHookFences). (verify round, e2e defect 1: a pair's two keys are brought to 0 from
+// the slot device before it is recorded -- AcquireSync with timeout 0, no wait.) Stereo
 // method 3 (both eyes a frame) has no Vulkan twin yet: its frames count as frames without a right eye (BeginBothEyes' 30-frame rule),
 // so stereo.cpp falls back to one eye a frame through TakeSecondImageUnusable.
 bool PublishEyesVk(vkhost::PublishContext& ctx, const FrameStamp& stamp);
 // Right after that submit (submitted = it went in), or instead of it (false): the slot claimed this frame goes Published (its keys
 // released to 1 by the submit) or back to Free, and the eye image's new content counts only now -- the end of PublishFrame /
-// PublishFramePair. A no-op when nothing was claimed.
+// PublishFramePair. A no-op when nothing was claimed. (verify round, 2026-12-30: after a submit that didn't go in, a slot texture that
+// answers neither key from the slot device is held by the Vulkan side -- that slot stays out of the rotation until the next remake.)
 void CommitPublishVk(bool submitted);
 // The hand-off's Vulkan objects (the slot imports, the AER eye image) freed; the caller has waited for the hook's submits. (Nothing
 // calls it today: the game never destroys its device -- entry_interception.md 2.2.)

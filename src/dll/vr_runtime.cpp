@@ -12,6 +12,7 @@
 #include "dlss.h" // (FRAME SYNTHESIS: dlss::Guard around the aux slots' D3D calls -- the d3d11 detours pass them straight through)
 #include "game.h"     // (VULKAN HOST, 2026-12-30: game::IsVulkanHost)
 #include "vkshared.h" // (VULKAN HOST: the game side's Vulkan twins, at the end of this file)
+#include "vkhost.h"   // (VULKAN HOST, verify round 2026-12-30: vkhost::WaitAllHookFences)
 
 #include "../../third_party/openvr/headers/openvr.h"
 
@@ -206,7 +207,9 @@ std::atomic<bool> g_fsqSeen{false}; // a frame-sequential eye was presented sinc
 std::atomic<bool> g_fsqBothSeen{false}; // (2026-12-20) ... of them a both-eyes-per-frame pair (Stereo method 3): named in that line
 // FRAME-SEQUENTIAL (2026-12-19 review: no fallback when the right-eye textures are missing -- stereo stayed "on" with nothing reaching
 // SteamVR): 1 = the right-eye textures could not be made on the game's device, 2 = not opened on the worker's. stereo.cpp takes it
-// (TakeFrameSeqUnusable) and goes flat with an error line instead of a frozen headset image.
+// (TakeFrameSeqUnusable) and goes flat with an error line instead of a frozen headset image. (VULKAN HOST, verify round 2026-12-30,
+// vr_runtime review F4: 3 = the Vulkan hand-off can't be used -- no slot device, the imports, the eye image, no slot format for the
+// swapchain's -- each said by an error line first; stereo.cpp has its own text for it.)
 std::atomic<int> g_fsqUnusable{0};
 
 template <typename T> void SafeRelease(T*& p)
@@ -505,10 +508,16 @@ bool TakeNewest(OwnSlots& own)
     // aux keys follow the colour keys -- recycled after the colour, taken after the colour, the previous one's handed back first).
     bool auxValid[kSlots] = {};
     bool pairValid[kSlots] = {}; // (FRAME-SEQUENTIAL, 2026-12-19: its right-eye texture sits at key 1 for its image -- the aux pattern)
+    // (verify round, 2026-12-30, vr_runtime review P1 -- both hosts: the generation these indices belong to. The keyed-mutex calls below run
+    // outside the lock, and the present thread's remake -- milliseconds under it: new textures, all Free, generation + 1 -- can land in that
+    // gap; then index i names the NEW generation's slot, and writing its state (Held / Free / Published from the old textures' keys) would
+    // lose a slot until the next remake, or publish one with seq 0. So each later section writes states only for this generation.)
+    int gen = -1;
     {
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         if (!SyncOwnSlotsLocked(own))
             return false;
+        gen = own.generation;
         for (int i = 0; i < kSlots; ++i)
         {
             auxValid[i] = g_slots.stamp[i].fsAuxValid;
@@ -534,6 +543,8 @@ bool TakeNewest(OwnSlots& own)
         if (ok && pairValid[i] && own.km2[i] && own.km2[i]->AcquireSync(1, 0) == S_OK) // (FRAME-SEQUENTIAL: its right eye back to key 0)
             own.km2[i]->ReleaseSync(0);
         std::lock_guard<std::mutex> lock(g_slots.mutex);
+        if (g_slots.generation != gen)
+            continue; // (verify round, P1: remade meanwhile -- index i is the new generation's; the old textures go at the next sync)
         g_slots.state[i] = ok ? SlotState::Free : SlotState::Published;
         if (ok)
             ++g_slots.dropped;
@@ -552,6 +563,14 @@ bool TakeNewest(OwnSlots& own)
         if (previous >= 0)
             own.km[previous]->ReleaseSync(0);
         std::lock_guard<std::mutex> lock(g_slots.mutex);
+        if (g_slots.generation != gen)
+        {
+            // (verify round, P1: remade meanwhile -- the keys just taken are the old generation's textures, which go with them at the next
+            // sync, and the previous one's are handed back already; no state of the new generation is written, nothing is held this pass)
+            own.held = -1;
+            own.heldAux = own.heldPair = false;
+            return false;
+        }
         if (previous >= 0)
             g_slots.state[previous] = SlotState::Free;
         g_slots.state[newest] = SlotState::Held;
@@ -562,7 +581,8 @@ bool TakeNewest(OwnSlots& own)
     else if (newest >= 0)
     {
         std::lock_guard<std::mutex> lock(g_slots.mutex);
-        g_slots.state[newest] = SlotState::Published; // try again next loop
+        if (g_slots.generation == gen) // (verify round, P1: only for the generation it was taken from)
+            g_slots.state[newest] = SlotState::Published; // try again next loop
     }
     return own.held >= 0;
 }
@@ -1174,7 +1194,11 @@ void RunSession()
                 own.km2[own.held]->ReleaseSync(0);
             own.heldPair = false;
             own.km[own.held]->ReleaseSync(0);
-            g_slots.state[own.held] = SlotState::Free;
+            // (verify round, 2026-12-30, P1's twin at the disconnect: own.held indexes the generation the worker last synced -- after a
+            // remake since, that index is the new generation's slot, perhaps Published at key 1, and setting it Free would let the next
+            // claim fail on its key every frame. Only the worker's own generation's state is written.)
+            if (own.generation == g_slots.generation)
+                g_slots.state[own.held] = SlotState::Free;
         }
         own.held = -1;
     }
@@ -2343,7 +2367,7 @@ ID3D11Device* SlotDeviceVk(const vkhost::DeviceInfo& dev)
     {
         BPVR_ERROR("hand-off (Vulkan): no DXGI adapter has the game's VkDevice's LUID %08X:%08X (factory hr=0x%08lX) -- no hand-off this session",
                    luidHigh, luidLow, static_cast<unsigned long>(hr));
-        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        g_fsqUnusable.store(3, std::memory_order_relaxed); // (verify round, F4: the Vulkan hand-off's own code)
         return nullptr;
     }
     D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -2358,7 +2382,7 @@ ID3D11Device* SlotDeviceVk(const vkhost::DeviceInfo& dev)
     {
         s.device = nullptr;
         BPVR_ERROR("hand-off (Vulkan): the slot device could not be made -- no hand-off this session");
-        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        g_fsqUnusable.store(3, std::memory_order_relaxed); // (verify round, F4)
     }
     return s.device;
 }
@@ -2369,7 +2393,10 @@ ID3D11Device* SlotDeviceVk(const vkhost::DeviceInfo& dev)
 struct SlotImportsVk
 {
     int generation = -1;       // the generation imported (-1: none)
-    int failedGeneration = -1; // importing this generation failed: not tried again until the slots are remade
+    int failedGeneration = -1; // importing this generation's colour slots failed: not tried again until the slots are remade
+    // (verify round, 2026-12-30, vr_runtime review F1) importing this generation's RIGHT-EYE textures failed: pairs aren't published, the
+    // colour slots stay (flat goes on, as GRB.exe keeps its colour slots when the right-eye textures fail); not tried again until a remake
+    int pairFailedGeneration = -1;
     VkImage tex[kSlots] = {}, tex2[kSlots] = {};
     VkDeviceMemory mem[kSlots] = {}, mem2[kSlots] = {};
 };
@@ -2482,42 +2509,39 @@ void FreeSlotImportsVkLocked(const vkhost::DeviceInfo& dev)
     v.generation = -1;
 }
 
-// Every hook fence of the presenting swapchain (each signalled, or pending on an earlier submit), before something those submits copy
-// into is freed: the slot imports at a remake, the eye image at a size / format change. Bounded (2 s; ~1 frame in practice).
-void WaitHookIdleVk(const vkhost::PublishContext& ctx)
+// Every hook fence of EVERY live game swapchain (each signalled, or pending on an earlier submit), before something those submits copy
+// into is freed: the slot imports at a remake, the eye image at a size / format change. (verify round, 2026-12-30, vr_runtime review F3:
+// those are device-wide, not the presenting swapchain's -- a hook submit made for another live swapchain may still copy into them;
+// vkhost::WaitAllHookFences waits them all under vkhost's lock.) Bounded (2 s; ~1 frame in practice).
+void WaitHookIdleVk()
 {
-    if (!ctx.dev || !ctx.hookFences || !ctx.hookFenceCount)
+    if (vkhost::WaitAllHookFences())
         return;
-    std::vector<VkFence> fences;
-    for (uint32_t i = 0; i < ctx.hookFenceCount; ++i)
-        if (ctx.hookFences[i])
-            fences.push_back(ctx.hookFences[i]);
-    if (fences.empty())
-        return;
-    const VkResult r =
-        ctx.dev->fn.vkWaitForFences(ctx.dev->device, static_cast<uint32_t>(fences.size()), fences.data(), VK_TRUE, 2000000000ull);
     static int lines = 0;
-    if (r != VK_SUCCESS && lines++ < 10)
-        BPVR_ERROR("hand-off (Vulkan): the hook's earlier copies didn't finish within 2 s (%d) -- freeing their targets anyway", static_cast<int>(r));
+    if (lines++ < 10)
+        BPVR_ERROR("hand-off (Vulkan): the hook's earlier copies didn't finish within 2 s -- freeing their targets anyway");
 }
 
 // Before ClaimSlotLocked: whether it is about to remake the slots that are imported now (its own condition; no aux slots in this host --
 // no frame synthesis). Then the old imports go FIRST (handoff.md 4.7): the hook's copies into them waited for here, BEFORE g_slots.mutex
 // is taken (the worker takes it every loop: never behind a GPU wait), and the Vulkan memory freed under it before ClaimSlotLocked releases
 // the D3D11 textures. (Only this thread remakes the slots or the imports, so what is read here without the lock is current.)
-bool ImportsGoVk(const vkhost::PublishContext& ctx, ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool wantPair)
+bool ImportsGoVk(ID3D11Device* device, const D3D11_TEXTURE2D_DESC& desc, bool wantPair)
 {
     const bool remake = !g_slots.tex[0] || g_slots.device != device || g_slots.desc.Width != desc.Width || g_slots.desc.Height != desc.Height ||
                         g_slots.desc.Format != desc.Format || (wantPair && !g_slots.tex2[0] && !g_slots.pairFailed);
     if (!remake || g_slotsVk.generation < 0)
         return false;
-    WaitHookIdleVk(ctx);
+    WaitHookIdleVk();
     return true;
 }
 
 // Right after ClaimSlotLocked, under g_slots.mutex: this generation's textures imported -- the colour slots and, once they exist, the
 // right-eye textures. A failure frees what was imported, says so, and sets the frame-sequential unusable flag (stereo.cpp goes flat with
 // an error line, as when the D3D11 path can't make the right-eye textures). False = no imports for this generation.
+// (verify round, 2026-12-30, vr_runtime review F1: the right-eye textures fail ON THEIR OWN -- only their imports go, pairFailedGeneration;
+// the colour slots stay, so the flat fallback stereo.cpp takes is still handed over. Before, any failure blocked the whole generation, and
+// the worker, which had let the previous generation go, showed black until a resize remade the slots.)
 bool SyncVkSlotsLocked(const vkhost::PublishContext& ctx)
 {
     SlotImportsVk& v = g_slotsVk;
@@ -2525,13 +2549,13 @@ bool SyncVkSlotsLocked(const vkhost::PublishContext& ctx)
     if (!g_slots.tex[0] || v.failedGeneration == g_slots.generation)
         return false;
     const bool wantPair = g_slots.shared2[0] != nullptr;
-    if (v.generation == g_slots.generation && (!wantPair || v.tex2[0]))
+    if (v.generation == g_slots.generation && (!wantPair || v.tex2[0] || v.pairFailedGeneration == g_slots.generation))
         return true;
     if (v.generation >= 0 && v.generation != g_slots.generation)
     {
         // (a remake ImportsGoVk didn't foresee: the imports go now, under the lock -- each memory object keeps its texture's allocation
         // alive until it is freed)
-        WaitHookIdleVk(ctx);
+        WaitHookIdleVk();
         FreeSlotImportsVkLocked(dev);
     }
     char why[200] = "";
@@ -2541,24 +2565,50 @@ bool SyncVkSlotsLocked(const vkhost::PublishContext& ctx)
     for (int i = 0; i < kSlots && ok; ++i)
         if (!v.tex[i])
             ok = ImportSlotTextureVk(dev, g_slots.shared[i], ctx.format, ctx.extent, &v.tex[i], &v.mem[i], &type, &bytes, why, sizeof(why));
-    for (int i = 0; i < kSlots && ok && wantPair; ++i)
-        if (!v.tex2[i])
-            ok = ImportSlotTextureVk(dev, g_slots.shared2[i], ctx.format, ctx.extent, &v.tex2[i], &v.mem2[i], &type, &bytes, why, sizeof(why));
     if (!ok)
     {
         FreeSlotImportsVkLocked(dev);
         v.failedGeneration = g_slots.generation;
-        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        g_fsqUnusable.store(3, std::memory_order_relaxed); // (verify round, F4: the Vulkan hand-off's own code -- stereo.cpp's text for it)
         BPVR_ERROR("hand-off (Vulkan): the slot textures (generation %d, %ux%u VkFormat %d, DXGI %d) could not be imported into the game's "
                    "VkDevice: %s -- no hand-off with them",
                    g_slots.generation, g_slots.desc.Width, g_slots.desc.Height, static_cast<int>(ctx.format), static_cast<int>(g_slots.desc.Format), why);
         return false;
     }
+    bool pairNow = false;
+    if (wantPair && !v.tex2[0] && v.pairFailedGeneration != g_slots.generation)
+    {
+        bool pairOk = true;
+        for (int i = 0; i < kSlots && pairOk; ++i)
+            if (!v.tex2[i])
+                pairOk = ImportSlotTextureVk(dev, g_slots.shared2[i], ctx.format, ctx.extent, &v.tex2[i], &v.mem2[i], &type, &bytes, why, sizeof(why));
+        if (pairOk)
+            pairNow = true;
+        else
+        {
+            for (int i = 0; i < kSlots; ++i) // (only the right-eye imports go)
+            {
+                if (v.tex2[i])
+                    dev.fn.vkDestroyImage(dev.device, v.tex2[i], nullptr);
+                if (v.mem2[i])
+                    dev.fn.vkFreeMemory(dev.device, v.mem2[i], nullptr);
+                v.tex2[i] = VK_NULL_HANDLE;
+                v.mem2[i] = VK_NULL_HANDLE;
+            }
+            v.pairFailedGeneration = g_slots.generation;
+            g_fsqUnusable.store(3, std::memory_order_relaxed); // (stereo.cpp goes flat -- and flat still reaches SteamVR through the colour slots)
+            BPVR_ERROR("hand-off (Vulkan): the right-eye textures (generation %d) could not be imported into the game's VkDevice: %s -- pairs not "
+                       "published; the colour slots stay (flat goes on)",
+                       g_slots.generation, why);
+        }
+    }
+    const bool fresh = v.generation != g_slots.generation;
     v.generation = g_slots.generation;
-    BPVR_LOG("hand-off slots imported into the game's VkDevice (generation %d): %d x %ux%u VkFormat %d = DXGI %d%s; KMT handles, dedicated "
-             "allocations, memory type %u, %llu bytes each",
-             g_slots.generation, kSlots, g_slots.desc.Width, g_slots.desc.Height, static_cast<int>(ctx.format), static_cast<int>(g_slots.desc.Format),
-             wantPair ? " + the right-eye textures" : "", type, static_cast<unsigned long long>(bytes));
+    if (fresh || pairNow)
+        BPVR_LOG("hand-off slots imported into the game's VkDevice (generation %d): %d x %ux%u VkFormat %d = DXGI %d%s; KMT handles, dedicated "
+                 "allocations, memory type %u, %llu bytes each",
+                 g_slots.generation, kSlots, g_slots.desc.Width, g_slots.desc.Height, static_cast<int>(ctx.format), static_cast<int>(g_slots.desc.Format),
+                 pairNow ? (fresh ? " + the right-eye textures" : " -- the right-eye textures now") : "", type, static_cast<unsigned long long>(bytes));
     return true;
 }
 
@@ -2600,7 +2650,7 @@ bool EnsureEyeImageVk(const vkhost::PublishContext& ctx)
         return e.image != VK_NULL_HANDLE;
     if (e.image)
     {
-        WaitHookIdleVk(ctx); // (the hook's earlier submits may still read or write it)
+        WaitHookIdleVk(); // (the hook's earlier submits -- any live swapchain's -- may still read or write it)
         FreeEyeImageVk(dev);
     }
     e.format = ctx.format;
@@ -2639,6 +2689,8 @@ bool EnsureEyeImageVk(const vkhost::PublishContext& ctx)
         r = type == 0xFFFFFFFFu ? VK_ERROR_OUT_OF_DEVICE_MEMORY : dev.fn.vkAllocateMemory(dev.device, &ai, nullptr, &e.memory);
         if (r == VK_SUCCESS)
             r = dev.fn.vkBindImageMemory(dev.device, e.image, e.memory, 0);
+        else
+            e.memory = VK_NULL_HANDLE; // (verify round, 2026-12-30, F2: undefined after a failed allocation -- never freed below)
     }
     else
         e.image = VK_NULL_HANDLE;
@@ -2648,7 +2700,7 @@ bool EnsureEyeImageVk(const vkhost::PublishContext& ctx)
     {
         FreeEyeImageVk(dev);
         e.failed = true;
-        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        g_fsqUnusable.store(3, std::memory_order_relaxed); // (verify round, F4)
         return false;
     }
     return true;
@@ -2725,7 +2777,7 @@ bool SlotDescVk(const vkhost::PublishContext& ctx, D3D11_TEXTURE2D_DESC* desc)
             logged = true;
             BPVR_ERROR("hand-off (Vulkan): the swapchain's VkFormat %d has no D3D11 slot format in this build -- no hand-off", static_cast<int>(ctx.format));
         }
-        g_fsqUnusable.store(1, std::memory_order_relaxed);
+        g_fsqUnusable.store(3, std::memory_order_relaxed); // (verify round, F4: e.g. the game's HDR format 58 -- not "the right-eye textures")
         return false;
     }
     *desc = D3D11_TEXTURE2D_DESC{};
@@ -2749,7 +2801,7 @@ bool PublishFrameVk(vkhost::PublishContext& ctx, ID3D11Device* device, const Fra
     if (!SlotDescVk(ctx, &desc))
         return false;
     const D3D11_TEXTURE2D_DESC noAux{};
-    const bool importsGo = ImportsGoVk(ctx, device, desc, false);
+    const bool importsGo = ImportsGoVk(device, desc, false);
     int slot = -1;
     {
         std::lock_guard<std::mutex> lock(g_slots.mutex);
@@ -2778,8 +2830,12 @@ bool PublishFrameVk(vkhost::PublishContext& ctx, ID3D11Device* device, const Fra
 
 // PublishFramePair's twin (handoff.md 4.8, the right eye's frame): one slot's two textures in the same submit -- the right eye straight
 // from the presented image into the right-eye texture, the left eye from the eye image into the slot's texture; acquireCount 2 /
-// releaseCount 2 in the submit (probe 'aer': 600/600 pairs right). The right-eye texture is always back at key 0 by the worker's recycle
-// (TakeNewest); if one weren't, the submit is refused and CommitPublishVk hands its key back. False = nothing recorded.
+// releaseCount 2 in the submit (probe 'aer': 600/600 pairs right). False = nothing recorded.
+// (verify round, 2026-12-30, e2e defect 1: the right-eye texture is NOT always back at key 0 -- a worker that couldn't open the right-eye
+// textures, SyncOwnSlotsLocked, frees the slot with it left at key 1 -- and a refused two-memory submit isn't harmless: NVIDIA 621.01 then
+// leaves the memories listed before the unavailable one acquired by the Vulkan side, D3D11 gets neither key, every later submit on the
+// slot fails with -3 and the hand-off was dead for the session, flat frames included (e2e run J; test\probe_refuse.cpp). So both keys are
+// brought to 0 from the slot device before anything is recorded, and the right eye's memory is listed first.)
 bool PublishFramePairVk(vkhost::PublishContext& ctx, ID3D11Device* device, VkImage left, const FrameStamp& stamp)
 {
     if (!g_connected.load())
@@ -2788,7 +2844,7 @@ bool PublishFramePairVk(vkhost::PublishContext& ctx, ID3D11Device* device, VkIma
     if (!SlotDescVk(ctx, &desc))
         return false;
     const D3D11_TEXTURE2D_DESC noAux{};
-    const bool importsGo = ImportsGoVk(ctx, device, desc, true);
+    const bool importsGo = ImportsGoVk(device, desc, true);
     int slot = -1;
     {
         std::lock_guard<std::mutex> lock(g_slots.mutex);
@@ -2808,6 +2864,37 @@ bool PublishFramePairVk(vkhost::PublishContext& ctx, ID3D11Device* device, VkIma
         g_fsqSlotDrops.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    // (verify round, 2026-12-30, e2e defect 1 -- the verified fix, e2e\fix_defect1.diff, runs J2 / G2: 58 right-eye textures left at key 1,
+    // 0 refused, 295 pairs) No key that isn't at 0 reaches the pair's submit: each texture, the right eye's first, at key 0 -- or at key 1 and
+    // handed back to key 0 from the slot device, PublishFramePair's "taken at key 1 too" (the slot is Writing: nothing else holds its keys).
+    // Two CPU keyed-mutex round trips a pair on the slot device (hook 0.106 ms a frame in J2, against 0.07-0.08). A texture at NEITHER key is
+    // held by the Vulkan side after a submit that failed: that slot is taken out of the rotation until the next remake (the e2e report's
+    // optional hardening; CommitPublishVk does the same after a failed submit) instead of being re-claimed and failing every frame.
+    {
+        IDXGIKeyedMutex* const kms[2] = {g_slots.km2[slot], g_slots.km[slot]};
+        for (IDXGIKeyedMutex* km : kms)
+        {
+            if (km && (km->AcquireSync(0, 0) == S_OK || km->AcquireSync(1, 0) == S_OK))
+            {
+                km->ReleaseSync(0);
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_slots.mutex);
+                if (!km)
+                    g_slots.state[slot] = SlotState::Free; // (no keyed mutex: only this frame dropped)
+                // else: left Writing -- neither ClaimSlotLocked nor the worker takes it; the next remake makes new textures, all Free
+                ++g_slots.dropped; // (as PublishFramePair counts a pair that couldn't be written)
+            }
+            g_fsqSlotDrops.fetch_add(1, std::memory_order_relaxed);
+            static int lines = 0;
+            if (km && lines++ < 10)
+                BPVR_ERROR("hand-off (Vulkan): slot %d's %s texture answers neither key from the slot device -- held by the Vulkan side after a "
+                           "failed submit: the slot is out of the rotation until the slots are remade",
+                           slot, km == g_slots.km2[slot] ? "right-eye" : "left-eye");
+            return false;
+        }
+    }
     const VkImage leftSlot = g_slotsVk.tex[slot], rightSlot = g_slotsVk.tex2[slot];
     AcquireSlotVk(ctx, rightSlot);
     AcquireSlotVk(ctx, leftSlot);
@@ -2815,8 +2902,8 @@ bool PublishFramePairVk(vkhost::PublishContext& ctx, ID3D11Device* device, VkIma
     CopyWholeVk(ctx, left, leftSlot);
     ReleaseSlotVk(ctx, rightSlot);
     ReleaseSlotVk(ctx, leftSlot);
+    AddKeyedVk(ctx, g_slotsVk.mem2[slot]); // (verify round, e2e defect 1: the right eye -- the one a worker can leave at key 1 -- listed first)
     AddKeyedVk(ctx, g_slotsVk.mem[slot]);
-    AddKeyedVk(ctx, g_slotsVk.mem2[slot]);
     g_pendingVk.slot = slot;
     g_pendingVk.pair = true;
     g_pendingVk.stamp = stamp;
@@ -2934,18 +3021,32 @@ void CommitPublishVk(bool submitted)
     {
         const int slot = p.slot;
         int repaired = 0;
+        bool stuck = false;
         if (!submitted)
         {
             // A refused submit (VK_TIMEOUT: a key wasn't at 0) -- what the D3D11 path's "taken at key 1 too" covers: a texture left at
             // key 1 is handed back to key 0 from the slot device (CPU side, no GPU work), so the slot can be written again. Nothing else
             // holds a Writing slot's keys. (A submit never tried left them at 0: nothing to do.)
+            // (verify round, 2026-12-30, e2e defect 1's optional hardening: a texture that answers NEITHER key is held by the Vulkan side
+            // -- a failed acquire of several memories leaves those listed before the unavailable one acquired, NVIDIA 621.01, and every
+            // later submit on it fails with -3. Freed, the slot would be re-claimed first every frame and fail every time: it is taken out
+            // of the rotation instead -- left Writing, which neither ClaimSlotLocked nor the worker takes -- until the next remake makes
+            // new textures, all Free. PublishFramePairVk keeps such a key out of a pair; this is for whatever else fails.)
             IDXGIKeyedMutex* mutexes[2] = {g_slots.km[slot], p.pair ? g_slots.km2[slot] : nullptr};
             for (IDXGIKeyedMutex* km : mutexes)
-                if (km && km->AcquireSync(1, 0) == S_OK)
+            {
+                if (!km)
+                    continue;
+                if (km->AcquireSync(1, 0) == S_OK)
                 {
                     km->ReleaseSync(0);
                     ++repaired;
                 }
+                else if (km->AcquireSync(0, 0) == S_OK)
+                    km->ReleaseSync(0);
+                else
+                    stuck = true;
+            }
         }
         {
             std::lock_guard<std::mutex> lock(g_slots.mutex);
@@ -2959,7 +3060,8 @@ void CommitPublishVk(bool submitted)
             }
             else
             {
-                g_slots.state[slot] = SlotState::Free;
+                if (!stuck)
+                    g_slots.state[slot] = SlotState::Free; // (stuck: left Writing, out of the rotation until the next remake -- above)
                 if (p.pair) // (counted as PublishFramePair counts its failures; PublishFrame's aren't)
                 {
                     ++g_slots.dropped;
@@ -2979,6 +3081,11 @@ void CommitPublishVk(bool submitted)
         if (repaired && repairLines++ < 20)
             BPVR_LOG("hand-off (Vulkan): a refused submit left %d of slot %d's textures at key 1 -- handed back to key 0 from the slot device", repaired,
                      slot);
+        static int stuckLines = 0;
+        if (stuck && stuckLines++ < 10)
+            BPVR_ERROR("hand-off (Vulkan): after a failed submit, a texture of slot %d answers neither key from the slot device -- held by the Vulkan "
+                       "side: the slot is out of the rotation until the slots are remade",
+                       slot);
     }
     p = PendingVk{};
 }
@@ -2991,6 +3098,7 @@ void ReleaseVulkan(const vkhost::DeviceInfo& dev)
         std::lock_guard<std::mutex> lock(g_slots.mutex);
         FreeSlotImportsVkLocked(dev);
         g_slotsVk.failedGeneration = -1;
+        g_slotsVk.pairFailedGeneration = -1; // (verify round, 2026-12-30: F1's own flag, as its colour twin)
     }
     FreeEyeImageVk(dev);
     g_eyeVk.format = VK_FORMAT_UNDEFINED;

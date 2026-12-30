@@ -75,13 +75,13 @@ struct PublishContext
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     bool canWriteImage = false;          // the swapchain has TRANSFER_DST: the AER window copy-back may write the image
-    // every per-image hook fence of this swapchain (each signalled or pending; this image's already waited): what a remake of the slot
-    // imports or of the eye image waits for first, since the hook's earlier submits may still be copying into them
-    const VkFence* hookFences = nullptr;
-    uint32_t hookFenceCount = 0;
+    // (verify round, 2026-12-30, vr_runtime review F3: no hook-fence list here any more -- what a remake of the slot imports or of the eye
+    // image waits for first is every live swapchain's hook fences, vkhost::WaitAllHookFences, since those targets are device-wide)
     // ---- out (vr_runtime.cpp) ----
     VkImageLayout imageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; // where the recorded commands left the presented image
-    VkDeviceMemory keyed[kMaxKeyedMemories] = {};                      // the keyed-mutex memories written (key 0 -> 1)
+    // the keyed-mutex memories written (key 0 -> 1). (verify round, 2026-12-30, e2e defect 1: each at key 0 when listed -- a refused acquire
+    // of several leaves those listed before the unavailable one acquired by Vulkan, NVIDIA 621.01 -- and a pair's right eye first)
+    VkDeviceMemory keyed[kMaxKeyedMemories] = {};
     uint32_t keyedCount = 0;
 };
 

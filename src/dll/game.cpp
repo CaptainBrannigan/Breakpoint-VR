@@ -131,8 +131,10 @@ bool VerifyBuild()
         bool match = read && memcmp(live, s.bytes, sizeof(live)) == 0;
         if (!match)
         {
-            BPVR_LOG("build check: %s at GRB.exe+%IX %s: %02X %02X %02X %02X %02X %02X %02X %02X", s.name, s.rva,
-                     read ? "DIFFERS" : "unreadable", live[0], live[1], live[2], live[3], live[4], live[5], live[6], live[7]);
+            // (verify round, 2026-12-30, e2e report N1: the running exe's name -- in the Vulkan host s.rva is a GRB_vulkan.exe RVA, which
+            // read "GRB.exe+657180" (vk+657180; GRB.exe's is 611C10). GRB.exe's line as before.)
+            BPVR_LOG("build check: %s at %s+%IX %s: %02X %02X %02X %02X %02X %02X %02X %02X", s.name, IsVulkanHost() ? "GRB_vulkan.exe" : "GRB.exe",
+                     s.rva, read ? "DIFFERS" : "unreadable", live[0], live[1], live[2], live[3], live[4], live[5], live[6], live[7]);
             ok = false;
         }
     }

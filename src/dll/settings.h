@@ -70,6 +70,12 @@ inline bool FrameSeqBothWanted() { return gActiveStereoMethod == kStereoMethodFr
 // null skip and the reticle reader are off; the dashboard hides the Direct3D 11 rows (settings.cpp EntryVisible).
 inline bool gVulkanHost = false;
 inline bool VulkanHost() { return gVulkanHost; }
+// (VULKAN HOST, verify round 2026-12-30, integration_review.md D4) GRB.ini [Display Settings] WindowMode as the game reads it at launch:
+// 0 windowed, 1 borderless, 2 exclusive fullscreen (the engine's display-mode apply vk+77B8E0: WS_OVERLAPPEDWINDOW / WS_POPUP / WS_POPUP +
+// TOPMOST, render_size.md 1.7 -- the mapping inferred, not read live; its ini loader's default is 2, analysis/fs_ini_loader.txt). Read
+// by PatchGameIni in DllMain, after the pending graphics baseline (which writes 1), in the Vulkan host only; -1 = not read (GRB.exe, or
+// no GRB.ini under Documents). 2 keeps the window's size there (hooks.cpp VulkanBufferSize), as DX11's exclusive fullscreen does.
+inline int gGameWindowMode = -1;
 // The method a "Stereo method" value runs as in this host: in the Vulkan host "Stereo" (3) -> AER (2) -- its right eye is our second
 // output's image found among the game's Direct3D 11 textures (stereo.cpp FindSecondImage, vr::BeginBothEyes), which a Vulkan renderer
 // doesn't have (the session would make O2, then drop to one eye a frame after 30 frames without a right eye); GRB.exe: the value

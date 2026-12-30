@@ -5,7 +5,8 @@
 // vkhost.cpp's vulkan-1.dll detours drive the frame and call back into this file -- VulkanFrameBegin / VulkanFrameEnd from the
 // vkQueuePresentKHR detour (the engine-level part of the Present hook below, and the frame timing), VulkanBufferSize from the
 // surface-caps detour (the same buffer-size latch as the DXGI swap chain's). XInput, the engine's window-size filter (its own return
-// address there, the same latched size) and the SteamVR worker are as in GRB.exe.
+// address there, the same latched size) and the SteamVR worker are as in GRB.exe. (verify round, 2026-12-30: the filter goes in on the
+// game's thread at its first vkCreateInstance, InstallEngineWindowFilterEarly, and no eye-sized surface is reported without it.)
 
 #include "hooks.h"
 
@@ -936,6 +937,8 @@ float g_fallbackSX = 1.0f, g_fallbackSY = 1.0f; // (fallback: the latched per-ax
 std::atomic<UINT> g_latchW{0}, g_latchH{0};  // the buffer's size for the window below
 std::atomic<UINT> g_scaleWinW{0}, g_scaleWinH{0}; // the window client size gBufScaleX / Y are against
 double g_vrW = 0.0, g_vrH = 0.0;              // (SteamVR's: the wanted buffer size, written once like g_sizeFallback)
+// (VULKAN HOST, verify round 2026-12-30: written under g_sizeMutex by VulkanBufferSizeWithdrawn -- the window's own size from then on)
+std::atomic<bool> g_sizeWithdrawn{false};
 
 // w x h made a valid back buffer: a side over D3D11's 16384 scales both down (the aspect kept; logged once), even pixel counts;
 // nothing usable -> the window's own size.
@@ -1124,7 +1127,9 @@ BOOL WINAPI HookedEngineWindowRect(HWND hwnd, LPRECT rect)
     return ok;
 }
 
-void InstallEngineWindowRectHook()
+// (verify round, 2026-12-30, integration_review.md D2: true = the hook was created and queued in `batch` -- enabled only by the
+// caller's batch.Apply, whose answer the Vulkan host keeps as g_engineRectOn. GRB.exe: g_batch with the swap chain's hooks, as before.)
+bool InstallEngineWindowRectHook(HookBatch& batch)
 {
     // (VULKAN HOST, 2026-12-30: the import slot vk+4544E60 and the return address vk+2DD9C1 there -- HostAddr / HostRva; the logs name
     // the running exe's RVAs, GRB.exe's as before)
@@ -1145,13 +1150,42 @@ void InstallEngineWindowRectHook()
     {
         BPVR_LOG("engine window-size import (%s+%IX) is %p: not GetClientRect / GetWindowRect, not hooked", settings::VulkanHost() ? "GRB_vulkan.exe" : "GRB.exe",
                  game::HostRva(kWindowRectImport), target);
-        return;
+        return false;
     }
     // (HOOK BATCHES: queued, enabled with the swap chain's hooks.)
     char label[112];
     snprintf(label, sizeof(label), "engine window size: %s (scaled only for the call returning to %s+%IX)", name,
              settings::VulkanHost() ? "GRB_vulkan.exe" : "GRB.exe", game::HostRva(kWindowRectReturn));
-    g_batch.Add(target, reinterpret_cast<void*>(&HookedEngineWindowRect), reinterpret_cast<void**>(&g_getWindowRectFn), label);
+    return batch.Add(target, reinterpret_cast<void*>(&HookedEngineWindowRect), reinterpret_cast<void**>(&g_getWindowRectFn), label);
+}
+
+// ---- VULKAN HOST: the eye-sized surface only with the engine's window-size filter in force (verify round, 2026-12-30) ----
+// (integration_review.md D2: the caps detour's eye-sized extent and this filter's answer must be the same size -- vk+2DD970 compares
+// them exactly, and one without the other is a flush, a caps re-read and a swapchain recreation EVERY frame (render_size.md 1.6). Shown
+// in the review's stand-in vk_capsnoslot: "engine window-size import ... not hooked", then the caps still answered 1280x1440 while
+// GetClientRect from vk+2DD9C1 got 1280x720. The Vulkan InstallAll used to ignore whether the filter went in.) So the filter's state is
+// kept (g_engineRectOn = queued && its own pass applied), VulkanBufferSize refuses the eye size without it, and the filter goes in on
+// the GAME's thread at its first vkCreateInstance (dllmain.cpp StartVulkanHost -> InstallEngineWindowFilterEarly: MinHook initialised by
+// vkhost::InstallEarly in DllMain, the game's import slots filled -- it is calling vkCreateInstance through them), before its device and
+// window exist; the init thread's InstallAll no longer installs it in this host. One retry, at the game's first caps call (the first
+// eye-size decision), only if the slot didn't hold GetClientRect / GetWindowRect at the first attempt: the first vkCreateInstance may
+// be another module's (vkhost.cpp runs the init at ANY caller's), before the protector has filled the game's slots.
+std::atomic<bool> g_engineRectOn{false};
+std::mutex g_engineRectMutex;     // the attempts (the game's thread at its first vkCreateInstance, the caps thread's retry)
+HookBatch g_engineRectBatch;      // (under g_engineRectMutex -- never g_batch, the init thread's)
+bool g_engineRectQueued = false;  // (under g_engineRectMutex) an attempt created the hook: a retry would only meet ALREADY_CREATED
+bool g_engineRectRetried = false; // (under g_engineRectMutex) the caps call's one retry was made
+
+void TryEngineWindowFilterLocked(const char* when)
+{
+    const bool queued = InstallEngineWindowRectHook(g_engineRectBatch);
+    g_engineRectQueued = g_engineRectQueued || queued;
+    const bool on = queued && g_engineRectBatch.Apply("engine window size (Vulkan: the eye-sized surface)");
+    g_engineRectOn.store(on);
+    BPVR_LOG("engine window-size filter (Vulkan host, %s): %s", when,
+             on       ? "in force -- the eye-sized surface may be reported"
+             : queued ? "NOT in force (the hook could not be enabled, above): the game keeps the window's size"
+                      : "NOT in force (not hooked, above): no eye-sized surface while it isn't");
 }
 
 // (HOOK BATCHES: queued; enabled by the caller's g_batch.Apply.)
@@ -1230,7 +1264,7 @@ bool InstallPresent()
                "CreateSwapChain");
         HookAt(createSwapChainForHwnd, reinterpret_cast<void*>(&HookedCreateSwapChainForHwnd),
                reinterpret_cast<void**>(&g_createSwapChainForHwnd), "CreateSwapChainForHwnd");
-        InstallEngineWindowRectHook();
+        InstallEngineWindowRectHook(g_batch);
         g_batch.Apply("swap chain size (render scale)");
     }
     if (dev)
@@ -1280,13 +1314,18 @@ void InstallAll()
         // no throwaway D3D11 device and swap chain (they would load d3d11.dll at once, and with it the game folder's dxgi.dll as its
         // import), no DXGI swap-chain / Present hook, no d3d11 installer (night vision, read-backs, render size, HUD per eye, sun tiles,
         // culling trace): every per-draw module stays unreachable. vkhost.cpp's vulkan-1.dll detours (installed in DllMain) drive the
-        // frame. Only the engine's window-size filter, in a pass of its own: the import slot vk+4544E60 checked as GetClientRect, the
-        // answer only for the call returning to vk+2DD9C1. (MinHook's queued pass leaves vkhost's enabled hooks alone: their queued
-        // state is their enabled state.)
-        InstallEngineWindowRectHook();
-        g_batch.Apply("engine window size (Vulkan: the eye-sized surface)");
-        BPVR_LOG("hooks (Vulkan host): XInput and the engine's window-size filter; no DXGI / Direct3D 11 hooks -- the frames come from "
-                 "vkhost.cpp's vulkan-1.dll detours (the game's Vulkan device %s)",
+        // frame. The engine's window-size filter (the import slot vk+4544E60 checked as GetClientRect, the answer only for the call
+        // returning to vk+2DD9C1) is NOT installed here any more (verify round, 2026-12-30, integration_review.md D2): it went in on the
+        // game's thread at its first vkCreateInstance (InstallEngineWindowFilterEarly, before this thread was started), so it is in
+        // force before the device and the window exist. (MinHook's queued pass leaves vkhost's enabled hooks alone: their queued state
+        // is their enabled state.)
+        // (verify round, D6: the line says what that attempt achieved -- it used to name the filter even right after "not hooked")
+        const bool filterOn = g_engineRectOn.load();
+        BPVR_LOG("hooks (Vulkan host): XInput%s; no DXGI / Direct3D 11 hooks -- the frames come from vkhost.cpp's vulkan-1.dll detours (the "
+                 "game's Vulkan device %s)",
+                 filterOn ? " and the engine's window-size filter (in force since the game's first vkCreateInstance)"
+                          : "; the engine's window-size filter is NOT in force yet (above; one more try at the game's first caps call -- "
+                            "without it the game keeps the window's size)",
                  vkhost::Active() ? "already known" : "not made yet");
     }
     else
@@ -1319,9 +1358,11 @@ bool VulkanFrameBegin(uint32_t width, uint32_t height, vr::FrameStamp* stamp, lo
             ++lines;
             lastW = width;
             lastH = height;
+            // (verify round, 2026-12-30: and the withdrawn answer, VulkanBufferSizeWithdrawn -- vkhost.cpp's latch may still read true)
             BPVR_LOG("Present (Vulkan): swapchain %ux%u, window %ux%u (%s)", width, height, g_scaleWinW.load(), g_scaleWinH.load(),
-                     vkhost::SizeLatched() ? "the latched buffer, reported as the surface's extent: scaled into the window"
-                                           : "no buffer size latched: the window's own");
+                     g_sizeWithdrawn.load()  ? "the eye-sized buffer withdrawn: the window's own"
+                     : vkhost::SizeLatched() ? "the latched buffer, reported as the surface's extent: scaled into the window"
+                                             : "no buffer size latched: the window's own");
         }
     }
     stereo::NoteBackBuffer(width, height);
@@ -1357,13 +1398,71 @@ void VulkanFrameEnd(long long tEnter, long long presentStart, long long presentE
 // did; every call then answers that size (FitBuffer's limits: D3D11's 16384, even counts -- the hand-off slots are D3D11 textures)
 // and sets gBufScaleX / Y and the window the engine's window-size filter compares with, so that filter answers exactly this size
 // for this window (an exact float compare in vk+2DD970: one pixel off and the engine recreates its swapchain every frame).
+// (verify round, 2026-12-30) Refused -- false, the window's own size, nothing latched or stored -- for exclusive fullscreen (D4), without
+// the window-size filter in force (D2), and for the rest of the session once vkhost.cpp withdrew an answer (D3, VulkanBufferSizeWithdrawn).
+namespace {
+// (D2) The one retry at the game's first caps call: only if no attempt created the hook (the slot held neither GetClientRect nor
+// GetWindowRect then); one that created it but couldn't enable it isn't retried.
+void RetryEngineWindowFilter()
+{
+    std::lock_guard<std::mutex> lock(g_engineRectMutex);
+    if (g_engineRectOn.load() || g_engineRectQueued || g_engineRectRetried)
+        return;
+    g_engineRectRetried = true;
+    TryEngineWindowFilterLocked("retried at the game's first caps call");
+}
+} // namespace
+
 bool VulkanBufferSize(uint32_t realW, uint32_t realH, uint32_t* w, uint32_t* h)
 {
     if (!w || !h || !realW || !realH)
         return false; // (0 x 0: minimised -- the engine's own handling, the caps as they are)
+    // (verify round, 2026-12-30, integration_review.md D4) EXCLUSIVE FULLSCREEN keeps the window's size, as in DX11 (ScaleToWindow runs
+    // for windowed swap chains only; the filter needs g_swapChainWindowed): GRB.ini [Display Settings] WindowMode as the game reads it
+    // at launch (settings::gGameWindowMode, PatchGameIni; 2 = exclusive fullscreen -- vk+77B8E0's WS_POPUP + TOPMOST, the game's own
+    // default). An eye-sized extent there would reach an exclusive-fullscreen swapchain with our STRETCH scaling in front of the game's
+    // VkSurfaceFullScreenExclusiveInfoEXT: untested (render_size.md: the mod needs borderless or windowed, as in DX11), and a refused
+    // one is D3's OUT_OF_DATE loop. (A switch in the game's menu during the session is vkhost.cpp's to catch.)
+    if (settings::gGameWindowMode == 2)
+    {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+        {
+            BPVR_ERROR("Vulkan host: GRB.ini WindowMode=2 (exclusive fullscreen) at launch: the game renders at the window's %ux%u, as in DX11 "
+                       "-- use borderless or windowed for the eye-sized buffer (the game's display settings, or the dashboard's game "
+                       "graphics baseline), then restart",
+                       realW, realH);
+            snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote),
+                     "the window's size: exclusive fullscreen -- use borderless or windowed for SteamVR's eye size");
+        }
+        return false;
+    }
+    // (verify round, D2) Never without the engine's window-size filter in force: the caps would report the eye size while
+    // GetClientRect from vk+2DD9C1 reports the window's, and the engine would recreate its swapchain every frame. The caps then stay
+    // real and the game renders at the window's size -- the same fallback as "present scaling isn't usable" (vkhost.cpp).
+    if (!g_engineRectOn.load())
+        RetryEngineWindowFilter();
+    if (!g_engineRectOn.load())
+    {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+        {
+            BPVR_ERROR("Vulkan host: the engine's window-size filter isn't in force (the 'engine window-size filter' lines before): the game "
+                       "renders at the window's %ux%u, not SteamVR's eye size -- an eye-sized surface without the filter would make the "
+                       "engine recreate its swapchain every frame",
+                       realW, realH);
+            snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote),
+                     "the window's size: the engine's window-size filter isn't in force (see bpvr.log)");
+        }
+        return false;
+    }
+    if (g_sizeWithdrawn.load())
+        return false; // (verify round, D3: withdrawn for the session -- logged once by VulkanBufferSizeWithdrawn)
     const UINT cw = realW, ch = realH;
     LatchBufferSize(cw, ch);
     std::lock_guard<std::mutex> lock(g_sizeMutex); // (the latch's values, and one bookkeeping at a time)
+    if (g_sizeWithdrawn.load())
+        return false; // (withdrawn meanwhile, another thread: nothing stored)
     UINT sw = 0, sh = 0;
     if (g_sizeFallback)
         FitBuffer(cw * static_cast<double>(g_fallbackSX), ch * static_cast<double>(g_fallbackSY), cw, ch, &sw, &sh);
@@ -1393,6 +1492,55 @@ bool VulkanBufferSize(uint32_t realW, uint32_t realH, uint32_t* w, uint32_t* h)
     *w = sw;
     *h = sh;
     return true;
+}
+
+// (verify round, 2026-12-30, integration_review.md D3 / vkhost_review.md 1 + 3: vkhost.cpp refused an answer VulkanBufferSize had given --
+// outside the surface's scaled extent, the scaled swapchain refused, a storm of OUT_OF_DATE. Before, the stores stayed: BufResized()
+// true for a window-sized buffer (stereo.cpp sized the flat view for a scaling that wasn't there) and the filter kept answering the
+// eye size.) gBufScaleX / Y back to 1 -- the filter tests BufResized() first, so it passes the real rect for every window -- and no
+// window the scales are against; then every later VulkanBufferSize answers false: the engine settles at the window's own size for the
+// session (a restart tries again). The latch itself (g_latchW / H, SteamVR's eye size) stays, unused. Idempotent; logged once.
+void VulkanBufferSizeWithdrawn()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_sizeMutex);
+        g_sizeWithdrawn.store(true);
+        settings::gBufScaleX = 1.0f;
+        settings::gBufScaleY = 1.0f;
+        g_scaleWinW.store(0);
+        g_scaleWinH.store(0);
+    }
+    // (an event line: vkhost.cpp's RevokeEyeSize writes the ERROR line with the reason, right after this call)
+    static std::atomic<bool> logged{false};
+    if (logged.exchange(true))
+        return;
+    BPVR_LOG("Vulkan surface: the eye-sized buffer withdrawn -- buffer scales x1 / x1, the engine's window-size filter passes the real size: the "
+             "window's own size for the rest of the session (vkhost.cpp's error line says why; restart the game to retry)");
+    snprintf(settings::gResolutionNote, sizeof(settings::gResolutionNote),
+             "the window's size: the eye-sized buffer was withdrawn this session (see bpvr.log)");
+}
+
+// (verify round, 2026-12-30, D2) The Vulkan host's filter state (g_engineRectOn: queued && its own pass applied). GRB.exe: not tracked
+// (false) -- its filter goes in with the swap chain's hooks (InstallPresent) and nothing there asks.
+bool EngineWindowFilterOn() { return g_engineRectOn.load(); }
+
+// (verify round, 2026-12-30, D2) dllmain.cpp StartVulkanHost, the game's thread at its first vkCreateInstance (before the real one), before
+// the init thread starts: the filter in a pass of its own (g_engineRectBatch), in force before the device and the window exist. Once.
+void InstallEngineWindowFilterEarly()
+{
+    if (!settings::VulkanHost())
+        return; // (GRB.exe: with the swap chain's hooks, as before)
+    // (vkhost::InstallEarly initialised MinHook in DllMain -- ALREADY_INITIALIZED is the expected answer)
+    const MH_STATUS s = MH_Initialize();
+    if (s != MH_OK && s != MH_ERROR_ALREADY_INITIALIZED)
+    {
+        BPVR_ERROR("engine window-size filter (Vulkan host): MH_Initialize %s -- not installed", MH_StatusToString(s));
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_engineRectMutex);
+    if (g_engineRectOn.load() || g_engineRectQueued)
+        return;
+    TryEngineWindowFilterLocked("at the game's first vkCreateInstance, on its thread");
 }
 
 } // namespace bpvr::hooks
