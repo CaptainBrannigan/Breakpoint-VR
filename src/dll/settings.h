@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic> // (2026-12-31, VULKAN HUD CAPTURE: gVkHudCapReady)
 #include <cstdint>
 #include <vector>
 // Settings: live values, edited in the SteamVR dashboard tab ("Breakpoint VR") and saved to bpvr_settings.ini next to
@@ -64,10 +65,13 @@ inline bool FrameSeqBothWanted() { return gActiveStereoMethod == kStereoMethodFr
 // vulkan-1.dll detours handing the frames over. The Direct3D 11 layer (the DXGI Present / swap-chain hooks and every module only they
 // feed: HUD per eye, sun tiles, motion vectors per eye, the AO frustum, the NVG lens cut, glass, thermal modes / own body, SMAA, VR
 // sharpening, DLSS, VRS, frame synthesis, the scope view / render, the GPU read-back fixes, the game HUD capture, the GPU time log) is
-// never installed. The settings engine-level code would still act on for nothing are MASKED where they are used, never written (the
-// THIRD PERSON rule below: back in GRB.exe every value is the user's own): Stereo method "Stereo" runs as AER (StereoMethodForHost),
-// the scope render, "Screens: the game's own HUD" (VrHudGameHudOn), the faked lens thermal, the AER world-marker fix, the headlight
-// null skip and the reticle reader are off; the dashboard hides the Direct3D 11 rows (settings.cpp EntryVisible).
+// never installed (several are ported on vulkan-1.dll detours instead: vkcore.h and its feature ports -- 2026-12-30, the HUD per eye
+// in vkhudeye.cpp, AER only). The settings engine-level code would still act on for nothing are MASKED where they are used, never
+// written (the THIRD PERSON rule below: back in GRB.exe every value is the user's own): Stereo method "Stereo" runs as AER
+// (StereoMethodForHost), the scope render, "Screens: the game's own HUD" (VrHudGameHudOn -- 2026-12-31: only until vkhudcap.cpp's
+// capture is ready, gVkHudCapReady), the faked lens thermal, the headlight null
+// skip and the reticle reader are off; the AER world-marker fix only with vkhudeye ready, in AER (2026-12-30, aermark.cpp); the
+// dashboard hides the Direct3D 11 rows (settings.cpp EntryVisible).
 inline bool gVulkanHost = false;
 inline bool VulkanHost() { return gVulkanHost; }
 // (VULKAN HOST, verify round 2026-12-30, integration_review.md D4) GRB.ini [Display Settings] WindowMode as the game reads it at launch:
@@ -116,6 +120,10 @@ inline char gResolutionNote[128] = "set when the swap chain is made";
 // and the optic stay in the callback's frame). The RENDER-TIME POSITION PROBE (stereo.cpp) logs how far ahead the
 // character is when the frame is recorded -- gEyeLeadNote shows its average in frames.
 inline float kEyeLeadFrames = 0.0f;
+// ONE POSE SAMPLE PER GAME FRAME (2026-12-30; user, from a Tarkov VR mod: "the headset is always the first thing read on every frame and
+// head/hands all get placed at the same time"): every read of the headset and controllers in one game frame (the pose solve, the frame
+// callback, weapon feel, vehicles) gets the same sample -- the first read's. Off = each reads the newest at its own moment.
+inline bool kPoseOneSample = false;
 inline char gEyeLeadNote[96] = "-";
 // VARIABLE-RATE SHADING (2026-12-14; vrs.cpp): NVIDIA's DX11 variable pixel shading rate (NVAPI) on the game's G-buffer
 // pass only -- full rate inside kVrsFullPct of each eye's half-size from its centre, 2x2 out to kVrsHalfPct, 4x4 beyond.
@@ -238,6 +246,15 @@ inline int kFsDebugView = 0;          // Names append-only.
 inline const char* const kFsDebugViewNames[5] = {"Off", "Masks", "Motion", "Ahead tint", "Freeze on one image"};
 inline bool kSubmitWithPose = true;        // stamp each frame with the head pose it was rendered for
 inline int kRenderPoseLagFrames = 1;       // frames between the game's frame callback and the Present that shows it
+// RENDER POSE LAG IN THE VULKAN HOST (2026-12-30; user, first live Vulkan run: "the eyes are backwards for Vulkan"). The DX11 value
+// (1, verified there: hudeye's AER eye check, 1585 of 1585) doesn't fit GRB_vulkan.exe's frame: in AER an odd difference shows each
+// image as the other eye (inverted depth) with the other frame's pose. Its own key so that one settings file keeps both hosts right.
+// (2026-12-30, second live run at 2: eyes right, "the screen was a bit shaky on movement" -- the right parity with the pose two frames
+// off. The first census, bpvr_vkcensus_1.txt, shows every command buffer a present shows recorded and submitted after the previous
+// present: the Vulkan frame is built within one present interval, so the present shows the NEWEST frame update -- 0. DX11 presents first
+// and then records, hence its 1. The census's timeline (vkcore.cpp) shows the frame updates between the presents to confirm it.)
+inline int kRenderPoseLagFramesVk = 0;
+inline int RenderPoseLagFrames() { return gVulkanHost ? kRenderPoseLagFramesVk : kRenderPoseLagFrames; }
 // RESUBMIT HELD (2026-12-19, frame synthesis M0; user: "So motion smoothing doesn't say disabled, it says not supported. So I would
 // first see if we can support motion smoothing for steamvr, and if not then go ahead and create frame synthesis"). On (as always):
 // the worker re-submits the image it holds on every headset frame, so SteamVR never sees a late frame. Off: only new images are
@@ -300,6 +317,11 @@ inline bool kWatchWeaponSelect = true;
 // (past 0.1) and release, one log line per frame (stick, speed level, gait, +0x6BC / +0x6C0 / +0x6B0, measured speed).
 // (2026-12-14 night, the review: a slow calibration sweep outlasted the 2 s) The window stays open while the stick keeps
 // moving and the speed level is still 0, and each speed level change 0 <-> moving is a line with the stick's length.
+// (2026-12-30, MOVE INERTIA / SHOOTER STANCE YIELD: "so a test shows the difference") Each frame's line also carries the Shooter
+// Stance yield (on / off and why) and the motion-matching move nodes' filter (its flags, the start / stop hold and the turn
+// fade running and for how long), and each window ends with a TIMING line: after a push, when the speed level, +0x6BC, +0x6C0
+// and the measured speed (over 0.25 m/s) first moved; after a release, when each was back to 0 (under 0.1 m/s) -- with the
+// inertia settings and the yield in force at the time.
 inline bool kLogMovementTrace = false;
 // WATCH FLAG FLIPS + FIRE TRACE (game.cpp ToggleWatchFrame / InstallFiringTrace; 2026-12-15 "review" game-1 F9): both ran
 // every frame with no setting, for logging only -- the watch re-read ~200 objects a frame under g_ikMutex and logged bursts
@@ -426,16 +448,39 @@ inline char gNvgLearnNote[128] = "lower the NVG (d-pad right) to learn its parts
 inline bool kNvgLensCut = true;
 // NV ONLY THROUGH THE LENSES (nvgcut.cpp LensSplitDraw, 2026-12-11): with the NVG's lens holes on, the game's NV / thermal
 // lighting pass is drawn only inside the lens circles; the normal lighting outside them.
+// (2026-12-30, NIGHT VISION IN THE VULKAN HOST, vknvg.h; user: "Port all the features to vulkan": shown in GRB_vulkan.exe with
+// kNvgLensCut, kNvgLensSwapEyes and the "NVG profile" rows -- there the split is made by pipeline twins at the lighting draw, AER only,
+// and "Lens holes in the goggles" only gates it: the holes themselves aren't ported. The row's note is vknvg.cpp's 10 s count there.)
+// (2026-12-31, the review: in GRB_vulkan.exe the split also needs kNvgHideGogglesVk below -- with no holes the circles would show the
+// goggles' tubes and the rest of the eye the normal, night-dark lighting. Off there = the game's own full-screen NV, as before the port.)
 inline bool kNvgLensView = true;
+inline char gNvgLensViewNote[96] = "normal vision around the lenses";
+// NVG: HIDE THE GOGGLES WHILE NIGHT VISION IS ON (2026-12-30, the Vulkan host only; the verified research's interim 1e, scratchpad
+// overnight\research_nvg.md -- the user's call, built DEFAULT OFF; the row reads "NVG: hide the goggles while night vision is on", its
+// note "Vulkan, until the lens cut is ported"). GRB_vulkan.exe has no lens holes yet (the DX11 cut, nvgcut.cpp, is a D3D11 slot pass:
+// research Phase 3), so with NV only through the lenses the goggles' tubes would still fill the circles. On = while the game's vision is on
+// (game.cpp VisionMode: night vision or thermal), in first person, the NVG's pieces are hidden by the mesh hide's own engine-level path
+// (component +0x58 |= 4, heap data -- the learning blink's, gNvgForceHide): the view through the circles is the scene itself.
+// (2026-12-31, the review: NV only through the lenses runs in GRB_vulkan.exe only with this on -- vknvg.cpp's gate, standing in for the
+// holes DX11's split always has. With the shipped defaults -- the lens view and the cut on, this off -- the split had armed anyway and
+// every session's NV was the tubes' insides in the circles and night-dark lighting around them. Still default off: the user's call.)
+inline bool kNvgHideGogglesVk = false;
+inline char gNvgHideGogglesNote[96] = "Vulkan interim: NV through the lenses needs it";
 // THERMAL COLOUR FILL (stereo.cpp / hudeye.cpp, 2026-12-11; user: "we can try this"): with thermal on, the views' thermal flag
 // is cleared so the scene renders normally, and the thermal palette (the HDRLighting_THERMAL pass) is drawn only inside the
 // lens circles -- normal vision around them, but fake heat (the palette follows visible brightness, not heat).
 inline bool kThermalFill = false;
 inline volatile bool gThermalWanted = false; // (the game has thermal on: its flag seen set in the last 10 frames)
+// THERMAL IN THE VULKAN HOST (2026-12-30; the verified research's Phase 0 1b): the main view's +0x98 flag seen set in the last 10 frames,
+// READ ONLY (stereo.cpp; the colour fill above, which clears it, is masked there) -- game.cpp VisionMode's thermal besides the
+// HDRLighting_THERMAL pipeline's binds. Not gThermalWanted: that one means "the faked lens-only thermal is on" to its DX11 readers.
+inline volatile bool gThermalViewVk = false;
 // THERMAL MODES (nvg.cpp, 2026-12-13; user: "add alternate heat modes, white hot and black hot"): the game's own grey
 // thermal looks, which its goggles never switch on -- the thermal pass's shader swapped for a patched copy of itself.
 // 0 = the game's colour palette, 1 = white hot (hot = brighter), 2 = black hot (the same, inverted). Not with the faked
 // lens-only thermal (that one never runs the game's thermal pass).
+// (2026-12-30, NIGHT VISION IN THE VULKAN HOST, vknvg.h: shown in GRB_vulkan.exe -- there each DepthRangeBlur_ThermalVertical_* pipeline
+// gets a white / black hot twin, vknvg_spv.h's branch flip, bound in its place at vkCmdBindPipeline.)
 inline int kThermalMode = 0;
 inline const char* const kThermalModeNames[3] = {"Game's palette", "White hot", "Black hot"};
 // THERMAL: COOL YOUR OWN BODY (thermalown.cpp, 2026-12-24; untested in game. User: "Thermal: the player's own heat glow ... go
@@ -466,6 +511,9 @@ inline bool kNvgLensSwapEyes = false; // two views: which stencil target is the 
 inline int kNvgStencilBit = 7;        // the stencil bit the circles use (one the game leaves alone)
 inline char gNvgCutNote[128] = "learn the NVG's parts first";
 inline volatile bool gNvgLearning = false; // (culltrace.cpp) a learning or trace run is reading the game's args: the cut stands aside
+// NVG LENS CUT IN THE VULKAN HOST (vknvgcut.cpp, 2026-12-31; user: "start the nvg work"): the cut drew holes at the last present -- the
+// hide below (kNvgHideGogglesVk) yields to it in game.cpp, and so does it while the Vulkan learning runs (gNvgLearning, set there too).
+inline volatile bool gNvgCutVk = false;
 // (FRAME-SEQUENTIAL, 2026-12-19: Stereo method 2 is one eye a frame too)
 // (FRAME-SEQUENTIAL, BOTH EYES PER FRAME, 2026-12-20; user: "For frame sequential can you easily add both eyes rendered in the same
 // frame?": Stereo method 3 is never one eye a frame -- the alternating-eye switches don't apply to it -- unless it fell back to 2)
@@ -539,6 +587,8 @@ inline char gAerMvNote[96] = "the other eye's vectors (AER only)";
 // (2026-12-18, the row-trim review) AER only. Two views with the row trim use the same correction to take back the HUD's lift
 // (hudeye's shared shift), which is always on with the trim -- so there it goes with "Trim unseen rows (two views)", not this
 // row: turning this row off can't leave the markers ~13 deg above their targets in two views.
+// (2026-12-30, the Vulkan host: on there too in AER, with vkhudeye.cpp's HUD per eye -- only while every detour it needs is on; the row
+// is shown there again. Untested in GRB_vulkan.exe; its data paths were checked statically.)
 inline bool kAerMarkerFix = true;
 inline char gAerMarkerNote[96] = "AER only";
 // Game effects the in-game menu can't switch off (game.h GAME EFFECTS). On = the game's own setting, off = forced off.
@@ -793,6 +843,10 @@ inline char gSolveTurnNote[96] = "-";
 // gun -- are put where the game's own animation holds the gun (the hand in the gun's frame, learnt from the animation
 // each frame), not at the controller; the gun itself still follows the controller.
 inline bool kHandsOnGun = true;
+// OFF HAND: THE GAME'S EXACT GRIP (2026-12-29; game.cpp LearnAnimHands): the off hand on the gun placed in wb-HandLeft's frame as the
+// game's own hand holds it (learnt only while the game's hand is on that bone), not palm-on-the-bone with a drifting rotation.
+inline bool kOffHandGameGrip = true;
+inline char gOffHandGripNote[96] = "-";
 inline bool kWeaponToController = true;   // the gun follows Prop_RightHand (game.cpp GUN ATTACHMENT); without the arm IK
                                            // Prop_RightHand also goes to the weapon hand's controller (game.cpp WEAPON SOCKET)
 inline bool kGunUseGrip = true;            // (2026-11-29) the gun held by its grip bone wb-HandRight on the IK'd hand bone (the
@@ -1132,6 +1186,17 @@ inline int kReloadMechKind = 0;
 inline char gMechKindNote[96] = "0 auto";
 inline bool kReloadMechChamber = true;  // an empty gun's new magazine fires only after the handle is racked / the bolt catch pressed
 inline bool kReloadMechBoltLock = true; // the bolt (AR / side cocking / pistol slide) drawn locked back while the gun is empty
+// CHARGING HANDLE: GRAB ANYWHERE IN ITS GRIP BOX (2026-12-30, game.cpp ReloadMechFrame's press; user: "charging handles show be
+// able to be pulled as long as theh hand is in the grip slot, not only if it's directly behind it"). On: a grip press anywhere in
+// the handle's box (a pistol's slide's: Grip Slots' "Gun: charging handle / slide", the box "Show grip slots" draws) grabs it,
+// whether or not a round waits to be chambered, and also with the hand in another box at the same time (an attachment's action,
+// a body slot, the magazine box). One exception (2026-12-30 review): with nothing to rack, where the handle's box overlaps the
+// support grip box the press stays the two-handed grip's, as before (a high support grip under a side-cocking gun's handle, a
+// pistol's cup beside the frame); with a round waiting the whole box is the handle's. The pull is the hand's move back along the
+// barrel from where it gripped, up to the travel (as before). Off: the old test -- with nothing to rack only the inner half of
+// the box and none of those other boxes, and always the nearer centre against the magazine / support grip boxes. The feed cover
+// keeps the old test. Global.
+inline bool kReloadMechHandleAnywhere = true;
 // MECHANISM BOXES (2026-12-24, user: "These mechanics all need grip boxes"): per weapon (settings.cpp PerWeapon "MechBox..."),
 // picked in Grip Slots' "Slot" list (kSlotEditMech0 + n) and drawn with "Show grip slots". The offset (cm, the gun's frame: right /
 // forward along the barrel / up) moves the box from where the mechanism puts it (the handle where it is now, the cover's rear as it
@@ -1266,6 +1331,15 @@ inline bool kVrHudCompassGrab = true;
 inline float kVrHudCompassGrabMarginCm = 2.0f;
 inline float kVrHudCompassGrabDepthCm = 8.0f;
 inline int kVrHudCompassGrabPriority = 8;
+// INTERACTION RADIUS (2026-12-30; user: "The wrist screen and compass watch need an adjustable interaction radius"; game.cpp
+// PanelBoxReach). How the hand was found "on" the watch before: its grab point INSIDE the swipe box above -- the watch's size plus
+// "box past the edges" (2 cm) each way in its plane, "box depth" (8 cm) through it with its centre 1 cm out of the face, i.e. 5 cm
+// in front of the face and 3 cm behind it (PanelGrabBox; the 1 cm push the only hard-coded number). The radius COMPLEMENTS that box
+// instead of replacing it: the hand counts while its grab point is within this distance of the box (0 inside it), so the box grows
+// evenly every way with rounded corners. The box keeps its tuned shape (thin through the face, wide in its plane -- the two rows
+// above, which shrink it) and stays what the ring's amber hover shows; the radius is the one reach-all-round number asked for. 0 =
+// the box alone, exactly the old rule: the default, so nothing changes until it is moved.
+inline float kVrHudCompassGrabRadiusCm = 0.0f;
 inline float kVrHudWatchCm[3] = {4.0f, -1.0f, 13.0f}; // right, up, back
 inline float kVrHudWatchYawDeg = 90.0f;
 inline float kVrHudWatchTiltDeg = 0.0f;
@@ -1311,6 +1385,11 @@ inline const char* const kVrHudWristGrabHoldNames[2] = {"Previous page", "Nothin
 inline float kVrHudWristGrabMarginCm = 2.0f; // the box past the screen's edges
 inline float kVrHudWristGrabDepthCm = 8.0f;  // the box's depth through the screen (its centre 1 cm in front of the face)
 inline int kVrHudWristGrabPriority = 8;
+// INTERACTION RADIUS (2026-12-30; user: "The wrist screen and compass watch need an adjustable interaction radius"; the compass
+// watch's kVrHudCompassGrabRadiusCm above says why it complements the box): how far OUTSIDE the page-swap box (the screen +
+// "box past the edges", by "box depth") the grab point may be and still be on the screen -- and, with the chest placement below,
+// on the chest mount's box. 0 = the box alone (the old rule, the default).
+inline float kVrHudWristGrabRadiusCm = 0.0f;
 // GAME HUD SCREENS (2026-12-23; hudcap.cpp, vrhud.cpp's "game hud" panel; user: "replace the current screens (except markers) with
 // the ingame hud screens, including the rb wheel screens for useables and teammate orders"). With the wrist screen on:
 //  - kVrHudGameHud (saved, "VrHudGameHud", on): the wrist screen shows the GAME'S OWN HUD instead of the mod's Weapon / Status /
@@ -1352,7 +1431,13 @@ inline bool kVrHudGameHud = true;
 // -- the pictures are captured and replayed on the game's Direct3D 11 device (hudcap.cpp, fed by hudeye.cpp's draw hooks), so there
 // the panel would wait for frames that never come and the wrist screen would show its empty plate instead of the mod's own pages.
 // Read this, not kVrHudGameHud, wherever the mode is chosen (vrhud.cpp, settings.cpp EntryVisible; hudsrc.cpp's wrist page reads).
-inline bool VrHudGameHudOn() { return kVrHudGameHud && !gVulkanHost; }
+// (2026-12-31, VULKAN HUD CAPTURE; user: "Port it") The pictures now come from the Vulkan HUD pass too (vkhudcap.cpp: the game's HUD
+// draws recorded a second time into the mod's panel image, handed to vrhud through the same keyed-mutex shared texture). The mask
+// stays only while that capture isn't ready: gVkHudCapReady is set by vkhudcap.cpp's first present (every detour it needs on, its
+// driver functions loaded) and cleared on any failure making its resources -- the wrist screen then falls back to the mod's own
+// pages, as before. Read on several threads (vrhud, the game thread, the dashboard): an atomic; vrhud follows a mid-session flip.
+inline std::atomic<bool> gVkHudCapReady{false};
+inline bool VrHudGameHudOn() { return kVrHudGameHud && (!gVulkanHost || gVkHudCapReady.load(std::memory_order_relaxed)); }
 inline int kVrHudGameHudPage = 0;
 inline const char* const kGameHudPageNames[kGameHudPages] = {"Weapon + items (bottom right)", "Status (bottom left)", "Objectives (top left)",
                                                              "Compass (top)", "Top right", "Prompts (bottom centre)", "Whole HUD",
@@ -1362,6 +1447,9 @@ inline bool kVrHudGameHudHide = true;
 // (2026-12-25, FIRST-DRAW MATCHING, hudcap.cpp; user: "try the render thread first draw hud matching") a hidden element whose
 // buffer the game just re-made (its pool) is left out from its first draw, matched by its draw steps, not after the game thread
 // names the buffer a frame or more later (the pops into the view).
+// (2026-12-31, VULKAN HUD CAPTURE) Always on in GRB_vulkan.exe (hudcap.cpp VkHudDraw: the game re-makes every HUD buffer each frame
+// there, so first-draw matching is the only way to hide) -- its row is hidden in that host (settings.cpp Direct3D11OnlyRow). So is
+// kVrHudGameHudMsaa's below: the Vulkan panel is always drawn 2x2 supersampled (2048 x 1152, averaged down by the hand-off blit).
 inline bool kVrHudGameHudFirstDraw = true;
 inline bool kVrHudGameHudWheel = true;
 inline bool kVrHudGameHudLoot = true; // (2026-12-23, LOOT POPUP RELABELLED)
@@ -1420,6 +1508,73 @@ inline const char* const kPhoneScreenShowNames[kPhoneShowMethods] = {"Render nod
 // the old rule (the phone with the screen, "Phone: always shown (calibrate)" aside).
 inline bool kPhoneScreenAlwaysOn = true;
 inline volatile bool gPhoneScreenUp = false; // the phone is shown by us with "Phone + screen always on" (the wrist screen stays up)
+// CHEST ATAK (2026-12-30; user: "add an option to place that screen and the phone onto our chest as a flip down atak"; game.cpp
+// CHEST ATAK, vrhud.cpp ChestScreenOffset / SetChestScreen, phonewatch.cpp kDriveChest). Where the wrist screen (or the game HUD
+// screen) and the phone that holds it are worn: 0 Wrist (as before, the default), 1 Chest (flip-down ATAK) -- values appended,
+// never reordered.
+// CHEST: like an ATAK end-user device on a chest rig, on a HINGE on the chest. The chest is the body slots' own chest frame (game.cpp
+// ApplyPoseEdits' BODY SLOTS block at point 6: the chest bone -- the neck's parent, where "Left / Right chest" sit -- right = shoulder
+// to shoulder, up = spine to neck), so it sits on the character's chest and turns and leans with the body; "Chest ATAK: right / down
+// / forward" place the hinge from the chest bone. The screen hangs on the hinge by its bottom edge (its text's bottom when open)
+// and turns about the chest's right axis by a FLIP ANGLE: 0 = standing up from the hinge, its face to the chest; 90 = lying forward,
+// face up; 180 = hanging below the hinge, face out. STOWED it is at "stowed angle" and not drawn -- 0: folded up flat against the
+// chest, face in, the way a flip-down mount folds (it flips DOWN to open, as asked); 180: hinged at its top edge, hanging face out
+// (it then swings up to open). OPEN it is at "deployed angle" (65: tipped forward from upright, the face up toward the eyes), the flip
+// animated over 0.25 s either way. It opens (each on its own toggle):
+//  - by LOOK: the headset pitched down past "look down past" with the open screen within 40 deg of the view's centre (the watch's
+//    look-to-show margins: it stows past 55 deg, or 10 deg less pitch) -- it stows when the look leaves it. Not while a manual
+//    reload has the magazine out (2026-12-30 review: the open screen sits over the magazine pouch, and an overlay draws over the
+//    hand and the new magazine): a look on it then waits -- it opens only once the look has left and come back;
+//  - by GRIP: a grip, either hand, in the MOUNT's box -- the stowed screen's box with the page swap's margin / depth / interaction
+//    radius / priority -- toggles its HOLD: not held -> held open (a stowed one opens; one the look opened stays open when the look
+//    leaves it); held -> stowed (and a look still on it opens it again only after it has left once). (2026-12-30 review: it toggled
+//    open / stowed, so a grip on the screen the look had just opened -- looking at the mount opens it -- folded it away.)
+//  - and while the game HUD screen's RB menu / loot pop-up is up ("... pops up on the screen"). Both toggles off = always open.
+// The page swap works on the OPEN screen (a quick grip in its box, either hand here: the wrist screen is no longer on a hand); in
+// both the page-swap box and the mount's, the page swap. The phone rides the same pose -- its point-6 drive takes the chest screen
+// x the phone calibration rows ("Phone right of the screen" ...: the same calibration as on the wrist) -- and is given back to the
+// game whenever the game uses it, as on the wrist; "Phone + screen always on" keeps the phone shown on the chest, stowed or open
+// (the screen itself shows only while open). Not used here, so hidden in chest mode and kept as set for the wrist: the wrist
+// screen's offsets / turn / tilt / roll, "only when looked at", "Phone follows the forearm".
+constexpr int kVrHudPlaces = 2;
+inline int kVrHudWristPlace = 0;
+inline const char* const kVrHudWristPlaceNames[kVrHudPlaces] = {"Wrist", "Chest (flip-down ATAK)"};
+inline float kVrHudChestCm[3] = {0.0f, 8.0f, 18.0f}; // the hinge from the chest bone: right, down, forward (the chest's frame)
+inline float kVrHudChestStowDeg = 0.0f;              // the flip angle stowed (0 folded up face in .. 180 hanging face out)
+inline float kVrHudChestDeployDeg = 65.0f;           // the flip angle open
+// HINGE BY HAND (2026-12-30, saved "VrHudChestHinge", on by default; user: "allow us to physically hinge the phone down and up"; game.cpp
+// HINGE BY HAND, ChestHingeStep / ChestHingeGrab / ChestHingeLetGo). The open / stowed toggle above becomes a PHYSICAL hinge:
+//  - a grip, either hand, on the mount (the stowed screen's place -- the grip toggle's box) or on the screen where it is drawn (the
+//    page swap's box round it, page swap on or off) takes hold of the hinge -- the page swap's margin / depth / interaction radius /
+//    priority, and the manual reload's press rule as before (the pouch takes the off hand's press while the magazine is out);
+//  - while held, the flip angle follows the hand round the hinge's axis: the CHANGE of the hand's angle about it since the grab (the
+//    screen doesn't jump to the hand), between the stowed and the deployed angle (the mount's stops -- the two rows' own range; raise
+//    "deployed angle" to open it further), lightly smoothed; past a stop it waits there, under the hand coming back (2026-12-30
+//    review: the hand slipped at a stop and the screen then led or trailed it);
+//  - let go, it stays at that angle; within 8 deg of the stowed or deployed angle it settles there. A grip whose hand goes less than
+//    1 cm round the hinge is a TAP, not a swing (the screen back where it was): on the screen, still the page swap's tap / hold;
+//  - the screen is drawn past 15 deg from the stowed angle (fading as before); the phone follows the angle all the way;
+//  - with "deploy by looking down" on as well, a look opens a folded screen to the deployed angle and a hand can still move it;
+//    looking away folds only a screen the look opened, never one the hand put somewhere. The RB menu / loot pop-ups the same way
+//    (2026-12-30 review: folded by hand while one is up, it stays folded until none is up -- the pop-up re-opened it);
+//  - the dashboard note ("Screen + phone worn on") shows the angle and who moved it; a light vibration (Weapon feel's "Vibration") on
+//    the grab, at a stop (once per arrival, again only ~0.5 cm back off it: 2026-12-30 review, a hand held at a stop buzzed) and at
+//    the detent.
+// With it on, "deploy by looking down" is off by default (the hand opens it) and "grip on the mount toggles it" doesn't apply. Off =
+// the toggle exactly as before (turn "deploy by looking down" back on for the toggle's old defaults).
+inline bool kVrHudChestHinge = true;
+// opens while looked at (not while a manual reload has the magazine out). (2026-12-30, HINGE BY HAND: off by default -- the hand opens
+// it; with the hinge on, the look folds only what it opened)
+inline bool kVrHudChestLook = false;
+inline float kVrHudChestPitchDeg = 40.0f; // "look down past": the headset's pitch below the horizon
+inline bool kVrHudChestGrip = true;       // a grip in the mount's box toggles its hold: held open / stowed (only with hinge by hand off)
+// (2026-12-31, user: "make an option for whenever a hud element pops up to take screen priority, it automatically flips down then up
+// for the duration") The pop-ups that take the screen over -- the RB menu and the loot popup ("... pops up on the screen", the game
+// HUD screens on) -- flip a folded screen down to the deployed angle while they are up and back up when they go (game.cpp
+// ChestAtakStep / ChestHingeStep; only what they opened is folded, and a hand swinging it meanwhile keeps it where the hand put it).
+// It did this already, always; now a row. Off: the pop-ups show only on a screen that is already open.
+inline bool kVrHudChestPopup = true;
+inline char gVrHudChestNote[96] = "-";
 // VR HUD DIAGNOSTICS (Technical > Diagnostics). Test content: every panel shows a test picture (its name, frame, sample
 // content, the test panel's axis cross +X right / +Y up and live numbers) without game data -- VR HUD still on. The report
 // button logs the panels / overlays, the controller roles, each pad button's hand and (vrinput) every pad action's origin
@@ -1471,6 +1626,9 @@ inline float kHudOffsetX = 0.0f; // stereo: % of the eye's width (hudeye.cpp), b
 inline float kHudOffsetY = 0.0f; // stereo: % of the eye's height
 // HUD PER EYE (2026-12-04, hudeye.cpp; user: "Now we need to IPD offset when in stereo"): in stereo the HUD's draws are
 // moved per eye so its centre sits straight ahead at this distance (and at eye level), plus the offsets above.
+// (2026-12-30, HUD PER EYE IN THE VULKAN HOST; user: "Port all the features to vulkan"): GRB_vulkan.exe too, in AER -- vkhudeye.cpp
+// moves the HUD passes' viewport / scissor (and the soft masks' rows) per eye at record time; the offsets above act there through it.
+// The distance row stays hidden there (AER's depth is hard-wired to infinity, kHudAerDepth).
 inline bool kHudPerEye = true;
 inline float kHudDistanceM = 0.6f;
 // AER HUD DEPTH (2026-12-17, hudeye.cpp; user: in AER "some elements of the hud don't IPD offset but some do"). Normal stereo
@@ -1505,6 +1663,26 @@ bool ConsumePhoenixCensusButton();
 // (2026-12-23, DELAYED CENSUS; the RB menu closes when the dashboard opens) "Phoenix HUD census in 5 s": armed, it starts 5 s later.
 bool ConsumePhoenixCensusDelayButton();
 inline char gPhoenixCensusNote[96] = "set HUD elements to Always first";
+// VULKAN FRAME CENSUS (2026-12-30; vkcore.h): one press = two frames of GRB_vulkan.exe's command recording and submits written to
+// bpvr_vkcensus_N.txt (also taken once by itself 20 s into the first stereo session). Taken by the present thread.
+bool ConsumeVkCensusButton();
+// (the dashboard takes the game's input while it is open: "Vulkan frame census in 5 s" starts 5 s after the press -- close it, aim)
+bool ConsumeVkCensusDelayButton();
+inline char gVkCensusNote[96] = "two frames -> bpvr_vkcensus_N.txt";
+// SCOPE RENDER'S VIEW IN VULKAN (2026-12-30, the feature port's phase 1; analysis\vulkan\feature_port_plan.md): off = the scope render
+// stays masked in GRB_vulkan.exe (stereo.cpp: its engine view would render while aiming with nothing showing it). On = O3 and its view
+// run there while a magnified optic is up (the user's Scope render settings), still without a picture in the lens -- so a census taken
+// while aiming shows O3's render passes and target image, what the Vulkan scope picture is built from. Vulkan host only.
+inline bool kVkScopeEngineTest = false;
+// WHERE THE VULKAN SCOPE VIEW RENDERS (2026-12-30; user: "Does it need to be a percentage so that different resolutions don't make that
+// section visible?"): a square in a corner of the eye's frame that the headset's lens can't show -- frame-sequential renders each eye's
+// exact frustum (nothing unshown), and the runtime reports no hidden-area mesh, so the corner and its size are the user's, found with the
+// test square. The side is a percentage of the frame's height (the lens's edge is an angle: the same fraction of the frame at any
+// resolution). The test paints that square bright magenta into every frame (both eyes, the game's own frame) to grow it until it shows.
+inline int kVkScopeCorner = 2; // 0 top-left, 1 top-right, 2 bottom-left, 3 bottom-right (of the frame: one eye's outer, the other's inner)
+inline const char* const kVkScopeCornerNames[4] = {"Top-left", "Top-right", "Bottom-left", "Bottom-right"};
+inline float kVkScopeCornerPct = 10.0f;
+inline bool kVkScopeCornerTest = false;
 // (2026-12-02: the index settings "attach to bone" (400) and "while the game holds it on bone" (460) were removed: gear
 // such as NVGs shifts bone indices. Prop_RightHand by name, the in-hand weapon bone by its hash, game.cpp.)
 inline float kGunOffsetCm[3] = {0.0f, 0.5f, 0.0f}; // the gun moved along its own X right / Y forward / Z up (with the grip; else the bone's axes), cm
@@ -1581,7 +1759,9 @@ inline int kWeaponFeelRecoilFrom = 0;        // 0 the game's recoil stats (else 
 inline const char* const kWeaponFeelRecoilFromNames[3] = {"Game's recoil stats", "Weapon class", "Game's measured kick"};
 inline float kWeaponFeelRecoilPush = 1.0f;   // x the push back per shot (1.0-2.5 cm by class, x kWeaponFeelRecoil since 2026-12-24)
 inline float kWeaponFeelRecoverS = 0.25f;    // the kick is ~95% back after this
-inline float kWeaponFeelHaptics = 0.6f;      // controller vibration strength on shots / reload steps (0 = none)
+inline float kWeaponFeelHaptics = 0.6f;      // controller vibration strength on shots / reload steps (0 = none) -- (2026-12-30) and the
+                                             // chest ATAK's hinge by hand: a tick on the grab, a click at a stop / the detent (game.cpp
+                                             // ChestHingeHaptic, its "Vibration through" too)
 inline int kWeaponFeelHapticsVia = 0;        // 0 SteamVR Input vibration actions, 1 the legacy IVRSystem pulse
 inline const char* const kWeaponFeelHapticsViaNames[2] = {"SteamVR Input", "Legacy pulse"};
 inline bool kWeaponFeelHapticReload = true;  // vibration on the manual reload's steps too
@@ -1694,6 +1874,37 @@ inline const char* const kScopeRenderSizeNames[5] = {"256", "384", "512", "768",
 inline int kScopeRenderSize = 2; // 512 px square: ~1:1 with the headset's pixels inside the optic window (FUNCTION_MAP SCOPE RENDER)
 inline const char* const kScopeRenderRateNames[2] = {"Every frame", "Every 2nd frame"};
 inline int kScopeRenderRate = 0;
+// SCOPE VIEW PASS SWITCHES (2026-12-30; user, 2026-12-24: "Cheaper scope render: time each pass inside the scope view and skip the
+// ones that don't matter at that size"; stereo.cpp SCOPE VIEW PASS SWITCHES, FUNCTION_MAP "Scope view pass switches"). Data writes
+// into OUR scope output's own scene ([O3+0x30]: the output base ctor's, engine reset defaults -- never the world's scene, never a
+// view). The engine builds each view's pass list from its output's scene, so these remove passes from the scope picture only. The
+// defaults are the game's: nothing written (the behaviour before them); a switch set back to the game's puts the scene's own value
+// back. Both hosts: the same scene offsets in GRB.exe and GRB_vulkan.exe. (The research's first "shadows off", view3+0xA0, would
+// have removed the scope's terrain: the terrain draw returns on it -- never written.) Untested in game.
+//   Shadows: 0 Game; 1 Far only = scene+0x16C 0 (no sun cascades -- PrepareShadows / SunShadowCasc0..3 -- the long-range shadow
+//   kept; GPU only: the CPU caster culling still runs); 2 Off = scene+0xA1 1 (every shadow pass and the CPU sun-caster culling off:
+//   a flat, fully sunlit scope). Choice names append-only.
+//   Terrain deformation off = scene+0x224 0 (no TerrainDisplacement passes: no tracks in the scope; the terrain's non-deforming
+//   shaders -- in Vulkan their pipelines are made on first use: a one-time hitch).
+//   Particles off = scene+0xD9 1 (no WorldParticles pass).
+//   LOD distance scale = scene+0x32C x this, from the value the scene had when first taken (the reset's 1.0) -- never compounded.
+//   The mesh LOD distance and the max-distance culling are multiplied by it: > 1 coarser LODs, cheaper (the LOD is FOV-scaled but
+//   not resolution-scaled: about the main view's height / the scope's matches the pixel density); far meshes may drop out.
+inline const char* const kScopeRenderShadowsNames[3] = {"Game (unchanged)", "Far only (no cascades)", "Off (fully sunlit)"};
+inline int kScopeRenderShadows = 0;
+inline bool kScopeRenderTerrainDeform = true;
+inline bool kScopeRenderParticles = true;
+inline float kScopeRenderLodScale = 1.0f;
+// PER-VIEW FEATURE BANKS (2026-12-30; featurebank.h, FUNCTION_MAP "Per-view feature banks"; the render-target churn behind the memory
+// recycling -- user: "try recycling" -- at its source). On: the render path's vtable (R, one engine object) gets OUR copy whose slot 21
+// keeps the scope view's and the eye view's view-sized targets (the ocean's, the light tiles', the fog froxels', the low-res particles')
+// in a bank each and switches them where each view's set-up begins, so the engine stops destroying and re-creating them twice every
+// rendered scope frame (~22 of the ~24 images per switch). Phase 0 logs (slots 5 / 6 / 9 / 17 / 21 counted, one frame's views, the
+// creation stacks of what is still rebuilt) come with it. OFF by default and experimental: it interposes on the engine's renderer
+// object, so the user opts in; off again = the engine's table back at the next view with the main bank live. Both hosts. Untested in
+// game.
+inline bool kScopeRenderFeatureBanks = false;
+inline char gFeatureBankNote[96] = "off";
 inline char gScopeRenderNote[96] = "off";
 inline char gScopeRenderGpuNote[96] = "-";
 inline int ScopeRenderPixels() { return kScopeRenderSize <= 0 ? 256 : kScopeRenderSize == 1 ? 384 : kScopeRenderSize == 2 ? 512 : kScopeRenderSize == 3 ? 768 : 1024; }
@@ -1844,6 +2055,9 @@ bool ConsumeNvgLearnButton(); // NVG PART LEARNING (culltrace.cpp)
 // virtual texture refresh -- byte GRB.exe+5A4F6F1 = 1 once; the next VT update frees every atlas entry and every visible
 // terrain tile is asked for again (terrain goes coarse for a moment, then refills -- how many tiles a frame is unknown;
 // the queue reaches 32 (2026-12-15 batch 2, review T4: kVtQueued keeps its last value, it is not a per-frame count)).
+// (TERRAIN TILE COUNTERS IN VULKAN, 2026-12-30: consumed by readback::OnPresent in both hosts -- GRB_vulkan.exe's from hooks.cpp
+// VulkanFrameBegin, its byte vk+62DBFC0 in .edata -- but the row is hidden in the Vulkan host (settings.cpp Direct3D11OnlyRow) until
+// the user OKs that data write into GRB_vulkan.exe's image.)
 bool ConsumeTerrainRefreshButton();
 inline char gTerrainRefreshNote[96] = "terrain goes coarse for a moment, then refills";
 // VR AIM (2026-11-29; game.cpp VR AIM): the shots leave the gun's wb-Muzzle along its barrel (the player's shot
@@ -2077,6 +2291,44 @@ inline char gViewCentreNote[72] = "";
 inline bool ViewCentreShotsOn() { return kTpViewCentreShots && kThirdPersonMode; }
 inline bool AdsFromAlignmentOn() { return kAdsFromAlignment && FirstPersonFeatures(); }
 inline bool ShooterStanceOn() { return kShooterStance && FirstPersonFeatures(); }
+// SHOOTER STANCE YIELD (2026-12-30; user: "Also it is very likely shooter stance is blocking other locomotion transitions. We need a
+// way to allow other states to take over while keeping the body facing forward"; game.cpp SHOOTER STANCE YIELD). The Shooter
+// Stance forces the graph's three stance inputs to ADS every frame and rewrites every push of them -- so a game action that puts
+// the graph at the hip itself (a reaction, a vehicle / seat state) never gets it, and the full-body moves (vault, climb, loot,
+// prone) run, blend out and pick their variants with ADS inputs. With this on, the forced inputs go back to the game's own values
+// while the game runs another state, and are forced again (all three in one frame) once it has ended:
+//   - a push of the hip (stance variable 2 / stance flag 0) by a game ACTION (not the driver's own stance push or the aim push) --
+//     the action whose own start or update made it (the hit / stagger reactions push it in their start, before the game marks them
+//     running), else a running one: yielded from that very push (it reaches the graph unrewritten), held while that action runs;
+//   - the driver's locomotion mode +0x6D8 not 0 (2 swim, 3 leaving water);
+//   - in a vehicle (boarding, seated, leaving): no forcing at all;
+//   - with kShooterYieldMoves only (below): the full-body moves.
+// Back after kShooterYieldHoldS with none of those and the driver's full-body phase byte +0x2CB at 2 (0 = a full-body state owns
+// the body, 1 = blending out; 2 through ordinary locomotion, holster / draw and crouch -- the Dec 29 logs): never in the middle of a
+// blend-out (kShooterYieldMoves 1: once it is not 0). 0 s = at once. The body keeps facing forward by the
+// mod's own means, not the stance: in First Person Head Bone "Body follows hands and movement" (HEAD DIRECTION) turns the root
+// to its own facing against the capsule and the animation every frame whatever the graph plays; the capsule is the game's while
+// a full-body state runs (its alignment and root motion use it). Each yield is logged (bpvr.log "shooter stance yield": which
+// signal, the action / caller, how long). Per view profile; off = the stance forced as before.
+inline bool kShooterYield = true;
+inline float kShooterYieldHoldS = 0.25f;
+// SHOOTER STANCE YIELD IN THE FULL-BODY MOVES (2026-12-30 review of the yield: "The kFullBody (+0x2CB != 2), kTraversal and
+// kMoveAction triggers release the stance one frame into a jump, vault, climb or loot. The re-force comes only after the blend-out
+// is over (phase back to 2) plus the hold time. So every such move now ends by blending into hip locomotion, and 0.25 s later
+// blends again into strafe"). The research behind the yield found these moves take over with the stance forced (13 vaults, the
+// jumps and the loot left the strafe state 2-3 ms after their action started), so they are no longer released by default -- the
+// yield is for what the forcing really blocked: the hip pushes, vehicles, swimming. Per view profile, to A/B:
+//   0 = off: the stance stays forced through vaults, climbs, jumps, loot and prone, as before the yield (default);
+//   1 = until the blend-out: released while the move's full-body part owns the body -- from its jump / vault inputs, its action
+//       (jump / vault, going prone; prone only as you lie down or get up) or +0x2CB = 0 -- and forced again kShooterYieldHoldS
+//       after the body is let go (+0x2CB leaves 0; a move that began before that no longer holds it): the blend-out goes into the
+//       strafe, one transition (a move with no full-body part: once its inputs / action have ended);
+//   2 = with the blend-out: released until +0x2CB is back at 2 and the move's inputs / action have ended, then forced
+//       kShooterYieldHoldS later: the game's own exit, then the strafe (a second blend; the first build's behaviour).
+// The yield starts at the next aim push after the move's inputs (the graph may have picked the move's variant by then).
+inline int kShooterYieldMoves = 0;
+inline char gShooterYieldNote[72] = "-"; // (game.cpp, the game thread: yielding now / the last yield)
+inline bool ShooterYieldOn() { return kShooterYield && ShooterStanceOn(); }
 // (SHOOTER STANCE INPUTS test, 22:1x, user, shooter stance on: stance variable alone or aiming flag alone = the normal
 // stance facing the movement; the stance flag (with or without one other) = the shooter pose facing the movement; the
 // stance variable + the aiming flag (5, or all 7) = the shooter pose facing the camera. No input gives the normal stance
@@ -2290,6 +2542,27 @@ inline float kMoveStickGameDeadzone = 0.24f;
 //    timer waits -- once the raw stick's length is past it.
 // Raise it for a drifting stick (with the skip on, drift past it walks you at G).
 inline float kMoveStickDeadzone = 0.08f;
+// MOVE INERTIA (2026-12-30; user: "We also found that animations had inertia preventing small precise movements, especially when
+// crouched. Can you try and get rid of that?"; game.cpp MOVE INERTIA). The game turns the stick into movement in stages, each
+// with its own delay; three of them are settings here, each on its own so they can be compared (all on foot only: never in a
+// vehicle, a scene / conversation or with a menu page up -- there the game's values are put back):
+//  - kMoveNoInputHolds (on): the player's motion-matching move nodes (HBT class GRB.exe+4A2C1F8 / +4A2CAC0, 0x2A0 bytes, found in
+//    the controller's node table) each filter the stick (filter at node+0x140, its constants written only by its constructor
+//    GRB.exe+35693E0): nothing moves for 0.16 s -- or 0.40 s ("long start", flag 0x10) -- after the stick passes 0.16 (the
+//    inertia review's ~0.4 s start delay), a nudge shorter than that is replayed as a canned step, the old input is held 0.10 s
+//    after a release, and any change of the stick's length over 0.05 in a frame holds the previous input (0.066 s, and through a
+//    whole fast push). On: those holds are 0 and the change test never trips; off: the constructor's values put back.
+//  - kMoveNoTurnFade (on): after a move starts, a release inside a "turn fade" (its length from a curve by the angle between the
+//    body's facing and the move -- the Shooter Stance faces the camera, so sideways / backward nudges get the long ones) keeps
+//    walking at a fading speed. On: that timer is stopped whenever it runs, so a release stops the input at once.
+//  - kMoveResponseMult (1 = the game's): the velocity spring's speed-up and slow-down. The movement step GRB.exe+3616470 scales
+//    them by two of the player's stats, [GRB.exe+5B5E938] and [GRB.exe+5B5E940] (1.0 each, read only there); the player's stat
+//    object already goes through ours (CUSTOM MOVE SPEEDS) and returns them x this. The spring squares it: 1.4 = about twice as
+//    quick, 2 = four times. Too high may slide the feet. Standing and crouched alike.
+inline bool kMoveNoInputHolds = true;
+inline bool kMoveNoTurnFade = true;
+inline float kMoveResponseMult = 1.0f;
+inline char gMoveHoldsNote[72] = "-"; // (game.cpp, the game thread: the move nodes found / applied)
 // CUSTOM MOVE SPEEDS (2026-12-05, user: "a speed setting for two modes, ADS and Default, split into forward, lateral,
 // and backwards multipliers. All 0-1 where 1 is the game's max running speed (not sprint speed)"). The game's movement
 // step (GRB.exe+3616470, and GRB.exe+35FBC40 for the animation's speed) scales the move by GRB.exe+35A8C30: the
@@ -2313,6 +2586,11 @@ inline float kMoveSpeedBackward = 0.75f;
 inline float kAdsSpeedForward = 0.7f;
 inline float kAdsSpeedLateral = 0.65f;
 inline float kAdsSpeedBackward = 0.5f;
+// INTERACTIONS FROM YOUR LOOK (2026-12-29; game.cpp InteractLook*): the game's "facing it" cone for world interactions (vehicles'
+// enter prompt, ...: GRB.exe+239B5D0 through the player's aim interface slots +0x48 / +0x10) gets the centre eye's position and
+// look instead of the game camera's (stick yaw, pitch held level).
+inline bool kInteractFromLook = true;
+inline char gInteractLookNote[96] = "-";
 inline float kTurnSmoothingMs = 30.0f;    // (2026-11-29) the game's yaw low-passed for the view and the hands, ms time constant
                                            // (stereo.cpp TURN SMOOTHING; MOHW VR's filter); 0 = off
 

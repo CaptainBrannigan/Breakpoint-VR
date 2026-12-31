@@ -15,6 +15,8 @@
 #include "binoview.h" // BINOCULARS (2026-12-24): the game's camera field for the zoom
 #include "postfx.h"
 #include "taa.h"
+#include "vkcore.h"
+#include "vkao.h"
 #include "aerconst.h"
 #include "nvg.h"
 #include "vr_input.h"
@@ -23,6 +25,8 @@
 #include "viewsteer.h"
 #include "prof.h" // (GPU TIME PER VIEW / TWO IMAGES, 2026-12-19: the frame's views and outputs, our second output's image)
 #include "scoperender.h" // (SCOPE RENDER, 2026-12-24: our scope output's image and what is live, for the other threads)
+#include "texrecycle.h"   // (DX11 TEXTURE RECYCLING, 2026-12-30: on while our scope output is live)
+#include "vkscope.h"     // (SCOPE RENDER IN THE VULKAN HOST, 2026-12-30: O3 a window output on our hidden window there)
 
 #include "../vr/bp_math.h"
 
@@ -404,6 +408,18 @@ struct LayoutEntry
 };
 LayoutEntry g_layouts[8];
 uint64_t g_layoutSeq = 0;             // frame updates finished
+// AER PRESENT CHECK (2026-12-30; user, first live Vulkan run: "the eyes are backwards for Vulkan"; settings.h RenderPoseLagFrames()).
+// Each AER frame update notes the main view's position as the scene renderer will copy it (view +0xE0 doubles as floats = sr +0x80,
+// taa.cpp NoteAerFrame / EyeOfFrame's exact match), keyed by its seq; each present (both hosts, CheckAerPresent) reads the scene
+// renderer's copy and finds which update it was last set up for, as updates before the newest. Log only: DX11's lag 1 (verified)
+// calibrates it, the Vulkan host's value is checked against it. Under g_stampMutex.
+struct AerSetupEntry
+{
+    uint64_t seq = 0;
+    int eye = -1;
+    float pos[3] = {};
+};
+AerSetupEntry g_aerSetups[8];
 bool g_layoutSkipNext = false;         // (under g_stateMutex) this frame update's frame isn't shown
 bool g_skipFlatOnce = false;           // (under g_stateMutex) no flat rectangle at the next Present (ALTERNATING EYE SWITCHED)
 int g_resetupPending = 0;              // (under g_stateMutex) frame updates left for the set-up after an ALTERNATING EYE SWITCHED teardown
@@ -892,11 +908,13 @@ const char* NotOurIdleO2()
 }
 
 // 0 made, 1 returned nothing, 2 faulted. (No C++ objects with destructors in a __try function.)
-int GuardedCreateOutput(uintptr_t mgr, int w, int h, uintptr_t format, uintptr_t* out)
+// window: 0 = an off-screen output; else a window handle (SCOPE RENDER IN THE VULKAN HOST, vkscope.h: CreateOutput's second argument IS the
+// window -- vk+2B51DB stores it at +0x9A0, and non-zero puts the output in the window list)
+int GuardedCreateOutput(uintptr_t mgr, int w, int h, uintptr_t format, uintptr_t* out, uint32_t window = 0)
 {
     __try
     {
-        *out = reinterpret_cast<CreateOutputFn>(HostAddr(kCreateOutput))(mgr, 0, w, h, format);
+        *out = reinterpret_cast<CreateOutputFn>(HostAddr(kCreateOutput))(mgr, static_cast<int>(window), w, h, format);
         return *out ? 0 : 1;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -1445,10 +1463,150 @@ struct SrStats
 };
 SrStats g_srStats;
 
+// SCOPE RENDER IN THE VULKAN HOST (vkscope.h, 2026-12-30): there O3 is a window output on our hidden window -- GRB_vulkan.exe never
+// renders an off-screen one (FUNCTION_MAP.md). Its size is the window's (the engine takes it from the surface every frame, vk+2DD970):
+// never SetOutputSize; parked = 0 views only (its swapchain keeps presenting, ~nothing drawn).
+// (2026-12-30, fourth run: the hidden window crashed the same way after its first image was acquired -- GRB_vulkan.exe presents one window
+// a frame; FUNCTION_MAP "Hidden-window scope, runs 3 + 4". The window paths below are kept but never taken: O3Windowed() is false, and the
+// Vulkan host renders our scope view in the main output's unshown top band instead -- BandMode, SCOPE RENDER IN THE TOP BAND below.)
+bool O3Windowed() { return false; }
+// (2026-12-30: the main-output scope view -- the top band, the corner -- is retired: the engine rebuilt its targets every frame. The Vulkan
+// host renders the scope view in an off-screen O3 with our vtable copy, as GRB.exe does without one -- InstallO3Vtable.)
+bool BandMode() { return false; }
+
+bool InWindowList(uintptr_t o)
+{
+    uintptr_t mgr = 0, arr = 0;
+    unsigned short n = 0;
+    if (!o || !Read(HostAddr(kOutputMgr), &mgr) || !mgr || !Read(mgr + 0x6B, &n) || !Read(mgr + 0x61, &arr) || !arr)
+        return false;
+    for (unsigned i = 0; i < n && i < 16; ++i)
+    {
+        uintptr_t e = 0;
+        if (Read(arr + 8 * i, &e) && e == o)
+            return true;
+    }
+    return false;
+}
+
+bool InO3List(uintptr_t o) { return O3Windowed() ? InWindowList(o) : InOffscreenList(o); }
+
+// (VULKAN HOST, vkscope.h: O3 kept out of the graph after it was made -- its HWND field 0 -- until the engine has acquired one of our
+// window's images since; then its HWND back, and it renders from the next graph on)
+uint32_t g_o3Hwnd32 = 0;
+bool g_o3Hidden = false;
+long long g_o3AcqAtCreate = 0;
+unsigned long long g_o3HiddenSince = 0;
+
+// Under g_stateMutex, each frame update before the scope step.
+void O3RevealLocked()
+{
+    if (!g_o3Hidden || !g_o3)
+        return;
+    const long long acq = vkscope::Acquires();
+    const unsigned long long now = GetTickCount64();
+    if (acq > g_o3AcqAtCreate)
+    {
+        Write<uint32_t>(g_o3 + 0x9A0, g_o3Hwnd32);
+        g_o3Hidden = false;
+        BPVR_LOG("scope render (Vulkan): O3 %p shown to the engine (HWND field %08X back) after %llu ms -- %lld acquire(s) on our window's "
+                 "swapchain since it was made", reinterpret_cast<void*>(g_o3), g_o3Hwnd32, now - g_o3HiddenSince, acq - g_o3AcqAtCreate);
+        return;
+    }
+    static unsigned long long nextLog = 0;
+    if (now >= nextLog)
+    {
+        nextLog = now + 2000;
+        BPVR_LOG("scope render (Vulkan): O3 %p still kept out of the graph: no acquire on our window's swapchain in %llu ms since it was made "
+                 "(%lld in all) -- the engine acquires only for listed outputs?", reinterpret_cast<void*>(g_o3), now - g_o3HiddenSince, acq);
+    }
+}
+
+// O3 has exactly one view and it is v.
+bool O3OnlyView(uintptr_t v)
+{
+    unsigned short cnt = 0;
+    uintptr_t list = 0, first = 0;
+    return v && g_o3 && Read(g_o3 + kOutputCount, &cnt) && cnt == 1 && Read(g_o3 + kOutputViews, &list) && list && Read(list, &first) && first == v;
+}
+
+// SCOPE RENDER IN THE VULKAN HOST -- IDLE (2026-12-30, the third design; FUNCTION_MAP "The end-of-frame present is per swapchain WRAPPER"):
+// a window output's image is acquired only by the render of one of its views (vk+706C54 -> slot 20), and every swapchain wrapper is
+// submitted + presented each frame -- so our view must render EVERY frame O3 exists, never skipped. Not aiming = idle: the far plane just
+// past the near one (~nothing drawn), the main view's pose; the matrices updated once on the way in.
+bool g_o3Idle = false;
+void O3IdleLocked()
+{
+    if (!g_view3)
+        return;
+    Write<unsigned char>(g_view3 + kViewSkip, 0);
+    const float nearFar[2] = {kScopeNear, kScopeNear + 0.05f};
+    WriteBytes(g_view3 + kViewNearFarFov, nearFar, sizeof(nearFar));
+    if (g_o3Idle)
+        return;
+    g_o3Idle = true;
+    if (g_main)
+    {
+        unsigned char pose[0xA0];
+        if (ReadBytes(g_main + kViewPose, pose, sizeof(pose)))
+            WriteBytes(g_view3 + kViewPose, pose, sizeof(pose));
+    }
+    const bool ok = GuardedUpdateMatrices1(g_view3);
+    static int lines = 0;
+    if (lines++ < 40)
+        BPVR_LOG("scope render (Vulkan): our scope view %p idle (rendering, far %.2f m: ~nothing drawn)%s", reinterpret_cast<void*>(g_view3),
+                 nearFar[1], ok ? "" : " -- UpdateMatrices FAULTED");
+}
+
+// A window output is listed whatever its views (vk+2D4000): it is never left with none -- an empty window output is a state the engine
+// may never have otherwise. In the Vulkan host our view stays and idles (above: never skipped). Else 0 views.
+void EmptyO3Views()
+{
+    if (O3Windowed() && O3OnlyView(g_view3))
+        O3IdleLocked();
+    else
+        Write<unsigned short>(g_o3 + kOutputCount, 0);
+}
+
+// SCOPE RENDER IN THE VULKAN HOST -- AN OFF-SCREEN O3 THAT RENDERS (2026-12-30; user: "Yes, try it"). GRB_vulkan.exe's output lister keeps
+// an output only when its vtable slot 8 (+0x40, vk+2D2530 = !slot 24, "has a window" = [+0x9A0] != 0) says so, and an off-screen one
+// never does. Our view on the main output instead made the engine rebuild ~50 render targets every frame (its size-keyed target pool,
+// two view sizes on one output: 61 GB of allocations per 10 s) and drew the HUD into ours, the last. So O3 is off-screen, as in
+// GRB.exe, and gets a COPY of the output class's vtable (ours, in this DLL; nothing in the game's image changes) whose slot 8 answers
+// "listed" -- every other slot the engine's own, slot 12's target set (+0x8E8, off-screen: slot 24 is untouched) and the window loops
+// (only the window array mgr+0x61, which O3 is not in) unchanged.
+constexpr int kO3VtSlots = 64;
+uintptr_t g_o3Vt[kO3VtSlots] = {};
+bool g_o3VtMade = false;
+bool O3ListedAlways(void*) { return true; }
+bool IsO3Vtable(uintptr_t vt) { return vt == HostAddr(kOutputVtable) || (g_o3VtMade && vt == reinterpret_cast<uintptr_t>(g_o3Vt)); }
+// The vtable swap on O3 (the Vulkan host, an off-screen O3). False: not this build's class (slot 8 isn't vk+2D2530) -- left as it is.
+bool InstallO3Vtable(uintptr_t o)
+{
+    if (!g_o3VtMade)
+    {
+        if (!ReadBytes(HostAddr(kOutputVtable), g_o3Vt, sizeof(g_o3Vt)) || g_o3Vt[8] != Base() + 0x2D2530)
+        {
+            BPVR_ERROR("scope render (Vulkan): the output class's vtable slot 8 isn't vk+2D2530 (%p): our off-screen output can't be listed",
+                       reinterpret_cast<void*>(g_o3Vt[8]));
+            return false;
+        }
+        g_o3Vt[8] = reinterpret_cast<uintptr_t>(&O3ListedAlways);
+        g_o3VtMade = true;
+    }
+    uintptr_t vt = 0;
+    if (!Read(o, &vt) || vt != HostAddr(kOutputVtable))
+        return vt == reinterpret_cast<uintptr_t>(g_o3Vt);
+    Write<uintptr_t>(o, reinterpret_cast<uintptr_t>(g_o3Vt));
+    BPVR_LOG("scope render (Vulkan): our off-screen output %p given our vtable copy %p (slot 8: listed) -- it renders", reinterpret_cast<void*>(o),
+             static_cast<void*>(g_o3Vt));
+    return true;
+}
+
 bool O3Valid()
 {
     uintptr_t vt = 0;
-    return g_o3 && Read(g_o3, &vt) && vt == HostAddr(kOutputVtable) && InOffscreenList(g_o3);
+    return g_o3 && Read(g_o3, &vt) && IsO3Vtable(vt) && InO3List(g_o3);
 }
 
 // What we leave in an O3 that isn't live (NotOurIdleO2's rules): 0 views, and parked, size 0x0 with its scene's viewport mode 4. Else
@@ -1456,13 +1614,13 @@ bool O3Valid()
 const char* NotOurIdleO3()
 {
     unsigned short n = 0;
-    if (Read(g_o3 + kOutputCount, &n) && n != 0)
-        return "it has views";
+    if (Read(g_o3 + kOutputCount, &n) && n != 0 && !(O3Windowed() && O3OnlyView(g_view3)))
+        return "it has views"; // (VULKAN HOST: a parked window output keeps our view, skipped)
     if (g_o3State != O3State::Parked)
         return nullptr;
     float sz[2] = {};
-    if (g_o3Size == 0 && ReadBytes(g_o3 + kOutputSize, sz, sizeof(sz)) && (sz[0] != 0.0f || sz[1] != 0.0f))
-        return "it has a size";
+    if (!O3Windowed() && g_o3Size == 0 && ReadBytes(g_o3 + kOutputSize, sz, sizeof(sz)) && (sz[0] != 0.0f || sz[1] != 0.0f))
+        return "it has a size"; // (a window output keeps its window's size while parked)
     uintptr_t scene = 0;
     int mode = 4;
     if (Read(g_o3 + kOutputScene, &scene) && scene && Read(scene + 0x1B4, &mode) && mode != 4)
@@ -1484,8 +1642,8 @@ bool FailScopeRender(const char* why)
     // (a made O3 left with a size and no view of ours -- a failure after CreateO3 -- emptied and sized 0: out of the graph, kept as ours)
     if (g_o3 && O3Valid())
     {
-        Write<unsigned short>(g_o3 + kOutputCount, 0);
-        if (GuardedSetOutputSize(g_o3, 0.0f, 0.0f))
+        EmptyO3Views(); // (VULKAN HOST: our view kept, skipped -- above)
+        if (!O3Windowed() && GuardedSetOutputSize(g_o3, 0.0f, 0.0f))
             g_o3Size = 0;
     }
     g_o3State = O3State::Failed;
@@ -1496,10 +1654,292 @@ bool FailScopeRender(const char* why)
     return false;
 }
 
+// SCOPE VIEW PASS SWITCHES (2026-12-30; user, 2026-12-24: "Cheaper scope render: time each pass inside the scope view and skip the
+// ones that don't matter at that size"; settings.h kScopeRenderShadows .. kScopeRenderLodScale; FUNCTION_MAP "Scope view pass
+// switches"). What: the scope picture's shadows, terrain deformation, world particles and mesh LOD distance, from four settings, by
+// data writes into O3's own scene. Why there: the engine sets each view's render path up from its OUTPUT's scene (GRB.exe+6E9000 /
+// vk+71E8F0: scene = [output+0x30]) and builds the view's pass list from it (GRB.exe+71DE10 / vk+75FE90; shadow flags GRB.exe+6EC8F0 /
+// vk+7218F0) -- and O3's scene is ours: made by the output base ctor GRB.exe+5FF5C0 and its reset GRB.exe+5E9AA0 / vk+623BD0 (engine
+// defaults: +0xA1 0, +0x16C 1, +0x224 1, +0xD9 0, +0x32C 1.0), never the world's deserialized one. So the eye view keeps every pass.
+// The fields (bytes; +0x32C a float), the same offsets in both hosts:
+//   +0x16C = 0  shadows Far only: the sun bit needs it -- no PrepareShadows / SunShadowCasc0..3; the long-range shadow stays
+//   +0xA1  = 1  shadows Off: every shadow bit cleared, and the scene set-up's sun-caster culling (sr+0x250 bit 0) off
+//   +0x224 = 0  terrain deformation off: no TerrainDisplacement passes (its getter GRB.exe+5E9110)
+//   +0xD9  = 1  particles off: no WorldParticles pass (vk+7611BC)
+//   +0x32C      LOD distance scale: the value it held when first taken x the setting (never compounded)
+// NEVER view3+0xA0 / +0xAF9 bit 1 or scene+0xA0: the terrain draw GRB.exe+745C10 / vk+74A5F0 returns at once on either
+// (GRB.exe+745C4C / vk+74A62C, vk+74A6A6) -- a scope with no ground (the research's first "shadows off" would have done that).
+// Read-compare-write on every O3SceneWrites (CreateO3, EnsureO3LiveNow, each rendered scope frame), so a reset or reflected clone of
+// O3's scene (GRB.exe+5D58F0 / vk+617760 copy these fields) is put back within a frame and logged as a revert (10 s lines). A field's
+// own value is kept when its switch first takes it and written back when the switch returns to the game's, if the scene still holds
+// ours; a switch at the game's writes nothing (the defaults: the behaviour before this). Per O3: CreateO3 starts afresh. No game
+// call, no hook. Untested in game.
+enum ScopePassIdx
+{
+    kSpCascades,
+    kSpShadows,
+    kSpDeform,
+    kSpParticles,
+    kSpLod,
+    kSpCount
+};
+struct ScopePassField
+{
+    uintptr_t off;
+    const char* what;
+    bool isFloat;
+    bool owned;     // taken: its switch is away from the game's
+    uint32_t orig;  // the scene's value when taken (a byte, or the float's bits)
+    uint32_t wrote; // ours, last written (or found so already)
+};
+ScopePassField g_spField[kSpCount] = {
+    {0x16C, "+0x16C (sun cascades)", false, false, 0, 0},
+    {0xA1, "+0xA1 (shadows off)", false, false, 0, 0},
+    {0x224, "+0x224 (terrain deformation)", false, false, 0, 0},
+    {0xD9, "+0xD9 (world particles off)", false, false, 0, 0},
+    {0x32C, "+0x32C (LOD distance scale)", true, false, 0, 0},
+};
+uintptr_t g_spFor = 0;       // the O3 the taken fields belong to
+uintptr_t g_spLoggedFor = 0; // the O3 whose scene was logged against the main output's (X0)
+int g_spReverts = 0;         // reverts since the last revert line
+
+void ScopePassShow(const ScopePassField& f, uint32_t v, char* out, size_t n)
+{
+    if (f.isFloat)
+    {
+        float x = 0.0f;
+        memcpy(&x, &v, sizeof(x));
+        snprintf(out, n, "%.3f", x);
+    }
+    else
+        snprintf(out, n, "%u", v);
+}
+
+// Under g_stateMutex: one switch on O3's scene. wanted = its setting is away from the game's; byteTarget = a byte field's value then;
+// a float field's target = its value when taken x scale.
+void ScopePassApply(uintptr_t scene, ScopePassField& f, bool wanted, unsigned char byteTarget, float scale, const char* setting)
+{
+    uint32_t cur = 0;
+    if (f.isFloat)
+    {
+        float x = 0.0f;
+        if (!Read(scene + f.off, &x))
+            return;
+        memcpy(&cur, &x, sizeof(cur));
+    }
+    else
+    {
+        unsigned char b = 0;
+        if (!Read(scene + f.off, &b))
+            return;
+        cur = b;
+    }
+    auto put = [&](uint32_t v) {
+        if (!f.isFloat)
+            return Write<unsigned char>(scene + f.off, static_cast<unsigned char>(v));
+        float x = 0.0f;
+        memcpy(&x, &v, sizeof(x));
+        return Write(scene + f.off, x);
+    };
+    char was[24], now[24], ours[24];
+    static int lines = 0; // (first writes, setting changes, give-backs: a few per settings change)
+    if (!wanted)
+    {
+        if (!f.owned)
+            return; // (the game's: never written)
+        f.owned = false;
+        if (cur == f.orig)
+            return;
+        ScopePassShow(f, cur, now, sizeof(now));
+        ScopePassShow(f, f.orig, was, sizeof(was));
+        if (cur != f.wrote)
+        {
+            BPVR_LOG_AT(lines++ < 60 ? LogLevel::Event : LogLevel::Detail,
+                        "scope render: O3 scene %p %s left at %s (the engine's since ours; the game's was %s): its switch is the game's again",
+                        reinterpret_cast<void*>(scene), f.what, now, was);
+            return;
+        }
+        const bool ok = put(f.orig);
+        BPVR_LOG_AT(lines++ < 60 ? LogLevel::Event : LogLevel::Detail, "scope render: O3 scene %p %s back to the game's %s (ours was %s)%s",
+                    reinterpret_cast<void*>(scene), f.what, was, now, ok ? "" : " -- the write FAILED");
+        return;
+    }
+    const bool took = !f.owned;
+    if (took)
+    {
+        if (f.isFloat)
+        {
+            float x = 0.0f;
+            memcpy(&x, &cur, sizeof(x));
+            if (!(x > 0.0f && x < 1000.0f))
+            {
+                static int bad = 0;
+                if (bad++ < 5)
+                    BPVR_ERROR("scope render: O3 scene %p %s holds %.3f, not a scale: %s not applied", reinterpret_cast<void*>(scene), f.what, x,
+                               setting);
+                return;
+            }
+        }
+        f.owned = true;
+        f.orig = f.wrote = cur;
+    }
+    uint32_t target = byteTarget;
+    if (f.isFloat)
+    {
+        float base = 0.0f;
+        memcpy(&base, &f.orig, sizeof(base));
+        const float t = base * scale; // (from the value it held when taken: never compounded)
+        memcpy(&target, &t, sizeof(target));
+    }
+    if (cur == target)
+    {
+        if (took)
+        {
+            ScopePassShow(f, cur, now, sizeof(now));
+            BPVR_LOG_AT(lines++ < 60 ? LogLevel::Event : LogLevel::Detail, "scope render: O3 scene %p %s is %s already (%s): nothing written",
+                        reinterpret_cast<void*>(scene), f.what, now, setting);
+        }
+        f.wrote = target;
+        return;
+    }
+    const bool ok = put(target);
+    ScopePassShow(f, cur, was, sizeof(was));
+    ScopePassShow(f, target, now, sizeof(now));
+    if (took || cur == f.wrote)
+        BPVR_LOG_AT(lines++ < 60 ? LogLevel::Event : LogLevel::Detail, "scope render: O3 scene %p %s %s -> %s (%s: %s)%s",
+                    reinterpret_cast<void*>(scene), f.what, was, now, setting, took ? "the first write" : "the setting changed",
+                    ok ? "" : " -- the write FAILED");
+    else
+    {
+        // (the engine wrote it since ours: a reset / clone of the scene -- put back, counted, a line every 10 s at most)
+        ++g_spReverts;
+        static unsigned long long nextLog = 0;
+        const unsigned long long nowMs = GetTickCount64();
+        if (nowMs >= nextLog)
+        {
+            nextLog = nowMs + 10000;
+            ScopePassShow(f, f.wrote, ours, sizeof(ours));
+            BPVR_LOG("scope render: O3 scene %p %s reverted to %s (ours %s) -- written %s again (%s)%s; %d revert(s) since the last line",
+                     reinterpret_cast<void*>(scene), f.what, was, ours, now, setting, ok ? "" : " -- the write FAILED", g_spReverts);
+            g_spReverts = 0;
+        }
+    }
+    f.wrote = target;
+}
+
+// Under g_stateMutex, from O3SceneWrites: the switches on O3 o's scene.
+void ScopePassSwitches(uintptr_t o, uintptr_t scene)
+{
+    if (o != g_spFor)
+    {
+        // (another O3 than the one the taken fields belong to -- CreateO3 starts afresh too: the old one's never touched again)
+        for (ScopePassField& f : g_spField)
+            f.owned = false;
+        g_spFor = o;
+    }
+    // (never the world's scene: O3's is its own -- checked anyway, these writes would cut the eye view's passes)
+    uintptr_t mainScene = 0;
+    if (scene == g_scene || (g_output && Read(g_output + kOutputScene, &mainScene) && scene == mainScene))
+    {
+        static int lines = 0;
+        if (lines++ < 5)
+            BPVR_ERROR("scope render: O3 %p's scene %p is the main output's: the scope view pass switches write nothing", reinterpret_cast<void*>(o),
+                       reinterpret_cast<void*>(scene));
+        return;
+    }
+    const int shadows = settings::kScopeRenderShadows;
+    const float lod = settings::kScopeRenderLodScale;
+    ScopePassApply(scene, g_spField[kSpCascades], shadows == 1, 0, 1.0f, "shadows: Far only");
+    ScopePassApply(scene, g_spField[kSpShadows], shadows == 2, 1, 1.0f, "shadows: Off");
+    ScopePassApply(scene, g_spField[kSpDeform], !settings::kScopeRenderTerrainDeform, 0, 1.0f, "terrain deformation: off");
+    ScopePassApply(scene, g_spField[kSpParticles], !settings::kScopeRenderParticles, 1, 1.0f, "particles: off");
+    ScopePassApply(scene, g_spField[kSpLod], lod > 0.0f && std::fabs(lod - 1.0f) > 1e-4f, 0, lod, "LOD distance scale"); // (1 = the game's)
+}
+
+// CreateO3 (a new O3 -- maybe at a freed one's address): the switches start afresh, nothing taken, its scene not logged yet.
+void ScopePassesNewO3()
+{
+    for (ScopePassField& f : g_spField)
+        f.owned = false;
+    g_spFor = 0;
+    g_spLoggedFor = 0;
+}
+
+// X0 (2026-12-30, the research's baseline before any switch is tried): O3's scene against the main output's, once per O3 when it goes
+// live (16 a session) -- the fields the pass gates and the research name. A field a switch holds is marked * with the game's value.
+// Reads only.
+void LogO3SceneVsMain(uintptr_t mainOutput)
+{
+    static int lines = 0;
+    if (!g_o3 || g_spLoggedFor == g_o3 || lines >= 16)
+        return;
+    uintptr_t s3 = 0, sm = 0;
+    if (!Read(g_o3 + kOutputScene, &s3) || !s3)
+        return;
+    if (!mainOutput || !Read(mainOutput + kOutputScene, &sm))
+        sm = 0;
+    g_spLoggedFor = g_o3;
+    ++lines;
+    struct Field
+    {
+        unsigned off;
+        char kind; // b byte, d dword (hex), f float
+    };
+    static const Field kFields[] = {{0x88, 'd'},  {0xA0, 'b'},  {0xA1, 'b'},  {0xA8, 'f'},  {0xCE, 'b'},  {0xD7, 'b'},
+                                    {0xD9, 'b'},  {0x112, 'b'}, {0x114, 'd'}, {0x169, 'b'}, {0x16C, 'b'}, {0x16E, 'b'},
+                                    {0x17A, 'b'}, {0x224, 'b'}, {0x32C, 'f'}, {0x339, 'b'}};
+    auto show = [](uintptr_t scene, const Field& f, char* out, size_t n) {
+        snprintf(out, n, "%s", scene ? "?" : "-"); // (no scene / an unreadable field)
+        if (!scene)
+            return;
+        if (f.kind == 'f')
+        {
+            float v = 0.0f;
+            if (Read(scene + f.off, &v))
+                snprintf(out, n, "%.3f", v);
+        }
+        else if (f.kind == 'd')
+        {
+            uint32_t v = 0;
+            if (Read(scene + f.off, &v))
+                snprintf(out, n, "0x%X", v);
+        }
+        else
+        {
+            unsigned char v = 0;
+            if (Read(scene + f.off, &v))
+                snprintf(out, n, "%u", v);
+        }
+    };
+    char text[1200];
+    size_t len = 0;
+    text[0] = 0;
+    for (const Field& f : kFields)
+    {
+        char a[24], b[24], game[40] = "";
+        show(s3, f, a, sizeof(a));
+        show(sm, f, b, sizeof(b));
+        for (const ScopePassField& p : g_spField)
+            if (p.off == f.off && p.owned && g_spFor == g_o3)
+            {
+                char v[24];
+                ScopePassShow(p, p.orig, v, sizeof(v));
+                snprintf(game, sizeof(game), "* (game %s)", v);
+            }
+        const int w = snprintf(text + len, sizeof(text) - len, "%s+0x%X %s%s / %s", len ? ", " : "", f.off, a, game, b);
+        if (w < 0 || static_cast<size_t>(w) >= sizeof(text) - len)
+            break;
+        len += static_cast<size_t>(w);
+    }
+    BPVR_LOG("scope render: O3 %p's scene %p against the main output %p's scene %p (O3 / main; * = held by a scope view pass switch): %s",
+             reinterpret_cast<void*>(g_o3), reinterpret_cast<void*>(s3), reinterpret_cast<void*>(mainOutput), reinterpret_cast<void*>(sm), text);
+}
+
 // O3's scene -- ours, the output base ctor's own (GRB.exe+5FF5C0) -- data writes: viewport mode 4 (custom rectangles, as O2's); the near
 // plane from the scene's own override (+0x348 = 1, +0x34C = kScopeNear: the per-view set-up GRB.exe+4D7070 takes it over the world's
 // near whenever it sets the view up -- analysis\scene_setup.txt 162-171, [view+0xA30]+0x30 is the scene); its own LOD at once (+0x339 =
 // 1: the LOD pick GRB.exe+4AD1C0 takes this view's target without holding the primary's through a fade). +0x34A (a forced vFOV) kept 0.
+// Then the SCOPE VIEW PASS SWITCHES (above; 2026-12-30): +0x16C / +0xA1 / +0x224 / +0xD9 / +0x32C from their settings, read-compare-write.
 void O3SceneWrites(uintptr_t o)
 {
     uintptr_t scene = 0;
@@ -1518,6 +1958,7 @@ void O3SceneWrites(uintptr_t o)
         Write<unsigned char>(scene + 0x339, 1);
     if (Read(scene + 0x34A, &b) && b != 0)
         Write<unsigned char>(scene + 0x34A, 0);
+    ScopePassSwitches(o, scene); // (SCOPE VIEW PASS SWITCHES, 2026-12-30, above: the defaults write nothing)
 }
 
 // O3's post-FX AA mode (+0x990) follows the main output's (a fresh block may not run TAA); the fixed scale (+0x9A8) is left alone.
@@ -1561,11 +2002,23 @@ bool CreateO3(int n, uintptr_t mainOutput)
             for (; nListedBefore < offBefore && nListedBefore < 16; ++nListedBefore)
                 Read(arr + 8 * nListedBefore, &listedBefore[nListedBefore]);
     }
+    // (SCOPE RENDER IN THE VULKAN HOST: a window output on our hidden window, N x N -- the window's size is the session's)
+    HWND window = nullptr;
+    if (O3Windowed())
+    {
+        window = vkscope::Window(n);
+        if (!window)
+            return FailScopeRender("our hidden window for the scope view could not be made (Vulkan)");
+        if (vkscope::WindowSize() > 0)
+            n = vkscope::WindowSize();
+    }
     ++g_o3Creations;
     ++g_o3CreationsSession;
     uintptr_t o = 0;
-    const int made = GuardedCreateOutput(mgr, n, n, format, &o);
-    if (made == 2)
+    vkscope::SetCreating(window != nullptr); // (the caps call inside names our window's surface, not the game's -- vkhost.cpp)
+    const int made = GuardedCreateOutput(mgr, n, n, format, &o, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(window)));
+    vkscope::SetCreating(false);
+    if (made == 2 && !window)
     {
         // (as CreateO2: a new output listed in spite of the fault is kept as ours, parked, so OtherOutputsRendering leaves it out)
         uintptr_t arr = 0;
@@ -1593,13 +2046,16 @@ bool CreateO3(int n, uintptr_t mainOutput)
     unsigned short offAfter = 0;
     Read(o, &vt);
     Read(mgr + 0x77, &offAfter);
-    if (vt != HostAddr(kOutputVtable) || !InOffscreenList(o))
+    if (vt != HostAddr(kOutputVtable) || !InO3List(o))
     {
         char why[96];
-        snprintf(why, sizeof(why), "the new output %p isn't recognised (vtable %p, %s the off-screen list)", reinterpret_cast<void*>(o),
-                 reinterpret_cast<void*>(vt), InOffscreenList(o) ? "in" : "not in");
+        snprintf(why, sizeof(why), "the new output %p isn't recognised (vtable %p, %s the %s list)", reinterpret_cast<void*>(o),
+                 reinterpret_cast<void*>(vt), InO3List(o) ? "in" : "not in", window ? "window" : "off-screen");
         return FailScopeRender(why);
     }
+    // (VULKAN HOST: an off-screen output renders only with our vtable copy -- above)
+    if (settings::VulkanHost() && !window && !InstallO3Vtable(o))
+        return FailScopeRender("our off-screen output couldn't be made to render (the output class's vtable isn't this build's)");
     unsigned char flags = 0;
     if (Read(o + 0x6C, &flags))
         Write<unsigned char>(o + 0x6C, static_cast<unsigned char>((flags | 8) & ~4)); // (the recipe's own, GRB.exe+513790)
@@ -1607,9 +2063,42 @@ bool CreateO3(int n, uintptr_t mainOutput)
     int sceneMode = -1;
     if (Read(o + kOutputScene, &scene) && scene)
         Read(scene + 0x1B4, &sceneMode);
+    ScopePassesNewO3(); // (SCOPE VIEW PASS SWITCHES, 2026-12-30: a new O3 -- its scene's own values are taken from here)
     O3SceneWrites(o);
-    if (!GuardedSetOutputSize(o, static_cast<float>(n), static_cast<float>(n)))
+    if (!window && !GuardedSetOutputSize(o, static_cast<float>(n), static_cast<float>(n)))
         return FailScopeRender("SetOutputSize on our scope output faulted");
+    if (window)
+    {
+        // (its size is the surface's -- the window's client area; logged against N)
+        float sz[2] = {};
+        ReadBytes(o + kOutputSize, sz, sizeof(sz));
+        uint32_t hwndField = 0;
+        Read(o + 0x9A0, &hwndField);
+        uintptr_t wrapper = 0, swapchain = 0;
+        uint32_t idx = 0xEEEEEEEEu, d4 = 0xEEEEEEEEu;
+        unsigned char d8 = 0xEE, d9 = 0xEE;
+        if (Read(o + 0x830, &wrapper) && wrapper)
+        {
+            Read(wrapper + 0x50, &swapchain);
+            Read(wrapper + 0xD0, &idx);
+            Read(wrapper + 0xD4, &d4);
+            Read(wrapper + 0xD8, &d8);
+            Read(wrapper + 0xD9, &d9);
+        }
+        BPVR_LOG("scope render (Vulkan): O3 %p is a window output on our hidden window %p: size %.0fx%.0f (asked %dx%d), HWND field %08X; its "
+                 "swapchain wrapper %p: swapchain %p, image index %u, +0xD4 %u, +0xD8 %u, +0xD9 %u; acquires so far %lld",
+                 reinterpret_cast<void*>(o), static_cast<void*>(window), sz[0], sz[1], n, n, hwndField, reinterpret_cast<void*>(wrapper),
+                 reinterpret_cast<void*>(swapchain), idx, d4, d8, d9, vkscope::Acquires());
+        // (2026-12-30, first live run: the game crashed in its own vkQueueSubmit on the frame O3 was made -- a window output that joins the
+        // frame it was made in has no acquired image. Kept out of the graph -- the HWND field 0: Vulkan slot 8 vk+2D2530 lists window
+        // outputs only -- until the engine acquires one of our window's images after this frame; O3RevealLocked.)
+        g_o3Hwnd32 = hwndField;
+        g_o3AcqAtCreate = vkscope::Acquires();
+        g_o3HiddenSince = GetTickCount64();
+        g_o3Hidden = false; // (the third design: made at the frame's end, in the frame from the next one on -- no hiding)
+        if (g_o3Hidden)
+            Write<uint32_t>(o + 0x9A0, 0);
+    }
     g_o3Size = n;
     g_o3BuiltFor = o;
     g_o3BuiltSize = n;
@@ -1627,13 +2116,25 @@ bool CreateO3(int n, uintptr_t mainOutput)
 // steps). Only an O3 that passes O3Valid is touched; a gone one is forgotten (Failed keeps its pointer).
 void ParkO3(const char* why)
 {
+    // (VULKAN HOST: a window output can't leave the frame -- O3 stays Live, its view idling; above)
+    if (O3Windowed() && g_o3 && g_o3State == O3State::Live && O3Valid() && O3OnlyView(g_view3))
+    {
+        O3IdleLocked();
+        g_srAiming = false;
+        ForgetO3Image();
+        scoperender::NoteLive(0, 0, 0, 0);
+        static int lines = 0;
+        if (lines++ < 100)
+            BPVR_LOG("scope render (Vulkan): O3 %p idle (%s) -- a window output stays in the frame", reinterpret_cast<void*>(g_o3), why);
+        return;
+    }
     if (g_o3)
     {
         if (O3Valid())
         {
-            Write<unsigned short>(g_o3 + kOutputCount, 0);
-            const bool sized = GuardedSetOutputSize(g_o3, 0.0f, 0.0f);
-            if (sized)
+            EmptyO3Views(); // (VULKAN HOST: our view kept, skipped -- above)
+            const bool sized = O3Windowed() || GuardedSetOutputSize(g_o3, 0.0f, 0.0f); // (a window output: its window's size kept)
+            if (sized && !O3Windowed())
                 g_o3Size = 0;
             if (g_o3State != O3State::Failed)
                 g_o3State = O3State::Parked;
@@ -1676,9 +2177,9 @@ bool ReapplyMainCamera(uintptr_t main)
     return ok;
 }
 
-// Under g_stateMutex, the frame callback: O3 live with view3 in it (made, or found parked and sized; view3 made once). False = not now
-// (tried again next frame) or Failed.
-bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
+// Under g_stateMutex, the frame callback (the Vulkan host: the frame's end, OnFrameEndVk): O3 live with view3 in it (made, or found parked
+// and sized; view3 made once). False = not now (tried again next frame) or Failed.
+bool EnsureO3LiveNow(int n, uintptr_t main, uintptr_t mainOutput)
 {
     if (g_o3State == O3State::Failed)
         return false;
@@ -1733,7 +2234,7 @@ bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
     }
     float sz[2] = {};
     ReadBytes(g_o3 + kOutputSize, sz, sizeof(sz));
-    if (std::fabs(sz[0] - static_cast<float>(n)) >= 0.5f || std::fabs(sz[1] - static_cast<float>(n)) >= 0.5f)
+    if (!O3Windowed() && (std::fabs(sz[0] - static_cast<float>(n)) >= 0.5f || std::fabs(sz[1] - static_cast<float>(n)) >= 0.5f))
         if (!GuardedSetOutputSize(g_o3, static_cast<float>(n), static_cast<float>(n)))
             return FailScopeRender("SetOutputSize on our scope output faulted");
     g_o3Size = n;
@@ -1751,10 +2252,23 @@ bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
     Write<unsigned char>(g_view3 + kViewPrimary, 0);
     Write<unsigned char>(g_view3 + kViewSkip, 1);
     Write(g_view3 + kViewMinAspect, 0.0f);
+    if (O3Windowed() && O3OnlyView(g_view3))
+    {
+        // (VULKAN HOST: parked with our view kept -- EmptyO3Views -- so it is still O3's: live again without another AddView)
+        g_o3State = O3State::Live;
+        g_srAiming = false;
+        MirrorAaO3(mainOutput);
+        LogO3SceneVsMain(mainOutput); // (X0, SCOPE VIEW PASS SWITCHES 2026-12-30: once per O3)
+        static int relines = 0;
+        if (relines++ < 100)
+            BPVR_LOG("scope render (Vulkan): our scope view %p live again on O3 %p (still its view: no AddView)", reinterpret_cast<void*>(g_view3),
+                     reinterpret_cast<void*>(g_o3));
+        return true;
+    }
     if (!GuardedAddView(g_o3, g_view3, main + kViewHandle))
     {
         Write<unsigned short>(g_o3 + kOutputCount, 0);
-        if (GuardedSetOutputSize(g_o3, 0.0f, 0.0f))
+        if (!O3Windowed() && GuardedSetOutputSize(g_o3, 0.0f, 0.0f))
             g_o3Size = 0;
         if (!ReapplyMainCamera(main))
             BPVR_ERROR("scope render: re-applying the main view's camera after the failed AddView faulted too");
@@ -1773,13 +2287,48 @@ bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
     g_o3State = O3State::Live;
     g_srAiming = false;
     MirrorAaO3(mainOutput);
+    LogO3SceneVsMain(mainOutput); // (X0, SCOPE VIEW PASS SWITCHES 2026-12-30: O3's scene against the main output's, once per O3)
+    if (O3Windowed())
+    {
+        g_o3Idle = false;
+        O3IdleLocked(); // (VULKAN HOST: rendering from the next frame on, never skipped -- idle until aiming)
+    }
     static int lines = 0;
     if (lines++ < 100)
-        BPVR_LOG("scope render: our scope view %p live on O3 %p (%dx%d, primary 0, the main view's camera, skipped until aiming); AddView ok, main "
+        BPVR_LOG("scope render: our scope view %p live on O3 %p (%dx%d, primary 0, the main view's camera, %s); AddView ok, main "
                  "camera re-applied %s, first-time setup %s",
-                 reinterpret_cast<void*>(g_view3), reinterpret_cast<void*>(g_o3), n, n, camReapplied ? "ok" : "FAULTED",
-                 initBefore ? "done before" : firstInit ? "run" : "FAULTED");
+                 reinterpret_cast<void*>(g_view3), reinterpret_cast<void*>(g_o3), n, n, O3Windowed() ? "idle until aiming" : "skipped until aiming",
+                 camReapplied ? "ok" : "FAULTED", initBefore ? "done before" : firstInit ? "run" : "FAULTED");
     return true;
+}
+
+// SCOPE RENDER IN THE VULKAN HOST -- MADE BETWEEN FRAMES (2026-12-30, the third design): every swapchain wrapper the device knows is
+// submitted + presented each frame (vk+2CC730), so a window output made mid-frame -- the frame callback -- reaches that step the same
+// frame without its set-up (both crashes). The frame callback only asks (EnsureO3Live below); the present detour of the game's window
+// (vkhost.cpp, after the real present) makes O3 + our view + AddView (EnsureO3LiveNow) -- the next frame is its first.
+bool g_o3CreateWanted = false;
+int g_o3CreateN = 0;
+uintptr_t g_o3CreateMain = 0, g_o3CreateOutput = 0;
+
+bool EnsureO3Live(int n, uintptr_t main, uintptr_t mainOutput)
+{
+    if (!O3Windowed())
+        return EnsureO3LiveNow(n, main, mainOutput);
+    if (g_o3State == O3State::Live)
+        return true;
+    if (g_o3State == O3State::Failed)
+        return false;
+    if (!g_o3CreateWanted)
+    {
+        static int lines = 0;
+        if (lines++ < 20)
+            BPVR_LOG("scope render (Vulkan): our scope output asked for -- made at this frame's end, after the present");
+    }
+    g_o3CreateWanted = true;
+    g_o3CreateN = n;
+    g_o3CreateMain = main;
+    g_o3CreateOutput = mainOutput;
+    return false;
 }
 
 // Under g_stateMutex, every frame while Live: O3's final colour texture (FindSecondImage's look -- E = [O3+0x8B8], then [E+0x08] and
@@ -1875,7 +2424,7 @@ void O3FrameLocked()
         return;
     if (g_o3State == O3State::Failed)
     {
-        const char* why = !InOffscreenList(g_o3) ? "no longer in the output manager's off-screen list" : NotOurIdleO3();
+        const char* why = !InO3List(g_o3) ? "no longer in the output manager's list" : NotOurIdleO3();
         if (why)
         {
             BPVR_LOG("scope render: the kept O3 %p is not ours any more (%s): forgotten (scope render stays off this session)", reinterpret_cast<void*>(g_o3), why);
@@ -1902,12 +2451,255 @@ void O3FrameLocked()
     g_view3InitDoneFor = 0;
 }
 
+// ---- SCOPE RENDER IN THE TOP BAND (Vulkan host, 2026-12-30; user: "Since we strip out the top and bottom rows should we just use the left
+// side?" / "can we make the resolution of the scope picture a fixed portion that scales with game resolution?") ----
+// GRB_vulkan.exe presents one window a frame and never renders an off-screen output, so our scope view goes on the MAIN output itself, in
+// a square at its top-left: rows 0..n of the frame, which no eye shows (the worker crops each eye from v = (1 - up / halfV) / 2; Quest 3:
+// the top 16%). n = the band's rows less 4 guard rows -- it follows the render resolution and the headset. The view is the last on the
+// main output (count + 1, removed by count - 1 as view2 is), mode 4 with the scene in mode 4 (the UpdateMatrices helper forces a view's
+// mode to the scene's; the main view keeps its whole rectangle in mode 4 -- the same pixels), not primary, skipped unless this frame
+// update's scope step renders it. At the game's present (vkhost.cpp HandOver) the square is copied out of the frame before anything else
+// touches the image, then into the shared scope texture. Gaps: the scope view's AO / sun tiles take the eye's frustum copies (vkao keys
+// by the eye); the game's HUD may draw into the band.
+uintptr_t g_bandOutput = 0;      // the main output our view is on (0: none)
+int g_bandRows = 0;              // this frame's square side, pixels (UpdateEyesLocked; 0: none)
+int g_bandX = 0, g_bandY = 0;    // its top-left pixel (the top band: 0, 0; the lens-hidden corner: that corner's)
+float g_bandOutW = 0.0f, g_bandOutH = 0.0f;
+int g_bandN = 0;                 // the square our view's rectangle has
+int g_bandSavedMainMode = -1, g_bandSavedSceneMode = -1; // the modes before ours (-1: not changed)
+uintptr_t g_bandScene = 0;
+
+// (2026-12-30, live: ours FIRST made the main view draw only part of the world -- the engine culls once, from the first view, and the
+// others reuse it. Ours is LAST again; the present copy's stretched scope picture is replaced by the main view's own finished image at the
+// game's present -- vkhost.cpp HandOver, the main view's HUD-pass image as submitted this frame, vkcore.cpp.)
+bool BandListedLast(uintptr_t output)
+{
+    unsigned short cnt = 0;
+    uintptr_t list = 0, last = 0;
+    return g_view3 && output && Read(output + kOutputCount, &cnt) && cnt >= 2 && Read(output + kOutputViews, &list) && list &&
+           Read(list + 8u * (cnt - 1u), &last) && last == g_view3;
+}
+
+// Under g_stateMutex: our view off the main output (count - 1) and the modes back. A view no longer listed last is forgotten untouched.
+void BandRemoveLocked(const char* why)
+{
+    if (!g_bandOutput)
+        return;
+    vkscope::SetMainFix(false);
+    const bool listed = BandListedLast(g_bandOutput);
+    if (listed)
+    {
+        unsigned short cnt = 0;
+        Read(g_bandOutput + kOutputCount, &cnt);
+        Write<unsigned short>(g_bandOutput + kOutputCount, static_cast<unsigned short>(cnt - 1));
+    }
+    else
+    {
+        g_view3 = 0; // (not ours any more: never written or passed to the engine again)
+        g_view3InitDoneFor = 0;
+    }
+    if (g_bandScene && g_bandSavedSceneMode >= 0)
+        Write(g_bandScene + 0x1B4, g_bandSavedSceneMode);
+    if (g_main && g_bandSavedMainMode >= 0)
+        Write(g_main + kViewMode, g_bandSavedMainMode);
+    g_bandSavedSceneMode = g_bandSavedMainMode = -1;
+    static int lines = 0;
+    if (lines++ < 100)
+        BPVR_LOG("scope render (Vulkan, top band): our scope view %p %s the main output %p (%s); the modes back", reinterpret_cast<void*>(g_view3),
+                 listed ? "taken off" : "no longer last on -- forgotten, untouched --", reinterpret_cast<void*>(g_bandOutput), why);
+    g_bandOutput = 0;
+    g_bandScene = 0;
+    g_bandN = 0;
+    g_srAiming = false;
+    scoperender::NoteLive(0, 0, 0, 0);
+    vkscope::NoteFrame(vkscope::Meta{});
+}
+
+// Under g_stateMutex, the frame callback: our view's rectangle = the top-left n x n pixels of the output.
+void BandRectLocked(int n)
+{
+    if (!g_view3 || g_bandOutW < 1.0f || g_bandOutH < 1.0f)
+        return;
+    const float rect[4] = {static_cast<float>(g_bandX) / g_bandOutW, static_cast<float>(g_bandY) / g_bandOutH, static_cast<float>(n) / g_bandOutW,
+                           static_cast<float>(n) / g_bandOutH};
+    WriteBytes(g_view3 + kViewRect, rect, sizeof(rect));
+    g_bandN = n;
+}
+
+// Under g_stateMutex, the frame callback: our view last on the main output (added once; kept while aiming). False = not now / Failed.
+bool BandEnsureLocked(int n, uintptr_t main, uintptr_t output)
+{
+    if (g_o3State == O3State::Failed)
+        return false;
+    static int placedX = -1, placedY = -1;
+    if (g_bandOutput == output && BandListedLast(output))
+    {
+        if (n != g_bandN || placedX != g_bandX || placedY != g_bandY)
+        {
+            BandRectLocked(n);
+            placedX = g_bandX;
+            placedY = g_bandY;
+        }
+        return true;
+    }
+    placedX = g_bandX;
+    placedY = g_bandY;
+    if (g_bandOutput)
+        BandRemoveLocked(g_bandOutput != output ? "the main output changed" : "not last on it any more");
+    if (main != g_srLevelMain)
+    {
+        if (g_view3)
+            BPVR_LOG("scope render: the main view changed (%p -> %p) since our scope view %p was made: forgotten", reinterpret_cast<void*>(g_srLevelMain),
+                     reinterpret_cast<void*>(main), reinterpret_cast<void*>(g_view3));
+        g_srLevelMain = main;
+        g_view3 = 0;
+        g_view3InitDoneFor = 0;
+        g_view3Creations = 0;
+    }
+    uintptr_t scene = 0, views = 0;
+    unsigned short count = 0;
+    unsigned capacity = 0;
+    if (!Read(output + kOutputScene, &scene) || !scene || !Read(output + kOutputViews, &views) || !views || !Read(output + kOutputCount, &count) ||
+        !Read(output + kOutputCapacity, &capacity))
+        return false;
+    capacity &= 0x3FFF;
+    if (count != 1 || capacity < 2)
+    {
+        static unsigned long long nextLog = 0;
+        const unsigned long long now = GetTickCount64();
+        if (now >= nextLog)
+        {
+            nextLog = now + 5000;
+            BPVR_LOG("scope render (Vulkan, top band): waits -- the main output has %u views, capacity %u (needs the game's one and room for ours)", count,
+                     capacity);
+        }
+        return false;
+    }
+    if (g_view3 == 0)
+    {
+        if (g_view3Creations >= 4)
+            return FailScopeRender("our scope view was made 4 times this level");
+        if (g_view3CreationsSession >= kSrSessionCap)
+            return FailScopeRender("our scope view was made 64 times this session");
+        ++g_view3Creations;
+        ++g_view3CreationsSession;
+        if (!GuardedCreateView(&g_view3))
+        {
+            g_view3 = 0;
+            return FailScopeRender("creating our scope view faulted");
+        }
+        g_view3InitDoneFor = 0;
+    }
+    // The modes: 4 on the scene (and so on every view of it) and the main view, which keeps its whole rectangle.
+    int vm = 0, sm = 0;
+    Read(main + kViewMode, &vm);
+    Read(scene + 0x1B4, &sm);
+    float mainRect[4] = {};
+    ReadBytes(main + kViewRect, mainRect, sizeof(mainRect));
+    g_bandSavedMainMode = vm != 4 ? vm : -1;
+    g_bandSavedSceneMode = sm != 4 ? sm : -1;
+    g_bandScene = scene;
+    if (vm != 4)
+    {
+        // (mode 0 filled the output whatever the rectangle held: in mode 4 it is the whole output explicitly -- the same pixels)
+        SetRect(main, 0.0f, 1.0f, 1.0f);
+        Write(main + kViewMode, 4);
+    }
+    if (sm != 4)
+        Write(scene + 0x1B4, 4);
+    unsigned char params[0x18], pose[0xA0];
+    ReadBytes(main + kViewNearFarFov, params, sizeof(params));
+    ReadBytes(main + kViewPose, pose, sizeof(pose));
+    WriteBytes(g_view3 + kViewNearFarFov, params, sizeof(params));
+    WriteBytes(g_view3 + kViewPose, pose, sizeof(pose));
+    Write<uintptr_t>(g_view3 + kViewFollow, 0);
+    Write(g_view3 + kViewMode, 4);
+    BandRectLocked(n);
+    Write<unsigned char>(g_view3 + kViewPrimary, 0);
+    Write<unsigned char>(g_view3 + kViewSkip, 1);
+    Write(g_view3 + kViewMinAspect, 0.0f);
+    // (the pointer into the free slot first, as view2's: the renderer never sees an empty entry once the count grows)
+    Write(views + 8u * count, g_view3);
+    if (!GuardedAddView(output, g_view3, main + kViewHandle))
+    {
+        Write<unsigned short>(output + kOutputCount, count);
+        if (g_bandSavedSceneMode >= 0)
+            Write(scene + 0x1B4, g_bandSavedSceneMode);
+        if (g_bandSavedMainMode >= 0)
+            Write(main + kViewMode, g_bandSavedMainMode);
+        g_bandSavedSceneMode = g_bandSavedMainMode = -1;
+        ReapplyMainCamera(main);
+        return FailScopeRender("AddView of our scope view on the main output faulted");
+    }
+    g_bandOutput = output;
+    vkscope::SetMainFix(true); // (the main view's picture back over the window at the present: ours is last)
+    const bool camReapplied = ReapplyMainCamera(main);
+    const bool initBefore = g_view3InitDoneFor == g_view3;
+    bool firstInit = false;
+    if (!initBefore)
+    {
+        firstInit = GuardedSceneRendererFirstInit(g_view3);
+        g_view3InitDoneFor = g_view3;
+    }
+    unsigned short after = 0;
+    Read(output + kOutputCount, &after);
+    const bool last = BandListedLast(output);
+    static int lines = 0;
+    if (lines++ < 100)
+        BPVR_LOG("scope render (Vulkan, top band): our scope view %p on the main output %p -- %u -> %u views (ours last: %s), rectangle %dx%d at the "
+                 "top-left of %.0fx%.0f; modes main %d -> 4, scene %d -> 4, main rectangle %.3f %.3f %.3f %.3f; main camera re-applied %s, first-time "
+                 "setup %s",
+                 reinterpret_cast<void*>(g_view3), reinterpret_cast<void*>(output), count, after, last ? "yes" : "NO", n, n, g_bandOutW, g_bandOutH, vm, sm,
+                 mainRect[0], mainRect[1], mainRect[2], mainRect[3], camReapplied ? "ok" : "FAULTED", initBefore ? "done before" : firstInit ? "run" : "FAULTED");
+    if (!last)
+    {
+        BandRemoveLocked("not last after AddView");
+        return FailScopeRender("our scope view wasn't the last on the main output after AddView");
+    }
+    return true;
+}
+
+// Under g_stateMutex, every frame update before the scope step (FrameUpdate): our view skipped unless this frame update's scope step
+// renders it (a flat menu, a frame without the step); gone with its output -> forgotten.
+void BandFrameLocked()
+{
+    vkscope::SetCornerTest(0, 0, 0); // (the corner test square: off unless this frame update's stereo step sets it)
+    vkscope::NextCaptureFrame();     // (SCOPE CAPTURE: one capture a frame, only when the scope step renders our view)
+    vkscope::SetRecycleWanted(settings::VulkanHost() && g_o3State == O3State::Live); // (MEMORY RECYCLING, vkcore.cpp: while the scope output is live)
+    vkscope::SetCaptureSize(0);
+    if (!g_bandOutput)
+        return;
+    if (g_bandOutput != g_output || !BandListedLast(g_bandOutput))
+    {
+        BandRemoveLocked(g_bandOutput != g_output ? "the main output changed" : "not last on it any more");
+        return;
+    }
+    // (stereo torn down -- a menu, a load: the set-ups need the main output's one view and the game's own modes; before they run)
+    if (!g_setup)
+    {
+        BandRemoveLocked("stereo is not set up");
+        return;
+    }
+    Write<unsigned char>(g_view3 + kViewSkip, 1);
+}
+
 // Under g_stateMutex: a live view3 skipped (+0x92) this frame and the aim episode ended -- nothing renders through O3 until the next
 // frame that reaches ScopeRenderFrameLocked.
 void SkipScopeViewLocked()
 {
-    if (g_o3State == O3State::Live && g_view3)
+    if (BandMode())
+    {
+        if (g_bandOutput && g_view3)
+            Write<unsigned char>(g_view3 + kViewSkip, 1);
+        vkscope::NoteFrame(vkscope::Meta{});
+        g_srAiming = false;
+        return;
+    }
+    if (g_o3State == O3State::Live && g_view3 && O3Windowed())
+        O3IdleLocked(); // (VULKAN HOST: never skipped -- idle; above)
+    else if (g_o3State == O3State::Live && g_view3)
         Write<unsigned char>(g_view3 + kViewSkip, 1);
+    vkscope::NoteFrame(vkscope::Meta{}); // (VULKAN HOST: nothing rendered for our window's present to copy)
     g_srAiming = false;
 }
 
@@ -1943,19 +2735,27 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
     g_srRanThisFrame = true;
     vr::ScopeStamp& s = stamp.scope;
     s.srLive = s.srRendered = false;
+    vkscope::NoteFrame(vkscope::Meta{}); // (VULKAN HOST: not rendered this frame unless the end below says so -- our window's present reads it)
+    O3RevealLocked();                    // (VULKAN HOST: O3 into the graph once the engine has acquired for it)
     const unsigned long long now = GetTickCount64();
     // (2026-12-24, live) O3's own size while we have it -- its targets can't change size; the setting's for the next O3.
     const bool haveBuilt = g_o3 && g_o3BuiltFor == g_o3 && g_o3BuiltSize > 0;
-    const int n = haveBuilt ? g_o3BuiltSize : settings::ScopeRenderPixels();
+    // (VULKAN HOST: the unshown top band's square -- SCOPE RENDER IN THE TOP BAND above)
+    const int n = BandMode() ? g_bandRows : haveBuilt ? g_o3BuiltSize : settings::ScopeRenderPixels();
     settings::gScopeRenderBuiltPx = haveBuilt ? g_o3BuiltSize : 0;
     auto skipIfLive = [&]() { SkipScopeViewLocked(); };
     // VULKAN HOST (feature/vulkan 2026-12-30; module_gating.md 2.4, settings.h VulkanHost): masked there, never written -- O3 and view3
     // are engine-level and would render every second frame while a magnified optic is up, but only the Direct3D 11 Present passes ever
     // show the image (scoperender.cpp adopts it, scopeview.cpp draws the window): pure GPU cost, and it would skew the DX11 / Vulkan
     // frame-time comparison. Never made there.
-    const bool vulkanMasked = settings::VulkanHost();
-    if (!settings::kScopeRender || vulkanMasked)
+    // (2026-12-30, the feature port's phase 1: "Scope render: run its view in Vulkan (test)" lifts the mask, so a census can see O3)
+    const bool vulkanMasked = settings::VulkanHost() && !settings::kVkScopeEngineTest;
+    // (2026-12-30, user: "the (test) setting isn't working" -- their Scope render was off, and its rows are hidden in the Vulkan build:
+    // there the test toggle alone turns the engine side on)
+    const bool wanted = settings::VulkanHost() ? settings::kVkScopeEngineTest : settings::kScopeRender;
+    if (!wanted || vulkanMasked)
     {
+        BandRemoveLocked("the setting is off");
         if (g_o3State == O3State::Live)
             ParkO3(vulkanMasked ? "not in the Vulkan build" : "the setting is off");
         if (g_o3State != O3State::Failed)
@@ -1968,6 +2768,13 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
     {
         if (!g_srNoOpticSince)
             g_srNoOpticSince = now;
+        if (g_bandOutput)
+        {
+            if (!settings::FirstPersonFeatures() || now - g_srNoOpticSince >= 1000)
+                BandRemoveLocked(settings::FirstPersonFeatures() ? "no magnified optic in the hands" : "third person");
+            else
+                skipIfLive();
+        }
         if (g_o3State == O3State::Live)
         {
             if (!settings::FirstPersonFeatures() || now - g_srNoOpticSince >= 1000) // (a 1 s hold: a flicker of the optic never re-adds the view)
@@ -2062,7 +2869,42 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
         g_srNotAimingSince = 0;
     else if (!g_srNotAimingSince)
         g_srNotAimingSince = now;
-    if (!aiming)
+    if (BandMode())
+    {
+        // (VULKAN HOST, the top band: on the main output while aiming and 3 s after; no band = no scope render this frame)
+        if (n < 64)
+        {
+            static unsigned long long nextLog = 0;
+            if (now >= nextLog)
+            {
+                nextLog = now + 10000;
+                BPVR_LOG("scope render (Vulkan): no room for our scope view -- no unshown top band and no lens-hidden corner square of 64 px "
+                         "or more (side %d); the optic keeps the magnifier",
+                         n);
+            }
+            BandRemoveLocked("no unshown top band (the vertical frustum is exact, or the band is under 64 rows)");
+            snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "waits: no unshown top band in this mode");
+            return;
+        }
+        if (!aiming)
+        {
+            if (g_bandOutput && now - g_srNotAimingSince >= kSrIdleParkMs)
+                BandRemoveLocked("not aiming for 3 s");
+            if (!g_bandOutput)
+            {
+                snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "parked: waits for aiming");
+                return;
+            }
+        }
+        else if (!BandEnsureLocked(n, g_main, g_output))
+        {
+            if (g_o3State != O3State::Failed)
+                snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "waits for room on the main output");
+            return;
+        }
+        g_o3Size = n;
+    }
+    else if (!aiming)
     {
         if (g_o3State == O3State::Live && now - g_srNotAimingSince >= kSrIdleParkMs)
             ParkO3("not aiming for 3 s");
@@ -2079,6 +2921,8 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
         return;
     }
     // Still ours, our view its first (the per-frame O3FrameLocked catches a freed O3; this, a view list that isn't ours any more).
+    // (VULKAN HOST, the top band: BandFrameLocked / BandEnsureLocked check it; g_o3Size = n above -- no resize)
+    if (!BandMode())
     {
         unsigned short cnt = 0;
         uintptr_t list = 0, first = 0;
@@ -2098,6 +2942,8 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
             return;
         }
     }
+    if (n != g_o3Size && O3Windowed())
+        g_o3Size = n; // (VULKAN HOST: a window output's size is its window's -- never set)
     if (n != g_o3Size)
     {
         if (!GuardedSetOutputSize(g_o3, static_cast<float>(n), static_cast<float>(n)))
@@ -2130,8 +2976,16 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
                      eyeDist * 100.0);
     }
     g_srAiming = aiming;
-    const bool render = aiming && (settings::kScopeRenderRate == 0 || (g_srParity++ & 1u) == 0);
-    Write<unsigned char>(g_view3 + kViewSkip, render ? 0 : 1);
+    // (VULKAN HOST: every frame while aiming -- a skipped view leaves our window's image unacquired; idle otherwise, never skipped)
+    const bool render = aiming && (O3Windowed() || settings::kScopeRenderRate == 0 || (g_srParity++ & 1u) == 0);
+    if (O3Windowed() && !render)
+        O3IdleLocked();
+    else
+        Write<unsigned char>(g_view3 + kViewSkip, render ? 0 : 1);
+    if (render)
+        g_o3Idle = false; // (the aiming camera below; idle sets its far plane again when it comes back)
+    if (settings::VulkanHost())
+        vkscope::SetCaptureSize(render && g_o3State == O3State::Live ? g_o3Size : 0); // (SCOPE CAPTURE: our view's finished image this frame)
     if (render)
     {
         ++g_srIndex;
@@ -2181,11 +3035,15 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
             return;
         }
     }
-    MirrorAaO3(g_output);
-    FindO3Image();
+    if (!BandMode())
+    {
+        MirrorAaO3(g_output);
+        if (!settings::VulkanHost())
+            FindO3Image(); // (a D3D11 texture: none in the Vulkan host -- our view's finished image is captured in the game's command buffer, vkcore.cpp)
+    }
     uintptr_t sr = 0;
     Read(g_view3 + 0xA40, &sr);
-    scoperender::NoteLive(g_o3Size, g_o3, g_view3, sr);
+    scoperender::NoteLive(g_o3Size, BandMode() ? g_bandOutput : g_o3, g_view3, sr);
     s.srLive = aiming;
     s.srRendered = render;
     s.srEpisode = g_srEpisode;
@@ -2196,6 +3054,20 @@ void ScopeRenderFrameLocked(vr::FrameStamp& stamp)
                            static_cast<float>(up[0]),    static_cast<float>(up[1]),    static_cast<float>(up[2])};
     memcpy(s.srAxes, axes, sizeof(axes));
     s.srTan = tanHalf;
+    if (settings::VulkanHost())
+    {
+        // (VULKAN HOST, vkscope.h: this frame's scope camera for the game's present -- render pose lag 0 there, so the present that
+        // follows shows this frame's render, captured from our off-screen output's view)
+        vkscope::Meta m;
+        m.rendered = render;
+        m.band = g_o3Size;
+        m.episode = g_srEpisode;
+        m.index = g_srIndex;
+        memcpy(m.pos, pos, sizeof(m.pos));
+        memcpy(m.axes, axes, sizeof(m.axes));
+        m.tan = tanHalf;
+        vkscope::NoteFrame(m);
+    }
     // The note and every 10 s what the engine has of O3 (reads only).
     snprintf(settings::gScopeRenderNote, sizeof(settings::gScopeRenderNote), "%s: %dx%d, %s, field %.2f deg", aiming ? "aiming" : "held (skipped)", n, n,
              settings::kScopeRenderRateNames[settings::kScopeRenderRate & 1], 2.0 * std::atan(tanHalf) * 57.2958);
@@ -6510,6 +7382,7 @@ void UpdateEyesLocked()
         // the bound cb_g_Pass holds (aerconst::PassView) -- so two views whose frusta differ get a copy each.
         const int ssbcCount = aer ? 2 : memcmp(frusta[0], frusta[1], sizeof(frusta[0])) == 0 ? 1 : 2;
         nvg::PrepareSsbc(frusta, ssbcCount);
+        vkao::Prepare(frusta, ssbcCount); // (2026-12-30: the same for the Vulkan host's SPIR-V twins -- vkao.h; nothing in GRB.exe)
     }
     g_viewFrustumAer.store(aer, std::memory_order_relaxed);
     g_viewFrustumFull.store(fseq, std::memory_order_relaxed); // (FRAME-SEQUENTIAL: FullFrameEye)
@@ -6583,7 +7456,20 @@ void UpdateEyesLocked()
         return;
     }
     if (aer)
+    {
         taa::NoteAerFrame(g_main, aerEye); // this eye's frame, for its TAA run (taa.cpp ALTERNATING EYE)
+        // AER PRESENT CHECK (above g_aerSetups, 2026-12-30): this update's position as the scene renderer will copy it
+        double p[3];
+        if (ReadBytes(g_main + 0xE0, p, sizeof(p)))
+        {
+            std::lock_guard<std::mutex> lock(g_stampMutex); // (g_stateMutex -> g_stampMutex, as RecordLayout)
+            AerSetupEntry& s = g_aerSetups[(g_layoutSeq + 1) % 8];
+            s.seq = g_layoutSeq + 1; // (this frame update, as PushStamp's)
+            s.eye = aerEye;
+            for (int i = 0; i < 3; ++i)
+                s.pos[i] = static_cast<float>(p[i]);
+        }
+    }
     aerconst::NoteViews(g_main, view2, aer, aerEye); // the views' positions: the main view's pass constants recognised by them (aerconst.cpp)
     // RIGHT-EYE BLACKOUTS (2026-11-25, live: now and then, more while moving; nothing in the log). The engine's render
     // loop skips a view with a zero pixel size (+0xCC / +0xD0) or +0x92 set (GRB.exe+71CE30): counted per eye, logged
@@ -6659,6 +7545,85 @@ void UpdateEyesLocked()
     stamp.tanHalfH = !aimCentred && (fseq || settings::ProjectionMode() >= 2) ? 0.0f : halfH;
     stamp.tanHalfV = !aimCentred && (fseq || settings::ProjectionMode() >= 1) ? 0.0f : halfV;
     game::ScopeForStamp(&stamp.scope); // SCOPE VIEW: the optic for this frame
+    // SCOPE RENDER IN THE TOP BAND (Vulkan host): the rows above the highest eye's crop -- v0 = (1 - up / halfV) / 2 of the output's
+    // height, the worker's own crop (vr_runtime.cpp SubmitHeld) -- less 4 guard rows (the compositor's bilinear tap at the crop's edge).
+    // 0 when the vertical axis is submitted whole (tanHalfV 0) or the rows are trimmed off already.
+    g_bandRows = 0;
+    g_bandX = g_bandY = 0;
+    g_bandOutW = size[0];
+    g_bandOutH = outH;
+    if (stamp.tanHalfV > 0.0f && trimK == 0)
+    {
+        float v0 = 1.0f;
+        for (const vr::EyeInfo& ei : eyes)
+            v0 = std::fmin(v0, (1.0f - ei.tanBottom / stamp.tanHalfV) * 0.5f); // (SteamVR's raw "bottom" is the UPWARD tangent)
+        const int rows = static_cast<int>(std::floor(outH * v0)) - 4;
+        g_bandRows = rows > 0 ? std::min(rows, static_cast<int>(size[0] * 0.5f)) : 0;
+    }
+    else if (stamp.tanHalfV == 0.0f && stamp.tanHalfH == 0.0f && size[0] >= 64.0f && outH >= 64.0f)
+    {
+        // LENS-HIDDEN CORNER (2026-12-30; user: "Use a corner the headset lens masks out"): the frame is the eye's exact frustum, submitted
+        // whole -- no unshown rows. The largest square at a corner of the frame that SteamVR's hidden-area mesh covers in BOTH eyes
+        // (vr::HiddenBothCells), less a 4-pixel guard on its two inner edges; recomputed when the mesh or the frame's size changes.
+        static std::vector<unsigned char> cells;
+        static int version = -1, forW = 0, forH = 0, best = 0, bestX = 0, bestY = 0;
+        const int w = static_cast<int>(size[0]), h = static_cast<int>(outH);
+        const int before = version;
+        if (vr::HiddenBothCells(&cells, &version) && (version != before || w != forW || h != forH))
+        {
+            forW = w;
+            forH = h;
+            const int G = vr::kHiddenGrid;
+            auto hiddenRect = [&](int x0, int y0, int s) {
+                const int cx0 = x0 * G / w, cx1 = std::min(G - 1, (x0 + s - 1) * G / w);
+                const int cy0 = y0 * G / h, cy1 = std::min(G - 1, (y0 + s - 1) * G / h);
+                for (int cy = cy0; cy <= cy1; ++cy)
+                    for (int cx = cx0; cx <= cx1; ++cx)
+                        if (!cells[static_cast<size_t>(cy) * G + cx])
+                            return false;
+                return true;
+            };
+            int side[4] = {};
+            const char* names[4] = {"top-left", "top-right", "bottom-left", "bottom-right"};
+            best = 0;
+            for (int c = 0; c < 4; ++c)
+            {
+                const bool right = (c & 1) != 0, bottom = (c & 2) != 0;
+                int s = 0;
+                for (int t = 8; t <= std::min(w, h) / 2; t += 8)
+                {
+                    if (!hiddenRect(right ? w - t : 0, bottom ? h - t : 0, t))
+                        break;
+                    s = t;
+                }
+                side[c] = s > 4 ? s - 4 : 0;
+                if (side[c] > best)
+                {
+                    best = side[c];
+                    bestX = right ? w - side[c] : 0;
+                    bestY = bottom ? h - side[c] : 0;
+                }
+            }
+            BPVR_LOG("scope render (Vulkan, lens-hidden corner): frame %dx%d -- the largest square hidden in both eyes at each corner: top-left %d, "
+                     "top-right %d, bottom-left %d, bottom-right %d px; %s",
+                     w, h, side[0], side[1], side[2], side[3], best >= 64 ? names[bestX ? (bestY ? 3 : 1) : (bestY ? 2 : 0)] : "none of 64 px or more");
+        }
+        (void)best;
+        (void)bestX;
+        (void)bestY;
+        // (2026-12-30, live: the Quest 3's runtime reports no hidden-area mesh -- 0 triangles either eye. The square is the user's: the
+        // corner and its side as a percentage of the frame's height, found with the test square -- settings.h kVkScopeCorner.)
+        const int side = std::min(std::min(w, h) / 2, static_cast<int>(std::lround(h * settings::kVkScopeCornerPct / 100.0f)) & ~1);
+        const int c = settings::kVkScopeCorner & 3;
+        if (side >= 16)
+        {
+            g_bandRows = side;
+            g_bandX = (c & 1) ? w - side : 0;
+            g_bandY = (c & 2) ? h - side : 0;
+        }
+    }
+    // (the corner test square: painted into the frame at the game's present, vkhost.cpp, while the setting is on and stereo runs)
+    vkscope::SetCornerTest(settings::kVkScopeCornerTest && g_bandRows >= 16 ? g_bandRows : 0, g_bandX, g_bandY);
     ScopeRenderFrameLocked(stamp);     // SCOPE RENDER (2026-12-24): our scope view for this frame, and the stamp's sr* fields
     PushStamp(stamp);
     // FRAME-SEQUENTIAL (2026-12-19; user: "There should be no element of the split screen code from the engine tainting the
@@ -6773,7 +7738,12 @@ bool OtherOutputsRendering()
             if (Read(arr + 8 * i, &o) && o && (o == g_o2 || o == g_o3))
                 ++ours;
         }
-    const unsigned others = offscreen - ours;
+    // (SCOPE RENDER IN THE VULKAN HOST, vkscope.h: there O3 is a window output -- ours, not a second game window)
+    const unsigned oursWindows = g_o3 && O3Windowed() && InWindowList(g_o3) ? 1u : 0u;
+    if (oursWindows && windows > 0)
+        --windows;
+    ours += oursWindows;
+    const unsigned others = offscreen - (ours - oursWindows);
     static int lastWindows = -1, lastOffscreen = -1, lastOurs = -1;
     if (windows != lastWindows || offscreen != lastOffscreen || static_cast<int>(ours) != lastOurs)
     {
@@ -7007,6 +7977,8 @@ void RecordLayout()
         l.seq = ++g_layoutSeq;
         g_layouts[l.seq % 8] = l;
     }
+    // (2026-12-30, VULKAN CORE: the census timeline's frame update line -- which update a present shows, the Vulkan render pose lag)
+    vkcore::NoteFrameUpdate(l.seq, g_aerFrameEye.load(std::memory_order_relaxed), l.stereo);
     NoteProfFrame(); // (GPU TIME PER VIEW, 2026-12-19: after the stamp lock is let go)
 }
 
@@ -7022,6 +7994,8 @@ void FrameUpdate()
     if (O2Frame()) // TWO IMAGES (above): our second output re-checked; gone with the right eye in it, set up again next frame
         return;
     O3FrameLocked(); // SCOPE RENDER (2026-12-24): our scope output re-checked the same way (gone: forgotten, made again when needed)
+    texrecycle::SetWanted(g_o3State == O3State::Live); // (DX11 TEXTURE RECYCLING, texrecycle.h: while our scope output is live)
+    BandFrameLocked(); // (VULKAN HOST: our top-band view skipped unless this frame update's scope step renders it)
     // TWO IMAGES (2026-12-19 review): two-image frames without a usable right eye (vr_runtime.cpp: none for 30 frames in a row, or
     // O2's image not copy-compatible with the back buffer) -- those frames aren't shown; two images off for the session and stereo
     // set up again next frame with two views, as the resize fault does. (Taken every frame update: a late one is dropped.)
@@ -7216,6 +8190,27 @@ void FrameUpdate()
         if (wanted != settings::gThermalWanted)
             BPVR_LOG("thermal colour fill: %s", wanted ? "thermal on: the palette inside the lenses" : "off");
         settings::gThermalWanted = wanted;
+    }
+    // THERMAL IN THE VULKAN HOST (2026-12-30; the verified research's Phase 0 1b, scratchpad overnight\research_nvg.md; module_gating.md:156
+    // names the main view's +0x98 / +0x9C as thermal's engine-level stand-in). The colour fill above is masked there, so nothing read the
+    // game's thermal flag: game.cpp VisionMode said "off" in thermal unless the HDRLighting_THERMAL pipeline's binds said otherwise (vknvg.cpp),
+    // and the NVG grab's "on / off" planned its taps from that. Here the main view's +0x98 is READ -- never written in the Vulkan host --
+    // and seen set in the last 10 frames = thermal on (settings::gThermalViewVk); GRB.exe keeps gThermalWanted's meaning (the faked fill).
+    {
+        static unsigned frameVk = 0, lastSetVk = 0;
+        static int lines = 0;
+        ++frameVk;
+        bool on = false;
+        if (settings::VulkanHost() && g_setup && g_main && mainOk)
+        {
+            uint32_t f98 = 0;
+            if (ReadBytes(g_main + 0x98, &f98, 4) && f98)
+                lastSetVk = frameVk;
+            on = lastSetVk && frameVk - lastSetVk <= 10;
+        }
+        if (on != settings::gThermalViewVk && lines++ < 200)
+            BPVR_LOG("thermal (Vulkan): the main view's thermal flag (+0x98, read only) %s", on ? "set -- the vision reads thermal" : "clear for 10 frames");
+        settings::gThermalViewVk = on;
     }
     // THERMAL IN BOTH EYES (settings::kThermalBothEyes; live 10:04, NVG presses 7 / 10 / 13 = heat on): the main view's
     // +0x98 went 0 -> 1 and +0x9C 0 -> 0x100 while the second view's stayed 0 -- the game flags its own view only. Both
@@ -7516,7 +8511,9 @@ bool HookSlot10(void* self)
     g_callbacks.fetch_add(1, std::memory_order_relaxed);
     g_lastCallbackMs.store(GetTickCount64(), std::memory_order_relaxed);
     t_inFrameCallback = true; // (TWO IMAGES: CreateOutput only from here, never the Present fallback)
+    vr::FramePoseCallback(true); // (ONE POSE SAMPLE PER GAME FRAME: the game thread; its frame's reads end with this callback)
     FrameUpdate();
+    vr::FramePoseCallback(false);
     t_inFrameCallback = false;
     // VR HUD (hudsrc.cpp, review F1): the capacity / weapon data game calls hudsrc::Frame asked for, made HERE -- the game's
     // own frame callback (the game thread), after FrameUpdate's lock_guard let g_stateMutex go, with no lock of ours held:
@@ -7870,7 +8867,8 @@ bool DroneAimView(float dir[3], int* mode)
     uint64_t want = 0;
     {
         std::lock_guard<std::mutex> lock(g_stampMutex);
-        const uint64_t lag = static_cast<uint64_t>(settings::kRenderPoseLagFrames > 0 ? settings::kRenderPoseLagFrames : 0);
+        const int lagSet = settings::RenderPoseLagFrames(); // (2026-12-30: the host's own value -- settings.h)
+        const uint64_t lag = static_cast<uint64_t>(lagSet > 0 ? lagSet : 0);
         want = (g_layoutSeq > lag ? g_layoutSeq - lag : g_layoutSeq) + 1; // (the presented update + 1: the frame drawn next)
     }
     DroneAimEntry e;
@@ -7941,7 +8939,8 @@ bool StampForPresent(vr::FrameStamp* out)
     bool haveLay = false;
     {
         std::lock_guard<std::mutex> lock(g_stampMutex);
-        const uint64_t lag = static_cast<uint64_t>(settings::kRenderPoseLagFrames > 0 ? settings::kRenderPoseLagFrames : 0);
+        const int lagSet = settings::RenderPoseLagFrames(); // (2026-12-30: the host's own value -- settings.h)
+        const uint64_t lag = static_cast<uint64_t>(lagSet > 0 ? lagSet : 0);
         if (g_layoutSeq > lag && g_layouts[(g_layoutSeq - lag) % 8].seq == g_layoutSeq - lag)
         {
             lay = g_layouts[(g_layoutSeq - lag) % 8];
@@ -7990,6 +8989,88 @@ bool StampForPresent(vr::FrameStamp* out)
     out->skip = lay.skip;
     out->screenU = out->screenV = 1.0f;
     return true;
+}
+
+// AER PRESENT CHECK (above g_aerSetups; 2026-12-30). The present thread, once a present (hooks.cpp: the DXGI Present hook and
+// VulkanFrameBegin, after StampForPresent). Log only.
+void CheckAerPresent()
+{
+    struct Counts
+    {
+        long long presents = 0, back[5] = {}, ambiguous = 0, unmatched = 0, unread = 0, eyeAgree = 0, eyeChecked = 0;
+    };
+    static Counts c;
+    static unsigned long long nextLog = 0;
+    static int lines = 0;
+    uintptr_t view = 0;
+    bool aer = false;
+    {
+        std::lock_guard<std::mutex> lock(g_stateMutex);
+        aer = g_setup && g_setupFseq && !g_setupFseqBoth;
+        view = g_main;
+    }
+    const unsigned long long now = GetTickCount64();
+    if (aer && view)
+    {
+        ++c.presents;
+        uintptr_t sr = 0;
+        float snap[3];
+        if (!Read(view + 0xA40, &sr) || !sr || !ReadBytes(sr + 0x80, snap, sizeof(snap)))
+            ++c.unread;
+        else
+        {
+            const int lagSet = settings::RenderPoseLagFrames();
+            std::lock_guard<std::mutex> lock(g_stampMutex);
+            const uint64_t newest = g_layoutSeq;
+            uint64_t best = 0;
+            int matches = 0, bestEye = -1, lagEye = -1;
+            for (const AerSetupEntry& s : g_aerSetups)
+            {
+                if (!s.seq || s.seq > newest)
+                    continue;
+                if (lagSet >= 0 && s.seq + static_cast<uint64_t>(lagSet) == newest)
+                    lagEye = s.eye; // (the update the present's stamp is taken from: StampForPresent's lag)
+                if (memcmp(s.pos, snap, sizeof(snap)) != 0)
+                    continue;
+                ++matches;
+                if (s.seq > best)
+                {
+                    best = s.seq;
+                    bestEye = s.eye;
+                }
+            }
+            if (!matches)
+                ++c.unmatched;
+            else if (matches > 1)
+                ++c.ambiguous; // (a still head: one eye's position repeated -- which update it was can't be told)
+            else
+            {
+                const uint64_t back = newest - best;
+                ++c.back[back < 4 ? back : 4];
+                if (lagEye >= 0)
+                {
+                    ++c.eyeChecked;
+                    c.eyeAgree += lagEye == bestEye ? 1 : 0;
+                }
+            }
+        }
+    }
+    if (!nextLog)
+        nextLog = now + 10000;
+    if (now < nextLog)
+        return;
+    nextLog = now + 10000;
+    if (c.presents && lines < 60)
+    {
+        ++lines;
+        BPVR_LOG("AER present check (10 s, %s): at %lld presents the main view's scene renderer was last set up for the frame update "
+                 "0 / 1 / 2 / 3 / 4+ before the newest: %lld / %lld / %lld / %lld / %lld (%lld ambiguous: a still head, %lld not matched, "
+                 "%lld unread); render pose lag in use %d (%s) -- its update's eye was the set-up one's in %lld of %lld",
+                 settings::VulkanHost() ? "Vulkan" : "DX11", c.presents, c.back[0], c.back[1], c.back[2], c.back[3], c.back[4], c.ambiguous,
+                 c.unmatched, c.unread, settings::RenderPoseLagFrames(),
+                 settings::VulkanHost() ? "Render pose lag (Vulkan)" : "Render pose lag (DX11)", c.eyeAgree, c.eyeChecked);
+    }
+    c = Counts{};
 }
 
 bool WorldToTracking(const double world[3], const float worldRot[4], float pos[3], float rot[4])
@@ -8137,6 +9218,65 @@ bool Views(uintptr_t* main, uintptr_t* second)
     // and is the right eye's, as in two images: DLSS / the motion vectors / the HUD key the right eye by it)
     *second = g_setup && (!g_setupFseq || g_setupFseqBoth) ? g_view2 : 0;
     return *main && *second;
+}
+
+// SCOPE RENDER IN THE VULKAN HOST -- O3's first image (2026-12-30, user-approved game call): the window output's own acquire, its class
+// slot 20 (+0xA0) vk+2DE870 (rcx = the output; acquires [+0x830]'s next swapchain image on its semaphore [+0x78][+0xD4] into +0xD0 and
+// sets the target set +0x838) -- what the render of one of its views does each frame (vk+706C54). Made inside the game's end-of-frame
+// step (the present of its own window, vk+2CCA03 in vk+2CC730), O3 is submitted + presented by that same step right after (third run's
+// crash, 5 ms after it was made, in the game's vkQueueSubmit vk+2CD434) -- so it is given its image here, once.
+// 0 acquired, 1 not the expected method (vtable check), 2 faulted.
+using OutputAcquireFn = void (*)(uintptr_t output);
+constexpr uintptr_t kVkOutputAcquire = 0x2DE870;
+int GuardedVkOutputAcquire(uintptr_t o)
+{
+    uintptr_t vt = 0, fn = 0;
+    if (!o || !Read(o, &vt) || !vt || !Read(vt + 0xA0, &fn) || fn != Base() + kVkOutputAcquire)
+        return 1;
+    __try
+    {
+        reinterpret_cast<OutputAcquireFn>(fn)(o);
+        return 0;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 2;
+    }
+}
+
+// SCOPE RENDER IN THE VULKAN HOST -- MADE BETWEEN FRAMES (above, EnsureO3Live): vkhost.cpp, the game's window present returned.
+void OnFrameEndVk()
+{
+    if (!settings::VulkanHost())
+        return;
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    if (!g_o3CreateWanted)
+        return;
+    g_o3CreateWanted = false;
+    if (g_o3State == O3State::Live || g_o3State == O3State::Failed || !g_main || g_main != g_o3CreateMain || !g_output)
+        return; // (the request is stale: the main view changed meanwhile -- asked again by the next frame)
+    BPVR_LOG("scope render (Vulkan): making our scope output at the frame's end (after the game's present)");
+    const bool ok = EnsureO3LiveNow(g_o3CreateN, g_o3CreateMain, g_o3CreateOutput);
+    if (ok && g_o3 && O3Windowed())
+    {
+        const long long before = vkscope::Acquires();
+        const int r = GuardedVkOutputAcquire(g_o3);
+        uintptr_t wrapper = 0;
+        uint32_t idx = 0xEEEEEEEEu;
+        unsigned char d8 = 0xEE;
+        if (Read(g_o3 + 0x830, &wrapper) && wrapper)
+        {
+            Read(wrapper + 0xD0, &idx);
+            Read(wrapper + 0xD8, &d8);
+        }
+        BPVR_LOG("scope render (Vulkan): our window's first image -- the output's acquire vk+2DE870 %s; our swapchain's acquires %lld -> %lld, "
+                 "image index %u, +0xD8 %u",
+                 r == 0 ? "called" : r == 1 ? "NOT called (slot 20 isn't the expected method)" : "FAULTED", before, vkscope::Acquires(), idx, d8);
+        if (r != 0)
+            FailScopeRender("our scope window couldn't be given its first image");
+    }
+    BPVR_LOG("scope render (Vulkan): our scope output at the frame's end: %s (O3 %p, view %p)", ok ? "live" : "not made", reinterpret_cast<void*>(g_o3),
+             reinterpret_cast<void*>(g_view3));
 }
 bool FullFrameEye()
 {

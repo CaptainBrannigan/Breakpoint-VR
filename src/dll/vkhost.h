@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 // VULKAN HOST (feature/vulkan; analysis/vulkan/*.md): the mod inside GRB_vulkan.exe, the game's own Vulkan renderer. Entered as
 // dinput8.dll (dllmain.cpp's role switch); MinHook detours on vulkan-1.dll's exports (a system DLL -- nothing is written into the
 // game's image), installed from DllMain before the game's first Vulkan call:
@@ -44,5 +45,16 @@ void ReportInstall();
 // -- the slot imports at a remake, the AER eye image at a size / format change, both device-wide. The present thread, inside the
 // hand-off. False = not all finished in time.
 bool WaitAllHookFences();
+// (2026-12-30, vkconst.cpp) The game's device record (memory types, the mod's device functions) once Active(), else nullptr.
+struct DeviceInfo;
+const DeviceInfo* Device();
+// SCOPE CAPTURE (2026-12-30; vkcore.cpp HCmdBeginRenderPass): records into the game's command buffer cb a copy of src -- our scope view's
+// finished image, n x n VK_FORMAT_A2B10G10R10_UNORM_PACK32, in layout `layout` (the HUD pass's initial one) -- into our capture image
+// (made once per n, kept), its layout restored after. Any thread. False: nothing recorded (no device, the image couldn't be made).
+bool RecordScopeCapture(void* cb, uint64_t src, int layout, uint32_t n);
+// NVG LENS CUT IN THE VULKAN HOST (2026-12-31, vknvgcut.cpp): a device function of the game's device through the REAL vkGetDeviceProcAddr
+// (a driver / layer pointer -- our calls never pass our detours), for functions outside DeviceFns (a missing DeviceFns entry would turn
+// the hand-off off, so vknvgcut keeps its own table). Null before Active() or for an unknown name.
+void* DeviceProc(const char* name);
 
 } // namespace bpvr::vkhost

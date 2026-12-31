@@ -1,11 +1,13 @@
-# Breakpoint VR (Beta 2, 2026-12-24)
+# Breakpoint VR (Beta 3, 2026-12-31)
 
-A VR mod for Ghost Recon Breakpoint (`GRB.exe`, DX11) on SteamVR. The game renders in stereo, and in first person you
+A VR mod for Ghost Recon Breakpoint on SteamVR, for both of the game's versions: DirectX 11 (`GRB.exe`) and Vulkan
+(`GRB_vulkan.exe`, new in Beta 3). The game renders in stereo, and in first person you
 get a body that follows the headset and controllers, shots that follow the gun, manual reloads, working optics,
 night-vision goggles you look through, and vehicle controls. Every setting is in the SteamVR dashboard tab
 "Breakpoint VR".
 
-**Status:** beta 2 (2026-12-24, tag `beta-2`), summarised under [Beta 2](#beta-2-2026-12-24). Tested in game for beta 2:
+**Status:** beta 3 (2026-12-31), summarised under [Beta 3](#beta-3-2026-12-31): the Vulkan version of the game, the chest
+ATAK, the game's HUD on the ATAK in both versions, and fixes. Earlier, beta 2 (2026-12-24, tag `beta-2`). Tested in game for beta 2:
 weapon feel, the M4's reload mechanism and the grip boxes, the Armaros drone's aim, the launcher in the hand, analog
 vehicle throttle, glass near the eye (All glass, Faded) with and without night vision, and the scope render. Built but not
 yet tested in game: pistol aim, the one-control analog trigger on foot, the belt-fed reload with its new boxes, and the
@@ -123,17 +125,20 @@ sharpening) > vignette and bloom off.
 
 ## Installation
 
-Copy over the provided **dxgi.dll** and SteamVR's 64 bit **openvr_api.dll** ([your drive letter here]:\Steam\steamapps\common\SteamVR\bin\win64) to the game directory.
+Copy over the provided **dxgi.dll** and **dinput8.dll** (the same file under two names) and SteamVR's 64 bit **openvr_api.dll** ([your drive letter here]:\Steam\steamapps\common\SteamVR\bin\win64) to the game directory.
+dxgi.dll is the mod in the DirectX 11 version (`GRB.exe`), dinput8.dll the mod in the Vulkan version (`GRB_vulkan.exe`; Steam's
+launch dialog: "Ghost Recon Breakpoint - Vulkan"). Both can stay installed: each copy only runs in its own version and otherwise
+just passes the game's calls on. Both versions share one settings file.
 
 - SteamVR has to be running: the mod connects to it and never starts it itself. If it isn't running yet, the mod waits
   for it.
 - For DLSS / DLAA (optional, NVIDIA RTX only; 2026-12-18) also copy the provided **nvngx_dlss.dll** (NVIDIA's DLSS
   runtime) next to dxgi.dll. Everything else works without it; the "DLSS / DLAA" row then says why it's off.
-- To remove the mod, delete those files (dxgi.dll, openvr_api.dll, nvngx_dlss.dll) from the game directory. Its own
+- To remove the mod, delete those files (dxgi.dll, dinput8.dll, openvr_api.dll, nvngx_dlss.dll) from the game directory. Its own
   files there all start with `bpvr` (settings, log, bindings, and the `bpvr_ngx` folder NVIDIA's NGX writes once a DLSS
   mode was picked) and can be deleted too.
 - From source, `install.ps1` does the copy (see Building).
-- **Vulkan build (experimental, branch `feature/vulkan`):** also copy the same DLL as **dinput8.dll** next to dxgi.dll. Then
+- **Vulkan version (Beta 3):** the same DLL as **dinput8.dll** next to dxgi.dll (above). Then
   start the game's Vulkan version (Steam's launch dialog: "Ghost Recon Breakpoint - Vulkan", i.e. GRB_vulkan.exe). Each copy picks
   its role from its own file name: dxgi.dll is the mod in GRB.exe (DX11), dinput8.dll is the mod in GRB_vulkan.exe, and every
   other copy only passes the calls on.
@@ -1031,6 +1036,13 @@ profile, one value for all of them.
 - **Hands hold the gun as animated:** while a gun is held, the weapon hand, and the off hand on the secondary grip,
   take the grip the game's own final pose has (learnt every frame); the off hand's palm sits on the gun's
   secondary-grip socket. The gun still follows the controller.
+- **Off hand: the game's exact grip** (2026-12-29, on by default): the off hand on the gun is placed exactly as the game's own
+  hand holds the secondary grip, following that grip point (foregrips, moved attachments). It is learnt only while the game's
+  hand is actually on the grip, so sprinting, vaulting or using items no longer twist it. Off = the older placement (palm on the
+  grip point). The note shows how often the game's hand was on the grip.
+- **Interactions follow your look** (Controls, 2026-12-29, on by default): the game's "facing it" check for world interactions,
+  such as a vehicle's enter prompt, uses where your head looks instead of the game camera (which only turns with the stick and
+  stays level). Fixes the enter prompt not appearing next to cars, where it sometimes came up only when crouching.
 - **Using items and interacting** (2026-12-16, untested; First Person Head Bone): using an item (LB, a bandage) or
   interacting (loot, pick up, open) plays the game's full animation ("Full animation when using items" / "when
   interacting", Adjust animation for:) and hands the arms and gun to the game with a short blend ("Using items: arms to
@@ -2150,7 +2162,41 @@ to our copy of the table), and by guard pages with an exception handler. The DLL
 
 ## Versions
 
-### Vulkan build: the mod in GRB_vulkan.exe -- branch feature/vulkan (2026-12-30, untested in game)
+### Beta 3 (2026-12-31)
+Everything since the Beta 2 update (2026-12-25). "Tested" = played by the author in the headset; the rest is built and untested.
+- **The Vulkan version of the game** (`GRB_vulkan.exe`, as dinput8.dll; Installation). Same VR features as DX11 -- head and body,
+  hands, guns, reloads, vehicles, grip slots, VR HUD -- plus, ported to Vulkan: HUD per eye, glass near the eye, night vision
+  through the lenses with the goggles cut out of the lenses, the scope render, the AO / sun-tile / motion-vector / TAA-history
+  fixes for AER, and the game's HUD pages on the ATAK. Not in Vulkan: DLSS / DLAA, VRS, SMAA, VR sharpening, vignette, thermal fill
+  and own-body cooling, frame synthesis, the GPU timer. Tested: stereo, eye order, glass, AO, light leaks, scope render, night
+  vision, HUD per eye, the game's HUD on the ATAK. In the author's testing Vulkan ran faster than DX11 with the same features.
+- **Scope render, cheaper:** while a magnified scope is being rendered, the game's own render targets (DX11) and large GPU memory
+  blocks (Vulkan) are recycled instead of being made and destroyed every frame. Roughly halved the scope's cost in Vulkan in testing.
+- **Chest ATAK** ("ATAK (off-hand wrist, or the chest)"): the wrist screen and the phone can sit on your chest as a flip-down ATAK.
+  Grip it with either hand and swing it down or up ("Chest ATAK: hinge by hand"); optionally it opens when you look down. **It
+  flips down by itself while the RB menu or the loot popup is up** and back up when they close ("Chest ATAK: flip down for
+  pop-ups"). Tested. The wrist screen's rows are now named "ATAK".
+- **Interaction radius** for the ATAK and the compass watch: how far from the screen a grip still counts.
+- **Charging handles:** grab anywhere in the handle's grip box, not only right behind it.
+- **Movement:** the input lag / inertia that stopped small, precise moves (worst when crouched) removed. Tested. Shooter Stance lets
+  the game take over while prone, so crawling works. Tested.
+- **Poses: one sample per game frame:** the headset and controllers are read once per game frame, so the head, hands and gun are
+  all placed from the same moment (on by default).
+- **Off hand: the game's exact grip:** the off hand holds the secondary grip exactly as the game's own hand does (foregrips, moved
+  attachments). Untested.
+- **Interactions follow your look:** the game's "are you facing it" check (a vehicle's enter prompt) uses your head instead of the
+  game camera -- for the enter prompt that didn't come up next to cars. Untested.
+- **Fixes:**
+  - the HUD per eye and the NVG lens cut coming back after night vision is toggled (DX11);
+  - the settings overlay's picture freezing while clicks still worked (Vulkan; tested);
+  - the game-HUD screen not coming back after "Screens: the game's own HUD" was turned off and on (tested);
+  - the HUD overlays and the settings overlay rebuild themselves if Windows drops their graphics device (not yet seen happen
+    since).
+- **New defaults:** the author's settings, profiles and graphics of 2026-12-31 (configs/defaults-2026-12-31; Cloth simulation 2 in
+  the graphics baseline). The release also carries the author's learnt reloads (bpvr_reload_profiles.txt: those guns need no
+  learning).
+
+### Vulkan build: the mod in GRB_vulkan.exe -- branch feature/vulkan (2026-12-30; the first notes -- Beta 3 above is current)
 User: "Go ahead and build a Vulkan branch with our VR mechanics so we can see if it performs better" ... "Do it all overnight".
 Built overnight on its own branch. It was tested in a stand-in Vulkan program on the RTX 4090, but **not yet in the game**.
 - **Why Vulkan:** Breakpoint's Vulkan build is the game's own low-overhead renderer (the engine records GPU commands itself on many

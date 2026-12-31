@@ -14,6 +14,8 @@ namespace bpvr::hooks {
 void InstallAll();
 // The buttons the game was last given for controller 0 (XINPUT_GAMEPAD_*; the real pad + the VR controllers).
 unsigned short LastPadButtons();
+// TEXTURE CHURN (2026-12-30): nvg.cpp's CreateTexture2D detour counts each call here (a D3D11_TEXTURE2D_DESC*); hooks.cpp logs every 10 s.
+void CountCreateTexture2D(const void* desc);
 
 // ---- VULKAN HOST (GRB_vulkan.exe; feature/vulkan) -- called by vkhost.cpp ----
 // The game's present thread, inside vkQueuePresentKHR's detour, for the game's own window swapchain, before the real present: the

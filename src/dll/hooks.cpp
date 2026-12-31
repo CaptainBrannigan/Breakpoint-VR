@@ -38,6 +38,8 @@
 #include "log.h"
 #include "settings.h"
 #include "stereo.h"
+#include "texrecycle.h" // (DX11 TEXTURE RECYCLING, 2026-12-30: its Present step)
+#include "featurebank.h" // (PER-VIEW FEATURE BANKS, 2026-12-30: its Present step, the creation-stack tally)
 #include "vr_input.h"
 #include "vr_runtime.h"
 
@@ -51,6 +53,7 @@
 #include <intrin.h>
 
 #include "dlss.h" // (DLSS / DLAA, 2026-12-18: its Present-side work)
+#include "vkscope.h" // (VULKAN HOST, 2026-12-30: the engine window-size filter leaves our hidden scope window alone)
 
 #include <atomic>
 #include <cmath>
@@ -607,6 +610,31 @@ void ClearOutsideScreen(ID3D11Device* device, ID3D11DeviceContext* context, ID3D
     }
 }
 
+// ---- TEXTURE CHURN (2026-12-30; user: "let's copy the recycling to dx11") ----
+// In GRB_vulkan.exe our scope view made the engine's size-keyed render-target pool recreate both views' targets every frame (~1,600
+// memory allocations / 66 GB per 10 s until recycled). Whether GRB.exe does the same: ID3D11Device::CreateTexture2D (vtable slot 5, in
+// d3d11.dll -- a system DLL, as the Present hook) counted, render / depth targets apart, a line every 10 s while any are made. (The mod's
+// own few textures are counted too.)
+// (2026-12-30, live: nvg.cpp already hooks CreateTexture2D -- a second hook there is MH_ERROR_ALREADY_CREATED; its detour counts here)
+std::atomic<long long> g_tex2dCalls{0}, g_tex2dTargets{0}, g_tex2dTargetPixels{0};
+
+void TexChurnFrame(ID3D11Device*)
+{
+    static unsigned long long next = 0;
+    const unsigned long long now = GetTickCount64();
+    if (!next)
+        next = now + 10000;
+    else if (now >= next)
+    {
+        next = now + 10000;
+        const long long calls = g_tex2dCalls.exchange(0), targets = g_tex2dTargets.exchange(0), px = g_tex2dTargetPixels.exchange(0);
+        static int lines = 0;
+        if (calls && lines++ < 300)
+            BPVR_LOG("texture churn (10 s): CreateTexture2D %lld calls, %lld of them render / depth / UAV targets (%.1f Mpx in all)", calls, targets,
+                     px / 1e6);
+    }
+}
+
 void OnPresent(IDXGISwapChain* swapChain)
 {
     readback::OnPresent();
@@ -628,6 +656,7 @@ void OnPresent(IDXGISwapChain* swapChain)
     if (!vr::IsConnected())
         return;
     stereo::StampForPresent(&stamp);
+    stereo::CheckAerPresent(); // AER PRESENT CHECK (2026-12-30): log only -- DX11's verified lag as the Vulkan host's calibration
     g_frameStereo = stamp.stereo; // (FRAME TIMING: only while stereo runs)
     readback::TerrainFrame(stamp.stereo); // TERRAIN TILE COUNTERS: sampled each frame, a line every 5 s while stereo runs
     ID3D11Device* device = nullptr;
@@ -635,6 +664,9 @@ void OnPresent(IDXGISwapChain* swapChain)
     if (SUCCEEDED(swapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&device))) &&
         SUCCEEDED(swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backBuffer))))
     {
+        TexChurnFrame(device); // (TEXTURE CHURN: the game's CreateTexture2D counted, a line every 10 s)
+        texrecycle::Frame();   // (DX11 TEXTURE RECYCLING: off -> let go; its 10 s line)
+        featurebank::Frame(reinterpret_cast<uintptr_t>(device)); // (PER-VIEW FEATURE BANKS: install / uninstall request, its 10 s lines)
         ID3D11DeviceContext* context = nullptr;
         device->GetImmediateContext(&context);
         // (2026-12-20, merged to master: two images' compose of the right half removed with the method; only the both-eyes image
@@ -1107,6 +1139,10 @@ constexpr uintptr_t kWindowRectReturn = 0x76C611;
 BOOL WINAPI HookedEngineWindowRect(HWND hwnd, LPRECT rect)
 {
     BOOL ok = g_getWindowRectFn(hwnd, rect);
+    // (SCOPE RENDER IN THE VULKAN HOST, vkscope.h, 2026-12-30: our hidden window's output gets its real size -- scaled, the engine's
+    // per-frame check vk+2DD970 would differ from the output every frame and recreate its swapchain)
+    if (vkscope::IsScopeWindow(hwnd))
+        return ok;
     // (RESOLUTION FROM STEAMVR'S REQUEST, 2026-12-23: only once the size is latched -- before the swap chain is made the engine is
     // told the window's own size, and its per-frame check follows the buffer from the next frame. The window the scales are against
     // gets the latched size exactly (no float round trip); another size, scaled per axis as before.)
@@ -1344,10 +1380,12 @@ unsigned short LastPadButtons() { return g_lastButtons.load(std::memory_order_re
 // The vkQueuePresentKHR detour, the game's present thread (inside the game's graphics-queue lock, vk+620B5E8), the game's own window
 // swapchain, before the real present: what HookedPresentBody / OnPresent do per frame in GRB.exe minus every Direct3D 11 / DXGI part
 // (the size-change log, NoteBackBuffer, the mod's present-side scope, the gate in stereo::OnPresent, the XInput log, the stamp).
-// Dropped with the Direct3D 11 layer (module_gating.md 1.1): FrameLatency (IDXGIDevice1 -- no Vulkan twin), hudeye / prof / readback /
-// suntiles / census / culling trace / NVG cut / VRS / glass / thermal own / night vision / colour log, SMAA / sharpening / scope view /
-// binoculars' Draw, both-eyes frames (Stereo runs as AER there), the TV clear, DLSS. The hand-off itself is vkhost.cpp's
-// (vr::PublishEyesVk with *stamp) when this returns true.
+// Dropped with the Direct3D 11 layer (module_gating.md 1.1): FrameLatency (IDXGIDevice1 -- no Vulkan twin), hudeye / prof / readback's
+// Map-hook parts (the GPU readback waits, the terrain readback hold and its trace) / suntiles / census / culling trace / NVG cut / VRS /
+// glass / thermal own / night vision / colour log, SMAA / sharpening / scope view / binoculars' Draw, both-eyes frames (Stereo runs as
+// AER there), the TV clear, DLSS. (TERRAIN TILE COUNTERS IN VULKAN, 2026-12-30: readback::OnPresent and readback::TerrainFrame DO run
+// here -- the terrain tile counters and the refresh button's step; GRB_vulkan.exe's VT reads can't fail, readback.cpp.) The hand-off
+// itself is vkhost.cpp's (vr::PublishEyesVk with *stamp) when this returns true.
 bool VulkanFrameBegin(uint32_t width, uint32_t height, vr::FrameStamp* stamp, long long* tEnter)
 {
     const long long t = perf::Now();
@@ -1377,6 +1415,11 @@ bool VulkanFrameBegin(uint32_t width, uint32_t height, vr::FrameStamp* stamp, lo
     }
     stereo::NoteBackBuffer(width, height);
     perf::Scope work(perf::kPresentWork); // (FRAME TIMING: vkhost.cpp counts its hand-off in the same bucket)
+    // TERRAIN TILE COUNTERS IN VULKAN (2026-12-30; readback.cpp, research_terrain.md design D): first, as OnPresent does in GRB.exe --
+    // the refresh button and its watch (the row stays hidden in this host until the user OKs its byte write into GRB_vulkan.exe's
+    // .edata); the 60 s AER-wait line never fires here (no Map hook). Inside the game's queue lock: a flag exchange and a tick count a
+    // frame (the byte is read only while a refresh is pending).
+    readback::OnPresent();
     game::SetInPresent(true); // (SLOT GAME ACTIONS, game.cpp: a FrameUpdate the fallback drives from here queues no game action)
     stereo::OnPresent();
     game::SetInPresent(false);
@@ -1388,7 +1431,12 @@ bool VulkanFrameBegin(uint32_t width, uint32_t height, vr::FrameStamp* stamp, lo
     if (!vr::IsConnected())
         return false;
     stereo::StampForPresent(&s);
+    stereo::CheckAerPresent(); // AER PRESENT CHECK (2026-12-30): which update the presented frame was set up for (log only)
     g_frameStereo = s.stereo; // (FRAME TIMING: only while stereo runs)
+    // TERRAIN TILE COUNTERS IN VULKAN (2026-12-30; readback.cpp; user, 2026-12-15: "terrain still is needing to be loaded via menu
+    // in/out"): sampled each frame (7 guarded reads of the game's globals), a "terrain tiles (Vulkan; ...)" line every 5 s while
+    // stereo runs, with "Log frame timing" -- as GRB.exe's OnPresent, after the stamp, VR connected. No hold / trace in this host.
+    readback::TerrainFrame(s.stereo);
     return !s.skip; // (FRAME LAYOUT: a frame that isn't shown -- the headset keeps the last one)
 }
 
@@ -1553,6 +1601,21 @@ void InstallEngineWindowFilterEarly(bool fromInstance)
         return;
     TryEngineWindowFilterLocked(fromInstance ? "at the game's first vkCreateInstance, on its thread"
                                              : "at the game's first DirectInput8Create (late start), on its thread");
+}
+
+void CountCreateTexture2D(const void* descv)
+{
+    const auto* desc = static_cast<const D3D11_TEXTURE2D_DESC*>(descv);
+    g_tex2dCalls.fetch_add(1, std::memory_order_relaxed);
+    if (desc && (desc->BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_UNORDERED_ACCESS)))
+    {
+        g_tex2dTargets.fetch_add(1, std::memory_order_relaxed);
+        g_tex2dTargetPixels.fetch_add(static_cast<long long>(desc->Width) * desc->Height * (desc->ArraySize ? desc->ArraySize : 1),
+                                      std::memory_order_relaxed);
+        // (PER-VIEW FEATURE BANKS, featurebank.h, 2026-12-30: the target's creation stack while its setting is on and the scope output
+        // live -- who still rebuilds per view; usage = the bind flags. Otherwise one relaxed load.)
+        featurebank::NoteCreation(desc->Width, desc->Height, desc->ArraySize, static_cast<uint32_t>(desc->Format), desc->BindFlags);
+    }
 }
 
 } // namespace bpvr::hooks

@@ -62,6 +62,17 @@ bool ShaderNamesReady();
 int BokehStage(void* ps);
 bool IsLensVariant(int variant);              // NV ONLY THROUGH THE LENSES: an NV / thermal lighting variant
 ID3D11PixelShader* NormalFor(int variant);    // the normal variant to draw around the lenses (the last the game used)
+// NIGHT VISION IN THE VULKAN HOST (2026-12-30; vknvg.h): the same choice as a variant index (-1 out of range) -- the family's last normal
+// variant, the vignette-off plain twin only in GRB.exe (Vignette is a Direct3D 11-only row in the Vulkan host).
+int NormalVariant(int variant);
+// vknvg.cpp's vkCmdBindPipeline call-out, any thread: a lighting pipeline of this variant bound -- the NV / thermal ticks (NightVisionOn /
+// ThermalOn), the family's last normal variant, the per-frame counts. No gradelog (it reads a D3D11 context).
+void NoteLightingVariantVk(int variant);
+// The variant of a Vulkan container shader name ("HDRLighting_NV_ps"), -1 when it isn't one; a variant's name (no "_ps"), null out of range.
+int LightingVariantByName(const char* shaderName);
+const char* LightingVariantName(int variant);
+// The Vulkan host's present (vknvg::Frame): Frame()'s night-vision lines without its Direct3D 11 parts.
+void FrameVk();
 void OnComputeShader(void* cs);               // THERMAL HEAT SHADERS: every CSSetShader
 bool IsFillVariant(int variant);              // THERMAL COLOUR FILL: a normal scene lighting variant
 ID3D11PixelShader* ThermalFor(int variant);   // its thermal counterpart

@@ -80,6 +80,10 @@ enum DriveMode : int
     // (2026-12-23, PHONE RIDES THE FOREARM: with settings::kPhoneForearmTwist and a fresh holder, game.cpp puts the controller x its
     // forearm-twist offset first -- ForearmTwistPoint6 -- the frame vrhud puts the screen on too)
     kDriveCtrl = 3,
+    // CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace 1): the chest screen -- game.cpp's chest mount at this point 6 (the hinge on
+    // the chest bone, the chest's frame) x vrhud::ChestScreenOffset at the flip angle now -- x (off, offQ): the phone calibration in
+    // the screen's own frame (rig: x right, y into the screen, z up). anchor unused.
+    kDriveChest = 4,
 };
 struct DriveReq
 {

@@ -4071,6 +4071,18 @@ Addresses as GRB.exe+RVA (Ghidra base 0x7ff6174c0000).
 - **Lighting shaders caught (20:09 run, hook at our startup):** all 15 variants made at load (#376-389). The pass: one
   full-screen Draw(6) per eye image (3840x4320 fmt 24 in two-view), no depth target, PS SRVs 0-8 + 12, CBs 1,2,4,5;
   normal = HDRLighting / HDRLighting_VIG, NVG modes = HDRLighting_NV / HDRLighting_THERMAL, x2 a frame in two-view.
+- **Lens cut losses (2026-12-26, culltrace.cpp StaleFrame):** live 09:58-10:53 the cut was lost 6 times ("no goggle draw cut for
+  1.5 s and the parts aren't found"), back only at a d-pad press; learns found 0 / 5 / 12 / 5 / 5 / 2 parts; three losses had 0 args
+  slots (goggles raised, nothing drawn). Now: 0 slots = not lost (parts kept); a learn with 0 parts always re-learns; with night
+  vision on (nvg::NightVisionOn) a failed relocation re-learns by itself (the brief hide; every 20 s at most, 30 a session).
+  HUD per eye: `hud per eye: shift now off / NOTHING shifted (HUD on) / ONE EYE only / both eyes (... night vision ON|off)` logged at
+  each change (the 5 s line stops at its 40-line cap, so a later loss never showed).
+- **Standby UI target (2026-12-26, hudeye.cpp g_uiStandby):** log 16:15-19:24 -- every NV toggle (and some menus) moves the HUD
+  between two textures of a pair, back and forth all session; the old one keeps only the scene lay-in, so the HUD drew unshifted
+  until the 5 s "NOTHING shifted" look (5-10 s doubled per toggle). The pick a search replaces (same g_rtGen, not kept as
+  g_uiTarget2) is kept on standby with its size; BeforeDraw counts indexed draws into the known target(s) and into the standby
+  (same size only); Present swaps the two after 3 frames in a row with indexed draws only in the standby. Log: `the HUD moved to
+  the standby UI target ... swapped`. Cleared with the targets and in FlushRtvCache.
 - **NV only through the lenses (nvgcut.cpp LensSplitDraw, hudeye DrawDetour):** the NV / thermal lighting draw is split --
   the lens circles into our own D24S8 target (eye from the GPU view counter of the slot circles were last written for, or
   the alternating eye), the last normal variant drawn where stencil bit 0 is clear, the game's NV shader where it's set;
@@ -13091,3 +13103,581 @@ probes on this machine (RTX 4090, NVIDIA 621.01, Vulkan loader 1.4.357). Full re
   - The DX11 log of a GRB.exe stand-in matches master's line for line.
   - One real defect was found: a refused pair submit left a keyed mutex held. It was fixed, along with the three reviews' findings,
     in the verify round.
+
+### Interaction facing test + off-hand grip (2026-12-29; built, untested)
+- **Vehicle enter prompt not offered** (another player: no prompt next to a vehicle, holding X does nothing, crouching sometimes
+  brings it). Static trace, analysis/vehprompt_*.txt (agent, return addresses re-checked against vehprompt_dis_angle.txt):
+  - Vehicle interaction class vtable `GRB.exe+48E6FD0` (init `GRB.exe+2B56390`, action 0x11); per frame vt+0x528 `GRB.exe+23A7E20`
+    over the candidates from `GRB.exe+238D380` (this+0x108 / count +0x112): vt+0x380 `GRB.exe+2AFDF00` (can interact) -> base gate
+    `GRB.exe+2381880` -> `GRB.exe+2381B40` (shared by ~100 interactive classes), seat / occupant / speed checks, `GRB.exe+2AFE3F0`.
+  - The gate: FACING TEST `GRB.exe+239B5D0` (this, player, owner [this+0x10], max angle float [this+0x90] rad, use-look byte
+    [this+0xC0]; only with byte [this+0xBD]); line of sight only with byte +0xC2 (`GRB.exe+2395670` entity ray <= 10 m /
+    `GRB.exe+2374FE0` bone sweep; no camera). The crosshair picker GRB.exe+371E9B0 is NOT in this chain.
+  - Facing test, player + use-look: aim interface (QI 0xdf715532) slot +0x48 = look direction (float4 at the returned pointer;
+    return address `GRB.exe+239B6DB`), slot +0x10 = look position (4 doubles at the returned pointer; return address
+    `GRB.exe+239B6E8`); angle = acos(dir . normalised(object +0xd8 - pos)). Otherwise the character's forward / capsule.
+  - The look is the game camera's (stick yaw, pitch level), from the camera's height: a car's low origin is far outside the cone.
+  - **Fix (game.cpp InteractLookDirHook / InteractLookPosHook, setting `InteractFromLook`, Controls, default 1):** slots +0x48 and
+    +0x10 of the player's aim interface vtable copy (g_aimVtCopy, beside +0x18 / +0x40 / +0x3a8); ONLY for those two return
+    addresses the centre eye's look / position (FreshViewAim; not with the remote camera) -- the direction written into the
+    caller's buffer and that returned (never through the game's pointer). Log `interact look: N facing checks in 3 s ..., M given
+    the centre eye's look, on average D deg from the game camera's` (200 lines); the row's note the same.
+  - Open: whether the vehicle objects have +0xBD / +0xC0 set and their +0x90 (live read); the log's facing-check count next to a
+    car says whether the look branch runs.
+- **Off hand: the game's exact grip** (game.cpp LearnAnimHands / ApplyPoseEdits HANDS ON THE GUN, setting `OffHandGameGrip`, Hands,
+  per profile, default 1). The off hand was learnt in the gun's frame on every frame (its rotation drifted with sprinting, vaulting,
+  items, the gun lowered) and its Prop palm put on wb-HandLeft (a 2026-12-10 rule from before the learning moved after the game's
+  hand IK). Now also learnt in wb-HandLeft's own frame (IkShared offRelHL), only while the game's hand is on it (palm or wrist
+  within 6 cm), low-passed 0.25; placed as root * wb-HandLeft * offRelHL. Log every 15 s (60 lines): `off hand grip: the game's
+  left hand on wb-HandLeft in N of M frames (15 s); there its palm X cm / wrist Y cm from it; learnt wrist in wb-HandLeft's frame
+  ... turned D deg from it (placed from it | not used | not learnt yet)`.
+- **First game run (2026-12-30 09:28, logs in `analysis\vulkan_run_2026-12-30\`):** started on the first try; eye-sized swapchain
+  3176x3400 STRETCH into 3840x2160, 0 refused, 0 errors, 0 slot drops; AER 95-108 fps (avg ~99) against a DX11 run at the same size
+  with the DX11-only features on: avg ~92, 89-90 sustained (GPU 11.2 ms a frame). Three findings, fixed the same day:
+  - **Eyes swapped.** `kRenderPoseLagFrames` = 1 is right for GRB.exe (hudeye's AER eye check 100%, again in the 09:33 DX11 run) but
+    not for the Vulkan backend (vk+2CC730 submits and presents the frame recorded the frame before; two frames in flight).
+    `settings::RenderPoseLagFrames()` = `kRenderPoseLagFramesVk` (key `RenderPoseLagFramesVk`, row "Render pose lag (Vulkan)",
+    default 0 -- 2 at first, which shook the picture on movement: see below) in the Vulkan host, `kRenderPoseLagFrames` ("Render pose
+    lag (DX11)") in GRB.exe; each row shown only in its host
+    (EntryVisible). Used by StampForPresent and DroneAimView.
+  - **AER present check** (stereo.cpp `CheckAerPresent`, log only, both hosts, from the DXGI Present hook and VulkanFrameBegin after
+    StampForPresent): each AER frame update writes `g_aerSetups[seq % 8]` = {seq, eye, view +0xE0 doubles as floats} next to
+    `taa::NoteAerFrame` (under g_stampMutex, inside g_stateMutex as RecordLayout); each present reads the scene renderer's copy
+    (`[view +0xA40] +0x80`, taa.cpp EyeOfFrame's match) and finds the update it was set up for. 10 s line `AER present check (10 s,
+    DX11|Vulkan): ... 0 / 1 / 2 / 3 / 4+ before the newest ... (a ambiguous: a still head, n not matched, u unread); render pose lag
+    in use L (...) -- its update's eye was the set-up one's in x of y` (60 a session). DX11's histogram is the calibration (expected
+    at 1); the assumption is that the last scene set-up at a present is the presented frame's.
+  - **Whole-memory scans crawled**: the DoF scan took 125 s for 11.0 GB (DX11: 4.3 s for 5.4 GB) and the TAA-per-eye scan never
+    finished in 90 s of stereo, so the per-eye TAA history was never hooked. postfx.cpp ScanRegions / DrbScanRegions and taa.cpp
+    ScanRegions let `PAGE_READWRITE | PAGE_WRITECOMBINE` through (their test masked the low byte); GRB_vulkan.exe maps GBs of GPU
+    memory write-combined (uncached reads, ~90 MB/s). Now skipped, as game.cpp's scans already did (`Protect == PAGE_READWRITE`).
+    The DoF line gives the write-combined bytes skipped.
+  - **Hand-off cost**: the hook averaged 2.1-2.5 ms a frame in AER (0.05 flat; fence wait up to 7-8 ms). The 5 s `Vulkan present`
+    line now splits it: `its fence wait A avg / B max, the copies recorded + keyed checks C avg, the submit D avg`.
+- **Feature port, phase 0: the Vulkan core (vkcore.cpp / vkcore.h, 2026-12-30; plan `analysis\vulkan\feature_port_plan.md`).**
+  - 35 more MinHook detours on vulkan-1.dll exports, created and queued by `vkcore::CreateHooks` inside `vkhost::InstallEarly`
+    before its one `MH_ApplyQueued`; `vkcore::AfterApply(keep)` enables each (or queues it off), or queues all off when vkhost gives
+    up; `vkhost::DetourFor` also hands out vkcore's detours to the game's vkGet*ProcAddr calls.
+  - Always tracked (under `g_objMutex`, a shared_mutex): shader modules -> name, pipelines (graphics: vs / ps / gs names, render
+    pass, subpass, dynamic viewport / scissor flags, the static viewport; compute: cs name), render passes (attachment format,
+    samples, load / store, final layout), framebuffers (render pass, size, image views), images (id, format, extent, mips, layers,
+    samples, usage, flags), image views -> image. Destroy detours erase.
+  - Shader names: `shadercontainer_engine_win64_f_vulkan.dll` mapped as an image resource at the mod's init (vkhost
+    `ReportAndStartCore` -> `vkcore::Start`) and kept; every `sg_<name>_<kind>` export with a `g_<name>_<kind>_size` whose blob has
+    the SPIR-V magic 0x07230203 (the export holds the blob's address at the preferred base, else the blob) indexed by size; a new
+    module is named by an exact byte compare against the blobs of its size.
+  - Census (`g_state`: 0 idle, 1 armed, 2 recording, 3 writing): armed by the "Vulkan frame census" button, the "... in 5 s"
+    button, or once 20 s after the first stereo present; recording starts at the next present and covers two presents. While
+    recording: per command buffer (a record per vkBeginCommandBuffer; one made on the fly for a buffer begun before) the render
+    passes, pipeline binds, viewports, scissors, draws (merged per pipeline and kind: count, element sum, max instances),
+    dispatches (merged when equal), copies, blits, clears, buffer-to-image copies, image barriers (up to 8 a call); each submit's
+    command buffers in order; vkMapMemory / vkUnmapMemory / vkFlushMappedMemoryRanges counts. Cap 600,000 events. Written on its own
+    thread to `bpvr_vkcensus_N.txt`, the object maps read under the lock one section at a time.
+  - "Scope render: run its view in Vulkan (test)" (`kVkScopeEngineTest`, key `VkScopeEngineTest`, off): lifts stereo.cpp's Vulkan
+    mask on the scope render, so O3 and view3 render while aiming (no picture shown yet) and a census can see O3's passes.
+  - **Second live run (11:01, census 1 in `analysis\vulkan_run_2026-12-30\run2\`):** 35 of 35 detours on; 2423 shaders indexed; 10,349
+    modules made, 1,704 named (the rest aren't in the engine container); census 1: 16 submits, 162 command buffers on 8 threads, 263
+    render passes, 4,767 draws, 505 dispatches in two frames, 0 vkMapMemory calls (persistently mapped). Every command buffer of a
+    frame is begun after the previous present and submitted before the next -> a present shows the newest frame update: Vulkan lag 0
+    (the AER present check's "0 back" holds in BOTH hosts, so it can't tell the lag; DX11 presents first and then records, hence 1).
+    At lag 2 the eyes were right but the picture shook on movement (the pose two frames off). Per-eye TAA hooked in 1.2 s after the
+    write-combined fix (3.4 GB scanned in 344 ms; the DoF scan skipped 4.5 GB write-combined).
+  - **Census timeline** (`g_marks`, `NoteFrameUpdate` from stereo.cpp RecordLayout): presents, frame updates (seq, eye, stereo),
+    command buffer begins (runs per thread folded) and submits on the perf clock, section "TIMELINE" -- the check for the lag.
+  - dashboard.cpp logs every press: `dashboard click: at x, y -> <row label>` (200 a session; user: the dashboard stopped responding
+    in the second run, whose one logged change was a row the user hadn't meant).
+  - **Third run (11:35):** ~95 fps steady at the DX11 test's spot; the timeline confirmed lag 0 (present 0 -> frame update 0.4 ms ->
+    the frame's command buffers -> submits 4.8 ms -> present 1). User: after hiding and re-showing the SteamVR dashboard the mod's tab
+    "could neither scroll nor toggle" -- the log had their clicks arriving and changing rows they never saw move: the picture froze.
+    dashboard.cpp now re-sends the picture whenever the tab is shown again, retries refused hand-overs, falls back to SetOverlayRaw
+    after 10 refusals in a row, and logs a 10 s status while open (`dashboard (10 s open): N redraws (sent / unchanged / refused --
+    last error), slowest ms; input: moves, presses, scrolls; scroll offsets`).
+- **Feature port, phase 1: the scope view (vr_runtime.cpp `DrawScopeOnPairVk`, 2026-12-30).** In the worker, right after TakeNewest
+  takes a NEW pair (heldSeq changed), Vulkan host only: scopeview::Draw on the worker's device / immediate context, on the held slot's
+  left texture (stamp copy: eye 0, fullFrame, sourceHalf -1, scope = fsScopeLeft when present) and right texture (eye 1, scope), both
+  with scope.reticleView 0 and srLive false (the game-reticle view and the scope render image are D3D11 captures); Flush before the
+  first Submit. The slot textures are RT + SRV and held at key 1 by the worker; resubmits of the held pair draw nothing again. The
+  "Optic profile" group is no longer hidden in Vulkan (Direct3D11OnlyRow).
+- **Feature port, phase 3 (early): glass near the eye (vkglass.cpp / vkglass.h / vkglass_spv.h, 2026-12-30).**
+  - Shape (vkglass_spv.h `WalkModule` / `ShapeOf`, every module the engine container doesn't name): a Fragment entry point, exactly one
+    Output variable with a Location (0), its pointee float4, at least one OpStore to it. Lit = a variable at set 1 binding 100 or set 0
+    binding 12 (DX11's t100 `g_HighClusterTable` / cb12 `cb_g_ClusteredLightsEvaluate`: DXC's mapping in this game is set 0 = b, 1 = t,
+    2 = s, binding = the register -- analysis\vulkan\spvtool\spvinfo.exe on the engine container). The words are kept (shared_ptr,
+    attached to each pipeline noted -- the game destroys modules after making pipelines).
+  - Pipelines (vkCreateGraphicsPipelines detour): a noted fragment module + colour attachment 0 blended ADD with (ONE,
+    ONE_MINUS_SRC_ALPHA) = premultiplied, (SRC_ALPHA, ONE_MINUS_SRC_ALPHA) = straight, (ONE / SRC_ALPHA, ONE) = additive; the create
+    info deep-copied (no pNext anywhere, else skipped: counted), derivative flags cleared.
+  - Patch (`Patch`): new constants 0, 1, dist, 10, keep, 1 - keep (+ OpTypeBool, and FragCoord with its Input pointer type, BuiltIn
+    decoration and entry-point interface entry when missing); before each OpStore to the output: f = keep + (1 - keep) * saturate((1 /
+    FragCoord.w - dist) * 10) by OpSelect clamps; whole: OpVectorTimesScalar; straight: .w only (OpCompositeInsert). Hidden = keep 0.
+    The rebuilt module is re-walked as a check. Offline (analysis\vulkan\spvtool\glasstest.exe): 544 of 1,177 engine fragment shaders
+    glass-shaped, 1,088 patches valid; DXC test shaders patched, pipelines made and drawn on the RTX 4090 at depth 1 / 2.05 / 3 with dist
+    2, keep 0.2: 0.2 / 0.6 / 1.0 exactly, whole and alpha-only, with and without an SV_Position input.
+  - Twins: a builder thread (condition variable, 250 ms) makes one per wanted pipeline (mode on, lit when "lit only") with the REAL
+    vkCreateShaderModule / vkCreateGraphicsPipelines (vkcore's trampolines), the patched module freed right after; a table (open
+    addressing, lock-free reads) maps the game's pipeline -> twin. A settings change = a new generation (old twins serve until
+    replaced; mode off retires them all); retired / orphaned twins freed 2 s later. ForgetPipeline (vkDestroyPipeline detour) retires.
+  - Bind: vkcore's vkCmdBindPipeline detour binds `vkglass::ForBind(p)` for graphics (the census records the game's). Gate
+    (`vkglass::Frame`, each present): mode 1 / 2 and FirstPersonFeatures(). "Player gear" scope isn't told apart (no character vertex
+    shader test yet): it acts as All glass. Log `glass (Vulkan, 10 s): ...` (60 a session).
+  - **First live run (12:30, analysis\vulkan_run_2026-12-30\run4):** 204 glass-shaped modules, 44 pipelines noted, 25 twins (lit only),
+    ~800 swapped binds a second -- but the user saw no change: DX11's log shows the main glass is dual-source (RT0 blend src 2 dst 16 =
+    ONE, SRC1_COLOR; two outputs), which v1 refused. Then the user switched Faded -> Hidden and the driver crashed 126 ms later on the
+    builder thread (nvoglv64.dll+0xEF106, read FFFFFFFFFFFFFFFF): the rebuild named the game's VERTEX module, destroyed by the game right
+    after it made the pipeline.
+  - **v2:** (a) HELD OBJECTS -- each PipeCopy holds every stage module and its layout (`g_holds`, own mutex, refcounts); the game's
+    vkDestroyShaderModule / vkDestroyPipelineLayout (new detour) on a held one is put off (`vkglass::DeferDestroy` -> true: not passed on)
+    until the last copy naming it goes (PipeCopy's destructor -> the real destroy). The game never destroys render passes (no import).
+    (b) DUAL SOURCE -- Location 0 Index 1 output = the transmittance; blend class 4 = (ONE, SRC1_COLOR) ADD, only with a dual shader
+    (and dual shaders only with it); patch: o0 scaled by f, o1.rgb = 1 + (o1.rgb - 1) f, o1.a kept. (c) one more output only at
+    Location 1 (DX11's depth-type o1, left as it is); more = not glass (446 engine shaders). Offline: 620 of 1,177 engine fragment shaders
+    glass-shaped (19 dual), 1,240 patches valid; GPU: the dual-source test shader drawn with dual-source blending over 0.4: 0.38 / 0.34 /
+    0.30 at depth 1 / 2.05 / 3 as computed. Log adds `N dual-source` and `game destroys held back N`.
+  - Second live run (12:48): glass works (user: "appears to be a better shader in vulkan"); no crash.
+- **Feature port: AO, the eye's frustum (vkao.cpp / vkao.h / vkao_spv.h, 2026-12-30; user: "Ambient Occlusion is having that same
+  issue we had a long time ago, where one eye is different than the other").** SSBC_ComputeAO_cs in SPIR-V (analysis\vulkan\spvtool\
+  spvdis.exe): ndc = uv * (2, -2) + (-1, 1) at two sites (OpFMul by the float2 composite (2, -2), OpFAdd of the composite (-1, 1)).
+  `PatchSsbc`: that (-1, 1) composite must be used by exactly those two OpFAdd (each adding it to an OpFMul by (2, -2)); two new
+  float constants (x, y) go right before it and it names them (bound + 2); the scalar -1 / 1 stay (the z of pos uses -1). (x, y) =
+  nvg.cpp's SsbcLiterals (2 hl / (hr - hl), 2 vt / (vt - vb)), same key bits; (-1, 1) = the game's own. Modules named
+  SSBC_ComputeAO_cs (vkcore's container names) kept; its compute pipelines noted (create info + spec copied, the layout held through
+  vkglass::HoldObject); `vkao::Prepare` (stereo.cpp, next to nvg::PrepareSsbc) queues keys (8 a session); a builder thread makes one
+  twin per (pipeline, key) with the real vkCreateComputePipelines; vkcore's vkCmdBindPipeline (compute) binds `vkao::ForBind` -- the
+  twin for stereo::ViewFrustum(0)'s key in AER (the frame being recorded is the newest update's: lag 0). Row "AO: eye's frustum"
+  (`SsbcFix`) shown in Vulkan. Offline (aotest.exe): the container's shader patched for (-1.2423, 0.8069): one (x, y) composite, no
+  (-1, 1) left, bound 421 -> 423, vkCreateShaderModule OK. Logs `AO (Vulkan): ...` and `AO (Vulkan, 10 s): N binds with the copy, M
+  with the game's`.
+- **Off-screen outputs never render in GRB_vulkan.exe (static, 2026-12-30; user ran the scope test + census: lens unchanged).**
+  Live: O3 made, its view live, listed byte +0x9A4 = 1, aiming 1169 / rendered 584 -- yet census 2 (aiming) has no 512x512 scene
+  (no image, viewport or pass only it has; the extra draws are terrain / imposters of the changed view) and aiming costs no fps
+  (117 vs 117; DX11 ~10 fps). Static, both exes from disk (dumpbin; matcher in analysis\dx12\vulkan_port\tools):
+  - The graph path is identical: GRB.exe+7842E0 / +784400 / +613130 / +71CE30 = vk+7A29F0 / +7A2B10 / +623610 / +713850 (same code;
+    view offsets +0xCC / +0xD0 / +0x92 / +0x9E / +0xA30 / +0xA40 the same). Both ctors (GRB.exe+2ACE60 / vk+2B5150) build the
+    off-screen target set (GRB.exe+7076A0 on +0x898 / vk+73F860 on +0x8E8) and register GRB.exe+2B95D0 / vk+2D5100.
+  - **The difference is the output lister's test.** GRB.exe+612350 / vk+6233A0 keep an off-screen output (mgr+0x6D list) when its
+    vtable slot 8 (+0x40) returns true. DX11 slot 8 GRB.exe+2B7F00 = `movzx eax, byte [rcx+0x958]` (the listed byte). **Vulkan slot 8
+    vk+2D2530 = `!slot24()`**, and slot 24 (+0xC0) vk+2D2500 = `dword [rcx+0x9A0] == 0` (no HWND = off-screen; DX11 GRB.exe+2B7EE0
+    `[rcx+0x7E8] == 0`). So the Vulkan build lists **only window outputs**: an off-screen output is never in the graph whatever
+    +0x9A4 says, and its views never render. (Also: DX11 slot 5 GRB.exe+2B4A50, the off-screen size / target / view loop / end-of-
+    frame copy, is the empty stub vk+78740 in the Vulkan class.) The Vulkan output class vtable vk+459C4D0 has ~48 slots vs DX11's 28.
+  - Consequence: the scope render (O3) and the frame-sequential two-image O2 cannot render in GRB_vulkan.exe as built. Options
+    (not done): a window output of the mod's own (hidden HWND; its swapchain image caught at the present hook), or the eye-pixel
+    magnifier only. Writing a fake HWND into O3 is out (slot 9 vk+2D4000 calls IsWindow-type checks on it; slot 12 would hand the
+    window target set +0x838).
+- **Scope render on a hidden window (vkscope.cpp / .h, 2026-12-30; user: "Try the hidden window"). Built, untested in game.**
+  - Static: CreateOutput's second argument is the HWND (vk+2B5150 `mov [rdi+0x9A0], r12d` from edx; non-zero = window list +0x61).
+    The ctor's window branch (vk+2B52AC..2B53FE): vkCreateWin32SurfaceKHR(hinstance, hwnd) -> +0x7F0, surface support, caps into +0x7F8
+    (the call returning to vk+2B5337 = kCapsReturnOutputCtor), the swapchain wrapper (0x168 bytes, vk+2B4EA0) at +0x830 and its slot 1,
+    size = caps currentExtent (+0x800 / +0x804), target set +0x838 = 1 image; then vk+2DD970 (the per-frame window check). Presents go
+    through the batch loop vk+2CC9A0 (one VkPresentInfoKHR per call, in queue order).
+  - Mod: O3 = CreateOutput(mgr, hiddenHwnd, N, N, rgba8) in the Vulkan host (a WS_POPUP tool window, never shown, its own thread + message
+    loop). Filters so the mod doesn't take it for the game's window: vkhost's caps detour (the call made inside our CreateOutput, a
+    thread-local flag, names the scope surface; that surface's caps are answered as they are), swapchain create (IMMEDIATE / MAILBOX
+    instead of FIFO -- the window is never composed -- and TRANSFER_SRC; recorded as g_scopeSc, never in g_swapchains), destroy, present;
+    hooks.cpp's engine GetClientRect filter (the window's real size); stereo.cpp OtherOutputsRendering (not a second game window).
+  - Window-mode O3: no SetOutputSize (the window's size, every frame from the surface); parked = our view kept with its skip byte +0x92
+    (a listed window output is never left without views); un-park without another AddView; list checks against the window list.
+  - Image: at our window's present, when the last frame update rendered the scope view (Vulkan render pose lag 0: the same frame's), one
+    submit waits the present's semaphores, copies the swapchain image into a KMT-shared D3D11 texture made on the hand-off's slot device
+    (imported like the slots, acquired from VK_QUEUE_FAMILY_EXTERNAL, released in GENERAL) under its keyed mutex 0 -> 1 with timeout 0
+    (the worker holding the last image = refused, skipped), and the present waits our semaphore. The frame's scope camera goes with it
+    (vkscope::NoteFrame from ScopeRenderFrameLocked; committed only when the submit went in, under a mutex the worker's read waits on).
+    The SteamVR worker (DrawScopeOnPairVk) takes it at key 1 into its own double buffer; scoperender::ForStamp answers from it (episode,
+    2nd rendered frame on), so scopeview.cpp draws it inside the optic as in GRB.exe.
+  - Log: `scope render (Vulkan): our hidden window`, `... our window's surface`, `... our window's swapchain ... present mode a -> b`,
+    `... O3 ... is a window output ... size`, `... the shared texture made`, `... the worker opened`, `scope render (Vulkan, 10 s): our
+    window's presents N -- copied, view not rendered, no shared texture, refused, errors; taken by the worker; drawn from the scope image /
+    the eye's pixels`.
+  - **Live result: crash both runs (15:06, 15:40).** nvoglv64.dll+0xF36284 inside the engine's own vkQueueSubmit (IAT vk+45458C8;
+    called at vk+2CD434 in vk+2CD290, from vk+2CC923 in vk+2CC730) on the frame O3 was made, ~5 ms after it. vk+2CC730 = the window
+    output class's slot 28 (+0xE0): per output, waits the frame fence [+0x98][+0xD4], records, submits, then the present batch vk+2CC9A0.
+    Second run: O3's HWND field zeroed right after the ctor (Vulkan slot 8 then doesn't list it) -- same crash, and no acquire ever on our
+    swapchain (wrapper at creation: index 0, +0xD4 0, +0xD8 0, +0xD9 1). So slot 28 runs for every entry of the window array mgr+0x61
+    whether listed or not, and an output made mid-frame reaches it without its per-frame set-up. Acquire = slot 20 (+0xA0) vk+2DE870
+    (wrapper +0x830: acquire with timeout UINT64_MAX on [+0x78][+0xD4] into +0xD0, then target set +0x838 = images[+0xD0]); its per-frame
+    caller is not found yet (not a direct call; none of the window-list loops vk+622ED0 / vk+626920 / vk+62A2A0 / vk+78E5EC call +0xA0).
+    vk+626920 = the per-frame output update: slot 9 (+0x48) on each off-screen then each window output, then slot 25 (+0xC8) true = the
+    window output removed (vk+6138A0 / vk+62A2A0). Open: where window outputs are set up each frame (before the frame callback?) --
+    the engine itself makes window outputs only at start-up.
+  - **Diag run (15:48, scope test off): the engine's acquire of its own window image** (vk+2DE8F7 / 2DE955 in slot 20) comes from
+    **vk+706C54** (`call [rax+0xA0]` on the output, inside a large per-view render routine: it also binds slot 12's target set) <- vk+25D6E4
+    <- vk+26ADCD <- vk+26E9FB <- vk+26ACCC (the job system) -- on the render job threads, ~600 times in 10 s (once a frame). So a window
+    output's image is acquired just in time by the render of one of its views; an output whose view doesn't render that frame (skipped
+    +0x92, or not in the graph) reaches slot 28's submit + present without an image. Consequences for the scope window: its view must render
+    EVERY frame it is in the window array (no every-2nd-frame skip, no "parked = skipped"), and its first frame must be one whose graph
+    already holds its view (open: whether the Vulkan graph is built before or after the frame callback).
+  - Known gaps: the scope view's AO gets the AER eye's frustum copy (vkao keys by the eye, not the view); a hidden window's surface may
+    report a 0x0 extent on some drivers (the size line shows it).
+- **Feature port: TAA history in motion (vktaa.cpp / vktaa.h / vktaa_spv.h, 2026-12-30; user: "we don't have ... the 2x-4x aa history
+  option").** analysis\vulkan\spvtool\taascan.exe: each of the 18 TemporalAA_*_ps holds one OpConstant %float 0x3CCCCCCD (0.025) used by
+  exactly one OpFMul (the motion weight; other words equal to its id are OpMemberName / OpMemberDecorate literals). `PatchMotion`: a new
+  OpConstant (0.025 x 0.5 / x 0.25) right after it, that OpFMul pointed at it, bound + 1. Modules named TemporalAA_*_ps kept (vkcore),
+  their graphics pipelines deep-copied (vkglass.cpp's CopyOf, its hold table), two twins each (2x / 4x) made on a builder thread once the
+  setting is on, vkCmdBindPipeline (graphics) binds the one for `TaaMotionHistory` (first person only). taatest.exe: 36 / 36 patches OK
+  (the new constant used by one OpFMul, the old by nothing, vkCreateShaderModule OK). Row "TAA history in motion" shown in Vulkan. Logs
+  `TAA history in motion (Vulkan): <shader> pipeline -> twins` and `(Vulkan, 10 s): ... binds swapped N`.
+- **Feature port: sun tiles, the eye's frustum (vkao.cpp family kSun / vkao_spv.h PatchSunTiles, 2026-12-30; user: "we don't have the sun
+  tile fix for light leaks").** DeferredLightingTilingGenRectList_cs (spvtool\tiles.txt): OpAccessChain cb_g_TileClassificationConsts
+  [0][0][2] (the common consts' tileIDToTileFrustum) -> OpLoad v4 -> OpVectorShuffle 0 1 (.xy) / 2 3 (.zw); dir = .xy + .zw * (tile +
+  0.5), Y negated after. The patch: OpConstant x, y + OpConstantComposite v2 before the first OpFunction, the .xy shuffle made an
+  OpCopyObject of it, bound + 3; (x, y) = suntiles.cpp's eye values (hl, -vt). vkao.cpp now runs two families (AO, sun tiles) with the
+  same per-eye keys / builder / bind swap (stereo::ViewFrustum(0), AER). suntest.exe over all 534 compute shaders: the shape matches
+  DeferredLightingTilingGenRectList_cs, ..._UseWaterTiles_cs (both taken, by name) and SkyOcclusion_FilterBakedDepthCS_cs (not taken);
+  all three patch OK, module OK. Row "Sun tiles: eye's frustum" shown in Vulkan. Logs `sun tiles (Vulkan): ...`.
+- **Feature port: the AER constant fixes -- motion vectors per eye, TAA ignores motion vectors, bent-normal history off (vkconst.cpp /
+  vkconst.h, 2026-12-30; user: "AER: motion vectors per eye ... Port this"). Built, untested in game.** How constants reach the GPU in
+  GRB_vulkan.exe (static): no push constants, no update templates, no dynamic offsets; per draw / dispatch the backend writes descriptors
+  with vkUpdateDescriptorSets (its one caller vk+2BCDC3) and binds 4 sets with vkCmdBindDescriptorSets (vk+2BCEEC / vk+2C089B; dynamic
+  offset count 0). Import slots: vkCmdCopyBuffer vk+45456B0 (5 callers), vkCmdBindDescriptorSets +45456F8, vkUpdateDescriptorSets
+  +4545768, vkMapMemory +45458A0, vkFlushMappedMemoryRanges +4545890. cb_g_Pass in SPIR-V (spvtool\spvmembers.exe on SSBC_ComputeAO_cs,
+  PassConsts): every member at its DX11 offset (@64 m_PrevViewTranslationPrecise, @512 m_PrevFrameViewProj, @576
+  m_PrevViewNoTranslationProj, @640 / @704 / @768 / @832 / @848 ...), 1312 bytes. The mod: vkAllocateMemory / vkFreeMemory /
+  vkMapMemory / vkUnmapMemory / vkBindBufferMemory / vkDestroyBuffer tracked (buffer -> memory + offset -> mapped pointer); at each
+  vkUpdateDescriptorSets (before the real call) a UNIFORM_BUFFER write whose range is 1312 / 2128 / 192 / 320 resolves to its CPU address
+  and goes to aerconst::OnUpload (the DX11 code, unchanged), once per frame and address (one block serves many draws' descriptors); a
+  non-coherent memory type gets a flush of the range (256-byte atoms). Only while one of the three settings is on. Rows shown in Vulkan.
+  Logs: `game constants (Vulkan): uniform-buffer descriptor ranges in the first 20 s` (once) and `(Vulkan, 10 s): ... handed to the AER
+  fixes N (pass / frame / TAA / bent-normal), the same block again, not in mapped memory, flushes`.
+- **Hidden-window scope, runs 3 + 4 (2026-12-30): same crash.** Run 3: O3 made in the present detour of the game's window (after its real
+  present) -- the same end-of-frame step reached O3 next, crash 5 ms later (nvoglv64+0xF36294, vk+2CD439 / vk+2CC928). Run 4: O3 given its
+  first image with the output's own acquire (slot 20 vk+2DE870, user-approved; log: acquires 0 -> 1, image 0) -- identical crash 7 ms
+  later. So the image was not the cause. vk+2CC730 per window: waits the frame fence [+0x98][+0xD4], then if neither [ctx+0x1389] nor
+  [ctx+0x1460] (ctx = [rdx+0x40]) ends + takes the context's command buffer [ctx+0x1398], begins a new one and sets [ctx+0x1460] = 1 (and
+  more per-frame flags); else the command buffer passed on is 0 (rbx = r13 = 0). The submit info (built by [rax+0x40]) is queued
+  (vk+2D64F0) and flushed by vk+2CD290 (the vkQueueSubmit at vk+2CD434 walks the queued batches at [queue+0x5B4], count u16 +0x5BE). Most
+  likely: the second window of a frame submits a NULL command buffer -> the driver's null read. GRB_vulkan.exe's backend presents one
+  window per frame; a second window output is not supported.
+- **Scope render in the top band (2026-12-30; user: "Since we strip out the top and bottom rows ...", "a fixed portion that scales with
+  game resolution"). Built, untested.** Our scope view goes on the MAIN output (last, count + 1; off by count - 1), rectangle = the
+  top-left n x n pixels, n = floor(H * min over eyes of (1 - up / halfV) / 2) - 4 -- the rows the worker's crop never submits (Quest 3 at
+  2656x2844: ~456). Scene `+0x1B4` and the main view's `+0x10` set to 4 while it is there (the UpdateMatrices helper forces a view's mode
+  to the scene's), the main rectangle made explicitly whole; both back when it leaves (3 s without aiming, setting off, no optic, stereo
+  not set up -- the set-ups need count 1). Skipped every frame update unless the scope step renders it. vkhost.cpp HandOver: the square
+  copied into a stash image inside the hand-off's command buffer (before the AER copy-back), then a second submit copies the stash into
+  the shared scope texture under its keyed mutex (refused alone). Open: which of the two views the engine renders last into the band
+  (the main view's full rectangle covers it too), the HUD over the band, AO / sun-tile copies keyed by the eye.
+- **The end-of-frame present is per swapchain WRAPPER, not per output:** vk+2CC730 (r14 = the wrapper: +0x98 frame fences by +0xD4,
+  +0xD8 the acquire flag -- the same fields slot 20 vk+2DE870 uses on [output+0x830]) is in two vtables, the window output's slot 28
+  (vk+459C5B0) and vk+459C480. So every wrapper the device knows is submitted + presented each frame; a wrapper made mid-frame (our
+  CreateOutput in the frame callback) reaches it that same frame without its per-frame set-up -- both crashes, listed or not.
+- dashboard.cpp: a scroll-bar thumb drag ends at a new press (the button-up SteamVR didn't send) or when the tab is hidden (user: all
+  input stuck on one scroll bar). stereo.cpp: in the Vulkan host the scope render runs on `kVkScopeEngineTest` alone (kScopeRender's
+  rows are hidden there; the user's was off).
+- **Feature port: HUD per eye + the AER world markers (vkhudeye.cpp / vkhudeye.h, 2026-12-30; user: "Port all the features to vulkan";
+  the verified research's DESIGN 0-9 with the reviewer's corrections). Built, untested in game.**
+  - Static facts used: the main HUD is 4 passes a frame of rp#21 (A2B10G10R10 LOAD/STORE + D32_SFLOAT_S8_UINT LOAD/STORE) straight
+    into the final image img#1767; Phoenix pipelines only, vkCmdDrawIndexed only, viewports dynamic. vk+2C0800 replays a batched pass on
+    one thread and is the only caller of vkCmdSetViewport (+2C090D) / vkCmdSetScissor (+2C0939) / the graphics vkCmdBindDescriptorSets
+    (+2C089B: firstSet 0, 4 sets) / vkCmdDrawIndexed (+2C0986). Phase 1 vk+2BC170 allocates 4 fresh sets per dirty flush and writes
+    every cbuffer slot into set 0 as binding = slot (vkUpdateDescriptorSets vk+2BCDC3). The constant ring = [[vk+599AB50]+0x40]
+    (VkBuffer [[ring]+0x30], CPU base [ring+0x10], lock xadd [ring+8]); one block per content version per frame (vk+2BBEED resets
+    the stamp). The game never destroys a render pass. Phoenix soft masks: set 0 binding 8 = SoftMaskCount @0 (16 bytes), binding 9 =
+    SoftMaskParams0..3 @0 / @128 / @256 / @384 (512 bytes; spvmembers on Phoenix_TexturedAB_ps).
+  - vkcore.cpp call-outs: a 42nd detour, vkCmdBindDescriptorSets (graphics, firstSet 0: the command buffer's set 0);
+    vkCreateGraphicsPipelines notes Phoenix_VS_* pipelines (dynamic viewport / scissor, depth / stencil test, the render pass made for;
+    one line each, an ERROR for a static one), vkDestroyPipeline forgets; vkBegin / EndCommandBuffer claim / release the buffer's slot
+    (the game's viewport, scissor, last pipeline, set 0: a fixed 1024-slot table, a thread_local one-entry cache checked by key and
+    generation, slots never ended taken back after 8 frames); vkCmdBeginRenderPass (after) recognises a HUD pass: area at 0,0, >= 512,
+    not a square < 1500, the render pass HUD-shaped (attachment 0 A2B10G10R10 LOAD + a depth one; cached per VkRenderPass from
+    `vkcore::DescribeRenderPass`); vkCmdBindPipeline (after), vkCmdSetViewport / vkCmdSetScissor (the value handed on), vkCmdDrawIndexed,
+    vkUpdateDescriptorSets (binding 8 / 9 uniform-buffer writes noted per set), vkCmdEndRenderPass (before: the game's own back). Gate:
+    `vkhudeye::Tracking()`, one relaxed load, set at each present (HUD per eye on, Vulkan host, AER, stereo, every needed detour on --
+    `vkcore::AfterApply` -> SetReady); vkCmdEndRenderPass: one thread_local load.
+  - The shift, once per frame update (keyed by `vkcore::NoteFrameUpdate`'s seq; again after 250 ms): on = HUD per eye && AER &&
+    hudeye::HudInGame && stereo::ViewFrustum(0) alternating && AerFrameEye >= 0; fx = (tx - (hl + hr) / 2) / (hr - hl) + HudOffsetX %,
+    fy = ((vb + vt) / 2 - ty) / (vt - vb) + HudOffsetY % with THIS eye's vb / vt; (tx, ty) = stereo::DroneAimView's aim (TRUE AIM),
+    fx = 2 when it is behind; dx = fx W, dy = fy H of the render area. Applied while a shiftable Phoenix pipeline is bound and the game's
+    viewport is the render area +/- 2 px: viewport x / y += (dx, dy) (fractional), scissor + lround, clamped to the area, through the
+    real functions. A non-Phoenix bind and the pass's end put the game's own back. Frame keeps Tracking on while a HUD pass is open.
+  - Soft masks: a shifted vkCmdDrawIndexed -> the slot's set 0 -> its binding 8 / 9 writes this frame -> the block's CPU address
+    (`vkconst::Resolve`, factored out of vkconst's OnUpdateDescriptorSets; checked against the ring's own pointer, which also stands in
+    when vkconst doesn't know the buffer; the two disagreeing -> nothing written) -> SoftMaskCount (read once a frame per block) > 0 ->
+    the binding-9 block, once a frame (dedupe by address): z -= x dx + y dy on all 16 rows (Params0 / Params1), guarded reads / writes,
+    `vkconst::FlushIfNonCoherent` (none expected: both censuses show 0 flushes).
+  - aermark.cpp: AerShifting / DroneShiftNdc are vkhudeye's in the Vulkan host (on for the newest frame update and a HUD pass shifted in
+    the last 500 ms; the drone part on demand); `want` in AER = kAerMarkerFix && (!VulkanHost || vkhudeye::Ready()); two views stay
+    masked in Vulkan. Rows "HUD placed per eye" and "AER: correct world markers per eye" shown in Vulkan; "HUD distance" stays hidden.
+    hudeye.cpp gained only `HudInGame()`.
+  - Logs: `hud per eye (Vulkan): ready ...` / `NOT available ... detour(s) off: ...`; one line per Phoenix pipeline made (48); `a
+    HUD-shaped render pass rp#N: RGB10A2 load/store + D32FS8 load/store (handle) -- first seen WxH at 0,0 (the swapchain WxH)`; `on,
+    alternating eye (left eye +x%, right eye -x% of the eye's width; y% of its height; infinity (as two views))` / `off (why)`; the 5 s
+    counts (HUD passes / frames, shifted left / right, draws shifted, left alone, non-Phoenix and static-Phoenix binds, Phoenix in other
+    frame-sized passes on 1 frame in 32, slots); the soft masks' 5 s line; the AER eye check (the record-time eye against
+    taa::AerRenderEye every 8th HUD pass, and against the presented stamp). Dashboard note `on (Vulkan): N HUD draws shifted per eye (5 s)`.
+  - Expected live: `vulkan core: 42 of 42`; ~4 HUD passes a frame, left / right balanced, 0 non-Phoenix; the on line as DX11's (+12.1 /
+    -12.1 / -9.7 at the user's headset); soft masks remapped > 0 with the objective tracker up and 0 not in mapped memory; the eye check
+    100%; `AER markers: widget .. hooked`, then `moved` with 0 `left`.
+  - Open (live): Phoenix scissors dynamic (the creation lines); the HUD pass's shape with NV / thermal (the "Phoenix in other frame-sized
+    passes" count); the ADS reticle layer (DX11's non-indexed HUD layer: none in either census -- it would stay unshifted); vkconst's
+    resolver live; the top-band scope placement under the shifted HUD; the in-place remap is seen by any other draw of the same block
+    (the scope view's HUD pass -- captured before it). analysis\vulkan\module_gating.md 2.3 / 2.4 and feature_port_plan.md still say
+    aermark off in Vulkan (outside this worktree: not edited).
+- **Feature port: night vision -- the vision, NV only through the lenses, the thermal look (vknvg.cpp / vknvg.h / vknvg_spv.h,
+  2026-12-30; user: "Port all the features to vulkan"; the verified research scratchpad overnight\research_nvg.md DESIGN 0-2 -- its
+  Phase 3, the lens cut, NOT built). Built, offline-tested, untested in game.**
+  - Static facts used: the lighting pass is one 3-vertex draw of `PassThrough_vs | HDRLighting_<variant>_ps` in a render pass whose only
+    attachment is the final RGB10A2 image (census 1 cb #32 rp#10, census 2 cb #176 rp#8: viewport / scissor 0,0 2900x3104 set inside the
+    pass before the bind; our scope view's is 404x404). The engine container has 17 HDRLighting* / HDRDisplay* fragment shaders (SPIR-V
+    1.0, entry `ShadePixel`, FragCoord in the interface, no first-block OpVariables, 15 with an OpPhi naming the entry block) and 8
+    DepthRangeBlur_ThermalVertical_*. NV / VIG / plain / THERMAL / GammaOnly declare the same descriptors; HDRLighting_LUT / _VIG_LUT add
+    t_FilmLUT / t_FilmLUTTOD at set 1 bindings 3 / 4 (the HDRDisplay_ LUT variants declare none).
+  - PHASE 0, THE VISION (nvg.cpp / game.cpp / stereo.cpp): vkcore's vkCreateGraphicsPipelines detour hands every pipeline whose fragment
+    shader the container names HDRLighting* / HDRDisplay_* / DepthRangeBlur_ThermalVertical_* to `vknvg::NotePipeline` (after its object
+    lock): the lighting ones go into a lock-free table (pipeline -> variant, open addressing, tombstones; written under vknvg's mutex) and
+    vkCmdBindPipeline's `vknvg::ForBind` (only inside a watched pass, below) calls `nvg::NoteLightingVariantVk` -- OnLightingDraw's NV /
+    thermal ticks, the family's last normal variant and the per-frame counts, never gradelog -- so `nvg::NightVisionOn` / `ThermalOn` and
+    game.cpp `VisionMode` work in GRB_vulkan.exe (before: always "off", the NVG grab planned off -> NV every time and ran out its budget).
+    stereo.cpp reads the main view's +0x98 (never writes it) in the Vulkan host: set in the last 10 frames = `settings::gThermalViewVk`,
+    VisionMode's third thermal source (gThermalWanted keeps its DX11 meaning, the faked fill). `nvg::OnDpad` -> `vknvg::RequestLearn` in
+    the Vulkan host (a no-op said once: culltrace's learning needs the D3D11 device and the cut isn't ported). `nvg::NormalVariant` (the
+    variant NormalFor picks; the vignette-off plain twin only in GRB.exe -- Vignette is D3D11-only, the user has Vignette=0).
+    `nvg::FrameVk` (vknvg::Frame): nvg::Frame's night-vision lines minus D3D11 (lighting binds per frame on change, "on" every 5 s, the
+    d-pad line).
+  - INTERIM 1e, "NVG: hide the goggles while night vision is on" (`NvgHideGogglesVk`, Vulkan host only, DEFAULT OFF; note "Vulkan
+    interim: NV through the lenses needs it" while off): game.cpp MeshHideStep hides the NVG's pieces (p.inNvgSet) through the learning
+    blink's path (component +0x58 |= 4) while VisionMode() != 0 in first person; a line + the row's note at each change. (2026-12-31, the
+    review: the split below now needs it on -- it stands in for the lens holes DX11's split always has, nvgcut.cpp g_made.)
+  - PHASE 1, NV ONLY THROUGH THE LENSES (DX11 nvgcut.cpp LensSplitDraw by pipeline twins -- no stencil in that pass):
+    - Each NV lighting pipeline's create info deep-copied at creation (vktaa.cpp's CopyOf; its modules and layout held in vkglass's hold
+      table, so the game's destroys are deferred). A builder thread (250 ms / notify; one twin at a time, the lock let go; the REAL create
+      functions; retired twins destroyed 2 s later) makes: NormFull = the family's normal variant (`nvg::NormalVariant`; one that
+      `spv::CanStandIn` the NV shader -- same set / binding / type / count, inputs, outputs -- else its non-LUT twin) in the NV pipeline's
+      create info (pName = its entry); NVin[eye] = the NV shader with P1 kill-outside for that eye's circle; NormOut[eye] = the normal
+      variant P1 kill-inside, only when the NV pipeline's attachment 0 blends. Words from the container (`vkcore::ContainerWords`: the
+      mapped blob, identical to the game's module).
+    - P1 (vknvg_spv.h `PatchLensKill`): a block prepended to the entry function (the old entry block -- named by an OpPhi -- becomes the
+      selection's merge, untouched): FragCoord load, dx = (x - cx) * invSx, dy = y - cy, d2 = dx^2 + dy^2 (NoContraction on all six float
+      ops), `OpFOrdGreaterThanEqual` (kill outside) / `OpFOrdLessThan` (kill inside) d2 r^2, OpSelectionMerge + OpBranchConditional -> an
+      OpKill block. First-block OpVariables moved into it; FragCoord / OpTypeBool added when missing (pointer type, BuiltIn decoration,
+      interface entry); bound + 16; re-walked as a check.
+    - The circles (present thread, `vknvg::Frame`): DX11 FillCircle / CircleVSA for the main lighting pass's W x H at 0,0 (recorded at
+      its draws; AER: no trims) -- centre (W (0.5 + X %), H (0.5 - Y %)), r = R % of H, sx = (W / (hr - hl)) / (H / (vt - vb)) for a
+      full-frame eye -- per EYE from lens (eye ^ "Swap the lens eyes"), the active NVG profile's rows; rounded to 1/64 px and 1/4096.
+      A change = a new want generation: NVin rebuilt, the old one served until replaced; NV through the lenses off retires them all.
+      (2026-12-31, the review: a blending pipeline's NormOut[eye] is also made again when the family's normal variant changes --
+      NvRec::outNormal; before, only NormFull followed it and the old variant stayed around the lens.)
+    - The split (vkcore's vkCmdDraw detour, `vknvg::DrawArmed` = one thread_local compare): armed at each present (`vknvg::Armed`, one
+      relaxed load in the vkCmdSetViewport / SetScissor call-outs) = every needed detour on && "Night vision only through the lenses" &&
+      "Lens holes in the goggles" && "NVG: hide the goggles while night vision is on" (2026-12-31, the review: with the shipped defaults --
+      the lens view and the cut on, the hide off -- the split armed in every session and NV was the goggles' tubes in the circles and
+      night-dark lighting around them; now the game's full-screen NV unless the hide is on) && a lens on && an NVG worn (gNvgModelKey) &&
+      stereo && AER. While armed those call-outs keep this thread's command buffer's viewport / scissor, a watched pass's begin its render
+      area, and a lighting bind sets it as the thread's draw buffer (cleared by another bind in it, at the pass's end, and at vkBegin /
+      vkEndCommandBuffer). At the draw of an NV pipeline in the MAIN lighting pass (at 0,0, sides
+      >= 1024, not a square < 1500, not vkscope::CaptureSize, the game's viewport the whole area +/- 2 px) with stereo::AerFrameEye()
+      (record time, Vulkan lag 0): this eye's lens on -> bind NormFull (NormOut when blending), draw, scissor narrowed to the circle's box
+      inside the game's scissor (dynamic scissor known), bind NVin[eye], draw, the game's scissor back, the game's bound pipeline back;
+      this eye's lens off and the other's on -> NormFull, draw, the game's back (DX11's AER rule); else the game's draw. All through the
+      real functions (the census keeps the game's draw). AER eye check: taa::AerRenderEye at each split.
+  - PHASE 2, THE THERMAL LOOK ("Thermal look" `ThermalMode`): each DepthRangeBlur_ThermalVertical_* pipeline copied; once a look is
+    asked, two twins (white / black hot) made; `vknvg::ForBind` binds the one asked for. P2 (`PatchThermalLook`): by meaning -- the
+    OpBranchConditional on cb_g_Frame[0][27] != 0 (OpName, the access chain's int constants, OpLoad, a != 0 compare) whose TRUE arm
+    reaches (CFG, before its merge) the OpBranchConditional on cb_g_BlendingConsts[0][2][1] != 0 and its FALSE arm doesn't, that one's
+    TRUE target holding an OpFSub (1.0, x): the first branch's targets swapped; the second's condition = the first's (false in that arm),
+    black hot also swaps its targets. Exactly one site of each; no new ids.
+  - THE WATCHED PASSES (2026-12-31, the review: `vknvg::ForBind` ran on EVERY graphics vkCmdBindPipeline -- a multiply-hash, the table's
+    acquire load(s), a thread_local compare; ~1,300 binds a frame in census 2 -- against the hard rule's one load outside a feature's
+    active case): a pipeline only draws in a render pass compatible with the one it was made for, and the game binds its lighting
+    pipeline inside its pass (census 1 / 2: 0 of 1953 / 2563 graphics binds outside a render pass). `vknvg::NotePipeline` adds each
+    lighting / thermal pipeline's render pass KIND (vkcore::DescribeRenderPass's attachment count + attachments 0 / 1's formats --
+    coarser than compatibility, so a compatible pass is always the same kind) to a 16-entry set (one line per new kind);
+    vkCmdBeginRenderPass (gate `vknvg::Ready()`, one relaxed load) looks the pass's kind up in a per-VkRenderPass cache (256 slots; the
+    game never destroys a render pass) and, when watched, sets the thread_local `t_passCb`; vkCmdBindPipeline calls ForBind only when
+    `vknvg::BindWatched(cb)` (one thread_local compare); vkCmdEndRenderPass / vkBegin / vkEndCommandBuffer clear it (and the draw
+    buffer). THE CHECK: 1 frame in 32 every pass's binds are looked up; a lighting / thermal bind in an unwatched pass is counted and
+    logged (8 ERROR lines) and never acted on. Cost now: binds outside the watched kinds one thread_local compare; each pass begin one
+    cache probe (~230 a frame) while the vision's detours are on.
+  - Rows shown in Vulkan (settings.cpp Direct3D11OnlyRow): "Night vision only through the lenses" (its note now the buffer
+    `gNvgLensViewNote`: the 10 s split count there), "Lens holes in the goggles" (note: no holes yet -- the switch gates the split),
+    "Swap the lens eyes", the "NVG profile" group, "Thermal look"; new "NVG: hide the goggles while night vision is on" (Vulkan only).
+    Still hidden: Lens Only Thermal(Faked), Thermal: cool your own body + its rows, Lens stencil bit, the learning rows, Vignette.
+  - vkcore.cpp: a ContainerWords accessor (name -> blob, kept at BuildIndex); call-outs in vkCreateGraphicsPipelines, vkDestroyPipeline,
+    vkBegin / vkEndCommandBuffer, vkCmdBeginRenderPass (after), vkCmdEndRenderPass (before; 2026-12-31), vkCmdBindPipeline (ForBind after
+    vkglass / vktaa, only while BindWatched), vkCmdSetViewport / SetScissor (the game's values), vkCmdDraw; SetRealFns; readiness in
+    AfterApply (detection: shader create / destroy, pipeline create / destroy, layout destroy, bind, and since 2026-12-31 render pass
+    create, render pass begin / end; split also: command buffer begin / end, viewport, scissor, draw); vknvg::Frame in OnPresent. No new
+    detour (still 42).
+  - Offline: src\tests\nvgtest.cpp (build_nvgtest.ps1: DXC test shaders, the game's container, a standalone device) -- P1 on all 17
+    lighting shaders in both senses (descriptors / interface unchanged), CanStandIn's matrix, P2 on all 8 thermal shaders (exactly the
+    3 / 5 expected words changed), 75 modules + pipelines (originals and patches; PassThrough_vs, an RGB10A2 colour pass) and 28 stand-ins
+    in the NV pipeline's own layout made on the RTX 4090; on the GPU the kill's pixels match the CPU test exactly, both senses exactly
+    complementary (an ellipse, FragCoord used / added, an OpPhi on the entry block, a moved first-block variable). A scratch harness also
+    drove the real vknvg.cpp (stubs for its neighbours, the real driver for the twins) through census-like lighting passes: the split's
+    call sequence, the circles, the swap, the mono / both-off / scope / no-eye / unseen-viewport cases, the LUT fallback, the blending
+    pair, the thermal twins, ForgetPipeline -- all as designed. (2026-12-31, the review's fixes, the same harness through vkcore's gated
+    call-outs: the shipped defaults not armed -- the vision still detected; armed with the hide on; a compatible render pass object
+    watched, the HUD's kind not, the kinds cached; the sampled check counts and logs a lighting bind in an unwatched pass and acts on
+    nothing; a blending pipeline's NormOut made again from the new normal variant -- it had failed before the fix; all pass.)
+  - Logs: `night vision (Vulkan): ready ...` / `NOT available ... detour(s) off`; one line per lighting pipeline made (48: layout, render
+    pass, blend, dynamic viewport / scissor -- made at load or on first use, by its time); `nv through the lenses (Vulkan): <NV> pipeline
+    -- its normal twin from <variant>` / `-- the left / right eye's lens twin: circle centre, radius, x wide`; `nv through the lenses
+    (Vulkan, 10 s): armed|why; N NV lighting draws -- split left / right (scissored, circle off the image), the normal lighting over the
+    whole eye; the game's own: twins not ready, no AER eye, the pass not seen whole, both lenses off, scope / not frame-sized; NV pipelines,
+    twins made / failed; normal twin; circles; AER eye check a of b; d-pad learn asks`; `thermal look (Vulkan): <shader> pipeline -> white
+    hot, black hot` and its 10 s line; `thermal (Vulkan): the main view's thermal flag (+0x98, read only) set / clear`; `night vision
+    (Vulkan): lighting pass this frame (pipeline binds): ...` / `night vision on, N NV lighting pass(es)` / `d-pad right pressed: ...`;
+    `mesh hide: the NVG's N piece(s) hidden -- the vision is on ...`. (2026-12-31) `night vision (Vulkan): binds watched in render passes
+    like rp#N (A attachment(s): F0, F1) -- <shader>'s ...`; ERROR `... a lighting / thermal pass pipeline pipe#N bound in rp#M ... its
+    binds there aren't watched`; `night vision (Vulkan, 10 s): binds looked up only in the render passes ... (K kind(s)): P passes, B
+    binds looked up (lighting L, thermal T); outside them E ...` (the first minute, then when E > 0).
+  - Open (live, the NV census): the NV pipeline names / variants and whether they're made at load (the creation lines' time); their
+    blend state (the pair only if they blend); any NV-only pass; whether NV draws in the scope view's pass too (left alone: full NV); the
+    record-time eye (the AER eye check; else the research's GPU-time eye pick by m_ProjMatrix's x off-centre sign -- not built); t_Bloom's
+    mips (the kill at the shader's start leaves implicit-LOD derivatives undefined only in quads on the circle's edge). For the user
+    (2026-12-31): the split's new gate on "NVG: hide the goggles while night vision is on" (not in the research's gate list -- the
+    review's fix for the defaults); the watched passes' 10 s line (kinds, binds looked up, any lighting / thermal bind outside them).
+
+### Vulkan: the wrist screen's game HUD (vkhudcap) (2026-12-31; user: "Port it"; branch feature/vk-hudcap; built, untested in game)
+
+The wrist screen's game-HUD pages (hudcap.cpp, Direct3D 11 only until now) in GRB_vulkan.exe. Spec: analysis\vulkan\hudcap_design.md.
+hudcap.cpp's game side is unchanged but for two GameFrame gates and the API-free Vulkan entry points (VkHudDraw / VkPlan / VkNotePass /
+VkPresent / VkPublish / DecorRects); everything Vulkan is in vkhudcap.cpp / vkhudcap.h. Nothing written into the game's image, no game
+call: vulkan-1.dll export detours (vkcore) and the mod's own driver pointers only.
+
+- **Facts it rests on (static; verify_drawargs.md / verify_spirv.md):**
+  - Every HUD draw is recorded by vk+2C0800: vkCmdDrawIndexed (indexCount, firstIndex, vertexOffset) = the render-list command's
+    (+0x84, +0x90, +0x8C) unchanged (vk+3EE3E0D DrawCommand -> Phoenix interface slot +0x40 vk+B31570 -> DrawIndexed vk+2C9250, type 7);
+    instances 1 / 0; VB and IB bound at offset 0 (types 2 / 3 in the flush vk+2BC170), IB UINT16. The drawn list is [renderer+0x148] =
+    [core+0x1D0].
+  - Each Phoenix Render (vk+3EE4890) DISCARD-renames its VB / IB (Unmap vk+4936B0 -> rename vk+2D70E0 -> pooled inner from vk+2BA290; one
+    VkBuffer per inner, vkCreateBuffer at vk+2C4FD4; inners reusable 2 presents later, drain vk+2DBFE0). So a run boundary = a new VkBuffer
+    handle (or start = base = 0), and nothing is keyed by VkBuffer across frames (DX11's VbEntry learning does not run here).
+  - The HUD pass: rp#21 (A2B10G10R10 LOAD/STORE + D32_SFLOAT_S8_UINT LOAD/STORE), 2-4 a frame in one primary command buffer, between them
+    clear-only rp#28 (D32S8 only) starting stencil-mask scopes; Phoenix pipelines only, dynamic viewport / scissor; the scope view's square
+    HUD pass excluded. Only vkCreateRenderPass (never 2); render passes never destroyed.
+  - Set 0 = uniform buffers by HLSL register: b1 cb_g_Frame, b5 Phoenix_ConstantBuffer, b6 DistanceField (64 B; Gradient = float 13,
+    byte 52), b8 SoftMaskCount (range 16), b9 SoftMaskParams (512 B: rows 0-15 = Params0 / Params1 [8] as (a, b, c, w), u = a x + b y + c
+    on FragCoord); set 1 textures, set 2 samplers. Only the 12 Textured* pixel shaders read b8 / b9; DistanceField* and LayersBlend b6.
+  - vkhudeye's STEP B patches b9 rows 0-15 IN PLACE at record time (c -= a dx + b dy, once per block a frame).
+- **Record time (vkcore call-outs, gate `vkhudcap::Tracking()` = one relaxed load, set each present = ready && hudcap::Active()):**
+  - Creation (always): vkCreateRenderPass -> a HUD-shaped one (attachment 0 A2B10G10R10 LOAD, 1 a depth format, 1 subpass, no pNext)
+    deep-copied (flags, attachments, the subpass's references, dependencies) into a 16-entry lock-free table; vkCreateGraphicsPipelines ->
+    each Phoenix pipeline (vkhudeye's PhoenixInfo, now with `layout`) into a lock-free table: layout, family (Textured* soft mask / 
+    DistanceField* + LayersBlend distance field / plain), dynamic viewport + scissor, depth / stencil flags, names; vkDestroyPipeline
+    forgets; NEW vkCreatePipelineLayout -> layout -> pSetLayouts[0]; vkDestroyPipelineLayout forgets (before vkglass's deferral).
+  - Per command buffer (vkhudeye's CbSlot pattern: 1024 fixed slots, a thread_local one-entry cache checked by key + generation, claimed at
+    vkBeginCommandBuffer while tracking, released at vkEndCommandBuffer, never-ended ones taken back after 8 presents): the game's bound
+    Phoenix pipeline, the last graphics vkCmdBindDescriptorSets (layout, sets 0-3, dynamic offsets), NEW vkCmdBindVertexBuffers (binding 0)
+    / vkCmdBindIndexBuffer, the GAME's viewport (before vkhudeye moves it), the HUD pass (vkCmdBeginRenderPass after the real call and
+    vkhudeye's: a copied render pass, area at 0,0, >= 512, not a square < 1500; a clear-only depth / stencil pass after one = a mask-scope
+    marker + its stencil clear value; vkCmdEndRenderPass before vkhudeye's), the run split and the draw records (16 pooled buffers of 1024).
+  - vkCmdDrawIndexed (after vkhudeye::BeforeDrawIndexed, before the real call): in a HUD pass, a Phoenix pipeline, count > 0, the game's
+    viewport the whole area +/- 2 px, the resources made -> run split, a DrawRec (pipeline, sets, VB / IB, args, marker, run, the set-0
+    blocks' CPU addresses for its family resolved NOW), then `hudcap::VkHudDraw(cb, run, k, ...)` -- true = the real draw is skipped (the
+    element is on the wrist page; the census keeps the game's draw).
+  - vkUpdateDescriptorSets (after vkhudeye's): uniform-buffer writes of binding 6 (64) / 8 (16) / 9 (512) at array element 0 noted per set
+    in a fixed 8192-entry open-addressing table with frame stamps under one leaf mutex (older frames' entries are empty; lookups accept this
+    frame's and the one before's); the block's CPU address = vkconst::Resolve checked against the constant ring's own pointer (vkhudeye's
+    Locate, copied).
+- **vkEndCommandBuffer (before vkhudeye's and the real end): the redraw.** The cb's steps -> `hudcap::VkPlan` (whole-run hash match, the
+  wanted page's members and mapping: the page rect scaled into the 2x content area 16,16 2016x1076, within the device's viewport limits).
+  A frame slot (4: descriptor pool of 256 sets, a host-coherent persistently mapped constant ring, a fence; Free / Recorded / Submitted /
+  Orphan under a leaf mutex; a submitted one reused only once its fence polls signalled -- and, when its cb was not begun ONE_TIME_SUBMIT,
+  once that cb has been begun again (no execution of it pending; the first-redraw line logs the begin flags) -- never waited; none free =
+  that frame's redraw skipped). Per member draw a set-0 twin: soft mask -> b8's count > 0: b9's 512 B read, vkhudeye's move added back
+  (`vkhudeye::BlockShift`, asked at the draw, right after vkhudeye's BeforeDrawIndexed; not moved then: asked again before and after
+  the read), rows 0-15 remapped (a / s, b / s, c - (a vx + b vy) / s), copies of b1 / b5 /
+  b8 + a write of b9 into the ring; distance field -> b6 read, f[13] /= s, copies of b1 / b5 + b6; else the game's set 0 (also when no
+  layout / unresolved / no room; counted). Then into the GAME's command buffer, through CaptureFns: panel + depth UNDEFINED -> attachment
+  layouts, our render pass (the HUD pass's copy with only load / store ops and layouts changed: compatible with every Phoenix pipeline)
+  cleared to the plate (10,12,16)/255, depth 1, the first member's stencil value; viewport (vx, vy, vw, vh) + the content-area scissor; per
+  draw a stencil clear at each new mask scope, pipeline / sets (set 0 or its twin) / VB / IB when changed, vkCmdDrawIndexed; end; panel ->
+  TRANSFER_SRC; `hudcap::VkNotePass(page)`. Draws of pipelines without a dynamic viewport and scissor are left out (logged once).
+- **vkQueueSubmit (after the real call, gate: a Recorded slot exists):** a submit holding a Recorded slot's command buffer -> an empty
+  vkQueueSubmit(queue, 0, null, slot fence) on that queue (inside the game's call); the queue remembered. Refused -> Orphan, fenced at a
+  later present on that queue. A Recorded slot whose cb is begun again -> Free (that recording is never executed); not submitted within
+  120 presents -> Free (logged).
+- **Present (vkhost HookedQueuePresent, right after HandOver, every present, family from QueueFamilyOf):** the first call: readiness =
+  every needed detour (vkcore's kHudCapNeeds) && `DeviceInfo::captureFns` (the new CaptureFns table, loaded with the real
+  vkGetDeviceProcAddr but NOT fed into handOff) && handOff; limits (`DeviceInfo::limits`); `settings::gVkHudCapReady`. Then
+  `hudcap::VkPresent`, Tracking, the resources once (panel 2048x1152 in the HUD pass's colour format, its depth / stencil, the redraw pass
+  + framebuffer, the decoration pass (LOAD, COLOR_ATTACHMENT_OPTIMAL) + framebuffer, the 4 frame slots, the hand-off's pool / 2 command
+  buffers / 2 fences, the shared texture: vr::SlotDeviceForVk -> R8G8B8A8 1024x576 SHADER_RESOURCE MISC_SHARED_KEYEDMUTEX -> KMT handle ->
+  vr::ImportSharedTextureVk; all kept for the session), then the hand-off when a page is wanted: skipped if the HUD cb went to another
+  queue or the last hand-off's fence hasn't signalled; panel (TRANSFER_SRC when fresh, else UNDEFINED) -> attachment, the plate when not
+  fresh, `hudcap::DecorRects` doubled (vkCmdClearAttachments), -> TRANSFER_SRC; the shared image acquired from EXTERNAL, a LINEAR 2:1 blit,
+  released to EXTERNAL GENERAL; one submit with ONE keyed memory (acquire 0 timeout 0 / release 1); success -> `hudcap::VkPublish`;
+  refused -> the fence re-made signalled (BandToShare's way).
+- **Other changes:** vkcore: 45 detours (vkCmdBindVertexBuffers, vkCmdBindIndexBuffer, vkCreatePipelineLayout added -- expected live
+  `vulkan core: 45 of 45`); vkhudeye: PhoenixInfo.layout, g_seen a map with the move written (SeenShift: Shift was taken) + BlockShift;
+  vkshared.h: DeviceInfo::limits, BPVR_VK_CAPTURE_FNS / CaptureFns cfn / captureFns; build.ps1: vkhudcap.cpp.
+- **Logs:** `vulkan HUD capture: ready ...` / `NOT ready this session (...)`; `HUD-shaped render pass <h> copied -- attachments, subpass
+  refs, dependencies`; `resources made -- ... the shared texture ... handle`; `the first redraw went in on queue ...`; once per pipeline
+  redrawn (shaders, family, depth / stencil); the 10 s line (command buffers tracked, HUD passes, markers, draws / frame, hidden, HUD cbs,
+  runs, members, redraws, twins mask / df, shifts undone, the game's set 0 reasons, slots busy / dropped / fenced / orphans, hand-offs ok
+  fresh / plate, busy, refused, other queue, s, page); hudcap's own one-time run / element dump and 10 s lines.
+- **Open (live):** the HUD cb's queue = the present queue (the first-redraw line vs the present line); the matching (the dump); the
+  engine's set-0 layout holds b1 / b5 / b8 / b9 / b6 as the copies assume; rp#21's dependencies / pNext (the copy line); the HUD cb's
+  begin flags (the first-redraw line); whether the engine destroys set-0 VkDescriptorSetLayouts early (not watched: "no set-0 layout" /
+  "allocation refused" counts); PlaneDriller / Video shaders in captured elements (not remapped, as in DX11); a multi-GPU machine (vrhud's
+  default-adapter device vs the slot device's LUID).
+- **Review fixes (2026-12-31):** runs ambiguous between pages keep last plan's element at that run index when it is a candidate (hudcap
+  VkPlan; still ambiguous from the start = unresolved); no draw is hidden from the eyes before the first hand-off went in; the capture
+  turns itself off (vrhud back on the mod's pages) after 60 presents running of hand-offs skipped for another queue, or 30 s of tracked
+  play without the HUD pass's resources; cb slots holding a draw buffer are never reclaimed by age.
+### NVG lens cut in the Vulkan host (2026-12-31; branch feature/vk-nvg-lens; built, offline-tested, untested in game)
+User: "start the nvg work". Design: analysis\vulkan\nvg_lenscut_design.md (research_nvg.md section 4, design 3b-A, adjusted by the NV-on /
+NV-off censuses of 2026-12-31). New: src\dll\vknvgcut.cpp / .h, vknvgcut_spv.h, vknvgcut_cs_spv.h (generated), shaders\nvg_cut_vk.hlsl +
+build_nvg_cut_vk.ps1, src\tests\nvgcuttest.cpp + build_nvgcuttest.ps1. The DX11 feature (nvgcut.cpp / culltrace.cpp) is untouched.
+- Census facts (nvg_bpvr_vkcensus_2 NV on / nvoff_bpvr_vkcensus_1): `HDRLighting_NV_ps` (pipe#1165) and `HDRLighting_THERMAL_ps` are made on
+  FIRST USE (13 ms after the d-pad tap), blend off, the lighting render pass rp#8, but a different pipeline LAYOUT from the VIG pipeline's; no
+  NV-only pass. Every forge `vkCmdDrawIndexedIndirect` follows a ClusteredInstanceCulling* / IndexedInstanceCulling* /
+  FillBatchInstanceBuffer* dispatch in its own command buffer (exceptions: GPUGrass*, Terrain*, WorldParticles*, Wire_*); indirect calls
+  are multi-draw. Forge indirect draws per frame: rp#25 (G-buffer, 2900x3104) 223 calls / 4,076 draws, rp#24 (depth, mostly no fragment
+  shader) 58, rp#43 104, rp#13 53, shadow cascades rp#20 2048x2048 ~550. Render areas don't follow attachments (rp#13: 2900x3104 over a
+  128x128 D16) -> an eye pass = render area at 0,0 == the swapchain extent. The culling writes `g_BatchRenderIndirect` /
+  `g_BatchIndirectOut` as RWBuffer<uint> (UniformConstant) -> the args buffers are STORAGE TEXEL buffers.
+- vkcore.cpp: 43rd detour vkCreateBuffer (`HCreateBuffer`: indirect buffers' size + usage); call-outs marked NVGCUT in vkCreateShaderModule
+  (forge modules' words kept while alive), vkDestroyShaderModule, vkCreateGraphicsPipelines (forge pipelines' create info copied; layout
+  held via vkglass::HoldObject), vkCreateComputePipelines (culling pipelines by name), vkDestroyPipeline, vkDestroyBuffer,
+  vkBegin/EndCommandBuffer, vkCmdBeginRenderPass (before the real call: eye-pass test + slot pass), vkCmdEndRenderPass (after: the learning
+  gather), vkCmdBindPipeline (after: game + bound handles), vkCmdBindDescriptorSets (compute: recorded for replay), vkCmdDispatch /
+  DispatchIndirect (culling -> dirty), vkCmdDrawIndexedIndirect (after: the mirror draw), vkCmdDrawIndexed (a learnt direct part: its kill
+  twin instead), OnPresent (`vknvgcut::Frame`), AfterApply (`SetReady`, 18 detours needed). Every recording call-out: one thread_local
+  compare when the command buffer isn't tracked; vkBeginCommandBuffer one relaxed load while nothing is engaged.
+- vkhost.cpp: `DeviceProc(name)` (the real vkGetDeviceProcAddr; vknvgcut's own function table, DeviceFns untouched) and
+  `vknvgcut::NoteFrameSize` at each present. vknvg.cpp: `LensCircle` (the NV split's circle maths, shared), `RequestLearn` -> the cut's
+  learning (+1.5 s), the split armed with the hide OR `vknvgcut::Holes()`, its gNvgCutNote write removed. game.cpp: the vision hide yields
+  to `gNvgCutVk` and `gNvgLearning`. settings.cpp: NvgLearn / NvgLearnNow shown in Vulkan. settings.h: `gNvgCutVk`.
+- LEARNING (d-pad right +1.5 s, or "Learn the NVG's parts now"; only an NVG without parts this session unless forced): DX11's 19 frames,
+  blink 7-12 by gNvgForceHide, votes >= 4/5 shown, >= 3/4 after, <= 1/6 hidden. A command buffer latches the learn frame at its begin. In
+  an eye pass each indirect call is noted (buffer, offset, drawCount, stride, game pipeline); after the pass `GatherCS` copies each slot's 5
+  words into a host-visible (cached) readback (pre-filled 0xFFFFFFFF = not written), the list in a host-coherent aux buffer written at
+  record time; direct drawIndexed (indexCount, firstIndex, pipeline) noted on the CPU. Read 10 presents after frame 18 (no fence waits).
+  Result per NVG model: indirect + direct parts, the two most-voted args buffers (each needs texel usage and ONE stride / phase over its
+  calls, else dropped), the goggle pipelines (those that drew learnt parts).
+- THE CUT: a snapshot {cut buffers + mirrors + descriptor sets, parts, direct parts, kill twins} published at the present (64-slot ring,
+  parts tables in aux per slot), latched per command buffer at its begin. SLOT PASS at a render pass begin after a culling dispatch in that
+  command buffer: barrier, the mirror zero-filled during its first 8 frames, `SlotsCS` per cut buffer (match -> moved, game instances 0,
+  stamped with this recording's number; 0 instances -> kept only if this recording moved it, else emptied; other -> emptied), barrier,
+  the game's compute pipeline + compute descriptor-set binds replayed. MIRROR DRAW after each cut-buffer indirect draw in a command buffer
+  whose slot pass ran: eye pass -> the bound pipeline's kill twin for stereo::AerFrameEye() then the bound handle again; other views ->
+  as bound (whole goggles). KILL TWINS (builder thread, driver pointers, retired 2 s late): the goggle pipeline's copy with the vertex
+  words re-made and the fragment shader = vknvg_spv.h's kill-inside prologue (`GoggleKill`), EarlyFragmentTests stripped; a depth-only
+  pipeline gets the generated FragCoord-only module + the prologue. Circles = vknvg::LensCircle at the eye size.
+- Safety: missing detours / device functions / our objects / texel usage / a usable stride -> off with one line; a compute bind that can't
+  be replayed -> no more compute of ours in that command buffer; cut buffers destroyed -> no slot pass / mirror draw on them at once.
+  Stale: no slot moved for 1.5 s while on -> the next d-pad press learns again (DX11's snapshot relocation not ported).
+- Offline (nvgcuttest, RTX 4090): SlotsCS stride 5 and 8 / phase 3 against a CPU model incl. stamps; GatherCS; a material twin
+  ([earlydepthstencil], OpPhi) and a depth-only twin drawn: colour and depth written nowhere inside the circle, everywhere outside.
+- Logs: `nvg lens cut (Vulkan): ready ...` / `NOT available ... detour(s) off`; `... our objects made ...` / ERROR `... couldn't be made`;
+  `... args buffer X (N B, usage 0x..): our R32_UINT texel view made | NO storage-texel usage`; `nvg learn (Vulkan): started ...`;
+  `nvg learn (Vulkan): model K: N indirect part(s) [...], M direct part(s) [...]; args slots read per frame ...; parts per frame ...; args
+  buffers: X (votes; cut | NOT usable ...); P goggle pipeline(s)`; `... mirror of args buffer X made -- S slots of W words (phase P)`;
+  `... goggle pipeline X (...) -- the left / right eye's kill twin: circle ...`; `nvg lens cut (Vulkan): on|off -- C cut buffer(s), parts,
+  kill twins a of b made (f failed), eye image WxH`; the 10 s line (slot passes, fills, goggle draws cut indirect / direct, whole in other
+  views, whole for want of a twin / an AER eye / a slot pass, moved slots, twins, gathers, command buffers given up, compute binds not
+  replayable, forge pipelines kept, shader words MB, args buffers noted, d-pad asks).
+- FLICKER FIX (2026-12-31, first live test: "NVGs work but images of the nvgs themselves are constantly flickering in and out"; log
+  10:00:47 "command buffers given up 39016" per 10 s at ~115 fps = ~34 live command buffers a frame pushed out). The tracked command
+  buffers were thread_local, 4 a thread: a thread beginning 5+ buffers before recording them (census 2: thread 512 begins #42..#46) or a
+  buffer ended on another thread than its begin's leaked / evicted LIVE buffers; one evicted after its slot pass had zeroed the goggles'
+  instances in the game's args lost its mirror draws -> the goggles missing from that pass, frame to frame. Now `g_states[512]` keyed by
+  `detail::g_cbKey` (process-wide, claimed at begin, freed at end on any thread, never taken from a live buffer; entries unended for 240
+  presents taken back), a per-thread hit cache and a "not tracked" cache voided by any claim (`g_cbClaims`). New 10 s counters: "cut-buffer
+  draws in untracked command buffers" (vkcore's indirect-draw call-out while Engaged -- should be 0), "command buffers tracked: begun, ended
+  (on another thread), table full, taken back unended, open now; probes hit / missed". Checked by a scratch harness on the real file (6
+  buffers begun on one thread, recorded / ended on another; the cached miss voided by a claim; the full table; the stale take-back).
+- Open (live): whether the goggles are on the clustered indirect path in Vulkan (the learn line's indirect / direct parts), the args
+  buffers' usage (the texel-view line), one stride per cut buffer, the record-time eye (vknvg's AER eye check), kill-twin compile time,
+  the GPU cost of the slot passes (2 barriers + 1-2 dispatches per culling command buffer).

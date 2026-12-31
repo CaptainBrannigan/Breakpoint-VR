@@ -660,7 +660,9 @@ int ScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t found[kMaxObjects], un
             break;
         const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress), size = mbi.RegionSize;
         const DWORD prot = mbi.Protect & 0xFF;
-        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) &&
+        // (2026-12-30: write-combined pages skipped -- GPU memory the Vulkan build maps; see postfx.cpp ScanRegions: 125 s there, and
+        // this scan never finished in the first live Vulkan run, so the TAA per eye was never hooked)
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) &&
             (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE))
         {
             scanned += size;

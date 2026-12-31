@@ -27,6 +27,7 @@
 // No game call, no hook on game code, no write into GRB.exe's image; D3D11 through the hooks the mod already has.
 
 #include <windows.h>
+#include <cstddef>
 #include <cstdint>
 
 struct ID3D11DeviceContext;
@@ -79,6 +80,73 @@ void GameFrame();
 
 // ---- the Present thread (hudeye::OnPresent): the frame for vrhud, notes, logs.
 void OnPresent(ID3D11Resource* backBuffer, bool hudInGame, unsigned epoch);
+
+// ---- VULKAN HUD CAPTURE (2026-12-31; user: "Port it"; analysis\vulkan\hudcap_design.md sections 3.1-3.7) -- the Vulkan host's
+// entry points (vkhudcap.cpp; GRB_vulkan.exe only), API-free: the same game side (GameFrame's published elements, their draw steps,
+// the page rects, the RB menu / loot popup roles) decides what is hidden and what goes into the panel; vkhudcap.cpp records the
+// redraw into the game's own HUD command buffer and hands the panel over at the present. What differs from Direct3D 11: the game
+// re-makes every HUD vertex / index buffer each frame there (DISCARD onto pooled VkBuffers), so nothing is keyed by buffer -- a
+// run is matched by its draw steps alone: draw by draw while it records (VkHudDraw: first-draw matching plus last frame's element
+// at the same run index as the prior) and whole at the command buffer's end (VkPlan: each run's hash against the elements'). The
+// panel image there is 2x the 1024 x 576 panel (2x2 supersampled; the hand-off blit averages it down).
+//
+// Recording threads (vkhudcap.cpp's vkCmdDrawIndexed call-out): one Phoenix draw of the HUD pass whose game viewport is the whole
+// target (uiW x uiH = the HUD pass's render area). The run split is the caller's: run = the run's number in the command buffer
+// (0..), k = this draw's number in the run (0..), draws with count 0 never come here. True = leave the draw out of the eyes.
+bool VkHudDraw(uint64_t cb, unsigned run, unsigned k, unsigned uiW, unsigned uiH, unsigned count, unsigned start, int base);
+// The Vulkan viewport limits (VkPhysicalDeviceLimits maxViewportDimensions[0 / 1], viewportBoundsRange[0 / 1]).
+struct VkLimits
+{
+    float maxW = 4096, maxH = 4096, boundsMin = -8192, boundsMax = 8191;
+};
+// The wanted page's mapping into the 2x panel (2048 x 1152): viewport (vx, vy, vw, vh) = the whole UI target scaled by s so the
+// page rect lands centred in the content area; sc = the scissor (x, y, w, h) = the content area; rect = the page rect (UI pixels).
+struct VkMap
+{
+    int page = -1;
+    float vx = 0, vy = 0, vw = 0, vh = 0, s = 1;
+    int sc[4] = {};
+    float rect[4] = {};
+};
+// One recorded draw step of the HUD pass (count > 0 only), with its run's number.
+struct VkStep
+{
+    uint32_t count = 0, start = 0;
+    int32_t base = 0;
+    uint32_t run = 0;
+};
+// Recording thread, vkEndCommandBuffer of a command buffer that recorded HUD draws: its Phoenix HUD draws' steps in record order
+// (runs numbered 0..runs-1, count > 0 only). Each run is matched to a live element by its WHOLE step list (hash + count against the
+// game side's published lists, both k). member[run] = 1 for the runs to draw into the panel. out = the wanted page's mapping.
+// Returns how many runs are members (0 = no redraw). Also: the RB wheel / loot pop-up stamps, the run -> element memory for the
+// next frame's prediction (VkHudDraw), the one-time diagnostic dump, counters.
+int VkPlan(uint64_t cb, const VkStep* steps, size_t n, unsigned runs, unsigned uiW, unsigned uiH, const VkLimits& lim,
+           uint8_t* member /* runs entries */, VkMap* out);
+// The redraw of out.page went into the command buffer (vkhudcap.cpp, after recording it): the freshness test at present.
+void VkNotePass(int page);
+// What the present wants handed over: page -1 = nothing (the capture off / the screen hidden); fresh = a redraw of that page went
+// in within the last 4 presents (else the plate alone); decor = Want's packing (page dots, grab border) for DecorRects.
+struct VkFrameWant
+{
+    int page = -1;
+    bool fresh = false;
+    unsigned decor = 0;
+};
+// Present thread (vkhudcap::OnPresent): the frame boundary -- OnPresent's API-free half for the Vulkan host (Active, the 5 s
+// release of the game side, the dashboard note, the 10 s log). ready = vkhudcap.cpp's capture can run (its detours, functions,
+// resources).
+void VkPresent(bool hudInGame, unsigned epoch, bool ready, VkFrameWant* out);
+// After the hand-off submit went in: the frame for vrhud (LatestFrame). handle = the shared texture (the same one every time).
+void VkPublish(HANDLE handle, int page, bool empty);
+// One rectangle of the panel's decoration, in 1x panel pixels (kPanelW x kPanelH; right / bottom exclusive), its colour (alpha 1).
+struct DecorRect
+{
+    int l = 0, t = 0, r = 0, b = 0;
+    float rgb[3] = {};
+};
+// The page dots / RB-menu amber bar / grab border for page + decor (g_decor's packing), in 1x panel pixels. Returns the count
+// (at most max; 37 always fit). Both hosts draw exactly these (Direct3D 11: ClearView).
+int DecorRects(int page, unsigned decor, DecorRect* out, int max);
 
 // ---- vrhud.cpp's thread ----
 // The page the screen shows now (-1: none / hidden -- nothing replayed) and its decoration (page dots, grab border 0..4, the RB

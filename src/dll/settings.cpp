@@ -45,6 +45,8 @@ std::atomic<int> g_wristPageStep{0};             // (WRIST SCREEN: Next page +1 
 std::atomic<bool> g_hudStoreButton{false};       // (WRIST SCREEN DISCOVERY: write HUD store, hudsrc.cpp)
 std::atomic<bool> g_inventoryButton{false};      // (WRIST SCREEN DISCOVERY: write inventory, hudsrc.cpp)
 std::atomic<bool> g_phoenixCensusButton{false};  // (PHOENIX HUD CENSUS, 2026-12-23: phoenixcensus.cpp, the Present thread)
+std::atomic<bool> g_vkCensusButton{false};       // (VULKAN FRAME CENSUS, 2026-12-30: vkcore.cpp, the present thread)
+std::atomic<bool> g_vkCensusDelayButton{false};  // (the census 5 s after the press)
 std::atomic<bool> g_phoenixCensusDelayButton{false}; // (2026-12-23, DELAYED CENSUS: the census 5 s later -- the dashboard closed, RB held)
 std::atomic<bool> g_meshListButton{false};
 std::atomic<unsigned> g_phoneButtons{0};         // (PHONE WATCH + HAND ITEM BROWSER, phonewatch.cpp; 2026-12-19: kPhoneBtn* bits)
@@ -98,6 +100,8 @@ const Entry kEntries[] = {
      "needs 'motion vectors per eye'"},
     {"GameGraphicsBaseline", "Rendering", "Apply the game graphics baseline", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gGfxNote},
     {"EyeLeadFrames", "Rendering", "Eyes lead the movement by", Column::Technical, Kind::Float, &kEyeLeadFrames, 0.0f, 2.0f, 0.1f, 1, "frames", gEyeLeadNote},
+    {"PoseOneSample", "Rendering", "Poses: one sample per game frame", Column::Technical, Kind::Toggle, &kPoseOneSample, 0, 1, 1, 0, "",
+     "head and hands placed from the same headset sample"},
     {"Vrs", "Rendering", "Variable-rate shading (NVIDIA)", Column::Technical, Kind::Toggle, &kVrs, 0, 1, 1, 0, "", gVrsNote},
     {"VrsFullPct", "Rendering", "VRS: full rate within", Column::Technical, Kind::Float, &kVrsFullPct, 10.0f, 150.0f, 5.0f, 0, "%", "of the eye's half-size"},
     {"VrsHalfPct", "Rendering", "VRS: half rate within", Column::Technical, Kind::Float, &kVrsHalfPct, 15.0f, 200.0f, 5.0f, 0, "%", "beyond: quarter rate"},
@@ -139,8 +143,11 @@ const Entry kEntries[] = {
      "if eyes cross"},
     {"SubmitWithPose", "Rendering", "Submit with render pose", Column::Technical, Kind::Toggle, &kSubmitWithPose, 0, 1, 1, 0, "",
      "steadier image"},
-    {"RenderPoseLagFrames", "Rendering", "Render pose lag", Column::Technical, Kind::Int, &kRenderPoseLagFrames, 0, 3, 1, 0, "frames",
+    {"RenderPoseLagFrames", "Rendering", "Render pose lag (DX11)", Column::Technical, Kind::Int, &kRenderPoseLagFrames, 0, 3, 1, 0, "frames",
      "pose to frame"},
+    // RENDER POSE LAG IN THE VULKAN HOST (settings.h; 2026-12-30): GRB_vulkan.exe's own value, the same file serving both hosts.
+    {"RenderPoseLagFramesVk", "Rendering", "Render pose lag (Vulkan)", Column::Technical, Kind::Int, &kRenderPoseLagFramesVk, 0, 3, 1, 0,
+     "frames", "Vulkan: eyes swapped -> change by 1"},
     // RESUBMIT HELD (settings.h; vr_runtime.cpp; 2026-12-19, frame synthesis M0): a new key, on = as always.
     {"ResubmitHeld", "Rendering", "Resubmit last image every headset frame", Column::Technical, Kind::Toggle, &kResubmitHeld, 0, 1, 1, 0, "",
      "off: only new images -- for Meta ASW / VD SSW tests"},
@@ -264,6 +271,11 @@ const Entry kEntries[] = {
      1, "cm", nullptr},
     {"VrHudCompassGrabDepthCm", "InGame Hud Screens", "Compass swipe: box depth", Column::Technical, Kind::Float, &kVrHudCompassGrabDepthCm, 2.0f, 30.0f, 0.5f, 1, "cm",
      "through the watch"},
+    // INTERACTION RADIUS (settings.h kVrHudCompassGrabRadiusCm, 2026-12-30; user: "The wrist screen and compass watch need an adjustable
+    // interaction radius"): the reach all round the swipe box above (0 = the box alone, the old rule). A new key, added by hand to
+    // default_settings.h; the "VrHudCompassGrab" prefix keeps EntryVisible's rule (with the swipe on).
+    {"VrHudCompassGrabRadiusCm", "InGame Hud Screens", "Compass watch: interaction radius", Column::Technical, Kind::Float, &kVrHudCompassGrabRadiusCm, 0.0f,
+     15.0f, 0.5f, 1, "cm", "reach round the box; 0 = the box alone"},
     {"VrHudCompassGrabPriority", "InGame Hud Screens", "Compass swipe: priority", Column::Technical, Kind::Int, &kVrHudCompassGrabPriority, 0, 10, 1, 0, "",
      "slots 3-6, NVG 7, page swap 8"},
     // MARKER CATEGORIES (settings.h kMarkerCatNames, 2026-12-16 evening; user: "there was 260+ markers ... We need a way to
@@ -293,11 +305,41 @@ const Entry kEntries[] = {
      "face within 40 deg of your eyes"},
     // WRIST SCREEN (settings.h, 2026-12-16): its rows only while it is on ("VrHudWrist" prefix, EntryVisible); the grab's tuning
     // rows only with "Page swap" on. The page choice's values are appended, never reordered.
-    {"VrHudWrist", "InGame Hud Screens", "Wrist screen (off-hand inner wrist)", Column::Technical, Kind::Toggle, &kVrHudWrist, 0, 1, 1, 0, "", gVrHudWristNote},
-    {"VrHudWristPage", "InGame Hud Screens", "Wrist screen page", Column::Technical, Kind::Choice, &kVrHudWristPage, 0, kVrHudWristPages - 1, 1, 0, "",
+    {"VrHudWrist", "InGame Hud Screens", "ATAK (off-hand wrist, or the chest)", Column::Technical, Kind::Toggle, &kVrHudWrist, 0, 1, 1, 0, "", gVrHudWristNote},
+    // CHEST ATAK (settings.h kVrHudWristPlace, 2026-12-30; user: "add an option to place that screen and the phone onto our chest as a
+    // flip down atak"): where the screen and its phone are worn (values appended, never reordered); the chest rows only in chest mode
+    // (EntryVisible: the "VrHudChest" prefix; "look down past" with "deploy by looking down" on). New keys, added by hand to
+    // default_settings.h. The note: the flip's state now (game.cpp CHEST ATAK).
+    {"VrHudWristPlace", "InGame Hud Screens", "Screen + phone worn on", Column::Technical, Kind::Choice, &kVrHudWristPlace, 0, kVrHudPlaces - 1, 1, 0, "",
+     gVrHudChestNote, 0, 1, kVrHudWristPlaceNames},
+    {"VrHudChestRightCm", "InGame Hud Screens", "Chest ATAK: hinge right", Column::Technical, Kind::Float, &kVrHudChestCm[0], -30.0f, 30.0f, 0.5f, 1, "cm",
+     "from the chest bone"},
+    {"VrHudChestDownCm", "InGame Hud Screens", "Chest ATAK: hinge down", Column::Technical, Kind::Float, &kVrHudChestCm[1], -30.0f, 40.0f, 0.5f, 1, "cm",
+     "below the chest bone"},
+    {"VrHudChestForwardCm", "InGame Hud Screens", "Chest ATAK: hinge forward", Column::Technical, Kind::Float, &kVrHudChestCm[2], -10.0f, 50.0f, 0.5f, 1, "cm",
+     "out of the chest"},
+    {"VrHudChestStowDeg", "InGame Hud Screens", "Chest ATAK: stowed angle", Column::Technical, Kind::Float, &kVrHudChestStowDeg, -30.0f, 210.0f, 5.0f, 0, "deg",
+     "0 folded up, face in; 180 hanging, face out"},
+    {"VrHudChestDeployDeg", "InGame Hud Screens", "Chest ATAK: deployed angle", Column::Technical, Kind::Float, &kVrHudChestDeployDeg, -30.0f, 210.0f, 5.0f, 0,
+     "deg", "from upright; 90 = lying face up"},
+    // HINGE BY HAND (settings.h kVrHudChestHinge, 2026-12-30; user: "allow us to physically hinge the phone down and up"): a new key,
+    // added by hand to default_settings.h (on); the "VrHudChest" prefix shows it in chest mode. The angle and who moved it are the "Screen
+    // + phone worn on" row's note (game.cpp ChestHingeNote). With it on the look's default is off and the grip toggle doesn't apply --
+    // both rows' notes say so.
+    {"VrHudChestHinge", "InGame Hud Screens", "Chest ATAK: hinge by hand", Column::Technical, Kind::Toggle, &kVrHudChestHinge, 0, 1, 1, 0, "",
+     "grip it, either hand, and swing it down / up"},
+    {"VrHudChestLook", "InGame Hud Screens", "Chest ATAK: deploy by looking down", Column::Technical, Kind::Toggle, &kVrHudChestLook, 0, 1, 1, 0, "",
+     "folds only what it opened; not in a manual reload"},
+    {"VrHudChestPitchDeg", "InGame Hud Screens", "Chest ATAK: look down past", Column::Technical, Kind::Float, &kVrHudChestPitchDeg, 5.0f, 85.0f, 5.0f, 0, "deg",
+     "below the horizon, the screen in view"},
+    {"VrHudChestPopup", "InGame Hud Screens", "Chest ATAK: flip down for pop-ups", Column::Technical, Kind::Toggle, &kVrHudChestPopup, 0, 1, 1, 0, "",
+     "RB menu / loot popup: down while up, then back"},
+    {"VrHudChestGrip", "InGame Hud Screens", "Chest ATAK: grip on the mount toggles it", Column::Technical, Kind::Toggle, &kVrHudChestGrip, 0, 1, 1, 0, "",
+     "only with hinge by hand off: hold open / stow"},
+    {"VrHudWristPage", "InGame Hud Screens", "ATAK page", Column::Technical, Kind::Choice, &kVrHudWristPage, 0, kVrHudWristPages - 1, 1, 0, "",
      "or a quick grip on it (gun hand)", 0, 1, kVrHudWristPageNames},
-    {"VrHudWristNext", "InGame Hud Screens", "Wrist screen: next page", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "skips pages turned off"},
-    {"VrHudWristPrev", "InGame Hud Screens", "Wrist screen: previous page", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", nullptr},
+    {"VrHudWristNext", "InGame Hud Screens", "ATAK: next page", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", "skips pages turned off"},
+    {"VrHudWristPrev", "InGame Hud Screens", "ATAK: previous page", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", nullptr},
     {"VrHudWristPageWeapon", "InGame Hud Screens", "Page: Weapon", Column::Technical, Kind::Toggle, &kVrHudWristPageOn[0], 0, 1, 1, 0, "",
      "rounds, sight, fire mode, vision"},
     {"VrHudWristPageStatus", "InGame Hud Screens", "Page: Status", Column::Technical, Kind::Toggle, &kVrHudWristPageOn[1], 0, 1, 1, 0, "",
@@ -306,17 +348,17 @@ const Entry kEntries[] = {
      "the nearest markers; runs the compass scan"},
     {"VrHudWristPageSlots", "InGame Hud Screens", "Page: Slots", Column::Technical, Kind::Toggle, &kVrHudWristPageOn[3], 0, 1, 1, 0, "",
      "the grip slots' actions"},
-    {"VrHudWristRightCm", "InGame Hud Screens", "Wrist screen right", Column::Technical, Kind::Float, &kVrHudWristCm[0], -20.0f, 20.0f, 0.5f, 1, "cm",
+    {"VrHudWristRightCm", "InGame Hud Screens", "ATAK right", Column::Technical, Kind::Float, &kVrHudWristCm[0], -20.0f, 20.0f, 0.5f, 1, "cm",
      "right hand's; mirrored on the left"},
-    {"VrHudWristUpCm", "InGame Hud Screens", "Wrist screen up", Column::Technical, Kind::Float, &kVrHudWristCm[1], -20.0f, 20.0f, 0.5f, 1, "cm", nullptr},
-    {"VrHudWristBackCm", "InGame Hud Screens", "Wrist screen back", Column::Technical, Kind::Float, &kVrHudWristCm[2], -20.0f, 40.0f, 0.5f, 1, "cm", "toward the elbow"},
-    {"VrHudWristYawDeg", "InGame Hud Screens", "Wrist screen turn", Column::Technical, Kind::Float, &kVrHudWristYawDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+    {"VrHudWristUpCm", "InGame Hud Screens", "ATAK up", Column::Technical, Kind::Float, &kVrHudWristCm[1], -20.0f, 20.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudWristBackCm", "InGame Hud Screens", "ATAK back", Column::Technical, Kind::Float, &kVrHudWristCm[2], -20.0f, 40.0f, 0.5f, 1, "cm", "toward the elbow"},
+    {"VrHudWristYawDeg", "InGame Hud Screens", "ATAK turn", Column::Technical, Kind::Float, &kVrHudWristYawDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
      "-90 = the palm side"},
-    {"VrHudWristTiltDeg", "InGame Hud Screens", "Wrist screen tilt", Column::Technical, Kind::Float, &kVrHudWristTiltDeg, -90.0f, 90.0f, 5.0f, 0, "deg", nullptr},
-    {"VrHudWristRollDeg", "InGame Hud Screens", "Wrist screen roll", Column::Technical, Kind::Float, &kVrHudWristRollDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
+    {"VrHudWristTiltDeg", "InGame Hud Screens", "ATAK tilt", Column::Technical, Kind::Float, &kVrHudWristTiltDeg, -90.0f, 90.0f, 5.0f, 0, "deg", nullptr},
+    {"VrHudWristRollDeg", "InGame Hud Screens", "ATAK roll", Column::Technical, Kind::Float, &kVrHudWristRollDeg, -180.0f, 180.0f, 5.0f, 0, "deg",
      "90 = text up toward the fingers"},
-    {"VrHudWristWidthCm", "InGame Hud Screens", "Wrist screen width", Column::Technical, Kind::Float, &kVrHudWristWidthCm, 3.0f, 25.0f, 0.5f, 1, "cm", nullptr},
-    {"VrHudWristLook", "InGame Hud Screens", "Wrist screen only when looked at", Column::Technical, Kind::Toggle, &kVrHudWristLook, 0, 1, 1, 0, "",
+    {"VrHudWristWidthCm", "InGame Hud Screens", "ATAK width", Column::Technical, Kind::Float, &kVrHudWristWidthCm, 3.0f, 25.0f, 0.5f, 1, "cm", nullptr},
+    {"VrHudWristLook", "InGame Hud Screens", "ATAK only when looked at", Column::Technical, Kind::Toggle, &kVrHudWristLook, 0, 1, 1, 0, "",
      "face within 40 deg of your eyes"},
     {"VrHudWristGrab", "InGame Hud Screens", "Page swap: quick grip on the screen", Column::Technical, Kind::Toggle, &kVrHudWristGrab, 0, 1, 1, 0, "",
      "gun hand, only while it shows"},
@@ -328,6 +370,11 @@ const Entry kEntries[] = {
      "cm", nullptr},
     {"VrHudWristGrabDepthCm", "InGame Hud Screens", "Page swap: box depth", Column::Technical, Kind::Float, &kVrHudWristGrabDepthCm, 2.0f, 30.0f, 0.5f, 1, "cm",
      "through the screen"},
+    // INTERACTION RADIUS (settings.h kVrHudWristGrabRadiusCm, 2026-12-30): the reach all round the page-swap box (and the chest mount's
+    // box); 0 = the box alone, the old rule. A new key, added by hand to default_settings.h; the "VrHudWristGrab" prefix keeps
+    // EntryVisible's rule (with the page swap on).
+    {"VrHudWristGrabRadiusCm", "InGame Hud Screens", "ATAK: interaction radius", Column::Technical, Kind::Float, &kVrHudWristGrabRadiusCm, 0.0f, 15.0f,
+     0.5f, 1, "cm", "reach round the box; 0 = the box alone"},
     {"VrHudWristGrabPriority", "InGame Hud Screens", "Page swap: priority", Column::Technical, Kind::Int, &kVrHudWristGrabPriority, 0, 10, 1, 0, "",
      "slots 3-6, NVG 7; higher wins"},
     {"VrHudMirrorLeft", "InGame Hud Screens", "Mirror offsets on the left hand", Column::Technical, Kind::Toggle, &kVrHudMirrorLeft, 0, 1, 1, 0, "",
@@ -368,7 +415,7 @@ const Entry kEntries[] = {
     {"VrHudGameHudMsaa", "InGame Hud Screens", "Game HUD screen: 4x anti-aliasing", Column::Technical, Kind::Toggle, &kVrHudGameHudMsaa, 0, 1, 1, 0, "",
      "smooth edges on the screen"},
     {"VrHudGameHudWidthCm", "InGame Hud Screens", "Game HUD screen width", Column::Technical, Kind::Float, &kVrHudGameHudWidthCm, 4.0f, 30.0f, 0.5f, 1, "cm",
-     "16:9, at the wrist screen's place"},
+     "16:9, at the ATAK's place"},
     {"PhoneScreen", "InGame Hud Screens", "Phone holds the screen", Column::Technical, Kind::Toggle, &kPhoneScreen, 0, 1, 1, 0, "", gPhoneScreenNote},
     {"PhoneScreenAlways", "InGame Hud Screens", "Phone: always shown (calibrate)", Column::Technical, Kind::Toggle, &kPhoneScreenAlways, 0, 1, 1, 0, "",
      "in game, looked at or not"},
@@ -397,7 +444,13 @@ const Entry kEntries[] = {
      "about its normal"},
     {"NvgLensCut", "Night vision", "Lens holes in the goggles", Column::Technical, Kind::Toggle, &kNvgLensCut, 0, 1, 1, 0, "", gNvgCutNote},
     {"NvgLensView", "Night vision", "Night vision only through the lenses", Column::Technical, Kind::Toggle, &kNvgLensView, 0, 1, 1, 0, "",
-     "normal vision around the lenses"},
+     gNvgLensViewNote}, // (2026-12-30: the note a buffer -- the Vulkan host's split count, vknvg.cpp; GRB.exe keeps the text)
+    // NVG: HIDE THE GOGGLES WHILE NIGHT VISION IS ON (settings.h kNvgHideGogglesVk, 2026-12-30; the research's interim 1e, default off):
+    // a new key, shown in the Vulkan host only (EntryVisible). The full wording, "NVG: hide the goggles while night vision is on (Vulkan,
+    // until the lens cut is ported)", is too long for the label column (labels end in "..."): its last part is the note. (2026-12-31, the
+    // review: NV through the lenses needs it in the Vulkan host -- vknvg.cpp's gate --, which the note says while it is off.)
+    {"NvgHideGogglesVk", "Night vision", "NVG: hide the goggles while night vision is on", Column::Technical, Kind::Toggle, &kNvgHideGogglesVk, 0, 1, 1,
+     0, "", gNvgHideGogglesNote},
     {"ThermalFill", "Night vision", "Lens Only Thermal(Faked)", Column::Technical, Kind::Toggle, &kThermalFill, 0, 1, 1, 0, "",
      "normal scene; thermal palette in the lenses"},
     {"ThermalMode", "Night vision", "Thermal look", Column::Technical, Kind::Choice, &kThermalMode, 0, 2, 1, 0, "", "real thermal only (not the faked one)", 0, 1,
@@ -431,6 +484,11 @@ const Entry kEntries[] = {
     {"LogGpuTime", "Diagnostics", "Log GPU time per view", Column::Technical, Kind::Toggle, &kLogGpuTime, 0, 1, 1, 0, "", gGpuTimeNote},
     {"CullTrace", "Diagnostics", "Trace the culling inputs", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gCullTraceNote},
     // REFRESH TERRAIN TILES (settings.h, readback.cpp): the game's own light terrain refresh, once per press.
+    // (TERRAIN TILE COUNTERS IN VULKAN, 2026-12-30: KEPT HIDDEN in the Vulkan host -- Direct3D11OnlyRow below -- on purpose. Its code path
+    // is Vulkan-ready (readback::OnPresent runs from hooks.cpp VulkanFrameBegin; the byte is vk+62DBFC0 in GRB_vulkan.exe's .edata, the
+    // log names the exe), but a press writes that byte into GRB_vulkan.exe's image, and the hard rule -- never write into the game's
+    // image -- needs the user's explicit OK first, even though the game sets and clears the byte itself and GRB.exe's .arch write is the
+    // same. Showing it = taking "RefreshTerrainTiles" out of kKeys, after that OK.)
     {"RefreshTerrainTiles", "Diagnostics", "Refresh terrain tiles", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gTerrainRefreshNote},
     {"TraceButton", "Diagnostics", "Trace a button", Column::Technical, Kind::Choice, &kTraceButton, 0, 2, 1, 0, "", "holds it 0.5 s; finds what it changes", 0, 10, kTraceButtonNames},
     {"WatchWeaponSelect", "Diagnostics", "Watch weapon selection writes", Column::Technical, Kind::Toggle, &kWatchWeaponSelect, 0, 1, 1, 0, "",
@@ -519,6 +577,18 @@ const Entry kEntries[] = {
     // before the census looked. This one starts 5 s after the press: close the dashboard, hold RB with the wheel open until it's done.)
     {"PhoenixCensusDelayed", "Diagnostics", "Phoenix HUD census in 5 s", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
      "close the dashboard, hold RB (wheel open) till done"},
+    // VULKAN FRAME CENSUS (vkcore.h, 2026-12-30): two frames of the game's Vulkan recording -> bpvr_vkcensus_N.txt. The Vulkan host only.
+    {"VkCensus", "Diagnostics", "Vulkan frame census", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "", gVkCensusNote},
+    {"VkCensusDelayed", "Diagnostics", "Vulkan frame census in 5 s", Column::Technical, Kind::Button, nullptr, 0, 0, 0, 0, "",
+     "close the dashboard, then aim / do the thing to capture"},
+    {"VkScopeEngineTest", "Diagnostics", "Scope render: run its view in Vulkan (test)", Column::Technical, Kind::Toggle, &kVkScopeEngineTest, 0, 1,
+     1, 0, "", "renders while aiming, no picture yet -- for a census"},
+    {"VkScopeCorner", "Diagnostics", "Scope render (Vulkan): corner", Column::Technical, Kind::Choice, &kVkScopeCorner, 0, 3, 1, 0, "",
+     "of the frame the lens hides", 0, 10, kVkScopeCornerNames},
+    {"VkScopeCornerPct", "Diagnostics", "Scope render (Vulkan): corner size", Column::Technical, Kind::Float, &kVkScopeCornerPct, 2.0f, 30.0f, 0.5f, 1,
+     "%", "of the frame's height", 0, 4},
+    {"VkScopeCornerTest", "Diagnostics", "Scope render (Vulkan): corner test square", Column::Technical, Kind::Toggle, &kVkScopeCornerTest, 0, 1,
+     1, 0, "", "magenta: grow it until you just see it"},
     // Fixes for the game's own bugs that two-view runs into.
     {"ProjectorCrashFix", "Bug fixes", "Stereo Headlight Null Skip", Column::Technical, Kind::Toggle, &kProjectorCrashFix, 0, 1, 1, 0, "", gProjectorFixNote},
     {"ThermalBothEyes", "Bug fixes", "Thermal vision in both eyes", Column::Technical, Kind::Toggle, &kThermalBothEyes, 0, 1, 1, 0, "",
@@ -627,6 +697,15 @@ const Entry kEntries[] = {
     // sub-section, the head bone IK rows and the lean rows -- below.)
     {"ShooterStance", "Skeleton IK", "Shooter Stance", Column::Body, Kind::Toggle, &kShooterStance, 0, 1, 1, 0, "",
      "ADS pose at the hip; sights = ADS speeds"},
+    // SHOOTER STANCE YIELD (settings.h, 2026-12-30): per view profile (Body column), shown in First Person Head Bone with the stance;
+    // the hold row only while the yield is on.
+    {"ShooterYield", "Skeleton IK", "Shooter Stance: let other states take over", Column::Body, Kind::Toggle, &kShooterYield, 0, 1, 1, 0, "",
+     gShooterYieldNote},
+    {"ShooterYieldHoldS", "Skeleton IK", "Shooter Stance: back after the move", Column::Body, Kind::Float, &kShooterYieldHoldS, 0.0f, 1.0f, 0.05f, 2,
+     "s", "0 = at once; log 'shooter stance yield'"},
+    // (2026-12-30 review: the full-body moves released only on request -- settings.h kShooterYieldMoves; per view profile, an Int)
+    {"ShooterYieldMoves", "Skeleton IK", "Shooter Stance: yield in vaults / jumps / prone", Column::Body, Kind::Int, &kShooterYieldMoves, 0, 2, 1, 0, "",
+     "0 no 1 until the blend-out 2 with it"},
     {"RootFacesCamera", "Skeleton IK", "Body faces", Column::Body, Kind::Int, &kRootFacesCamera, 0, 5, 1, 0, "",
      "0 game 1 cam 2 head 3 move 4 hands 5 split"},
     {"LegsFaceLimitDeg", "Skeleton IK", "Legs face movement within", Column::Body, Kind::Float, &kLegsFaceLimitDeg, 30.0f, 180.0f, 5.0f, 0, "deg", "of the head; past it: backward"},
@@ -732,6 +811,7 @@ const Entry kEntries[] = {
     // were "Arm IK"; now the first rows of "Hands".)
     {"ArmIk", "Hands", "Arm IK: arms follow the controllers", Column::Body, Kind::Toggle, &kArmIk, 0, 1, 1, 0, "", "our own two-bone IK"},
     {"HandsOnGun", "Hands", "Hands hold the gun as animated", Column::Body, Kind::Toggle, &kHandsOnGun, 0, 1, 1, 0, "", "MOHW-style grip sockets"},
+    {"OffHandGameGrip", "Hands", "Off hand: the game's exact grip", Column::Body, Kind::Toggle, &kOffHandGameGrip, 0, 1, 1, 0, "", gOffHandGripNote},
     {"HandsNewestSample", "Hands", "Hands from the newest controller pose", Column::Body, Kind::Toggle, &kHandsNewestSample, 0, 1, 1, 0, "", gHandsNewestNote},
     {"SolveFreshBodyTurn", "Hands", "Solve with this frame's body turn", Column::Body, Kind::Toggle, &kSolveFreshBodyTurn, 0, 1, 1, 0, "", gSolveTurnNote},
     {"IkLeftHandBone", "Hands", "Left hand bone", Column::Body, Kind::Int, &kIkHandBone[0], -1, 2000, 1, 0, "", gIkHandNote[0]},
@@ -1054,7 +1134,7 @@ const Entry kEntries[] = {
      "1-2.5 cm a shot by class, x Recoil kick", 0, 4},
     {"WeaponFeelRecoverS", "Weapon feel", "Recoil: back within", Column::Weapons, Kind::Float, &kWeaponFeelRecoverS, 0.10f, 0.80f, 0.01f, 2, "s", nullptr, 0, 5},
     {"WeaponFeelHaptics", "Weapon feel", "Vibration", Column::Weapons, Kind::Float, &kWeaponFeelHaptics, 0.0f, 1.0f, 0.05f, 2, "",
-     "0 off; shots, reload steps", 0, 4},
+     "0 off; shots, reload steps, chest hinge", 0, 4},
     {"WeaponFeelHapticsVia", "Weapon feel", "Vibration through", Column::Weapons, Kind::Choice, &kWeaponFeelHapticsVia, 0, 1, 1, 0, "",
      "try the other if nothing buzzes", 0, 10, kWeaponFeelHapticsViaNames},
     {"WeaponFeelHapticReload", "Weapon feel", "Vibration on reloads", Column::Weapons, Kind::Toggle, &kWeaponFeelHapticReload, 0, 1, 1, 0, "",
@@ -1153,6 +1233,19 @@ const Entry kEntries[] = {
      gScopeRenderGpuNote, 0, 10, kScopeRenderSizeNames},
     {"ScopeRenderRate", "Scope render", "Scope render rate", Column::Weapons, Kind::Choice, &kScopeRenderRate, 0, 1, 1, 0, "",
      "2nd: half the cost, reprojected", 0, 10, kScopeRenderRateNames},
+    // SCOPE VIEW PASS SWITCHES (settings.h, 2026-12-30): the scope view's own scene; shown in both hosts (EntryVisible's Vulkan
+    // exceptions). Defaults = the game's: nothing written.
+    {"ScopeRenderShadows", "Scope render", "Scope render: shadows", Column::Weapons, Kind::Choice, &kScopeRenderShadows, 0, 2, 1, 0, "",
+     "the scope view only", 0, 10, kScopeRenderShadowsNames},
+    {"ScopeRenderTerrainDeform", "Scope render", "Scope render: terrain deformation", Column::Weapons, Kind::Toggle, &kScopeRenderTerrainDeform,
+     0, 1, 1, 0, "", "off: no tracks in the scope"},
+    {"ScopeRenderParticles", "Scope render", "Scope render: particles", Column::Weapons, Kind::Toggle, &kScopeRenderParticles, 0, 1, 1, 0, "",
+     "off: no world particles in the scope"},
+    {"ScopeRenderLodScale", "Scope render", "Scope render: LOD distance scale", Column::Weapons, Kind::Float, &kScopeRenderLodScale, 0.25f, 8.0f,
+     0.25f, 2, "x", "1 = the game's; > 1 coarser, cheaper", 0, 4},
+    // PER-VIEW FEATURE BANKS (settings.h, 2026-12-30): global, both hosts (EntryVisible's Vulkan exceptions); its note = the live state.
+    {"ScopeRenderFeatureBanks", "Scope render", "Scope render: keep per-view feature buffers (experimental)", Column::Weapons, Kind::Toggle,
+     &kScopeRenderFeatureBanks, 0, 1, 1, 0, "", gFeatureBankNote},
     {"ManualReload", "Reload", "Manual reload (off hand)", Column::Weapons, Kind::Toggle, &kManualReload, 0, 1, 1, 0, "", gReloadNote},
     {"ReloadAnimBlock", "Reload", "No game reload animation", Column::Weapons, Kind::Toggle, &kReloadAnimBlock, 0, 1, 1, 0, "",
      "ends at the seat"},
@@ -1191,6 +1284,9 @@ const Entry kEntries[] = {
      "rack the handle / press the bolt catch"},
     {"ReloadMechBoltLock", "Reload", "Bolt locks back on empty", Column::Weapons, Kind::Toggle, &kReloadMechBoltLock, 0, 1, 1, 0, "",
      "AR, side cocking, pistol slide"},
+    // CHARGING HANDLE: GRAB ANYWHERE IN ITS GRIP BOX (2026-12-30, settings.h kReloadMechHandleAnywhere): global, under the toggle.
+    {"ReloadMechHandleAnywhere", "Reload", "Charging handle: grab anywhere in its grip box", Column::Weapons, Kind::Toggle,
+     &kReloadMechHandleAnywhere, 0, 1, 1, 0, "", "pistol slide too; off = the old test"},
     {"ReloadMechTravel", "Reload", "Handle / bolt travel", Column::Weapons, Kind::Float, &kReloadMechTravel, 0.5f, 2.0f, 0.05f, 2, "x",
      "AR 7, AK 9, belt 8, pistol 3.5 cm"},
     {"ReloadMechChamberPct", "Reload", "Pull to chamber", Column::Weapons, Kind::Float, &kReloadMechChamberPct, 50.0f, 100.0f, 5.0f, 0, "%",
@@ -1228,6 +1324,8 @@ const Entry kEntries[] = {
      "no Start button"},
     {"BothRestsSeconds", "Controls", "Both thumbrests hold", Column::Weapons, Kind::Float, &kBothRestsSeconds, 0.2f, 2.0f, 0.1f, 1, "s",
      "no accidents"},
+    {"InteractFromLook", "Controls", "Interactions follow your look", Column::Weapons, Kind::Toggle, &kInteractFromLook, 0, 1, 1, 0, "",
+     gInteractLookNote},
     {"TurnSmoothingMs", "Controls", "Turn smoothing", Column::Weapons, Kind::Float, &kTurnSmoothingMs, 0.0f, 200.0f, 1.0f, 0, "ms", "0 off; MOHW 34"},
     {"StickFullDeflection", "Controls", "Stick full deflection", Column::Weapons, Kind::Float, &kStickFullDeflection, 0.5f, 1.0f,
      0.01f, 2, "", "VR sticks fall short"},
@@ -1237,6 +1335,13 @@ const Entry kEntries[] = {
     // (MOVE STICK DEAD ZONE, 2026-12-14 late: one radial dead zone, the skip's and Body Follows' "your stick")
     {"MoveStickDeadzone", "Controls", "Move stick dead zone", Column::Weapons, Kind::Float, &kMoveStickDeadzone, 0.02f, 0.3f,
      0.01f, 2, "", "radial; Body Follows' stick test too"},
+    // MOVE INERTIA (settings.h, 2026-12-30): global, every profile, on foot only; each on its own for an A/B.
+    {"MoveNoInputHolds", "Controls", "Move: no start / stop hold", Column::Weapons, Kind::Toggle, &kMoveNoInputHolds, 0, 1, 1, 0, "",
+     gMoveHoldsNote},
+    {"MoveNoTurnFade", "Controls", "Move: stop at once on release", Column::Weapons, Kind::Toggle, &kMoveNoTurnFade, 0, 1, 1, 0, "",
+     "no coasting after a sideways / back nudge"},
+    {"MoveResponseMult", "Controls", "Move: speed-up / slow-down rate", Column::Weapons, Kind::Float, &kMoveResponseMult, 1.0f, 3.0f, 0.05f, 2,
+     "x", "1 = the game's; 1.4 = twice as quick"},
     {"MoveFollowsHead", "Movement", "Stick forward = where you look", Column::Weapons, Kind::Toggle, &kMoveFollowsHead, 0, 1, 1, 0, "", nullptr},
     {"CameraFollowsHead", "Movement", "Game camera follows the head", Column::Weapons, Kind::Toggle, &kCameraFollowsHead, 0, 1, 1, 0, "", gCameraFollowNote},
     {"CameraFollowTight", "Movement", "Game camera follows the head: tight", Column::Weapons, Kind::Toggle, &kCameraFollowTight, 0, 1, 1, 0, "",
@@ -1966,33 +2071,53 @@ namespace
 // that only work through the game's Direct3D 11 device -- reached only from the DXGI Present / swap-chain hooks or their draw / upload
 // hooks, none of which GRB_vulkan.exe ever gets (hooks.cpp InstallAll) -- and of the settings masked there. Their values are kept
 // and saved as they are (GRB.exe uses them). Owner module per row: the read-backs readback.cpp; motion vectors per eye / TAA ignores
-// motion / bent-normal history aerconst.cpp; the marker fix aermark.cpp (masked: needs the HUD per eye); DLSS dlss.cpp; VRS
+// motion / bent-normal history aerconst.cpp; DLSS dlss.cpp; VRS
 // vrs.cpp; TAA history in motion, vignette, thermal look nvg.cpp + hudeye.cpp's shader swaps; sun tiles suntiles.cpp; AO frustum
 // nvg.cpp + culltrace.cpp; frames queued ahead hooks.cpp FrameLatency (IDXGIDevice1); SMAA smaa.cpp; VR sharpening sharpen.cpp;
-// HUD per eye and its distance hudeye.cpp; the game HUD screens hudcap.cpp (masked: VrHudGameHudOn); the lens cut / view, the
-// faked lens thermal (masked), the NVG profile nvgcut.cpp; thermal own body thermalown.cpp; NVG learning, the culling trace
-// culltrace.cpp; GPU time prof.cpp; terrain refresh readback.cpp (handled at its Present); thermal shader files nvg.cpp; HUD draw
+// the HUD distance hudeye.cpp (2026-12-30: HUD per eye and the AER marker fix shown -- vkhudeye.cpp, aermark.cpp keyed to it); the
+// game HUD screens hudcap.cpp (2026-12-31, VULKAN HUD CAPTURE: shown -- vkhudcap.cpp captures them; VrHudGameHudOn masks the mode only
+// while that capture isn't ready, and the sub-rows follow it -- except "4x anti-aliasing" (the Vulkan panel is always 2x2 supersampled)
+// and "Hide them from their first frame" (always on there: hudcap.cpp VkHudDraw)); the faked lens thermal (masked) and the lens stencil bit nvgcut.cpp (2026-12-30,
+// NIGHT VISION IN THE VULKAN HOST, vknvg.cpp: "Night vision only through the lenses", "Lens holes in the goggles" -- its gate there, the
+// holes not ported --, "Swap the lens eyes", the "NVG profile" group and "Thermal look" shown); thermal own body thermalown.cpp; NVG
+// learning, the culling trace culltrace.cpp (the lens cut: research Phase 3, not ported); GPU time prof.cpp; terrain refresh
+// readback.cpp (handled at its Present -- 2026-12-30: VulkanFrameBegin runs it too; the row stays hidden there until the user OKs its
+// byte write into GRB_vulkan.exe's .edata; the terrain tile counters have no row: they run with "Log frame timing"; the hold and the
+// readback waits stay D3D11 only); thermal shader files nvg.cpp; HUD draw
 // dumps hudeye.cpp; Phoenix census phoenixcensus.cpp; headlight null skip (masked: a two-view crash fix, not installed there); glass
 // glass.cpp; frame synthesis fs.cpp (its depth capture is D3D11); the optic profile (the window / dots are scopeview.cpp's Present
 // passes; game.cpp only fills the stamp for them) and the scope render (masked) scopeview.cpp / scoperender.cpp.
 bool Direct3D11OnlyRow(const Entry& e)
 {
-    static const char* const kGroups[] = {"Frame synthesis", "NVG profile", "Optic profile", "Scope render"};
+    // (2026-12-30: "Optic profile" shown again -- the scope view runs in the Vulkan host now, on the worker's pair; the glass rows too,
+    // vkglass.cpp) ("Scope render": its size, rate, SCOPE VIEW PASS SWITCHES and PER-VIEW FEATURE BANKS rows are EntryVisible's Vulkan
+    // exceptions)
+    // (2026-12-30, NIGHT VISION IN THE VULKAN HOST: "NVG profile" shown -- its lens rows place vknvg.cpp's circles)
+    static const char* const kGroups[] = {"Frame synthesis", "Scope render"};
+    // (2026-12-30, HUD PER EYE IN THE VULKAN HOST, vkhudeye.cpp: "HudPerEye" and "AerMarkerFix" shown again -- the HUD's passes are moved
+    // per eye at record time and the marker fix comes on with them in AER; "HudDistanceM" stays hidden: AER's HUD depth is hard-wired to
+    // infinity (settings.h kHudAerDepth) and the Vulkan host is AER only for it, so the distance does nothing there)
     static const char* const kKeys[] = {
-        "WaitForGpuReadbacks", "ReadbackWaitMaxMs", "AerTaaNoMotion", "AerMotionPerEye", "AerSsbnTemporal", "AerMarkerFix", "DlssAerStretch",
-        "Vrs", "VrsFullPct", "VrsHalfPct", "VrsFullRateDiscard", "TaaMotionHistory", "SunTileFix", "SsbcFix", "Dlss", "DlssPreset",
-        "DlssJitterSign", "MaxFramesQueuedAhead", "TerrainReadbackHold", "Smaa", "VrSharpen", "VrSharpenLimit", "Vignette", "HudPerEye",
-        "HudDistanceM", "NvgLensCut", "NvgLensView", "ThermalFill", "ThermalMode", "ThermalOwnCool", "ThermalOwnDist", "ThermalOwnKeep",
-        "ThermalOwnScope", "NvgLensSwapEyes", "NvgStencilBit", "NvgLearn", "NvgLearnNow", "LogGpuTime", "CullTrace", "RefreshTerrainTiles",
-        "SaveThermalShaderFiles", "HudDrawDumps", "PhoenixCensus", "PhoenixCensusDelayed", "ProjectorCrashFix", "GlassNearMode", "GlassNearDist",
-        "GlassNearFade", "GlassScope", "GlassLitOnly"};
+        "WaitForGpuReadbacks", "ReadbackWaitMaxMs", "DlssAerStretch", // ("AerTaaNoMotion", "AerMotionPerEye",
+                                                                       // "AerSsbnTemporal" shown: vkconst.cpp, 2026-12-30)
+        "Vrs", "VrsFullPct", "VrsHalfPct", "VrsFullRateDiscard", "Dlss", "DlssPreset", // ("SsbcFix", "SunTileFix" shown: vkao.cpp; "TaaMotionHistory": vktaa.cpp, 2026-12-30)
+        "DlssJitterSign", "MaxFramesQueuedAhead", "TerrainReadbackHold", "Smaa", "VrSharpen", "VrSharpenLimit", "Vignette",
+        "HudDistanceM", "ThermalFill", "ThermalOwnCool", "ThermalOwnDist", "ThermalOwnKeep", // ("NvgLensCut", "NvgLensView", "ThermalMode" shown: vknvg.cpp)
+        "ThermalOwnScope", "NvgStencilBit", "LogGpuTime", "CullTrace", "RefreshTerrainTiles", // ("NvgLensSwapEyes" shown; 2026-12-31, NVG
+        // LENS CUT IN THE VULKAN HOST: "NvgLearn" / "NvgLearnNow" shown too -- vknvgcut.cpp learns the goggles' parts there)
+        "SaveThermalShaderFiles", "HudDrawDumps", "PhoenixCensus", "PhoenixCensusDelayed", "ProjectorCrashFix",
+        // (2026-12-31, VULKAN HUD CAPTURE; user: "Port it") the game HUD screens' rows are shown in the Vulkan host now (the
+        // "VrHudGameHud" prefix rule is gone; the sub-rows still follow VrHudGameHudOn, which masks the mode while vkhudcap.cpp's
+        // capture isn't ready) -- but these two mean nothing there: the Vulkan panel is always 2x2 supersampled, and first-draw
+        // matching is always on (hudcap.cpp VkHudDraw: the only way to hide there)
+        "VrHudGameHudMsaa", "VrHudGameHudFirstDraw"};
     for (const char* g : kGroups)
         if (strcmp(e.group, g) == 0)
             return true;
     for (const char* k : kKeys)
         if (strcmp(e.key, k) == 0)
             return true;
-    return strncmp(e.key, "VrHudGameHud", 12) == 0; // (the game HUD screens' rows: masked, VrHudGameHudOn)
+    return false;
 }
 } // namespace
 
@@ -2002,8 +2127,26 @@ bool EntryVisible(int i)
         return false;
     const Entry& e = kEntries[i];
     // VULKAN HOST (above): the Direct3D 11 rows hidden in GRB_vulkan.exe (the method row's note says "Vulkan build: AER only").
+    // (SCOPE VIEW PASS SWITCHES, 2026-12-30: the "Scope render" group is Direct3D11OnlyRow's, so its four rows are listed here
+    // deliberately -- they write our scope output's scene, the same offsets in both hosts)
+    // (PER-VIEW FEATURE BANKS, 2026-12-30: listed here deliberately too -- featurebank.cpp serves both hosts through HostAddr, and the
+    // Vulkan scope view's churn is where it matters most)
+    if (VulkanHost() && (strcmp(e.key, "ScopeRenderRate") == 0 || strcmp(e.key, "ScopeRenderSize") == 0 || strcmp(e.key, "ScopeRenderShadows") == 0 ||
+                         strcmp(e.key, "ScopeRenderTerrainDeform") == 0 || strcmp(e.key, "ScopeRenderParticles") == 0 ||
+                         strcmp(e.key, "ScopeRenderLodScale") == 0 || strcmp(e.key, "ScopeRenderFeatureBanks") == 0))
+        return true; // (2026-12-30: the Vulkan scope view's rate too -- every frame / every 2nd)
     if (VulkanHost() && Direct3D11OnlyRow(e))
         return false;
+    // RENDER POSE LAG IN THE VULKAN HOST (2026-12-30, settings.h): each host shows its own row (one settings file serves both).
+    if (strcmp(e.key, "RenderPoseLagFramesVk") == 0)
+        return VulkanHost();
+    if (strcmp(e.key, "RenderPoseLagFrames") == 0)
+        return !VulkanHost();
+    if (strcmp(e.key, "VkCensus") == 0 || strcmp(e.key, "VkCensusDelayed") == 0 || strcmp(e.key, "VkScopeEngineTest") == 0 ||
+        strcmp(e.key, "VkScopeCorner") == 0 || strcmp(e.key, "VkScopeCornerPct") == 0 || strcmp(e.key, "VkScopeCornerTest") == 0)
+        return VulkanHost(); // (VULKAN FRAME CENSUS / the scope render's view test: GRB_vulkan.exe only)
+    if (strcmp(e.key, "NvgHideGogglesVk") == 0)
+        return VulkanHost(); // (2026-12-30, NVG: HIDE THE GOGGLES WHILE NIGHT VISION IS ON -- the interim until the lens cut is ported there)
     // RESOLUTION FROM STEAMVR'S REQUEST (2026-12-23, settings.h): Render scale is the fallback only -- hidden, its ini key kept.
     if (strcmp(e.key, "RenderScale") == 0)
         return false;
@@ -2144,20 +2287,38 @@ bool EntryVisible(int i)
             return kVrHudCompass;
         // MARKER CATEGORIES (2026-12-16 evening): with the compass or the wrist screen's Markers page (both use them).
         // (2026-12-23, GAME HUD SCREENS: in that mode the Markers page is the game HUD cycle's last one)
-        // (VULKAN HOST, 2026-12-30: the mode in force, VrHudGameHudOn -- the game HUD screens are masked in GRB_vulkan.exe)
+        // (VULKAN HOST, 2026-12-30: the mode in force, VrHudGameHudOn -- the game HUD screens are masked in GRB_vulkan.exe; 2026-12-31,
+        // VULKAN HUD CAPTURE: only until vkhudcap.cpp's capture is ready)
         if (strncmp(e.key, "VrHudMarkers", 12) == 0)
             return kVrHudCompass || (kVrHudWrist && (VrHudGameHudOn() ? kVrHudGameHudPageOn[7] : kVrHudWristPageOn[2]));
         // GAME HUD SCREENS + PHONE SCREEN (2026-12-23): with the wrist screen; the game HUD's rows with it on, the mod's own page rows
         // only with it off (they are its fallback); the phone's offsets with the phone on.
         if (strncmp(e.key, "VrHudGameHud", 12) == 0)
-            return kVrHudWrist && (strcmp(e.key, "VrHudGameHud") == 0 || VrHudGameHudOn()); // (VULKAN HOST: hidden above anyway)
+            return kVrHudWrist && (strcmp(e.key, "VrHudGameHud") == 0 || VrHudGameHudOn()); // (VULKAN HOST, 2026-12-31: shown -- vkhudcap.cpp; Msaa / FirstDraw hidden above)
         if (strncmp(e.key, "PhoneScreen", 11) == 0)
             return kVrHudWrist && (strcmp(e.key, "PhoneScreen") == 0 || kPhoneScreen);
         if (strncmp(e.key, "VrHudWristPage", 14) == 0)
-            return kVrHudWrist && !VrHudGameHudOn(); // (VULKAN HOST: the mod's own pages are the wrist screen there)
+            return kVrHudWrist && !VrHudGameHudOn(); // (VULKAN HOST: the mod's own pages are the wrist screen there until vkhudcap.cpp is ready)
+        // CHEST ATAK (2026-12-30): its rows only with the screen worn on the chest ("look down past" only with "deploy by looking down"
+        // on); there the wrist-only rows (the wrist offsets / turn / tilt / roll, "only when looked at", "Phone follows the forearm")
+        // are hidden -- kept as set for the wrist. (Before the VrHudWrist prefix rule below.)
+        if (strncmp(e.key, "VrHudChest", 10) == 0)
+            return kVrHudWrist && kVrHudWristPlace == 1 && (strcmp(e.key, "VrHudChestPitchDeg") != 0 || kVrHudChestLook);
+        if (kVrHudWristPlace == 1 &&
+            (strcmp(e.key, "VrHudWristRightCm") == 0 || strcmp(e.key, "VrHudWristUpCm") == 0 || strcmp(e.key, "VrHudWristBackCm") == 0 ||
+             strcmp(e.key, "VrHudWristYawDeg") == 0 || strcmp(e.key, "VrHudWristTiltDeg") == 0 || strcmp(e.key, "VrHudWristRollDeg") == 0 ||
+             strcmp(e.key, "VrHudWristLook") == 0 || strcmp(e.key, "PhoneForearmTwist") == 0))
+            return false;
         // WRIST SCREEN (2026-12-16): its rows only while it is on; the page swap's tuning rows only with "Page swap" on.
+        // (2026-12-30, CHEST ATAK: the box rows -- past the edges, depth, interaction radius, priority -- also with the chest mount's
+        // grip on, which uses them; HINGE BY HAND, 2026-12-30: or the hinge by hand, whose mount / screen boxes use them too)
         if (strncmp(e.key, "VrHudWrist", 10) == 0 && strcmp(e.key, "VrHudWrist") != 0)
-            return kVrHudWrist && (strncmp(e.key, "VrHudWristGrab", 14) != 0 || strcmp(e.key, "VrHudWristGrab") == 0 || kVrHudWristGrab);
+        {
+            const bool chestBoxRow = kVrHudWristPlace == 1 && (kVrHudChestHinge || kVrHudChestGrip) &&
+                                     (strcmp(e.key, "VrHudWristGrabMarginCm") == 0 || strcmp(e.key, "VrHudWristGrabDepthCm") == 0 ||
+                                      strcmp(e.key, "VrHudWristGrabRadiusCm") == 0 || strcmp(e.key, "VrHudWristGrabPriority") == 0);
+            return kVrHudWrist && (strncmp(e.key, "VrHudWristGrab", 14) != 0 || strcmp(e.key, "VrHudWristGrab") == 0 || kVrHudWristGrab || chestBoxRow);
+        }
         return true;
     }
     if (e.column != Column::Body)
@@ -2229,6 +2390,8 @@ bool EntryVisible(int i)
     // (2026-12-12: the arm IK, hands, shoulder offsets and the Shooter Stance too)
     return strcmp(e.group, "Hide body meshes") == 0 || strcmp(e.group, "Skeleton tools") == 0 || GlobalBodyRow(e) ||
            strcmp(e.group, "Hands") == 0 || strstr(e.key, "Shoulder") != nullptr || is("ShooterStance") ||
+           // (SHOOTER STANCE YIELD, 2026-12-30: with the stance; its hold and its full-body moves only while the yield is on)
+           (kShooterStance && is("ShooterYield")) || (kShooterStance && kShooterYield && (is("ShooterYieldHoldS") || is("ShooterYieldMoves"))) ||
            // (HEAD DIRECTION: the chest / legs / hips facing settings it uses)
            is("LegsFaceLimitDeg") || is("BodyTurnSeconds") || is("BodyTurnCurve") || is("BodySplitHips") || is("ChestTurnSeconds") ||
            is("ChestTurnLimitDeg");
@@ -2307,6 +2470,10 @@ void Adjust(int i, int steps)
             g_phoenixCensusButton.store(true); // (PHOENIX HUD CENSUS, 2026-12-23)
         if (strcmp(e.key, "PhoenixCensusDelayed") == 0)
             g_phoenixCensusDelayButton.store(true); // (2026-12-23, DELAYED CENSUS)
+        if (strcmp(e.key, "VkCensus") == 0)
+            g_vkCensusButton.store(true); // (VULKAN FRAME CENSUS, 2026-12-30: vkcore.cpp, the present thread)
+        if (strcmp(e.key, "VkCensusDelayed") == 0)
+            g_vkCensusDelayButton.store(true);
         // PHONE WATCH + HAND ITEM BROWSER (phonewatch.cpp, 2026-12-19): its buttons, taken by the game thread.
         if (strcmp(e.key, "PhoneWatchArm") == 0)
             g_phoneButtons.fetch_or(kPhoneBtnArm);
@@ -3012,6 +3179,8 @@ bool ConsumeHudStoreButton() { return g_hudStoreButton.exchange(false); }
 bool ConsumeInventoryButton() { return g_inventoryButton.exchange(false); }
 bool ConsumePhoenixCensusButton() { return g_phoenixCensusButton.exchange(false); } // (PHOENIX HUD CENSUS, 2026-12-23)
 bool ConsumePhoenixCensusDelayButton() { return g_phoenixCensusDelayButton.exchange(false); } // (2026-12-23, DELAYED CENSUS)
+bool ConsumeVkCensusButton() { return g_vkCensusButton.exchange(false); } // (VULKAN FRAME CENSUS, 2026-12-30)
+bool ConsumeVkCensusDelayButton() { return g_vkCensusDelayButton.exchange(false); }
 // SLOT GAME ACTIONS (settings.h): each slot's custom id in hex for its row's note (the logs all use hex).
 void RefreshSlotGameIdNotes()
 {
@@ -3165,6 +3334,7 @@ struct GfxValue
     const wchar_t* key;
     const wchar_t* value;
 };
+// (2026-12-31, Beta 3: checked against configs/defaults-2026-12-31/GRB.ini -- the same but ClothSimulation 2.)
 // (Values from configs/defaults-2026-12-18/GRB.ini: the user's graphics of 2026-12-18 -- user: "make my current settings
 // the defaults in the dll and redeploy ... Including the baseline graphics". Before: configs/defaults-2026-12-10.)
 constexpr GfxValue kGfxBaseline[] = {
@@ -3189,7 +3359,7 @@ constexpr GfxValue kGfxBaseline[] = {
     {L"Quality And Performance", L"VolumetricFog", L"0"},
     {L"Quality And Performance", L"SubSurfaceScattering", L"0"},
     {L"Quality And Performance", L"LongRangeShadows", L"2"},
-    {L"Quality And Performance", L"ClothSimulation", L"0"},
+    {L"Quality And Performance", L"ClothSimulation", L"2"}, // (2026-12-31, Beta 3: configs/defaults-2026-12-31/GRB.ini; was 0)
 };
 
 std::wstring GameIniPath()

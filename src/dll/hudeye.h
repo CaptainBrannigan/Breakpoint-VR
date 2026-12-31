@@ -24,6 +24,7 @@ void OnSetTargets(ID3D11DeviceContext* c, int kind, unsigned count, ID3D11Render
 void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height);
 // HudScaleFrame (game.cpp): the in-game HUD is up (no menu page, no back menu, the HUD manager shows it).
 void SetHudInGame(bool on);
+bool HudInGame(); // (2026-12-30, HUD PER EYE IN THE VULKAN HOST: vkhudeye.cpp reads it -- HudScaleFrame sets it in both hosts)
 bool GameReticleDrawn(); // RETICLE LAYER: the game composited its reticle layer in the last 0.4 s (its ADS is on)
 // AER WORLD MARKERS (aermark.cpp, 2026-12-17): the HUD per eye is shifting the HUD's draws in alternating eye this frame (on,
 // AER, a UI target known) -- the HUD offsets (settings) are part of that shift. Any thread.

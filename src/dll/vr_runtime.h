@@ -8,6 +8,7 @@
 // free slot and never waits; the worker submits the newest finished one, both eyes from the one texture with bounds.
 
 #include <cstdint>
+#include <vector>
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -49,6 +50,9 @@ bool LatestHead(HeadSample* out);
 bool LatestHands(HeadSample out[2]);
 // HANDS AT THE SOLVE (2026-12-16): the head and both controllers of the newest sample, under one lock (never mixed).
 bool LatestHeadAndHands(HeadSample* head, HeadSample hands[2]);
+// ONE POSE SAMPLE PER GAME FRAME (2026-12-30; settings::kPoseOneSample): the game's frame callback begins (true: the game thread is this
+// one) and ends (false: the next game frame's reads start). The game thread's reads in one frame then get one head + hands sample.
+void FramePoseCallback(bool begin);
 // CONTROLLER TIP: the render model's "tip" in the controller's own frame (OpenVR axes: x right, y up, z back; m).
 bool ControllerTip(int side, float out[3]);
 // CONTROLLER BASE: the render model's "base" (its bottom end), same frame. False when the model has none.
@@ -61,6 +65,10 @@ struct EyeInfo
     float eyeToHead[3][4] = {};
 };
 bool GetEyes(EyeInfo out[2]);
+// LENS-HIDDEN CORNER (2026-12-30): SteamVR's hidden-area mesh of both eyes on a kHiddenGrid x kHiddenGrid cell grid over an eye's image
+// (row-major from the top-left; 1 = hidden in BOTH eyes). False: no mesh yet / none. With version: copied only when it changed since.
+constexpr int kHiddenGrid = 256;
+bool HiddenBothCells(std::vector<unsigned char>* cells, int* version);
 
 // SCOPE VIEW (game.cpp ScopeForStamp -> scopeview.cpp, 2026-12-09): the optic's window and zero for one frame, in the
 // game world (the rig's Z-up axes). type 0 = none, 1 = holographic (a dot on the zero, no magnification), 2 = magnified

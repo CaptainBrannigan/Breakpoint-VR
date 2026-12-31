@@ -13,12 +13,16 @@ void Install(ID3D11DeviceContext* immediate);
 
 // Present thread: a detail-level line every 60 s (how many readbacks waited, and for how long). Also runs the REFRESH
 // TERRAIN TILES button (settings.h) when it was pressed.
+// (TERRAIN TILE COUNTERS IN VULKAN, 2026-12-30: GRB_vulkan.exe calls it from hooks.cpp VulkanFrameBegin -- the vkQueuePresentKHR
+// detour's thread, inside the game's queue lock; the button's row stays hidden there until the user OKs its byte write.)
 void OnPresent();
 
 // TERRAIN TILE COUNTERS (readback.cpp, 2026-12-14 evening): Present thread, every frame while VR is connected (stereo =
 // stereo runs this frame). Read-only: samples the terrain virtual texture's request / tile counters, and every 5 s while
 // stereo runs (and the 3 windows after it stops) logs them with the VT readback Maps counted in the Map hook.
 // Also the TERRAIN READBACK HOLD's per-frame state (on in two-view stereo only), its dashboard note and its one-session trace.
+// (TERRAIN TILE COUNTERS IN VULKAN, 2026-12-30: also from VulkanFrameBegin after the stamp -- the counters and their 5 s line only,
+// "(Vulkan; ...)": no Map counters, no hold, no trace, no hold note there; the VT's reads can't fail in that exe.)
 void TerrainFrame(bool stereo);
 
 // TERRAIN READBACK HOLD (readback.cpp, settings::kTerrainReadbackHold, 2026-12-15): called first in the copy hooks

@@ -28,12 +28,31 @@ namespace bpvr::vkhost {
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImage) X(vkCreateSemaphore) X(vkDestroySemaphore) \
     X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkQueueSubmit) X(vkCreateImage) X(vkDestroyImage)         \
     X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkGetSwapchainImagesKHR)                \
-    X(vkGetMemoryWin32HandlePropertiesKHR)
+    X(vkGetMemoryWin32HandlePropertiesKHR) X(vkCmdClearColorImage) X(vkCmdBlitImage)
 
 struct DeviceFns
 {
 #define BPVR_VK_DECLARE_FN(name) PFN_##name name = nullptr;
     BPVR_VK_DEVICE_FNS(BPVR_VK_DECLARE_FN)
+#undef BPVR_VK_DECLARE_FN
+};
+
+// (2026-12-31, VULKAN HUD CAPTURE; user: "Port it"; vkhudcap.h) The wrist screen's game-HUD capture's own extra device functions --
+// its panel's render passes / framebuffers / views, the twins' descriptor pools / sets and constant ring, the redraw's commands, the
+// fence polls. Loaded through the same real vkGetDeviceProcAddr as DeviceFns (driver pointers: our redraw, recorded into the game's
+// command buffer, never re-enters vkcore's detours, vkhudeye's shift or vkconst's tracking), but in their own table and NOT checked
+// into DeviceInfo::handOff -- a missing one turns only the capture off (DeviceInfo::captureFns), never the SteamVR hand-off.
+#define BPVR_VK_CAPTURE_FNS(X)                                                                                                       \
+    X(vkCreateRenderPass) X(vkCreateFramebuffer) X(vkCreateImageView) X(vkCreateBuffer) X(vkDestroyBuffer)                           \
+    X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateDescriptorPool) X(vkResetDescriptorPool)        \
+    X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkGetFenceStatus) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass)          \
+    X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdSetViewport)            \
+    X(vkCmdSetScissor) X(vkCmdDrawIndexed) X(vkCmdClearAttachments)
+
+struct CaptureFns
+{
+#define BPVR_VK_DECLARE_FN(name) PFN_##name name = nullptr;
+    BPVR_VK_CAPTURE_FNS(BPVR_VK_DECLARE_FN)
 #undef BPVR_VK_DECLARE_FN
 };
 
@@ -55,6 +74,11 @@ struct DeviceInfo
     bool presentScaling = false;
     VkPhysicalDeviceMemoryProperties memory{};
     DeviceFns fn;
+    // (2026-12-31, VULKAN HUD CAPTURE: the panel's viewport limits -- maxViewportDimensions, viewportBoundsRange -- and the uniform
+    // offset alignment of its constant ring; vkGetPhysicalDeviceProperties' own, kept whole)
+    VkPhysicalDeviceLimits limits{};
+    CaptureFns cfn;
+    bool captureFns = false; // every CaptureFns entry loaded
 };
 
 // The keyed-mutex memories one hand-off submit may write: a pair = the slot's two textures.

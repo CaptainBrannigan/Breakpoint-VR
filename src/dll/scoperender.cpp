@@ -3,6 +3,7 @@
 #include "dlss.h" // (2026-12-24, review: dlss::Guard around our copies -- the d3d11 detours pass them straight through, as CaptureSecondImage's)
 #include "log.h"
 #include "settings.h"
+#include "vkscope.h" // (VULKAN HOST, 2026-12-30: ForStamp / NoteDrawn answered from our hidden window's image there)
 
 #include <windows.h>
 #include <d3d11.h>
@@ -292,6 +293,8 @@ bool ForStamp(const vr::FrameStamp& stamp, Shown* out)
     const vr::ScopeStamp& s = stamp.scope;
     if (!out || !s.srLive || s.type != 2)
         return false;
+    if (settings::VulkanHost())
+        return vkscope::ForStamp(stamp, out); // (the SteamVR worker: our hidden window's image -- vkscope.h)
     std::lock_guard<std::mutex> lock(g_mutex);
     // (an image of this aiming episode only, and from its 2nd rendered frame on: the view's first frame after an unskip carries the
     // last episode's TAA history)
@@ -307,6 +310,11 @@ bool ForStamp(const vr::FrameStamp& stamp, Shown* out)
 
 void NoteDrawn(bool fromScopeImage)
 {
+    if (settings::VulkanHost())
+    {
+        vkscope::NoteDrawn(fromScopeImage);
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_mutex);
     if (fromScopeImage)
         ++g_s.drawnScope;

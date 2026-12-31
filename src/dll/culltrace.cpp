@@ -1570,7 +1570,8 @@ void StaleFrame(unsigned long long key, unsigned long long now)
     asked = false;
     Learnt moved = it->second;
     std::string how;
-    if (Relocate(moved, slots, &how))
+    // (2026-12-26: a learn that found no parts -- live 09:45, "0 part(s)" -- is never "all relocated": learnt again below)
+    if (!moved.parts.empty() && Relocate(moved, slots, &how))
     {
         bool same = true;
         for (size_t i = 0; i < moved.parts.size(); ++i)
@@ -1589,12 +1590,37 @@ void StaleFrame(unsigned long long key, unsigned long long now)
         snprintf(settings::gNvgLearnNote, sizeof(settings::gNvgLearnNote), "parts moved: relocated %zu", moved.parts.size());
         return;
     }
+    // (2026-12-26; user: "NVG lens cutouts broke and wouldn't come back up ... Seems to happen when nvg's are turned on most of the
+    // time" -- live 09:58-10:53: lost 6 times, the cut back only at a d-pad press, and three of the losses had 0 args slots: nothing
+    // of the goggles drawn -- raised, out of view -- not moved.) No slots: the goggles aren't drawn now; nothing is marked lost (the
+    // learnt parts stand for when they come back down).
+    if (slots.empty())
+    {
+        static int emptyLogs = 0;
+        if (emptyLogs++ < 20)
+            BPVR_LOG("nvg lens cut: no goggle draw cut for 1.5 s and no args slots drawn (the goggles raised / out of view): the learnt parts kept");
+        return;
+    }
     if (!g_relearn.count(key))
-        BPVR_LOG("nvg lens cut: no goggle draw cut for 1.5 s and the parts aren't found in the %zu args slots (placed:%s): the next d-pad press learns "
-                 "them again",
-                 slots.size(), how.empty() ? " none" : how.c_str());
+        BPVR_LOG("nvg lens cut: no goggle draw cut for 1.5 s and the parts aren't found in the %zu args slots (placed:%s): learnt again %s",
+                 slots.size(), how.empty() ? " none" : how.c_str(), nvg::NightVisionOn() ? "now (night vision is on)" : "at the next d-pad press");
     g_relearn.insert(key);
     snprintf(settings::gNvgLearnNote, sizeof(settings::gNvgLearnNote), "parts not found: lower the NVG (d-pad right) to learn again");
+    // AUTOMATIC RE-LEARN (2026-12-26): with night vision on (the goggles down and drawn) the parts are learnt again by themselves (the
+    // brief hide, as after a d-pad press) -- at most every 20 s, 30 times a session.
+    {
+        static unsigned long long lastAuto = 0;
+        static int autos = 0;
+        if (settings::kNvgLearn && nvg::NightVisionOn() && g_learnFrame.load() < 0 && !g_learnAt.load() && (!lastAuto || now - lastAuto >= 20000) &&
+            autos < 30)
+        {
+            ++autos;
+            lastAuto = now;
+            g_learnAt.store(now + 500);
+            BPVR_LOG("nvg lens cut: learning the NVG's parts again by itself (%d this session)", autos);
+            snprintf(settings::gNvgLearnNote, sizeof(settings::gNvgLearnNote), "parts not found: learning again...");
+        }
+    }
 }
 
 void LearnFrame()

@@ -80,10 +80,16 @@ bool LooksLikeDof(uintptr_t p, uintptr_t vt, uintptr_t shadow)
 }
 
 // Committed read-write private memory, for DoF objects by their vtable (no C++ objects here: __try).
+// (2026-12-30, the first live Vulkan run: this scan took 125 s for 11.0 GB there, against 4.3 s for 5.4 GB in DX11 -- GRB_vulkan.exe
+// maps gigabytes of GPU memory into the process write-combined, which reads uncached at ~90 MB/s; and the TAA scan, taa.cpp, never
+// finished. Game objects never live there: write-combined pages are skipped, as game.cpp's scans already did with Protect ==
+// PAGE_READWRITE exactly. DrbScanRegions below too.)
+unsigned long long g_wcSkipped = 0; // (the last DoF scan's write-combined bytes skipped -- Scan's log line; one scan at a time)
 int ScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t found[kMaxObjects], unsigned long long* scannedOut)
 {
     int count = 0;
     unsigned long long scanned = 0;
+    g_wcSkipped = 0;
     MEMORY_BASIC_INFORMATION mbi;
     for (uintptr_t a = 0x10000; a < 0x7FFFFFFF0000ull && count < kMaxObjects;)
     {
@@ -91,7 +97,9 @@ int ScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t found[kMaxObjects], un
             break;
         const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress), size = mbi.RegionSize;
         const DWORD prot = mbi.Protect & 0xFF;
-        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) &&
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_WRITECOMBINE))
+            g_wcSkipped += size;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) &&
             (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE))
         {
             scanned += size;
@@ -181,7 +189,7 @@ int DrbScanRegions(uintptr_t vt, uintptr_t shadow, uintptr_t ownerVt, uintptr_t 
         const DWORD prot = mbi.Protect & 0xFF;
         if (base < skipHi && base + size > skipLo)
             ++*stackSkipped; // (this thread's own stack)
-        else if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) &&
+        else if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && !(mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) &&
                  (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE))
         {
             scanned += size;
@@ -335,8 +343,8 @@ void Scan()
     }
     for (int i = count; i < kMaxObjects; ++i)
         g_objects[i].store(0);
-    BPVR_LOG("depth of field: %d effect object(s) found, %d hooked (%.1f GB scanned in %llu ms)", count, hooked, scanned / 1073741824.0,
-             GetTickCount64() - t0);
+    BPVR_LOG("depth of field: %d effect object(s) found, %d hooked (%.1f GB scanned in %llu ms; %.1f GB write-combined skipped)", count,
+             hooked, scanned / 1073741824.0, GetTickCount64() - t0, g_wcSkipped / 1073741824.0);
     g_scanning.store(false);
 }
 

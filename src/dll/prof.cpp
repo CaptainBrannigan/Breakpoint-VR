@@ -315,7 +315,14 @@ bool ListTake(ID3D11CommandList* l, Rec* out)
 // ended (render target 0's size / format and the target count, or the depth target for a depth-only bind), with its draw count;
 // the tail = the List stamp - the last mark. Every 10 s the 16 costliest (bpvr.log "scope passes"). Skipped-frame work shows up as
 // the scope lists of frames whose view was skipped (their passes are the output-level ones).
-constexpr int kPassMax = 64, kPassSets = 128, kPassPerFrame = 16;
+// (SCOPE VIEW PASS SWITCHES, 2026-12-30; user, 2026-12-24: "Cheaper scope render: time each pass inside the scope view and skip the
+// ones that don't matter at that size") Caps raised for the switches' measurements: kPassPerFrame 16 -> 64 -- a scope frame records
+// more lists than 16 (the DX11 21:14 log: 32.97 scope lists a frame; only 16 were attached, the rest released unread, so whole
+// passes could be missing from the segments -- no 2048-px bind ever showed in them) -- AND kPassSets 128 -> 512: a set stays
+// attached from its list's Execute to the frame's read-back (kRing 6, read 3 Presents later: ~4 frames), so 64 a frame needs ~256
+// sets held plus those still recording; 64 with 128 sets would starve the lists ("lists without a set"). passSet is an int16_t: 512
+// fits.
+constexpr int kPassMax = 64, kPassSets = 512, kPassPerFrame = 64;
 struct PassMark
 {
     ID3D11Query* q = nullptr;

@@ -243,7 +243,7 @@ void ThreadProc()
                         static int warned = 0;
                         if (warned++ < 3)
                             BPVR_LOG("body slots view: overlay %s not made (%d) -- no more made until the view is turned off and on (%d made); "
-                                     "VR HUD panels also use overlays (up to 6 with the wrist screen): turning VR HUD off frees them",
+                                     "VR HUD panels also use overlays (up to 6 with the ATAK): turning VR HUD off frees them",
                                      key, e, created);
                         o.handle = ::vr::k_ulOverlayHandleInvalid;
                         createBlocked = true;

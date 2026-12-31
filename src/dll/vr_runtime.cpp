@@ -13,6 +13,8 @@
 #include "game.h"     // (VULKAN HOST, 2026-12-30: game::IsVulkanHost)
 #include "vkshared.h" // (VULKAN HOST: the game side's Vulkan twins, at the end of this file)
 #include "vkhost.h"   // (VULKAN HOST, verify round 2026-12-30: vkhost::WaitAllHookFences)
+#include "scopeview.h" // (VULKAN HOST, 2026-12-30: the scope view drawn on the worker's pair -- DrawScopeOnPairVk)
+#include "vkscope.h"   // (VULKAN HOST, 2026-12-30: the scope render image from our hidden window)
 
 #include "../../third_party/openvr/headers/openvr.h"
 
@@ -341,6 +343,85 @@ void RefreshTips(::vr::IVRSystem* system)
     }
 }
 
+// LENS-HIDDEN CORNER (2026-12-30; user: "Use a corner the headset lens masks out ... let's try this first"): SteamVR's hidden-area mesh
+// (k_eHiddenAreaMesh_Standard: triangles over the pixels the lens never shows, in the eye texture's UV, v = 0 at the top) of both eyes,
+// rasterised once onto a kHiddenGrid x kHiddenGrid cell grid: a cell is hidden when its four corners and centre lie in a triangle of
+// BOTH eyes' meshes (an AER frame is either eye's whole image at the same pixels). Read again when the eyes change.
+std::mutex g_hiddenMutex;
+std::vector<unsigned char> g_hiddenCells; // (under g_hiddenMutex) kHiddenGrid^2, row-major from the top-left
+bool g_hiddenHave = false;
+int g_hiddenVersion = 0;
+
+void HiddenPoints(const ::vr::HiddenAreaMesh_t& mesh, std::vector<unsigned char>& pts, int g2)
+{
+    // pts: (2G+1)^2 sample points (cell corners and centres) at half-cell steps; 1 = inside a triangle
+    const int n = g2 + 1;
+    for (uint32_t t = 0; t < mesh.unTriangleCount; ++t)
+    {
+        const ::vr::HmdVector2_t* v = mesh.pVertexData + 3 * t;
+        const float x0 = v[0].v[0], y0 = v[0].v[1], x1 = v[1].v[0], y1 = v[1].v[1], x2 = v[2].v[0], y2 = v[2].v[1];
+        const float area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+        if (std::fabs(area) < 1e-12f)
+            continue;
+        const int ix0 = std::max(0, static_cast<int>(std::floor(std::min({x0, x1, x2}) * g2))), ix1 = std::min(g2, static_cast<int>(std::ceil(std::max({x0, x1, x2}) * g2)));
+        const int iy0 = std::max(0, static_cast<int>(std::floor(std::min({y0, y1, y2}) * g2))), iy1 = std::min(g2, static_cast<int>(std::ceil(std::max({y0, y1, y2}) * g2)));
+        for (int iy = iy0; iy <= iy1; ++iy)
+            for (int ix = ix0; ix <= ix1; ++ix)
+            {
+                if (pts[iy * n + ix])
+                    continue;
+                const float px = static_cast<float>(ix) / g2, py = static_cast<float>(iy) / g2;
+                const float w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) / area;
+                const float w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) / area;
+                const float w2 = 1.0f - w0 - w1;
+                const float eps = -1e-5f;
+                if (w0 >= eps && w1 >= eps && w2 >= eps)
+                    pts[iy * n + ix] = 1;
+            }
+    }
+}
+
+void RefreshHidden(::vr::IVRSystem* system, bool eyesChanged)
+{
+    static bool tried = false;
+    if (tried && !eyesChanged)
+        return;
+    tried = true;
+    const int g2 = kHiddenGrid * 2, n = g2 + 1;
+    std::vector<unsigned char> both(static_cast<size_t>(n) * n, 1);
+    uint32_t tris[2] = {};
+    for (int e = 0; e < 2; ++e)
+    {
+        const ::vr::HiddenAreaMesh_t mesh = system->GetHiddenAreaMesh(e == 0 ? ::vr::Eye_Left : ::vr::Eye_Right, ::vr::k_eHiddenAreaMesh_Standard);
+        tris[e] = mesh.pVertexData ? mesh.unTriangleCount : 0;
+        std::vector<unsigned char> pts(static_cast<size_t>(n) * n, 0);
+        if (tris[e])
+            HiddenPoints(mesh, pts, g2);
+        for (size_t i = 0; i < pts.size(); ++i)
+            both[i] = both[i] && pts[i];
+    }
+    std::vector<unsigned char> cells(static_cast<size_t>(kHiddenGrid) * kHiddenGrid, 0);
+    int hidden = 0;
+    for (int cy = 0; cy < kHiddenGrid; ++cy)
+        for (int cx = 0; cx < kHiddenGrid; ++cx)
+        {
+            bool all = true;
+            for (int dy = 0; dy <= 2 && all; ++dy)
+                for (int dx = 0; dx <= 2 && all; ++dx)
+                    all = both[(2 * cy + dy) * n + (2 * cx + dx)] != 0;
+            cells[cy * kHiddenGrid + cx] = all ? 1 : 0;
+            hidden += all ? 1 : 0;
+        }
+    {
+        std::lock_guard<std::mutex> lock(g_hiddenMutex);
+        g_hiddenCells.swap(cells);
+        g_hiddenHave = tris[0] > 0 && tris[1] > 0;
+        ++g_hiddenVersion;
+    }
+    BPVR_LOG("lens-hidden area: left eye %u triangles, right eye %u; hidden in both eyes %.1f%% of the eye's image (%d of %d cells)", tris[0], tris[1],
+             100.0 * hidden / (kHiddenGrid * kHiddenGrid), hidden, kHiddenGrid * kHiddenGrid);
+}
+
 void RefreshEyes(::vr::IVRSystem* system)
 {
     EyeInfo eyes[2];
@@ -355,6 +436,7 @@ void RefreshEyes(::vr::IVRSystem* system)
     bool changed = !g_haveEyes || memcmp(eyes, g_eyes, sizeof(eyes)) != 0;
     memcpy(g_eyes, eyes, sizeof(eyes));
     g_haveEyes = true;
+    RefreshHidden(system, changed); // (LENS-HIDDEN CORNER: once, and again when the eyes change)
     if (changed)
         BPVR_LOG("eyes: left tan %.3f %.3f %.3f %.3f, right tan %.3f %.3f %.3f %.3f, IPD %.1f mm", eyes[0].tanLeft,
                  eyes[0].tanRight, eyes[0].tanTop, eyes[0].tanBottom, eyes[1].tanLeft, eyes[1].tanRight, eyes[1].tanTop,
@@ -589,6 +671,62 @@ bool TakeNewest(OwnSlots& own)
             g_slots.state[newest] = SlotState::Published; // try again next loop
     }
     return own.held >= 0;
+}
+
+// SCOPE VIEW IN THE VULKAN HOST (2026-12-30; user: "add both glass and scope"; analysis\vulkan\feature_port_plan.md phase 1). In GRB.exe
+// scopeview::Draw runs at the DXGI Present on the back buffer, the eye's own pixels magnified inside the optic's window. GRB_vulkan.exe
+// has no D3D11 back buffer -- but each AER pair reaches this worker as two D3D11 textures (the hand-off slots, render target + shader
+// resource, held here at key 1) with the pair's stamp (each eye's camera; the right frame's optic in scope, the left frame's in
+// fsScopeLeft). So the same Draw runs here, once per newly taken pair, on the worker's own device: the left texture with eye 0 and the
+// left frame's optic, the right with eye 1 and the right's. Before the pair's first Submit (the compositor's copy follows on this
+// device's context). No game reticle (its view is a GRB.exe D3D11 one: the dot / crosshair is drawn) and no scope render image (its
+// capture is D3D11 too) -- both forced off in the copies.
+void DrawScopeOnPairVk(OwnSlots& own)
+{
+    if (!settings::VulkanHost() || own.held < 0 || !own.heldPair || !own.device)
+        return;
+    // (SCOPE RENDER IN THE VULKAN HOST, vkscope.h, 2026-12-30: our window's newest image taken at key 1 first, for scoperender::ForStamp)
+    vkscope::WorkerPoll(own.device);
+    const FrameStamp& st = own.heldStamp;
+    if (!st.valid || !st.stereo || !st.twoTextures)
+        return;
+    const bool left = st.fsHaveScopeLeft ? st.fsScopeLeft.type > 0 : st.scope.type > 0;
+    if (!left && st.scope.type <= 0)
+        return;
+    ID3D11DeviceContext* ctx = nullptr;
+    own.device->GetImmediateContext(&ctx);
+    if (!ctx)
+        return;
+    FrameStamp eye[2] = {st, st};
+    for (int e = 0; e < 2; ++e)
+    {
+        eye[e].eye = e;
+        eye[e].sourceHalf = -1;
+        eye[e].fullFrame = true;
+        eye[e].bothEyes = false;
+    }
+    if (st.fsHaveScopeLeft)
+        eye[0].scope = st.fsScopeLeft;
+    for (int e = 0; e < 2; ++e)
+    {
+        eye[e].scope.reticleView = 0;
+        // (2026-12-30: the scope render's image comes from our hidden window's swapchain now -- vkscope.h -- so the stamp's srLive stands
+        // while the Vulkan scope render is on; scoperender::ForStamp answers from vkscope)
+        eye[e].scope.srLive = eye[e].scope.srLive && settings::kVkScopeEngineTest;
+    }
+    ID3D11Texture2D* tex[2] = {own.tex[own.held], own.tex2[own.held]};
+    for (int e = 0; e < 2; ++e)
+        if (tex[e] && eye[e].scope.type > 0)
+            scopeview::Draw(own.device, ctx, tex[e], eye[e]);
+    ctx->Flush();
+    ctx->Release();
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        BPVR_LOG("scope view (Vulkan): drawn on the worker's pair (left %s, right %s)", eye[0].scope.type == 2 ? "magnified" : eye[0].scope.type == 1 ? "holographic" : "none",
+                 eye[1].scope.type == 2 ? "magnified" : eye[1].scope.type == 1 ? "holographic" : "none");
+    }
 }
 
 // The flat screen for menus and loading: an overlay carrying a copy of the frame (plain shared texture, so the
@@ -965,6 +1103,8 @@ void RunSession()
         vrinput::Update();
         const uint64_t seqBefore = own.heldSeq;
         const bool have = TakeNewest(own);
+        if (have && own.heldSeq != seqBefore)
+            DrawScopeOnPairVk(own); // (VULKAN HOST, 2026-12-30: the scope view on the newly taken pair -- GRB.exe draws it at Present)
         {
             // FRAME TIMING (perf.h): how many headset frames the previous image stayed up, counted when a new one comes.
             static int upFor = 0;
@@ -1310,11 +1450,128 @@ void ClearSizedEyeSize()
     g_sizedSet.store(false);
 }
 
+// ONE POSE SAMPLE PER GAME FRAME (2026-12-30; user, from a Tarkov VR mod: the headset read first each frame, "head/hands all get placed
+// at the same time ... Aiming and leaning feels smoother than ever"). The game thread's frame runs the pose solve (hand IK, the head
+// bone), then its frame callback (stereo.cpp HookSlot10: the eyes / camera), and each read "the newest sample" at its own moment -- the
+// headset polls at its own rate, so one game frame could place the camera and the hands from different samples. A game frame = from
+// the end of one frame callback to the end of the next (FramePoseCallback). On the game thread, with settings::kPoseOneSample on, the
+// first read of a frame takes the newest head + hands sample and every later read of that frame gets the same one; other threads (the
+// SteamVR worker, the VR HUD) read live. Measured either way: the frames whose game-thread reads saw more than one sample (10 s line).
+std::atomic<DWORD> g_gameThread{0};
+std::atomic<uint64_t> g_poseEpoch{1};
+uint64_t g_snapEpoch = 0; // (under g_headMutex)
+HeadSample g_snapHead, g_snapHands[2];
+struct PoseFrameStats
+{
+    uint64_t epoch = 0, firstSeq = 0;
+    int distinct = 0;
+    bool inCallback = false;
+    long long frames = 0, mixed = 0, distinctSum = 0, reads = 0, readsBefore = 0, readsInCallback = 0, otherThreadReads = 0, maxDistinct = 0;
+    uint64_t lastSeq = 0;
+    unsigned long long nextLog = 0;
+} g_pfs; // (under g_headMutex)
+std::atomic<bool> g_inFrameCallback{false};
+
+// Under g_headMutex: what a read gets -- the frame's snapshot on the game thread with the setting on, else the live sample.
+void ReadPoses(HeadSample* head, HeadSample hands[2])
+{
+    const bool game = GetCurrentThreadId() == g_gameThread.load(std::memory_order_relaxed);
+    if (!game)
+    {
+        ++g_pfs.otherThreadReads;
+        if (head)
+            *head = g_head;
+        if (hands)
+        {
+            hands[0] = g_hands[0];
+            hands[1] = g_hands[1];
+        }
+        return;
+    }
+    const uint64_t ep = g_poseEpoch.load(std::memory_order_relaxed);
+    // (the measurement, on the LIVE sample: what each game-thread read would get without the snapshot)
+    PoseFrameStats& s = g_pfs;
+    if (s.epoch != ep)
+    {
+        if (s.epoch)
+        {
+            ++s.frames;
+            s.distinctSum += s.distinct;
+            if (s.distinct > 1)
+                ++s.mixed;
+            if (s.distinct > s.maxDistinct)
+                s.maxDistinct = s.distinct;
+        }
+        s.epoch = ep;
+        s.distinct = 1;
+        s.lastSeq = g_head.sequence;
+    }
+    else if (g_head.sequence != s.lastSeq)
+    {
+        ++s.distinct;
+        s.lastSeq = g_head.sequence;
+    }
+    ++s.reads;
+    ++(g_inFrameCallback.load(std::memory_order_relaxed) ? s.readsInCallback : s.readsBefore);
+    const unsigned long long now = GetTickCount64();
+    if (!s.nextLog)
+        s.nextLog = now + 10000;
+    else if (now >= s.nextLog)
+    {
+        s.nextLog = now + 10000;
+        static int lines = 0;
+        if (s.frames > 0 && lines++ < 200)
+            BPVR_LOG("poses per game frame (10 s, %s): %lld frames; reads on the game thread %lld (%lld before the frame callback, %lld in it), "
+                     "other threads %lld; frames whose reads saw more than one headset sample %lld (%.0f%%), samples a frame %.2f avg / %lld max",
+                     settings::kPoseOneSample ? "one sample per frame ON -- the counts are what the live reads would have seen" : "live reads",
+                     s.frames, s.reads, s.readsBefore, s.readsInCallback, s.otherThreadReads, s.mixed, 100.0 * s.mixed / s.frames,
+                     static_cast<double>(s.distinctSum) / s.frames, s.maxDistinct);
+        s.frames = s.mixed = s.distinctSum = s.reads = s.readsBefore = s.readsInCallback = s.otherThreadReads = s.maxDistinct = 0;
+    }
+    if (settings::kPoseOneSample)
+    {
+        if (g_snapEpoch != ep)
+        {
+            g_snapEpoch = ep;
+            g_snapHead = g_head;
+            g_snapHands[0] = g_hands[0];
+            g_snapHands[1] = g_hands[1];
+        }
+        if (head)
+            *head = g_snapHead;
+        if (hands)
+        {
+            hands[0] = g_snapHands[0];
+            hands[1] = g_snapHands[1];
+        }
+        return;
+    }
+    if (head)
+        *head = g_head;
+    if (hands)
+    {
+        hands[0] = g_hands[0];
+        hands[1] = g_hands[1];
+    }
+}
+
+void FramePoseCallback(bool begin)
+{
+    if (begin)
+    {
+        g_gameThread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        g_inFrameCallback.store(true, std::memory_order_relaxed);
+        return;
+    }
+    g_inFrameCallback.store(false, std::memory_order_relaxed);
+    g_poseEpoch.fetch_add(1, std::memory_order_relaxed); // (the next game frame's reads start here)
+}
+
 bool LatestHead(HeadSample* out)
 {
     std::lock_guard<std::mutex> lock(g_headMutex);
-    *out = g_head;
-    return g_head.valid;
+    ReadPoses(out, nullptr);
+    return out->valid;
 }
 
 // CONTROLLER TIP (above): the tip in the controller's own frame (OpenVR axes, m); false until found.
@@ -1339,18 +1596,28 @@ bool ControllerBase(int side, float out[3])
 bool LatestHands(HeadSample out[2])
 {
     std::lock_guard<std::mutex> lock(g_headMutex);
-    out[0] = g_hands[0];
-    out[1] = g_hands[1];
-    return g_hands[0].valid || g_hands[1].valid;
+    ReadPoses(nullptr, out);
+    return out[0].valid || out[1].valid;
 }
 
 bool LatestHeadAndHands(HeadSample* head, HeadSample hands[2])
 {
     std::lock_guard<std::mutex> lock(g_headMutex);
-    *head = g_head;
-    hands[0] = g_hands[0];
-    hands[1] = g_hands[1];
-    return g_head.valid && (g_hands[0].valid || g_hands[1].valid);
+    ReadPoses(head, hands);
+    return head->valid && (hands[0].valid || hands[1].valid);
+}
+
+bool HiddenBothCells(std::vector<unsigned char>* cells, int* version)
+{
+    std::lock_guard<std::mutex> lock(g_hiddenMutex);
+    if (!g_hiddenHave)
+        return false;
+    if (version && *version == g_hiddenVersion)
+        return true; // (unchanged: the caller's copy stands)
+    *cells = g_hiddenCells;
+    if (version)
+        *version = g_hiddenVersion;
+    return true;
 }
 
 bool GetEyes(EyeInfo out[2])
@@ -2967,6 +3234,20 @@ void BothEyesUnavailableVk()
     ++g_second.bothConsecutive;
 }
 } // namespace
+
+// SCOPE RENDER IN THE VULKAN HOST (vkscope.h, 2026-12-30): the hand-off's slot device, KMT import and format map for the scope window's
+// shared texture. Present thread (the slot device is made there).
+ID3D11Device* SlotDeviceForVk(const vkhost::DeviceInfo& dev) { return SlotDeviceVk(dev); }
+
+bool ImportSharedTextureVk(const vkhost::DeviceInfo& dev, HANDLE handle, VkFormat format, VkExtent2D extent, VkImage* image, VkDeviceMemory* memory,
+                           char* why, size_t whySize)
+{
+    uint32_t type = 0;
+    VkDeviceSize bytes = 0;
+    return ImportSlotTextureVk(dev, handle, format, extent, image, memory, &type, &bytes, why, whySize);
+}
+
+DXGI_FORMAT DxgiFormatForVk(VkFormat format) { return DxgiFormatOfVk(format); }
 
 bool PublishEyesVk(vkhost::PublishContext& ctx, const FrameStamp& stamp)
 {

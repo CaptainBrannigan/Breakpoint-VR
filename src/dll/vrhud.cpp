@@ -103,6 +103,28 @@ struct ForearmHolder
 };
 std::mutex g_forearmMutex;
 ForearmHolder g_forearm[2] = {};
+// CHEST ATAK (2026-12-30) <- game.cpp BodySlotsFrame (vrhud.h SetChestScreen): the chest screen's pose in tracking space (OpenVR axes),
+// how far it is open (0 stowed .. 1 open), whether it is drawn and when it came (0 none). A leaf lock: one copy in, one copy out.
+// (2026-12-30, HINGE BY HAND: `drawn` is game.cpp's -- the toggle's "open past 0.1 of the flip" that was tested here, kChestShowOpen,
+// moved there with it, or the hand's hinge past 15 deg from the stowed angle.)
+struct ChestHolder
+{
+    float p[3];
+    float q[4];
+    float open;
+    bool drawn;
+    unsigned long long at;
+};
+std::mutex g_chestMutex;
+ChestHolder g_chest = {};
+// (2026-12-30, HINGE BY HAND) How the folded chest screen opens, for the panels' notes: the toggle's words as before; with the hinge,
+// a hand swings it (and the look, if on).
+const char* ChestFoldedWhy()
+{
+    return !settings::kVrHudChestHinge ? "chest: stowed (look down / grip it)"
+           : settings::kVrHudChestLook ? "chest: folded (swing it down by hand, or look down)"
+                                       : "chest: folded (grip it and swing it down)";
+}
 
 // ---- THE TRANSFORM MATH (one place, 2026-12-16) ----
 // OpenVR's own axes throughout: a controller's frame is +X right, +Y up, +Z back (toward the wrist; -Z is where it points);
@@ -1203,8 +1225,16 @@ void SlotsPage(WristView& v)
             snprintf(label, sizeof(label), "%s (off hand)", settings::kAttachNames[a]);
             v.Add(label, name);
         }
+    // (2026-12-30, CHEST ATAK: on the chest either hand swaps the pages, and a grip on the mount holds it open / stows it -- the
+    // review's hold toggle, game.cpp ChestAtakToggle. HINGE BY HAND: a grip on the screen or the mount swings it instead -- a tap on
+    // the screen is still the page swap)
+    const bool chest = settings::kVrHudWristPlace == 1;
     if (settings::kVrHudWristGrab && settings::kVrHudWristGrabPriority > 0)
-        v.Add("This screen (gun hand)", settings::kVrHudWristGrabHold == 0 ? "Tap next, hold back" : "Tap: next page");
+        v.Add(chest ? "This screen (either hand)" : "This screen (gun hand)", settings::kVrHudWristGrabHold == 0 ? "Tap next, hold back" : "Tap: next page");
+    if (chest && settings::kVrHudChestHinge && settings::kVrHudWristGrabPriority > 0)
+        v.Add("Its hinge (either hand)", "Grip and swing it");
+    else if (chest && settings::kVrHudChestGrip && settings::kVrHudWristGrabPriority > 0)
+        v.Add("Chest mount (either hand)", "Grip: hold open / stow");
     // (2026-12-17) the compass watch's swipe. (The compact page holds 12 cells: with a full slot list this one is left out.)
     if (settings::kVrHudCompass && settings::kVrHudCompassGrab && settings::kVrHudCompassGrabPriority > 0)
         v.Add("Compass watch (gun hand)", "Tap next, hold back");
@@ -1333,7 +1363,24 @@ struct PanelState
     // second. Both reset on success.
     int texFails = 0;
     unsigned long long texRetryAt = 0, placeFailedAt = 0;
+    int texRemakes = 0; // (2026-12-31: new textures after 5 InvalidTexture refusals in a row, at most 2 per thread life)
 
+    // (2026-12-31, user, Vulkan: "turning the vr game hud off then back on broke it and it never came back" -- the remade panel's
+    // every SetOverlayTexture was refused with error 24, InvalidTexture. The panel's textures had been released with its overlay and
+    // made again at once; new textures of the same size land at the freed addresses, and SteamVR's client side appears to remember
+    // a texture by its address -- it handed the compositor the old, gone texture. The same reuse is the settings tab's frozen
+    // picture (dashboard.cpp). So a panel's textures are made once and kept for the thread's life: ForgetContent when its overlay
+    // goes, ReleaseTextures only when the thread ends or a texture can't be made.)
+    void ForgetContent()
+    {
+        pending = nullptr;
+        hasContent = false;
+        key.clear();
+        next = 0;
+        drawnArrow = drawnNorth = 1e9f;
+        texFails = 0;
+        texRetryAt = 0;
+    }
     void ReleaseTextures()
     {
         for (ID3D11Texture2D*& t : tex)
@@ -1342,13 +1389,7 @@ struct PanelState
                 t->Release();
                 t = nullptr;
             }
-        pending = nullptr;
-        hasContent = false;
-        key.clear();
-        next = 0;
-        drawnArrow = drawnNorth = 1e9f;
-        texFails = 0;
-        texRetryAt = 0;
+        ForgetContent();
     }
 };
 
@@ -1540,6 +1581,16 @@ void Report(const PanelState* panels, const Plan* plans, int made, int failed, b
              w.others[1].seen ? w.others[1].reserve : -1, w.others[2].seen ? w.others[2].loaded : -1, w.others[2].seen ? w.others[2].reserve : -1,
              s.status.stance, s.status.speed, s.status.aim, s.status.vision, s.status.vehiclePhase, s.status.vehicleType, s.status.camValid ? "valid" : "none",
              s.markers.scanOk ? "scanned" : "not scanned", s.markers.n, s.markers.total);
+    // (2026-12-30, CHEST ATAK) where the screen is worn, and on the chest the pose game.cpp hands over (tracking space) and the flip
+    // (2026-12-30, HINGE BY HAND: the hinge mode and whether game.cpp has it drawn)
+    float cp[3] = {}, cq[4] = {0.0f, 0.0f, 0.0f, 1.0f}, open = 0.0f;
+    unsigned long long at = 0;
+    bool drawn = false;
+    const bool chestPose = ChestScreen(cp, cq, &open, &at, &drawn);
+    BPVR_LOG("vrhud report: screen worn on the %s; chest pose %s (%.2f / %.2f / %.2f m, open %.2f, %s, %llu ms old; %s); %s",
+             settings::kVrHudWristPlace == 1 ? "chest (flip-down ATAK)" : "wrist", chestPose ? "fresh" : "none", cp[0], cp[1], cp[2], open,
+             drawn ? "drawn" : "not drawn", chestPose ? GetTickCount64() - std::min(at, GetTickCount64()) : 0ull,
+             settings::kVrHudChestHinge ? "hinge by hand" : "the toggle", settings::gVrHudChestNote);
 }
 
 void ThreadProc()
@@ -1557,7 +1608,7 @@ void ThreadProc()
     timing.since = GetTickCount64();
     static int madeLogs = 0, failLogs = 0, timingLogs = 0, toggleLogs = 0; // (log caps, per process)
 
-    // Destroys every panel's overlay (under the lock) and its textures (after). Returns how many overlays went.
+    // Destroys every panel's overlay (under the lock); the textures are kept (PanelState::ForgetContent). Returns how many went.
     auto destroyAll = [&]() {
         int destroyed = 0;
         {
@@ -1572,7 +1623,7 @@ void ThreadProc()
         }
         for (PanelState& p : panels)
         {
-            p.ReleaseTextures();
+            p.ForgetContent();
             p.canvas.reset();
             p.alpha = 0.0f;
             p.alphaSent = -1.0f;
@@ -1657,6 +1708,29 @@ void ThreadProc()
             wasOn = true;
             if (toggleLogs++ < 60)
                 BPVR_LOG("vrhud: VR HUD on");
+        }
+        // DEVICE LOST (2026-12-31, user, Vulkan: "all steam vr overlays break and don't come back now"): the log had this thread's own
+        // D3D11 device die mid-session (a GPU stall just before) -- its textures refused by SteamVR as invalid (error 24), new ones
+        // not made -- and nothing ever made it again, so every panel stayed dead. Checked each loop (one call): a removed device is
+        // logged with its reason, every panel's textures and the device let go, and the device made again below; the panels are
+        // drawn into new textures and handed over again. At most 8 times a session.
+        static int deviceRebuilds = 0;
+        if (gpuReady && gpu.device && deviceRebuilds < 8)
+        {
+            const HRESULT removed = gpu.device->GetDeviceRemovedReason();
+            if (removed != S_OK)
+            {
+                ++deviceRebuilds;
+                BPVR_ERROR("vrhud: the panels' D3D11 device was lost (reason 0x%08X) -- made again (%d of 8): every panel redrawn on new textures",
+                           static_cast<unsigned>(removed), deviceRebuilds);
+                for (PanelState& p : panels)
+                {
+                    p.ReleaseTextures();
+                    p.texRemakes = 0;
+                }
+                gpu.Release();
+                gpuReady = false;
+            }
         }
         if (!gpuReady && !gpuFailed)
         {
@@ -1911,6 +1985,17 @@ void ThreadProc()
             }
         }
 
+        // CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace, vrhud.h ChestScreen): with the screen worn on the chest, the wrist screen
+        // and the game HUD screen are placed ABSOLUTE at the pose game.cpp hands over each game frame (the chest's hinge x the flip --
+        // no tracked device carries the chest), shown while game.cpp says it is drawn (2026-12-30, HINGE BY HAND: the toggle open past
+        // 0.1 of its flip, as this tested before, or the hand's hinge past 15 deg); the look-to-show and the off hand's grip rules are
+        // the wrist's only (the look that opens it is game.cpp's). Re-sent each new pose, so the loop runs fast while it shows.
+        const bool chest = settings::kVrHudWristPlace == 1;
+        float chestP[3] = {}, chestQ[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        unsigned long long chestTick = 0;
+        bool chestDrawn = false;
+        const bool chestFresh = chest && ChestScreen(chestP, chestQ, nullptr, &chestTick, &chestDrawn);
+        bool chestFast = false;
         // THE WRIST SCREEN (2026-12-16; settings.h kVrHudWrist): the off hand's inner wrist, its pages, the watch's look to show.
         // The gun hand's quick grip in its box (game.cpp BodySlotsFrame, only while this stamps it shown) and the dashboard's
         // Next / Previous step the pages.
@@ -2049,9 +2134,18 @@ void ThreadProc()
                 pl.place = ValidDevice(pl.device);
                 pl.xf = ToHmd(offset);
                 pl.widthM = std::max(0.01f, wM);
+                // (2026-12-30, CHEST ATAK: absolute, at the chest pose game.cpp handed over -- re-sent per new one)
+                if (chest)
+                {
+                    pl.absolute = true;
+                    pl.place = chestFresh;
+                    pl.tick = chestTick;
+                    pl.xf = ToHmd(FromPose(chestP, chestQ));
+                }
                 // LOOK TO SHOW (the watch's rule): shown within 40 deg of facing the eyes, hidden past 55 (no pose: hidden).
+                // (2026-12-30, CHEST ATAK: the wrist's rule only -- on the chest game.cpp's look opens it)
                 const bool haveFace = hands[offSide].valid;
-                if (haveFace && haveHead)
+                if (!chest && haveFace && haveHead)
                 {
                     const Xf face = Compose(FromHmd(hands[offSide].m), offset);
                     float faceN[3];
@@ -2084,8 +2178,13 @@ void ThreadProc()
                 // (2026-12-23, PHONE + SCREEN ALWAYS ON: while phonewatch keeps the phone shown (settings::gPhoneScreenUp, set each
                 // game frame), the screen stays up with it -- neither the look rule nor the off-hand grip rule hides it)
                 const bool phoneUp = settings::gPhoneScreenUp;
-                pl.visible = page >= 0 && ValidDevice(pl.device) && haveFace && (test || gameOk) &&
-                             (test || phoneUp || !settings::kVrHudWristLook || p.looked) && (test || phoneUp || !vrinput::GripDown(offSide));
+                // (2026-12-30, CHEST ATAK: on the chest shown while open -- no tracked device, no look-to-show, no off-hand grip rule:
+                // "Phone + screen always on" keeps only the phone up there, the screen folds away when stowed)
+                pl.visible = chest ? page >= 0 && (test || gameOk) && chestFresh && chestDrawn
+                                   : page >= 0 && ValidDevice(pl.device) && haveFace && (test || gameOk) &&
+                                         (test || phoneUp || !settings::kVrHudWristLook || p.looked) && (test || phoneUp || !vrinput::GripDown(offSide));
+                if (pl.visible && chest)
+                    chestFast = true;
                 if (pl.visible)
                 {
                     WristView v;
@@ -2154,6 +2253,7 @@ void ThreadProc()
                 const char* why = plans[i].visible       ? "shown"
                                   : !fresh               ? "hidden: no game data"
                                   : !gameOk              ? "hidden: not in game / first person"
+                                  : chest                ? (!chestFresh ? "hidden: no chest pose (body pose edits off?)" : ChestFoldedWhy())
                                   : !hands[offSide].valid ? "hidden: off-hand controller not tracked"
                                   : vrinput::GripDown(offSide) ? "hidden: the off hand grips"
                                                          : "hidden: not looked at";
@@ -2213,16 +2313,29 @@ void ThreadProc()
                 pl.place = ValidDevice(pl.device);
                 pl.xf = ToHmd(WristHolder(offSide, FromPose(op, oq))); // (2026-12-23, PHONE RIDES THE FOREARM: as the wrist screen)
                 pl.widthM = std::clamp(settings::kVrHudGameHudWidthCm * 0.01f, 0.04f, 0.30f);
+                // (2026-12-30, CHEST ATAK: as the wrist screen above -- absolute at the chest pose)
+                if (chest)
+                {
+                    pl.absolute = true;
+                    pl.place = chestFresh;
+                    pl.tick = chestTick;
+                    pl.xf = ToHmd(FromPose(chestP, chestQ));
+                }
                 // (2026-12-23, PHONE + SCREEN ALWAYS ON: as the wrist screen above -- up while phonewatch keeps the phone shown
                 // (settings::gPhoneScreenUp), past the look and grip rules; the pop-ups unchanged)
                 const bool phoneUp = settings::gPhoneScreenUp;
-                pl.visible = page >= 0 && ValidDevice(pl.device) && hands[offSide].valid && gameOk &&
-                             (popup || phoneUp || !settings::kVrHudWristLook || wristLooked) && (popup || phoneUp || !vrinput::GripDown(offSide));
+                // (2026-12-30, CHEST ATAK: shown while open -- the pop-ups open it, game.cpp)
+                pl.visible = chest ? page >= 0 && gameOk && chestFresh && chestDrawn
+                                   : page >= 0 && ValidDevice(pl.device) && hands[offSide].valid && gameOk &&
+                                         (popup || phoneUp || !settings::kVrHudWristLook || wristLooked) && (popup || phoneUp || !vrinput::GripDown(offSide));
+                if (pl.visible && chest)
+                    chestFast = true;
                 why = page < 0 ? (wheelLearning ? "RB menu open: learning its picture (a note)"
                                   : gamePage == hudcap::kPageMarkers ? "the mod's Markers page" : gamePage == hudcap::kPageWheel ? "RB menu closed (a note)" : "no page turned on")
-                      : pl.visible ? (wheel ? "shown: the RB menu" : loot ? "shown: the loot popup" : phoneUp ? "shown: phone + screen always on" : "shown")
+                      : pl.visible ? (wheel ? "shown: the RB menu" : loot ? "shown: the loot popup" : chest ? "shown: on the chest" : phoneUp ? "shown: phone + screen always on" : "shown")
                       : !fresh ? "hidden: no game data"
                       : !gameOk ? "hidden: not in game / first person"
+                      : chest ? (!chestFresh ? "hidden: no chest pose (body pose edits off?)" : ChestFoldedWhy())
                       : !hands[offSide].valid ? "hidden: off-hand controller not tracked"
                       : vrinput::GripDown(offSide) ? "hidden: the off hand grips"
                                                    : "hidden: not looked at";
@@ -2574,6 +2687,31 @@ void ThreadProc()
                             if (texSetLogs++ < 40)
                                 BPVR_LOG("vrhud: panel %d (%s): SetOverlayTexture error %d (failure %d) -- the hand-over is retried %s", i,
                                          kSpecs[i].name, static_cast<int>(te), p.texFails, p.texFails <= 3 ? "next loop" : "in 1 s");
+                            // (2026-12-31) Refused as an invalid texture 5 times in a row: SteamVR won't take these textures. A new
+                            // pair is made WHILE the old pair is still held -- so it can't land at the old addresses -- and the
+                            // old pair released after; the picture is drawn again into the new one. At most twice per thread life.
+                            if (te == ::vr::VROverlayError_InvalidTexture && p.texFails >= 5 && p.texRemakes < 2)
+                            {
+                                ID3D11Texture2D* fresh[2] = {};
+                                const bool made = gpu.MakeTextures(kSpecs[i].w, kSpecs[i].h, fresh);
+                                if (made)
+                                {
+                                    for (ID3D11Texture2D*& t : p.tex)
+                                        if (t)
+                                            t->Release();
+                                    p.tex[0] = fresh[0];
+                                    p.tex[1] = fresh[1];
+                                    p.ForgetContent();
+                                }
+                                else
+                                    for (ID3D11Texture2D* t : fresh)
+                                        if (t)
+                                            t->Release();
+                                ++p.texRemakes;
+                                BPVR_LOG("vrhud: panel %d (%s): 5 invalid-texture refusals in a row -- %s (remake %d of 2)", i,
+                                         kSpecs[i].name, made ? "new textures made beside the old, the old released" : "new textures NOT made",
+                                         p.texRemakes);
+                            }
                         }
                     }
                     if (pl.place)
@@ -2632,7 +2770,7 @@ void ThreadProc()
             for (int k = 0; k < releaseCount; ++k)
             {
                 PanelState& p = panels[toRelease[k]];
-                p.ReleaseTextures();
+                p.ForgetContent(); // (the textures stay: made again they could land at the freed addresses -- ForgetContent)
                 p.canvas.reset();
                 p.alpha = 0.0f;
                 p.alphaSent = -1.0f;
@@ -2685,11 +2823,14 @@ void ThreadProc()
             timing.loopSumUs = timing.loopMaxUs = timing.redrawMaxMs = timing.uploadMaxMs = timing.lockMaxMs = 0.0;
             timing.anyShown = false;
         }
-        // ~30 loops a second; faster while the count rides the magazine in world space (an absolute transform per game frame).
-        Sleep(fastLoop || gameHudFast ? 8 : 33);
+        // ~30 loops a second; faster while the count rides the magazine in world space (an absolute transform per game frame) --
+        // (2026-12-30, CHEST ATAK) or the screen shows on the chest, placed the same way.
+        Sleep(fastLoop || gameHudFast || chestFast ? 8 : 33);
     }
 
     destroyAll();
+    for (PanelState& p : panels)
+        p.ReleaseTextures(); // (the thread's end: the overlays that showed them are gone)
     ReleaseFonts();
     gpu.Release();
 }
@@ -2809,6 +2950,60 @@ bool ForearmTwist(int side, float pos[3], float rot[4])
         return false;
     memcpy(pos, f.p, sizeof(f.p));
     memcpy(rot, f.q, sizeof(f.q));
+    return true;
+}
+
+// ---- CHEST ATAK (2026-12-30; vrhud.h): the one formula, and game.cpp BodySlotsFrame's pose (a leaf lock) ----
+void ChestScreenOffset(float flipDeg, float pos[3], float rot[4], float* widthM, float* heightM)
+{
+    // (the size only: the wrist screen's, or the game HUD screen's 16:9 with "Screens: the game's own HUD" -- WristPanelOffset's own
+    // rule; its offset on the wrist isn't used on the chest)
+    float wp[3], wq[4], w = 0.08f, h = 0.06f;
+    WristPanelOffset(1, wp, wq, &w, &h);
+    // R = RotX(-flip) about the hinge (the hinge frame's +X, the body's right): RotX(a) turns +Y to (0, cos a, sin a) -- a = -90 deg
+    // lays the screen's up along -Z, forward. The centre half the height up the screen from the hinge (its bottom edge).
+    const float a = -flipDeg * kDeg;
+    rot[0] = std::sin(0.5f * a);
+    rot[1] = 0.0f;
+    rot[2] = 0.0f;
+    rot[3] = std::cos(0.5f * a);
+    pos[0] = 0.0f;
+    pos[1] = 0.5f * h * std::cos(a);
+    pos[2] = 0.5f * h * std::sin(a);
+    if (widthM)
+        *widthM = w;
+    if (heightM)
+        *heightM = h;
+}
+
+void SetChestScreen(const float pos[3], const float rot[4], float open, bool drawn)
+{
+    const unsigned long long now = GetTickCount64();
+    std::lock_guard<std::mutex> lock(g_chestMutex);
+    memcpy(g_chest.p, pos, sizeof(g_chest.p));
+    memcpy(g_chest.q, rot, sizeof(g_chest.q));
+    g_chest.open = open;
+    g_chest.drawn = drawn;
+    g_chest.at = now;
+}
+
+bool ChestScreen(float pos[3], float rot[4], float* open, unsigned long long* tick, bool* drawn)
+{
+    if (settings::kVrHudWristPlace != 1)
+        return false;
+    std::lock_guard<std::mutex> lock(g_chestMutex);
+    const unsigned long long now = GetTickCount64();
+    const ChestHolder& c = g_chest;
+    if (!c.at || c.at > now || now - c.at > kChestFreshMs)
+        return false;
+    memcpy(pos, c.p, sizeof(c.p));
+    memcpy(rot, c.q, sizeof(c.q));
+    if (open)
+        *open = c.open;
+    if (tick)
+        *tick = c.at;
+    if (drawn)
+        *drawn = c.drawn;
     return true;
 }
 

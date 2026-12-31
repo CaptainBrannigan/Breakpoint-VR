@@ -229,6 +229,16 @@ std::atomic<ID3D11Resource*> g_uiTarget{nullptr}, g_uiTarget2{nullptr};
 // (2026-12-20, COLUMN TRIM) "Right eye": the two views have different sizes, so each has UI textures of its own -- two more picks
 // of the same search (Analyse), only while the column trim is on (cleared with the others and at every trim change).
 std::atomic<ID3D11Resource*> g_uiTarget3{nullptr}, g_uiTarget4{nullptr};
+// STANDBY UI TARGET (2026-12-26; user: "Still having lots of hud issues, nvg's down causes it the most often"). Log 2026-12-26
+// 16:15-19:24: every night vision toggle (and some menus) moves the game's HUD between two textures (025B061BFAE0 <->
+// 025BBA267920, back and forth all session); the old one still took the scene lay-in (~770 non-indexed draws in 5 s) while the
+// HUD's indexed draws went to the other, unknown one -- drawn unshifted in both eyes until the 5 s "nothing shifted" check
+// looked again (each toggle 5-10 s of a doubled HUD). The pick a new search replaces (same render targets) is kept here, never
+// shifted; its indexed draws at the size it had are counted, and with 3 frames in a row of the HUD's indexed draws going there
+// and none into the current one, Present swaps the two (the game swapping back is caught the same way).
+std::atomic<ID3D11Resource*> g_uiStandby{nullptr};
+std::atomic<unsigned> g_uiStandbyW{0}, g_uiStandbyH{0}, g_uiW{0}, g_uiH{0};
+std::atomic<unsigned> g_idxStandby{0}, g_idxCurrent{0}; // indexed draws this frame (Present reads and clears)
 bool IsUiTarget(const ID3D11Resource* r)
 {
     return r && (r == g_uiTarget.load(std::memory_order_relaxed) || r == g_uiTarget2.load(std::memory_order_relaxed) ||
@@ -424,6 +434,7 @@ void FlushRtvCache()
     for (RtvInfo& r : g_rtvs)
         r.rtv.store(nullptr, std::memory_order_release);
     g_rtGen.fetch_add(1, std::memory_order_relaxed); // (F4: targets picked before this aren't kept as a second UI target)
+    g_uiStandby.store(nullptr, std::memory_order_relaxed); // (2026-12-26: nor as the standby)
     for (int k = 0; k < kLayInSrcMax; ++k) // (F3 review: the lay-in's sources are re-made with the targets)
         g_layInSrc[k].store(nullptr, std::memory_order_relaxed);
 }
@@ -1355,6 +1366,23 @@ void BeforeDraw(ID3D11DeviceContext* c, int kind, char what, unsigned a0, unsign
     ID3D11Resource* ui = g_uiTarget.load(std::memory_order_relaxed);
     ID3D11Resource* ui2 = g_uiTarget2.load(std::memory_order_relaxed);
     const bool onUi = s.rtRes && (s.rtRes == ui || s.rtRes == ui2 || IsUiTarget(s.rtRes)); // (2026-12-20, COLUMN TRIM: + targets 3 / 4)
+    // (2026-12-26, STANDBY UI TARGET) the HUD's indexed draws counted per frame: into the known target(s), and into the standby at
+    // the size it had (the game frees and re-uses targets: another texture at that address with another size isn't counted)
+    if (on && (what == 'I' || what == 'i') && s.rtRes)
+    {
+        if (onUi)
+        {
+            g_idxCurrent.fetch_add(1, std::memory_order_relaxed);
+            if (s.rtRes == ui && g_uiW.load(std::memory_order_relaxed) != s.rtW)
+            {
+                g_uiW.store(s.rtW, std::memory_order_relaxed);
+                g_uiH.store(s.rtH, std::memory_order_relaxed);
+            }
+        }
+        else if (s.rtRes == g_uiStandby.load(std::memory_order_relaxed) && s.rtW == g_uiStandbyW.load(std::memory_order_relaxed) &&
+                 s.rtH == g_uiStandbyH.load(std::memory_order_relaxed))
+            g_idxStandby.fetch_add(1, std::memory_order_relaxed);
+    }
     if (!onUi && !dumping && s.applied == 0)
         return;
     int eye = -1;
@@ -2754,6 +2782,21 @@ void Analyse(unsigned n, unsigned bw, unsigned bh, const float fx[2], float fy, 
         }
         else if (g_uiTarget2.load() == pick)
             g_uiTarget2.store(old != pick ? old : nullptr, std::memory_order_relaxed);
+        // (2026-12-26, STANDBY UI TARGET) the pick this one replaces, picked since the game last re-made its targets and not kept
+        // as the second: the standby, at the size it was drawn at
+        if (old && old != pick && g_uiTargetGen == gen && g_uiTarget2.load(std::memory_order_relaxed) != old && g_uiW.load(std::memory_order_relaxed))
+        {
+            g_uiStandbyW.store(g_uiW.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            g_uiStandbyH.store(g_uiH.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            g_uiStandby.store(old, std::memory_order_relaxed);
+            static int standbyLogs = 0;
+            if (standbyLogs++ < 40)
+                BPVR_LOG("hud per eye: UI target %p found; the previous one %p kept on standby (%ux%u) -- the HUD moving back to it is followed at once",
+                         static_cast<void*>(pick), static_cast<void*>(old), g_uiStandbyW.load(), g_uiStandbyH.load());
+        }
+        else if (g_uiStandby.load(std::memory_order_relaxed) == pick)
+            g_uiStandby.store(nullptr, std::memory_order_relaxed);
+        g_uiW.store(0, std::memory_order_relaxed); // (the new pick's size, from its first indexed draw)
         g_uiTargetGen = gen;
         // (COLUMN TRIM, 2026-12-20) the other view's UI textures ("Right eye": its own size), only while the column trim is on
         if (g_colShift.load(std::memory_order_relaxed))
@@ -2963,6 +3006,7 @@ void SetHudInGame(bool on)
 {
     g_hudInGame.store(on, std::memory_order_relaxed);
 }
+bool HudInGame() { return g_hudInGame.load(std::memory_order_relaxed); } // (2026-12-30: vkhudeye.cpp, the Vulkan host's HUD per eye)
 
 // VIDEO MEMORY (2026-12-13, user: Windows reported "out of video memory" during a cutscene video 70 minutes into a session,
 // then the game crashed; no leak found in the mod's own resources -- all fixed pools -- and the log had nothing to show
@@ -3317,6 +3361,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
                 {
                     g_uiTarget.store(nullptr, std::memory_order_relaxed);
                     g_uiTarget2.store(nullptr, std::memory_order_relaxed);
+                    g_uiStandby.store(nullptr, std::memory_order_relaxed);
                 }
                 if (on)
                 {
@@ -3342,6 +3387,7 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
                 {
                     g_uiTarget.store(nullptr, std::memory_order_relaxed);
                     g_uiTarget2.store(nullptr, std::memory_order_relaxed);
+                    g_uiStandby.store(nullptr, std::memory_order_relaxed);
                 }
             }
             if (trimH != lastTrimH && on)
@@ -3355,6 +3401,35 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
             lastStereo = stereo;
             lastAlt = alternating;
             lastTrimH = trimH;
+        }
+    }
+    // STANDBY UI TARGET (2026-12-26, above g_uiStandby): 3 frames in a row with the HUD's indexed draws only in the standby -> the
+    // two swapped (the shift follows from the next frame on, not 5-10 s later).
+    {
+        static int standbyRun = 0;
+        const unsigned cur = g_idxCurrent.exchange(0, std::memory_order_relaxed), sb = g_idxStandby.exchange(0, std::memory_order_relaxed);
+        ID3D11Resource* const standby = g_uiStandby.load(std::memory_order_relaxed);
+        standbyRun = on && standby && cur == 0 && sb > 0 ? standbyRun + 1 : 0;
+        if (standbyRun >= 3)
+        {
+            standbyRun = 0;
+            ID3D11Resource* const was = g_uiTarget.load(std::memory_order_relaxed);
+            const unsigned ww = g_uiW.load(std::memory_order_relaxed), wh = g_uiH.load(std::memory_order_relaxed);
+            g_uiW.store(g_uiStandbyW.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            g_uiH.store(g_uiStandbyH.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            g_uiTarget.store(standby, std::memory_order_relaxed);
+            if (was && ww)
+            {
+                g_uiStandbyW.store(ww, std::memory_order_relaxed);
+                g_uiStandbyH.store(wh, std::memory_order_relaxed);
+                g_uiStandby.store(was, std::memory_order_relaxed);
+            }
+            else
+                g_uiStandby.store(nullptr, std::memory_order_relaxed);
+            static int swapLogs = 0;
+            if (swapLogs++ < 200)
+                BPVR_LOG("hud per eye: the HUD moved to the standby UI target %p (%u indexed draws there last frame, none in %p) -- swapped (night vision %s)",
+                         static_cast<void*>(standby), sb, static_cast<void*>(was), nvg::NightVisionOn() ? "on" : "off");
         }
     }
     // ANALYSIS: one frame recorded (Present to Present) 3 s into each in-game stretch (the UI target looked for again;
@@ -3786,6 +3861,22 @@ void OnPresent(ID3D11Resource* backBuffer, unsigned width, unsigned height)
                     BPVR_LOG("hud per eye: AER: only the %s eye's HUD was shifted (%lld / %lld) -- looking for the other eye's UI target",
                              shL ? "left" : "right", shL ? shL : shR, shL ? shR : shL);
                 }
+            }
+        }
+        // (2026-12-26, diagnostic; user: "the hud connection keeps getting lost so it appears in each eye. Seems to happen when nvg's
+        // are turned on most of the time" -- the 5 s line below stops at its cap, so a later loss never showed.) Each change of what
+        // the shift did in the last 5 s: off / nothing shifted with the HUD on / one eye only / both eyes, with night vision's state.
+        {
+            static int lastShiftState = -1, stateLogs = 0;
+            const int st = !on ? 0 : sh == 0 ? 1 : (aer && (shL == 0) != (shR == 0)) ? 2 : 3;
+            if (st != lastShiftState && stateLogs < 300)
+            {
+                ++stateLogs;
+                static const char* const kNames[4] = {"off", "NOTHING shifted (HUD on)", "ONE EYE only", "both eyes"};
+                BPVR_LOG("hud per eye: shift now %s (5 s: %lld draws into the UI target, left %lld / right %lld; UI target %p + %p; night vision %s%s)",
+                         kNames[st], ud, shL, shR, static_cast<void*>(g_uiTarget.load()), static_cast<void*>(g_uiTarget2.load()),
+                         nvg::NightVisionOn() ? "ON" : "off", nvg::ThermalOn() ? ", thermal ON" : "");
+                lastShiftState = st;
             }
         }
         if (on && lines < 40 && totalLines < 400)

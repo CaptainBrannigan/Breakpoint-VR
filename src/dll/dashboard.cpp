@@ -1,6 +1,7 @@
 #include "dashboard.h"
 
 #include "log.h"
+#include "perf.h"
 #include "settings.h"
 
 #include "../../third_party/openvr/headers/openvr.h"
@@ -63,6 +64,14 @@ struct ScrollState
 };
 ScrollState g_scroll[kColumnCount];
 int g_dragColumn = -1;
+// (2026-12-30) the dashboard's 10 s status while open (ThreadProc only)
+struct Diag
+{
+    unsigned long long since = 0;
+    int draws = 0, sent = 0, same = 0, failed = 0, lastError = 0, moves = 0, presses = 0, scrolls = 0;
+    double drawMaxMs = 0.0;
+};
+Diag g_diag;
 float g_dragStartY = 0.0f;
 int g_dragStartOffset = 0;
 
@@ -91,8 +100,11 @@ struct OverlayGpu
     ID3D11Device* device = nullptr;
     ID3D11DeviceContext* context = nullptr;
     ID3D11Texture2D* tex[2] = {};
+    ID3D11Query* done = nullptr; // (2026-12-30: the copy's GPU completion, waited for before the hand-over)
     int next = 0;
     bool tried = false, ok = false;
+    unsigned waits = 0, timeouts = 0;
+    double waitMaxMs = 0.0;
     bool Init(int w, int h)
     {
         if (tried)
@@ -120,11 +132,43 @@ struct OverlayGpu
                 Release();
                 return false;
             }
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        if (FAILED(device->CreateQuery(&qd, &done)))
+            done = nullptr; // (no wait: as before)
         ok = true;
         return true;
     }
+    // (2026-12-30, user, Vulkan build: the tab's picture flipped between two states -- "I saw the button popping off and on", a scroll
+    // bar "stuck between two thresholds", clicks landing on rows other than the ones drawn there. The copy into the shared texture was
+    // only flushed, not finished, when SteamVR was handed it; under a busy GPU SteamVR took the texture's OLD contents -- the picture
+    // from two uploads before. Now the copy is finished first, up to 100 ms, outside the overlay lock.)
+    void WaitCopy()
+    {
+        if (!done)
+            return;
+        context->End(done);
+        const long long t0 = perf::Now();
+        double ms = 0.0;
+        while (context->GetData(done, nullptr, 0, 0) == S_FALSE)
+        {
+            ms = perf::ToMs(perf::Now() - t0);
+            if (ms > 100.0)
+            {
+                ++timeouts;
+                break;
+            }
+            Sleep(0);
+        }
+        ++waits;
+        waitMaxMs = ms > waitMaxMs ? ms : waitMaxMs;
+    }
     void Release()
     {
+        if (done)
+        {
+            done->Release();
+            done = nullptr;
+        }
         for (ID3D11Texture2D*& t : tex)
             if (t)
             {
@@ -204,7 +248,11 @@ public:
         DeleteObject(region);
     }
     // gpu: the tab's own textures (UPLOAD OUTSIDE THE OVERLAY LOCK); null or not made = SetOverlayRaw under the lock.
-    void Upload(::vr::VROverlayHandle_t handle, OverlayGpu* gpu = nullptr)
+    // (2026-12-30, the dashboard-stops-responding diagnosis) -1: the same image as last time (nothing sent), else SteamVR's answer
+    // (2026-12-30) The next Upload sends its picture even when it equals the last one -- the tab was hidden and shown again, and
+    // SteamVR may no longer show what it had.
+    void ForceNext() { m_last.clear(); }
+    int Upload(::vr::VROverlayHandle_t handle, OverlayGpu* gpu = nullptr)
     {
         GdiFlush();
         const uint8_t* s = m_bits;
@@ -218,21 +266,26 @@ public:
         }
         // (the same image as the last upload: nothing to send)
         if (m_last.size() == m_rgba.size() && memcmp(m_last.data(), m_rgba.data(), m_rgba.size()) == 0)
-            return;
+            return -1;
         m_last = m_rgba;
         if (gpu && gpu->Init(m_w, m_h))
         {
             ID3D11Texture2D* t = gpu->tex[gpu->next];
             gpu->next ^= 1;
             gpu->context->UpdateSubresource(t, 0, nullptr, m_rgba.data(), static_cast<UINT>(m_w) * 4, 0);
-            gpu->context->Flush();
+            gpu->WaitCopy(); // (finished before SteamVR is handed it: above)
             ::vr::Texture_t vt{t, ::vr::TextureType_DirectX, ::vr::ColorSpace_Auto};
             std::lock_guard<std::mutex> lock(g_mutex);
-            g_overlay->SetOverlayTexture(handle, &vt);
-            return;
+            const ::vr::EVROverlayError e = g_overlay->SetOverlayTexture(handle, &vt);
+            if (e != ::vr::VROverlayError_None)
+                m_last.clear(); // (not shown: sent again next time)
+            return static_cast<int>(e);
         }
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_overlay->SetOverlayRaw(handle, m_rgba.data(), m_w, m_h, 4);
+        const ::vr::EVROverlayError e = g_overlay->SetOverlayRaw(handle, m_rgba.data(), m_w, m_h, 4);
+        if (e != ::vr::VROverlayError_None)
+            m_last.clear();
+        return static_cast<int>(e);
     }
 
 private:
@@ -548,6 +601,11 @@ bool ScrollMouse(int eventType, float px, float py)
         g_dragColumn = -1;
         return was;
     }
+    // (2026-12-30, user: "The steam overlay seems to be getting locked on all input going to a scroll bar, and once that happens it never
+    // goes back" -- a thumb drag ends only at a button-up, and SteamVR doesn't always send one (the overlay hidden mid-drag, the laser
+    // off it): a NEW press while dragging means the button was let go unseen -- the drag ends there and the press is handled as a press)
+    if (g_dragColumn >= 0 && eventType == ::vr::VREvent_MouseButtonDown)
+        g_dragColumn = -1;
     if (g_dragColumn >= 0)
     {
         if (eventType == ::vr::VREvent_MouseMove)
@@ -641,9 +699,14 @@ void ThreadProc()
             if (ev.eventType == ::vr::VREvent_ScrollDiscrete)
             {
                 ScrollWheel(ev.data.scroll.ydelta);
+                ++g_diag.scrolls;
                 dirty = true;
                 continue;
             }
+            if (ev.eventType == ::vr::VREvent_MouseMove)
+                ++g_diag.moves;
+            else if (ev.eventType == ::vr::VREvent_MouseButtonDown)
+                ++g_diag.presses;
             if (ev.eventType == ::vr::VREvent_MouseMove || ev.eventType == ::vr::VREvent_MouseButtonDown ||
                 ev.eventType == ::vr::VREvent_MouseButtonUp)
             {
@@ -663,6 +726,26 @@ void ThreadProc()
                 {
                     g_hover = hit;
                     dirty = true;
+                    // (2026-12-30, user: "this time it was stuck on the frame census button. Everything the controllers did was routed to
+                    // that button" -- the log had their clicks landing all over the tab: what the laser is over, 4 a second, 300 a session)
+                    static unsigned long long lastHoverLog = 0;
+                    static int hoverLines = 0;
+                    const unsigned long long t = GetTickCount64();
+                    if (t - lastHoverLog >= 250 && hoverLines < 300)
+                    {
+                        lastHoverLog = t;
+                        ++hoverLines;
+                        BPVR_LOG("dashboard hover: at %.0f, %.0f -> %s", px, py, hit >= 0 ? settings::EntryAt(g_hits[hit].index).label : "no row");
+                    }
+                }
+                if (ev.eventType == ::vr::VREvent_MouseButtonDown)
+                {
+                    // (2026-12-30, user: "The mod settings stopped allowing me to interact with it" -- one click in that run's log, on
+                    // a row the user likely didn't mean: every press logged with where it landed, 200 a session)
+                    static int clickLines = 0;
+                    if (clickLines++ < 200)
+                        BPVR_LOG("dashboard click: at %.0f, %.0f -> %s%s", px, py,
+                                 hit >= 0 ? settings::EntryAt(g_hits[hit].index).label : "no row", hit >= 0 ? "" : " (nothing changed)");
                 }
                 if (ev.eventType == ::vr::VREvent_MouseButtonDown && hit >= 0)
                 {
@@ -677,10 +760,83 @@ void ThreadProc()
             visible = g_overlay->IsOverlayVisible(g_main);
         }
         const unsigned long long now = GetTickCount64();
+        // (2026-12-30, user, Vulkan build: "after I turned on scope view and hid the steam overlay, bringing it back up I could neither
+        // scroll nor toggle buttons" -- yet the log had their clicks arriving and changing rows they couldn't see move: the picture
+        // stayed frozen after the tab was shown again. Shown again: the picture is redrawn and sent whatever the last one was.)
+        static bool wasVisible = false;
+        if (!visible)
+            g_dragColumn = -1; // (2026-12-30: no drag outlives the tab being hidden -- its button-up may never come)
+        static int logUploads = 0; // (uploads after a showing still to log)
+        if (visible && !wasVisible)
+        {
+            menu.ForceNext();
+            dirty = true;
+            // (2026-12-31, user, Vulkan: "the steam overlay freezes very often visually, though input still seems to go through".
+            // The 2026-12-30 change made fresh shared textures at every showing; new textures of the same size land at the freed
+            // addresses, and SteamVR's client side appears to remember a texture by its address -- so it kept showing the OLD
+            // texture, which the compositor still held: a frozen picture while clicks still changed rows (the log: the same row
+            // clicked three times in a row after showings). The same reuse broke the game-HUD screen (vrhud.cpp ForgetContent).
+            // The textures are now made once and kept; a showing only sends the picture again.)
+            logUploads = 6;
+            static int lines = 0;
+            if (lines++ < 40)
+                BPVR_LOG("dashboard: shown -- the picture sent again");
+        }
+        wasVisible = visible;
+        // DEVICE LOST (2026-12-31; vrhud.cpp DEVICE LOST): the tab's own D3D11 device died mid-session -> logged with its reason, let
+        // go and made again at the next upload (fresh textures on a new device), the picture sent again. At most 8 times a session.
+        static int deviceRebuilds = 0;
+        if (visible && gpu.ok && gpu.device && deviceRebuilds < 8)
+        {
+            const HRESULT removed = gpu.device->GetDeviceRemovedReason();
+            if (removed != S_OK)
+            {
+                ++deviceRebuilds;
+                BPVR_ERROR("dashboard: the tab's D3D11 device was lost (reason 0x%08X) -- made again (%d of 8)", static_cast<unsigned>(removed),
+                           deviceRebuilds);
+                gpu.Release();
+                gpu.tried = false;
+                menu.ForceNext();
+                dirty = true;
+            }
+        }
         if (visible && (dirty || now - lastDraw >= 500))
         {
+            const long long d0 = perf::Now();
             DrawMenu(menu);
-            menu.Upload(g_main, &gpu);
+            const int up = menu.Upload(g_main, &gpu);
+            const double ms = perf::ToMs(perf::Now() - d0);
+            if (logUploads > 0)
+            {
+                --logUploads;
+                BPVR_LOG("dashboard: after showing, picture %s (%s, %.1f ms)", up < 0 ? "unchanged (not sent)" : up == 0 ? "sent" : "REFUSED",
+                         gpu.ok ? "shared texture" : "raw", ms);
+            }
+            ++g_diag.draws;
+            g_diag.drawMaxMs = ms > g_diag.drawMaxMs ? ms : g_diag.drawMaxMs;
+            // (2026-12-30) the shared-texture hand-over refused 10 times in a row: SetOverlayRaw from here (the old, slower path)
+            static int refusedInRow = 0;
+            if (up < 0)
+                ++g_diag.same;
+            else if (up == 0)
+            {
+                ++g_diag.sent;
+                refusedInRow = 0;
+            }
+            else
+            {
+                ++g_diag.failed;
+                g_diag.lastError = up;
+                if (++refusedInRow >= 10 && gpu.ok)
+                {
+                    BPVR_ERROR("dashboard: SteamVR refused the tab's picture 10 times in a row (error %d) -- sent with SetOverlayRaw from now", up);
+                    gpu.Release();
+                    gpu.tried = true; // (not made again)
+                    menu.ForceNext();
+                    dirty = true;
+                    refusedInRow = 0;
+                }
+            }
             dirty = false;
             lastDraw = now;
             // After a scroll the rows moved under the laser: hover what is there now (drawn on the next pass).
@@ -691,6 +847,28 @@ void ThreadProc()
                 dirty = true;
             }
         }
+        // (2026-12-30, the dashboard-stops-responding diagnosis: whether what the user sees is redrawn and handed over, and what input
+        // arrives -- every 10 s while the tab is open, 120 a session)
+        if (visible)
+        {
+            if (!g_diag.since)
+                g_diag.since = now;
+            if (now - g_diag.since >= 10000)
+            {
+                static int lines = 0;
+                if (lines++ < 120)
+                    BPVR_LOG("dashboard (10 s open): %d redraws (%d sent to SteamVR, %d unchanged, %d refused -- last error %d), slowest %.1f ms; "
+                             "input: %d moves, %d presses, %d scrolls; scroll offsets %d / %d / %d; copy waits %u (longest %.1f ms, %u over 100 ms)",
+                             g_diag.draws, g_diag.sent, g_diag.same, g_diag.failed, g_diag.lastError, g_diag.drawMaxMs, g_diag.moves, g_diag.presses,
+                             g_diag.scrolls, g_scroll[0].offset, g_scroll[1].offset, g_scroll[2].offset, gpu.waits, gpu.waitMaxMs, gpu.timeouts);
+                gpu.waits = gpu.timeouts = 0;
+                gpu.waitMaxMs = 0.0;
+                g_diag = Diag{};
+                g_diag.since = now;
+            }
+        }
+        else
+            g_diag = Diag{};
         Sleep(visible ? 15 : 100);
     }
     {

@@ -5,6 +5,7 @@
 #include "log.h"
 #include "settings.h"
 #include "stereo.h"
+#include "vkhudeye.h" // (2026-12-30: the Vulkan host's HUD per eye -- the shift the markers take back out there)
 
 #include <windows.h>
 
@@ -54,9 +55,27 @@
 // (2026-12-18, the review) In two views the correction goes with the row trim's setting alone, not "AER: correct world
 // markers per eye": the lift it cancels is always on with the trim (hudeye), so one row can't be off without the other.
 // settings::kAerMarkerFix keeps its meaning: the AER correction.
+// VULKAN HOST (2026-12-30; user: "Port all the features to vulkan"; vkhudeye.h): GRB_vulkan.exe has a HUD per eye now (vkhudeye.cpp, the
+// HUD passes' viewport / scissor moved at record time), so the AER correction comes on there too -- in AER only (two views there draw
+// one shared HUD: nothing is shifted, the trims' correction stays off) and only while every detour vkhudeye needs is on
+// (vkhudeye::Ready). Without it the markers, Phoenix draws in the same passes, would land the shift (~ +/-351 px, -301 px at 2900x3104)
+// off their targets. The same route as in GRB.exe: statically checked in GRB_vulkan.exe (scratchpad research_hud.md) -- slot 53 of both
+// marker class tables (vk+4A27BB0 / vk+4A2BBA0) holds vk+347F300 = HostAddr(0x345F670), which stores item +0x74 / +0x78
+// (vk+347F872 / +347F878); GetActiveCamera vk+10E3560 reads the same fields; the projection at view +0x790, the stage constants 0.5625
+// / 960 / 540. AerShifting / DroneShiftNdc are vkhudeye's there (the drone part computed for the newest frame update, on demand).
 
 namespace bpvr::aermark {
 namespace {
+
+// (VULKAN HOST, above) the HUD per eye of this host: vkhudeye's in GRB_vulkan.exe, hudeye's in GRB.exe
+bool HostAerShifting() { return settings::VulkanHost() ? vkhudeye::AerShifting() : hudeye::AerShifting(); }
+void HostDroneShiftNdc(float out[2])
+{
+    if (settings::VulkanHost())
+        vkhudeye::DroneShiftNdc(out);
+    else
+        hudeye::DroneShiftNdc(out);
+}
 
 using namespace bpvr::game;
 
@@ -214,8 +233,8 @@ void Corrected(MarkerFn orig, uintptr_t self, uintptr_t item)
     // (2026-12-24, TRUE AIM: in the drone the HUD per eye also moves the HUD's centre onto the drone camera's forward -- right / up by
     // droneNdc -- so that comes back out too: the markers stay on their targets)
     float droneNdc[2] = {};
-    if (hudeye::AerShifting())
-        hudeye::DroneShiftNdc(droneNdc);
+    if (HostAerShifting()) // (2026-12-30: the host's HUD per eye -- vkhudeye's in the Vulkan host)
+        HostDroneShiftNdc(droneNdc);
     const float dx = off[0] - settings::kHudOffsetX * 0.02f - droneNdc[0];
     const float dy = off[1] + settings::kHudOffsetY * 0.02f - droneNdc[1];
     // into stage units as GRB.exe+B16320 maps NDC (y down)
@@ -238,7 +257,8 @@ void MarkerHook(uintptr_t self, uintptr_t item)
     // Only while it is needed: the setting on and the HUD per eye shifting the HUD in AER (which also means stereo, AER, a
     // UI target) -- or (ROW TRIM, 2026-12-18) hudeye's two-view shared shift on (the trim's own setting: header). Otherwise the
     // game's update exactly as without us.
-    if (!item || !((settings::kAerMarkerFix && hudeye::AerShifting()) || hudeye::TwoViewShifting()))
+    // (2026-12-30: AER's shift from the host's HUD per eye -- vkhudeye's in the Vulkan host, where hudeye's two-view shift never runs)
+    if (!item || !((settings::kAerMarkerFix && HostAerShifting()) || hudeye::TwoViewShifting()))
     {
         g_passed.fetch_add(1, std::memory_order_relaxed);
         orig(self, item);
@@ -404,20 +424,26 @@ void Frame(bool stereoUp)
     // (2026-12-20, COLUMN TRIM) or the column trim's: with "Both eyes" the main view's projection is off-centre across too (off[0]
     // = (hr + hl) / (hr - hl)), and hudeye puts the layout's centre back on the half's centre per view -- the same correction takes
     // the marker's horizontal off-centre out (Corrected: dx = off[0] - ...); "Right eye" leaves the main view centred (off[0] 0).
-    // VULKAN HOST (feature/vulkan 2026-12-30; module_gating.md 2.4, settings.h VulkanHost): never there -- the correction undoes the
-    // HUD per eye's shift for the world markers (moved only while hudeye::AerShifting), and GRB_vulkan.exe has no HUD per eye (a
-    // Direct3D 11 module): the hook would only pass straight through. Without the shift the markers are right in each eye as they are
-    // (their projection is the eye's own). The settings are kept (the row is hidden there).
-    const bool vulkanMasked = settings::VulkanHost();
-    const bool want = !vulkanMasked && (aerOn ? settings::kAerMarkerFix : (settings::kTrimRows || settings::kTrimColumns > 0));
+    // VULKAN HOST (feature/vulkan 2026-12-30; module_gating.md 2.4, settings.h VulkanHost): the correction undoes the HUD per eye's shift
+    // for the world markers. (2026-12-30, HUD PER EYE IN THE VULKAN HOST -- the header's VULKAN HOST note: the Vulkan host has one now,
+    // vkhudeye.cpp, so the fix comes on there in AER, keyed to vkhudeye::Ready() -- every detour it needs on.) Still masked there: two
+    // views (nothing shifted: one shared HUD, no row-trim lift) and a session where vkhudeye isn't ready (no shift to undo: the markers
+    // are right in each eye as they are -- their projection is the eye's own). The settings are kept, never written.
+    const bool vulkan = settings::VulkanHost();
+    const bool vulkanMasked = vulkan && (!aerOn || !vkhudeye::Ready());
+    const bool want = aerOn ? (settings::kAerMarkerFix && !vulkanMasked) : (!vulkan && (settings::kTrimRows || settings::kTrimColumns > 0));
     if (!want)
     {
         if (AnyHooked())
-            UnhookAll(vulkanMasked ? "the Vulkan build (no HUD per eye)" : aerOn ? "\"AER: correct world markers per eye\" off" : "two views without the row trim");
+            UnhookAll(vulkanMasked ? (aerOn ? "the Vulkan HUD per eye isn't available this session" : "the Vulkan build: AER only")
+                      : aerOn      ? "\"AER: correct world markers per eye\" off"
+                                   : "two views without the row trim");
         hooked = 0;
         movedLast = -1;
         snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s",
-                 vulkanMasked ? "off: the Vulkan build has no HUD per eye" : aerOn ? "off" : "AER only (two views: with the row trim)");
+                 vulkanMasked ? (aerOn ? "off: the Vulkan HUD per eye is off this session (log)" : "AER only (Vulkan build)")
+                 : aerOn      ? "off"
+                              : "AER only (two views: with the row trim)");
         return;
     }
     if (!Ready())
@@ -438,7 +464,7 @@ void Frame(bool stereoUp)
         const bool twoView = hudeye::TwoViewShifting();
         if (!hooked)
             snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s", why);
-        else if (!hudeye::AerShifting() && !twoView)
+        else if (!HostAerShifting() && !twoView) // (2026-12-30: the host's HUD per eye)
             snprintf(settings::gAerMarkerNote, sizeof(settings::gAerMarkerNote), "%s",
                      settings::AerOn() ? "hooked; acts while \"HUD placed per eye\" shifts" : "hooked; acts while the row trim's HUD shift is on");
         else if (movedLast < 0)

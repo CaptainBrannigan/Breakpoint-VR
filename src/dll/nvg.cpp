@@ -1,4 +1,6 @@
 #include "nvg.h"
+#include "hooks.h" // (TEXTURE CHURN, 2026-12-30: CountCreateTexture2D)
+#include "texrecycle.h" // (DX11 TEXTURE RECYCLING, 2026-12-30)
 #include "aerconst.h"
 #include "culltrace.h"
 #include "dxbc.h"
@@ -8,6 +10,7 @@
 #include "gradelog.h"
 #include "scoperender.h" // (2026-12-24, SCOPE RENDER: the SSBC AO copy per pass while our scope output is live in AER)
 #include "stereo.h"
+#include "vknvg.h" // (NIGHT VISION IN THE VULKAN HOST, 2026-12-30: the d-pad's learn request there)
 #include "vrs.h"
 
 #include "log.h"
@@ -1758,7 +1761,13 @@ HRESULT STDMETHODCALLTYPE HookedCreateTexture2D(ID3D11Device* d, const D3D11_TEX
 {
     if (dlss::InOwnWork()) // (DLSS / DLAA: the mod's own work, straight to D3D)
         return g_createTex2d(d, desc, init, out);
+    hooks::CountCreateTexture2D(desc); // (TEXTURE CHURN, hooks.cpp: the game's texture creation counted)
+    // (DX11 TEXTURE RECYCLING, texrecycle.h: while the scope output runs, a kept target of this description nobody holds any more)
+    if (texrecycle::Take(desc, init, out))
+        return S_OK;
     const HRESULT hr = g_createTex2d(d, desc, init, out);
+    if (SUCCEEDED(hr) && out && *out)
+        texrecycle::Note(desc, init, *out);
     if (SUCCEEDED(hr) && desc && out)
     {
         long long px = 0;
@@ -2091,7 +2100,15 @@ void OnDpad(unsigned short button)
     g_dpadBefore.store((NightVisionOn() ? 1 : 0) | (ThermalOn() ? 2 : 0));
     g_dpadAt.store(GetTickCount64());
     if (button == 0x0008) // d-pad right: the NVG flips down / cycles -- learn its parts then, if not known yet
-        culltrace::RequestLearn(GetTickCount64() + 1500);
+    {
+        // NIGHT VISION IN THE VULKAN HOST (2026-12-30; the verified research's Phase 0 1d): culltrace's learning needs the D3D11 device
+        // (culltrace.cpp g_learnDevice) and the lens cut it feeds isn't ported -- the Vulkan host's request goes to vknvg (a no-op, said
+        // once in the log) instead of a culltrace request no frame there would ever run.
+        if (settings::VulkanHost())
+            vknvg::RequestLearn();
+        else
+            culltrace::RequestLearn(GetTickCount64() + 1500);
+    }
 }
 
 uint64_t ShaderId(void* ps)
@@ -2177,19 +2194,28 @@ int PlainTwin(int v)
     }
 }
 
-ID3D11PixelShader* NormalFor(int v)
+// (2026-12-30, NIGHT VISION IN THE VULKAN HOST: the variant itself -- vknvg.cpp builds its twin from the variant's SPIR-V. The research's
+// Phase 0: WITHOUT the vignette branch in the Vulkan host -- "Vignette" is a Direct3D 11-only row there (settings.cpp Direct3D11OnlyRow:
+// the game's VIG variants are bound as they are) and the user's ini has Vignette=0, so the plain twin would take the vignette away
+// outside the lenses only while NV is on.)
+int NormalVariant(int v)
 {
     if (v < 0 || v >= kLighting)
-        return nullptr;
+        return -1;
     const int family = IsDisplay(v) ? 1 : 0;
     int n = g_lastNormal[family].load(std::memory_order_relaxed);
     if (n < 0)
         n = family ? 8 : 0; // (HDRDisplay_HDRLighting / HDRLighting: never seen this session)
-    if (!settings::kVignette) // (VIGNETTE off: the plain twin around the lenses too, when the game made it)
-        if (const int t = PlainTwin(n); t >= 0)
-            if (ID3D11PixelShader* plain = g_lightingPs[t].load(std::memory_order_relaxed))
-                return plain;
-    return g_lightingPs[n].load(std::memory_order_relaxed);
+    if (!settings::VulkanHost() && !settings::kVignette) // (VIGNETTE off: the plain twin around the lenses too, when the game made it)
+        if (const int t = PlainTwin(n); t >= 0 && g_lightingPs[t].load(std::memory_order_relaxed))
+            return t;
+    return n;
+}
+
+ID3D11PixelShader* NormalFor(int v)
+{
+    const int n = NormalVariant(v);
+    return n >= 0 ? g_lightingPs[n].load(std::memory_order_relaxed) : nullptr;
 }
 
 ID3D11PixelShader* NoVignetteShader(ID3D11PixelShader* ps)
@@ -2321,6 +2347,44 @@ void OnLightingDraw(ID3D11DeviceContext* c, int v, unsigned count, char kind)
     if (dsv)
         dsv->Release();
 }
+
+// NIGHT VISION IN THE VULKAN HOST (2026-12-30; the verified research's Phase 0 1a, scratchpad overnight\research_nvg.md; vknvg.h): GRB_vulkan.exe
+// has no D3D11 draws to watch -- vknvg.cpp's vkCmdBindPipeline call-out hands over the lighting variant of every lighting pipeline bound
+// (one bind per lighting pass, as one draw in GRB.exe). Only OnLightingDraw's ticks, the family's last normal variant and the per-frame
+// counts (FrameVk's lines): never gradelog, which reads a D3D11 context. Any thread.
+void NoteLightingVariantVk(int v)
+{
+    if (v < 0 || v >= kLighting)
+        return;
+    if (IsNv(v))
+    {
+        g_nvUses.fetch_add(1, std::memory_order_relaxed);
+        g_nvTick.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+    else if (IsThermal(v))
+        g_thermalTick.store(GetTickCount64(), std::memory_order_relaxed);
+    else if (!IsGamma(v))
+        g_lastNormal[IsDisplay(v) ? 1 : 0].store(v, std::memory_order_relaxed);
+    g_lightingSeen.fetch_or(1u << v, std::memory_order_relaxed);
+    g_lightingDraws[v].fetch_add(1, std::memory_order_relaxed);
+}
+
+// (the same, 2026-12-30) The Vulkan shader container names its modules "<name>_ps" (vkcore.cpp): the variant of one, -1 when it isn't
+// one of the 15; and a variant's name without "_ps" (null when out of range).
+int LightingVariantByName(const char* shaderName)
+{
+    if (!shaderName)
+        return -1;
+    const size_t n = strlen(shaderName);
+    if (n < 4 || strcmp(shaderName + n - 3, "_ps") != 0)
+        return -1;
+    for (int i = 0; i < kLighting; ++i)
+        if (strlen(kLightingNames[i]) == n - 3 && strncmp(kLightingNames[i], shaderName, n - 3) == 0)
+            return i;
+    return -1;
+}
+
+const char* LightingVariantName(int v) { return v >= 0 && v < kLighting ? kLightingNames[v] : nullptr; }
 
 // CONVERSATION BLUR SHADERS: a draw with one of the blur's pixel shaders bound -- counted, logged once per shader per 10 s
 // (its targets and blending), and skipped while the setting is off.
@@ -2585,6 +2649,58 @@ void Frame()
                  g_nvPs.load() ? "" : " (the NV shader was never caught: can't tell)");
     if (!g_nvPs.load() && logs <= 60)
         BPVR_LOG("night vision: pixel shaders made so far: %lld", g_created.load());
+}
+
+// NIGHT VISION IN THE VULKAN HOST (2026-12-30; vknvg.h): Frame() above minus every Direct3D 11 part, at each present of GRB_vulkan.exe
+// (vknvg::Frame) -- the NV passes per frame, the lighting variants bound (logged when the set changes; frames whose lighting pass wasn't
+// recorded by their present aren't), "on" every 5 s, and the d-pad line ~1.2 s after a press (what it did to the vision).
+void FrameVk()
+{
+    g_nvUsesLast.store(g_nvUses.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+    {
+        static unsigned last = 0;
+        static int logs = 0;
+        const unsigned seen = g_lightingSeen.exchange(0, std::memory_order_relaxed);
+        int binds[kLighting];
+        for (int i = 0; i < kLighting; ++i)
+            binds[i] = g_lightingDraws[i].exchange(0, std::memory_order_relaxed);
+        if (seen && seen != last && logs < 80)
+        {
+            ++logs;
+            last = seen;
+            char list[256] = "";
+            for (int i = 0; i < kLighting; ++i)
+                if (seen & (1u << i))
+                {
+                    char one[64];
+                    snprintf(one, sizeof(one), " %s x%d", kLightingNames[i], binds[i]);
+                    strncat_s(list, one, _TRUNCATE);
+                }
+            BPVR_LOG("night vision (Vulkan): lighting pass this frame (pipeline binds):%s", list);
+        }
+    }
+    {
+        static unsigned long long next = 0;
+        static int logs = 0;
+        if ((NightVisionOn() || ThermalOn() || settings::gThermalViewVk) && GetTickCount64() >= next && logs < 40)
+        {
+            ++logs;
+            next = GetTickCount64() + 5000;
+            BPVR_LOG("night vision (Vulkan): %s, %d NV lighting pass(es) in the last frame (the scope view's counts too)",
+                     NightVisionOn() ? "night vision on" : "thermal on", g_nvUsesLast.load());
+        }
+    }
+    const unsigned long long at = g_dpadAt.load();
+    if (!at || GetTickCount64() - at <= 1200)
+        return;
+    g_dpadAt.store(0);
+    static int logs = 0;
+    const int before = g_dpadBefore.load(), after = (NightVisionOn() ? 1 : 0) | (ThermalOn() ? 2 : 0);
+    if (logs++ < 60)
+        BPVR_LOG("night vision (Vulkan): d-pad %s pressed: night vision %s -> %s (%d pass(es) a frame), thermal %s -> %s (the lighting pipelines' "
+                 "binds; the main view's thermal flag %s)",
+                 DpadName(g_dpadButton.load()), before & 1 ? "on" : "off", after & 1 ? "on" : "off", g_nvUsesLast.load(), before & 2 ? "on" : "off",
+                 after & 2 ? "on" : "off", settings::gThermalViewVk ? "set" : "clear");
 }
 
 } // namespace bpvr::nvg

@@ -3276,21 +3276,30 @@ void PsQRot(const float q[4], const float v[3], float o[3])
     o[1] = r[1];
     o[2] = r[2];
 }
+// The phone in the screen's own frame (rig: x right, y into the screen, z up; metres): the calibration rows -- turn about z, tilt
+// about x, roll about y. (2026-12-30, CHEST ATAK: alone, the chest drive's offset -- game.cpp puts the chest screen's pose first.)
+void PhoneCalibration(float pos[3], float rot[4])
+{
+    constexpr float kHalfDeg = 3.14159265f / 360.0f;
+    const float qz[4] = {0.0f, 0.0f, std::sin(settings::kPhoneScreenYawDeg * kHalfDeg), std::cos(settings::kPhoneScreenYawDeg * kHalfDeg)};
+    const float qx[4] = {std::sin(settings::kPhoneScreenTiltDeg * kHalfDeg), 0.0f, 0.0f, std::cos(settings::kPhoneScreenTiltDeg * kHalfDeg)};
+    const float qy[4] = {0.0f, std::sin(settings::kPhoneScreenRollDeg * kHalfDeg), 0.0f, std::cos(settings::kPhoneScreenRollDeg * kHalfDeg)};
+    float t[4];
+    PsQMul(qz, qx, t);
+    PsQMul(t, qy, rot);
+    pos[0] = settings::kPhoneScreenCm[0] * 0.01f;
+    pos[1] = settings::kPhoneScreenCm[1] * 0.01f;
+    pos[2] = settings::kPhoneScreenCm[2] * 0.01f;
+}
 // The phone's pose in the off controller's own frame (rig axes, metres): the wrist screen's offset (vrhud's one formula) x the
-// calibration in the screen's frame (rig: x right, y into the screen, z up) -- turn about z, tilt about x, roll about y.
+// calibration in the screen's frame (PhoneCalibration).
 void PhoneOffset(int side, float pos[3], float rot[4])
 {
     float op[3], oq[4], wM = 0.0f, hM = 0.0f, pr[3], qr[4];
     vrhud::WristPanelOffset(side, op, oq, &wM, &hM);
     vrhud::OpenVrToRig(op, oq, pr, qr);
-    constexpr float kHalfDeg = 3.14159265f / 360.0f;
-    const float qz[4] = {0.0f, 0.0f, std::sin(settings::kPhoneScreenYawDeg * kHalfDeg), std::cos(settings::kPhoneScreenYawDeg * kHalfDeg)};
-    const float qx[4] = {std::sin(settings::kPhoneScreenTiltDeg * kHalfDeg), 0.0f, 0.0f, std::cos(settings::kPhoneScreenTiltDeg * kHalfDeg)};
-    const float qy[4] = {0.0f, std::sin(settings::kPhoneScreenRollDeg * kHalfDeg), 0.0f, std::cos(settings::kPhoneScreenRollDeg * kHalfDeg)};
-    float t[4], cal[4];
-    PsQMul(qz, qx, t);
-    PsQMul(t, qy, cal);
-    const float calP[3] = {settings::kPhoneScreenCm[0] * 0.01f, settings::kPhoneScreenCm[1] * 0.01f, settings::kPhoneScreenCm[2] * 0.01f};
+    float calP[3], cal[4];
+    PhoneCalibration(calP, cal);
     float d[3];
     PsQRot(qr, calP, d);
     for (int k = 0; k < 3; ++k)
@@ -4553,7 +4562,7 @@ void PhoneScreenStepInner(unsigned long long now)
     if (!settings::kPhoneScreen || !settings::kVrHud || !settings::kVrHudWrist)
     {
         PhoneHideUnlessGame("turned off");
-        snprintf(note, nn, "%s", settings::kPhoneScreen ? "off: needs the wrist screen" : "off");
+        snprintf(note, nn, "%s", settings::kPhoneScreen ? "off: needs the ATAK" : "off");
         return;
     }
     if (!g_ownerHandle || !g_owner)
@@ -4584,7 +4593,7 @@ void PhoneScreenStepInner(unsigned long long now)
         if (g_b.scan.Running() || !g_b.scannedAt || g_b.scannedFor != g_ownerHandle)
         {
             snprintf(note, nn, "%s", g_b.scan.Running() ? "looking for the phone (scanning the memory)"
-                                                         : "looked for when the wrist screen first shows (one memory scan)");
+                                                         : "looked for when the ATAK first shows (one memory scan)");
             return;
         }
         int found = -1;
@@ -4717,17 +4726,35 @@ void PhoneScreenStepInner(unsigned long long now)
     r.ent = p.ent;
     r.bone = bone;
     r.hash = g_sk.Hash(bone);
-    r.mode = kDriveCtrl;
-    r.anchor = side;
-    PhoneOffset(side, r.off, r.offQ);
+    // CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace; user: "add an option to place that screen and the phone onto our chest as a
+    // flip down atak"): worn on the chest, the phone rides the chest screen -- game.cpp's point 6 puts the chest mount x the screen at
+    // its flip angle first (kDriveChest), the request carries only the calibration in the screen's frame. The show / give-back rules
+    // above are the wrist's, unchanged (the game takes it back whenever it uses it).
+    const bool chest = settings::kVrHudWristPlace == 1;
+    if (chest)
+    {
+        r.mode = kDriveChest;
+        r.anchor = -1;
+        PhoneCalibration(r.off, r.offQ);
+    }
+    else
+    {
+        r.mode = kDriveCtrl;
+        r.anchor = side;
+        PhoneOffset(side, r.off, r.offQ);
+    }
     g_ps.driveId = SetDrive(r);
     if (!g_ps.shown)
     {
         g_ps.shown = true;
         g_ps.shownSince = now;
         g_ps.logAt = now + kPhoneLogMs;
-        PS_LOG("phone screen: shown on the %s controller -- prop #%d bone %d %s, the phone %.1f / %.1f / %.1f cm from the controller", side ? "right" : "left",
-               g_ps.prop, bone, g_sk.Name(bone), r.off[0] * 100.0f, r.off[1] * 100.0f, r.off[2] * 100.0f);
+        if (chest)
+            PS_LOG("phone screen: shown on the chest (flip-down ATAK) -- prop #%d bone %d %s, the phone %.1f / %.1f / %.1f cm from the screen (its frame)",
+                   g_ps.prop, bone, g_sk.Name(bone), r.off[0] * 100.0f, r.off[1] * 100.0f, r.off[2] * 100.0f);
+        else
+            PS_LOG("phone screen: shown on the %s controller -- prop #%d bone %d %s, the phone %.1f / %.1f / %.1f cm from the controller", side ? "right" : "left",
+                   g_ps.prop, bone, g_sk.Name(bone), r.off[0] * 100.0f, r.off[1] * 100.0f, r.off[2] * 100.0f);
         // the other links on that bone ride along with it: any of them shown (its node's in-range bit set) is named once
         if (!g_ps.othersLogged)
         {

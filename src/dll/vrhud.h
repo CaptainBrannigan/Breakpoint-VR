@@ -244,6 +244,26 @@ void SetForearmTwist(int side, const float rigPos[3], const float rigRot[4]);
 // The holder offset now, in OpenVR axes (+X right, +Y up, +Z back): false = none fresh, or "Phone follows the forearm" off.
 bool ForearmTwist(int side, float pos[3], float rot[4]);
 
+// CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace; user: "add an option to place that screen and the phone onto our chest as a flip
+// down atak"). The wrist screen / game HUD screen worn on the chest, on a hinge (game.cpp CHEST ATAK).
+// ChestScreenOffset: the screen's offset in the HINGE's frame -- the chest mount, a controller-like frame in OpenVR axes (+X the
+// body's right, +Y up along the spine, +Z back toward it) -- at flip angle flipDeg: the screen turned R = RotX(-flip) about the
+// hinge (0 standing up from it, its face (+Z) to the chest; 90 lying forward, face up; 180 hanging below it, face out), its centre
+// half its height up the screen from the hinge (the hinge along its bottom edge: the text's bottom when open). Its size as
+// WristPanelOffset's (the wrist screen's, or the game HUD screen's with "Screens: the game's own HUD"). THE ONE FORMULA: game.cpp
+// builds the page-swap / mount boxes and drives the phone with it, and the pose it hands over below is the hinge x it.
+void ChestScreenOffset(float flipDeg, float pos[3], float rot[4], float* widthM, float* heightM);
+// game.cpp BodySlotsFrame (the game thread, each game frame in chest mode with a fresh chest) -> this thread: the chest screen's pose
+// in tracking space (OpenVR axes; placed absolute), how far it is open (0 stowed .. 1 open: the report) and whether it is DRAWN --
+// game.cpp decides (2026-12-30, HINGE BY HAND, user: "allow us to physically hinge the phone down and up": the toggle's screen past 0.1
+// of its flip as before, the hand's hinge past 15 deg from the stowed angle -- game.cpp kChestShowOpen / kChestHingeShowDeg). A leaf
+// lock.
+void SetChestScreen(const float pos[3], const float rot[4], float open, bool drawn);
+// The latest, while fresh (kChestFreshMs); *tick: when it was handed over (an absolute placement is re-sent per new one); *drawn: shown
+// (vrhud's panels then fade in / out as any panel). Null outputs are skipped.
+constexpr unsigned long long kChestFreshMs = 250;
+bool ChestScreen(float pos[3], float rot[4], float* open, unsigned long long* tick, bool* drawn);
+
 // A panel offset as a pose (OpenVR axes, the controller's frame), authored for the right hand: right / up / back (m), turn about
 // +Y, tilt about the turned +X (+ = the top toward you), roll about the normal -- vrhud.cpp PanelOffset's R = RotY(yaw) *
 // RotX(-tilt) * RotZ(roll) as a quaternion; the mirror negates right, turn and roll.

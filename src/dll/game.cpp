@@ -1,5 +1,6 @@
 #include "game.h"
 #include "hooks.h"
+#include "hudcap.h" // (2026-12-30, CHEST ATAK: the game HUD screen's pop-ups open the chest screen)
 #include "hudeye.h"
 #include "hudsrc.h"
 
@@ -2057,6 +2058,14 @@ struct IkShared
     // point-6 tick it was worked out at (0 never). PhoneDrivePoint6, the page-swap box (ScreenHolder) and vrhud take it while fresh.
     float forearmD[2][7] = {{0, 0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 1}};
     unsigned long long forearmTick[2] = {};
+    // CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace, ChestAtakStep): the chest MOUNT -- the hinge "Chest ATAK: right / down /
+    // forward" from the chest bone, turned by the body slots' chest frame (x right, y forward, z up; character frame) -- placed at
+    // point 6's BODY SLOTS block in chest mode, and the tick it was (0 never); the screen's flip angle now (ChestAtakStep, the game
+    // thread) for the phone's point-6 drive (PhoneDrivePoint6's kDriveChest).
+    float chestMountP[3] = {};
+    float chestMountQ[4] = {0, 0, 0, 1};
+    unsigned long long chestMountTick = 0;
+    float chestFlipDeg = 0.0f;
     long long armIkCall[2] = {-1, -1}; // g_pointCalls[kLastEditPoint] when the arm IK last solved this side at the last stage (not
                                        // the item hand-off's game arms, whose forearm the writtenFore check alone would accept)
     // WEAPON SOCKET: Prop_RightHand (the gun's attach bone) at the weapon hand's controller.
@@ -2168,6 +2177,10 @@ struct IkShared
     // in MOHW"): each hand in the gun's frame as the game's own animation holds it (pos xyz, rot xyzw), low-passed.
     float animHandRel[2][7] = {{0, 0, 0, 0, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 1}};
     bool animHandRelValid[2] = {};
+    // OFF HAND: THE GAME'S EXACT GRIP (2026-12-29): the off hand in the gun's wb-HandLeft frame, learnt only on frames where the
+    // game's own hand is on it (palm or wrist within 6 cm), low-passed; offRelHLValid once learnt (kept across guns, re-learnt).
+    float offRelHL[7] = {0, 0, 0, 0, 0, 0, 1};
+    bool offRelHLValid = false;
     bool twoHanded = false, gunRootValid = false;
     float gunRoot[7] = {0, 0, 0, 0, 0, 0, 1};
     int weaponSide = 1;
@@ -3341,6 +3354,14 @@ const char* ClassName(uint32_t off)
             return c.name;
     return "unknown";
 }
+// (SHOOTER STANCE YIELD, 2026-12-30: the kind of a class by the table -- kKindUnknown if it isn't there; any thread)
+unsigned KindOf(uint32_t off)
+{
+    for (const ClassInfo& c : kClasses)
+        if (c.off == off)
+            return c.kind;
+    return kKindUnknown;
+}
 constexpr uintptr_t kManagerVt = 0x48CE330;
 constexpr int kMaxRunning = 64, kMaxStats = 96, kPerClassLines = 25, kLineCap = 5000, kNewCap = 500, kIdCount = 21 * 32;
 constexpr unsigned long long kLongMs = 20000;
@@ -3411,6 +3432,29 @@ std::atomic<bool> g_special{false};        // Move running (read it through Spec
 // running (GRB.exe offset, 0 = none) and when Frame last read the list (a stale read = the manager isn't found).
 std::atomic<uintptr_t> g_otherClass{0};
 std::atomic<unsigned long long> g_readTick{0};
+// (SHOOTER STANCE YIELD, 2026-12-30) The running actions themselves and the player's manager, published with the kinds: the yield
+// holds while the action that pushed the hip still runs (IsRunningAction(), below; fresh only, as Kinds()).
+constexpr int kPubMax = 32;
+std::atomic<uintptr_t> g_pubAction[kPubMax];
+std::atomic<int> g_pubN{0};
+std::atomic<uintptr_t> g_pubMgr{0};
+// MOVE TRANSITIONS FOR THE YIELD (2026-12-30 review of SHOOTER STANCE YIELD: "kMoveAction is raised whenever any ACTION WATCH Move
+// class is running. That set includes the steady prone classes 484B208 / 484B490, which run the whole time you lie prone ... prone
+// loses both the Shooter Stance and the custom ADS state ... The user asked for transitions to take over, not for the stance to be
+// dropped in a steady posture that worked before"). The Move kind itself is unchanged (the boost, Third Person's head look and REAL
+// CROUCH read it); the yield's "move action" is only a TRANSITION: the jump / vault 4A32F18 and going-prone 484B350 classes while
+// they run, and the prone classes 484B208 / 484B490 within kProneEdgeMs of their start (lying down -- they followed 484B350 for 1-2 s
+// on 12-12) or of their end (getting up). Published with the kinds: the time the newest transition began (0 = none) and its class,
+// read through MoveTransitionSince() (fresh only). Written on the game thread (Frame / Publish).
+// (VULKAN HOST, 2026-12-31: these four are GRB.exe keys and so is every g_running[].off -- ScanManager turns each class into its key
+// with CanonRva -- and all four have rows in vk_rva_table.h (vk+4A4E150 / +4867EE8 / +4867DA0 / +4868028): they compare as they are
+// in both exes. KindOf takes a key the same way: FindPusher hands it CanonRva's.)
+constexpr unsigned long long kProneEdgeMs = 1500;
+bool IsProneClass(uint32_t off) { return off == 0x484B208 || off == 0x484B490; }
+unsigned long long g_proneEdgeAt = 0; // (game thread: a prone class's last start / end, from Frame's own lists -- not EndAll's)
+uint32_t g_proneEdgeClass = 0;
+std::atomic<unsigned long long> g_moveTransSince{0};
+std::atomic<uint32_t> g_moveTransClass{0};
 
 // The kinds running now, 0 when the watch's last read is 250 ms old or more (any thread).
 unsigned Kinds()
@@ -3458,6 +3502,25 @@ bool ItemHeld(HeldItem* out)
     return out->hash != 0;
 }
 bool ItemAim() { return g_itemAim.load(std::memory_order_relaxed) && Fresh(); }
+// (SHOOTER STANCE YIELD, 2026-12-30) The action a is in the player's manager's running lists as last read (any thread; fresh only).
+bool IsRunningAction(uintptr_t a)
+{
+    if (!a || !Fresh())
+        return false;
+    const int n = std::min(g_pubN.load(std::memory_order_acquire), kPubMax);
+    for (int k = 0; k < n; ++k)
+        if (g_pubAction[k].load(std::memory_order_relaxed) == a)
+            return true;
+    return false;
+}
+uintptr_t Manager() { return Fresh() ? g_pubMgr.load(std::memory_order_relaxed) : 0; }
+// (SHOOTER STANCE YIELD, 2026-12-30 review) A move transition (MOVE TRANSITIONS FOR THE YIELD, above): when the newest began, 0 =
+// none or a stale read; *cls its class.
+unsigned long long MoveTransitionSince(uint32_t* cls)
+{
+    *cls = g_moveTransClass.load(std::memory_order_relaxed);
+    return Fresh() ? g_moveTransSince.load(std::memory_order_relaxed) : 0ull;
+}
 
 // The session's line budget: kLineCap lines, then only NEW-class lines (kNewCap more).
 bool LogLine(bool isNew)
@@ -3486,6 +3549,10 @@ void Clear()
     g_count.store(0, std::memory_order_relaxed);
     g_itemHeld.store(false, std::memory_order_relaxed); // (USABLE ITEMS IN THE HAND, 2026-12-24)
     g_itemAim.store(false, std::memory_order_relaxed);
+    g_pubN.store(0, std::memory_order_release); // (SHOOTER STANCE YIELD, 2026-12-30)
+    g_pubMgr.store(0, std::memory_order_relaxed);
+    g_moveTransSince.store(0, std::memory_order_relaxed); // (its move transitions, the 2026-12-30 review)
+    g_moveTransClass.store(0, std::memory_order_relaxed);
 }
 
 int StatFor(uint32_t off)
@@ -4117,6 +4184,29 @@ void Publish(unsigned long long now)
     g_special.store((mask & kKindMove) != 0, std::memory_order_relaxed);
     g_otherClass.store(other, std::memory_order_relaxed);
     g_count.store(g_runningN, std::memory_order_relaxed);
+    // (SHOOTER STANCE YIELD, 2026-12-30: the running actions themselves and the manager -- IsRunningAction(), Manager())
+    int pn = 0;
+    for (int i = 0; i < g_runningN && pn < kPubMax; ++i)
+        g_pubAction[pn++].store(g_running[i].action, std::memory_order_relaxed);
+    g_pubN.store(pn, std::memory_order_release);
+    g_pubMgr.store(g_mgr, std::memory_order_relaxed);
+    // (MOVE TRANSITIONS FOR THE YIELD, 2026-12-30 review: the newest of a running jump / vault or going prone, and a prone class's
+    // start / end within kProneEdgeMs)
+    unsigned long long transSince = 0;
+    uint32_t transCls = 0;
+    for (int i = 0; i < g_runningN; ++i)
+        if ((g_running[i].off == 0x4A32F18 || g_running[i].off == 0x484B350) && g_running[i].since >= transSince)
+        {
+            transSince = g_running[i].since;
+            transCls = g_running[i].off;
+        }
+    if (g_proneEdgeAt && now >= g_proneEdgeAt && now - g_proneEdgeAt < kProneEdgeMs && g_proneEdgeAt >= transSince)
+    {
+        transSince = g_proneEdgeAt;
+        transCls = g_proneEdgeClass;
+    }
+    g_moveTransClass.store(transCls, std::memory_order_relaxed);
+    g_moveTransSince.store(transSince, std::memory_order_relaxed);
 }
 
 // Every 30 s that had an action end: each class's count and shortest / longest run, and what is running now.
@@ -4257,6 +4347,11 @@ void Frame(uintptr_t entity, uintptr_t comps, unsigned count)
             ++i;
             continue;
         }
+        if (IsProneClass(g_running[i].off)) // (MOVE TRANSITIONS FOR THE YIELD, 2026-12-30 review: getting up)
+        {
+            g_proneEdgeAt = now;
+            g_proneEdgeClass = g_running[i].off;
+        }
         End(g_running[i], now);
         g_running[i] = g_running[--g_runningN];
     }
@@ -4271,6 +4366,11 @@ void Frame(uintptr_t entity, uintptr_t comps, unsigned count)
         r = Running{cur[k].action, cur[k].off, StatFor(cur[k].off), now, false, false, -1};
         r.useSince = now;
         r.item = ItemFamily(r.off); // (ITEM WATCH, 2026-12-24)
+        if (IsProneClass(r.off)) // (MOVE TRANSITIONS FOR THE YIELD, 2026-12-30 review: lying down)
+        {
+            g_proneEdgeAt = now;
+            g_proneEdgeClass = r.off;
+        }
         Start(r, now);
         InteractStart(r, now); // (AUTO PICKUP, 2026-12-23: the interaction family's verdict, fields and the no-animation write)
     }
@@ -5303,6 +5403,8 @@ void ReleaseAll(const char* why)
 }
 } // namespace meshhide
 
+int VisionMode(); // (below, with the NVG grab: 0 off, 1 thermal, 2 night vision -- NVG: HIDE THE GOGGLES WHILE NIGHT VISION IS ON)
+
 // MESH HIDE, REWORKED (above): every frame on the game thread; stereo = stereo is up (the hide applies).
 void MeshHideStep(bool stereo)
 {
@@ -5527,6 +5629,27 @@ void MeshHideStep(bool stereo)
         return;
     }
     int hidden = 0;
+    // NVG: HIDE THE GOGGLES WHILE NIGHT VISION IS ON (2026-12-30, the Vulkan host only; settings.h kNvgHideGogglesVk, default off -- the
+    // verified research's interim 1e, the user's call). Until the lens cut is ported to Vulkan the goggles' tubes would fill the lens circles
+    // NV is drawn in (vknvg.cpp): while the game's vision is on (VisionMode: night vision or thermal), in first person, the NVG's pieces
+    // are hidden by the learning blink's own engine-level path below (component +0x58 |= 4, heap data). Shown again 0.25 s after the
+    // vision goes off (the lighting pipelines' binds stop), or at once with the setting off / third person.
+    // (2026-12-31, NVG LENS CUT IN THE VULKAN HOST; user: "start the nvg work": the hide is the stand-in -- it yields while the cut draws
+    // holes (gNvgCutVk) and while the learning runs (gNvgLearning: the learning needs the goggles drawn, its own blink hides them))
+    const bool visionHide = kNvgHideGogglesVk && VulkanHost() && FirstPersonFeatures() && VisionMode() != 0 && !gNvgCutVk && !gNvgLearning;
+    {
+        static int last = -1, lines = 0;
+        if (static_cast<int>(visionHide) != last)
+        {
+            last = visionHide ? 1 : 0;
+            if (lines++ < 200)
+                BPVR_LOG("mesh hide: the NVG's %d piece(s) %s", gNvgAddedCount,
+                         visionHide ? "hidden -- the vision is on (NVG: hide the goggles while night vision is on, Vulkan)" : "shown (the vision off, or the setting off)");
+            snprintf(gNvgHideGogglesNote, sizeof(gNvgHideGogglesNote), "%s",
+                     visionHide ? "hidden now (vision on)" : kNvgHideGogglesVk ? (gNvgCutVk ? "shown: the lens holes are on" : "shown: the vision is off")
+                                                                    : "stands in until the NVG's parts are learnt");
+        }
+    }
     // (MESH HIDE TEST: the eyes piece's flags before / after this frame's writes, for its log line)
     uintptr_t eyesComp = 0;
     uint16_t eyesBefore = 0;
@@ -5542,8 +5665,8 @@ void MeshHideStep(bool stereo)
     for (const Piece& p : g_pieces)
     {
         bool want = p.want;
-        if (gNvgForceHide && p.inNvgSet)
-            want = true; // NVG PART LEARNING: the NVG's pieces hidden for its blink
+        if ((gNvgForceHide || visionHide) && p.inNvgSet)
+            want = true; // NVG PART LEARNING: the NVG's pieces hidden for its blink (2026-12-30: and NVG: HIDE THE GOGGLES WHILE NIGHT VISION IS ON)
         if (blink && p.id == selId)
             want = blinkHidden;
         uint16_t fl = 0;
@@ -5568,7 +5691,7 @@ void MeshHideStep(bool stereo)
         }
         // MESH HIDE TEST: the extra bit on a head piece hidden now (whoever set its 0x04), never on the NVG's pieces while
         // its parts are learnt; only bits that change are recorded as ours.
-        const bool test = testMode > 0 && p.headPath && want && !(gNvgForceHide && p.inNvgSet);
+        const bool test = testMode > 0 && p.headPath && want && !((gNvgForceHide || visionHide) && p.inNvgSet);
         auto t = std::find_if(g_test.begin(), g_test.end(), [&](const Test& x) { return x.comp == p.comp && x.id == p.id; });
         if (test)
         {
@@ -7503,10 +7626,11 @@ enum PressTaker
     kByWristScreen,
     kByCompassSwipe,
     kByMechanism, // (2026-12-24, RELOAD MECHANICS: the charging handle / bolt catch / feed cover / belt)
+    kByChestAtak, // (2026-12-30, CHEST ATAK: a grip on the chest mount holds the screen open / stows it -- or, HINGE BY HAND, holds the hinge)
 };
 const char* const kPressTakerNames[] = {"nothing", "an attachment's drag", "the magazine / pouch", "the two-handed grip", "the pistol grip (hand switch)",
                                         "an attachment's action", "the NVG grab", "a grip slot", "the wrist screen's page swap", "the compass watch's swipe",
-                                        "a gun mechanism (reload mechanics)"};
+                                        "a gun mechanism (reload mechanics)", "the chest ATAK's mount / hinge"};
 void TakePress(IkShared& s, int side, int by)
 {
     if (side < 0 || side > 1 || s.pressTaken[side])
@@ -7574,6 +7698,698 @@ IkHand ScreenHolder(const IkShared& s, int side, unsigned long long now)
     }
     return c;
 }
+// INTERACTION RADIUS (2026-12-30; settings.h kVrHudWristGrabRadiusCm / kVrHudCompassGrabRadiusCm; user: "The wrist screen and compass
+// watch need an adjustable interaction radius"). The wrist screen's page swap and the compass watch's swipe found the hand "on" the
+// panel only with its grab point INSIDE PanelGrabBox's box (InGunBox): the panel + "box past the edges" each way in its plane, "box
+// depth" through it, its centre 1 cm out of the face. Here the grab point counts while within radiusCm of that box -- its distance
+// to the box, 0 inside -- so the box grows evenly every way with rounded corners; radiusCm 0 = InGunBox exactly (the old rule, the
+// default). Used for the press, the hover (the border / ring) and, on the chest, the mount's box too.
+bool PanelBoxReach(const float centre[3], const float q[4], const float sizeCm[3], const float p[3], float radiusCm)
+{
+    float d[3], inv[4], l[3];
+    for (int k = 0; k < 3; ++k)
+        d[k] = p[k] - centre[k];
+    QConj(q, inv);
+    QuatRotate(inv, d, l);
+    float out2 = 0.0f;
+    for (int k = 0; k < 3; ++k)
+    {
+        const float e = std::fabs(l[k]) - 0.005f * sizeCm[k];
+        if (e > 0.0f)
+            out2 += e * e;
+    }
+    const float r = std::clamp(radiusCm, 0.0f, 15.0f) * 0.01f;
+    return out2 <= r * r;
+}
+// (2026-12-31, CHEST ATAK GRAB DIAGNOSTIC) PanelBoxReach's measure for the log: the point's gap to the box in cm (0 inside) and its
+// place in the box's own frame (cm from the centre: x right, y up, z out of the face).
+float PanelBoxGapCm(const float centre[3], const float q[4], const float sizeCm[3], const float p[3], float localCm[3])
+{
+    float d[3], inv[4], l[3];
+    for (int k = 0; k < 3; ++k)
+        d[k] = p[k] - centre[k];
+    QConj(q, inv);
+    QuatRotate(inv, d, l);
+    float out2 = 0.0f;
+    for (int k = 0; k < 3; ++k)
+    {
+        localCm[k] = l[k] * 100.0f;
+        const float e = std::fabs(l[k]) - 0.005f * sizeCm[k];
+        if (e > 0.0f)
+            out2 += e * e;
+    }
+    return std::sqrt(out2) * 100.0f;
+}
+// CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace / kVrHudChest*; user: "add an option to place that screen and the phone onto our
+// chest as a flip down atak"). s.slotHeld[side] = kSlotChest while a hand's grip on the mount is held -- as kSlotWrist: no pad mask,
+// no slot view box (the overlay budget), slotKeeps treats it as held; the hold toggles on the press (ChestAtakToggle), nothing on the
+// release. (2026-12-30, HINGE BY HAND: also while a hand holds the hinge -- taken on the press, let go on the release, ChestHingeLetGo.)
+constexpr int kSlotChest = -5;
+// THE FLIP. The wrist screen (or the game HUD screen) and the phone holding it worn on the chest like an ATAK end-user device on a
+// chest rig: a hinge on the chest (s.chestMountP / Q, point 6's BODY SLOTS block: the chest bone and the body slots' chest frame, so it
+// turns and leans with the body), the screen turned about the hinge's right axis by a flip angle (vrhud::ChestScreenOffset, the one
+// formula). ChestAtakStep, each frame from BodySlotsFrame (the game thread, g_ikMutex held): whether it should be open, the flip
+// animated over kChestFlipMs (eased), the screen's pose handed to vrhud in tracking space -- ABSOLUTE: no tracked device carries the
+// chest, so the hinge goes through the body slot view's conversion (stereo::WorldToTrackingRel) and RigToOpenVr as hudsrc's
+// "Count follows: World" magazine -- and the angle left for the phone's point-6 drive (s.chestFlipDeg) and BodySlotsFrame's boxes.
+// No game call; the only game data is the pose point 6 already reads. Opens:
+//  - LOOK ("deploy by looking down"): the headset (vr::LatestHead) pitched down past "look down past" with the OPEN screen's centre
+//    within kChestLookOnDeg of the view's centre; the look leaves past kChestLookOffDeg or kChestPitchMarginDeg less pitch (the watch's
+//    look-to-show 40 / 55 margins) -- stowed again then. Not while a manual reload has the magazine out (MANUAL RELOAD in
+//    ChestAtakStep);
+//  - GRIP ("grip on the mount toggles it"): ChestAtakToggle, from BodySlotsFrame's press in the mount's box, toggles the HOLD
+//    (`pinned`, 2026-12-30 review): not held (stowed, or open by the look / a pop-up) -> held open (the look leaving no longer stows
+//    it); held -> let go and stowed, and while the look is still on it `suppress` keeps it stowed until the look has left once;
+//  - the game HUD screen's RB menu / loot pop-up while up (hudcap::WheelOpen / LootOpen -- each with its "pops up on the screen" on),
+//    as on the wrist they show looked at or not;
+//  - both toggles off: always open.
+// (2026-12-30) All of the above is the TOGGLE -- "Chest ATAK: hinge by hand" off. With it on (the default) a hand swings the screen
+// about its hinge instead: HINGE BY HAND below.
+struct ChestAtakState
+{
+    bool pinned = false, suppress = false, looked = false, want = false;
+    bool forced = false;   // open by a pop-up or "always" this frame (a grip can't stow it then)
+    bool byReload = false; // (2026-12-30 review) `suppress` was set by a manual reload, not by a grip (the note / log)
+    float open = 0.0f; // 0 stowed .. 1 open: the flip's progress (linear; eased into the angle)
+    unsigned long long lastTick = 0;
+    int lastWhy = -1, logs = 0;
+    bool wasActive = false;
+    // HINGE BY HAND (2026-12-30; below): the hinge's own state. Kept while chest mode is inactive for a while (Third Person, a pose gap:
+    // a real mount keeps its angle); the screen moved back to the wrist starts it stowed again.
+    bool hingeOn = false;        // the mode the last active frame ran in (a switch carries the angle over: ChestHingeSwitch)
+    float hingeDeg = 0.0f;       // the hinge's angle: where the hand puts it, or where the look / a pop-up / the detent sends it
+    float shownDeg = 0.0f;       // the drawn angle (the screen and the phone): after hingeDeg -- smoothed while held, eased otherwise
+    bool drawn = false;          // the screen shown: shownDeg past kChestHingeShowDeg from the stowed angle (hysteresis)
+    int holder = -1;             // the hand holding it (0 left, 1 right; the last to grip it), -1 none
+    float handPrevDeg = 0.0f;    // that hand's angle about the axis last frame (its change adds to handTurnDeg)
+    bool handPrevOk = false;     // ... and whether it had one (off the axis) -- this frame's, once ChestHingeStep's hand has run
+    float handTurnDeg = 0.0f;    // the hand's turn about the axis since the grab (signed, before the stops): held, the hinge = grabDeg + this
+    float handArcMaxCm = 0.0f;   // the largest way round the axis that turn has carried the hand (cm; a TAP stays under kChestHingeTapCm)
+    float grabDeg = 0.0f;        // the angle at the grab (the held hinge's base; a tap puts it back there)
+    unsigned long long grabAt = 0;
+    bool atStop = false;         // the held hinge's stop click is spent: at a stop, until it is back off it (kChestHingeStopRearmCm)
+    int stopClicks = 0;          // (2026-12-30 review) the stop clicks in this grip (the release line: the hysteresis, live)
+    bool autoOpened = false;     // the look / a pop-up opened it and no hand has moved it since: it folds when they end
+    bool popupNow = false;       // (2026-12-30 review) a pop-up (RB menu / loot) is up this frame -- ChestHingeStep's, ChestHingeLetGo reads it
+    bool popupHeldBack = false;  // (2026-12-30 review) a hand swung it while a pop-up was up: no pop-up opens it until none is up
+    int mover = 0;               // who moved it last (kChestMoverNames): the note
+    unsigned long long noteAt = 0;
+};
+ChestAtakState g_chestAtak; // (g_ikMutex)
+constexpr float kChestFlipMs = 250.0f;
+constexpr float kChestLookOnDeg = 40.0f, kChestLookOffDeg = 55.0f, kChestPitchMarginDeg = 10.0f;
+// The toggle's screen is drawn while open past this share of its flip (the fade-in / -out overlap the 0.25 s flip; at 0 it lies folded
+// on the chest). vrhud's own test until 2026-12-30; decided here now and handed over (vrhud::SetChestScreen's `drawn`), so the hinge
+// can draw by its angle instead.
+constexpr float kChestShowOpen = 0.1f;
+// What BodySlotsFrame builds its chest boxes from this frame.
+struct ChestAtakNow
+{
+    bool active = false;  // chest mode, first person, the mount fresh and placed in tracking space
+    IkHand mount;         // the hinge as PanelGrabBox's holder (ctrlPos / ctrlRot: character frame, rig axes)
+    float flipDeg = 0.0f; // the screen's flip angle now
+    float open = 0.0f;    // 0 stowed .. 1 open
+    bool hinge = false;   // (2026-12-30) HINGE BY HAND: a press on the mount or the drawn screen takes hold of the hinge
+    bool drawn = false;   // (2026-12-30) the screen is drawn (the toggle: open past kChestShowOpen; the hinge: by its angle)
+};
+
+// HINGE BY HAND (2026-12-30; settings.h kVrHudChestHinge, on by default; user: "allow us to physically hinge the phone down and up").
+// The flip angle is no longer only the toggle's two ends: a hand swings the screen (and the phone on it) about its hinge.
+//  - GRAB (BodySlotsFrame's press): a grip, either hand, in the MOUNT's box (the stowed screen's place -- the grip toggle's box) or,
+//    while it is drawn, in the SCREEN's own box where it is now (the page swap's margin / depth / interaction radius round it); the page
+//    swap's priority rules, as the grip toggle's. MANUAL RELOAD: the existing rule, kept -- PRESS ARBITRATION: ManualReloadFrame runs
+//    first in IkFrame and takes the off hand's press in the pouch box while the magazine is out (a new magazine, never the hinge); a
+//    press on the screen / mount outside the pouch box is the hinge's; a hand holding a magazine has no new press. (The look's reload
+//    rule, below, is separate.) The last hand to grip it holds it (a second hand takes it over).
+//  - HELD (ChestHingeStep, each frame): the hand's grab point in the mount's frame (rig axes: x right = the hinge's axis, y forward, z
+//    up) projected onto the plane across the axis through the hinge, and its angle there from the mount's up toward forward -- the flip
+//    angle's own measure (vrhud::ChestScreenOffset puts the screen's up at (0, sin f, cos f) in that frame, so a hand on the screen's
+//    centre line reads the screen's angle). The hinge = its angle at the grab + the hand's TURN about the axis since the grab (each
+//    frame's change of that angle, the short way round, summed) -- never the hand's angle itself, so the screen doesn't jump to the
+//    hand on the grab -- clamped to the stops (THE CLAMP); the drawn angle follows lightly smoothed (kChestHingeSmoothMs). Within
+//    kChestHingeMinRadiusCm of the axis the hand has no angle: the turn pauses and carries on from the next one (the hand slips there).
+//    PAST A STOP (2026-12-30 review; user: "allow us to physically hinge the phone down and up" -- the change since the grab, not per
+//    frame): the hinge waits at the stop and the screen stays under the hand -- coming back, it moves again once the hand is back at
+//    the stop's angle. (It was each frame's change, clamped each frame: past a stop the hand slipped, so the screen then led or trailed
+//    the hand by however far it had gone past, and jitter past a stop moved it on and off the stop.)
+//    STOP CLICK HYSTERESIS (2026-12-30 review): a click on arriving at a stop after a swing, again only once the hinge has come back off
+//    it by kChestHingeStopRearmCm of the hand's way round the axis (at least kChestHingeStopRearmDeg). It re-armed 0.01 deg off the stop:
+//    a hand held at a stop buzzed with tracking jitter, its tremor or the chest's sway (a click on most sign changes).
+//  - THE CLAMP: between the stowed and the deployed angle -- the mount's two stops. The existing convention lets both rows run -30 ..
+//    210 deg in either order (stowed 0 / deployed 65 flips down; stowed 180 / deployed 115 is the top-hinged kind that swings up) and
+//    the one formula is valid over all of it, so the range the two rows span is the one that fits every setting; 0 .. 180 would let a
+//    stowed-0 screen swing on past lying flat (90) until it faces away from the eyes, and would cut the rows' -30 .. 0 / 180 .. 210.
+//    To open it further, raise "deployed angle" (the look and the detent use it too).
+//  - RELEASE (ChestHingeLetGo): it stays at that angle -- no return; within kChestHingeDetentDeg of the stowed or the deployed angle
+//    it settles there (a click). A grip whose hand went less than kChestHingeTapCm round the axis was a TAP, not a swing: the hinge goes
+//    back to its angle at the grab (a squeeze's few-mm wiggle -- 4 deg at 4 cm from the axis -- never creeps it), and begun in the
+//    page-swap box it is the page swap's (its own release rules: a quick one = the next page, a 0.6 s hold = "Hold does"). Measured
+//    as the way the hand went ROUND the axis (its turn x its distance), not the turn alone: near the axis a wiggle is many degrees, and
+//    a move along the axis or toward it turns nothing.
+//  - DRAWN once the drawn angle is kChestHingeShowDeg from the stowed one (hidden again under kChestHingeHideDeg; at most half the
+//    range), faded by vrhud's own fade; the phone follows the angle all the way (s.chestFlipDeg -> PhoneDrivePoint6).
+//  - LOOK ("deploy by looking down" -- off by default with the hinge) and the game HUD screen's pop-ups: open a FOLDED screen (its
+//    angle in the undrawn band) to the deployed angle, and fold only a screen THEY opened (`autoOpened`) when they end. A hand that
+//    moved it (past the tap) takes it over -- looking away then leaves it where the hand put it -- and a look still on it when the hand
+//    lets go waits until it has left once (it doesn't flip open what the hand just folded). POP-UP HELD BACK (2026-12-30 review; user:
+//    "allow us to physically hinge the phone down and up"): a pop-up up when the hand lets go of a swing waits the same way, until no
+//    pop-up is up (`popupHeldBack`). Only the look was held back: folded by hand under the RB menu / loot pop-up, the next frame saw a
+//    folded screen with a pop-up up and flipped it open again ("a pop-up opens it: 0 -> 65"), so the hand couldn't keep it folded
+//    (nor leave it in the undrawn band past the detent). The manual reload's look rule as on the toggle (a look-opened screen folds;
+//    one the hand placed stays). No "always open": the hand decides.
+//  - Log lines (rate-limited): the grab / the release with the angles (2026-12-30 review: and the grip's stop clicks, and what a swing
+//    held back -- the look, a pop-up), the look's / pop-up's opens and folds. The "Screen + phone worn on" row's note: the angle and
+//    who moved it (ChestHingeNote). A tick on the grab, a click at a stop and at the detent through Weapon feel's vibration
+//    (ChestHingeHaptic).
+//  - Off: the toggle above, exactly as before ("grip on the mount toggles it" applies only then).
+constexpr float kChestHingeShowDeg = 15.0f;    // drawn past this from the stowed angle (the request: "~15 deg")
+constexpr float kChestHingeHideDeg = 12.0f;    // hidden again under this (3 deg of hysteresis: no flicker at the edge)
+constexpr float kChestHingeDetentDeg = 8.0f;   // a release this near the stowed / deployed angle settles there
+constexpr float kChestHingeSmoothMs = 30.0f;   // held: the drawn angle after the hand's (one pole; light)
+constexpr float kChestHingeEaseMs = 40.0f;     // not held: the ease into the look's / the detent's angle (the flip's speed at most)
+constexpr float kChestHingeTapCm = 1.0f;       // a grip whose hand went less than this round the axis is a tap (the page swap)
+constexpr float kChestHingeMinRadiusCm = 2.0f; // a hand nearer the axis than this has no angle
+// (2026-12-30 review, STOP CLICK HYSTERESIS above) a stop clicks again only once the held hinge is back off it by this much of the hand's
+// way round the axis (at its distance now: measured at the hand as the tap is, since near the axis a few mm are many degrees) -- meant
+// to sit over a still hand's tracking jitter / tremor and the chest bone's idle sway (not measured: the release line counts the grip's
+// stop clicks) -- and by at least kChestHingeStopRearmDeg (a hand far out on the screen)
+constexpr float kChestHingeStopRearmCm = 0.5f;
+constexpr float kChestHingeStopRearmDeg = 2.0f;
+enum ChestMover
+{
+    kChestMoverNobody,
+    kChestMoverLeft,
+    kChestMoverRight,
+    kChestMoverLook,
+    kChestMoverPopup,
+};
+const char* const kChestMoverNames[] = {"", "the left hand", "the right hand", "the look", "a pop-up"};
+// The grab point p (character frame) as an angle about the hinge's axis (HELD, above; deg); false nearer the axis than
+// kChestHingeMinRadiusCm. *radiusCm: its distance from the axis.
+bool ChestHingeHandDeg(const IkShared& s, const float p[3], float* deg, float* radiusCm)
+{
+    float d[3], inv[4], l[3];
+    for (int k = 0; k < 3; ++k)
+        d[k] = p[k] - s.chestMountP[k];
+    QConj(s.chestMountQ, inv);
+    QuatRotate(inv, d, l);
+    const float r = std::sqrt(l[1] * l[1] + l[2] * l[2]);
+    if (radiusCm)
+        *radiusCm = r * 100.0f;
+    if (r * 100.0f < kChestHingeMinRadiusCm)
+        return false;
+    *deg = std::atan2(l[1], l[2]) * (180.0f / 3.14159265f);
+    return true;
+}
+// A tick / click on that hand: amp x Weapon feel's "Vibration" (0 = none), through its "Vibration through" -- the vibration path the
+// reload steps use (vrinput::Haptic: queued, any thread; no game call). Only with Weapon feel on; no row of its own.
+void ChestHingeHaptic(int hand, float amp)
+{
+    if (hand < 0 || hand > 1 || !settings::kWeaponFeel || !(settings::kWeaponFeelHaptics > 0.0f))
+        return;
+    vrinput::Haptic(hand, 0.015f, 120.0f, std::clamp(settings::kWeaponFeelHaptics * amp, 0.0f, 1.0f), settings::kWeaponFeelHapticsVia == 1);
+}
+// The hinge's log lines: at most 8 a second and 600 a session.
+bool ChestHingeLogOk(unsigned long long now)
+{
+    static unsigned long long windowAt = 0;
+    static int inWindow = 0, total = 0;
+    if (now - windowAt >= 1000)
+    {
+        windowAt = now;
+        inWindow = 0;
+    }
+    if (inWindow >= 8 || total >= 600)
+        return false;
+    ++inWindow;
+    ++total;
+    return true;
+}
+// "hinge by hand" switched (seen on an active frame): the screen stays where it is drawn. To the hinge: its angle = the toggle's flip
+// now (a screen the look / a pop-up / "always" had open is theirs -- it folds when they end; one held open by the grip stays). To the
+// toggle: its progress from the hinge's angle (smoothstep inverted -- x = 0.5 - sin(asin(1 - 2y) / 3) -- so the flip doesn't jump), a
+// screen the hand left open held open as a grip on the mount would, one the look / a pop-up opened theirs again.
+void ChestHingeSwitch(ChestAtakState& c, bool toHinge)
+{
+    const float stow = settings::kVrHudChestStowDeg, deploy = settings::kVrHudChestDeployDeg;
+    c.holder = -1;
+    c.handPrevOk = false;
+    c.popupHeldBack = false; // (2026-12-30 review: a pop-up's screen is the pop-up's again; the toggle has its own rule)
+    if (toHinge)
+    {
+        const float e = c.open * c.open * (3.0f - 2.0f * c.open);
+        c.hingeDeg = c.shownDeg = stow + (deploy - stow) * e;
+        c.autoOpened = c.open > 0.0f && !c.pinned;
+        c.mover = kChestMoverNobody;
+        c.drawn = c.open > kChestShowOpen;
+        c.pinned = false;
+    }
+    else
+    {
+        const float range = deploy - stow;
+        const float y = std::fabs(range) > 0.01f ? std::clamp((c.shownDeg - stow) / range, 0.0f, 1.0f) : 0.0f;
+        c.open = std::clamp(0.5f - std::sin(std::asin(1.0f - 2.0f * y) / 3.0f), 0.0f, 1.0f);
+        c.pinned = c.drawn && !c.autoOpened;
+        c.autoOpened = false;
+    }
+    if (c.logs++ < 200)
+        BPVR_LOG("chest ATAK: hinge by hand %s -- the screen stays at %.0f deg%s", toHinge ? "on" : "off (the toggle)", c.shownDeg,
+                 toHinge ? (c.autoOpened ? " (the look / a pop-up had it open: it folds when they end)" : "")
+                         : (c.pinned ? " (held open, as by a grip on the mount)" : ""));
+}
+// Each active frame in hinge mode (ChestAtakStep, the game thread, g_ikMutex): the held hand's change, the look / pop-ups, the drawn
+// angle and whether it is drawn; c.open = how far open (0 stowed .. 1 deployed: the report). Returns the drawn angle (the flip).
+float ChestHingeStep(IkShared& s, ChestAtakState& c, bool lookWants, bool popup, float dtMs, unsigned long long now)
+{
+    const float stow = settings::kVrHudChestStowDeg, deploy = settings::kVrHudChestDeployDeg;
+    const float lo = std::min(stow, deploy), hi = std::max(stow, deploy), range = hi - lo;
+    const float showDeg = std::min(kChestHingeShowDeg, 0.5f * range);
+    const float hideDeg = std::max(0.0f, showDeg - (kChestHingeShowDeg - kChestHingeHideDeg));
+    c.hingeDeg = std::clamp(c.hingeDeg, lo, hi); // (the rows may have moved)
+    // POP-UP HELD BACK (2026-12-30 review, above): this frame's pop-up for ChestHingeLetGo; a hold-back ends once none is up
+    c.popupNow = popup;
+    if (!popup)
+        c.popupHeldBack = false;
+    const bool held = c.holder == 0 || c.holder == 1;
+    if (held)
+    {
+        // THE HAND: its turn about the axis since the grab, each frame's change summed (an untracked hand, or one on the axis: the
+        // turn pauses, and the next angle starts afresh); the hinge = the grab's angle + that turn, clamped to the stops -- past a stop
+        // it waits there, under the hand coming back (PAST A STOP, 2026-12-30 review, above: it was each frame's change, clamped)
+        const IkHand& t = s.target[c.holder];
+        float a = 0.0f, rCm = 0.0f;
+        if (t.valid && ChestHingeHandDeg(s, t.grab, &a, &rCm))
+        {
+            if (c.handPrevOk)
+            {
+                float d = a - c.handPrevDeg;
+                d -= 360.0f * std::round(d / 360.0f); // (the short way round: atan2 wraps at +-180)
+                c.handTurnDeg += d;
+                // (the way round the axis the turn since the grab carries the hand, at its distance now: the tap test)
+                c.handArcMaxCm = std::max(c.handArcMaxCm, std::fabs(c.handTurnDeg) * (3.14159265f / 180.0f) * rCm);
+            }
+            c.handPrevDeg = a;
+            c.handPrevOk = true;
+        }
+        else
+            c.handPrevOk = false;
+        c.hingeDeg = std::clamp(c.grabDeg + c.handTurnDeg, lo, hi);
+        // past the tap the hand has moved it: the hand's now (the look / a pop-up no longer fold it)
+        const bool swung = c.handArcMaxCm >= kChestHingeTapCm;
+        if (swung)
+        {
+            c.autoOpened = false;
+            c.mover = c.holder ? kChestMoverRight : kChestMoverLeft;
+        }
+        // THE STOPS' CLICK (STOP CLICK HYSTERESIS, 2026-12-30 review, above): on arriving at a stop after a swing; re-armed only once the
+        // hinge is back off it by kChestHingeStopRearmCm of the hand's way round the axis at its distance now (rCm >= the 2 cm minimum
+        // whenever the hand has an angle -- and only then does the hinge move), at least kChestHingeStopRearmDeg
+        const bool stop = range > 0.0f && (c.hingeDeg <= lo + 0.01f || c.hingeDeg >= hi - 0.01f);
+        if (stop)
+        {
+            if (!c.atStop && swung)
+            {
+                ChestHingeHaptic(c.holder, 0.4f);
+                ++c.stopClicks;
+            }
+            c.atStop = true;
+        }
+        else if (c.atStop && c.handPrevOk &&
+                 std::min(c.hingeDeg - lo, hi - c.hingeDeg) >=
+                     std::max(kChestHingeStopRearmDeg, kChestHingeStopRearmCm / rCm * (180.0f / 3.14159265f)))
+            c.atStop = false;
+    }
+    else
+    {
+        // THE LOOK / A POP-UP: a folded screen (its angle in the undrawn band) opens to the deployed angle; the one they opened folds
+        // when they end (and keeps going if a tap stopped it on the way). A pop-up held back (a hand swung it while it was up) neither
+        // opens it nor keeps a look-opened one open.
+        const bool autoWants = lookWants || (popup && !c.popupHeldBack);
+        const bool folded = std::fabs(c.hingeDeg - stow) < std::max(showDeg, 0.5f);
+        if (c.autoOpened)
+        {
+            if (autoWants)
+            {
+                c.hingeDeg = deploy;
+                c.mover = lookWants ? kChestMoverLook : kChestMoverPopup;
+            }
+            else
+            {
+                c.hingeDeg = stow;
+                c.autoOpened = false;
+                if (ChestHingeLogOk(now))
+                    BPVR_LOG("chest ATAK hinge: %s -- it folds back to %.0f deg (it opened it)", c.mover == kChestMoverPopup ? "the pop-up closed" : "the look left",
+                             stow);
+            }
+        }
+        else if (autoWants && folded)
+        {
+            c.autoOpened = true;
+            c.mover = lookWants ? kChestMoverLook : kChestMoverPopup;
+            if (ChestHingeLogOk(now))
+                BPVR_LOG("chest ATAK hinge: %s opens it: %.0f -> %.0f deg", lookWants ? "the look" : "a pop-up", c.hingeDeg, deploy);
+            c.hingeDeg = deploy;
+        }
+    }
+    // THE DRAWN ANGLE: after the hand's closely while held; else eased, at the flip's speed at most (a whole flip in ~0.3 s).
+    if (dtMs > 0.0f)
+    {
+        const float d = c.hingeDeg - c.shownDeg;
+        if (held)
+            c.shownDeg += d * (1.0f - std::exp(-dtMs / kChestHingeSmoothMs));
+        else
+        {
+            const float maxStep = std::max(range, 30.0f) * dtMs / kChestFlipMs;
+            c.shownDeg += std::clamp(d * (1.0f - std::exp(-dtMs / kChestHingeEaseMs)), -maxStep, maxStep);
+        }
+        if (std::fabs(c.hingeDeg - c.shownDeg) < 0.05f)
+            c.shownDeg = c.hingeDeg;
+    }
+    const float away = std::fabs(c.shownDeg - stow);
+    c.drawn = c.drawn ? away > hideDeg : away > showDeg;
+    c.open = range > 0.0f ? std::clamp(away / range, 0.0f, 1.0f) : 0.0f;
+    return c.shownDeg;
+}
+// The "Screen + phone worn on" row's note in hinge mode: the angle and who moved it -- on a change, at most every 100 ms (the
+// dashboard reads it on its own thread).
+void ChestHingeNote(ChestAtakState& c, unsigned long long now)
+{
+    char note[sizeof(settings::gVrHudChestNote)];
+    const int deg = static_cast<int>(std::lround(c.shownDeg));
+    if (c.holder == 0 || c.holder == 1)
+        snprintf(note, sizeof(note), "hinge %d deg: held by the %s hand", deg, c.holder ? "right" : "left");
+    else
+    {
+        const float stow = settings::kVrHudChestStowDeg;
+        const char* st = std::fabs(c.hingeDeg - c.shownDeg) > 0.5f ? (std::fabs(c.hingeDeg - stow) > std::fabs(c.shownDeg - stow) ? "opening" : "folding")
+                         : c.drawn                                 ? "open"
+                                                                   : "stowed";
+        const char* who = kChestMoverNames[std::clamp(c.mover, 0, static_cast<int>(kChestMoverPopup))];
+        snprintf(note, sizeof(note), "hinge %d deg: %s%s%s%s%s", deg, st, *who ? " (" : "", who, *who ? ")" : "",
+                 c.byReload && !c.drawn ? "; a manual reload: look away and back" : "");
+    }
+    if (strcmp(note, settings::gVrHudChestNote) != 0 && now - c.noteAt >= 100)
+    {
+        c.noteAt = now;
+        snprintf(settings::gVrHudChestNote, sizeof(settings::gVrHudChestNote), "%s", note);
+    }
+}
+ChestAtakNow ChestAtakStep(IkShared& s, const float frameRot[4], unsigned long long now)
+{
+    ChestAtakNow out;
+    ChestAtakState& c = g_chestAtak;
+    const float dtMs = c.lastTick && now > c.lastTick ? static_cast<float>(std::min<unsigned long long>(now - c.lastTick, 100)) : 0.0f;
+    c.lastTick = now;
+    const bool mode = settings::kVrHud && settings::kVrHudWrist && settings::kVrHudWristPlace == 1;
+    // (a tick past `now`: stamped on an animation worker after this thread read the clock -- fresh, as ForearmFresh)
+    const bool fresh = s.chestMountTick && (s.chestMountTick >= now || now - s.chestMountTick <= 250);
+    int why = !mode ? 1 : !settings::FirstPersonFeatures() ? 2 : !fresh ? 3 : 0;
+    // The hinge in tracking space (OpenVR axes: a controller-like frame, +X the body's right, +Y up, +Z back): the character frame
+    // turned by the frame's rotation is world axes relative to the player, WorldToTrackingRel places it against the player read
+    // with this frame's head point (the slot view's and the magazine's conversion).
+    float mp[3] = {}, mq[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    if (why == 0)
+    {
+        float r[3], q[4], tp[3], tq[4];
+        QuatRotate(frameRot, s.chestMountP, r);
+        QuatMul(frameRot, s.chestMountQ, q);
+        NormalizeQuat(q);
+        const double rel[3] = {r[0], r[1], r[2]};
+        if (stereo::WorldToTrackingRel(rel, q, tp, tq))
+            vrhud::RigToOpenVr(tp, tq, mp, mq);
+        else
+            why = 4;
+    }
+    static const char* const kInactive[5] = {"", "off: worn on the wrist", "Third Person (hidden)", "no chest pose (the body's pose edits aren't running)",
+                                             "no tracking-space mapping yet (stereo)"};
+    if (why != 0)
+    {
+        c.open = 0.0f;
+        c.looked = c.suppress = c.want = c.forced = c.byReload = false;
+        c.wasActive = false;
+        if (why == 1)
+            c.pinned = false;
+        // (2026-12-30, HINGE BY HAND: a hand on the hinge lets go of it; the hinge keeps its angle for the next active frame -- Third
+        // Person, a pose gap -- unless the screen went back to the wrist: then it starts stowed again (hingeOn off: the switch on the
+        // next active frame carries the toggle's stowed state over))
+        if (c.holder >= 0 && c.logs++ < 200)
+            BPVR_LOG("chest ATAK hinge: the %s hand's hold ends -- %s (the hinge stays at %.0f deg)", c.holder ? "right" : "left", kInactive[why], c.shownDeg);
+        c.holder = -1;
+        c.handPrevOk = false;
+        if (why == 1)
+        {
+            c.hingeOn = false;
+            c.autoOpened = false;
+            c.popupHeldBack = false; // (2026-12-30 review, POP-UP HELD BACK)
+            c.mover = kChestMoverNobody;
+        }
+        if (why != c.lastWhy)
+        {
+            c.lastWhy = why;
+            snprintf(settings::gVrHudChestNote, sizeof(settings::gVrHudChestNote), "%s", why == 1 ? "worn on the wrist" : kInactive[why]);
+            if (why != 1 && c.logs++ < 200)
+                BPVR_LOG("chest ATAK: inactive -- %s", kInactive[why]);
+        }
+        return out;
+    }
+    // The open screen's centre in tracking space (the look's target) and the headset.
+    float openP[3], openQ[4], wM = 0.0f, hM = 0.0f, d[3], centre[3];
+    vrhud::ChestScreenOffset(settings::kVrHudChestDeployDeg, openP, openQ, &wM, &hM);
+    QuatRotate(mq, openP, d);
+    for (int k = 0; k < 3; ++k)
+        centre[k] = mp[k] + d[k];
+    float pitchDown = 0.0f, coneDeg = 180.0f;
+    vr::HeadSample head;
+    if (settings::kVrHudChestLook && vr::LatestHead(&head) && head.valid)
+    {
+        const float fwd[3] = {-head.m[0][2], -head.m[1][2], -head.m[2][2]}; // (OpenVR: the headset looks down -z)
+        pitchDown = -std::asin(std::clamp(fwd[1], -1.0f, 1.0f)) * (180.0f / 3.14159265f);
+        const float to[3] = {centre[0] - head.m[0][3], centre[1] - head.m[1][3], centre[2] - head.m[2][3]};
+        const float len = std::sqrt(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+        if (len > 1e-4f)
+            coneDeg = std::acos(std::clamp((to[0] * fwd[0] + to[1] * fwd[1] + to[2] * fwd[2]) / len, -1.0f, 1.0f)) * (180.0f / 3.14159265f);
+        const float thr = std::clamp(settings::kVrHudChestPitchDeg, 5.0f, 85.0f);
+        if (!c.looked)
+            c.looked = pitchDown >= thr && coneDeg <= kChestLookOnDeg;
+        else
+            c.looked = pitchDown >= thr - kChestPitchMarginDeg && coneDeg <= kChestLookOffDeg;
+    }
+    else
+        c.looked = false;
+    if (!c.looked)
+        c.suppress = c.byReload = false; // (the look left: the next look opens it again)
+    // MANUAL RELOAD (2026-12-30 review; user: "add an option to place that screen and the phone onto our chest as a flip down atak"):
+    // the look doesn't open it while a manual reload has the magazine out of the gun (g_mrMagOut: pulling / empty / seating --
+    // ManualReloadFrame publishes it on every way out, earlier in this same IkFrame, so it is this frame's; no game read). At the
+    // defaults the open screen sits in the top of the magazine pouch's box (Slot8 0 / 20 / -15 cm, 35 x 25 x 35, on the same chest
+    // bone) and in the same line of sight from the eyes, so looking down at the pouch opened it -- and a SteamVR overlay draws over
+    // the game's picture: it hid the hand and the new magazine. A look on it in a reload sets `suppress` (`byReload` for the note), so
+    // it stays stowed (an open one flips up) until the look has LEFT once -- not flipping open over the magwell at the seat with the
+    // head still down. Held open by a grip, or a pop-up, it stays open: that is the player's own choice (a grip stows it). The wrist's
+    // other rule -- hidden while the off hand grips -- is not taken over: on the chest the screen is on no hand (no palm-up handguard
+    // hold turns it to the eyes), and a chest ATAK is there to be read with both hands on the rifle.
+    if (c.looked && !c.suppress && g_mrMagOut.load(std::memory_order_relaxed))
+        c.suppress = c.byReload = true;
+    const bool byLook = settings::kVrHudChestLook && c.looked && !c.suppress;
+    const bool popup = settings::kVrHudChestPopup && settings::kVrHudGameHud && (hudcap::WheelOpen() || hudcap::LootOpen()); // (2026-12-31: a row)
+    // HINGE BY HAND (2026-12-30; above ChestHingeHandDeg): the hand's hinge, the look and the pop-ups opening / folding only what they
+    // opened -- ChestHingeStep; a switch of the setting carries the angle over (ChestHingeSwitch). Off: the toggle, as before.
+    const bool hinge = settings::kVrHudChestHinge;
+    if (hinge != c.hingeOn)
+    {
+        ChestHingeSwitch(c, hinge);
+        c.hingeOn = hinge;
+    }
+    bool byGrip = false, drawn = false;
+    float flip = settings::kVrHudChestStowDeg;
+    if (hinge)
+    {
+        flip = ChestHingeStep(s, c, byLook, popup, dtMs, now);
+        drawn = c.drawn;
+    }
+    else
+    {
+        byGrip = settings::kVrHudChestGrip && c.pinned;
+        const bool always = !settings::kVrHudChestLook && !settings::kVrHudChestGrip;
+        c.want = byLook || byGrip || popup || always;
+        c.forced = popup || always;
+        const float step = dtMs / kChestFlipMs;
+        c.open = c.want ? std::min(1.0f, c.open + step) : std::max(0.0f, c.open - step);
+        const float e = c.open * c.open * (3.0f - 2.0f * c.open);
+        flip = settings::kVrHudChestStowDeg + (settings::kVrHudChestDeployDeg - settings::kVrHudChestStowDeg) * e;
+        drawn = c.open > kChestShowOpen;
+    }
+    s.chestFlipDeg = flip;
+    // The screen now (tracking space, OpenVR axes) = the hinge x the screen at its flip -> vrhud places it absolute.
+    float sp[3], sq[4], tp[3], tq[4];
+    vrhud::ChestScreenOffset(flip, sp, sq, nullptr, nullptr);
+    QuatRotate(mq, sp, d);
+    for (int k = 0; k < 3; ++k)
+        tp[k] = mp[k] + d[k];
+    QuatMul(mq, sq, tq);
+    NormalizeQuat(tq);
+    vrhud::SetChestScreen(tp, tq, c.open, drawn);
+    out.active = true;
+    out.mount.valid = out.mount.ctrlValid = true;
+    memcpy(out.mount.ctrlPos, s.chestMountP, sizeof(out.mount.ctrlPos));
+    memcpy(out.mount.ctrlRot, s.chestMountQ, sizeof(out.mount.ctrlRot));
+    out.flipDeg = flip;
+    out.open = c.open;
+    out.hinge = hinge;
+    out.drawn = drawn;
+    if (!c.wasActive)
+    {
+        c.wasActive = true;
+        if (c.logs++ < 200)
+            BPVR_LOG("chest ATAK: active -- the hinge %.1f / %.1f / %.1f cm (right / down / forward) from the chest bone %d, the screen %.1f x %.1f cm, "
+                     "stowed at %.0f deg, open at %.0f deg (look down past %.0f deg: %s; %s)",
+                     settings::kVrHudChestCm[0], settings::kVrHudChestCm[1], settings::kVrHudChestCm[2], s.chest, wM * 100.0f, hM * 100.0f,
+                     settings::kVrHudChestStowDeg, settings::kVrHudChestDeployDeg, settings::kVrHudChestPitchDeg, settings::kVrHudChestLook ? "on" : "off",
+                     hinge ? "hinge by hand: on" : settings::kVrHudChestGrip ? "grip on the mount: on" : "grip on the mount: off");
+    }
+    if (hinge)
+    {
+        // (the hinge's note: the angle and who moved it; its lines are its own -- c.lastWhy marks it, so a switch back to the toggle or
+        // an inactive reason writes theirs at once)
+        c.lastWhy = 20;
+        ChestHingeNote(c, now);
+        return out;
+    }
+    // The note and a line on each change: 10 stowed, 11-14 open (why), 15 opening, 16 stowing, 17 stowed with the look held back by a
+    // manual reload (2026-12-30 review; byReload is only set while looked at, so 17 = a look on it waiting).
+    const int st = c.open <= 0.0f ? (c.byReload ? 17 : 10) : c.open < 1.0f ? (c.want ? 15 : 16) : byGrip ? 11 : byLook ? 12 : popup ? 13 : 14;
+    if (st != c.lastWhy)
+    {
+        c.lastWhy = st;
+        static const char* const kState[8] = {"stowed",
+                                              "open: by grip (held open)",
+                                              "open: looked at",
+                                              "open: a pop-up (RB menu / loot)",
+                                              "open: always (look and grip both off)",
+                                              "flipping down",
+                                              "flipping up",
+                                              "stowed: a manual reload (look away and back to open it)"};
+        snprintf(settings::gVrHudChestNote, sizeof(settings::gVrHudChestNote), "%s", kState[st - 10]);
+        // (the flips themselves are not logged: the open / stowed ends are)
+        if ((st <= 14 || st == 17) && c.logs++ < 200)
+            BPVR_LOG("chest ATAK: %s (headset %.0f deg down, the open screen %.0f deg off the view's centre%s)", kState[st - 10], pitchDown, coneDeg,
+                     c.suppress && !c.byReload ? "; stowed by grip: the look opens it again once it has left" : "");
+    }
+    return out;
+}
+// A grip in the mount's box (BodySlotsFrame's press) toggles the HOLD: not held -> held open (a stowed one opens, one the look or a
+// pop-up opened stays open when they end); held -> let go and stowed, and a look still on it opens it again only once it has left.
+// HOLD, NOT OPEN (2026-12-30 review; user: "add an option to place that screen and the phone onto our chest as a flip down atak"): it
+// toggled the open state (`want`) before. With both toggles on (the defaults) looking at the stowed mount opens it by the look -- the
+// stowed screen's centre is 3-4 cm from the open one's, inside the look's cone -- so the grip that followed always STOWED it: "open,
+// held open" took a grip without looking at it, or a second grip. Toggling the hold makes "look down, grip it" keep it open, and a
+// second grip fold it away. (`want` is this frame's: ChestAtakStep ran before the press loop.)
+void ChestAtakToggle(int side)
+{
+    ChestAtakState& c = g_chestAtak;
+    const bool wasHeld = c.pinned, wasOpen = c.want;
+    c.pinned = !wasHeld;
+    c.suppress = wasHeld && c.looked; // (let go: a look still on it doesn't flip it straight back open)
+    c.byReload = false;               // (the grip's choice now, not the reload's)
+    if (c.logs++ < 200)
+        BPVR_LOG("chest ATAK: %s hand gripped the mount -> %s%s", side ? "right" : "left",
+                 wasHeld ? "let go, stowed" : wasOpen ? "held open (it was open)" : "open, held open",
+                 wasHeld && c.forced ? " (but the pop-up keeps it open until it closes)" : wasHeld && c.suppress ? " (the look opens it again once it has left)" : "");
+}
+// HINGE BY HAND (2026-12-30; above ChestHingeHandDeg): a press on the hinge (BodySlotsFrame: the mount's box or the drawn screen's;
+// tapBox: it began in the page-swap box). The hand takes hold of it where it is drawn now -- a look's flip under way stops there -- and
+// its angle about the axis now is where its turn starts (the held hinge = the grab's angle + that turn: no jump); the last hand to grip
+// it holds it. A tick on that hand.
+void ChestHingeGrab(const IkShared& s, int side, bool tapBox, unsigned long long now)
+{
+    ChestAtakState& c = g_chestAtak;
+    const int was = c.holder;
+    const float lo = std::min(settings::kVrHudChestStowDeg, settings::kVrHudChestDeployDeg);
+    const float hi = std::max(settings::kVrHudChestStowDeg, settings::kVrHudChestDeployDeg);
+    c.holder = side;
+    c.grabAt = now;
+    // (2026-12-30 review, PAST A STOP: the grab's angle is the held hinge's base now -- within the stops, so a drawn angle still easing
+    // in after the rows moved gives the hand no dead turn)
+    c.hingeDeg = c.grabDeg = std::clamp(c.shownDeg, lo, hi);
+    c.handTurnDeg = c.handArcMaxCm = 0.0f;
+    c.stopClicks = 0;
+    float a = 0.0f, r = 0.0f;
+    c.handPrevOk = s.target[side].valid && ChestHingeHandDeg(s, s.target[side].grab, &a, &r);
+    c.handPrevDeg = a;
+    c.atStop = hi > lo && (c.hingeDeg <= lo + 0.01f || c.hingeDeg >= hi - 0.01f);
+    ChestHingeHaptic(side, 0.25f);
+    if (ChestHingeLogOk(now))
+    {
+        char about[48];
+        if (c.handPrevOk)
+            snprintf(about, sizeof(about), "%.0f deg about it", a);
+        else
+            snprintf(about, sizeof(about), "on the axis: it waits for the hand to move off");
+        BPVR_LOG("chest ATAK hinge: %s hand took it at %.0f deg (the hand %.1f cm from the axis, %s)%s%s", side ? "right" : "left", c.grabDeg, r, about,
+                 tapBox ? "; a tap here = the page swap" : "", was >= 0 && was != side ? "; taken over from the other hand" : "");
+    }
+}
+// The holding hand let go (BodySlotsFrame's release): the hinge stays at its angle -- or, within kChestHingeDetentDeg of the stowed /
+// deployed angle, settles there (a click). The way the hand went round the axis since the grab decides what the grip was: under
+// kChestHingeTapCm a TAP (true -- the page swap's release rules when it began in the page-swap box): the hinge back at its angle at the
+// grab, and a look's or a pop-up's claim on it unchanged; past it the hand put the screen there (theirs no longer; a look still on it
+// waits until it has left once, so it doesn't flip open what the hand just folded -- and a pop-up up now waits until none is up: POP-UP
+// HELD BACK, 2026-12-30 review). False for a hand not holding it (taken over, or the mode switched).
+bool ChestHingeLetGo(int side, unsigned long long now)
+{
+    ChestAtakState& c = g_chestAtak;
+    if (c.holder != side)
+        return false;
+    c.holder = -1;
+    c.handPrevOk = false;
+    const bool tap = c.handArcMaxCm < kChestHingeTapCm;
+    const float atDeg = c.hingeDeg;
+    char what[64] = " -- a tap: back at the grab's angle";
+    if (tap)
+        c.hingeDeg = c.grabDeg;
+    else
+    {
+        c.autoOpened = false;
+        c.mover = side ? kChestMoverRight : kChestMoverLeft;
+        c.suppress = c.looked;
+        // (2026-12-30 review; user: "allow us to physically hinge the phone down and up": the pop-up up now -- ChestHingeStep's, this
+        // frame's: ChestAtakStep runs before BodySlotsFrame's releases -- doesn't flip open what the hand just folded either)
+        c.popupHeldBack = c.popupNow;
+        c.byReload = false;
+        const float stow = settings::kVrHudChestStowDeg, deploy = settings::kVrHudChestDeployDeg;
+        float to = c.hingeDeg;
+        const char* end = nullptr;
+        if (std::fabs(c.hingeDeg - stow) <= kChestHingeDetentDeg)
+        {
+            to = stow;
+            end = "stowed";
+        }
+        else if (std::fabs(c.hingeDeg - deploy) <= kChestHingeDetentDeg)
+        {
+            to = deploy;
+            end = "deployed";
+        }
+        if (end)
+            snprintf(what, sizeof(what), " -> settles at the %s %.0f deg (detent)", end, to);
+        else
+            snprintf(what, sizeof(what), " -> stays there");
+        if (std::fabs(to - c.hingeDeg) > 0.5f)
+            ChestHingeHaptic(side, 0.45f);
+        c.hingeDeg = to;
+    }
+    if (ChestHingeLogOk(now))
+        BPVR_LOG("chest ATAK hinge: %s hand let go at %.0f deg after %.2f s (it took it at %.0f; the hand turned %+.0f deg about the axis, %.1f cm round it "
+                 "at most; %d stop click%s)%s%s%s",
+                 side ? "right" : "left", atDeg, (now - c.grabAt) / 1000.0, c.grabDeg, c.handTurnDeg, c.handArcMaxCm, c.stopClicks,
+                 c.stopClicks == 1 ? "" : "s", what, !tap && c.suppress ? "; the look on it: held back until it has left once" : "",
+                 !tap && c.popupHeldBack ? "; the pop-up up: held back until it closes" : "");
+    return tap;
+}
+// That hand holds the hinge and has not swung it so far (the page-swap border: green / blue while it may still be a tap).
+bool ChestHingeTapNow(int side)
+{
+    return g_chestAtak.holder == side && g_chestAtak.handArcMaxCm < kChestHingeTapCm;
+}
 // BodySlotsFrame -> NvgGrabFrame: a quick grip (0x80000000 | hand << 16 | held ms), when; the pad path's d-pad right until
 // (SlotPadButtons); the last tap (the view's "held" for 0.3 s).
 std::atomic<uint32_t> g_nvgGrabAsk{0};
@@ -7593,7 +8409,10 @@ std::atomic<unsigned short> g_attachPadMask{0};
 std::atomic<int> g_attachActRunning{-1};
 // The vision now: 0 off, 1 thermal, 2 night vision (verify2 nvggrab 3: no new atomic -- the heat shaders or stereo.cpp's
 // thermal flag read, kept 10 frames, else the NV lighting shader in the last 0.25 s). The game's cycle: off -> thermal -> NV -> off.
-int VisionMode() { return nvg::ThermalOn() || settings::gThermalWanted ? 1 : nvg::NightVisionOn() ? 2 : 0; }
+// (2026-12-30, NIGHT VISION IN THE VULKAN HOST: there ThermalOn / NightVisionOn come from the lighting pipelines' binds -- vknvg.cpp ->
+// nvg::NoteLightingVariantVk -- and thermal also from the main view's +0x98, read only: settings::gThermalViewVk, stereo.cpp. Before, the
+// Vulkan host always read "off": the grab's "on / off" planned off -> NV every time and ran out its time budget.)
+int VisionMode() { return nvg::ThermalOn() || settings::gThermalWanted || settings::gThermalViewVk ? 1 : nvg::NightVisionOn() ? 2 : 0; }
 const char* const kVisionNames[3] = {"off", "thermal", "night vision"};
 // Is the box live this frame (BodySlotsFrame): the setting, first person, no menu page, goggles worn (the NVG's bones in the
 // skeleton or the mesh hide's NVG pieces) unless "Also without goggles", and point 6 placed it within 250 ms. The note and an
@@ -7709,10 +8528,20 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     // the screen, z its up). Live only while vrhud shows the screen (vrhud::WristShown: stamped within 150 ms) with "Page swap" on;
     // only the GUN hand takes it (the screen rides the other forearm). Its press: below, before the NVG grab.
     const int wristOff = 1 - s.weaponSide;
+    // CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace): with the screen worn on the chest -- the flip's state this frame, the
+    // screen's pose handed to vrhud and the angle for the phone (ChestAtakStep); the boxes below are built on the chest mount then.
+    const bool chestPlace = settings::kVrHudWristPlace == 1;
+    const ChestAtakNow atak = ChestAtakStep(s, frameRot, nowTick);
+    // HINGE BY HAND (2026-12-30; settings.h kVrHudChestHinge): a press on the mount or on the drawn screen takes hold of the hinge
+    // (ChestHingeGrab), its release lets go (ChestHingeLetGo); chestTap[hand]: that grip began in the page-swap box, so a tap there is
+    // still the page swap.
+    const bool chestHinge = atak.active && atak.hinge;
+    static bool chestTap[2] = {};
     // PHONE RIDES THE FOREARM (2026-12-23): its dashboard note, on a change -- what holds the phone and the screen now.
     {
         static int lastHold = -1;
-        const int hold = !settings::kPhoneForearmTwist                                                    ? 0
+        const int hold = chestPlace                                                                       ? 5 // (2026-12-30, CHEST ATAK)
+                         : !settings::kPhoneForearmTwist                                                  ? 0
                          : ForearmFresh(s, wristOff, nowTick)                                             ? 1
                          : !settings::FirstPersonFeatures()                                               ? 2
                          : !(settings::kVrHud && settings::kVrHudWrist) && !phonewatch::DriveActive()     ? 4
@@ -7720,9 +8549,9 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
         if (hold != lastHold)
         {
             lastHold = hold;
-            static const char* const kHold[5] = {"off: the controller's whole turn", "on the forearm (its twist only)",
+            static const char* const kHold[6] = {"off: the controller's whole turn", "on the forearm (its twist only)",
                                                  "the controller now: Third Person", "the controller now: no arm IK'd forearm (arm IK off, untracked, the game's arms)",
-                                                 "idle: no wrist screen or phone"};
+                                                 "idle: no wrist screen or phone", "the chest (flip-down ATAK): the forearm twist not used"};
             snprintf(settings::gPhoneForearmNote, sizeof(settings::gPhoneForearmNote), "%s", kHold[hold]);
             static int holdLogs = 0;
             if (holdLogs++ < 60)
@@ -7732,16 +8561,75 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     bool wristValid = false;
     float wristCenter[3] = {}, wristQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, wristSizeCm[3] = {};
     static unsigned long long wristPressAt[2] = {};
+    // INTERACTION RADIUS (2026-12-30; settings.h kVrHudWristGrabRadiusCm): the reach round the page-swap box (and the chest mount's).
+    const float wristRadiusCm = settings::kVrHudWristGrabRadiusCm;
     if (settings::kVrHud && settings::kVrHudWrist && settings::kVrHudWristGrab && settings::kVrHudWristGrabPriority > 0 && settings::FirstPersonFeatures() &&
-        wristOff >= 0 && wristOff <= 1 && s.target[wristOff].ctrlValid && vrhud::WristShown())
+        vrhud::WristShown())
     {
         float op[3], oq[4];
         float wM = 0.08f, hM = 0.06f;
-        vrhud::WristPanelOffset(wristOff, op, oq, &wM, &hM);
-        // (2026-12-23, PHONE RIDES THE FOREARM: on the screen's holder -- the forearm-twist frame vrhud puts the panel on)
-        PanelGrabBox(ScreenHolder(s, wristOff, nowTick), op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
-                     std::clamp(settings::kVrHudWristGrabDepthCm, 2.0f, 30.0f), wristCenter, wristQ, wristSizeCm);
-        wristValid = true;
+        if (chestPlace)
+        {
+            // (2026-12-30, CHEST ATAK: the open screen's box on the chest mount -- only once it is fully open, not mid-flip. HINGE BY
+            // HAND: whenever it is drawn, at the angle it is drawn at -- a press here takes the hinge, and a tap is still the page swap)
+            if (atak.active && (atak.hinge ? atak.drawn : atak.open >= 1.0f))
+            {
+                vrhud::ChestScreenOffset(atak.flipDeg, op, oq, &wM, &hM);
+                PanelGrabBox(atak.mount, op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
+                             std::clamp(settings::kVrHudWristGrabDepthCm, 2.0f, 30.0f), wristCenter, wristQ, wristSizeCm);
+                wristValid = true;
+            }
+        }
+        else if (wristOff >= 0 && wristOff <= 1 && s.target[wristOff].ctrlValid)
+        {
+            vrhud::WristPanelOffset(wristOff, op, oq, &wM, &hM);
+            // (2026-12-23, PHONE RIDES THE FOREARM: on the screen's holder -- the forearm-twist frame vrhud puts the panel on)
+            PanelGrabBox(ScreenHolder(s, wristOff, nowTick), op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
+                         std::clamp(settings::kVrHudWristGrabDepthCm, 2.0f, 30.0f), wristCenter, wristQ, wristSizeCm);
+            wristValid = true;
+        }
+    }
+    // CHEST ATAK (2026-12-30): the MOUNT's box -- the stowed screen's place on the chest (vrhud::ChestScreenOffset at "stowed angle" on
+    // the chest mount), sized as the page swap's (the screen + "box past the edges", by "box depth", + the interaction radius round
+    // it). Its face is taken as the side the hand reaches from: a stowed face turned to the chest (folded up, face in) is turned round
+    // about its own up first, so PanelGrabBox's 1 cm push and the box's deeper half are out in front of the chest (its size is the same
+    // either way). Live in chest mode with "grip on the mount toggles it" on and the page swap's priority above 0, stowed or open (in
+    // both this box and the open screen's, the page swap). Either hand: on the chest it is no hand's own. A press in it toggles the
+    // hold at once (ChestAtakToggle: not held -> held open, held -> stowed; 2026-12-30 review: it was open <-> stowed), nothing on the
+    // release. (2026-12-30, HINGE BY HAND: live with the hinge whatever "grip on the mount toggles it" says -- a press in it takes hold
+    // of the hinge instead.)
+    bool mountValid = false;
+    float mountCenter[3] = {}, mountQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, mountSizeCm[3] = {};
+    if (atak.active && (atak.hinge || settings::kVrHudChestGrip) && settings::kVrHudWristGrabPriority > 0)
+    {
+        float op[3], oq[4], wM = 0.08f, hM = 0.06f, n[3];
+        vrhud::ChestScreenOffset(settings::kVrHudChestStowDeg, op, oq, &wM, &hM);
+        const float faceN[3] = {0.0f, 0.0f, 1.0f}; // (an overlay's +Z: its face's normal, in the mount's OpenVR axes +Z = back)
+        QuatRotate(oq, faceN, n);
+        if (n[2] > 0.0f)
+        {
+            const float turn[4] = {0.0f, 1.0f, 0.0f, 0.0f}; // (180 deg about the screen's own up)
+            float t[4];
+            QuatMul(oq, turn, t);
+            memcpy(oq, t, sizeof(oq));
+        }
+        PanelGrabBox(atak.mount, op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
+                     std::clamp(settings::kVrHudWristGrabDepthCm, 2.0f, 30.0f), mountCenter, mountQ, mountSizeCm);
+        mountValid = true;
+    }
+    // HINGE BY HAND (2026-12-30): the SCREEN's own box where it is drawn now -- the page-swap box's shape (PanelGrabBox at the flip, the
+    // page swap's margin / depth, its interaction radius in the press), there with the page swap off too: with the mount's box, where a
+    // grip takes hold of the hinge, so the hand can swing the screen down AND back up from wherever it is (the toggle's open screen
+    // covered most of the mount's box with the page swap's). While the page-swap box is live it is the same box.
+    bool hingeValid = false;
+    float hingeCenter[3] = {}, hingeQ[4] = {0.0f, 0.0f, 0.0f, 1.0f}, hingeSizeCm[3] = {};
+    if (chestHinge && atak.drawn && settings::kVrHudWristGrabPriority > 0)
+    {
+        float op[3], oq[4], wM = 0.08f, hM = 0.06f;
+        vrhud::ChestScreenOffset(atak.flipDeg, op, oq, &wM, &hM);
+        PanelGrabBox(atak.mount, op, oq, wM, hM, std::clamp(settings::kVrHudWristGrabMarginCm, 0.0f, 10.0f),
+                     std::clamp(settings::kVrHudWristGrabDepthCm, 2.0f, 30.0f), hingeCenter, hingeQ, hingeSizeCm);
+        hingeValid = true;
     }
     // COMPASS SWIPE (2026-12-17; settings.h kVrHudCompassGrab, user: "add a grip box to swipe though the markers just like our touch
     // screen"): the watch's box, built as the wrist screen's (PanelGrabBox on vrhud::WatchPanelOffset: the watch's size plus the
@@ -7808,13 +8696,51 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             // would take and -- when also in the goggles' box -- the NVG grab's: the screen has the press. Let go within "Quick grip
             // within" = the next page, after 0.6 s or more = "Hold does" (the previous page), in between nothing; no fall-through
             // to a slot (the box rides the other forearm).
-            const bool wristIn = canTake && side == s.weaponSide && wristValid && InGunBox(wristCenter, wristQ, wristSizeCm, s.target[side].grab);
+            // (2026-12-30, INTERACTION RADIUS: within "Wrist screen: interaction radius" of the box -- 0 = in it, the old InGunBox rule.
+            // CHEST ATAK: on the chest EITHER hand -- the screen is no hand's own there -- in the open screen's box (the page swap) or the
+            // mount's box (the hold: held open / stowed); one press, one of them: in both, the page swap. The mount's box takes the page
+            // swap's priority rules and its place in the compass tie-break below.)
+            const bool screenIn = canTake && (chestPlace || side == s.weaponSide) && wristValid &&
+                                  PanelBoxReach(wristCenter, wristQ, wristSizeCm, s.target[side].grab, wristRadiusCm);
+            const bool mountIn = canTake && mountValid && PanelBoxReach(mountCenter, mountQ, mountSizeCm, s.target[side].grab, wristRadiusCm);
+            // (2026-12-30, HINGE BY HAND: the drawn screen's own box too -- the hinge's, page swap on or off; all three are the hinge's
+            // then, by the same priority rules)
+            const bool hingeIn = canTake && hingeValid && PanelBoxReach(hingeCenter, hingeQ, hingeSizeCm, s.target[side].grab, wristRadiusCm);
+            const bool wristIn = screenIn || mountIn || hingeIn;
+            // (2026-12-31, CHEST ATAK GRAB DIAGNOSTIC; user: "chest atak works but I can't seem to grab it to hinge it downwards (only got
+            // the look down to work)" -- the log had no hinge or "lost" line at all, so the press never reached the boxes) each new press
+            // while the chest screen is active: the hand's gap to the mount's / drawn screen's / page-swap boxes (and where it sat in the
+            // mount's box), and everything that can keep the press from them.
+            if (chestPlace && atak.active && s.target[side].valid)
+            {
+                static int chestPressLogs = 0;
+                if (chestPressLogs++ < 60)
+                {
+                    float lm[3] = {}, lh[3] = {}, ls[3] = {};
+                    const float gm = mountValid ? PanelBoxGapCm(mountCenter, mountQ, mountSizeCm, s.target[side].grab, lm) : -1.0f;
+                    const float gh = hingeValid ? PanelBoxGapCm(hingeCenter, hingeQ, hingeSizeCm, s.target[side].grab, lh) : -1.0f;
+                    const float gs = wristValid ? PanelBoxGapCm(wristCenter, wristQ, wristSizeCm, s.target[side].grab, ls) : -1.0f;
+                    BPVR_LOG("chest ATAK press: %s hand -- gap to the boxes (cm, -1 = no box): mount %.1f (hand at %+.1f %+.1f %+.1f in it, box "
+                             "%.1f x %.1f x %.1f), screen %.1f (at %+.1f %+.1f %+.1f), page swap %.1f; radius %.1f; in: mount %d screen %d page "
+                             "swap %d; on the barrel %d, taken %d (%s), slot %s (priority %d vs the screen's %d), NVG box %d, drawn %d, flip %.0f deg",
+                             side ? "right" : "left", gm, lm[0], lm[1], lm[2], mountSizeCm[0], mountSizeCm[1], mountSizeCm[2], gh, lh[0], lh[1],
+                             lh[2], gs, wristRadiusCm, mountIn, hingeIn, screenIn, onBarrel, taken, taken ? PressTakerName(s.pressBy[side]) : "-",
+                             i >= 0 ? settings::kSlotNames[i] : "none", slotScore, settings::kVrHudWristGrabPriority, nvgIn, atak.drawn,
+                             atak.flipDeg);
+                }
+            }
+            const float* wristNear = screenIn ? wristCenter : hingeIn ? hingeCenter : mountCenter;
+            const char* wristWhat = chestHinge ? (screenIn ? "the chest ATAK's hinge (a tap: the page swap)" : "the chest ATAK's hinge")
+                                    : screenIn ? "the wrist screen's page swap"
+                                               : "the chest ATAK's mount (hold open / stow)";
             const int wristPrio = settings::kVrHudWristGrabPriority;
             bool wristTakes = wristIn && wristPrio > slotScore && (!nvgIn || settings::kNvgGrabPriority <= 0 || wristPrio > settings::kNvgGrabPriority);
             // COMPASS SWIPE (2026-12-17): the GUN hand in the watch's box (only while it shows, the off hand free) by the same rule;
             // in both boxes (the two faces point opposite ways, so only in a 150 ms "shown" tail or with "only when looked at"
             // off) the higher priority takes the press, a tie the box whose centre is nearer the hand.
-            const bool compassIn = canTake && side == s.weaponSide && compassValid && InGunBox(compassCenter, compassQ, compassSizeCm, s.target[side].grab);
+            // (2026-12-30, INTERACTION RADIUS: within "Compass watch: interaction radius" of its box; 0 = in it, as before)
+            const bool compassIn = canTake && side == s.weaponSide && compassValid &&
+                                   PanelBoxReach(compassCenter, compassQ, compassSizeCm, s.target[side].grab, settings::kVrHudCompassGrabRadiusCm);
             const int compassPrio = settings::kVrHudCompassGrabPriority;
             bool compassTakes = compassIn && compassPrio > slotScore && (!nvgIn || settings::kNvgGrabPriority <= 0 || compassPrio > settings::kNvgGrabPriority);
             bool lostToOther = false;
@@ -7822,7 +8748,7 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
             {
                 const bool tie = compassPrio == wristPrio;
                 const bool compassWins = !tie ? compassPrio > wristPrio
-                                              : Dist3(compassCenter, s.target[side].grab) < Dist3(wristCenter, s.target[side].grab);
+                                              : Dist3(compassCenter, s.target[side].grab) < Dist3(wristNear, s.target[side].grab);
                 if (compassWins)
                     wristTakes = false;
                 else
@@ -7830,14 +8756,14 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                 lostToOther = true;
                 static int bothLogs = 0;
                 if (bothLogs++ < 50)
-                    BPVR_LOG("grip boxes: %s hand in both the wrist screen's and the compass watch's boxes -- %s takes the press (priority %d / %d%s)",
-                             side ? "right" : "left", compassWins ? "the compass swipe" : "the wrist screen's page swap", wristPrio, compassPrio,
-                             tie ? ", the nearer box" : "");
+                    BPVR_LOG("grip boxes: %s hand in both %s's and the compass watch's boxes -- %s takes the press (priority %d / %d%s)",
+                             side ? "right" : "left", chestHinge ? "the chest ATAK hinge" : screenIn ? "the wrist screen" : "the chest ATAK mount",
+                             compassWins ? "the compass swipe" : wristWhat, wristPrio, compassPrio, tie ? ", the nearer box" : "");
             }
             // (2026-12-17 review) the press's REAL winner, for both "lost" lines -- the other panel's box can take it while this one
             // lost to a slot (wrist 3, compass 8, Left chest 5: the compass swipe has it, not Left chest), in the order below.
             const bool nvgWins = !wristTakes && !compassTakes && nvgIn && settings::kNvgGrabPriority > 0 && settings::kNvgGrabPriority > slotScore;
-            const char* winner = wristTakes     ? "the wrist screen's page swap"
+            const char* winner = wristTakes     ? wristWhat
                                  : compassTakes ? "the compass swipe"
                                  : nvgWins      ? "the NVG grab"
                                  : i >= 0       ? settings::kSlotNames[i]
@@ -7857,8 +8783,9 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                 {
                     char by[64];
                     blocker(wristPrio, by, sizeof(by));
-                    BPVR_LOG("wrist screen: %s hand in the page-swap box, but the page swap's priority %d is not above %s -- %s (priority %d) takes the press",
-                             side ? "right" : "left", wristPrio, by, winner, winnerPrio);
+                    BPVR_LOG("%s: %s hand in the %s box, but the page swap's priority %d is not above %s -- %s (priority %d) takes the press",
+                             screenIn && !chestHinge ? "wrist screen" : "chest ATAK", side ? "right" : "left",
+                             screenIn ? "page-swap" : hingeIn ? "screen's" : "mount's", wristPrio, by, winner, winnerPrio);
                 }
             }
             if (compassIn && !compassTakes && !lostToOther)
@@ -7872,14 +8799,35 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                              side ? "right" : "left", compassPrio, by, winner, winnerPrio);
                 }
             }
-            if (wristTakes)
+            if (wristTakes && chestHinge)
+            {
+                // HINGE BY HAND (2026-12-30; user: "allow us to physically hinge the phone down and up"): the mount's box, the drawn
+                // screen's or the page-swap box -- the hand takes hold of the hinge (ChestHingeGrab), held until let go; begun in the
+                // page-swap box, a grip that hardly turns it is still the page swap's tap / hold on the release (chestTap).
+                s.slotHeld[side] = kSlotChest;
+                wristPressAt[side] = nowTick;
+                chestTap[side] = screenIn;
+                TakePress(s, side, kByChestAtak);
+                ChestHingeGrab(s, side, screenIn, nowTick);
+            }
+            else if (wristTakes && !screenIn)
+            {
+                // CHEST ATAK (2026-12-30): the mount's box -- the press toggles the hold (not held -> held open, held -> stowed; the
+                // 2026-12-30 review: it was open -> stowed, so a grip on a screen the look had opened folded it); the grip held until
+                // let go is the mount's (nothing on the release).
+                s.slotHeld[side] = kSlotChest;
+                TakePress(s, side, kByChestAtak);
+                ChestAtakToggle(side);
+            }
+            else if (wristTakes)
             {
                 s.slotHeld[side] = kSlotWrist;
                 wristPressAt[side] = nowTick;
                 TakePress(s, side, kByWristScreen);
                 static int wristLogs = 0;
                 if (wristLogs++ < 300)
-                    BPVR_LOG("wrist screen: %s hand on the screen (page %s; let go within %.2f s = next page, after %.1f s = %s)", side ? "right" : "left",
+                    BPVR_LOG("wrist screen: %s hand on the screen%s (page %s; let go within %.2f s = next page, after %.1f s = %s)", side ? "right" : "left",
+                             chestPlace ? " on the chest" : "",
                              settings::kVrHudWristPageNames[std::clamp(settings::kVrHudWristPage, 0, settings::kVrHudWristPages - 1)], wristTapMs / 1000.0,
                              vrhud::kWristHoldMs / 1000.0, settings::kVrHudWristGrabHold == 0 ? "previous page" : "nothing");
             }
@@ -8000,6 +8948,37 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
                 if (compassRelLogs++ < 300)
                     BPVR_LOG("compass swipe: %s hand let go after %.2f s -> %s", side ? "right" : "left", held / 1000.0, did);
             }
+            if (s.slotHeld[side] == kSlotChest)
+            {
+                // HINGE BY HAND (2026-12-30): let go of the hinge -- it stays at that angle (within 8 deg of the stowed / deployed angle it
+                // settles there: ChestHingeLetGo). A grip begun in the page-swap box whose hand went less than kChestHingeTapCm round
+                // the axis was a TAP on the screen (the hinge back at its grab angle): the page swap's own release rules, as kSlotWrist's
+                // above (a quick grip = the next page, a 0.6 s hold = "Hold does", in between nothing). (The toggle's grip on the mount:
+                // nothing on the release, as before -- ChestHingeLetGo is false for a hand not holding the hinge.)
+                const bool tap = ChestHingeLetGo(side, nowTick) && chestTap[side];
+                if (tap)
+                {
+                    const unsigned long long held = nowTick - wristPressAt[side];
+                    const char* did = "nothing (between a tap and a hold)";
+                    if (held <= wristTapMs)
+                    {
+                        vrhud::StepWristPage(+1);
+                        did = "next page";
+                    }
+                    else if (held >= vrhud::kWristHoldMs && settings::kVrHudWristGrabHold == 0)
+                    {
+                        vrhud::StepWristPage(-1);
+                        did = "previous page";
+                    }
+                    else if (held >= vrhud::kWristHoldMs)
+                        did = "nothing (Hold does: Nothing)";
+                    static int tapLogs = 0;
+                    if (tapLogs++ < 300)
+                        BPVR_LOG("chest ATAK hinge: %s hand's grip on the screen was a tap (%.2f s, the hinge not turned) -> the page swap: %s", side ? "right" : "left",
+                                 held / 1000.0, did);
+                }
+                chestTap[side] = false;
+            }
             s.slotHeld[side] = -1;
         }
         was[side] = grip;
@@ -8022,13 +9001,28 @@ void BodySlotsFrame(IkShared& s, const double player[3], const float frameRot[4]
     if (s.weaponSide == 0 || s.weaponSide == 1)
     {
         const int gs = s.weaponSide;
-        const bool held = s.slotHeld[gs] == kSlotWrist;
-        const bool hover = wristValid && s.target[gs].valid && InGunBox(wristCenter, wristQ, wristSizeCm, s.target[gs].grab);
-        if (wristValid || held)
-            vrhud::NoteWristGrab(hover, held, held && nowTick - wristPressAt[gs] >= vrhud::kWristHoldMs && settings::kVrHudWristGrabHold == 0);
+        // (2026-12-30: within the interaction radius, as the press; CHEST ATAK: either hand on the chest screen)
+        // (2026-12-30, HINGE BY HAND: a hand in the drawn screen's box hovers too, a hand holding the hinge holds (green); blue -- let
+        // go for "Hold does" -- only while that grip may still be the page swap's tap: begun in its box, the hinge not turned yet)
+        bool held = false, hover = false, holdReady = false;
+        for (int h = 0; h < 2; ++h)
+        {
+            if (h != gs && !chestPlace)
+                continue;
+            const bool tapHeld = s.slotHeld[h] == kSlotChest && chestTap[h] && ChestHingeTapNow(h);
+            const bool hingeHeld = chestHinge && s.slotHeld[h] == kSlotChest && g_chestAtak.holder == h;
+            const bool hHeld = s.slotHeld[h] == kSlotWrist || tapHeld;
+            held = held || hHeld || hingeHeld;
+            hover = hover || (wristValid && s.target[h].valid && PanelBoxReach(wristCenter, wristQ, wristSizeCm, s.target[h].grab, wristRadiusCm)) ||
+                    (hingeValid && s.target[h].valid && PanelBoxReach(hingeCenter, hingeQ, hingeSizeCm, s.target[h].grab, wristRadiusCm));
+            holdReady = holdReady || (hHeld && nowTick - wristPressAt[h] >= vrhud::kWristHoldMs && settings::kVrHudWristGrabHold == 0);
+        }
+        if (wristValid || hingeValid || held)
+            vrhud::NoteWristGrab(hover, held, holdReady);
         // COMPASS SWIPE (2026-12-17): the watch's ring the same way (amber in the box, green holding, blue past the 0.6 s hold).
         const bool cHeld = s.slotHeld[gs] == kSlotCompass;
-        const bool cHover = compassValid && s.target[gs].valid && InGunBox(compassCenter, compassQ, compassSizeCm, s.target[gs].grab);
+        const bool cHover = compassValid && s.target[gs].valid &&
+                            PanelBoxReach(compassCenter, compassQ, compassSizeCm, s.target[gs].grab, settings::kVrHudCompassGrabRadiusCm);
         if (compassValid || cHeld)
             vrhud::NoteWatchGrab(cHover, cHeld, cHeld && nowTick - compassPressAt[gs] >= vrhud::kWristHoldMs);
     }
@@ -9466,8 +10460,70 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
         const int slotUnder = SlotResolve(s, s.target[off].grab, off);
         const bool inBodySlot = slotUnder >= 0 && slotUnder != settings::kSlotPouch;
         const bool clearlyOn = !inGripBox && !inAttachBox && !inBodySlot;
-        if (pullBone >= 0 && seated && (handleWanted || clearlyOn))
-            consider(0, handleBox, (kind == kMechPistol ? 1.3f : 1.0f) * (handleWanted ? 1.0f : 0.5f));
+        // CHARGING HANDLE: GRAB ANYWHERE IN ITS GRIP BOX (2026-12-30, settings.h kReloadMechHandleAnywhere; user: "charging handles
+        // show be able to be pulled as long as theh hand is in the grip slot, not only if it's directly behind it"). The handle's box
+        // ("Gun: charging handle / slide" in Grip Slots, drawn and lit by "Show grip slots" as soon as the hand is anywhere in it)
+        // took a press only in its inner HALF with nothing to rack (the 2026-12-24 fix above), never with the hand also in the support
+        // grip / an attachment's action / a body slot's box, and gave way to the magazine / support grip box whenever the hand was
+        // nearer that box's centre. The half box sits about the box's centre -- on an AR 1 cm behind and 1 cm above the handle, so a
+        // 6 cm box left 1.5 cm each way: only a hand right behind the handle took it, while the drawn box said the hand was on it
+        // (and the optic's action box over the receiver, a chest slot or the magazine box refused the rest). On: the whole drawn box,
+        // pending or not, and a press in it is the handle's even with the hand in another box too (an attachment's action, a body
+        // slot, the magazine box) -- the handle's box is the small, precise target; a box that covers something else is moved or
+        // shrunk per gun in Grip Slots (or this turned off) -- with ONE exception, the support grip box (below). A pistol's slide is
+        // the same box and the same test, so it follows. The pull was already measured from the grip, not from the handle (THE PULL
+        // below: grab0 = the hand where it gripped, the pull = its move back along the barrel since, 0..travel), so a hand beside or
+        // under the handle pulls it the same; the let-go, the spring home, the sounds and the rack are unchanged.
+        // Not the feed cover: it shares the half-box test, but its box sits inside the belt-fed's optic action box (the optic rides
+        // the cover -- the reason that test was added) and the user asked for the handle.
+        // (2026-12-30 review) THE ONE EXCEPTION: with nothing to rack, a press in both the handle's box and the support grip box stays
+        // the two-handed grip's, as before. The user asked for the handle anywhere in its own box, not for it to beat the support
+        // grip, and that overlap is where a high support grip lands: with the default boxes all four side-cocking guns in
+        // bpvr_gun_bones.txt have the bottom 1.7-2.9 cm of the handle box inside the support grip box (the handguard right under the
+        // handle), and the user's pistol profile (24829267: its support box raised 10 cm, the cup) puts 13-19% of the slide box --
+        // its lower left, beside the frame -- inside the cup's box on the 23- and 25-bone pistols. With a round waiting (the rack
+        // needed, the trigger held) the whole box stays the handle's, overlap included. Only while the two-handed grip is on: with
+        // it off nothing takes a press for the support grip, and the handle keeps its whole box.
+        const bool handleAnywhere = settings::kReloadMechHandleAnywhere;
+        const bool handleYields = handleAnywhere && !handleWanted && inGripBox && settings::kTwoHandedGrip;
+        // The old test's reasons to refuse a press in the handle's whole box ("" = it took it), for the logs below.
+        auto handleOldWhy = [&](char* why, size_t whyLen) {
+            why[0] = '\0';
+            auto add = [&](const char* w) {
+                const size_t used = strnlen(why, whyLen);
+                if (used + 1 < whyLen)
+                    snprintf(why + used, whyLen - used, "%s%s", used ? ", " : "", w);
+            };
+            float c[3];
+            toChar(handleBox, c);
+            if (!handleWanted)
+            {
+                float half[3];
+                boxSizeCm(0, (kind == kMechPistol ? 1.3f : 1.0f) * 0.5f, half);
+                if (!InGunBox(c, boxQ[0], half, s.target[off].grab))
+                    add("outside the inner half of its box (nothing to rack)");
+                if (inGripBox)
+                    add("in the support grip box");
+                if (inAttachBox)
+                    add("in an attachment's action box");
+                if (inBodySlot)
+                {
+                    char b[64];
+                    snprintf(b, sizeof(b), "in the body slot \"%s\"", settings::kSlotNames[slotUnder]);
+                    add(b);
+                }
+            }
+            const float dh = Dist3(c, s.target[off].grab);
+            for (int g = 0; g < 2; ++g)
+            {
+                const float* sz = g == 0 ? settings::kMagBoxSizeCm : settings::kGripBoxSizeCm;
+                if (s.gunBoxTick[g] && now - s.gunBoxTick[g] < 250 && InGunBox(s.gunBoxCenter[g], s.gunBoxQ[g], sz, s.target[off].grab) &&
+                    Dist3(s.gunBoxCenter[g], s.target[off].grab) < dh)
+                    add(g == 0 ? "nearer the magazine box's centre" : "nearer the support grip box's centre");
+            }
+        };
+        if (pullBone >= 0 && seated && (handleAnywhere ? !handleYields : (handleWanted || clearlyOn)))
+            consider(0, handleBox, (kind == kMechPistol ? 1.3f : 1.0f) * (handleAnywhere || handleWanted ? 1.0f : 0.5f));
         if (catchLive)
             consider(1, catchBox, 0.7f);
         if (coverLive && (coverWanted || clearlyOn))
@@ -9476,7 +10532,9 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
             consider(3, beltBox, 1.0f);
         // (The bolt catch skips the magazine box's test: it is live only with the bolt locked on a loaded magazine, where a press at
         // the magwell's top is meant for it, and it sits 2 cm from the magazine box's centre.)
-        if (best >= 0)
+        // (CHARGING HANDLE: GRAB ANYWHERE IN ITS GRIP BOX, 2026-12-30: with it on the handle skips this test too -- inside its box
+        // the press is the handle's. The support grip box's overlap with nothing to rack never gets here: handleYields above.)
+        if (best >= 0 && !(best == 0 && handleAnywhere))
             for (int g = best == 1 ? 1 : 0; g < 2; ++g)
             {
                 const float* sz = g == 0 ? settings::kMagBoxSizeCm : settings::kGripBoxSizeCm;
@@ -9489,6 +10547,24 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
                     break;
                 }
             }
+        // (CHARGING HANDLE: GRAB ANYWHERE IN ITS GRIP BOX) a press inside the handle's whole drawn box not taken, with why (<= 40
+        // lines): off, the old test's reasons; on (2026-12-30 review), its one exception -- the support grip box, nothing to rack.
+        if ((!handleAnywhere || handleYields) && best < 0 && pullBone >= 0 && seated)
+        {
+            static int refusedLogs = 0;
+            float c[3], size[3];
+            toChar(handleBox, c);
+            boxSizeCm(0, kind == kMechPistol ? 1.3f : 1.0f, size);
+            if (refusedLogs < 40 && InGunBox(c, boxQ[0], size, s.target[off].grab))
+            {
+                ++refusedLogs;
+                char why[192] = "the hand is in the support grip box too and nothing waits to be racked -- left for the two-handed grip";
+                if (!handleAnywhere)
+                    handleOldWhy(why, sizeof(why));
+                log("reload mechanics: a press inside the %s's box not taken -- %s (\"Charging handle: grab anywhere in its grip box\" is %s)",
+                    kind == kMechPistol ? "slide" : "charging handle", why[0] ? why : "no reason found", handleAnywhere ? "on: its one exception" : "off");
+            }
+        }
         if (best == 0)
         {
             m.held = kHeldHandle;
@@ -9499,7 +10575,15 @@ bool ReloadMechFrame(IkShared& s, uintptr_t gunEnt, int off, bool grip, bool pre
             m.maxPull = m.pull;
             m.backSounded = false;
             busy = true;
-            log("reload mechanics: %s grabbed (%.1f cm from its box's centre)", kind == kMechPistol ? "the slide" : "the charging handle", bestD * 100.0f);
+            // (CHARGING HANDLE: GRAB ANYWHERE IN ITS GRIP BOX, 2026-12-30) where in the box the hand gripped -- the gun's frame, cm
+            // from the box's centre: right / forward along the barrel / up -- and, with it on, whether the old test would have taken it.
+            char why[192] = "";
+            if (handleAnywhere)
+                handleOldWhy(why, sizeof(why));
+            log("reload mechanics: %s grabbed (%.1f cm from its box's centre: %+.1f right, %+.1f forward, %+.1f up)%s%s",
+                kind == kMechPistol ? "the slide" : "the charging handle", bestD * 100.0f, (handInGun[0] - handleBox[0]) * 100.0f,
+                (handInGun[1] - handleBox[1]) * 100.0f, (handInGun[2] - handleBox[2]) * 100.0f,
+                !handleAnywhere ? "" : why[0] ? " -- anywhere in its box; the old test would have refused it: " : " -- anywhere in its box (the old test takes it too)", why);
         }
         else if (best == 1)
         {
@@ -12394,6 +13478,90 @@ double* AimOriginHook(void* iface, void* a, void* b, void* c)
     return buf;
 }
 
+// INTERACTIONS FROM YOUR LOOK (2026-12-29; user: a player's "prompt to enter a vehicle [is] not appearing, and holding the button
+// without the prompt isn't entering ... crouching occasionally makes the prompt appear"). analysis/vehprompt_*.txt: every world
+// interaction's gate GRB.exe+2381B40 runs the facing test GRB.exe+239B5D0 (per object: byte +0xBD on, max angle float +0x90,
+// byte +0xC0 = use the look): for the player it asks its aim interface (QI 0xdf715532) for the LOOK DIRECTION, slot +0x48
+// (float4 at the returned pointer; call at GRB.exe+239B6D8) and the LOOK POSITION, slot +0x10 (4 doubles at the returned pointer;
+// call at GRB.exe+239B6E5), and takes acos(dir . normalised(object +0xd8 - pos)) against the maximum. That look is the game
+// camera's: stick yaw with its pitch held level from the camera's height -- next to a car (origin low) the angle is far over, and
+// crouching (a lower camera) sometimes gets under it. With kInteractFromLook, ONLY those two calls (by return address) get the
+// centre eye's position and look (stereo's view centre, FreshViewAim); every other caller keeps the game's values. No game call,
+// no image write: two more slots of the aim interface's heap vtable copy.
+using AimLookDirFn = float* (*)(void* iface, float* out, void* a, void* b);
+using AimLookPosFn = double* (*)(void* iface, void* a, void* b, void* c);
+AimLookDirFn g_origLookDir = nullptr;
+AimLookPosFn g_origLookPos = nullptr;
+std::atomic<long long> g_lookDirAsks{0}, g_lookDirOurs{0};
+float g_lookDegSum = 0.0f; // (game thread: the angle between the game's look and ours, summed over g_lookDirOurs)
+bool InteractLookUsable(void* iface, GunAim* view)
+{
+    return settings::kInteractFromLook && reinterpret_cast<uintptr_t>(iface) == g_aimIface.load(std::memory_order_relaxed) && !RemoteCameraOn() &&
+           FreshViewAim(view, nullptr);
+}
+void InteractLookNote()
+{
+    static unsigned long long next = 0;
+    const unsigned long long now = GetTickCount64();
+    if (now < next)
+        return;
+    next = now + 3000;
+    const long long asks = g_lookDirAsks.exchange(0), ours = g_lookDirOurs.exchange(0);
+    const float deg = ours ? g_lookDegSum / static_cast<float>(ours) : 0.0f;
+    g_lookDegSum = 0.0f;
+    if (!settings::kInteractFromLook)
+        snprintf(settings::gInteractLookNote, sizeof(settings::gInteractLookNote), "off: the game camera's level look");
+    else if (asks)
+        snprintf(settings::gInteractLookNote, sizeof(settings::gInteractLookNote), "%lld facing checks (3 s), %lld from your look; %.0f deg from the camera's",
+                 asks, ours, deg);
+    else
+        snprintf(settings::gInteractLookNote, sizeof(settings::gInteractLookNote), "no facing check asked (3 s)");
+    static int logs = 0;
+    if (asks && logs < 200)
+    {
+        ++logs;
+        BPVR_LOG("interact look: %lld facing checks in 3 s (GRB.exe+239B5D0), %lld given the centre eye's look, on average %.0f deg from the game "
+                 "camera's",
+                 asks, ours, deg);
+    }
+}
+float* InteractLookDirHook(void* iface, float* out, void* a, void* b)
+{
+    float* r = g_origLookDir(iface, out, a, b);
+    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != HostAddr(0x239B6DB))
+        return r;
+    ++g_lookDirAsks;
+    GunAim view;
+    if (r && out && InteractLookUsable(iface, &view))
+    {
+        // (into the caller's buffer, never through r: r may be the interface's own stored look)
+        g_lookDegSum += std::acos(std::fmax(-1.0f, std::fmin(1.0f, r[0] * view.dir[0] + r[1] * view.dir[1] + r[2] * view.dir[2]))) * 57.29578f;
+        out[0] = view.dir[0];
+        out[1] = view.dir[1];
+        out[2] = view.dir[2];
+        out[3] = 0.0f;
+        ++g_lookDirOurs;
+        r = out;
+    }
+    InteractLookNote();
+    return r;
+}
+double* InteractLookPosHook(void* iface, void* a, void* b, void* c)
+{
+    double* r = g_origLookPos(iface, a, b, c);
+    if (reinterpret_cast<uintptr_t>(_ReturnAddress()) != HostAddr(0x239B6E8))
+        return r;
+    GunAim view;
+    if (!r || !InteractLookUsable(iface, &view))
+        return r;
+    thread_local double buf[4];
+    buf[0] = view.origin[0];
+    buf[1] = view.origin[1];
+    buf[2] = view.origin[2];
+    buf[3] = r[3];
+    return buf;
+}
+
 float* AimDirHook(void* iface, float* out, void* a, void* b)
 {
     float* r = g_origAimDir(iface, out, a, b);
@@ -12591,6 +13759,11 @@ void InstallAimTargetHook(uintptr_t item)
         g_origAimDir = reinterpret_cast<AimDirFn>(copy[1 + 0x40 / 8]);
         copy[1 + 0x18 / 8] = reinterpret_cast<uintptr_t>(&AimOriginHook);
         copy[1 + 0x40 / 8] = reinterpret_cast<uintptr_t>(&AimDirHook);
+        // (2026-12-29, INTERACTIONS FROM YOUR LOOK: the look direction / position, only for the interaction facing test's calls)
+        g_origLookDir = reinterpret_cast<AimLookDirFn>(copy[1 + 0x48 / 8]);
+        g_origLookPos = reinterpret_cast<AimLookPosFn>(copy[1 + 0x10 / 8]);
+        copy[1 + 0x48 / 8] = reinterpret_cast<uintptr_t>(&InteractLookDirHook);
+        copy[1 + 0x10 / 8] = reinterpret_cast<uintptr_t>(&InteractLookPosHook);
         copy[1 + 0x3a8 / 8] = reinterpret_cast<uintptr_t>(&AimPointHook);
         memcpy(g_aimVtCopy, copy, sizeof(copy));
         g_aimVtOrig = ivt;
@@ -15073,6 +16246,400 @@ void Frame(uintptr_t ctrl)
 }
 } // namespace coverblock
 
+// ==== MOVE INERTIA (2026-12-30) ====
+// User: "We also found that animations had inertia preventing small precise movements, especially when crouched. Can you try and
+// get rid of that?" (settings.h MOVE INERTIA: kMoveNoInputHolds, kMoveNoTurnFade, kMoveResponseMult). The 2026-12-14 inertia review
+// measured it -- the speed level and +0x6BC stay 0 ~0.4 s after the stick moves, the body slides ~0.3 s after +0x6C0 is 0 -- and
+// the 2026-12-30 static research (Ghidra; the filter's update disassembled for this build) found where:
+//   the player's on-foot move is a motion-matching HBT node, MotionMatchingMove (its enter GRB.exe+351C8A0 tags the driver), class
+//   GRB.exe+4A2C1F8 or its variant +4A2CAC0 (only slot +0x138 differs), 0x2A0 bytes, allocated in the controller's arena by the
+//   state builder GRB.exe+3586BE0 (GRB.exe+3557120 for the other) -- so in the controller's node table, the lookup cover uses
+//   (coverblock::TableNode): [node] the class, [node+8] the controller, word [node+0x10] its index. Each node embeds a stick
+//   filter at +0x140 (class GRB.exe+4A2C198, base +4A32EB8) whose constants are written only by its constructor GRB.exe+35693E0
+//   (filter +0xC0.. = node +0x200..; the one other writer of those offsets in that range, GRB.exe+360A8C0, is another class):
+//     +0x200 0.16 moving threshold   +0x204 0.05 change threshold   +0x208 0.16 s start hold   +0x20C 0.40 s long start hold
+//     +0x210 0.10 s stop hold         +0x214 0.066 s change hold      +0x218 0.5
+//   and three timers {start, end, state, clock*} in clock ticks ([GRB.exe+4569920] a second): start / stop +0x158, change
+//   +0x178, turn fade +0x198 (state +0x168 / +0x188 / +0x1A8: 0 running, -1 stopped); flags +0x1B8 (1 idle, 2 committed, 4 flick,
+//   0x10 long start, 0x20 turn fade armed); +0x1F4 the stick length last frame.
+//   - start / stop (filter vt+0x30, GRB.exe+3581A70): the stick past +0x200 from idle runs the start / stop timer for +0x208 (+0x20C
+//     with flag 0x10); back under it, for +0x210 -- or, released inside the start window, the flick: its peak replayed as a step.
+//     The ready gate (vt+0x50, GRB.exe+35B5CA0) is false while it runs, and the node's post-update keeps the old level / +0x6BC.
+//   - the update (vt+0x20, GRB.exe+360A020): the stick's length changed by more than +0x204 since the last frame starts the change
+//     timer for +0x214 and outputs the STORED input -- every frame of a quick push changes it by more than 0.05, so the stored
+//     (idle) input is held through the whole push, not only 0.066 s. A release while the turn fade runs (started by the post-update
+//     GRB.exe+35431A0 with a length from a curve by the angle between the facing and the move: filter vt+0x48) outputs
+//     (1 - progress) x the committed length: the body walks on.
+// NO START / STOP HOLD (kMoveNoInputHolds): +0x208 / +0x20C / +0x210 / +0x214 = 0 and +0x204 = 4 (a length change can never
+// exceed it: the change test never trips). NO TURN FADE (kMoveNoTurnFade): the turn fade timer's state is set to stopped whenever
+// it runs. Each node is checked whole before a write -- its class, owner, index, its filter's class, +0x200 / +0x218 and each of
+// the five either the constructor's or ours -- and gets the constructor's constants back (exactly) when the setting is off or the
+// player isn't on foot (a vehicle, a scene / conversation, a menu page, no player camera). The controller is the one SHOULDER SIDE
+// names (coverblock::g_ctrl); its nodes are looked up once a second (a new body's the same way). Heap reads / writes only.
+// VULKAN HOST (2026-12-31, feature/vk-locomotion): the game addresses here are GRB.exe keys translated for the running exe through
+// HostAddr (vk_rva_table.h; the evidence of each pair in analysis\vulkan\addr\tools\addr_info.tsv) -- in GRB.exe each is Base() + the
+// key, as before. The node classes GRB.exe+4A2C1F8 / +4A2CAC0 = vk+4A47468 / +4A47D30 and the filter GRB.exe+4A2C198 = vk+4A47408
+// (stored by the twin constructors, every slot agreeing), the timers' clock GRB.exe+4569920 = vk+4585490 (30000.0 in both), the node
+// table GRB.exe+5B66A70 = vk+63F3350 (cover's). Everything else is the same in both exes: the node constructors GRB.exe+34F40A0 /
+// +34F4380 = vk+3513EA0 / +3514180 (filter at +0x140), the filter constructor GRB.exe+35693E0 = vk+3589220 (the same seven
+// immediates at filter +0xC0..+0xD8: kCtorBits), its update / start-stop / turn fade GRB.exe+360A020 / +3581A70 / +3600AD0 =
+// vk+3629E60 / +35A18B0 / +3620910 and the node table lookup GRB.exe+1A12E10 / +1769BA0 = vk+1A32F10 / +17897F0 are byte-identical
+// apart from RIP displacements, so every offset here holds. The find log names a node's class by its GRB.exe key (CanonRva).
+namespace moveinertia {
+constexpr uintptr_t kNodeVt[2] = {0x4A2C1F8, 0x4A2CAC0}; // (GRB.exe keys: HostAddr)
+constexpr uintptr_t kFilterVt = 0x4A2C198;
+constexpr uintptr_t kClockRateAt = 0x4569920; // float 30000.0: the filter timers' clock ticks a second (VULKAN HOST: a key, HostAddr)
+constexpr size_t kNodeSize = 0x2A0;
+constexpr int kMaxNodes = 8;
+constexpr uintptr_t kConstAt = 0x200; // 7 floats: threshold, change threshold, start, long start, stop, change hold, 0.5
+constexpr uint32_t kCtorBits[7] = {0x3E23D70A, 0x3D4CCCCD, 0x3E23D70A, 0x3ECCCCCD, 0x3DCCCCCD, 0x3D872B02, 0x3F000000};
+constexpr uint32_t kOurBits[7] = {0x3E23D70A, 0x40800000 /* 4.0 */, 0, 0, 0, 0, 0x3F000000};
+constexpr uintptr_t kFlags = 0x1B8, kStartStop = 0x158, kTurnFade = 0x198, kLastLen = 0x1F4;
+std::atomic<uintptr_t> g_node[kMaxNodes];
+std::atomic<int> g_nodeN{0};
+std::atomic<uintptr_t> g_nodeCtrl{0};
+std::atomic<unsigned long long> g_gateUntil{0}; // the player on foot, no scene / menu, until then (StatHook: kMoveResponseMult)
+std::atomic<bool> g_holdsOn{false};             // our constants are in the nodes now
+std::atomic<int> g_fadesStopped{0};             // turn fades stopped (the trace's TIMING line takes and clears it)
+std::atomic<float> g_ticksPerS{0.0f};           // [GRB.exe+4569920]: the timers' clock ticks a second (0 = not sane)
+
+// The controller's move nodes from its node table (coverblock's lookup over every index; no page-size bound -- the node is checked
+// whole instead: class, owner, index, its filter's class). Returns how many (up to cap); *why: what stopped it.
+int FindNodes(uintptr_t ctrl, uintptr_t* out, int cap, int* tableCount, const char** why)
+{
+    PageCache pages;
+    *tableCount = -1;
+    uintptr_t t = 0;
+    if (!ctrl || !coverblock::PagesOk(pages, ctrl, 0x50) || !Read(ctrl + 0x48, &t) || !t)
+    {
+        *why = "the state tree isn't built yet";
+        return 0;
+    }
+    if (t != HostAddr(coverblock::kNodeTable)) // (VULKAN HOST: the key translated, as cover's TableNode)
+    {
+        *why = "not the player tree-def's node table";
+        return 0;
+    }
+    uint16_t count = 0;
+    uint8_t built = 0;
+    if (!coverblock::PagesOk(pages, t, 0x10) || !Read(t + 0xA, &count) || !Read(t + 0xC, &built) || !built)
+    {
+        *why = "the node table isn't built yet";
+        return 0;
+    }
+    *tableCount = count;
+    uintptr_t e = 0, pageArray = 0;
+    uint16_t pageCount = 0;
+    Read(t, &e);
+    Read(ctrl + 8, &pageArray);
+    Read(ctrl + 0x12, &pageCount);
+    std::vector<uint8_t> entries(static_cast<size_t>(count) * 10);
+    std::vector<uintptr_t> pageAt(pageCount);
+    if (!count || !pageCount || e < 0x10000 || pageArray < 0x10000 || !coverblock::PagesOk(pages, e, entries.size()) ||
+        !ReadBytes(e, entries.data(), entries.size()) || !coverblock::PagesOk(pages, pageArray, pageAt.size() * 8) ||
+        !ReadBytes(pageArray, pageAt.data(), pageAt.size() * 8))
+    {
+        *why = "its entries or the arena's page list unreadable";
+        return 0;
+    }
+    // (VULKAN HOST, 2026-12-31: the classes in the running exe; 0 = a key the address table lacks -- nothing could match then)
+    const uintptr_t vt0 = HostAddr(kNodeVt[0]), vt1 = HostAddr(kNodeVt[1]), fvt = HostAddr(kFilterVt);
+    if (!vt0 || !vt1 || !fvt)
+    {
+        *why = "the node classes have no address in this exe";
+        return 0;
+    }
+    int n = 0;
+    for (int i = 0; i < count && n < cap; ++i)
+    {
+        uint16_t w = 0, self = 0;
+        memcpy(&w, &entries[static_cast<size_t>(i) * 10], sizeof(w));
+        memcpy(&self, &entries[static_cast<size_t>(i) * 10 + 8], sizeof(self));
+        if (w == 0xFFFF || self != i)
+            continue;
+        const unsigned page = w & 0xFFu;                               // (unsigned: the game's MOVZX, as cover's)
+        const uintptr_t offset = static_cast<uintptr_t>(w >> 8) * 0x20; // (the builder's location word: offset / 32 in the high byte)
+        if (page >= pageCount || pageAt[page] < 0x10000)
+            continue;
+        const uintptr_t node = pageAt[page] + offset;
+        uintptr_t head[3] = {}, filter = 0;
+        if (!coverblock::PagesOk(pages, node, kNodeSize) || !ReadBytes(node, head, sizeof(head)) || (head[0] != vt0 && head[0] != vt1) ||
+            head[1] != ctrl || static_cast<uint16_t>(head[2]) != i || !Read(node + 0x140, &filter) || filter != fvt)
+            continue;
+        out[n++] = node;
+    }
+    *why = n ? "found" : "no move node of this controller in the table";
+    return n;
+}
+
+// A node's seven constants: 0 all the constructor's, 1 ours (the five we write; the other two the constructor's), 2 each of the five
+// either (a frame between our writes), -1 not a filter we know (never written).
+int ConstState(uintptr_t node)
+{
+    uint32_t b[7] = {};
+    if (!ReadBytes(node + kConstAt, b, sizeof(b)) || b[0] != kCtorBits[0] || b[6] != kCtorBits[6])
+        return -1;
+    bool ctor = true, ours = true;
+    for (int k = 1; k < 6; ++k)
+    {
+        if (b[k] != kCtorBits[k] && b[k] != kOurBits[k])
+            return -1;
+        ctor = ctor && b[k] == kCtorBits[k];
+        ours = ours && b[k] == kOurBits[k];
+    }
+    return ctor ? 0 : ours ? 1 : 2;
+}
+
+// The node still the controller's move node (class, owner, filter) -- checked again before each write.
+bool NodeOk(uintptr_t node, uintptr_t ctrl)
+{
+    // (VULKAN HOST, 2026-12-31: the classes in the running exe, never 0 -- a key the address table lacks matches no node)
+    const uintptr_t vt0 = HostAddr(kNodeVt[0]), vt1 = HostAddr(kNodeVt[1]), fvt = HostAddr(kFilterVt);
+    uintptr_t head[2] = {}, filter = 0;
+    return vt0 && vt1 && fvt && node && ReadBytes(node, head, sizeof(head)) && (head[0] == vt0 || head[0] == vt1) && head[1] == ctrl &&
+           Read(node + 0x140, &filter) && filter == fvt;
+}
+
+// Each frame from SHOULDER SIDE (the game frame; allowed = the player camera is up -- GameFrame passes false while it isn't).
+void Frame(bool allowed)
+{
+    const unsigned long long now = GetTickCount64();
+    // (a vehicle state older than 0.5 s -- stereo off, a flat scene -- isn't trusted: the attachment check gInVehicle still is)
+    const bool onFoot = !settings::gInVehicle && !(vehicle::StateCurrent() && vehicle::CurrentPhase() != vehicle::Phase::None);
+    const bool gate = allowed && onFoot && !settings::gSceneView && !settings::gTemporaryProfile && !settings::gConversation && MenuPageId() == 0;
+    g_gateUntil.store(gate ? now + 300 : 0, std::memory_order_relaxed);
+    if (g_ticksPerS.load(std::memory_order_relaxed) == 0.0f)
+    {
+        float tps = 0.0f;
+        if (Read(HostAddr(kClockRateAt), &tps) && tps > 100.0f && tps < 1.0e7f) // (VULKAN HOST: vk+4585490)
+            g_ticksPerS.store(tps, std::memory_order_relaxed);
+    }
+    const bool wantHolds = settings::kMoveNoInputHolds && gate;
+    const bool wantFade = settings::kMoveNoTurnFade && gate;
+    const uintptr_t ctrl = coverblock::g_ctrl.load(std::memory_order_relaxed);
+    static uintptr_t lastCtrl = 0;
+    static unsigned long long nextFind = 0;
+    static int findLogs = 0, writeLogs = 0, fadeLogs = 0, applied = 0;
+    static bool lastWant = false, saidNone = false;
+    if (ctrl != lastCtrl)
+    {
+        // a new body (or none): the old nodes went with the old controller -- nothing to put back
+        lastCtrl = ctrl;
+        nextFind = 0;
+        saidNone = false;
+        applied = 0;
+        g_nodeN.store(0, std::memory_order_release);
+        g_nodeCtrl.store(0, std::memory_order_relaxed);
+        g_holdsOn.store(false, std::memory_order_relaxed);
+    }
+    // Looked up while anything wants them (a fix on, our constants to put back, or the movement trace) -- with both fixes off and
+    // nothing written, the nodes are never touched.
+    const bool need = settings::kMoveNoInputHolds || settings::kMoveNoTurnFade || g_holdsOn.load(std::memory_order_relaxed) || settings::kLogMovementTrace;
+    bool fresh = false;
+    if (need && ctrl && now >= nextFind)
+    {
+        nextFind = now + 1000;
+        // (the nodes known and all still whole: no table scan -- the state builder makes them all at once with the tree)
+        bool allOk = g_nodeN.load(std::memory_order_relaxed) > 0 && g_nodeCtrl.load(std::memory_order_relaxed) == ctrl;
+        for (int k = 0; k < g_nodeN.load(std::memory_order_relaxed) && allOk; ++k)
+            allOk = NodeOk(g_node[k].load(std::memory_order_relaxed), ctrl);
+        uintptr_t found[kMaxNodes] = {};
+        int tableCount = -1;
+        const char* why = "-";
+        int n = 0;
+        if (allOk)
+        {
+            n = std::min(g_nodeN.load(std::memory_order_relaxed), kMaxNodes);
+            for (int k = 0; k < n; ++k)
+                found[k] = g_node[k].load(std::memory_order_relaxed);
+        }
+        else
+            n = FindNodes(ctrl, found, kMaxNodes, &tableCount, &why);
+        const int before = g_nodeN.load(std::memory_order_relaxed);
+        bool same = before == n;
+        for (int k = 0; k < n && same; ++k)
+            same = g_node[k].load(std::memory_order_relaxed) == found[k];
+        if (!n && !saidNone && findLogs < 40) // (none for this controller: why, once -- the look-up goes on each second)
+        {
+            saidNone = true;
+            ++findLogs;
+            BPVR_LOG("move inertia: controller %p: no move node found (%s; %d table entries) -- looked for again each second", reinterpret_cast<void*>(ctrl), why,
+                     tableCount);
+        }
+        if (!same)
+        {
+            for (int k = 0; k < n; ++k)
+                g_node[k].store(found[k], std::memory_order_relaxed);
+            g_nodeN.store(n, std::memory_order_release);
+            g_nodeCtrl.store(ctrl, std::memory_order_relaxed);
+            if (findLogs < 40)
+            {
+                ++findLogs;
+                char list[400];
+                size_t u = 0;
+                list[0] = 0;
+                for (int k = 0; k < n && u + 64 < sizeof(list); ++k)
+                {
+                    uintptr_t vt = 0;
+                    Read(found[k], &vt);
+                    // (VULKAN HOST, 2026-12-31: the class by its GRB.exe key -- CanonRva; the identity in GRB.exe)
+                    u += static_cast<size_t>(snprintf(list + u, sizeof(list) - u, " %p (GRB.exe+%llX, constants %d)", reinterpret_cast<void*>(found[k]),
+                                                      static_cast<unsigned long long>(vt >= Base() ? CanonRva(vt - Base()) : 0u), ConstState(found[k])));
+                }
+                BPVR_LOG("move inertia: controller %p: %d move node(s) in its node table (%d entries; %s):%s -- constants 0 = the game's, 1 = ours, -1 "
+                         "unknown (never written); clock %.0f ticks a second",
+                         reinterpret_cast<void*>(ctrl), n, tableCount, why, list, g_ticksPerS.load(std::memory_order_relaxed));
+            }
+        }
+        fresh = true;
+    }
+    const int n = std::min(g_nodeN.load(std::memory_order_acquire), kMaxNodes);
+    // NO START / STOP HOLD: ours in while wanted, the constructor's back when not -- at each change and each second's look-up.
+    if (n && (wantHolds != lastWant || fresh))
+    {
+        int wrote = 0, skipped = 0, ours = 0;
+        for (int k = 0; k < n; ++k)
+        {
+            const uintptr_t node = g_node[k].load(std::memory_order_relaxed);
+            const int st = NodeOk(node, ctrl) ? ConstState(node) : -1;
+            if (st < 0)
+            {
+                ++skipped;
+                continue;
+            }
+            if (st == (wantHolds ? 1 : 0))
+            {
+                ours += wantHolds ? 1 : 0;
+                continue;
+            }
+            const uint32_t* bits = wantHolds ? kOurBits : kCtorBits;
+            if (WriteBytes(node + kConstAt + 4, bits + 1, 5 * sizeof(uint32_t)))
+            {
+                ++wrote;
+                ours += wantHolds ? 1 : 0;
+            }
+        }
+        applied = ours;
+        static int lastSkipped = 0;
+        const bool newSkip = skipped != lastSkipped;
+        lastSkipped = skipped;
+        if ((wrote || newSkip) && writeLogs < 60)
+        {
+            ++writeLogs;
+            BPVR_LOG("move inertia: start / stop holds %s in %d of %d move node(s)%s (%s)", wantHolds ? "REMOVED (0 s; change test off)" : "put back to the game's",
+                     wrote, n, skipped ? " -- some node not as mapped: left alone" : "",
+                     !settings::kMoveNoInputHolds ? "setting off" : !gate ? "not on foot / scene / menu" : "on foot");
+        }
+        g_holdsOn.store(wantHolds && ours > 0, std::memory_order_relaxed);
+    }
+    else if (!n)
+    {
+        g_holdsOn.store(false, std::memory_order_relaxed);
+        applied = 0;
+    }
+    lastWant = wantHolds;
+    // NO TURN FADE: a running turn fade stopped (its state -1), each frame.
+    if (wantFade && n)
+        for (int k = 0; k < n; ++k)
+        {
+            const uintptr_t node = g_node[k].load(std::memory_order_relaxed);
+            int64_t state = -1, start = 0, end = 0;
+            if (!Read(node + kTurnFade + 0x10, &state) || state != 0 || !NodeOk(node, ctrl))
+                continue;
+            Read(node + kTurnFade, &start);
+            Read(node + kTurnFade + 8, &end);
+            const int64_t stopped = -1;
+            if (!WriteBytes(node + kTurnFade + 0x10, &stopped, sizeof(stopped)))
+                continue;
+            g_fadesStopped.fetch_add(1, std::memory_order_relaxed);
+            if (fadeLogs < 20)
+            {
+                ++fadeLogs;
+                const float tps = g_ticksPerS.load(std::memory_order_relaxed);
+                BPVR_LOG("move inertia: a turn fade stopped (node %p; it was to run %.0f ms)%s", reinterpret_cast<void*>(node),
+                         tps > 0.0f ? 1000.0 * static_cast<double>(end - start) / tps : -1.0, fadeLogs == 20 ? " -- 20 lines: no more" : "");
+            }
+        }
+    // The dashboard note.
+    {
+        static int lastNote = -1;
+        const int note = !settings::kMoveNoInputHolds ? 0 : !ctrl ? 1 : !n ? 2 : !gate ? 3 : 4;
+        if (note != lastNote || fresh)
+        {
+            lastNote = note;
+            switch (note)
+            {
+            case 0: snprintf(settings::gMoveHoldsNote, sizeof(settings::gMoveHoldsNote), "off: the game's holds"); break;
+            case 1: snprintf(settings::gMoveHoldsNote, sizeof(settings::gMoveHoldsNote), "waiting for the body (draw a gun once)"); break;
+            case 2: snprintf(settings::gMoveHoldsNote, sizeof(settings::gMoveHoldsNote), "move nodes not found (see the log)"); break;
+            case 3: snprintf(settings::gMoveHoldsNote, sizeof(settings::gMoveHoldsNote), "paused: not on foot / scene / menu"); break;
+            default:
+                snprintf(settings::gMoveHoldsNote, sizeof(settings::gMoveHoldsNote), "on: holds 0 in %d of %d move node(s)%s", applied, n,
+                         applied < n ? " (log)" : "");
+                break;
+            }
+        }
+    }
+}
+
+// The spring multiplier applies now (StatHook, any thread).
+bool ResponseNow()
+{
+    return settings::kMoveResponseMult != 1.0f && GetTickCount64() < g_gateUntil.load(std::memory_order_relaxed);
+}
+
+// MOVEMENT TRACE: each move node's filter now -- flags, the start / stop timer (R remaining ms, - stopped, P paused), the turn fade,
+// the stick length it saw last.
+void Describe(char* out, size_t size)
+{
+    out[0] = 0;
+    const int n = std::min(g_nodeN.load(std::memory_order_acquire), kMaxNodes);
+    if (!n)
+    {
+        snprintf(out, size, "none found");
+        return;
+    }
+    const float tps = g_ticksPerS.load(std::memory_order_relaxed);
+    size_t u = 0;
+    for (int k = 0; k < n && k < 4 && u + 64 < size; ++k)
+    {
+        const uintptr_t node = g_node[k].load(std::memory_order_relaxed);
+        uint8_t flags = 0;
+        float len = 0.0f;
+        Read(node + kFlags, &flags);
+        Read(node + kLastLen, &len);
+        auto timer = [&](uintptr_t at, char* buf, size_t bn) {
+            int64_t end = 0, state = 0;
+            uintptr_t clock = 0;
+            uint64_t nowTicks = 0;
+            if (!Read(node + at + 8, &end) || !Read(node + at + 0x10, &state))
+            {
+                snprintf(buf, bn, "?");
+                return;
+            }
+            if (state == -1 || state == -2)
+            {
+                snprintf(buf, bn, "-");
+                return;
+            }
+            if (state != 0)
+                nowTicks = static_cast<uint64_t>(state); // (a paused timer keeps its own time)
+            else if (!Read(node + at + 0x18, &clock) || !clock || !Read(clock, &nowTicks))
+            {
+                snprintf(buf, bn, "R?");
+                return;
+            }
+            const double left = tps > 0.0f ? 1000.0 * static_cast<double>(end - static_cast<int64_t>(nowTicks)) / tps : 0.0;
+            snprintf(buf, bn, "%s%.0f", state ? "P" : "R", left > 0.0 ? left : 0.0);
+        };
+        char ss[24], tf[24];
+        timer(kStartStop, ss, sizeof(ss));
+        timer(kTurnFade, tf, sizeof(tf));
+        u += static_cast<size_t>(snprintf(out + u, size - u, "%s#%d f%02X ss %s tf %s len %.2f", k ? ", " : "", k, flags, ss, tf, len));
+    }
+}
+} // namespace moveinertia
+
 // LEFT-HAND SWITCHING (settings.h gWeaponHand; 2026-12-14). The player controller state found by SideFlagFrame and its
 // shoulder side (+0x18DC, 1 = left) as last read; SetGunHand puts the side to the hand asked for with the game's own
 // toggle, setter C GRB.exe+3603EE0(state) -- the call RB's swap makes (GRB.exe+353B560): it flips +0x18DC and notifies
@@ -15145,6 +16712,7 @@ void SideFlagFrame(uintptr_t entity, uintptr_t gunItem)
         }
     }
     coverblock::WatchFrame(entity); // COVER WATCH: each frame, cover entered / left and its found byte; NEAR COVER WATCH
+    moveinertia::Frame(true);       // MOVE INERTIA (2026-12-30): the move nodes' start / stop holds and turn fade
     if (!state)
         return;
     g_sideState.store(state, std::memory_order_relaxed); // (LEFT-HAND SWITCHING)
@@ -16566,12 +18134,565 @@ bool CustomAdsActive()
     return (stance == 1 || stance == 2) && g_ghGame[3].load(std::memory_order_relaxed) != 3;
 }
 
+// SHOOTER STANCE YIELD (settings::kShooterYield / kShooterYieldHoldS, 2026-12-30; user: "Also it is very likely shooter stance is
+// blocking other locomotion transitions. We need a way to allow other states to take over while keeping the body facing forward").
+// The 2026-12-30 research (Ghidra and the Dec 29 logs): the forcing does NOT keep the full-body states out -- in 13 vaults, the
+// jumps and the loot the graph left the strafe state (driver +0x2BC 0 -> 5, +0x2CB 2 -> 0 -> 1 -> 2) 2-3 ms after the action
+// started, the inputs still forced -- but it does:
+//   - override every game action that puts the graph at the hip itself: GhOnPush rewrote its push of variable 0x4898B86A = 2 /
+//     flag 0x4BD7CFBA = 0 to ADS (the game's stance stays 1 / 2, so GhShooterActive holds and GhApply forces it each frame).
+//     Pushers by their decompiled constants: the directional reaction states 49A54F8 / 49A5708 / 49A5988 (GRB.exe+31C9190 /
+//     +31C9800 / +31CE200, with their own ints and an angle from a direction: hit reaction / stagger, inferred), vehicle boarding
+//     and the seat states (484A730 / 484A900 / 484BCE8 / 48501E8 / 484BEB0 / 484BBE0), the controller's input reset GRB.exe+3546400
+//     (it pushes a dozen inputs back to their defaults), and the ends of 4846330 / the LB launcher 4A274C8 (ADS at their start, the
+//     hip back at their end);
+//   - run the full-body moves (vault, climb, loot, prone) and their blend-outs with ADS inputs, so their variants and exits are the
+//     strafe ones; and force the stance in a seat (GhShooterActive has no vehicle test).
+// So the forced inputs go back to the game's own while any of these is up (heap / stack / unwind-table reads only, no game call):
+//   hip push       a hip push through the input wrappers (GRB.exe+AF6460 / +AF65C0: the stub's return GRB.exe+AF649B / +AF65FC; the
+//                  wrapper's caller at the stub's frame +0x118 = 0xD8 + 8 + its SUB RSP,0x38) from outside the driver's stance push
+//                  GRB.exe+2A3B120..+2A3BC4C and the aim push GRB.exe+36197D0..+3619FF2, made by an ACTION of the player's manager
+//                  found in the stub's saved registers or on the stack just above ([q+0x38] = the manager; not ACTION WATCH's
+//                  always-running "noise" classes): first the action whose OWN start (vt+0xB8, byte [q+0x26] still 0) or update
+//                  (vt+0xC0) is the function that called the wrapper, else a running one (byte 1) -- FindPusher: yielded inside that
+//                  very push (it reaches the graph unrewritten), held while ACTION WATCH lists that action (at least 250 ms, at most
+//                  10 s). The two end-of-action pushes (4846330's GRB.exe+22DEAA0, the launcher's GRB.exe+22CD5A0) only undo their
+//                  own start: ignored. A hip push with no such action (the input reset) is logged, not yielded.
+//   locomotion     the driver's locomotion mode +0x6D8 not 0 (SetLocomotionMode GRB.exe+2A1D4C0: 2 swimming, 3 leaving water, 4
+//   mode           class 484E650's);
+//   vehicle        in a vehicle (boarding, seated, leaving): no forcing.
+// THE FULL-BODY MOVES ONLY ON REQUEST (settings::kShooterYieldMoves, per view profile, 0 = off by default; 2026-12-30 review: "The
+// kFullBody (+0x2CB != 2), kTraversal and kMoveAction triggers release the stance one frame into a jump, vault, climb or loot. The
+// re-force comes only after the blend-out is over (phase back to 2) plus the hold time. So every such move now ends by blending into
+// hip locomotion, and 0.25 s later blends again into strafe" -- a second transition the forcing never had, for moves the research
+// above saw take over with it forced). With it on:
+//   full-body      the driver's phase byte +0x2CB (2 locomotion, 0 a full-body state owns the body, 1 blending out; read from the logs
+//                  -- its writer isn't found, it follows the graph): 0 (moves 1) / not 2 (moves 2);
+//   traversal      the jump / vault / fall update's own inputs pushed (GRB.exe+231B620: variable 0x0AB45FCB = 3, 0xED113BA7 = 4; 3 on
+//                  another path) until its end (GRB.exe+22E3A60: 0xED113BA7 = 5, 0x0AB45FCB = 0) or 3 s -- recorded in the push,
+//                  raised at the next aim push (the graph may have evaluated the jump by then);
+//   move action    a move TRANSITION (ACTION WATCH MOVE TRANSITIONS FOR THE YIELD: jump / vault, going prone, prone only as you lie
+//                  down or get up -- never for as long as you lie, so prone keeps the stance and its custom ADS state, as before).
+//   Moves 1: a traversal / move action that began before the full-body state last let go of the body (+0x2CB left 0) no longer counts.
+// Forced again (GhApply sets all three in one frame, as after every draw) once none of them has been up for kShooterYieldHoldS AND
+// the phase byte is 2 -- never in the middle of a blend-out (moves 1: once it is not 0 -- the blend-out goes into the strafe). The
+// phase byte or the locomotion mode alone for over 10 s -- as the only signals, or the phase byte as the only thing keeping a yield
+// from ending -- ends the yield with a "safety" line, and that signal is ignored until it clears once. The body's facing during a
+// yield is the mod's own: HEAD DIRECTION turns the root to its facing against the capsule and the root's animation every frame, with
+// no tie to the forcing; the capsule is the game's (a full-body state's alignment and root motion use it). bpvr.log "shooter stance
+// yield": each start (the signals, the pushing caller and action and how it was found, the driver's bytes, the game's stance / speed
+// level) and end (how long), at most 6 lines a second and 800 a session.
+// VULKAN HOST (2026-12-31, feature/vk-locomotion): one build for both exes. The game addresses are GRB.exe keys translated for the
+// running exe (HostAddr / HostRva, vk_rva_table.h; the evidence of each pair in analysis\vulkan\addr\tools\addr_info.tsv) -- in
+// GRB.exe every test below gives exactly the answer it gave before:
+//   - the stub's return in the input wrappers GRB.exe+AF649B / +AF65FC = vk+B1650B / +B1666C. The wrappers GRB.exe+AF6460 / +AF65C0 =
+//     vk+B164D0 / +B16630 are byte-identical (SUB RSP,0x38 and no push, then CALL [vt+0x20] / [vt+0x30]), so the stub frame's +0xD8
+//     return, +0xF0 r8 (the value) and +0x118 (the wrapper's caller) hold in both exes;
+//   - the caller tests go BY FUNCTION, no more by GRB.exe ranges: FunctionStart(caller) -- the running exe's own unwind table --
+//     against each function's start: the driver's stance push GRB.exe+2A3B120 = vk+2A5AF80, the aim push GRB.exe+36197D0 =
+//     vk+3639610 (driver vtable slot +0x220), the ends GRB.exe+22DEAA0 = vk+22FEBB0 (class 4846330's slot +0xE8) and GRB.exe+22CD5A0
+//     = vk+22ED6B0 (called by the launcher's slot +0xE8). Each old range was exactly its function's chained fragments in the dump's
+//     table (the dump's = GRB.exe's on disk, byte for byte): 2A3B120..2A3BC4C 13, 36197D0..3619FF2 9 (the old "<=" end byte is
+//     past the code), 22DEAA0 + 268 5, 22CD5A0 + 132 one -- and for all 1159 direct callers of the two wrappers the old ranges and
+//     the function test give the same answer. GRB_vulkan.exe's own table has the same fragments for each (its functions are
+//     byte-identical twins), and the reaction states' push sites chain back to their vtable slots there too (vk+31E91D7 / +31E91FB
+//     -> vk+31E9070 = 49C0778's +0xB8, vk+31E98B5 / +31E98D8 -> vk+31E96E0 = 49C0988's +0xB8, vk+31EE205 / +31EE229 -> vk+31EE0E0 =
+//     49C0C08's +0xC0);
+//   - the pusher's class is turned into its GRB.exe key (CanonRva, as ACTION WATCH's ScanManager does) before KindOf / ClassName
+//     and the log; its own start / update test compares two RVAs of the running exe (the vtable slot's and FunctionStart's);
+//   - the rest are object offsets, the same in both exes: the action's +0x26 / +0x38 and vt+0xB8 / +0xC0 (the manager's start /
+//     dispatch / update GRB.exe+2A24860 / +2A23060 / +2A3C260 = vk+2A446C0 / +2A42EC0 / +2A5C0C0, byte-identical), the driver's
+//     +0x2B8.. / +0x6D8 / +0x338 / +0x340 (driver vtable GRB.exe+4A308E0 = vk+4A4BB18, all 78 slots byte-identical twins; every
+//     instruction touching +0x2CB (15) or +0x2CA (39) sits in a byte-identical twin; SetLocomotionMode GRB.exe+2A1D4C0 = vk+2A3D320).
+//   Log lines name a caller / return address by the running exe's RVA ("GRB.exe+" in GRB.exe as before, "GRB_vulkan.exe+" in Vulkan)
+//   and a class by its GRB.exe key.
+namespace ghyield {
+enum : unsigned
+{
+    kHipPush = 1,
+    kFullBody = 2,
+    kLocoMode = 4,
+    kTraversal = 8,
+    kMoveAction = 16,
+    kVehicle = 32,
+};
+const char* const kNames[6] = {"hip push", "full-body", "locomotion mode", "traversal", "move action", "vehicle"};
+std::atomic<bool> g_on{false}; // yielding now: GhForcedValue gives the game's values for the three stance inputs
+// the in-push signals (any thread)
+std::atomic<unsigned long long> g_hipAt{0};
+std::atomic<uintptr_t> g_hipOwner{0};
+std::atomic<uint32_t> g_hipClass{0}, g_hipCaller{0}, g_hipId{0};
+std::atomic<int> g_hipValue{-1};
+std::atomic<int> g_hipHow{0}; // (2026-12-30 review: how FindPusher found it -- 1 its start, 2 its update, 3 a running action)
+std::atomic<unsigned long long> g_travAt{0}, g_travEndAt{0};
+std::atomic<uint32_t> g_travId{0};
+std::atomic<int> g_travValue{-1};
+// the frame's (the MOVEMENT TRACE reads them)
+std::atomic<unsigned> g_signals{0};
+std::atomic<int> g_phase{-1}, g_strafe{-1}, g_mode{-1};
+// the log's budget
+std::mutex g_logMutex;
+int g_lines = 0, g_winLines = 0, g_dropped = 0;
+unsigned long long g_winAt = 0;
+constexpr int kLineCap = 800, kPerSecond = 6;
+// VULKAN HOST (2026-12-31): the GRB.exe keys OnPush tests (HostAddr / HostRva for the running exe; vk_rva_table.h).
+constexpr uintptr_t kVarPushRet = 0xAF649B, kFlagPushRet = 0xAF65FC;      // the stub's return in the int / flag input wrappers
+constexpr uintptr_t kStancePushFn = 0x2A3B120, kAimPushFn = 0x36197D0;    // the driver's own stance push, the aim push
+constexpr uintptr_t kEndPushFn[2] = {0x22DEAA0, 0x22CD5A0};                // 4846330's end, the LB launcher's end
+// The running exe for a log line's RVA ("GRB.exe" in GRB.exe -- and an unknown build -- as before).
+const char* ExeName() { return IsVulkanHost() ? "GRB_vulkan.exe" : "GRB.exe"; }
+// A class key from CanonRva for a log line: a GRB.exe key, or (bit 31) a GRB_vulkan.exe RVA the address table doesn't hold.
+const char* KeyExe(uint32_t key) { return (key & 0x80000000u) ? "GRB_vulkan.exe" : "GRB.exe"; }
+uint32_t KeyRva(uint32_t key) { return key & 0x7FFFFFFFu; }
+
+bool Active() { return g_on.load(std::memory_order_relaxed) && settings::ShooterYieldOn(); }
+
+void Names(unsigned r, char* out, size_t n)
+{
+    size_t u = 0;
+    out[0] = 0;
+    for (int b = 0; b < 6 && u + 24 < n; ++b)
+        if (r & (1u << b))
+            u += static_cast<size_t>(snprintf(out + u, n - u, "%s%s", u ? " + " : "", kNames[b]));
+    if (!u)
+        snprintf(out, n, "none");
+}
+
+// One more line allowed (kPerSecond a second, kLineCap a session; any thread); *dropped: the lines held back since the last.
+bool LineOk(int* dropped)
+{
+    bool last = false;
+    {
+        std::lock_guard<std::mutex> lock(g_logMutex);
+        const unsigned long long now = GetTickCount64();
+        if (g_lines >= kLineCap)
+            return false;
+        if (now - g_winAt >= 1000)
+        {
+            g_winAt = now;
+            g_winLines = 0;
+        }
+        if (g_winLines >= kPerSecond)
+        {
+            ++g_dropped;
+            return false;
+        }
+        ++g_winLines;
+        last = ++g_lines == kLineCap;
+        *dropped = g_dropped;
+        g_dropped = 0;
+    }
+    if (last)
+        BPVR_LOG("shooter stance yield: %d lines this session -- no more after the next", kLineCap);
+    return true;
+}
+
+// The function holding image address a -- its first byte, a GRB.exe offset; 0 = none -- by the image's own unwind table: its .pdata
+// entry (RtlLookupFunctionEntry, a system call, as RtWalk's) and, for a part the compiler split off a function (UNW_FLAG_CHAININFO: the
+// entry it is chained to follows the unwind codes; an odd UnwindData = an indirect entry), back to the function's own entry. (2026-12-30
+// review: the reaction states' hip pushes all sit in such parts -- in the dump's table GRB.exe+31C91EF..+31C9609 is chained to
+// +31C9190, +31C981F..+31C9A13 to +31C9800, +31CE27E..+31CE382 to +31CE200 -- so a plain lookup would never give the vtable's
+// function.) Reads only.
+// VULKAN HOST (2026-12-31): the result is an RVA of the RUNNING exe (its own .pdata, as the loader registered it: GRB.exe's directory
+// GRB.exe+1FB2F150 is the same on disk and in the dump; GRB_vulkan.exe's vk+1F3A7450) -- in GRB.exe the GRB.exe offset as before, in
+// GRB_vulkan.exe a Vulkan RVA: compare it with HostRva(key) or with another RVA of the running exe, never with a GRB.exe number.
+// The same walk over GRB_vulkan.exe's table gives the twins' answers: vk+31E91DC / +31E9200 (the 49C0778 pushes' returns) -> vk+31E9070,
+// vk+31E98BA / +31E98DD -> vk+31E96E0, vk+31EE20A / +31EE22E -> vk+31EE0E0, the stance push's 13 fragments -> vk+2A5AF80.
+uint32_t FunctionStart(uintptr_t a)
+{
+    DWORD64 imageBase = 0;
+    const PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(a, &imageBase, nullptr);
+    if (!f || imageBase != Base())
+        return 0;
+    RUNTIME_FUNCTION cur = {};
+    if (!ReadBytes(reinterpret_cast<uintptr_t>(f), &cur, sizeof(cur)))
+        return 0;
+    for (int guard = 0; guard < 8; ++guard)
+    {
+        if (cur.UnwindData & 1u) // (indirect: the entry it names)
+        {
+            if (!ReadBytes(imageBase + (cur.UnwindData & ~1u), &cur, sizeof(cur)))
+                return 0;
+            continue;
+        }
+        uint8_t head[4] = {}; // UNWIND_INFO: version | flags << 3, prolog size, code count, frame register
+        if (!ReadBytes(imageBase + cur.UnwindData, head, sizeof(head)))
+            return 0;
+        if (!((head[0] >> 3) & UNW_FLAG_CHAININFO))
+            return cur.BeginAddress;
+        if (!ReadBytes(imageBase + cur.UnwindData + 4 + 2 * ((head[2] + 1u) & ~1u), &cur, sizeof(cur))) // (codes: 2 bytes, an even count)
+            return 0;
+    }
+    return 0;
+}
+
+// The action that pushed the hip: one of the player's manager in the stub's saved registers or on this thread's stack just above them
+// (the pushing function's this, in its own frame or its caller's) -- [q] a class in the image, [q+0x38] the manager, not one of ACTION
+// WATCH's "noise" classes (the base on-foot action and turning run all the time: one met on the stack would hold the yield for as
+// long). Two passes over registers then stack:
+//   1. the action whose OWN start (vt+0xB8, byte [q+0x26] 0) or update (vt+0xC0, byte 1) is callerFn, the function that called the
+//      wrapper (FunctionStart). (2026-12-30 review: "FindPusher only accepts an action whose state byte [q+0x26] is 1 (running). The
+//      action manager runs an action's START before it sets that byte" -- confirmed in the dump: GRB.exe+2A24860 wants [a+0x26] 0,
+//      calls GRB.exe+2A23060, which calls [vt+0xB8], and writes [a+0x26] = 1 at +2A24A4E only after it returns; the hit / stagger
+//      reactions 49A54F8 / 49A5708 push flag 0x4BD7CFBA = 0 then variable 0x4898B86A = 2 inside their start GRB.exe+31C9190 /
+//      +31C9800, rbx = the action. A running-only test found none -- "no running action found -- not yielded", the push rewritten to
+//      ADS as before -- or credited another running action met on the stack. 49A5988 pushes from its update GRB.exe+31CE200.)
+//   2. as before: any RUNNING action (byte 1) -- a pusher that goes through a helper (the vehicle / seat states).
+// *how: 1 its start, 2 its update, 3 a running action. 0 = none.
+uintptr_t FindPusher(const uint8_t* frame, uint32_t callerFn, uint32_t* cls, int* how)
+{
+    *cls = 0;
+    *how = 0;
+    const uintptr_t mgr = actionwatch::Manager();
+    if (!mgr)
+        return 0;
+    const uintptr_t base = Base();
+    const uintptr_t* regs = reinterpret_cast<const uintptr_t*>(frame + 0x90);
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    const uintptr_t from = reinterpret_cast<uintptr_t>(frame) + 0xE0;
+    for (int pass = 1; pass <= 2; ++pass)
+    {
+        if (pass == 1 && !callerFn)
+            continue;
+        auto check = [&](uintptr_t q) -> uintptr_t {
+            uintptr_t vt = 0, m = 0, fn = 0;
+            uint8_t state = 0;
+            if (!LikelyHeap(q) || !RtSafeQword(q, &vt) || vt < base || vt >= base + 0x8000000 || !RtSafeQword(q + 0x38, &m) || m != mgr ||
+                !Read(q + 0x26, &state) || state > 1)
+                return 0;
+            // (VULKAN HOST, 2026-12-31: the class by its GRB.exe key -- CanonRva, ACTION WATCH's keys; the identity in GRB.exe. An
+            // unknown Vulkan class comes back with bit 31 set: no table class, not noise.)
+            const uint32_t key = CanonRva(vt - base);
+            if (actionwatch::KindOf(key) == actionwatch::kKindNoise)
+                return 0;
+            if (pass == 1)
+            {
+                // (both RVAs of the running exe: the vtable slot's function and FunctionStart's)
+                if (!RtSafeQword(vt + (state == 0 ? 0xB8 : 0xC0), &fn) || fn < base || fn - base != callerFn)
+                    return 0;
+                *how = state == 0 ? 1 : 2;
+            }
+            else
+            {
+                if (state != 1)
+                    return 0;
+                *how = 3;
+            }
+            *cls = key;
+            return q;
+        };
+        for (int i = 0; i < 8; ++i)
+            if (const uintptr_t a = check(regs[i]))
+                return a;
+        for (uintptr_t a = from; a + 8 <= hi && a < from + 0x400; a += 8)
+            if (const uintptr_t q = check(*reinterpret_cast<const uintptr_t*>(a)))
+                return q;
+    }
+    return 0;
+}
+
+// Each graph variable / flag push (kinds 0 / 2), before GhOnPush records and rewrites it; any thread (inside the stub).
+void OnPush(uint32_t id, int kind, const uint8_t* frame)
+{
+    const bool trav = kind == 0 && (id == 0x0AB45FCB || id == 0xED113BA7);
+    const bool hip = (kind == 0 && id == 0x4898B86A) || (kind == 2 && id == 0x4BD7CFBA);
+    if ((!trav && !hip) || !settings::ShooterYieldOn())
+        return;
+    const uint64_t r8 = *reinterpret_cast<const uint64_t*>(frame + 0xF0);
+    const int v = kind == 2 ? static_cast<int>(static_cast<uint8_t>(r8) != 0) : static_cast<int>(static_cast<uint32_t>(r8));
+    const unsigned long long now = GetTickCount64() | 1; // (never 0: 0 = none)
+    if (trav)
+    {
+        // (2026-12-30 review: only recorded -- Frame raises "traversal" at the next aim push, with kShooterYieldMoves. The push no
+        // longer sets g_on: that alone changed nothing in the graph until the next GhApply put the game's values back, so "the graph
+        // gets the game's stance before it evaluates the jump" never held; and a start and its end inside one frame raised no signal
+        // but left g_on up 100 ms -- the stance handed back and forced again with no line.)
+        const bool start = id == 0x0AB45FCB ? v != 0 : (v == 3 || v == 4);
+        const bool end = id == 0x0AB45FCB ? v == 0 : v == 5;
+        if (start)
+        {
+            g_travId.store(id, std::memory_order_relaxed);
+            g_travValue.store(v, std::memory_order_relaxed);
+            g_travAt.store(now, std::memory_order_relaxed);
+        }
+        else if (end)
+            g_travEndAt.store(now, std::memory_order_relaxed);
+        return;
+    }
+    // (not the hip, or nothing forced nor yielding: the push goes on as it is. While a yield runs -- a vault -- a hip push still names
+    // its action, so the yield is held for it too and the stance isn't forced back in the middle of it.)
+    if ((id == 0x4898B86A ? v != 2 : v != 0) || !(g_ghForced[0].load(std::memory_order_relaxed) || g_on.load(std::memory_order_relaxed)))
+        return;
+    const uintptr_t base = Base();
+    const uintptr_t ret = *reinterpret_cast<const uintptr_t*>(frame + 0xD8);
+    int dropped = 0;
+    // (VULKAN HOST, 2026-12-31: the wrappers' returns in the running exe -- vk+B1650B / +B1666C; 0 for a key the table lacks matches
+    // no return, so such a push is never yielded)
+    if (ret != HostAddr(kVarPushRet) && ret != HostAddr(kFlagPushRet))
+    {
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 20 && LineOk(&dropped))
+            BPVR_LOG("shooter stance yield: a hip push 0x%08X = %d not through the input wrappers (return %s+%llX) -- not yielded", id, v, ExeName(),
+                     ret >= base ? static_cast<unsigned long long>(ret - base) : 0ull);
+        return;
+    }
+    const uintptr_t caller = *reinterpret_cast<const uintptr_t*>(frame + 0x118);
+    const uint32_t off = caller >= base && caller < base + 0x8000000 ? static_cast<uint32_t>(caller - base) : 0u;
+    // VULKAN HOST (2026-12-31): the caller's FUNCTION (the running exe's unwind table) against the functions' starts in the running
+    // exe -- in GRB.exe the same answer the old GRB.exe ranges gave (each range was exactly its function's fragments; above). A key the
+    // address table lacks gives HostRva 0, and a function start is never 0 here (callerFn 0 = none): nothing matches it.
+    const uint32_t callerFn = off ? FunctionStart(caller) : 0u; // (2026-12-30 review: the pusher's own start / update -- FindPusher)
+    if (callerFn && (callerFn == HostRva(kStancePushFn) || callerFn == HostRva(kAimPushFn)))
+        return; // (the driver's own stance push, the aim push: the game's stance, not another state)
+    if (callerFn && (callerFn == HostRva(kEndPushFn[0]) || callerFn == HostRva(kEndPushFn[1])))
+    {
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 10 && LineOk(&dropped))
+            BPVR_LOG("shooter stance yield: hip push 0x%08X = %d from %s+%X (an action's end undoing its own ADS start) -- not yielded", id, v, ExeName(), off);
+        return;
+    }
+    uint32_t cls = 0;
+    int how = 0;
+    const uintptr_t owner = FindPusher(frame, callerFn, &cls, &how);
+    if (!owner)
+    {
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1) < 60 && LineOk(&dropped))
+            BPVR_LOG("shooter stance yield: hip push 0x%08X = %d from %s+%X (function %s+%X) with no action found -- it is no action's own "
+                     "start / update and none is running (an input reset?) -- not yielded%s",
+                     id, v, ExeName(), off, ExeName(), callerFn, dropped ? " (lines dropped before this)" : "");
+        return;
+    }
+    g_hipOwner.store(owner, std::memory_order_relaxed);
+    g_hipHow.store(how, std::memory_order_relaxed);
+    g_hipClass.store(cls, std::memory_order_relaxed);
+    g_hipCaller.store(off, std::memory_order_relaxed);
+    g_hipId.store(id, std::memory_order_relaxed);
+    g_hipValue.store(v, std::memory_order_relaxed);
+    g_hipAt.store(now, std::memory_order_relaxed);
+    g_on.store(true, std::memory_order_relaxed); // (this push reaches the graph unrewritten: GhOnPush asks GhForcedValue next)
+}
+
+// Each frame from GhApply (the aim-offset push), before the inputs are set: the signals, the yield's start / end, its log and note.
+void Frame()
+{
+    static bool episode = false, quietFull = false, quietMode = false;
+    static unsigned long long startAt = 0, lastSigAt = 0, bodyOnlySince = 0;
+    // (2026-12-30 review, kShooterYieldMoves 1) when the full-body state last let go of the body (+0x2CB left 0): a traversal / move
+    // action that began before it no longer holds the yield. Never reset -- an older move still running can't start another yield.
+    static unsigned long long bodyLeftAt = 0;
+    static int lastPhase = -1;
+    static unsigned seen = 0;
+    static int noteState = -1;
+    const unsigned long long now = GetTickCount64();
+    // the driver's movement block (the bytes MoveSpeedWatch logs as the strafe mode watch) and its locomotion mode
+    int phase = -1, strafe = -1, blend = -1, mode = -1;
+    if (const uintptr_t drv = g_msDriver.load(std::memory_order_relaxed))
+    {
+        uint8_t blk[0x14] = {};
+        int32_t m = 0;
+        if (ReadBytes(drv + 0x2B8, blk, sizeof(blk)))
+        {
+            memcpy(&strafe, blk + 4, sizeof(strafe));
+            blend = blk[0x12];
+            phase = blk[0x13];
+        }
+        if (Read(drv + 0x6D8, &m))
+            mode = m;
+    }
+    if (lastPhase == 0 && phase != 0)
+        bodyLeftAt = now;
+    lastPhase = phase;
+    g_phase.store(phase, std::memory_order_relaxed);
+    g_strafe.store(strafe, std::memory_order_relaxed);
+    g_mode.store(mode, std::memory_order_relaxed);
+    char seenText[96];
+    if (!settings::ShooterYieldOn())
+    {
+        if (episode)
+        {
+            Names(seen, seenText, sizeof(seenText));
+            int dropped = 0;
+            if (LineOk(&dropped))
+                BPVR_LOG("shooter stance yield: ended after %llu ms (%s) -- the yield / the stance / first person switched off", now - startAt, seenText);
+        }
+        episode = quietFull = quietMode = false;
+        bodyOnlySince = 0;
+        g_on.store(false, std::memory_order_relaxed);
+        g_signals.store(0, std::memory_order_relaxed);
+        if (noteState != 0)
+        {
+            noteState = 0;
+            snprintf(settings::gShooterYieldNote, sizeof(settings::gShooterYieldNote), "%s", settings::kShooterYield ? "on (with the stance)" : "off: forced always");
+        }
+        return;
+    }
+    unsigned sig = 0;
+    if (settings::gInVehicle || (vehicle::StateCurrent() && vehicle::CurrentPhase() != vehicle::Phase::None))
+        sig |= kVehicle;
+    // THE FULL-BODY MOVES ONLY ON REQUEST (2026-12-30 review; settings::kShooterYieldMoves, above). phaseClear: the phase byte lets the
+    // yield end -- moves 1: not 0 (the full-body state has let go; its blend-out may run and goes into the strafe), else 2 (locomotion:
+    // never in the middle of a blend-out); unread (-1) never holds it. Moves 1 / 2 raise "full-body" while it is not clear; moves 0
+    // never (the full-body states take over with the stance forced, as before the yield), but a yield still ends only when it is.
+    const int moves = std::clamp(settings::kShooterYieldMoves, 0, 2);
+    const bool phaseClear = phase < 0 || (moves == 1 ? phase != 0 : phase == 2);
+    if (phaseClear)
+        quietFull = false;
+    else if (moves && !quietFull)
+        sig |= kFullBody;
+    if (mode > 0)
+    {
+        if (!quietMode)
+            sig |= kLocoMode;
+    }
+    else if (mode == 0)
+        quietMode = false;
+    uint32_t moveCls = 0;
+    if (moves)
+    {
+        // (moves 1: begun after the full-body state last let go -- a new move; moves 2: as long as they run)
+        const unsigned long long travAt = g_travAt.load(std::memory_order_relaxed), travEnd = g_travEndAt.load(std::memory_order_relaxed);
+        if (travAt && travEnd < travAt && now >= travAt && now - travAt < 3000 && (moves == 2 || travAt > bodyLeftAt))
+            sig |= kTraversal;
+        // (a move TRANSITION, not the Move kind: prone itself keeps the stance -- ACTION WATCH MOVE TRANSITIONS FOR THE YIELD)
+        const unsigned long long moveSince = actionwatch::MoveTransitionSince(&moveCls);
+        if (moveSince && (moves == 2 || moveSince > bodyLeftAt))
+            sig |= kMoveAction;
+    }
+    const unsigned long long hipAt = g_hipAt.load(std::memory_order_relaxed);
+    if (hipAt && now >= hipAt && (now - hipAt < 250 || (now - hipAt < 10000 && actionwatch::IsRunningAction(g_hipOwner.load(std::memory_order_relaxed)))))
+        sig |= kHipPush;
+    g_signals.store(sig, std::memory_order_relaxed);
+    const bool wouldForce = GhShooterActive() || CustomAdsActive();
+    int dropped = 0;
+    if (!episode)
+    {
+        if (sig && (wouldForce || g_on.load(std::memory_order_relaxed)))
+        {
+            episode = true;
+            startAt = lastSigAt = now;
+            bodyOnlySince = 0;
+            seen = sig;
+            g_on.store(true, std::memory_order_relaxed);
+            char why[96], detail[400];
+            Names(sig, why, sizeof(why));
+            size_t u = 0;
+            detail[0] = 0;
+            if (sig & kHipPush)
+            {
+                const uint32_t cls = g_hipClass.load(std::memory_order_relaxed);
+                const int how = g_hipHow.load(std::memory_order_relaxed);
+                // (VULKAN HOST, 2026-12-31: the caller as an RVA of the running exe, the class by its GRB.exe key -- both as before in GRB.exe)
+                u += static_cast<size_t>(snprintf(detail + u, sizeof(detail) - u, "; hip push 0x%08X = %d from %s+%X by action %p (%s+%X, %s; %s)",
+                                                  g_hipId.load(), g_hipValue.load(), ExeName(), g_hipCaller.load(), reinterpret_cast<void*>(g_hipOwner.load()),
+                                                  KeyExe(cls), KeyRva(cls), actionwatch::ClassName(cls),
+                                                  how == 1 ? "in its own start" : how == 2 ? "in its own update" : "running, found near the push"));
+            }
+            if ((sig & kTraversal) && u + 60 < sizeof(detail))
+                u += static_cast<size_t>(snprintf(detail + u, sizeof(detail) - u, "; traversal 0x%08X = %d", g_travId.load(), g_travValue.load()));
+            if ((sig & kMoveAction) && u + 80 < sizeof(detail))
+                u += static_cast<size_t>(snprintf(detail + u, sizeof(detail) - u, "; move transition GRB.exe+%X (%s)", moveCls, actionwatch::ClassName(moveCls)));
+            if (u + 40 < sizeof(detail)) // (2026-12-30 review: the full-body moves' option, settings::kShooterYieldMoves)
+                u += static_cast<size_t>(snprintf(detail + u, sizeof(detail) - u, "; moves option %d", moves));
+            // (logged only, not a signal: the driver's link +0x338 / its type +0x340 -- tested by GRB.exe+29F0710 / +29F0790 / +29F06F0
+            // for types 4 / 3 / 5; perhaps ladders / ledges -- so a test can name them)
+            uintptr_t link = 0;
+            int32_t linkType = -1;
+            if (const uintptr_t drv = g_msDriver.load(std::memory_order_relaxed))
+            {
+                Read(drv + 0x338, &link);
+                Read(drv + 0x340, &linkType);
+            }
+            if (LineOk(&dropped))
+                BPVR_LOG("shooter stance yield: STARTED (%s)%s -- driver phase +0x2CB %d, strafe +0x2BC %d, blend +0x2CA %d, locomotion mode +0x6D8 %d, "
+                         "link +0x338 %p type %d; game stance %d, speed level %d%s",
+                         why, detail, phase, strafe, blend, mode, reinterpret_cast<void*>(link), linkType, g_ghGame[0].load(std::memory_order_relaxed),
+                         g_ghGame[3].load(std::memory_order_relaxed), dropped ? " (lines dropped before this)" : "");
+            snprintf(settings::gShooterYieldNote, sizeof(settings::gShooterYieldNote), "yielding: %s", why);
+            noteState = 2;
+        }
+        else
+        {
+            // (a hip push set it inside the push -- that very push reached the graph unrewritten -- but nothing holds it, e.g. the stance
+            // stopped being forced in between: back, unless the push is that new. 2026-12-30 review: the hip push's only -- a traversal
+            // push no longer sets it, and its time no longer keeps it up with no yield started)
+            if (g_on.load(std::memory_order_relaxed) && !(hipAt && (now < hipAt || now - hipAt <= 100)))
+                g_on.store(false, std::memory_order_relaxed);
+            if (noteState < 1)
+            {
+                noteState = 1;
+                snprintf(settings::gShooterYieldNote, sizeof(settings::gShooterYieldNote), "on: no yield yet");
+            }
+        }
+        return;
+    }
+    if (sig)
+    {
+        lastSigAt = now;
+        seen |= sig;
+    }
+    const unsigned long long holdMs = static_cast<unsigned long long>(std::clamp(settings::kShooterYieldHoldS, 0.0f, 1.0f) * 1000.0f + 0.5f);
+    // SAFETY: the phase byte / locomotion mode ALONE for over 10 s while the stance would be forced -- as the only signals (no push,
+    // traversal, move action or vehicle), or (2026-12-30 review) the phase byte as the only thing keeping a yield from ending (moves 0
+    // has no full-body signal, but a yield still waits for phaseClear) -- forced again, and that signal ignored until it clears once (a
+    // byte that means something else here can't hold the stance off for good). Timed from when they became the only reason, not from
+    // the yield's start (a long drive's exit is fine). (Moves 1 / 2: a full-body state over 10 s with a gun in the hands and no move
+    // action -- a long slide? -- is forced again in its middle; the line names it.)
+    const bool bodyOnly = wouldForce && (sig ? !(sig & ~(kFullBody | kLocoMode)) : (now - lastSigAt >= holdMs && !phaseClear && !quietFull));
+    if (bodyOnly)
+    {
+        if (!bodyOnlySince)
+            bodyOnlySince = now;
+    }
+    else
+        bodyOnlySince = 0;
+    if (bodyOnlySince && now - bodyOnlySince > 10000)
+    {
+        quietFull = quietFull || !phaseClear;
+        quietMode = quietMode || (sig & kLocoMode) != 0;
+        if (LineOk(&dropped))
+            BPVR_LOG("shooter stance yield: SAFETY -- phase +0x2CB %d / locomotion mode +0x6D8 %d up alone for %llu ms with nothing running (moves "
+                     "option %d): forced again, ignored until they clear",
+                     phase, mode, now - bodyOnlySince, moves);
+        bodyOnlySince = 0;
+        sig = 0;
+        lastSigAt = 0;
+    }
+    if (!sig && now - lastSigAt >= holdMs && (phaseClear || quietFull))
+    {
+        episode = false;
+        g_on.store(false, std::memory_order_relaxed);
+        Names(seen, seenText, sizeof(seenText));
+        if (LineOk(&dropped))
+            BPVR_LOG("shooter stance yield: ended after %llu ms (%s) -- %s; phase +0x2CB %d, strafe +0x2BC %d; game stance %d, speed level %d%s", now - startAt,
+                     seenText, wouldForce ? "the stance forced again" : "the stance not forced now anyway", phase, strafe,
+                     g_ghGame[0].load(std::memory_order_relaxed), g_ghGame[3].load(std::memory_order_relaxed), dropped ? " (lines dropped before this)" : "");
+        snprintf(settings::gShooterYieldNote, sizeof(settings::gShooterYieldNote), "on; last: %s, %llu ms", seenText, now - startAt);
+        noteState = 3;
+        return;
+    }
+    g_on.store(true, std::memory_order_relaxed);
+}
+} // namespace ghyield
+
 // Our value for input i now, -1 = the game's.
 float MoveStickLength(); // CUSTOM MOVE SPEEDS, below
+bool ProneNow();         // (2026-12-31, PRONE CRAWL: REAL CROUCH's stance read, below)
 int GhForcedValue(int i)
 {
     if (i <= 2)
+    {
+        // SHOOTER STANCE YIELD (2026-12-30): another state is running -- the game's own values (GhApply puts them back, GhOnPush leaves
+        // its pushes alone)
+        if (ghyield::Active())
+            return -1;
+        // (2026-12-31, PRONE CRAWL; user: "shooter stance was blocking the ability to crawl while prone") lying prone: the game's own
+        // values, so its crawl runs; the stance comes back when you get up.
+        if (ProneNow())
+            return -1;
         return GhShooterActive() || CustomAdsActive() ? 1 : -1;
+    }
     // ADS RUN LEVEL (CUSTOM MOVE SPEEDS; 22:0x log: in ADS the game asks for speed level 1, walk, even at full stick --
     // the hip asks 2, run -- so "1 = the run speed" was the walk): the graph gets run while the game asks walk in ADS
     // with the stick past 0.7; the game's logic keeps reading its own walk. (Not with the custom ADS state: the game's
@@ -16614,6 +18735,13 @@ void GdFrame(uintptr_t obj); // GRAPH INPUT DIFF, below
 void GhApply(uintptr_t obj)
 {
     static int logs = 0;
+    // SHOOTER STANCE YIELD (2026-12-30): its signals and its start / end first, so this frame's inputs follow it. The yield's own lines
+    // tell its releases and re-forces: the input lines below stay for the other changes (draw, holster, sprint) and their 200.
+    static bool wasYielding = false;
+    ghyield::Frame();
+    const bool yielding = ghyield::Active();
+    const bool quiet = yielding || wasYielding;
+    wasYielding = yielding;
     for (int i = 0; i < kGhCount; ++i)
     {
         const int f = GhForcedValue(i);
@@ -16626,7 +18754,7 @@ void GhApply(uintptr_t obj)
                 const int game = g_ghGame[i].load(std::memory_order_relaxed);
                 GhSetGraph(obj, i, game);
                 g_ghForced[i].store(false, std::memory_order_relaxed);
-                if (logs++ < 200)
+                if (!quiet && logs++ < 200)
                     BPVR_LOG("shooter stance: input 0x%08X back to the game's %d (game stance %d, speed level %d)", kGhId[i], game, g_ghGame[0].load(),
                              g_ghGame[3].load());
             }
@@ -16639,7 +18767,7 @@ void GhApply(uintptr_t obj)
             if (graph >= 0)
                 g_ghGame[i].store(graph, std::memory_order_relaxed);
             g_ghForced[i].store(true, std::memory_order_relaxed);
-            if (logs++ < 200)
+            if (!quiet && logs++ < 200)
                 BPVR_LOG("shooter stance: input 0x%08X forced to %d (the game's %d)", kGhId[i], f, graph);
         }
         else if (graph != f)
@@ -16653,6 +18781,7 @@ void GhApply(uintptr_t obj)
 // The game's push of a forced input (kinds 0 / 2, before its slot): recorded, then rewritten to ours.
 void GhOnPush(uint32_t id, int kind, uint8_t* frame)
 {
+    ghyield::OnPush(id, kind, frame); // SHOOTER STANCE YIELD (2026-12-30): a hip / traversal push may start a yield before the rewrite
     const int i = GhIndex(id);
     if (i < 0 || (kind == 2) != kGhIsFlag[i])
         return;
@@ -16782,6 +18911,15 @@ std::atomic<uintptr_t> g_statDesc[kStatCount];
 std::atomic<float> g_statLast[kStatCount]; // the game's own values, last read
 std::atomic<int> g_speedScaled{0}, g_speedHipAnswered{0}, g_speedMismatch{0};
 thread_local bool t_speedPending = false;
+// MOVE INERTIA: SPRING (settings::kMoveResponseMult, 2026-12-30; user: "...inertia preventing small precise movements, especially when
+// crouched"). The movement step GRB.exe+3616470 (decompiled 2026-12-30) multiplies its three factors -- speed (the posture stat
+// above), speed-up = stat [GRB.exe+5B5E938], slow-down = stat [GRB.exe+5B5E940], each x the movement table's own -- and hands them
+// to the velocity spring, whose SmoothCD (GRB.exe+AC6CB0) squares its rate. Both stats are 1.0 and read only there (the weapon feel
+// census: from GRB.exe+36165EA / +3616617). This object's reads of them come back x kMoveResponseMult while on foot
+// (moveinertia::ResponseNow); 1 = untouched. Their descriptors come from those globals with the others (MoveSpeedFrame).
+std::atomic<uintptr_t> g_respDesc[2];
+std::atomic<float> g_respLast[2];
+std::atomic<int> g_respScaled{0};
 
 float StatHook(void* self, uintptr_t desc, uintptr_t a3, uintptr_t a4)
 {
@@ -16791,6 +18929,17 @@ float StatHook(void* self, uintptr_t desc, uintptr_t a3, uintptr_t a4)
     // WEAPON FEEL (2026-12-24, weaponfeel.cpp): the game's own stat reads observed -- the weapon's recoil / aim-time stats and the
     // census of every descriptor asked (the value returned is the game's, unchanged).
     weaponfeel::OnStat(desc, r, reinterpret_cast<uintptr_t>(_ReturnAddress()));
+    // MOVE INERTIA: SPRING (2026-12-30): the movement step's speed-up / slow-down stats (another stat for the speed path below).
+    for (int s = 0; s < 2; ++s)
+        if (desc == g_respDesc[s].load(std::memory_order_relaxed))
+        {
+            t_speedPending = false;
+            g_respLast[s].store(r, std::memory_order_relaxed);
+            if (!moveinertia::ResponseNow())
+                return r;
+            g_respScaled.fetch_add(1, std::memory_order_relaxed);
+            return r * std::clamp(settings::kMoveResponseMult, 1.0f, 3.0f);
+        }
     int k = -1;
     for (int i = 0; i < kStatCount; ++i)
         if (desc == g_statDesc[i].load(std::memory_order_relaxed))
@@ -16898,6 +19047,14 @@ void MoveSpeedFrame(uintptr_t obj)
         Read(HostAddr(kStatDescAt[i]), &d);
         g_statDesc[i].store(d, std::memory_order_relaxed);
     }
+    for (int s = 0; s < 2; ++s) // (MOVE INERTIA: SPRING, 2026-12-30: speed-up [GRB.exe+5B5E938], slow-down [GRB.exe+5B5E940])
+    {
+        // (VULKAN HOST, 2026-12-31: the keys translated as the posture stats' above -- vk+63EB178 / +63EB180, read by the twin movement
+        // step vk+36362B0 at vk+363641B / +3636448; HostAddr 0 -- a key the table lacked -- would read nothing: d 0.)
+        uintptr_t d = 0;
+        Read(HostAddr(s ? 0x5B5E940 : 0x5B5E938), &d);
+        g_respDesc[s].store(d, std::memory_order_relaxed);
+    }
     weaponfeel::RefreshDescriptors(); // (WEAPON FEEL, 2026-12-24: the weapon stats' descriptors, read from their globals)
     const uintptr_t mine = reinterpret_cast<uintptr_t>(&g_statVtCopy[1]);
     if (vt == mine)
@@ -16949,6 +19106,13 @@ void MoveSpeedFrame(uintptr_t obj)
 // length by more than 0.01 keeps (or opens again) the window for 2 s more; and every change of the game's speed level
 // between 0 and non-zero is one line with the stick's length, in or out of a window -- the calibration's reading. The
 // frame time of a window's first line is from that frame (lastT reset when a window opens), not the last window's.
+// (2026-12-30, MOVE INERTIA / SHOOTER STANCE YIELD; user: "Can you try and get rid of that?" and "allow other states to take over";
+// the task: "so a test shows the difference") Each frame's line adds the yield (off, or its signals) and the motion-matching move
+// nodes' filters (moveinertia::Describe: flags, the start / stop timer and the turn fade -- R = running, ms left, - = stopped --,
+// the stick length the filter saw). Each window opens with the inertia settings in force and ends with one TIMING line: after a
+// push, how long until the game's speed level, +0x6BC, +0x6C0 and the measured speed (> 0.25 m/s) first moved; after a release,
+// until each was 0 again (< 0.1 m/s = stopped) -- "--" = not within the window (cut short by the next push / release, or 2 s),
+// with the gait, the inertia settings, the turn fades stopped in it and the yield. One A/B: the same nudge with a setting on / off.
 void MoveTraceFrame(uintptr_t obj)
 {
     static bool pushed = false;
@@ -16957,31 +19121,93 @@ void MoveTraceFrame(uintptr_t obj)
     static int lastLevel = -1;
     static const char* what = "";
     static int lines = 0;
+    // (2026-12-30) TIMING: ms after the push / release of each first change (-1 = not yet), the window's stick, gait, yield
+    static double tLevel = -1.0, t6BC = -1.0, t6C0 = -1.0, tSpeed = -1.0;
+    static bool timingOpen = false;
+    static float timingLen = 0.0f;
+    static int timingGait = -1;
+    static unsigned timingYield = 0;
     if (!settings::kLogMovementTrace || settings::gInVehicle || vehicle::Seated())
     {
         pushed = false;
         windowUntil = 0.0;
         lastLevel = -1;
+        timingOpen = false;
         return;
     }
     const float x = g_moveStickX.load(std::memory_order_relaxed), y = g_moveStickY.load(std::memory_order_relaxed);
     const float len = sqrtf(x * x + y * y);
     const double t = NowSeconds();
     const int level = g_ghGame[3].load(std::memory_order_relaxed);
+    float f6bc = 0.0f, f6c0 = 0.0f, f6b0 = 0.0f, f6b4 = 0.0f;
+    if (const uintptr_t d = g_msDriver)
+    {
+        Read(d + 0x6BC, &f6bc);
+        Read(d + 0x6C0, &f6c0);
+        Read(d + 0x6B0, &f6b0);
+        Read(d + 0x6B4, &f6b4);
+    }
+    const float speed = g_msSpeedNow.load(std::memory_order_relaxed);
+    if (ghyield::Active())
+        timingYield |= ghyield::g_signals.load(std::memory_order_relaxed);
+    // The inertia settings in force now (the window's opening line and its TIMING line).
+    auto inertiaText = [](char* out, size_t n) {
+        snprintf(out, n, "holds %s, turn fade %s, response x%.2f", moveinertia::g_holdsOn.load(std::memory_order_relaxed) ? "OFF (0 s)" : "the game's",
+                 settings::kMoveNoTurnFade && GetTickCount64() < moveinertia::g_gateUntil.load(std::memory_order_relaxed) ? "STOPPED" : "the game's",
+                 moveinertia::ResponseNow() ? std::clamp(settings::kMoveResponseMult, 1.0f, 3.0f) : 1.0f);
+    };
+    auto timingLine = [&](const char* how) {
+        timingOpen = false;
+        if (lines >= 40000)
+            return;
+        ++lines;
+        auto ms = [](double v, char* out, size_t n) {
+            if (v < 0.0)
+                snprintf(out, n, "--");
+            else
+                snprintf(out, n, "%.0f ms", v);
+        };
+        char a[24], b[24], c[24], d[24], inertia[96], yield[96];
+        ms(tLevel, a, sizeof(a));
+        ms(t6BC, b, sizeof(b));
+        ms(t6C0, c, sizeof(c));
+        ms(tSpeed, d, sizeof(d));
+        inertiaText(inertia, sizeof(inertia));
+        if (timingYield)
+            ghyield::Names(timingYield, yield, sizeof(yield));
+        else
+            snprintf(yield, sizeof(yield), "%s", settings::ShooterYieldOn() ? "none" : "off");
+        const bool wasPush = what[0] == 'p';
+        BPVR_LOG("movement trace: TIMING %s (stick %.2f, gait %d): speed level %s %s, +0x6BC %s %s, +0x6C0 %s %s, measured %s %s%s; %s, %d turn fade(s) "
+                 "stopped; yield %s",
+                 what, timingLen, timingGait, wasPush ? "on" : "0", a, wasPush ? "on" : "0", b, wasPush ? "on" : "0", c, wasPush ? "moving (> 0.25 m/s)" : "stopped (< 0.1 m/s)",
+                 d, how, inertia, moveinertia::g_fadesStopped.exchange(0), yield);
+    };
     const bool push = !pushed && len > 0.10f, release = pushed && len < 0.08f;
     if (push || release)
     {
+        if (timingOpen)
+            timingLine(" -- cut short by this one");
         pushed = push;
         windowFrom = t;
         windowUntil = t + 2.0;
         lastT = t; // (the first line's frame time: 0, not the time since the last window)
         lenAtHold = len;
         what = push ? "push" : "release";
+        tLevel = t6BC = t6C0 = tSpeed = -1.0;
+        timingOpen = true;
+        timingLen = push ? len : timingLen; // (a release's: the push it ends)
+        timingGait = -1;
+        timingYield = ghyield::Active() ? ghyield::g_signals.load(std::memory_order_relaxed) : 0u;
+        moveinertia::g_fadesStopped.store(0, std::memory_order_relaxed);
         if (lines < 40000)
         {
             ++lines;
-            BPVR_LOG("movement trace: stick %s (%.2f %.2f, length %.2f) -- each frame for 2 s%s", push ? "PUSHED past 0.10" : "RELEASED under 0.08", x, y, len,
-                     push ? " (longer while the stick moves and the speed level is 0)" : "");
+            char inertia[96], mm[400];
+            inertiaText(inertia, sizeof(inertia));
+            moveinertia::Describe(mm, sizeof(mm));
+            BPVR_LOG("movement trace: stick %s (%.2f %.2f, length %.2f) -- each frame for 2 s%s; %s; move nodes: %s", push ? "PUSHED past 0.10" : "RELEASED under 0.08",
+                     x, y, len, push ? " (longer while the stick moves and the speed level is 0)" : "", inertia, mm);
         }
     }
     else if (pushed && level == 0 && fabsf(len - lenAtHold) > 0.01f) // (a slow sweep: held open)
@@ -16990,6 +19216,37 @@ void MoveTraceFrame(uintptr_t obj)
             lastT = t; // (opened again: its first line's frame time from here)
         lenAtHold = len;
         windowUntil = t + 2.0;
+    }
+    // TIMING: each frame of the window (in or out of the line budget), the first frame of each change.
+    if (timingOpen)
+    {
+        const double ms = (t - windowFrom) * 1000.0;
+        if (pushed)
+        {
+            if (tLevel < 0.0 && level > 0)
+                tLevel = ms;
+            if (t6BC < 0.0 && f6bc > 0.01f)
+                t6BC = ms;
+            if (t6C0 < 0.0 && f6c0 > 0.01f)
+                t6C0 = ms;
+            if (tSpeed < 0.0 && speed > 0.25f)
+                tSpeed = ms;
+        }
+        else
+        {
+            if (tLevel < 0.0 && level == 0)
+                tLevel = ms;
+            if (t6BC < 0.0 && f6bc <= 0.01f)
+                t6BC = ms;
+            if (t6C0 < 0.0 && f6c0 <= 0.01f)
+                t6C0 = ms;
+            if (tSpeed < 0.0 && speed < 0.1f)
+                tSpeed = ms;
+        }
+        if (tLevel >= 0.0 && t6BC >= 0.0 && t6C0 >= 0.0 && tSpeed >= 0.0)
+            timingLine("");
+        else if (t >= windowUntil)
+            timingLine(" -- window over");
     }
     if (level >= 0 && lastLevel >= 0 && (level == 0) != (lastLevel == 0) && lines < 40000)
     {
@@ -17019,23 +19276,26 @@ void MoveTraceFrame(uintptr_t obj)
         reinterpret_cast<ReadFn>(cell)(obj, id, &v);
         return static_cast<int>(v);
     };
-    float f6bc = 0.0f, f6c0 = 0.0f, f6b0 = 0.0f, f6b4 = 0.0f;
-    if (const uintptr_t d = g_msDriver)
-    {
-        Read(d + 0x6BC, &f6bc);
-        Read(d + 0x6C0, &f6c0);
-        Read(d + 0x6B0, &f6b0);
-        Read(d + 0x6B4, &f6b4);
-    }
     uint32_t raw6b0 = 0;
     memcpy(&raw6b0, &f6b0, sizeof(raw6b0));
     const double dt = lastT > 0.0 ? (t - lastT) * 1000.0 : 0.0;
     lastT = t;
+    const int graphLevel = graphVar(0x6C7B0D3C), gait = graphVar(0x8ACFFE95);
+    if (timingOpen && gait >= 0)
+        timingGait = gait;
+    // (2026-12-30) the yield and the move nodes' filters, this frame
+    char yield[96], mm[400];
+    if (ghyield::Active())
+        ghyield::Names(ghyield::g_signals.load(std::memory_order_relaxed), yield, sizeof(yield));
+    else
+        snprintf(yield, sizeof(yield), "%s", settings::ShooterYieldOn() ? "off" : "-");
+    moveinertia::Describe(mm, sizeof(mm));
     BPVR_LOG("movement trace: +%.0f ms after the %s (frame %.1f ms): stick %.2f %.2f |%.2f| level game %d graph %d, gait %d, stance %d; +0x6BC %.3f "
-             "+0x6C0 %.3f +0x6B0 %.3f (%08X) +0x6B4 %.3f; measured %.2f m/s; move x%.2f%s",
-             (t - windowFrom) * 1000.0, what, dt, x, y, len, g_ghGame[3].load(std::memory_order_relaxed), graphVar(0x6C7B0D3C), graphVar(0x8ACFFE95),
-             g_ghGame[0].load(std::memory_order_relaxed), f6bc, f6c0, f6b0, raw6b0, f6b4, g_msSpeedNow.load(std::memory_order_relaxed),
-             g_moveMult.load(std::memory_order_relaxed), CustomAdsActive() ? " (custom ADS)" : g_adsWant[0].load(std::memory_order_relaxed) == 1 ? " (game ADS)" : "");
+             "+0x6C0 %.3f +0x6B0 %.3f (%08X) +0x6B4 %.3f; measured %.2f m/s; move x%.2f%s; yield %s (phase +0x2CB %d); move nodes: %s",
+             (t - windowFrom) * 1000.0, what, dt, x, y, len, g_ghGame[3].load(std::memory_order_relaxed), graphLevel, gait,
+             g_ghGame[0].load(std::memory_order_relaxed), f6bc, f6c0, f6b0, raw6b0, f6b4, speed,
+             g_moveMult.load(std::memory_order_relaxed), CustomAdsActive() ? " (custom ADS)" : g_adsWant[0].load(std::memory_order_relaxed) == 1 ? " (game ADS)" : "",
+             yield, ghyield::g_phase.load(std::memory_order_relaxed), mm);
 }
 
 // REAL CROUCH (settings::kRealCrouch; 2026-12-15 batch 2, plan scratchpad inv2/crouch.txt section 2 with the review's C1-C11):
@@ -17076,6 +19336,13 @@ int StanceRead(uintptr_t cell, uintptr_t obj)
 }
 } // namespace realcrouch
 
+// (2026-12-31, PRONE CRAWL) the game's stance read in the last 0.5 s (RealCrouchGaitFrame, each frame) is prone.
+bool ProneNow()
+{
+    return realcrouch::g_gait.load(std::memory_order_relaxed) == 2 &&
+           GetTickCount64() - realcrouch::g_gaitTick.load(std::memory_order_relaxed) < 500;
+}
+
 // FULL-ANIMATION ACTION KINDS (actionwatch's NEW / + lines, 2026-12-15 batch 3): the game's state when a class starts -- the
 // stance (REAL CROUCH's gait: Head Bone + Real crouch only, else -1), the SHOOTER STANCE inputs (aim stance 2 hip / 1 ADS / 0
 // other, speed level 0 idle .. 3 sprint), the live gun, the vehicle phase and the menu page.
@@ -17095,7 +19362,9 @@ void RealCrouchGaitFrame(uintptr_t obj)
     // original slot, once a frame; wrist.md "Stance, movement, aim". RealCrouchIk's own use stays behind kRealCrouch.)
     const bool wristStatus = settings::kVrHud && settings::kVrHudWrist && settings::kVrHudWristPageOn[1] && settings::kHeadBoneView &&
                              settings::FirstPersonFeatures();
-    if (!(settings::kRealCrouch && settings::kHeadBoneView && settings::kHeadBoneIk && settings::FirstPersonFeatures()) && !wristStatus)
+    // (2026-12-31, PRONE CRAWL: also for the Shooter Stance, which lets go while prone -- ProneNow)
+    if (!(settings::kRealCrouch && settings::kHeadBoneView && settings::kHeadBoneIk && settings::FirstPersonFeatures()) && !wristStatus &&
+        !settings::ShooterStanceOn())
         return;
     const uintptr_t cell = g_sigOrigCell[3];
     static int logs = 0;
@@ -17171,11 +19440,14 @@ void GhDescribe(char* out, size_t n, uintptr_t obj)
         return;
     out += head;
     n -= static_cast<size_t>(head);
-    snprintf(out, n, "move x%.2f (stick %.2f %.2f, %s; game stats stand %.3f crouch %.3f prone %.3f sprint %.3f ADS %.3f; scaled %d, speed factor "
+    // (2026-12-30, MOVE INERTIA: SPRING -- the speed-up / slow-down stats as the game gave them, and how many reads were scaled)
+    snprintf(out, n, "move x%.2f (stick %.2f %.2f, %s; game stats stand %.3f crouch %.3f prone %.3f sprint %.3f ADS %.3f speed-up %.3f slow-down %.3f "
+                     "(x%.2f: %d); scaled %d, speed factor "
                      "told hip %d, not it %d); shooter stance %d: graph stance %d flags %d %d, game's %d %d %d level %d, re-set %d; GetStance calls "
                      "(answered/all by GRB.exe+ call, %.2f ms finding them):%s",
              g_moveMult.load(), g_moveStickX.load(), g_moveStickY.load(), CustomAdsActive() ? "custom ADS" : g_adsWant[0].load() == 1 ? "ADS" : "default", g_statLast[0].load(),
-             g_statLast[1].load(), g_statLast[2].load(), g_statLast[3].load(), g_statLast[4].load(), g_speedScaled.exchange(0),
+             g_statLast[1].load(), g_statLast[2].load(), g_statLast[3].load(), g_statLast[4].load(), g_respLast[0].load(), g_respLast[1].load(),
+             moveinertia::ResponseNow() ? std::clamp(settings::kMoveResponseMult, 1.0f, 3.0f) : 1.0f, g_respScaled.exchange(0), g_speedScaled.exchange(0),
              g_speedHipAnswered.exchange(0), g_speedMismatch.exchange(0), GhShooterActive() ? 1 : 0, GhGraphValue(obj, 0), GhGraphValue(obj, 1),
              GhGraphValue(obj, 2), g_ghGame[0].load(), g_ghGame[1].load(), g_ghGame[2].load(), g_ghGame[3].load(), g_ghResets.exchange(0), walkMs, sites);
 }
@@ -20511,6 +22783,83 @@ void LearnAnimHands(IkShared& s, const std::vector<float>& raw, int count)
         const int gb = s.gunDriveBone;
         const Xf gun = XfOf(&animModel[8 * static_cast<size_t>(gb)], &animModel[8 * static_cast<size_t>(gb) + 4]);
         const Xf gunInv = XfInv(gun);
+        // OFF HAND: THE GAME'S EXACT GRIP (2026-12-29; user: "can you double check the secondary hand placement? It doesn't seem to
+        // be quite correct"). The off hand was learnt in the gun's frame on EVERY frame -- sprinting, vaulting, reloading, items,
+        // the gun lowered: its rotation drifted with whatever the game's left hand was doing -- and then its PALM was put on
+        // wb-HandLeft (a 2026-12-10 fix from when the learning ran before the game's own hand IK). Now the off hand is also learnt in
+        // wb-HandLeft's own frame, only while the game's hand is on it (Prop palm or wrist within 6 cm), and with
+        // kOffHandGameGrip placed from that: the game's exact grip, following the bone (foregrips, moved attachments). Logged
+        // every 15 s (60 lines): the share of frames on the grip and the palm / wrist distances, so the game's convention shows.
+        {
+            const int offSide = 1 - s.weaponSide;
+            const int hb = offSide >= 0 && offSide < 2 ? s.hand[offSide] : -1;
+            const int palm = offSide ? s.prop : s.propLeft;
+            static unsigned long long nextLog = 0;
+            static unsigned frames = 0, onFrames = 0;
+            static double palmSum = 0.0, wristSum = 0.0;
+            static int logs = 0;
+            if (s.gunHandLeftValid && hb >= 0 && hb < count)
+            {
+                const Xf hl = XfMul(gun, XfOf(s.gunHandLeft, s.gunHandLeft + 3));
+                const float* wp = &animModel[8 * static_cast<size_t>(hb)];
+                auto dist = [&](const float* p) {
+                    const float d[3] = {p[0] - hl.p[0], p[1] - hl.p[1], p[2] - hl.p[2]};
+                    return std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                };
+                const float dWrist = dist(wp);
+                const float dPalm = palm >= 0 && palm < count ? dist(&animModel[8 * static_cast<size_t>(palm)]) : dWrist;
+                ++frames;
+                if (std::min(dPalm, dWrist) < 0.06f)
+                {
+                    ++onFrames;
+                    palmSum += dPalm;
+                    wristSum += dWrist;
+                    const Xf rel = XfMul(XfInv(hl), XfOf(wp, wp + 4));
+                    float* r = s.offRelHL;
+                    if (!s.offRelHLValid)
+                    {
+                        memcpy(r, rel.p, sizeof(rel.p));
+                        memcpy(r + 3, rel.q, sizeof(rel.q));
+                        s.offRelHLValid = true;
+                    }
+                    else
+                    {
+                        float q[4];
+                        memcpy(q, rel.q, sizeof(q));
+                        if (q[0] * r[3] + q[1] * r[4] + q[2] * r[5] + q[3] * r[6] < 0.0f)
+                            for (float& c : q)
+                                c = -c;
+                        for (int k = 0; k < 3; ++k)
+                            r[k] += (rel.p[k] - r[k]) * 0.25f;
+                        for (int k = 0; k < 4; ++k)
+                            r[3 + k] += (q[k] - r[3 + k]) * 0.25f;
+                        NormalizeQuat(r + 3);
+                    }
+                }
+            }
+            const unsigned long long now = GetTickCount64();
+            if (now >= nextLog)
+            {
+                nextLog = now + 15000;
+                if (frames && logs < 60)
+                {
+                    ++logs;
+                    const float* r = s.offRelHL;
+                    const float ang = 2.0f * std::acos(std::min(1.0f, std::fabs(r[6]))) * 57.29578f;
+                    BPVR_LOG("off hand grip: the game's %s hand on wb-HandLeft in %u of %u frames (15 s); there its palm %.1f cm / wrist %.1f cm from "
+                             "it; learnt wrist in wb-HandLeft's frame %+.1f %+.1f %+.1f cm, turned %.0f deg from it%s",
+                             offSide ? "right" : "left", onFrames, frames, onFrames ? palmSum / onFrames * 100.0 : -1.0,
+                             onFrames ? wristSum / onFrames * 100.0 : -1.0, r[0] * 100.0f, r[1] * 100.0f, r[2] * 100.0f, ang,
+                             s.offRelHLValid ? (settings::kOffHandGameGrip ? " (placed from it)" : " (not used: the palm-on-the-grip placement)")
+                                             : " (not learnt yet: the palm-on-the-grip placement)");
+                }
+                snprintf(settings::gOffHandGripNote, sizeof(settings::gOffHandGripNote), "%s; on the grip %u%% (15 s)",
+                         !s.offRelHLValid ? "not learnt yet" : settings::kOffHandGameGrip ? "the game's grip" : "palm on wb-HandLeft",
+                         frames ? onFrames * 100u / frames : 0u);
+                frames = onFrames = 0;
+                palmSum = wristSum = 0.0;
+            }
+        }
         for (int side = 0; side < 2; ++side)
         {
             const int hb = s.hand[side];
@@ -23795,7 +26144,11 @@ void ApplyPoseEdits(int point)
                 // rotation, but placed so its PALM (Prop_LeftHand / Prop_RightHand) sits on the gun's wb-HandLeft, not its
                 // wrist bone.
                 const int palm = side ? s.prop : s.propLeft;
-                if (side != s.weaponSide && s.gunHandLeftValid && palm >= 0 && palm < h.count && s.parents[palm] == s.hand[side])
+                // (2026-12-29, OFF HAND: THE GAME'S EXACT GRIP, LearnAnimHands) learnt on wb-HandLeft while the game's hand held it:
+                // placed from that bone (position and rotation), no palm rule
+                if (side != s.weaponSide && settings::kOffHandGameGrip && s.gunHandLeftValid && s.offRelHLValid)
+                    hand = XfMul(XfMul(root, XfOf(s.gunHandLeft, s.gunHandLeft + 3)), XfOf(s.offRelHL, s.offRelHL + 3));
+                else if (side != s.weaponSide && s.gunHandLeftValid && palm >= 0 && palm < h.count && s.parents[palm] == s.hand[side])
                 {
                     float sock[3], palmOff[3];
                     QuatRotate(root.q, s.gunHandLeft, sock);
@@ -23956,6 +26309,21 @@ void ApplyPoseEdits(int point)
             }
             if (!basis(rt, up, chestQ))
                 memcpy(chestQ, q, sizeof(chestQ));
+        }
+        // CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace; user: "add an option to place that screen and the phone onto our chest as a
+        // flip down atak"): the chest mount -- the hinge "Chest ATAK: right / down / forward" from the chest bone (the "Left / Right
+        // chest" slots' anchor) in the same chest frame, so the screen and the phone sit on the character's chest and turn and lean
+        // with it -- for BodySlotsFrame (the screen's pose, its boxes) and PhoneDrivePoint6 (the phone) after this point. Chest mode
+        // only (a read of this frame's pose, nothing written).
+        if (settings::kVrHudWristPlace == 1 && s.chest > 0 && s.chest < h.count)
+        {
+            const float off[3] = {settings::kVrHudChestCm[0] * 0.01f, settings::kVrHudChestCm[2] * 0.01f, -settings::kVrHudChestCm[1] * 0.01f};
+            float r[3];
+            QuatRotate(chestQ, off, r);
+            for (int k = 0; k < 3; ++k)
+                s.chestMountP[k] = at(s.chest)[k] + r[k];
+            memcpy(s.chestMountQ, chestQ, sizeof(s.chestMountQ));
+            s.chestMountTick = GetTickCount64();
         }
         if (s.upLeg[0] > 0 && s.upLeg[1] > 0 && s.upLeg[0] < h.count && s.upLeg[1] < h.count)
         {
@@ -26260,6 +28628,21 @@ void PhoneDrivePoint6()
             holder = XfMul(holder, XfOf(s.forearmD[side], s.forearmD[side] + 3));
         target = XfMul(holder, XfOf(req.off, req.offQ));
     }
+    else if (req.mode == phonewatch::kDriveChest)
+    {
+        // CHEST ATAK (2026-12-30; settings.h kVrHudWristPlace; user: "add an option to place that screen and the phone onto our chest as
+        // a flip down atak"): the chest mount placed at this same point 6 (ApplyPoseEdits' BODY SLOTS block, just before: the hinge in
+        // the chest's frame, character frame) x the chest screen at its flip angle now (vrhud::ChestScreenOffset -- the one formula
+        // vrhud places the screen with -- OpenVR -> rig axes as PanelGrabBox) x the request's offset: the phone calibration in the
+        // screen's own frame (phonewatch.cpp PhoneCalibration). So the phone holds the chest screen and flips with it, as on the wrist.
+        const unsigned long long now = GetTickCount64();
+        if (!s.chestMountTick || (now > s.chestMountTick && now - s.chestMountTick > 250))
+            return;
+        float op[3], oq[4], pr[3], qr[4];
+        vrhud::ChestScreenOffset(s.chestFlipDeg, op, oq, nullptr, nullptr);
+        vrhud::OpenVrToRig(op, oq, pr, qr);
+        target = XfMul(XfMul(XfOf(s.chestMountP, s.chestMountQ), XfOf(pr, qr)), XfOf(req.off, req.offQ));
+    }
     else
         return;
     // (another bone still saved -- the selection changed between a point 6 and its callback: that one back first)
@@ -26583,8 +28966,8 @@ uintptr_t HookedPoint(void* o, void* a, void* b, void* c)
         AttachApply();        // MOVABLE ATTACHMENTS
         MechApply();          // RELOAD MECHANICS (2026-12-24)
         // PHONE RIDES THE FOREARM (2026-12-23): the off side's forearm-twist holder for the phone drive below and vrhud's screen
-        // (off: a few setting reads)
-        if (P == kLastEditPoint && settings::kPhoneForearmTwist && settings::FirstPersonFeatures() &&
+        // (off: a few setting reads). (2026-12-30, CHEST ATAK: not while they are worn on the chest -- nothing uses it there)
+        if (P == kLastEditPoint && settings::kPhoneForearmTwist && settings::kVrHudWristPlace != 1 && settings::FirstPersonFeatures() &&
             ((settings::kVrHud && settings::kVrHudWrist) || phonewatch::DriveActive()))
             ForearmTwistPoint6();
         // PHONE WATCH / HAND ITEM BROWSER (2026-12-19): a hand item's bone, after every edit of ours (off: one atomic read)
@@ -31092,7 +33475,13 @@ void GameFrame()
     {
         const GateInputs gate = ReadGate();
         if (!IsPlayerCameraActive(gate) || BackMenuOpen())
+        {
             mode = 2;
+            // MOVE INERTIA (2026-12-30): no player camera (a cutscene) or the back menu -- SHOULDER SIDE doesn't run, so the move
+            // nodes get the game's constants back here and the spring multiplier stops.
+            std::lock_guard<std::mutex> lock(g_ikMutex);
+            moveinertia::Frame(false);
+        }
         else
         {
             mode = 1;

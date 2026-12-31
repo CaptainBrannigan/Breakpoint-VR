@@ -19,6 +19,9 @@ bool InstallFrameCallback(); // once, after the build check
 void OnPresent();
 // Present thread: the stamp for the frame being presented now. False while stereo isn't running (or loading).
 bool StampForPresent(vr::FrameStamp* out);
+// AER PRESENT CHECK (2026-12-30): the present thread, once a present after StampForPresent (both hosts) -- which frame update the
+// scene renderer was last set up for, against the host's render pose lag (settings::RenderPoseLagFrames). Log only, every 10 s in AER.
+void CheckAerPresent();
 // RENDER-TIME POSITION PROBE (stereo.cpp): a render thread, at a G-buffer pass.
 void OnGBufferPass();
 // CAMERA STEER (settings::kCameraFollowsHead): the virtual right stick that turns the game camera to the head; false =
@@ -78,6 +81,9 @@ bool NewestHandRel(bool valid[2], double rel[2][3], float rot[2][4]);
 bool HeadIkNewest(float delta[3], float pivot[3], float* predicted, bool* newer);
 // The two eye views while stereo is set up (main = the game's own, second = ours); false when it isn't.
 bool Views(uintptr_t* main, uintptr_t* second);
+// SCOPE RENDER IN THE VULKAN HOST (2026-12-30): vkhost.cpp, right after the game's window present: our scope output made between frames when
+// the frame callback asked for it (every swapchain is presented each frame -- one made mid-frame crashed the game's submit).
+void OnFrameEndVk();
 // AER FRAME EYE (2026-12-17, hudeye.cpp's AER eye check): the eye the latest frame callback set the main view up for in
 // alternating eye (0 left, 1 right), -1 when not alternating or that callback is over 250 ms old. Any thread.
 int AerFrameEye();

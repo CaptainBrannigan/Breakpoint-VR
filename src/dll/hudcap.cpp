@@ -14,6 +14,9 @@
 //  - the Present thread (OnPresent): the immediate context's resolve / copy / ClearView into the shared texture (its keyed
 //    mutex), g_frame published under g_frameMutex, notes, logs, the release after 5 s off.
 //  - vrhud.cpp's thread: Want / WheelOpen / LatestFrame (atomics, g_frameMutex).
+//  - (2026-12-31, VULKAN HUD CAPTURE; user: "Port it") GRB_vulkan.exe: none of the Direct3D 11 entry points run; vkhudcap.cpp's
+//    recording call-outs call VkHudDraw / VkPlan / VkNotePass (thread-local runs, g_matchMutex / g_pubMutex / the leaf
+//    g_vkPrevMutex, g_vkMapMutex) and its present detour VkPresent / VkPublish (g_frameMutex) -- the section near the file's end.
 
 #include "hudcap.h"
 
@@ -1635,46 +1638,88 @@ bool MakeShared(ID3D11Device* dev)
     return true;
 }
 
-// The page dots (or the RB menu's amber bar) and the grab border, as vrhud's old composed panel had them: ClearView rects.
-void Decorate(ID3D11DeviceContext1* c1, ID3D11RenderTargetView* rtv, int page, int decor)
+// The page dots (or the RB menu's amber bar) and the grab border, as vrhud's old composed panel had them.
+// (2026-12-31, VULKAN HUD CAPTURE; user: "Port it") The geometry and colours are worked out once here, for both hosts: Decorate
+// (Direct3D 11: ClearView) and hudcap.h DecorRects (vkhudcap.cpp: vkCmdClearAttachments, coordinates doubled) -- so the two can
+// never drift. grp[i] = the ClearView call rect i belongs to (Decorate's calls, in order: the bar; or the off dots, then the
+// current dot; then the four border edges), so Decorate issues exactly the calls it always did. 37 rects at most.
+constexpr int kDecorMax = 37;
+int DecorRectsGrouped(int page, unsigned decor, DecorRect* out, int* grp, int max)
 {
-    if (!c1 || !rtv)
-        return;
-    const int pageAt = decor & 0xFF, pageCount = (decor >> 8) & 0xFF, border = (decor >> 16) & 0xFF;
+    int n = 0, g = 0;
+    auto put = [&](int l, int t, int r, int b, const float* rgb) {
+        if (n >= max)
+            return;
+        out[n].l = l;
+        out[n].t = t;
+        out[n].r = r;
+        out[n].b = b;
+        out[n].rgb[0] = rgb[0];
+        out[n].rgb[1] = rgb[1];
+        out[n].rgb[2] = rgb[2];
+        grp[n] = g;
+        ++n;
+    };
+    const int pageAt = static_cast<int>(decor & 0xFF), pageCount = static_cast<int>((decor >> 8) & 0xFF), border = static_cast<int>((decor >> 16) & 0xFF);
     const int dy = kPanelH - kMargin - kDots / 2 - 4;
     if (page == kPageWheel || page == kPageLoot) // (2026-12-23: the pop-ups -- the RB menu, the loot popup -- the amber bar)
     {
-        const float amber[4] = {1.0f, 176.0f / 255.0f, 32.0f / 255.0f, 1.0f};
-        const D3D11_RECT bar{kPanelW / 2 - 60, dy, kPanelW / 2 + 60, dy + 8};
-        c1->ClearView(rtv, amber, &bar, 1);
+        const float amber[3] = {1.0f, 176.0f / 255.0f, 32.0f / 255.0f};
+        put(kPanelW / 2 - 60, dy, kPanelW / 2 + 60, dy + 8, amber);
+        ++g;
     }
     else if (pageCount > 1)
     {
         const int span = 18, x0 = kPanelW / 2 - (pageCount * span) / 2;
-        const float on[4] = {235.0f / 255.0f, 238.0f / 255.0f, 242.0f / 255.0f, 1.0f}, off[4] = {70.0f / 255.0f, 74.0f / 255.0f, 80.0f / 255.0f, 1.0f};
-        D3D11_RECT dots[32];
-        UINT n = 0;
-        for (int k = 0; k < pageCount && n < 32; ++k)
+        const float on[3] = {235.0f / 255.0f, 238.0f / 255.0f, 242.0f / 255.0f}, off[3] = {70.0f / 255.0f, 74.0f / 255.0f, 80.0f / 255.0f};
+        int dots = 0;
+        for (int k = 0; k < pageCount && dots < 32; ++k)
             if (k != pageAt)
-                dots[n++] = D3D11_RECT{x0 + k * span + 5, dy, x0 + k * span + 13, dy + 8};
-        if (n)
-            c1->ClearView(rtv, off, dots, n);
+            {
+                put(x0 + k * span + 5, dy, x0 + k * span + 13, dy + 8, off);
+                ++dots;
+            }
+        if (dots)
+            ++g;
         if (pageAt >= 0 && pageAt < pageCount)
         {
-            const D3D11_RECT cur{x0 + pageAt * span + 5, dy, x0 + pageAt * span + 13, dy + 8};
-            c1->ClearView(rtv, on, &cur, 1);
+            put(x0 + pageAt * span + 5, dy, x0 + pageAt * span + 13, dy + 8, on);
+            ++g;
         }
     }
     if (border > 0)
     {
-        static const float colours[5][4] = {{0, 0, 0, 1},
-                                            {1.0f, 176.0f / 255.0f, 32.0f / 255.0f, 1.0f},
-                                            {70.0f / 255.0f, 230.0f / 255.0f, 90.0f / 255.0f, 1.0f},
-                                            {80.0f / 255.0f, 160.0f / 255.0f, 1.0f, 1.0f},
-                                            {90.0f / 255.0f, 94.0f / 255.0f, 100.0f / 255.0f, 1.0f}};
+        static const float colours[5][3] = {{0, 0, 0},
+                                            {1.0f, 176.0f / 255.0f, 32.0f / 255.0f},
+                                            {70.0f / 255.0f, 230.0f / 255.0f, 90.0f / 255.0f},
+                                            {80.0f / 255.0f, 160.0f / 255.0f, 1.0f},
+                                            {90.0f / 255.0f, 94.0f / 255.0f, 100.0f / 255.0f}};
         const int b = std::clamp(border, 1, 4), t = border == 4 ? 2 : 6;
-        const D3D11_RECT edges[4] = {{0, 0, kPanelW, t}, {0, kPanelH - t, kPanelW, kPanelH}, {0, t, t, kPanelH - t}, {kPanelW - t, t, kPanelW, kPanelH - t}};
-        c1->ClearView(rtv, colours[b], edges, 4);
+        put(0, 0, kPanelW, t, colours[b]);
+        put(0, kPanelH - t, kPanelW, kPanelH, colours[b]);
+        put(0, t, t, kPanelH - t, colours[b]);
+        put(kPanelW - t, t, kPanelW, kPanelH - t, colours[b]);
+        ++g;
+    }
+    return n;
+}
+void Decorate(ID3D11DeviceContext1* c1, ID3D11RenderTargetView* rtv, int page, int decor)
+{
+    if (!c1 || !rtv)
+        return;
+    // (2026-12-31, VULKAN HUD CAPTURE: DecorRectsGrouped's rects, one ClearView per group -- the same calls, in the same order)
+    DecorRect r[kDecorMax];
+    int grp[kDecorMax];
+    const int n = DecorRectsGrouped(page, static_cast<unsigned>(decor), r, grp, kDecorMax);
+    for (int i = 0; i < n;)
+    {
+        D3D11_RECT rects[kDecorMax];
+        UINT m = 0;
+        const int g = grp[i];
+        const float colour[4] = {r[i].rgb[0], r[i].rgb[1], r[i].rgb[2], 1.0f};
+        for (; i < n && grp[i] == g; ++i)
+            rects[m++] = D3D11_RECT{r[i].l, r[i].t, r[i].r, r[i].b};
+        c1->ClearView(rtv, colour, rects, m);
     }
 }
 
@@ -1776,6 +1821,114 @@ void ReleaseAll()
         for (bool& b : g_pageRectOk)
             b = false;
     }
+    g_resetGame.store(true, std::memory_order_relaxed);
+}
+
+// ================================================================ VULKAN HUD CAPTURE (2026-12-31; user: "Port it")
+// The Vulkan host's half (hudcap.h VkHudDraw / VkPlan / VkNotePass / VkPresent / VkPublish; analysis\vulkan\hudcap_design.md 3.x),
+// on the same game side as Direct3D 11's. What can't carry over: there the game DISCARD-renames every HUD vertex / index buffer
+// onto pooled VkBuffers each frame (a new handle every frame, handed to other elements 2 presents later), so the run -> element
+// learning (VbEntry, LearnReq, Answer, FindBufferPath) never runs -- a run is matched by its draw steps alone, every frame.
+// LOCKS: g_vkPrevMutex and g_vkMapMutex are leaves, never held with each other or with g_pubMutex / g_matchMutex / g_frameMutex.
+constexpr int kVkSs = 2; // the Vulkan panel image is kVkSs x the panel each way (2x2 supersampling, averaged by the hand-off blit)
+constexpr unsigned long long kVkDumpAfterMs = 20000;
+// the run -> element memory for the next frame's prediction (VkPlan writes it, VkHudDraw reads one entry at a run's first draw):
+// the matched core per run index of the last planned HUD command buffer, 0 = unmatched / ambiguous
+std::mutex g_vkPrevMutex;
+std::vector<uintptr_t> g_vkPrev;
+// the freshness test (VkNotePass -> VkPresent): (epoch << 32) | (page + 1) of the last redraw recorded, 0 = none. One word, so a
+// page and its epoch are always read together.
+std::atomic<unsigned long long> g_vkPass{0};
+// the last plan's mapping and matched-run count (the note / the 10 s log only)
+std::mutex g_vkMapMutex;
+VkMap g_vkLastMap;
+std::atomic<int> g_vkLastMatched{0};
+std::atomic<bool> g_vkDumped{false};
+std::atomic<long long> g_vkPredHidden{0}, g_vkPlans{0}, g_vkRunsMatched{0}, g_vkRunsAmbiguous{0}, g_vkRunsUnmatched{0}, g_vkRepeats{0},
+    g_vkMembers{0}, g_vkPasses{0}, g_vkMapFails{0}, g_vkNoRect{0}, g_vkLateRuns{0}, g_vkRunsKept{0};
+
+// The run being recorded (per recording thread): first-draw matching as OnHudDraw's probe, plus the prediction.
+struct VkRun
+{
+    uint64_t cb = 0;
+    unsigned run = 0;
+    bool valid = false, dead = false; // dead: not followed (its first draw wasn't k 0 here)
+    std::shared_ptr<const MatchSet> match;
+    uint64_t cand = 0;
+    bool probe = false, firstHid = false;
+    uintptr_t pred = 0; // the core VkPlan matched to this run index last time (0: not known)
+};
+thread_local VkRun t_vkRun;
+
+// "#g/i" for a published element (LabelOf's, for an Elem).
+void LabelOfId(int group, int idx, char* out, size_t n)
+{
+    if (group < 0)
+        snprintf(out, n, "#H/%d", idx);
+    else if (group == kPhxGroup)
+        snprintf(out, n, "#P/%d", idx);
+    else
+        snprintf(out, n, "#%d/%d", group, idx);
+}
+
+// MakeMapping for the Vulkan panel: the content area at 2x (x0 = y0 = 16, 2016 x 1076: Direct3D 11's 8 / 1008 x 538 doubled, the
+// 22-px dot strip doubled), s held under the device's viewport limits -- shrunk by 0.9 until they hold (40 tries), else no mapping.
+// (Direct3D 11's MakeMapping, with its own bounds, is unchanged.)
+bool MakeMappingVk(const float rect[4], unsigned uiW, unsigned uiH, const VkLimits& lim, VkMap* m)
+{
+    const float rw = rect[2] - rect[0], rh = rect[3] - rect[1];
+    if (!(rw >= 2.0f) || !(rh >= 2.0f) || !uiW || !uiH)
+        return false;
+    const int x0 = kMargin * kVkSs, y0 = kMargin * kVkSs;
+    const int cwi = kPanelW * kVkSs - 2 * x0, chi = kPanelH * kVkSs - 2 * y0 - kDots * kVkSs;
+    const float cw = static_cast<float>(cwi), ch = static_cast<float>(chi);
+    float s = std::clamp(std::min(cw / rw, ch / rh), kMinScale * kVkSs, kMaxScale * kVkSs);
+    for (int tries = 0; tries < 40; ++tries, s *= 0.9f)
+    {
+        const float ox = static_cast<float>(x0) + 0.5f * (cw - rw * s), oy = static_cast<float>(y0) + 0.5f * (ch - rh * s);
+        const float vx = ox - rect[0] * s, vy = oy - rect[1] * s, vw = static_cast<float>(uiW) * s, vh = static_cast<float>(uiH) * s;
+        if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vw) || !std::isfinite(vh))
+            return false;
+        if (vw > lim.maxW || vh > lim.maxH || vx < lim.boundsMin || vy < lim.boundsMin || vx + vw > lim.boundsMax || vy + vh > lim.boundsMax)
+            continue;
+        m->s = s;
+        m->vx = vx;
+        m->vy = vy;
+        m->vw = vw;
+        m->vh = vh;
+        m->sc[0] = x0;
+        m->sc[1] = y0;
+        m->sc[2] = cwi;
+        m->sc[3] = chi;
+        memcpy(m->rect, rect, sizeof(m->rect));
+        return true;
+    }
+    return false;
+}
+
+// The 5 s release of the Vulkan host: ReleaseAll's API-free part (vkhudcap.cpp's Vulkan objects stay for the session -- game command
+// buffers may still reference them). g_frame differs from ReleaseAll on purpose: its handle, seq and the keyed mutex stay, only
+// page -> -1 (and empty). The Vulkan shared texture is the same one for the whole session; reset to "no frame", vrhud would stop
+// reading it, and a frame it hadn't taken yet would leave the keyed mutex at key 1 for good (our acquire of key 0 refused at every
+// present after). Page -1 never matches vrhud's page, so it gives that frame back unread (DropShared) and shows nothing of it.
+void ReleaseVkGameSide()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_frameMutex);
+        g_frame.page = -1;
+        g_frame.empty = true;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pubMutex);
+        g_pub.clear();
+        for (bool& b : g_pageRectOk)
+            b = false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_vkPrevMutex);
+        g_vkPrev.clear();
+    }
+    g_vkPass.store(0, std::memory_order_relaxed);
     g_resetGame.store(true, std::memory_order_relaxed);
 }
 
@@ -2187,7 +2340,9 @@ void GameFrame()
         std::lock_guard<std::mutex> lock(g_learnMutex);
         reqs.swap(g_learn);
     }
-    const bool hashNow = !reqs.empty();
+    // (2026-12-31, VULKAN HUD CAPTURE; user: "Port it") the Vulkan host matches every HUD run by its hash every frame (VkPlan: the
+    // game re-makes its buffers each frame there, nothing to learn once) -- every live element's hashes are read each frame
+    const bool hashNow = !reqs.empty() || settings::VulkanHost();
     const int want = g_wantPage.load(std::memory_order_relaxed);
     const float uiW = static_cast<float>(g_uiW.load(std::memory_order_relaxed)), uiH = static_cast<float>(g_uiH.load(std::memory_order_relaxed));
     const float fullArea = uiW > 0.0f && uiH > 0.0f ? 0.8f * uiW * uiH : 0.0f;
@@ -2236,7 +2391,8 @@ void GameFrame()
             s.cmds = 0;
             // (2026-12-25, FIRST-DRAW MATCHING: a live one's steps too, published as never hidden -- a run that could be it is drawn)
             s.stepsOk[0] = s.stepsOk[1] = false;
-            if (s.live && settings::kVrHudGameHudHide && settings::kVrHudGameHudFirstDraw)
+            // (2026-12-31, VULKAN HUD CAPTURE: first-draw matching is the only hide there -- always on, VkHudDraw)
+            if (s.live && settings::kVrHudGameHudHide && (settings::kVrHudGameHudFirstDraw || settings::VulkanHost()))
             {
                 uintptr_t pl[2] = {};
                 Read(core + 0x88 + 0x140, &pl[0]);
@@ -2270,7 +2426,8 @@ void GameFrame()
         const bool shown = MemberOf(want, s.wheel, s.loot, s.page);
         const bool wantBox = full || shown || s.wheel || s.loot || s.page < 0;
         // (FIRST-DRAW MATCHING, 2026-12-25: the steps every frame -- a list re-made this frame is the one drawn next)
-        const bool stepsNow = settings::kVrHudGameHudHide && settings::kVrHudGameHudFirstDraw;
+        // (2026-12-31, VULKAN HUD CAPTURE: always in the Vulkan host -- first-draw matching is its only hide, VkHudDraw)
+        const bool stepsNow = settings::kVrHudGameHudHide && (settings::kVrHudGameHudFirstDraw || settings::VulkanHost());
         s.stepsOk[0] = s.stepsOk[1] = false;
         if (!wantBox && !hashNow && !stepsNow)
             continue;
@@ -2623,6 +2780,501 @@ void OnPresent(ID3D11Resource* backBuffer, bool hudInGame, unsigned epoch)
             BPVR_LOG("game hud (10 s): first-draw matching: %lld runs of unknown buffers followed, %lld draws hidden before their buffer was "
                      "known, %lld runs where a shown movie matched after a hidden draw",
                      g_firstRuns.exchange(0), g_firstHidden.exchange(0), g_firstMixed.exchange(0));
+            lastUi = 0;
+        }
+    }
+}
+
+// ================================================================ VULKAN HUD CAPTURE (2026-12-31; user: "Port it"; hudcap.h)
+// THE RECORD-TIME HIDE (recording threads). FIRST-DRAW MATCHING exactly as OnHudDraw's probe (the same Step compare, the same
+// narrowing, the same 64-list cap), plus a PRIOR: in the Vulkan host every run is "unknown" (its buffer is new each frame), so
+// without one the first draws of a hidden element would show every frame while its first steps still match a shown element's
+// (most elements start with a 6-index quad at 0 / 0). HUD runs come in a stable order frame to frame, so last frame's element at
+// the same run index (VkPlan's g_vkPrev) is a strong prior; it counts only while that element's own list still matches the draws,
+// so a wrong guess costs at most a few draws of one frame when elements appear / disappear.
+bool VkHudDraw(uint64_t cb, unsigned run, unsigned k, unsigned uiW, unsigned uiH, unsigned count, unsigned start, int base)
+{
+    if (!g_active.load(std::memory_order_relaxed))
+        return false;
+    g_uiDraws.fetch_add(1, std::memory_order_relaxed);
+    // (GameFrame's fullArea -- the full-target dimmers left out of the boxes -- needs the UI target's size, as OnHudDraw stores it)
+    if (g_uiW.load(std::memory_order_relaxed) != uiW)
+        g_uiW.store(uiW, std::memory_order_relaxed);
+    if (g_uiH.load(std::memory_order_relaxed) != uiH)
+        g_uiH.store(uiH, std::memory_order_relaxed);
+    if (!settings::kVrHudGameHudHide)
+        return false;
+    VkRun& r = t_vkRun;
+    if (k == 0 || !r.valid || r.cb != cb || r.run != run)
+    {
+        r = VkRun{};
+        r.cb = cb;
+        r.run = run;
+        r.valid = true;
+        if (k != 0)
+        {
+            // (the run's first draw wasn't seen here -- another thread's, or a command buffer recorded interleaved: not followed)
+            r.dead = true;
+            g_vkLateRuns.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        g_runs.fetch_add(1, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(g_matchMutex);
+            r.match = g_match;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_vkPrevMutex);
+            r.pred = run < g_vkPrev.size() ? g_vkPrev[run] : 0;
+        }
+        const size_t n = r.match ? std::min<size_t>(r.match->lists.size(), 64) : 0;
+        r.cand = n >= 64 ? ~0ull : (1ull << n) - 1ull;
+        r.probe = n > 0;
+        if (r.probe)
+            g_firstRuns.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (r.dead || !r.probe || !r.cand || !r.match)
+        return false;
+    // this draw (index k) against each list the run still matches; one that diverges is dropped
+    bool allHide = true, predKept = false, predHide = false;
+    uint64_t keep = 0;
+    const size_t n = std::min<size_t>(r.match->lists.size(), 64);
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (!(r.cand >> i & 1ull))
+            continue;
+        const MatchList& m = r.match->lists[i];
+        if (k >= m.steps.size())
+            continue;
+        const Step& s = m.steps[k];
+        if (s.count != count || s.start != start || s.base != base)
+            continue;
+        keep |= 1ull << i;
+        allHide &= m.hide;
+        if (r.pred && m.core == r.pred)
+        {
+            predKept = true;
+            predHide = m.hide;
+        }
+    }
+    r.cand = keep;
+    const bool firstHide = keep && allHide;
+    const bool hide = keep && (allHide || (predKept && predHide));
+    if (keep && !hide && r.firstHid)
+        g_firstMixed.fetch_add(1, std::memory_order_relaxed); // (hidden earlier in the run, then a shown list still matched)
+    r.firstHid |= hide;
+    if (hide)
+    {
+        g_hidden.fetch_add(1, std::memory_order_relaxed);
+        (firstHide ? g_firstHidden : g_vkPredHidden).fetch_add(1, std::memory_order_relaxed);
+    }
+    return hide;
+}
+
+// WHICH RUNS GO INTO THE PANEL (recording thread, the HUD command buffer's vkEndCommandBuffer): each run matched whole -- its hash
+// and step count against every live element's two lists (as Direct3D 11's Answer does for a learnt buffer, here every frame).
+int VkPlan(uint64_t cb, const VkStep* steps, size_t n, unsigned runs, unsigned uiW, unsigned uiH, const VkLimits& lim, uint8_t* member, VkMap* out)
+{
+    if (member && runs)
+        memset(member, 0, runs);
+    if (out)
+        *out = VkMap{};
+    if (!g_active.load(std::memory_order_relaxed) || !steps || !n || !runs || !member || !out)
+        return 0;
+    g_vkPlans.fetch_add(1, std::memory_order_relaxed);
+    // each run's hash over its steps in order (count > 0 only -- as ReadList), its step count and first 3 steps (the dump)
+    struct RunInfo
+    {
+        uint64_t hash = kFnv0;
+        unsigned n = 0;
+        Step first[3] = {};
+        int elem = -1;     // index into pub (matched), -1 none
+        int cands = 0;     // distinct cores matching (> 1 and not one role page: ambiguous)
+        int via = 0;       // bit 0: matched list k = 0, bit 1: k = 1
+        bool repeat = false;
+        bool kept = false; // ambiguous, taken as last frame's element at this run's place
+    };
+    thread_local std::vector<RunInfo> info;
+    thread_local std::vector<Elem> pub;
+    thread_local std::vector<uintptr_t> prev;
+    thread_local std::vector<uintptr_t> last;
+    info.assign(runs, RunInfo{});
+    {
+        // (2026-12-31, the logic review: last plan's run -> element memory, the ambiguous runs' tie-break below)
+        std::lock_guard<std::mutex> lock(g_vkPrevMutex);
+        last.assign(g_vkPrev.begin(), g_vkPrev.end());
+    }
+    for (size_t i = 0; i < n; ++i)
+    {
+        const VkStep& s = steps[i];
+        if (s.run >= runs || !s.count)
+            continue;
+        RunInfo& ri = info[s.run];
+        ri.hash = HashStep(ri.hash, s.count, s.start, s.base);
+        if (ri.n < 3)
+            ri.first[ri.n] = Step{s.count, s.start, s.base};
+        ++ri.n;
+    }
+    const int want = g_wantPage.load(std::memory_order_relaxed);
+    bool rectOk = false;
+    float rect[4] = {};
+    {
+        std::lock_guard<std::mutex> lock(g_pubMutex); // (a copy: the matching runs outside the lock)
+        pub.assign(g_pub.begin(), g_pub.end());
+        if (want >= 0 && want < kPages && g_pageRectOk[want])
+        {
+            rectOk = true;
+            memcpy(rect, g_pageRect[want], sizeof(rect));
+        }
+    }
+    // match: the elements (live -- g_pub holds only those -- with their hashes read) with (hash[k], n[k]) == the run's, either k.
+    // Distinct cores: one -> matched; several, all on one role page -> the first; else ambiguous. None -> unmatched (drawn as the game
+    // draws it, never into the panel). A core matched twice in one command buffer: only its first run is a member (a second view --
+    // Direct3D 11's StartMember "repeat" rule); the later one still names it for the prediction (hidden in every view).
+    int matched = 0, ambiguous = 0, unmatched = 0, repeats = 0, kept = 0;
+    prev.assign(runs, 0);
+    for (unsigned r = 0; r < runs; ++r)
+    {
+        RunInfo& ri = info[r];
+        if (!ri.n)
+        {
+            ++unmatched;
+            continue;
+        }
+        int first = -1, role = -2;
+        bool oneRole = true;
+        uintptr_t cores[8] = {};
+        int nc = 0;
+        const uintptr_t lastCore = r < last.size() ? last[r] : 0;
+        int lastElem = -1, lastVia = 0;
+        for (size_t e = 0; e < pub.size(); ++e)
+        {
+            const Elem& el = pub[e];
+            if (!el.hashOk)
+                continue;
+            const bool k0 = el.hash[0] == ri.hash && el.n[0] == ri.n, k1 = el.hash[1] == ri.hash && el.n[1] == ri.n;
+            if (!k0 && !k1)
+                continue;
+            if (lastCore && el.core == lastCore && lastElem < 0)
+            {
+                lastElem = static_cast<int>(e);
+                lastVia = (k0 ? 1 : 0) | (k1 ? 2 : 0);
+            }
+            bool dup = false;
+            for (int c = 0; c < nc && !dup; ++c)
+                dup = cores[c] == el.core;
+            if (dup)
+                continue;
+            if (nc < 8)
+                cores[nc] = el.core;
+            ++nc;
+            const int rp = RolePage(el.wheel, el.loot, el.page);
+            if (first < 0)
+            {
+                first = static_cast<int>(e);
+                role = rp;
+                ri.via = (k0 ? 1 : 0) | (k1 ? 2 : 0);
+            }
+            else if (rp != role)
+                oneRole = false;
+        }
+        ri.cands = nc;
+        if (first < 0)
+        {
+            ++unmatched;
+            continue;
+        }
+        if (nc > 1 && !oneRole)
+        {
+            // (2026-12-31, the logic review: two live elements with the same step list on different pages -- e.g. one 6-index quad each
+            // -- stayed ambiguous every frame, so a hidden one was drawn in the eyes and never reached the panel; Direct3D 11 keeps the
+            // element it learnt at an unambiguous moment. Here: last plan's element at this run's place, when it is one of the
+            // candidates and no earlier run of this buffer took it, is kept -- runs come in a stable order frame to frame. Still
+            // ambiguous from the start, it stays so (the dump's "ambiguous" lines say how often).)
+            bool taken = lastElem < 0;
+            for (unsigned q = 0; q < r && !taken; ++q)
+                taken = info[q].elem >= 0 && pub[info[q].elem].core == lastCore;
+            if (taken)
+            {
+                ++ambiguous;
+                continue;
+            }
+            first = lastElem;
+            ri.via = lastVia;
+            ri.kept = true;
+            ++kept;
+        }
+        ri.elem = first;
+        ++matched;
+        prev[r] = pub[first].core;
+        for (unsigned q = 0; q < r && !ri.repeat; ++q)
+            ri.repeat = info[q].elem >= 0 && pub[info[q].elem].core == pub[first].core;
+        if (ri.repeat)
+            ++repeats;
+    }
+    // the RB menu / loot popup stamps (BeginRun's, only while matched; before MemberOf / HideElem: WheelUp's fallback is this stamp)
+    {
+        const unsigned long long now = GetTickCount64(); // (WheelUp / LootDrawn compare with GetTickCount64)
+        bool wheel = false, loot = false;
+        for (const RunInfo& ri : info)
+            if (ri.elem >= 0)
+            {
+                wheel |= pub[ri.elem].wheel;
+                loot |= pub[ri.elem].loot;
+            }
+        if (wheel)
+            g_wheelAt.store(now, std::memory_order_relaxed);
+        if (loot)
+            g_lootAt.store(now, std::memory_order_relaxed);
+    }
+    // the prediction's memory for the next frame (every run, member or not)
+    {
+        std::lock_guard<std::mutex> lock(g_vkPrevMutex);
+        g_vkPrev.swap(prev);
+    }
+    int members = 0;
+    for (unsigned r = 0; r < runs; ++r)
+    {
+        const RunInfo& ri = info[r];
+        if (ri.elem < 0 || ri.repeat)
+            continue;
+        const Elem& el = pub[ri.elem];
+        if (MemberOf(want, el.wheel, el.loot, el.page))
+        {
+            member[r] = 1;
+            ++members;
+        }
+    }
+    g_vkRunsMatched.fetch_add(matched, std::memory_order_relaxed);
+    g_vkRunsAmbiguous.fetch_add(ambiguous, std::memory_order_relaxed);
+    g_vkRunsKept.fetch_add(kept, std::memory_order_relaxed);
+    g_vkRunsUnmatched.fetch_add(unmatched, std::memory_order_relaxed);
+    g_vkRepeats.fetch_add(repeats, std::memory_order_relaxed);
+    g_vkLastMatched.store(matched, std::memory_order_relaxed);
+    // THE ONE-TIME DIAGNOSTIC DUMP (the first live test must settle the matching): once a session, the first plan 20 s or more into
+    // the capture -- the runs against the elements, and which of an element's two lists the Vulkan command buffer draws
+    const unsigned long long since = g_activeSince.load(std::memory_order_relaxed);
+    if (since && GetTickCount64() - since >= kVkDumpAfterMs && !g_vkDumped.load(std::memory_order_relaxed) && !g_vkDumped.exchange(true))
+    {
+        int via0 = 0, via1 = 0, viaBoth = 0;
+        for (const RunInfo& ri : info)
+            if (ri.elem >= 0)
+                (ri.via == 3 ? viaBoth : ri.via == 1 ? via0 : via1) += 1;
+        BPVR_LOG("game hud (Vulkan, once): HUD command buffer 0x%llX: %u runs (%zu draws), UI target %ux%u, %zu live elements; runs matched %d, "
+                 "ambiguous %d, unmatched %d, repeats %d -- matched by list k=0 (renderer +0x140) %d, k=1 (+0x148) %d, both %d; screen page %s, "
+                 "%d member run(s)",
+                 static_cast<unsigned long long>(cb), runs, n, uiW, uiH, pub.size(), matched, ambiguous, unmatched, repeats, via0, via1, viaBoth,
+                 PageName(want), members);
+        const unsigned shown = std::min(runs, 48u);
+        for (unsigned r = 0; r < shown; ++r)
+        {
+            const RunInfo& ri = info[r];
+            char who[128];
+            if (ri.elem >= 0)
+            {
+                const Elem& el = pub[ri.elem];
+                char label[24];
+                LabelOfId(el.group, el.idx, label, sizeof(label));
+                snprintf(who, sizeof(who), "%s (%s%s%s, k%s)", label, PageName(RolePage(el.wheel, el.loot, el.page)), ri.repeat ? ", repeat" : "",
+                         ri.kept ? ", ambiguous: last frame's" : ri.cands > 1 ? ", several on one page" : "",
+                         ri.via == 3 ? "0+1" : ri.via == 1 ? "0" : "1");
+            }
+            else if (ri.cands > 1)
+                snprintf(who, sizeof(who), "ambiguous (%d cores)", ri.cands);
+            else
+                snprintf(who, sizeof(who), "none");
+            char st[3][40] = {"-", "-", "-"};
+            for (unsigned q = 0; q < 3 && q < ri.n; ++q)
+                snprintf(st[q], sizeof(st[q]), "%u/%u/%d", ri.first[q].count, ri.first[q].start, ri.first[q].base);
+            BPVR_LOG("game hud (Vulkan, once):   run %u: %u draws, hash %016llX, steps %s %s %s -> %s, member %d", r, ri.n,
+                     static_cast<unsigned long long>(ri.hash), st[0], st[1], st[2], who, member[r]);
+        }
+        if (shown < runs)
+            BPVR_LOG("game hud (Vulkan, once):   (%u more runs not listed)", runs - shown);
+        const size_t elems = std::min<size_t>(pub.size(), 28);
+        for (size_t e = 0; e < elems; ++e)
+        {
+            const Elem& el = pub[e];
+            char label[24];
+            LabelOfId(el.group, el.idx, label, sizeof(label));
+            BPVR_LOG("game hud (Vulkan, once):   element %s core %p: page %s%s%s, k0 %016llX/%u, k1 %016llX/%u, hashes %s", label,
+                     reinterpret_cast<void*>(el.core), PageName(el.page), el.wheel ? ", RB menu" : "", el.loot ? ", loot popup" : "",
+                     static_cast<unsigned long long>(el.hash[0]), el.n[0], static_cast<unsigned long long>(el.hash[1]), el.n[1],
+                     el.hashOk ? "read" : "NOT read");
+        }
+        if (elems < pub.size())
+            BPVR_LOG("game hud (Vulkan, once):   (%zu more elements not listed)", pub.size() - elems);
+    }
+    if (!members)
+        return 0;
+    VkMap m;
+    if (!rectOk)
+    {
+        g_vkNoRect.fetch_add(1, std::memory_order_relaxed);
+        memset(member, 0, runs);
+        return 0;
+    }
+    if (!MakeMappingVk(rect, uiW, uiH, lim, &m))
+    {
+        g_vkMapFails.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<int> logs{0};
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 10)
+            BPVR_LOG("game hud (Vulkan): page %s's rect %.0f,%.0f %.0fx%.0f on a %ux%u UI target can't be mapped into the panel within the "
+                     "device's viewport limits (max %.0fx%.0f, bounds %.0f..%.0f) -- not drawn into the screen",
+                     PageName(want), rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1], uiW, uiH, lim.maxW, lim.maxH, lim.boundsMin, lim.boundsMax);
+        memset(member, 0, runs);
+        return 0;
+    }
+    m.page = want;
+    *out = m;
+    {
+        std::lock_guard<std::mutex> lock(g_vkMapMutex);
+        g_vkLastMap = m;
+    }
+    g_vkMembers.fetch_add(members, std::memory_order_relaxed);
+    return members;
+}
+
+void VkNotePass(int page)
+{
+    if (page < 0)
+        return;
+    const unsigned long long epoch = g_epoch.load(std::memory_order_relaxed);
+    g_vkPass.store(epoch << 32 | static_cast<unsigned long long>(static_cast<unsigned>(page + 1)), std::memory_order_relaxed);
+    g_vkPasses.fetch_add(1, std::memory_order_relaxed);
+}
+
+int DecorRects(int page, unsigned decor, DecorRect* out, int max)
+{
+    if (!out || max <= 0)
+        return 0;
+    DecorRect r[kDecorMax];
+    int grp[kDecorMax];
+    const int n = std::min(DecorRectsGrouped(page, decor, r, grp, kDecorMax), max);
+    for (int i = 0; i < n; ++i)
+        out[i] = r[i];
+    return n;
+}
+
+void VkPublish(HANDLE handle, int page, bool empty)
+{
+    {
+        std::lock_guard<std::mutex> lock(g_frameMutex);
+        g_frame.handle = handle;
+        ++g_frame.seq;
+        g_frame.page = page;
+        g_frame.empty = empty;
+    }
+    g_publishes.fetch_add(1, std::memory_order_relaxed);
+}
+
+// THE FRAME BOUNDARY (the present thread): OnPresent's API-free half -- the same gate (with the capture's readiness), the 5 s
+// release of the game side, the note and the 10 s log, in Vulkan words; vkhudcap.cpp does the hand-off with what `out` asks for.
+void VkPresent(bool hudInGame, unsigned epoch, bool ready, VkFrameWant* out)
+{
+    if (out)
+        *out = VkFrameWant{};
+    g_epoch.store(epoch, std::memory_order_relaxed);
+    const unsigned long long now = GetTickCount64();
+    const bool want = settings::kVrHud && settings::kVrHudWrist && settings::VrHudGameHudOn() && hudInGame && settings::FirstPersonFeatures() && ready;
+    if (want && !g_active.load(std::memory_order_relaxed))
+        g_activeSince.store(now, std::memory_order_relaxed); // (PageLive's grace; the one-time dump's clock)
+    g_active.store(want, std::memory_order_relaxed);
+    static unsigned long long offSince = 0;
+    static bool released = true;
+    if (!want)
+    {
+        if (!offSince)
+            offSince = now;
+        // (5 s off: the game side let go -- ReleaseVkGameSide; the Vulkan objects stay, game command buffers may still use them)
+        if (now - offSince >= kReleaseMs && !released)
+        {
+            ReleaseVkGameSide();
+            released = true;
+        }
+        snprintf(settings::gGameHudNote, sizeof(settings::gGameHudNote), "%s",
+                 !settings::kVrHudGameHud ? "off: the mod's pages"
+                 : !ready                 ? "not available: the Vulkan HUD capture isn't ready (see the log) -- the mod's pages"
+                 : !hudInGame             ? "waiting for the in-game HUD"
+                                          : "first person only");
+        return;
+    }
+    offSince = 0;
+    released = false;
+    if (out)
+    {
+        const int page = g_wantPage.load(std::memory_order_relaxed);
+        out->page = page >= 0 && page < kPages ? page : -1;
+        const unsigned long long pass = g_vkPass.load(std::memory_order_relaxed);
+        const int passPage = static_cast<int>(pass & 0xFFFFFFFFull) - 1;
+        const unsigned passEpoch = static_cast<unsigned>(pass >> 32);
+        // (a redraw of this page in the last few presents; else the plate alone: nothing of that page is drawn now)
+        out->fresh = out->page >= 0 && pass && passPage == out->page && epoch - passEpoch <= 4u;
+        out->decor = static_cast<unsigned>(g_decor.load(std::memory_order_relaxed));
+    }
+
+    // THE NOTE (each second) and THE LOG (10 s)
+    static unsigned long long noteAt = 0, logAt = 0;
+    static long long lastUi = 0;
+    if (now >= noteAt)
+    {
+        noteAt = now + 1000;
+        const long long ui = g_uiDraws.load(std::memory_order_relaxed);
+        const bool drawing = ui != lastUi;
+        lastUi = ui;
+        int live = 0, hidden = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_pubMutex);
+            live = static_cast<int>(g_pub.size());
+            for (const Elem& e : g_pub)
+                if (HideElem(e.wheel, e.loot, e.page))
+                    ++hidden;
+        }
+        float s = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(g_vkMapMutex);
+            s = g_vkLastMap.s / static_cast<float>(kVkSs); // (the 1x panel's scale, as Direct3D 11's note shows it)
+        }
+        const int page = g_wantPage.load(std::memory_order_relaxed);
+        char scale[32] = "";
+        if (page >= 0 && s > 0.0f)
+            snprintf(scale, sizeof(scale), " x%.2f 2x2 SS", s);
+        if (!drawing)
+            snprintf(settings::gGameHudNote, sizeof(settings::gGameHudNote), "waiting for the HUD pass");
+        else
+        {
+            char wheel[40];
+            WheelLabel(wheel, sizeof(wheel));
+            snprintf(settings::gGameHudNote, sizeof(settings::gGameHudNote), "%d live elements, %d draw runs matched; %s%s; %d hidden in the view%s; RB menu %s",
+                     live, g_vkLastMatched.load(std::memory_order_relaxed), page >= 0 ? PageName(page) : "screen hidden", scale, hidden,
+                     WheelOpen() ? "; RB MENU" : LootOpen() ? "; LOOT POPUP" : "", wheel);
+        }
+    }
+    if (now >= logAt)
+    {
+        const bool first = logAt == 0;
+        logAt = now + kLogMs;
+        static int lines = 0;
+        if (!first && lines++ < 120)
+        {
+            VkMap m;
+            {
+                std::lock_guard<std::mutex> lock(g_vkMapMutex);
+                m = g_vkLastMap;
+            }
+            BPVR_LOG("game hud (10 s, Vulkan): %lld HUD draws, %lld runs (%lld followed by first-draw matching; %lld not: their first draw "
+                     "unseen here), %lld draws hidden in the view (%lld by first-draw matching alone, %lld only thanks to last frame's element at "
+                     "the run's place), %lld runs where a shown movie matched after a hidden draw",
+                     g_uiDraws.exchange(0), g_runs.exchange(0), g_firstRuns.exchange(0), g_vkLateRuns.exchange(0), g_hidden.exchange(0),
+                     g_firstHidden.exchange(0), g_vkPredHidden.exchange(0), g_firstMixed.exchange(0));
+            BPVR_LOG("game hud (10 s, Vulkan): %lld HUD command buffers planned: runs matched %lld (of them ambiguous, kept as last frame's "
+                     "%lld), ambiguous %lld, unmatched %lld, repeats (a second view) %lld; %lld member runs, %lld redraws recorded (%lld without a "
+                     "page rect, %lld mapping fails); screen page %s, last mapping %s rect %.0f,%.0f %.0fx%.0f x%.2f (2x panel); %lld frames to the "
+                     "screen",
+                     g_vkPlans.exchange(0), g_vkRunsMatched.exchange(0), g_vkRunsKept.exchange(0), g_vkRunsAmbiguous.exchange(0), g_vkRunsUnmatched.exchange(0),
+                     g_vkRepeats.exchange(0), g_vkMembers.exchange(0), g_vkPasses.exchange(0), g_vkNoRect.exchange(0), g_vkMapFails.exchange(0),
+                     PageName(g_wantPage.load()), PageName(m.page), m.rect[0], m.rect[1], m.rect[2] - m.rect[0], m.rect[3] - m.rect[1], m.s,
+                     g_publishes.exchange(0));
             lastUi = 0;
         }
     }

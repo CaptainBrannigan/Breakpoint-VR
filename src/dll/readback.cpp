@@ -70,6 +70,19 @@ constexpr uintptr_t kVtQueuedMost = 0x59A6E48;  // dword: the most ever queued (
 constexpr uintptr_t kVtStatsObject = 0x59A2850; // [ ]+0xC1 byte: queued == slots (at least a slot's worth of tiles missing)
 constexpr uintptr_t kDynResScale = 0x52668E8;   // float c: the render-resolution factor in the VT's DDX / DDY ratio (TAA's c)
 constexpr uintptr_t kVtTableReset = 0x5A4F6F1;  // byte: the light refresh (REFRESH TERRAIN TILES, below)
+// TERRAIN TILE COUNTERS IN VULKAN (2026-12-30; the terrain port, research_terrain.md design C / D -- for the user's complaint of
+// 2026-12-15, "terrain still is needing to be loaded via menu in/out", in GRB_vulkan.exe). That exe runs the same VT code (update
+// vk+6B8950, copy pass vk+6C40B0: two virtual methods of one render node, run by the job system) and every key above maps there
+// (vk_rva_table.h; the four VT globals confirmed 2026-12-30 by dumpbin: vk+6B8C11 and vk+6D8FA8..6D8FD5, twins of GRB.exe+6B73E1 and
+// +6F3C6A..6F3C87; the stats object's +0xC1 at vk+6D8F6B through the getter vk+5BC970). But its readback can't starve: the backend map
+// vk+4933F0 never waits and never fails -- it tests only the write bit and 0x40, never DO_NOT_WAIT (0x10) -- and for the ring returns
+// VMA's persistent mapping (vk+2CFB30; the ring is made with MAPPED_BIT, vk+2C0C41). So "still drawing" and a frame's requests dropped
+// (the DX11 starvation) can't happen there: a slot whose copy hasn't executed yet gives that slot's older requests, never none.
+// Ported: the counters and their 5 s line (TerrainFrame, from hooks.cpp VulkanFrameBegin after the stamp, VR connected) and the
+// refresh button's code path (OnPresent, from VulkanFrameBegin; its row stays hidden in Vulkan -- below). Not ported (nothing to rescue,
+// and no Map call to wait in -- the read is a plain memory read inside a job): the Map hook's GPU readback waits and the TERRAIN READBACK
+// HOLD with its one-session trace. HoldVtCopy is reachable only from culltrace.cpp's D3D11 copy detours, so in Vulkan HoldFrame /
+// TraceFrame / HoldNote are skipped (settings::VulkanHost()) rather than log holds and traces that can't happen; their rows stay hidden.
 
 // The VT's readback Maps (MapDetour, the immediate context's thread; taken every 5 s by TerrainFrame on the Present
 // thread): [0] the 16-byte count buffers, [1] the list buffers. busyFirst = the first try came back "still drawing";
@@ -750,6 +763,12 @@ HRESULT STDMETHODCALLTYPE MapDetour(ID3D11DeviceContext* c, ID3D11Resource* res,
 // a fix -- useless while the readbacks starve (6C7D70 uploads the cleared entries only after a good readback). Written only on the
 // analysed build (game::VerifyBuild, once), only inside GRB.exe's .arch section (its read/write globals -- never code or
 // read-only data), only on a committed writable page, and only while the byte reads 0 or 1.
+// (VULKAN HOST, 2026-12-30: the same path is host-correct -- HostAddr(kVtTableReset) = vk+62DBFC0, in GRB_vulkan.exe's .edata
+// (section 3, Read Write, in its zero-initialised tail; InArchSection matches HostLayout().rwName); VerifyBuild checks kVerifyBuildVk;
+// the game takes the byte at vk+6B8A6C..6B8A83 (clears it, calls vk+6CF170) and sets it itself at vk+5BE2A3 and 5 more sites, and at
+// vk+6B899E; the log lines name HostName() + HostRva(). Its dashboard row stays HIDDEN in the Vulkan host all the same (settings.cpp
+// Direct3D11OnlyRow): a press is a data write into GRB_vulkan.exe's image, and the hard rule -- never write into the game's image --
+// needs the user's explicit OK for it first, whatever GRB.exe's .arch precedent. Not asked yet.)
 unsigned long long g_refreshAt = 0; // (Present thread) GetTickCount64 of the write; 0 = none pending
 
 bool InArchSection(uintptr_t rva)
@@ -780,14 +799,17 @@ void RefreshTerrainTiles()
     if (buildOk < 0)
         buildOk = game::VerifyBuild() ? 1 : 0;
     const char* why = nullptr;
+    // (VULKAN HOST, 2026-12-30: the running exe's RVA and name in the lines -- GRB.exe's text is as before)
+    const uintptr_t rva = game::HostRva(kVtTableReset);
     const uintptr_t at = game::HostAddr(kVtTableReset);
+    const bool vk = game::IsVulkanHost();
     unsigned char was = 0xFF;
     MEMORY_BASIC_INFORMATION mbi{};
     const DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     if (!buildOk)
-        why = "not the analysed GRB.exe build";
-    else if (!InArchSection(game::HostRva(kVtTableReset)))
-        why = "the address isn't in GRB.exe's .arch globals";
+        why = vk ? "not the analysed GRB_vulkan.exe build" : "not the analysed GRB.exe build";
+    else if (!InArchSection(rva))
+        why = vk ? "the address isn't in GRB_vulkan.exe's .edata globals" : "the address isn't in GRB.exe's .arch globals";
     else if (!VirtualQuery(reinterpret_cast<const void*>(at), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT || !(mbi.Protect & writable) ||
              (mbi.Protect & PAGE_GUARD))
         why = "its page isn't writable";
@@ -798,16 +820,16 @@ void RefreshTerrainTiles()
         why = "the write failed";
     if (why)
     {
-        BPVR_LOG("terrain tiles: refresh NOT requested -- %s (GRB.exe+%IX reads 0x%02X); nothing written", why, kVtTableReset, was);
+        BPVR_LOG("terrain tiles: refresh NOT requested -- %s (%s+%IX reads 0x%02X); nothing written", why, game::HostName(), rva, was);
         snprintf(settings::gTerrainRefreshNote, sizeof(settings::gTerrainRefreshNote), "not done: %s", why);
         return;
     }
     g_refreshAt = GetTickCount64();
     if (!g_refreshAt)
         g_refreshAt = 1;
-    BPVR_LOG("terrain tiles: refresh requested (GRB.exe+%IX %u -> 1): the next VT update frees every atlas entry, every visible tile "
+    BPVR_LOG("terrain tiles: refresh requested (%s+%IX %u -> 1): the next VT update frees every atlas entry, every visible tile "
              "is asked for again (coarse for a moment, then refills)",
-             kVtTableReset, was);
+             game::HostName(), rva, was);
     snprintf(settings::gTerrainRefreshNote, sizeof(settings::gTerrainRefreshNote), "requested: coarse for a moment, then refills");
 }
 
@@ -941,6 +963,31 @@ void TerrainWindowLog(unsigned long long now)
                  Pct(g_tw.budgetFull, readFrames), g_tw.c, g_tw.cMin, g_tw.cMax);
     else
         snprintf(counters, sizeof(counters), "the VT counters weren't readable");
+    // TERRAIN TILE COUNTERS IN VULKAN (2026-12-30, above): the engine counters only. No Map counters (no Map hook there: they would read
+    // 0/s -- "no readbacks"), no max frame latency (gFrameLatencyNow / Game are DXGI values), no hold block (D3D11 only). Instead, once
+    // with the first line, what "requests 0" means there; and the stereo frames by mode -- Splitscreen Stereo still runs in this host
+    // (untested: StereoMethodForHost maps only "Stereo" to AER), and its two views run the VT twice a frame: older requests, never none.
+    if (settings::VulkanHost())
+    {
+        static bool explained = false; // (Present thread)
+        if (!explained)
+        {
+            explained = true;
+            BPVR_LOG("terrain tiles (Vulkan): the VT update vk+6B8950 reads its ring through vk+4933F0, which ignores DO_NOT_WAIT and "
+                     "returns the ring's persistent mapping -- a read never fails; a slot whose copy hasn't run yet gives its older "
+                     "requests. \"requests 0\" here = the GPU asked for nothing, an early return that kept the last 0, or the "
+                     "pre-mapped path's sticky flag -- never a busy readback. No Map counters, frame latency or readback hold in this "
+                     "host (Direct3D 11 only)");
+        }
+        char modes[48] = "";
+        if (stereo)
+            snprintf(modes, sizeof(modes), " [AER %d, two views %d]", g_tw.aerFrames, g_tw.twoViewFrames);
+        BPVR_LOG("terrain tiles (Vulkan; %.1f s, %s %d of %d frames%s, %.1f fps): %s; VT reads can't fail here (vk+4933F0 ignores "
+                 "DO_NOT_WAIT; persistently mapped)",
+                 secs, stereo ? "stereo" : "flat, after stereo", g_tw.stereoFrames, g_tw.frames, modes, secs > 0.0 ? frames / secs : 0.0,
+                 counters);
+        return;
+    }
     // TERRAIN READBACK HOLD: this window's holds.
     const char* const mode = !settings::kTerrainReadbackHold ? "off"
                              : g_tw.twoViewFrames > 0     ? (g_tw.aerFrames > 0 ? "on (two-view + AER frames)" : "on (two-view)")
@@ -1087,6 +1134,9 @@ void Install(ID3D11DeviceContext* immediate)
 
 void OnPresent()
 {
+    // (TERRAIN TILE COUNTERS IN VULKAN, 2026-12-30: also run by hooks.cpp VulkanFrameBegin, every frame, VR or not -- the button and its
+    // watch; the hold stays idle there and the 60 s line never fires: g_waited stays 0 without the Map hook. The button's row is hidden
+    // in the Vulkan host, so no press reaches RefreshTerrainTiles there until the user OKs its byte write.)
     if (settings::ConsumeTerrainRefreshButton())
         RefreshTerrainTiles(); // (REFRESH TERRAIN TILES)
     RefreshWatch();
@@ -1113,7 +1163,10 @@ void TerrainFrame(bool stereo)
 {
     const unsigned long long now = GetTickCount64();
     const bool aer = stereo && AerFrame();
-    HoldFrame(stereo, aer, now); // (TERRAIN READBACK HOLD: on in two-view stereo only; the one-session trace)
+    // (TERRAIN TILE COUNTERS IN VULKAN, 2026-12-30: no hold and no trace there -- in Splitscreen Stereo HoldFrame would log "terrain
+    // hold: active (two-view stereo)" though nothing can hold, and the trace would run 10 Presents without a Map or copy event)
+    if (!settings::VulkanHost())
+        HoldFrame(stereo, aer, now); // (TERRAIN READBACK HOLD: on in two-view stereo only; the one-session trace)
     // (A gap -- VR disconnected, a load hitch: the Maps counted meanwhile aren't this window's.)
     if (!g_tw.start || now - g_tw.last > 1000)
         TerrainWindowReset(now);
@@ -1151,7 +1204,8 @@ void TerrainFrame(bool stereo)
     }
     if (now - g_tw.start < 5000)
         return;
-    HoldNote(now); // (the dashboard note: every 5 s, logged or not)
+    if (!settings::VulkanHost()) // (VULKAN HOST, 2026-12-30: the hold's row is hidden there -- its note has no reader)
+        HoldNote(now); // (the dashboard note: every 5 s, logged or not)
     TerrainWindowLog(now);
     TerrainWindowReset(now);
 }
